@@ -160,6 +160,23 @@ yet is recorded with the change that builds it, not here.
      implementation for a named type or a primitive is not one: its
      methods stay definitions of that type.  (Jake, the v1 freeze)
 
+736. **A `for` loop consumes what it loops over, through `Iterable`.**
+     The loop's subject is an iterator when its type implements the
+     `Iterator` language item.  Otherwise it is asked once whether the
+     value itself implements the `iterable` language item (`Iterable`,
+     `iterate(this)`), and the loop drives what `iterate` returns, the
+     call stamped with the trait's item so no spelling is looked up.  No
+     method is found by its name, and nothing falls back to one.  A
+     `&Slice<T>`, found by the slice item's identity, is the one reference
+     read through first, as the compiler views a fixed array; every other
+     reference implements only what an implementation for the reference
+     gives it, so a loop over `&[T]` is refused, with help naming
+     `iterate_references()`, until `&T` iteration after v1.0.  Maps and
+     sets are `Iterable` only where their entries are `Copy`; a map's key
+     is looked up in one form, `map.get(&key)`.  The names are `Iterable`,
+     its associated type `Iteration`, a public `ArrayIterator`, and
+     `SliceIterator` made public.  (Jake, the v1 freeze)
+
 ### 2026-11-27
 
 728. **An owner is read as its view where the view is declared.**  At

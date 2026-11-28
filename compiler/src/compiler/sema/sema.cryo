@@ -1871,39 +1871,48 @@ type struct SemaVisitor {
                 // The loop calls `Iterator::next` on this binding, so the
                 // scrutinee is an iterator when its type implements the
                 // language's `Iterator` - never because it has a method
-                // spelled `next`.  A collection that is not one is iterated
-                // through its `iter()`.
+                // spelled `next`.  Anything else is consumed through the
+                // language's `Iterable`, and the loop drives the iterator its
+                // `iterate` returns: the value itself must implement it, as a
+                // reference gives away nothing it refers to.  A reference to a
+                // slice - what a fixed array's loop is lowered to - is the one
+                // reference the loop reads through: the slice is a view, and
+                // the loop takes a copy of it.
                 const iterator_id: DefId = this.ctx.generic_registry.wellknown(LangItem::Iterator);
                 if (!this.receiver_implements(init_type, iterator_id)) {
-                    const owner_ref: TypeRef = this.types.method_owner_ref(this.receiver_subject(init_type));
-                    if (owner_ref.is_valid()) {
-                        if (this.ctx.decl_index.lookup_family_entries(
-                                FamilyOwner::Type(owner_ref), this.intern.intern("iter")).length() > 0) {
-                            const orig_init: mut ExpressionNode* = var_node.initializer;
-                            const wrap_span: SourceSpan = orig_init.span;
-                            mut iter_member: mut ExpressionNode* = ExpressionNode::member_access_expr(orig_init, this.intern.intern("iter"), wrap_span, wrap_span);
-                            mut iter_call: mut ExpressionNode* = ExpressionNode::call_expr(iter_member, wrap_span);
-                            // Nothing spells `.iter()`: the collection is
-                            // written at this span, the call around it is not.
-                            iter_member.generated = true;
-                            iter_call.generated = true;
-                            var_node.set_initializer(iter_call);
-                            init_type = this.resolve_expr(var_node.initializer);
-                        }
+                    const iterable_id: DefId = this.ctx.generic_registry.wellknown(LangItem::Iterable);
+                    if (this.arena.is_slice_reference(init_type)) {
+                        const subject: mut ExpressionNode* = var_node.initializer;
+                        const at: SourceSpan = subject.span;
+                        const star_tok: Token = Token::new(TokenType::Star, "*", at.start_line as int, at.start_col as int);
+                        mut view: mut ExpressionNode* = ExpressionNode::synthetic_unary(star_tok, subject, at);
+                        view.generated = true;
+                        var_node.set_initializer(view);
+                        init_type = this.resolve_expr(var_node.initializer);
+                    }
+                    if (init_type.is_valid() && this.value_implements(init_type, iterable_id)) {
+                        const subject: mut ExpressionNode* = var_node.initializer;
+                        const at: SourceSpan = subject.span;
+                        mut iterate_member: mut ExpressionNode* = ExpressionNode::member_access_expr(
+                            subject, this.intern.intern("iterate"), at, at);
+                        mut access: mut MemberAccessExpr* = ExpressionNode::member_access_of(iterate_member);
+                        access.set_resolved_trait_item(iterable_id,
+                            this.ctx.generic_registry.trait_item_slot(iterable_id, access.member));
+                        mut iterate_call: mut ExpressionNode* = ExpressionNode::call_expr(iterate_member, at);
+                        // Nothing spells `.iterate()`: the value is written
+                        // at this span, the call around it is not.
+                        iterate_member.generated = true;
+                        iterate_call.generated = true;
+                        var_node.set_initializer(iterate_call);
+                        init_type = this.resolve_expr(var_node.initializer);
                     }
                     // Refused once, here, at the scrutinee: the binding keeps
                     // no type, so the `next` call the loop makes on it reports
-                    // nothing further.  An `iter()` that failed has already
+                    // nothing further.  An `iterate()` that failed has already
                     // said why.
                     if (init_type.is_valid() && !this.receiver_implements(init_type, iterator_id)) {
                         if (!this.state.in_symbolic_check) {
-                            const shown: string = this.arena.resolve_display_name_short(
-                                this.receiver_subject(init_type));
-                            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
-                                fmt::format("`%s` does not implement `Iterator`", shown));
-                            d = d.at_with_label(var_node.initializer.span,
-                                fmt::format("no `implement trait Iterator for %s` selects an implementation here", shown));
-                            this.ctx.emit_diagnostic(d);
+                            this.refuse_loop_subject(init_type, iterable_id, var_node.initializer.span);
                         }
                         init_type = TypeRef::invalid();
                     }
@@ -2701,6 +2710,45 @@ type struct SemaVisitor {
         const param: GenericParamType* = this.binding.receiver_type_param(subject);
         if (param != null && this.binding.param_bounded_by(param, trait_id)) { return true; }
         return this.trait_checker().type_satisfies_opaque_bound(subject, trait_id);
+    }
+
+    /// Whether a value of type `ty` - the value itself, never what it refers
+    /// or points to - implements `trait_id`: a parameter by a bound naming
+    /// it, a concrete type by an implementation.  A reference implements
+    /// only what an implementation for the reference gives.
+    value_implements(&this, ty: TypeRef, trait_id: DefId) -> boolean {
+        if (!trait_id.is_valid()) { return false; }
+        mut subject: TypeRef = ty;
+        mut t: Type* = this.arena.lookup(subject);
+        while (t != null && t.kind == TypeKind::InstantiatedType && t.as_instantiated().has_resolved_type()) {
+            subject = t.as_instantiated().resolved_type;
+            t = this.arena.lookup(subject);
+        }
+        if (t == null) { return false; }
+        if (t.kind == TypeKind::Reference || t.kind == TypeKind::Pointer) {
+            return this.trait_checker().type_satisfies_opaque_bound(subject, trait_id);
+        }
+        const param: GenericParamType* = this.binding.receiver_type_param(subject);
+        if (param != null && this.binding.param_bounded_by(param, trait_id)) { return true; }
+        return this.trait_checker().type_satisfies_opaque_bound(subject, trait_id);
+    }
+
+    /// E0306 for a `for` loop over `ty`, written at `at`, which is neither an
+    /// `Iterator` nor an `Iterable`.  A reference or a pointer to a value
+    /// that is `Iterable` is told the loop consumes what it loops over.
+    refuse_loop_subject(&this, ty: TypeRef, iterable_id: DefId, at: SourceSpan) -> void {
+        const shown: string = this.arena.resolve_display_name_short(ty);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
+            fmt::format("`%s` cannot be looped over: it implements neither `Iterator` nor `Iterable`", shown));
+        d = d.at_with_label(at,
+            fmt::format("no `implement trait Iterable for %s` selects an implementation here", shown));
+        const referred: TypeRef = this.receiver_subject(ty);
+        if (!referred.equals(ty) && this.value_implements(referred, iterable_id)) {
+            d = d.help(fmt::format(
+                "a loop consumes what it loops over, and a reference gives away nothing it refers to: loop over the `%s` itself to consume it, or over an iterator that borrows its elements, such as `iterate_references()`",
+                this.arena.resolve_display_name_short(referred)));
+        }
+        this.ctx.emit_diagnostic(d);
     }
 
     /// Decide whether operand type `ty` overloads `map`'s operator and, if so,

@@ -1626,10 +1626,20 @@ for (mut i: int = 0; i < 10; i++) {
 
 The scrutinee may be:
 
-- An **`Iterator`** directly - a type that `implement trait Iterator<T>`, including the stdlib's `Range<T>` / `RangeInclusive<T>`, or a type parameter bounded by `Iterator`. A method that is merely spelled `next` does not make a type iterable: the loop refuses it (`E0306`, "does not implement `Iterator`").
+- An **`Iterator`** directly - a type that `implement trait Iterator<T>`, including the stdlib's `Range<T>` / `RangeInclusive<T>`, or a type parameter bounded by `Iterator`. A method that is merely spelled `next` does not make a type iterable.
 - A **range literal** `a..b` (half-open) or `a..=b` (inclusive). These are sugar for `Range::new(a, b)` / `RangeInclusive::new(a, b)`; see the precedence table in [section 5.7](#57-operator-precedence).
-- An **iterable** that exposes `iter()` returning an iterator - `Array<T>` and `Slice<T>` (their `iter()` is gated `where T: Copy`). The lowering inserts the `.iter()` call.
-- A **fixed-size array** `[T; N]`. The lowering views it as the `&Slice<T>` over its `N` elements that its reference converts to ([section 2.3](#23-references)), so a `[T; 0]` runs no iteration.
+- An **iterable**: a value whose type implements the language's `Iterable` (`std::core::iter::Iterable`, the `iterable` language item), which is not itself an iterator. The loop **consumes** it: the lowering calls `Iterable::iterate` on it - the trait's method, whatever else the type spells `iterate` - and drives the iterator that returns. The value is moved into the loop, so a later use of it is a use after move (`E0452`), and each element is handed to the body as a value of its own. The standard library's iterables are `Array<T>`, any `T`, whose iterator `ArrayIterator` hands each element out by value and releases the ones not handed out when the loop ends early; `Slice<T>` where `T: Copy`, a view whose elements stay the storage's; and the hash and B-tree maps and sets where their entries are `Copy`, whose entries are copied out (a map's as a `Pair` of key and value) before the collection is released. A loop that only borrows writes its borrowing iterator: `xs.iter()` (`Copy` elements, by copy), `xs.iterate_references()` (a pointer to each element), or a map's `entries()`.
+- A **reference to a slice**, `&Slice<T>`: the loop reads through it to the `Slice<T>` it refers to, a view the loop takes a copy of, so `for (x in s)` with `s: &Slice<i32>` loops over its elements. It is the one reference a loop reads through. Any other reference or pointer is looped over only if an implementation for the reference itself gives it `Iterator` or `Iterable`; a reference to an iterable is refused, since a loop consumes what it loops over and a reference gives away nothing it refers to.
+- A **fixed-size array** `[T; N]`. The lowering views it as the `&Slice<T>` over its `N` elements that its reference converts to ([section 2.3](#23-references)), so a `[T; 0]` runs no iteration, and its elements must be `Copy`.
+
+Anything else is refused at the expression, once (`E0306`, "`i32` cannot be looped over: it implements neither `Iterator` nor `Iterable`"). A reference to an iterable is told how to loop over it:
+
+```
+error[E0306]: `&[i32]` cannot be looped over: it implements neither `Iterator` nor `Iterable`
+ help: a loop consumes what it loops over, and a reference gives away nothing it refers to: loop over the `[i32]` itself to consume it, or over an iterator that borrows its elements, such as `iterate_references()`
+```
+
+An iterable whose implementation's where-clause the type does not meet - a `HashMap<String, i32>`, a fixed array of `String` - is refused at the expression as the call of `iterate` would be (`E0358`, "the trait `Iterable` is not implemented for ...").
 
 ```cryo
 mut sum: i32 = 0;
@@ -1642,6 +1652,11 @@ const xs: [i32; 3] = [7, 8, 9];
 for (x in xs) {              // fixed-size array
     sum = sum + x;
 }
+
+mut names: Array<String> = Array::new();
+names.push(String::from("ada"));
+for (name in names.iterate_references()) { fmt::println(f"{*name}"); }  // borrows
+for (name in names) { fmt::println(f"{name}"); }  // consumes: `names` is moved
 ```
 
 Range literals are ordinary expressions and may appear anywhere, not only in a `for` header: `const r: Range<i32> = 2..7;`. `..` binds looser than the arithmetic operators, so `a..b + 1` parses as `a..(b + 1)`.

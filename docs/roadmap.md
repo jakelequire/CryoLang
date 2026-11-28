@@ -681,15 +681,19 @@ be built before v1.0.
   internal to the library may stay a tuple.  After
   v1.0: tuples gain `Eq`, `Clone`, `Debug` and `Display` structurally, as
   they have `Copy`, `Send` and `Sync`, and a method call on a tuple.
-- **A loop over a collection.**  `for (x in xs)` over an array consumes it,
-  through a language item rather than a method found by its spelling, and a
-  loop borrows by `xs.iterate_references()`.  Today the loop calls a method
-  spelled `iter` on any type that is not an iterator (`Array`, `Slice`, the
-  hash and B-tree maps and sets), which copies `Copy` elements.  Still open
-  before it is built: the trait's name and receiver, what a loop over a
-  `&Slice<T>` does (an implementation for `&Slice<T>` cannot be written),
-  and whether a loop over a map or set consumes it too.  After v1.0: an iterator that
-  yields `&T`, so a borrowing loop binds a reference instead of a pointer.
+- **A loop over a collection.**  For v1.0, `for (x in xs)` consumes what it
+  loops over through the `iterable` language item, `Iterable::iterate(this)`
+  (docs/cryo.md section 6.3): an `Array` of any element, a `Slice` of `Copy`
+  elements, and the maps and sets only where their entries are `Copy` (no
+  owning drain).  The compiler reads a `&Slice<T>` through to its slice, as
+  it views a fixed array; any other reference to an iterable, `&[T]`
+  included, is refused with help naming `iterate_references()`.  A loop
+  borrows by `xs.iter()` or `xs.iterate_references()`.  After v1.0: an
+  iterator that yields `&T`, so a borrowing loop binds a reference instead
+  of a pointer, and with it a loop over `&[T]` and the other references to
+  an iterable; and a loop in a generic body over a parameter bounded by
+  `Iterable`, which needs the template to know `C::Iteration` is an
+  iterator (today such a body reaches code generation unresolved).
 
 ## Retire `string`'s text methods
 
