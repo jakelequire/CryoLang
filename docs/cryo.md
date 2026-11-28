@@ -1639,7 +1639,7 @@ error[E0306]: `&[i32]` cannot be looped over: it implements neither `Iterator` n
  help: a loop consumes what it loops over, and a reference gives away nothing it refers to: loop over the `[i32]` itself to consume it, or over an iterator that borrows its elements, such as `iterate_references()`
 ```
 
-An iterable whose implementation's where-clause the type does not meet - a `HashMap<String, i32>`, a fixed array of `String` - is refused at the expression as the call of `iterate` would be (`E0358`, "the trait `Iterable` is not implemented for ...").
+An iterable whose implementation's where-clause the type does not meet - a `HashMap<String, i32>`, a fixed array of `String` - is refused at the expression as the call of `iterate` would be (`E0358`, "the trait `Iterable` is not implemented for ..."). The refusal is the one any method call gets whose implementation's where-clause its receiver does not meet, and its note names the bound that is unmet, as the receiver's own types spell it: "the implementation of `Iterable` for this type requires `String<GlobalAllocator>: Copy`, which is not satisfied".
 
 ```cryo
 mut sum: i32 = 0;

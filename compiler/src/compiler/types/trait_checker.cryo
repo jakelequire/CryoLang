@@ -905,29 +905,9 @@ type struct TraitChecker {
         if (impl_block == null) { return false; }
         if (impl_block.where_bounds.length() == 0) { return true; }
         mut bindings: TypeSubstitution = TypeSubstitution::empty();
-        // A head for every type: its parameter is the subject itself, or
-        // what the subject refers to for a head for every reference.
+        if (!this.head_bindings(impl_block, trait_def, trait_args, subject, &bindings)) { return false; }
         const target: SymbolID = impl_block.target_param();
-        if (target.is_valid()) {
-            if (!impl_block.target_parameter_binding(this.arena, subject).is_valid()) { return false; }
-            bindings = impl_block.parameter_substitution(this.arena, subject);
-        }
-        // The impl's TARGET arguments - the names the type itself is
-        // parameterized by (`I` in `for TakeIterator<I>`) - bound to the
-        // instantiation's.  A where-clause can introduce parameters the type
-        // does not carry (`A` in `implement<I, A> Iterator<A> for
-        // TakeIterator<I> where I: Iterator<A>`), so the head is matched by its
-        // target arguments, never by its whole parameter list.
         const subject_arg_count: i64 = this.arena.inst_type_arg_count(subject);
-        if (!target.is_valid() && subject_arg_count > 0) {
-            if (impl_block.target_args.length() != subject_arg_count) { return false; }
-            mut args: [TypeRef] = [];
-            for (mut gi: i64 = 0; gi < subject_arg_count; gi++) {
-                args.push(this.arena.inst_type_arg_at(subject, gi));
-            }
-            this.add_head_param_bindings(impl_block, &args, &bindings);
-        }
-        this.add_trait_argument_bindings(impl_block, trait_def, trait_args, &bindings);
         if (!target.is_valid() && subject_arg_count == 0 && bindings.replacements.length() == 0) {
             // A bound written on a type names no parameter, and is checked
             // as written.  One on a parameter the block lends its methods is
@@ -939,6 +919,52 @@ type struct TraitChecker {
             return this.bounds_satisfied_at_depth(impl_block.where_bounds, null, depth, subject);
         }
         return this.bounds_satisfied_at_depth(impl_block.where_bounds, &bindings, depth, subject);
+    }
+
+    /// What `impl_block`'s head binds its parameters to for `subject` at the
+    /// trait arguments `trait_args`, added to `bindings`; false when the head
+    /// is not for `subject`.  A head for every type binds its parameter to
+    /// the subject itself, or to what the subject refers to for a head for
+    /// every reference.  Any other head binds the names the type itself is
+    /// parameterized by (`I` in `for TakeIterator<I>`) to the
+    /// instantiation's arguments: a where-clause can introduce parameters
+    /// the type does not carry (`A` in `implement<I, A> Iterator<A> for
+    /// TakeIterator<I> where I: Iterator<A>`), so the head is matched by its
+    /// target arguments, never by its whole parameter list.  Then the
+    /// parameters the head writes in its trait's arguments.
+    head_bindings(&this, impl_block: mut ImplBlock*, trait_def: DefId, trait_args: &[TypeRef], subject: TypeRef,
+                  bindings: mut TypeSubstitution*) -> boolean {
+        const target: SymbolID = impl_block.target_param();
+        if (target.is_valid()) {
+            if (!impl_block.target_parameter_binding(this.arena, subject).is_valid()) { return false; }
+            *bindings = impl_block.parameter_substitution(this.arena, subject);
+        }
+        const subject_arg_count: i64 = this.arena.inst_type_arg_count(subject);
+        if (!target.is_valid() && subject_arg_count > 0) {
+            if (impl_block.target_args.length() != subject_arg_count) { return false; }
+            mut args: [TypeRef] = [];
+            for (mut gi: i64 = 0; gi < subject_arg_count; gi++) {
+                args.push(this.arena.inst_type_arg_at(subject, gi));
+            }
+            this.add_head_param_bindings(impl_block, &args, bindings);
+        }
+        this.add_trait_argument_bindings(impl_block, trait_def, trait_args, bindings);
+        return true;
+    }
+
+    /// The first bound of `impl_block`'s where-clause that does not hold
+    /// for `subject`, the head's parameters bound as `head_bindings` binds
+    /// them into `bindings`, and through `out_subject` the type it was
+    /// checked against (`String` for `where K: Copy` on a map keyed by
+    /// `String`).  Null when every bound holds, when one is deferred as
+    /// `unsatisfied_trait_ref` defers it, and when the head is not for
+    /// `subject`.
+    unmet_impl_bound(&this, impl_block: mut ImplBlock*, subject: TypeRef, bindings: mut TypeSubstitution*,
+                     out_subject: mut TypeRef*) -> const TraitRef* {
+        if (impl_block == null || impl_block.where_bounds.length() == 0) { return null; }
+        const no_trait_args: [TypeRef] = [];
+        if (!this.head_bindings(impl_block, impl_block.trait_def, &no_trait_args, subject, bindings)) { return null; }
+        return this.unsatisfied_trait_ref(impl_block.where_bounds, bindings, true, out_subject);
     }
 
     /// Bind the parameters `impl_block`'s head writes in the arguments of
@@ -1058,24 +1084,22 @@ type struct TraitChecker {
     /// to distinguish "this method genuinely doesn't exist" from "the trait
     /// providing this method has a where-clause that isn't satisfied for this
     /// specialization".  Walks the heads that unify with `receiver` and
-    /// returns the IDENTITY of the first trait whose head provides
-    /// `method_name` (by the trait-method door) but whose `where_bounds` do
-    /// not hold for the receiver's type args.  Returns `DeclName::empty()`
-    /// when no such trait exists.
+    /// returns the first whose trait provides `method_name` (by the
+    /// trait-method door) but is not implemented for the receiver, its
+    /// where-clause unmet (`unmet_impl_bound` names the bound).  Null when
+    /// no such head exists.
     diagnose_method_bounds_failure(&this, receiver: TypeRef,
-                                    method_name: SymbolStr) -> DeclName {
-        if (this.generic_registry == null) { return DeclName::empty(); }
+                                    method_name: SymbolStr) -> mut ImplBlock* {
+        if (this.generic_registry == null) { return null; }
         const blocks: [DeclarationNode*] = this.generic_registry.trait_impls_of(receiver, this.intern_table);
         for (mut i: i64 = 0; i < blocks.length(); i++) {
             const impl_block: mut ImplBlock* = DeclarationNode::impl_of(blocks[i]);
             const m_decl: DeclarationNode* = this.generic_registry.impl_method_by_leaf(impl_block, method_name);
             const m: MethodDecl* = DeclarationNode::method_of(m_decl);
             if (m == null || m.func == null) { continue; }
-            if (!this.type_implements_trait(receiver, impl_block.trait_def, 0)) {
-                return this.arena.defs.path_of(impl_block.trait_def);
-            }
+            if (!this.type_implements_trait(receiver, impl_block.trait_def, 0)) { return impl_block; }
         }
-        return DeclName::empty();
+        return null;
     }
 
     /// Check whether every trait bound in `bounds` holds under `subst`.
