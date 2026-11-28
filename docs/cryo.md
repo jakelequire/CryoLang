@@ -2436,6 +2436,21 @@ type trait Ord : Eq {
 
 An implementation of the derived trait for a type that does not implement the base is refused where the `implement` block is written (`E0312`: "`Square` does not implement `Eq`, which `Ord` requires, so `Square` cannot implement `Ord`"). A base written with arguments, `type trait Sized<U> : Measure<U>`, must be implemented at them, with the derived implementation's arguments put in: `Sized<i64>` for a type needs `Measure<i64>` for it. A generic implementation, `implement<T> trait Ord for Box<T>`, needs an implementation of the base for the same generic type, whose where-clause is not compared with the derived one's.
 
+A trait's type parameter may have a default, written as a type's is ([section 11.2](#112-generic-structs)), and a use of the trait that leaves the argument out gets the default. The uses of a trait are an implementation head, a bound and a supertrait:
+
+```cryo
+type trait Same<Rhs = This> {
+    same(&this, other: &Rhs) -> boolean;
+}
+type trait Close : Same { }                                     // Close : Same<This>
+
+implement trait Same for struct Meters { /* ... */ }            // Same<Meters>
+implement trait Same<Feet> for struct Meters { /* ... */ }      // a second implementation
+function both<T>(a: &T, b: &T) -> boolean where T: Same { /* ... */ }   // T: Same<T>
+```
+
+The default is answered where the trait is declared, not where it is used: its names mean what they mean in the trait's own scope, `This` is the type the trait is used on (the type an implementation is for, a bound's subject, the type implementing the subtrait), and a default may name the parameters ahead of it (`type trait Mix<A, B = A>`). A type implementing the trait at the default and at a written argument has two implementations, told apart by the argument: with `Meters` above, `both(&m, &n)` takes the first and `m.same(&feet)` the second, and a type implementing only `Same<Feet>` does not meet `where T: Same` (`E0306`, "the trait bound `Meters: Same<Meters>` is not satisfied"). An implementation head may leave out only parameters that have a default, and one leaving out a parameter without one is refused where the trait is written (`E0317`, "`Mix` takes at least 1 type argument in an implementation, and 0 are written"). An object type writes every parameter and associated type of its trait ([section 10.7](#107-trait-objects)); a default does not fill one there.
+
 A trait is not a type. Written where a value's type goes - `p: Shape`, a return type, a field, a local, a type argument, an alias's target - it is refused where it is written (`E0313`), and so are `&Shape` and `Shape*` with `Shape` a trait. Code that accepts any type implementing a trait takes a bounded type parameter instead ([section 10.3](#103-trait-bounds-with-where)), or a trait object ([section 10.7](#107-trait-objects)):
 
 ```cryo
@@ -3272,6 +3287,8 @@ A written type takes at most as many type arguments as its declaration has param
 
 A default resolves **in the module where the type is declared**, not at the use site: writing `Array<int>` fills in `GlobalAllocator` as `collections::array`'s own scope sees it, so the user never imports `GlobalAllocator` to use the default. A user who writes `Array<int, GlobalAllocator>` names `GlobalAllocator` themselves and needs it in scope, because they wrote it. This is the general rule - a name resolves in the scope where it is written - and it is also why a function body, a type alias's right-hand side and an `implement` body resolve where they are written. A name that exists nowhere is an error in every position, expression and type-argument positions included: `sizeof(Nope)`, `1 as Nope` and `Array<Nope>` are refused, not silently accepted.
 
+A use leaves out only trailing arguments, so in any list of type parameters - a type's, a trait's or a function's - a parameter with no default may not follow one with a default (`type struct Middle<T = i64, U>` is refused at `U`, `E0321`: "the type parameter `U` has no default, and follows `T`, which has one"). A default may name the parameters ahead of it (`<A, B = A>`) and no other: it is resolved without its own parameter and the ones after it in scope, so `<A = B, B = i64>` and `<T = T>` look the name up where the declaration is written, and are refused when nothing there has it (`E0203`, "cannot find type `B` in this scope"). A default is checked against the declaration's bounds where it fills a parameter, as a written argument is: with `type struct Bounded<T = String> where T: Copy`, a `Bounded` written without its argument is refused there (`E0306`).
+
 A use inside the type's own body is a use like any other, so a spelling means one thing wherever it is written: in `String<A>`'s methods a bare `String` in a signature is `String<GlobalAllocator>`, not the `String<A>` the method belongs to. A signature that means the owner itself names its arguments: `String<A>`.
 
 The owner of a static call written without type arguments is not such a use: its arguments are inferred at the call, and the defaults fill only the parameters nothing there decides. With `type struct Defaulted<T = i64>` and `small: i8`, `Defaulted::plain(small)` is `Defaulted<i8>` (from the argument), `const d: Defaulted<u8> = Defaulted::zero();` is `Defaulted<u8>` (from the expected type), and `Defaulted::plain(7)` and `Defaulted::zero()` with nothing expected are `Defaulted<i64>`: the default, not the literal's own type. `String::new()` is `String<GlobalAllocator>` the same way. A parameter with no default that only a numeric literal argument could decide is refused (E0307) whatever the parameters after it default to: with `type struct Box<T, A = GlobalAllocator>`, `Box::new(41)` with nothing expected is refused, and the fix writes the parameters without a default, `Box::<T>::new(41)`, `T` to be replaced by the type meant. The expected type of a method call reaches a static call written as its receiver through what the method returns on it: in `const b: Box<i64> = Box::try_new(41).unwrap();`, `unwrap` on the `Result<Box<T>, AllocationError>` that `try_new` returns gives a `Box<T>`, which the expected `Box<i64>` makes `Box<i64>`, so `T` is `i64`. The same holds for any method of the receiver's type without type parameters of its own (`expect`, `unwrap_or`, `ok`); a method whose return names none of the owner's parameters (`is_ok()`) binds nothing, and the literal alone is refused as above.
@@ -3285,6 +3302,8 @@ implement<A> trait Display for String<A> { /* ... */ }        // every String<A>
 implement trait Display for String<GlobalAllocator> { /* ... */ }  // this instantiation
 implement<T, A> trait Clone for Array<T, A> { /* ... */ }      // not `Array<T>`
 ```
+
+The *trait* a head names is a use of the trait, so a parameter of the trait that has a default may be left out there: `implement trait Same for Meters` is `Same<Meters>` for `type trait Same<Rhs = This>` ([section 10.1](#101-declaring-a-trait)).
 
 An inherent block declares its parameters in the same list that names them, so `implement enum Option<T> { /* ... */ }` is the one spelling for `Option<T>`.
 

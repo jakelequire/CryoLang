@@ -177,6 +177,28 @@ yet is recorded with the change that builds it, not here.
      its associated type `Iteration`, a public `ArrayIterator`, and
      `SliceIterator` made public.  (Jake, the v1 freeze)
 
+737. **A trait's type parameter may have a default, and a use that leaves
+     the argument out gets it.**  `type trait Eq<Rhs = This>`.  The uses
+     of a trait are an implementation head, a bound, and a supertrait; each
+     gives the trait the arguments it writes, then the default of each
+     parameter it leaves out, so `implement trait Eq for Str` is
+     `Eq<Str>`, `where T: Eq` is `T: Eq<T>`, and `Ord : Eq` is
+     `Eq<This>`.  A default is answered where the trait is declared, as a
+     type's is: its names carry the stamps of the trait's own scope, and a
+     use gives it only the arguments before it and the type the trait is
+     used on, which is what `This` names in it.  It goes through the
+     default expansion types already have (`expand_default_type_args`);
+     there is no new door and no lookup at the use.  An implementation
+     head leaving out a parameter with no default is refused (E0317).
+     An object type still writes every position.  Ordering, for every
+     generic parameter list (types, traits, functions): a parameter with
+     no default may not follow one with a default (E0321); a default sees
+     the parameters ahead of it and no later one, so naming its own
+     parameter or a later one is looked up where the declaration is
+     written without them (E0203 when nothing else has the name).  A
+     default is checked against a bound where it fills, as a written
+     argument is (E0306).  (Jake, the v1 freeze)
+
 ### 2026-11-27
 
 728. **An owner is read as its view where the view is declared.**  At

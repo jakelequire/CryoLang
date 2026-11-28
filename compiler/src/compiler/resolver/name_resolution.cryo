@@ -188,9 +188,25 @@ type struct NameResolver {
     /// the first as an enclosing symbol.
     declare_generics(mut &this, generic_params: &[DeclarationNode*]) -> void {
         if (generic_params.length() == 0) { return; }
+        mut defaulted: DeclarationNode* = null;
         for (mut i: i64 = 0; i < generic_params.length(); i++) {
             const gp_decl: DeclarationNode* = generic_params[i];
             const gp: mut GenericParamDecl* = DeclarationNode::generic_param_of(gp_decl);
+            // A parameter's default (`struct Array<T, A = GlobalAllocator>`) is
+            // written type syntax in the template's own file, stamped like any
+            // other annotation: unstamped, a reader would have only the
+            // spelling, which a leaf-keyed lookup answers from whichever
+            // module owns the leaf.  It is stamped before its own parameter is
+            // declared, so it sees the parameters ahead of it (`<T, U = T>`)
+            // and no other: a use fills the parameters in order, and a default
+            // naming its own parameter or a later one has nothing to be filled
+            // from.
+            if (gp.has_default_annotation()) {
+                this.stamp_annotation(gp.default_annotation);
+                if (defaulted == null) { defaulted = gp_decl; }
+            } else if (defaulted != null) {
+                this.refuse_parameter_after_default(gp_decl, defaulted);
+            }
             const prior_id: SymbolID = this.resolver.lookup(gp.name, this.resolver.current_scope);
             if (prior_id.is_valid()) {
                 const prior: Symbol = this.resolver.get_symbol(prior_id);
@@ -209,24 +225,21 @@ type struct NameResolver {
             }
             gp.sym_id = this.resolver.declare_generic_param(gp.name, gp_decl.span);
         }
+    }
 
-        // A parameter's default (`struct Array<T, A = GlobalAllocator>`) is written
-        // type syntax with a span, in the template's own file, and it is
-        // resolved like any other annotation - so it needs an answer like any
-        // other annotation.  Unstamped, the only thing a reader has is the
-        // spelling, which a leaf-keyed lookup would answer from whichever
-        // module happens to own the leaf.
-        //
-        // After the parameters are declared, so a default naming an earlier one
-        // (`<T, U = T>`) is answered by that parameter instead of being searched
-        // for among declarations.
-        for (mut i: i64 = 0; i < generic_params.length(); i++) {
-            const gp_decl: DeclarationNode* = generic_params[i];
-            const gp: GenericParamDecl* = DeclarationNode::generic_param_of(gp_decl);
-            if (gp.has_default_annotation()) {
-                this.stamp_annotation(gp.default_annotation);
-            }
-        }
+    /// E0321 at a type parameter with no default written after one with a
+    /// default (`<T = i64, U>`): a use leaves out trailing arguments only, so
+    /// the default ahead of it could never be the one that fills.
+    refuse_parameter_after_default(&this, parameter: DeclarationNode*, defaulted: DeclarationNode*) -> void {
+        const gp: GenericParamDecl* = DeclarationNode::generic_param_of(parameter);
+        const first: GenericParamDecl* = DeclarationNode::generic_param_of(defaulted);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0321_PARAMETER_AFTER_DEFAULT,
+            fmt::format("the type parameter `%s` has no default, and follows `%s`, which has one",
+                this.resolver.intern_table.resolve(gp.name), this.resolver.intern_table.resolve(first.name)));
+        d = d.at_with_label(parameter.span, "no default");
+        d = d.also_at(defaulted.span, "the first parameter with a default");
+        d = d.with_note("a use leaves out only trailing type arguments, so every parameter after one with a default has a default too");
+        this.ctx.emit_diagnostic(d);
     }
 
 
@@ -2534,6 +2547,49 @@ type struct NameResolver {
         this.ctx.emit_diagnostic(d);
     }
 
+    /// E0317 at an implementation head that leaves out a type parameter of
+    /// its trait that has no default (`implement trait Add for Meters` for
+    /// `Add<Rhs, Output>`): the head is a use of the trait, and a use
+    /// leaves out only parameters its defaults fill.  A head writing more
+    /// arguments than the trait has parameters binds associated types by
+    /// position, which is refused where those are bound (E0310).
+    refuse_impl_argument_count(&this, node: ImplBlock*) -> void {
+        if (node.trait_annotation == null) { return; }
+        const trait_def: DefId = TypeAnnotation::trait_def(node.trait_annotation);
+        if (!trait_def.is_valid()) { return; }
+        const decl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(trait_def);
+        if (decl == null) { return; }
+        mut required: i64 = 0;
+        for (mut i: i64 = 0; i < decl.generic_params.length(); i++) {
+            const gp: GenericParamDecl* = DeclarationNode::generic_param_of(decl.generic_params[i]);
+            if (gp != null && !gp.has_default_annotation()) { required = i + 1; }
+        }
+        const written: i64 = match (*node.trait_annotation) {
+            TypeAnnotation::Generic(g) => { g.args.length() }
+            _                          => { 0 }
+        };
+        if (written >= required) { return; }
+        const shown: string = this.resolver.intern_table.resolve(decl.name);
+        const parameters: i64 = decl.generic_params.length();
+        const counted: string = if (required == parameters) {
+            fmt::format("%lld type argument%s", required, if (required == 1) { "" } else { "s" }).into_raw()
+        } else {
+            fmt::format("at least %lld type argument%s", required, if (required == 1) { "" } else { "s" }).into_raw()
+        };
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0317_WRONG_TRAIT_ARGUMENT_COUNT,
+            fmt::format("`%s` takes %s in an implementation, and %lld %s written",
+                shown, counted, written, if (written == 1) { "is" } else { "are" }));
+        d = d.at_with_label(annotation_span(node.trait_annotation), "too few type arguments");
+        mut names: string = "";
+        for (mut i: i64 = 0; i < required; i++) {
+            const gp: GenericParamDecl* = DeclarationNode::generic_param_of(decl.generic_params[i]);
+            names = names + (if (names.length() > 0) { ", " } else { "" }) + "`" + this.resolver.intern_table.resolve(gp.name) + "`";
+        }
+        d = d.with_note(fmt::format("an implementation writes the type parameters of `%s` in the order they are declared, up to the last that has no default: %s",
+            shown, names));
+        this.ctx.emit_diagnostic(d);
+    }
+
     /// The trait's type parameters, then its associated types, as a
     /// diagnostic lists them: "`Idx`, `Output`".
     trait_positions_shown(&this, decl: TraitDecl*) -> string {
@@ -3794,6 +3850,7 @@ implement trait Walk for struct NameResolver {
         this.stamp_annotation_tree(node.trait_annotation);
         const outer_trait: DefId = this.this_trait;
         this.this_trait = TypeAnnotation::trait_def(node.trait_annotation);
+        this.refuse_impl_argument_count(node);
         // What the head writes AFTER the target: a parameter of its own, or
         // a declaration (`Array<T, GlobalAllocator>`), and only a stamp can say
         // which.  Read after `declare_generics` for the reason the trait

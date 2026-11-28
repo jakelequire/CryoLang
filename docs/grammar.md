@@ -328,7 +328,9 @@ GenericParam       ::= Ident (":" BoundEntry ("+" BoundEntry)*)? ("=" Type)?
                           own WhereClause; it is accepted wherever a
                           WhereClause is (not on a trait or a type alias).
                           The optional "=" Type is a default type argument,
-                          e.g. `<A = GlobalAllocator>`. *)
+                          e.g. `<A = GlobalAllocator>`, `<Rhs = This>` on a
+                          trait; a parameter without one may not follow one
+                          with one (E0321). *)
 GenericArgs        ::= "<" Type ("," Type)* ">"
 TurbofishArgs      ::= "::" "<" TypeArg ("," TypeArg)* ">"
                        (* generic arguments in EXPRESSION position: `<`

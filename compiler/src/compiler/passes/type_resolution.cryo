@@ -279,37 +279,41 @@ type struct TypeResolutionRunner {
         // have no outer params and need no binding work.
         const trait_ann: TypeAnnotation* = impl_node.trait_annotation;
         if (trait_ann == null) { return; }
-        // Read the trait args in place through the node (peel_to_generic
-        // returns the owning node, not a droppable copy of its args).
-        const gen: GenericAnnotation* = TypeResolutionPasses::peel_to_generic(trait_ann);
-        if (gen == null || gen.args.length() == 0) { return; }
         const trait_id: DefId = TypeAnnotation::trait_def(trait_ann);
         if (!trait_id.is_valid()) { return; }
         const trait_decl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(trait_id);
         if (trait_decl == null) { return; }
-
+        // Read the trait args in place through the node (peel_to_generic
+        // returns the owning node, not a droppable copy of its args).
+        const gen: GenericAnnotation* = TypeResolutionPasses::peel_to_generic(trait_ann);
+        const nargs: i64 = if (gen == null) { 0 } else { gen.args.length() };
         const ngp: i64   = trait_decl.generic_params.length();
-        const nargs: i64 = gen.args.length();
 
-        // Legacy generic-param trait (e.g. the pre-migration `Iterator<Item>`):
-        // exact-arity positional binding, mapping trait param[i] -> impl arg[i]
-        // (`Iterator<T>` binds `Item -> T`). Arity mismatch is a user error
-        // caught elsewhere; bail silently (preserves prior behavior exactly).
+        // A trait with parameters: the head's arguments, then the default of
+        // each parameter it leaves out, bind the parameters by position
+        // (`Eq` on `Str` binds `Rhs -> Str` for `Eq<Rhs = This>`).  A head
+        // that writes too many, or leaves out one with no default, is
+        // refused where it is written (`NameResolver::refuse_impl_argument_count`).
         if (ngp > 0) {
-            if (ngp != nargs) { return; }
+            if (nargs > ngp) { return; }
             mut written: [TypeRef] = [];
             for (mut i: i64 = 0; i < nargs; i++) {
-                const gp_decl: DeclarationNode* = trait_decl.generic_params[i];
-                const gp: GenericParamDecl* = DeclarationNode::generic_param_of(gp_decl);
-                if (gp == null) { continue; }
                 const arg_ty: TypeRef = this.resolver.resolve(gen.args[i], res_ctx);
-                if (!arg_ty.is_valid()) { continue; }
-                res_ctx.add_binding(gp.sym_id, gp.name, arg_ty);
+                if (!arg_ty.is_valid()) { return; }
                 written.push(arg_ty);
             }
-            if (written.length() == nargs) { impl_node.trait_arg_types = written; }
+            const given: [TypeRef] = this.resolver.trait_arguments_with_defaults(
+                trait_id, written, this.impl_this_type(impl_node, res_ctx));
+            if (given.length() != ngp) { return; }
+            for (mut i: i64 = 0; i < ngp; i++) {
+                const gp: GenericParamDecl* = DeclarationNode::generic_param_of(trait_decl.generic_params[i]);
+                if (gp == null) { return; }
+                res_ctx.add_binding(gp.sym_id, gp.name, given[i]);
+            }
+            impl_node.trait_arg_types = given;
             return;
         }
+        if (gen == null || nargs == 0) { return; }
 
         // Associated-type positional sugar: a trait with 0 generic params and
         // exactly 1 associated type binds that associated type from a single
@@ -436,6 +440,11 @@ type struct TypeResolutionRunner {
         if (!trait_id.is_valid()) { return; }
         const decl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(trait_id);
         if (decl == null) { return; }
+        // A head whose arguments do not give every parameter of its trait was
+        // refused where it is written (E0317, E0310, or an argument naming
+        // nothing); its methods have no signature of the trait to agree with.
+        if (decl.generic_params.length() > 0
+                && impl_node.trait_arg_types.length() != decl.generic_params.length()) { return; }
         const owner: TypeRef = this.ctx.decl_index.impl_owner(impl_node, this.ctx.type_arena, "type_resolution/impl conformance");
         if (!owner.is_valid()) { return; }
         const intern: InternTable* = this.ctx.get_intern_table();
@@ -1042,6 +1051,18 @@ type struct TypeResolutionRunner {
             out.push(if (gp != null) { res_ctx.lookup_binding(gp.sym_id) } else { TypeRef::invalid() });
         }
         return out;
+    }
+
+    /// What `This` names in the block `impl_node`: the type its head is for,
+    /// over the arguments the head writes after `for`; invalid for a head
+    /// whose type is not registered.
+    impl_this_type(&this, impl_node: ImplBlock*, res_ctx: ResolutionContext*) -> TypeRef {
+        const parameter_target: TypeRef = impl_node.parameter_target_type(this.resolver.arena);
+        if (parameter_target.is_valid()) { return parameter_target; }
+        const owner: TypeRef = this.ctx.decl_index.impl_owner(impl_node, this.ctx.type_arena, "type_resolution/impl this");
+        if (!owner.is_valid()) { return owner; }
+        const args: [TypeRef] = this.impl_owner_args(impl_node, res_ctx);
+        return this.resolver.owner_this_type(owner, &args, res_ctx);
     }
 
     /// Bind `This` for the methods of a head whose target is a parameter of
@@ -4173,12 +4194,8 @@ type struct TypeResolutionPasses {
                         mut impl_ctx: ResolutionContext = runner.make_generic_context(
                             node.generic_params, &runner.res_ctx);
                         runner.bind_trait_args_for_impl(node, &impl_ctx);
-                        const impl_args: [TypeRef] = runner.impl_owner_args(node, &impl_ctx);
-                        const impl_owner: TypeRef = ctx.decl_index.impl_owner(node, ctx.type_arena, "type_resolution/impl bodies");
-                        if (impl_owner.is_valid()) {
-                            impl_ctx.set_this_type(runner.resolver.owner_this_type(impl_owner, &impl_args, &impl_ctx));
-                        }
-                        runner.bind_parameter_head_this(node, &impl_ctx);
+                        const impl_this: TypeRef = runner.impl_this_type(node, &impl_ctx);
+                        if (impl_this.is_valid()) { impl_ctx.set_this_type(impl_this); }
                         for (mut j: i64 = 0; j < node.methods.length(); j++) {
                             const method_decl: DeclarationNode* = node.methods[j];
                             const method: MethodDecl* = DeclarationNode::method_of(method_decl);

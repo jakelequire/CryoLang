@@ -556,7 +556,10 @@ type struct TypeResolver {
         for (mut k: i64 = 0; k < base.type_args.length(); k++) {
             out.push(this.resolve(base.type_args[k], &rc));
         }
-        return out;
+        // A supertrait is written on the trait's own `This`, which is what a
+        // default naming `This` gives it (`Ord : Eq` is `Eq<This>`).
+        return this.trait_arguments_with_defaults(base.definition(), out,
+            this.arena.this_placeholder(this.intern_table.intern("This")));
     }
 
     /// The type `ty` of a method `declaring` declares, as a call through an
@@ -800,15 +803,21 @@ type struct TypeResolver {
         return this.declaring_trait_arguments(declaring, &unwritten, declaring);
     }
 
-    /// The arguments a written bound gives its trait's own parameters,
-    /// resolved in `ctx` (`written_trait_arguments`); empty when it names no
-    /// registered trait.
+    /// The arguments a written bound gives its trait's own parameters: the
+    /// ones it writes resolved in `ctx` (`written_trait_arguments`), then
+    /// those its trait's defaults give the parameters it leaves out, as
+    /// `resolve_written_bounds` gave them in the declaration's parameters;
+    /// empty when it names no registered trait.
     bound_generic_arguments(&this, tr: const TraitRef*, ctx: ResolutionContext*) -> [TypeRef] {
         mut out: [TypeRef] = [];
         if (this.generic_registry == null) { return out; }
         const decl: TraitDecl* = this.generic_registry.get_trait_decl(tr.definition());
         if (decl == null) { return out; }
-        return this.written_trait_arguments(&tr.type_args, decl.generic_params.length(), ctx);
+        out = this.written_trait_arguments(&tr.type_args, decl.generic_params.length(), ctx);
+        for (mut g: i64 = out.length(); g < decl.generic_params.length() && g < tr.argument_types.length(); g++) {
+            out.push(tr.argument_types[g]);
+        }
+        return out;
     }
 
     /// The first `count` of a bound's written trait arguments resolved in
@@ -1751,16 +1760,22 @@ type struct TypeResolver {
                 bound.signature_type = this.resolve(bound.signature, res_ctx);
             }
             if (bound.subject_param().is_valid() || bound.has_projection_subject()) {
+                // A bound that writes no argument is asked again on each pass:
+                // what its trait's defaults give it is as settled as its
+                // subject, and empty when the trait has none.
+                const parameter_subject: TypeRef = this.resolve(bound.subject, res_ctx);
                 for (mut r: i64 = 0; r < bound.trait_refs.length(); r++) {
                     const tr: mut TraitRef* = &bound.trait_refs[r];
-                    if (tr.argument_types.length() == tr.type_args.length()) { continue; }
+                    if (tr.argument_types.length() > 0 && tr.argument_types.length() >= tr.type_args.length()) { continue; }
                     mut args: [TypeRef] = [];
                     for (mut a: i64 = 0; a < tr.type_args.length(); a++) {
                         const arg: TypeRef = this.resolve(tr.type_args[a], res_ctx);
                         if (!arg.is_valid()) { break; }
                         args.push(arg);
                     }
-                    if (args.length() == tr.type_args.length()) { tr.argument_types = args; }
+                    if (args.length() == tr.type_args.length()) {
+                        tr.argument_types = this.trait_arguments_with_defaults(tr.resolved, args, parameter_subject);
+                    }
                 }
                 continue;
             }
@@ -1773,7 +1788,7 @@ type struct TypeResolver {
                 for (mut a: i64 = 0; a < tr.type_args.length(); a++) {
                     args.push(this.resolve(tr.type_args[a], res_ctx));
                 }
-                tr.argument_types = args;
+                tr.argument_types = this.trait_arguments_with_defaults(tr.resolved, args, subject);
             }
             bound.subject_type = subject;
         }
@@ -2072,6 +2087,22 @@ type struct TypeResolver {
             filled.push(def_type);
         }
         return filled;
+    }
+
+    /// The arguments a use of the trait `trait_def` on `subject` gives the
+    /// trait's type parameters: `written`, then each parameter the use leaves
+    /// out given its default.  A default is the trait's own written type,
+    /// answered where the trait is declared; the use gives it only the
+    /// arguments before it and the type the trait is used on, which is what
+    /// `This` names there, so `Eq` on `Str` is `Eq<Str>` for `Eq<Rhs = This>`.
+    /// Stops at the first parameter left out that has no default.
+    trait_arguments_with_defaults(&this, trait_def: DefId, written: [TypeRef], subject: TypeRef) -> [TypeRef] {
+        if (this.generic_registry == null || !subject.is_valid()) { return written; }
+        const entry: const TemplateEntry* = this.generic_registry.template_of(trait_def);
+        if (entry == null) { return written; }
+        mut ctx: ResolutionContext = ResolutionContext::new("");
+        ctx.set_this_type(subject);
+        return this.expand_default_type_args(entry, written, &ctx);
     }
 
     /// What `This` names in a method of `owner_type`: the owner itself, or,
