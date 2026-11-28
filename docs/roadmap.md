@@ -696,8 +696,15 @@ are the language as it is, and the others are built.
   iterator that yields `&T`, so a borrowing loop binds a reference instead
   of a pointer, and with it a loop over `&[T]` and the other references to
   an iterable; and a loop in a generic body over a parameter bounded by
-  `Iterable`, which needs the template to know `C::Iteration` is an
-  iterator (today such a body reaches code generation unresolved).
+  `Iterable`.  For v1.0 such a body is refused once, where it is written
+  (E0306, help: bound the parameter by `Iterator` and pass it the
+  collection's `iterate()`), a bound on `C::Iteration` included.  Making it
+  work needs the template to know `C::Iteration` as an iterator, through
+  its declared or written bound, and each copy to answer the loop's `next`
+  on the type the projection names there: the loop and a method call on a
+  projection (`walker.next()` on a `C::Walker`, refused today though the
+  projection's bound gives `Iterator`) ask that one question, and should
+  ask it through one door.
 
 ## Retire `string`'s text methods
 

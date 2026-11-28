@@ -1641,6 +1641,8 @@ error[E0306]: `&[i32]` cannot be looped over: it implements neither `Iterator` n
 
 An iterable whose implementation's where-clause the type does not meet - a `HashMap<String, i32>`, a fixed array of `String` - is refused at the expression as the call of `iterate` would be (`E0358`, "the trait `Iterable` is not implemented for ..."). The refusal is the one any method call gets whose implementation's where-clause its receiver does not meet, and its note names the bound that is unmet, as the receiver's own types spell it: "the implementation of `Iterable` for this type requires `String<GlobalAllocator>: Copy`, which is not satisfied".
 
+In a generic body, a loop over a parameter whose bounds make it `Iterable` and not an `Iterator` is not supported: the loop would drive the iterator its `iterate` returns, `C::Iteration`, and the body is refused once, where it is written, whether or not anything calls it and whatever bound is written on `C::Iteration` (`E0306`, "`C` cannot be looped over in a generic body: a loop over a parameter bounded by `Iterable` is not supported"). A parameter bounded by `Iterator` is looped over in a generic body, so the loop takes the iterator: `where I: Iterator`, called with `numbers.iterate()`.
+
 ```cryo
 mut sum: i32 = 0;
 for (i in 0..5) {            // range literal; 0,1,2,3,4
