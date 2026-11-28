@@ -652,16 +652,20 @@ language's features; each is a branch of its own after the merge.
 ## Text and values: decided for after v1.0
 
 Jake decided each of these during the standard library's v1 freeze: a v1.0
-form, and the designed path after v1.0.  The first two v1.0 forms are the
-language as it is, and the third and fourth are built; the last is still to
-be built before v1.0.
+form, and the designed path after v1.0.  The second and third v1.0 forms
+are the language as it is, and the others are built.
 
-- **Mixed text `==`.**  For v1.0, `==` takes one type on both sides, so
-  `view == Str::new("abc")` and `owned.as_str() == view` are written out.
-  After v1.0: default type parameters in the language, then `Eq<Rhs =
-  This>`, so `==` finds its implementation by the pair of operand types the
-  way text `+` already does (`implement Add<Str, String> for Str`), with the
-  text pairs written as implementations and no conversion of an operand.
+- **Mixed text `==`.**  Built for v1.0: a trait's type parameter may have a
+  default, `Eq` is `Eq<Rhs = This>`, and `==` finds its implementation by
+  the pair of operand types the way text `+` does, with the text pairs
+  written as implementations and no conversion of an operand: a `Str` and a
+  `String` each compare with a `string`, a `Str` and a `String`.  After
+  v1.0: a `string` on the left (`"abc" == view`), whose `==` is a
+  primitive's today, and a `Str` against a `String` of an allocator other
+  than the default: an implementation with a parameter its target does not
+  carry (`implement<A> trait Eq<String<A>> for Str`) makes every call of
+  the type's other implementations of that method refused (E0307) until
+  overload selection finds such a candidate not viable.
 - **Methods on a bare string literal.**  For v1.0 a literal's methods are
   reached through `Str::new("a,b").contains(",")` or a typed binding.  After
   v1.0, as part of option C: a literal whose type nothing declares is a

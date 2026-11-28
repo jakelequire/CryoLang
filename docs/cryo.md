@@ -365,7 +365,7 @@ In performance-sensitive or cross-platform code, prefer the explicit-width forms
 
 `char` and `u8` classify ASCII with methods of the same names and meaning: `is_digit`, `is_alpha`, `is_hex_digit`, `is_whitespace`, `is_uppercase` (`A`-`Z`), `is_lowercase` (`a`-`z`), and the case folds `to_ascii_lowercase` and `to_ascii_uppercase`. A `char` outside ASCII, a non-ASCII letter among them, answers false to each test and folds to itself; so does a `u8` of 0x80 or above.
 
-`string` is a NUL-terminated raw byte pointer matching the C ABI. Inside the standard library, length-typed UTF-8 is modelled by [`Str`](#19-the-standard-library) (borrowed) and [`String`](#19-the-standard-library) (owned). At the FFI boundary, `Str::new` reads a `string` from C, and `String::with_null` makes a NUL-terminated copy whose `as_c_string` hands it to C. A program asks its questions of a `string`'s text through `Str`: `Str::new(text).contains("::")`. `Str`'s text methods (`contains`, `starts_with`, `ends_with`, `find`, `find_last`, `split`, `split_nonempty`, `split_once`, `split_once_from_end`, `strip_prefix`, `strip_suffix`, `replace`, `equals_case_insensitive`, `common_prefix_length`) take the text they search for as a `Str` by value, so a literal argument is converted where it is passed and a `String` is read as its view (section 16.1.1). A `string` has no searches or slicing of its own - `text.contains("b")`, `text.find("b")` or `text.substring(1, 2)` is refused (E0358) - and `Str`'s `find`, `find_last`, `find_byte` and `find_last_byte` answer an `Option`. The text methods a `string` keeps are `length` and `eq`, the door for a NUL-terminated string from C, which may be removed after 1.0 (a number is read with `Str.parse::<T>()`, a path taken apart with `Path`); `a + b` on two `string`s is a fresh concatenation, through the standard library's internal `append`.
+`string` is a NUL-terminated raw byte pointer matching the C ABI. Inside the standard library, length-typed UTF-8 is modelled by [`Str`](#19-the-standard-library) (borrowed) and [`String`](#19-the-standard-library) (owned). At the FFI boundary, `Str::new` reads a `string` from C, and `String::with_null` makes a NUL-terminated copy whose `as_c_string` hands it to C. A program asks its questions of a `string`'s text through `Str`: `Str::new(text).contains("::")`. `Str`'s text methods (`contains`, `starts_with`, `ends_with`, `find`, `find_last`, `split`, `split_nonempty`, `split_once`, `split_once_from_end`, `strip_prefix`, `strip_suffix`, `replace`, `equals_case_insensitive`, `common_prefix_length`) take the text they search for as a `Str` by value, so a literal argument is converted where it is passed and a `String` is read as its view (section 16.1.1). A `string` has no searches or slicing of its own - `text.contains("b")`, `text.find("b")` or `text.substring(1, 2)` is refused (E0358) - and `Str`'s `find`, `find_last`, `find_byte` and `find_last_byte` answer an `Option`. The text methods a `string` keeps are `length` and `eq`, the door for a NUL-terminated string from C, which may be removed after 1.0 (a number is read with `Str.parse::<T>()`, a path taken apart with `Path`); `a + b` on two `string`s is a fresh concatenation, through the standard library's internal `append`. A `Str` or a `String` compares with `==` and `!=` against a `string`, a `Str` or a `String`, each by its bytes (`view == "abc"`, `owned == view`; [section 10.6](#106-operator-overloading)); a method is not called on a bare literal, so a literal's text questions are asked through `Str::new("a,b").contains(",")` or a binding typed `Str`.
 
 ### 2.2 Pointer Types
 
@@ -2404,8 +2404,9 @@ A trait names a set of methods that a type may implement. Traits are how generic
 ### 10.1 Declaring a Trait
 
 ```cryo
-type trait Eq {
-    equals(&this, other: &This) -> boolean;
+type trait Shape {
+    area(&this) -> i64;
+    same_size(&this, other: &This) -> boolean;
 }
 ```
 
@@ -2869,7 +2870,7 @@ live in
 | `-` (unary)            | `Neg`                                 | `-a` -> `a.neg()`                                            |
 | `&` `\|` `^` `<<` `>>` | `BitAnd` `BitOr` `BitXor` `Shl` `Shr` | `a & b` -> `a.bitand(&b)` (etc.)                             |
 | `!` `~` (unary)        | `Not` `BitNot`                        | `!a` -> `a.not()`, `~a` -> `a.bitnot()`                      |
-| `==` `!=`              | `Eq`                                  | `a == b` -> `a.equals(&b)`, `a != b` -> `!a.equals(&b)`      |
+| `==` `!=`              | `Eq<Rhs>` (`Rhs` is `b`'s type)       | `a == b` -> `a.equals(&b)`, `a != b` -> `!a.equals(&b)`      |
 | `<` `>` `<=` `>=`      | `Ord` (`: Eq`)                        | `a < b` -> `a.compare(&b).is_less()` (`is_greater`/`is_less_or_equal`/`is_greater_or_equal`) |
 | `<=>`                  | `Ord` (`: Eq`)                        | `a <=> b` -> `a.compare(&b)`                                 |
 | `a[i]` read            | `Index<Idx>` (`type Output`)          | `a[i]` -> `*(a.index(i))`                                    |
@@ -2921,6 +2922,8 @@ implement trait Ord for struct Vec2 {
 const eq: boolean = a == b;   // a.equals(&b)      -> false
 const lt: boolean = a < b;    // a.compare(&b).is_less() -> true
 ```
+
+`Eq` takes the right-hand type as a parameter that defaults to the type itself (`type trait Eq<Rhs = This>`, [section 10.1](#101-declaring-a-trait)), so `implement trait Eq for Vec2` compares two `Vec2`s and a type may also equal values of another type, as `+` adds one: `a == b` calls the `equals` of the implementation of `Eq<B>` for `A`, `A` and `B` the operands' types, and neither operand is converted. The standard library's text types compare across each other this way: a `Str` with a `string` and with a `String`, and a `String` with a `string` and with a `Str` (`view == "abc"`, `owned == view`), each comparing the bytes, a `string` read up to its NUL. A `string` on the left compares only with a `string`: its `==` is a primitive's. `Ord` stays one type on both sides (`Ord : Eq` is `Eq<This>`).
 
 **Three-way comparison.** `a <=> b` is `Ord::compare` and yields its
 `Ordering`, on every type, the integers and `char` included. The call names
@@ -4517,7 +4520,7 @@ The owner is borrowed for the read and stays whole; the view is valid while the 
 **Where it does not.** Nothing else converts, and the value must already have the declared type (`E0200`, or `E0214` for an operator's operand):
 
 - an array literal's element where no element type is declared;
-- an operator's operand (`view == "text"`, refused as a mismatched argument);
+- an operator's operand: an operator calls the implementation of its trait at the operands' own types, so `view == "text"` is `Str`'s `Eq<string>` ([section 10.6](#106-operator-overloading)), with no conversion, and a pair no implementation takes is refused as a mismatched argument;
 - a method call's receiver: `"text".char_count()` looks for `char_count` on `string` and finds none (`E0358`); write `Str::new("text").char_count()`;
 - an argument a variadic call passes past its declared parameters, which has no declared type to convert to.
 

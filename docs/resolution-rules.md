@@ -199,6 +199,20 @@ yet is recorded with the change that builds it, not here.
      default is checked against a bound where it fills, as a written
      argument is (E0306).  (Jake, the v1 freeze)
 
+738. **`==` is `Eq` at the right operand's type.**  `Eq` is `Eq<Rhs =
+     This>`, and `a == b` and `a != b` call the `equals` of the
+     implementation of `Eq<B>` for `A`, as `a + b` calls `Add<B, _>`'s
+     `add`: the operator's call is stamped with the trait and chosen among
+     the left operand's implementations by the right operand's type.  No
+     operand is converted.  The text implementations are `Str` and
+     `String` each at `string`, `Str` and `String`; a `string` on the left
+     keeps its primitive `==`.  Every use of `Eq` that writes no argument
+     (`T: Eq`, `Ord : Eq`, a derived implementation) is `Eq` of the type
+     itself.  A call stamped with its trait records the arguments its bound
+     gave it, and in a generic body the method chosen on a concrete
+     operand, so each copy calls the implementation chosen where the call
+     is written.  (Jake, the v1 freeze)
+
 ### 2026-11-27
 
 728. **An owner is read as its view where the view is declared.**  At
