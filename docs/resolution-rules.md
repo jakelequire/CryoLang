@@ -183,7 +183,14 @@ yet is recorded with the change that builds it, not here.
      gives the trait the arguments it writes, then the default of each
      parameter it leaves out, so `implement trait Eq for Str` is
      `Eq<Str>`, `where T: Eq` is `T: Eq<T>`, and `Ord : Eq` is
-     `Eq<This>`.  A default is answered where the trait is declared, as a
+     `Eq<This>`, `This` there the type the subtrait is used on: a bound
+     `T: Ord` gives `T: Eq<T>`, which is `T: Eq`, and an implementation of
+     `Ord` for `Meters` needs `Eq<Meters>`.  The subject is passed into the
+     one walk that carries arguments to a supertrait
+     (`trait_arguments_along`); no reader substitutes it afterwards.  A
+     trait in a diagnostic leaves out each trailing argument its default
+     gives the subject, as a use would write it (`U: Eq`, not `U:
+     Eq<U>`).  A default is answered where the trait is declared, as a
      type's is: its names carry the stamps of the trait's own scope, and a
      use gives it only the arguments before it and the type the trait is
      used on, which is what `This` names in it.  It goes through the

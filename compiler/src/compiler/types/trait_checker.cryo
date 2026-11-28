@@ -224,6 +224,23 @@ type struct TraitChecker {
         return false;
     }
 
+    /// Whether the bound `tr` on `subject`, a fixed array, asks a trait its
+    /// slice answers at the array's own type - every argument, `subst`
+    /// applied, the array itself (`[u8; 4]: Eq<[u8; 4]>`, what `Eq`'s
+    /// `Rhs = This` gives it): the slice stands in for `&This`, so that is
+    /// the question `type_implements_trait` answers for the array.  At any
+    /// other argument no implementation can name the array's length.
+    slice_answers_at(&this, subject: TypeRef, tr: const TraitRef*, subst: TypeSubstitution*) -> boolean {
+        const array_t: Type* = this.arena.lookup(subject);
+        if (array_t == null || array_t.kind != TypeKind::Array) { return false; }
+        if (!this.answered_through_slice(tr.definition())) { return false; }
+        for (mut ai: i64 = 0; ai < tr.argument_types.length(); ai++) {
+            const arg: TypeRef = if (subst != null) { subst.apply(tr.argument_types[ai], this.arena) } else { tr.argument_types[ai] };
+            if (!arg.equals(subject)) { return false; }
+        }
+        return true;
+    }
+
     /// The traits `answered_through_slice` accepts, those this program's
     /// module graph declares.
     traits_answered_through_slice(&this) -> [DefId] {
@@ -450,14 +467,27 @@ type struct TraitChecker {
 
     /// The trait `tr` names, as a diagnostic shows it: with the arguments a
     /// bound on a type that is not a parameter gives it, substituted by
-    /// `subst` (`From<OtherError>`), else its leaf.
-    trait_as_required(&this, tr: const TraitRef*, subst: TypeSubstitution*) -> string {
+    /// `subst` (`From<OtherError>`), else its leaf.  A trailing argument
+    /// that the trait's default gives `subject` is left out, as a use on
+    /// `subject` leaves it out: `U: Eq`, not `U: Eq<U>`, for `Eq<Rhs = This>`.
+    trait_as_required(&this, tr: const TraitRef*, subst: TypeSubstitution*, subject: TypeRef) -> string {
         mut shown: string = this.intern_table.resolve(tr.path[tr.path.length() - 1]);
+        mut args: [TypeRef] = [];
         for (mut ai: i64 = 0; ai < tr.argument_types.length(); ai++) {
-            const arg: TypeRef = if (subst != null) { subst.apply(tr.argument_types[ai], this.arena) } else { tr.argument_types[ai] };
-            shown = shown + (if (ai == 0) { "<" } else { ", " }) + this.arena.format_display(this.arena.lookup(arg));
+            args.push(if (subst != null) { subst.apply(tr.argument_types[ai], this.arena) } else { tr.argument_types[ai] });
         }
-        if (tr.argument_types.length() > 0) { shown = shown + ">"; }
+        mut count: i64 = args.length();
+        while (count > 0 && this.type_resolver != null) {
+            mut before: [TypeRef] = [];
+            for (mut ai: i64 = 0; ai < count - 1; ai++) { before.push(args[ai]); }
+            const filled: [TypeRef] = this.type_resolver.trait_arguments_with_defaults(tr.definition(), before, subject);
+            if (filled.length() < count || !filled[count - 1].equals(args[count - 1])) { break; }
+            count = count - 1;
+        }
+        for (mut ai: i64 = 0; ai < count; ai++) {
+            shown = shown + (if (ai == 0) { "<" } else { ", " }) + this.arena.format_display(this.arena.lookup(args[ai]));
+        }
+        if (count > 0) { shown = shown + ">"; }
         return shown;
     }
 
@@ -524,7 +554,8 @@ type struct TraitChecker {
                 if (!this.thread_safe_structurally(subject)) { return tr; }
                 continue;
             }
-            if (object || tr.argument_types.length() == 0) {
+            if (object || tr.argument_types.length() == 0
+                    || this.slice_answers_at(subject, tr, subst)) {
                 if (!this.type_implements_trait(subject, tr.definition(), depth)) { return tr; }
                 continue;
             }
