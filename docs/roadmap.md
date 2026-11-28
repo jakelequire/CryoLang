@@ -671,13 +671,6 @@ are the language as it is, and the others are built.
   v1.0, as part of option C: a literal whose type nothing declares is a
   `Str`, so `"a,b".contains(",")` finds `Str`'s methods with no change to
   member lookup.
-- **A lookup by a bare literal.**  A map is asked with any form its key
-  borrows as (`Borrow<Q>`), so a `HashMap<String, V>` takes `&key` or a
-  `Str`.  For v1.0 a literal is written `map.get(Str::new("ada"))` or passed
-  as a typed `Str`: a bare `"ada"` is a `string`, which a `String` does not
-  borrow as, and is refused (`E0306`).  After v1.0, as part of option C: a
-  literal whose type nothing declares is a `Str`, so `map.get("ada")` finds
-  `String`'s `Borrow<Str>` with no change to the lookup.
 - **Two values together.**  `Pair` (`std::core::pair`) is the one
   convention for a public two-value result, in `core` so `core`'s own
   results name it: `overflowing_*`, `u64::parse_radix_prefix`,
