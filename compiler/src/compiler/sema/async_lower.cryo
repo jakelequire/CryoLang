@@ -43,6 +43,9 @@ import compiler::compilation_context::{ CompilationContext };
 import compiler::sema::{ pattern_resolver };
 import std::core::{ option, mem };
 import std::collections::string::{ String };
+import std::collections::hashmap::{ HashMap };
+import std::core::hash::{ FnvHasher };
+import std::alloc::allocator::{ GlobalAllocator };
 import std::fmt;
 import compiler::types::generic::{
     AssocProjectionType, InstantiatedType
@@ -519,6 +522,16 @@ type struct AsyncLower {
     // declaration. Every other entry into the substitution would drop it while
     // still rebinding the mention, leaving it naming a local never declared.
     subst_can_hoist: boolean;
+    // What each expression the outermost substitution under way reached
+    // became, by the expression's address.  An operator's or an index's
+    // desugar holds its node's operands themselves, so one expression is
+    // reached through two parents; the second reach takes the first's answer,
+    // which keeps one node in both, and substituting it twice would double
+    // the walk at every level of a nest of desugared nodes.
+    subst_made: HashMap<u64, mut void*, GlobalAllocator, FnvHasher>;
+    // How many substitutions are under way; the outermost one's end forgets
+    // `subst_made`.
+    subst_depth: i64;
 
     static null() -> AsyncLower {
         return AsyncLower { arena: null, intern: null, ctx: null, resolver: null,
@@ -540,7 +553,9 @@ type struct AsyncLower {
                             subst_hoist_name: SymbolStr::empty(),
                             subst_hoist_sym: SymbolID::invalid(),
                             subst_hoist_stmt: null, subst_hoist_seq: 0,
-                            subst_cond_depth: 0, subst_can_hoist: false };
+                            subst_cond_depth: 0, subst_can_hoist: false,
+                            subst_made: HashMap::<u64, mut void*, GlobalAllocator, FnvHasher>::new(),
+                            subst_depth: 0 };
     }
 
     /// True when a future of type `from` holds — directly or through the futures
@@ -1876,10 +1891,37 @@ type struct AsyncLower {
     /// an address-of, an operand). The positions mirror `mark_last_use_expr`,
     /// which answers the same question for the eligibility walk — the two must
     /// agree, or a mention counted as a give-away there is aliased here.
+    ///
+    /// An expression reached a second time in one substitution, through the
+    /// second parent a desugar gives its node's operands, is what its first
+    /// reach made of it.
     subst_name_expr(mut &this, e: mut ExpressionNode*, key: SymbolID, field: SymbolStr,
                     struct_ref: TypeRef, ty: TypeRef, span: SourceSpan,
                     by_value: boolean) -> mut ExpressionNode* {
         if (e == null) { return null; }
+        const reached: u64 = e as u64;
+        match (this.subst_made.get(&reached)) {
+            Option::Some(made) => { return made as mut ExpressionNode*; }
+            Option::None => {}
+        }
+        this.subst_depth += 1;
+        const made: mut ExpressionNode* = this.subst_name_shape(e, key, field, struct_ref, ty, span, by_value);
+        this.subst_depth -= 1;
+        if (this.subst_depth == 0) {
+            this.subst_made.clear();
+        } else {
+            this.subst_made.insert(reached, made as mut void*);
+        }
+        return made;
+    }
+
+    /// `e` with every mention of the binding `key` substituted, by its kind.
+    /// A node with a desugar is substituted through the desugar first, which
+    /// is what code generation emits and which holds the node's operands
+    /// themselves; the operands then take what they became there.
+    subst_name_shape(mut &this, e: mut ExpressionNode*, key: SymbolID, field: SymbolStr,
+                     struct_ref: TypeRef, ty: TypeRef, span: SourceSpan,
+                     by_value: boolean) -> mut ExpressionNode* {
         const sub_id: IdentifierExpr* = ExpressionNode::identifier_of(e);
         if (sub_id != null) {
             if (this.names_binding(e, key)) {
@@ -1943,15 +1985,15 @@ type struct AsyncLower {
                 b.left  = this.subst_name_expr(b.left, key, field, struct_ref, ty, span, false);
                 return e;
             }
+            b.desugared_call = this.subst_name_expr(b.desugared_call, key, field, struct_ref, ty, span, false);
             b.left  = this.subst_name_expr(b.left, key, field, struct_ref, ty, span, false);
             b.right = this.subst_name_expr(b.right, key, field, struct_ref, ty, span, false);
-            b.desugared_call = this.subst_name_expr(b.desugared_call, key, field, struct_ref, ty, span, false);
             return e;
         }
         mut subst_un: mut UnaryExpr* = ExpressionNode::unary_of(e);
         if (subst_un != null) {
-            subst_un.operand = this.subst_name_expr(subst_un.operand, key, field, struct_ref, ty, span, false);
             subst_un.desugared_call = this.subst_name_expr(subst_un.desugared_call, key, field, struct_ref, ty, span, false);
+            subst_un.operand = this.subst_name_expr(subst_un.operand, key, field, struct_ref, ty, span, false);
             return e;
         }
         if (ExpressionNode::call_of(e) != null) {
@@ -1999,12 +2041,9 @@ type struct AsyncLower {
         }
         mut subst_aa: mut ArrayAccessExpr* = ExpressionNode::array_access_of(e);
         if (subst_aa != null) {
+            subst_aa.desugared_call = this.subst_name_expr(subst_aa.desugared_call, key, field, struct_ref, ty, span, false);
             subst_aa.array = this.subst_name_expr(subst_aa.array, key, field, struct_ref, ty, span, false);
             subst_aa.index = this.subst_name_expr(subst_aa.index, key, field, struct_ref, ty, span, false);
-            // An operator's desugar shares the nodes it was built over, and a
-            // replaced node is replaced in one parent only; codegen emits the
-            // desugar, so it is substituted too.
-            subst_aa.desugared_call = this.subst_name_expr(subst_aa.desugared_call, key, field, struct_ref, ty, span, false);
             return e;
         }
         mut subst_tern: mut TernaryExpr* = ExpressionNode::ternary_of(e);
@@ -6933,17 +6972,26 @@ type struct AsyncLower {
             if (f.is_valid()) { rn_id.name = f; }
             return;
         }
+        // A desugar holds its node's operands themselves, so a node with one
+        // is renamed through it alone: renaming the operands beside it would
+        // reach every level of a nest of desugared nodes twice.
         const b: BinaryExpr* = ExpressionNode::binary_of(e);
         if (b != null) {
-            this.rn_expr(map, b.left);
-            this.rn_expr(map, b.right);
-            this.rn_expr(map, b.desugared_call);
+            if (b.desugared_call != null) {
+                this.rn_expr(map, b.desugared_call);
+            } else {
+                this.rn_expr(map, b.left);
+                this.rn_expr(map, b.right);
+            }
             return;
         }
         const rn_un: UnaryExpr* = ExpressionNode::unary_of(e);
         if (rn_un != null) {
-            this.rn_expr(map, rn_un.operand);
-            this.rn_expr(map, rn_un.desugared_call);
+            if (rn_un.desugared_call != null) {
+                this.rn_expr(map, rn_un.desugared_call);
+            } else {
+                this.rn_expr(map, rn_un.operand);
+            }
             return;
         }
         const rn_tern: TernaryExpr* = ExpressionNode::ternary_of(e);
@@ -7001,9 +7049,12 @@ type struct AsyncLower {
         }
         const rn_aa: ArrayAccessExpr* = ExpressionNode::array_access_of(e);
         if (rn_aa != null) {
-            this.rn_expr(map, rn_aa.array);
-            this.rn_expr(map, rn_aa.index);
-            this.rn_expr(map, rn_aa.desugared_call);
+            if (rn_aa.desugared_call != null) {
+                this.rn_expr(map, rn_aa.desugared_call);
+            } else {
+                this.rn_expr(map, rn_aa.array);
+                this.rn_expr(map, rn_aa.index);
+            }
             return;
         }
         if (ExpressionNode::member_access_of(e) != null) {
@@ -7255,17 +7306,25 @@ type struct AsyncLower {
             if (found && s.is_valid()) { id.rebind_local(s); }
             return;
         }
+        // A desugar holds its node's operands themselves, so a node with one
+        // is rebound through it alone, as `rn_expr` renames it.
         const b: BinaryExpr* = ExpressionNode::binary_of(e);
         if (b != null) {
-            this.rb_expr(ctx, b.left);
-            this.rb_expr(ctx, b.right);
-            this.rb_expr(ctx, b.desugared_call);
+            if (b.desugared_call != null) {
+                this.rb_expr(ctx, b.desugared_call);
+            } else {
+                this.rb_expr(ctx, b.left);
+                this.rb_expr(ctx, b.right);
+            }
             return;
         }
         const rb_un: UnaryExpr* = ExpressionNode::unary_of(e);
         if (rb_un != null) {
-            this.rb_expr(ctx, rb_un.operand);
-            this.rb_expr(ctx, rb_un.desugared_call);
+            if (rb_un.desugared_call != null) {
+                this.rb_expr(ctx, rb_un.desugared_call);
+            } else {
+                this.rb_expr(ctx, rb_un.operand);
+            }
             return;
         }
         const rb_tern: TernaryExpr* = ExpressionNode::ternary_of(e);
@@ -7323,9 +7382,12 @@ type struct AsyncLower {
         }
         const rb_aa: ArrayAccessExpr* = ExpressionNode::array_access_of(e);
         if (rb_aa != null) {
-            this.rb_expr(ctx, rb_aa.array);
-            this.rb_expr(ctx, rb_aa.index);
-            this.rb_expr(ctx, rb_aa.desugared_call);
+            if (rb_aa.desugared_call != null) {
+                this.rb_expr(ctx, rb_aa.desugared_call);
+            } else {
+                this.rb_expr(ctx, rb_aa.array);
+                this.rb_expr(ctx, rb_aa.index);
+            }
             return;
         }
         if (ExpressionNode::member_access_of(e) != null) {

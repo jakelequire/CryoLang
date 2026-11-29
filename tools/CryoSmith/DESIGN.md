@@ -709,8 +709,8 @@ and is lifted, with a new generator version, when the fix lands.
   generator version, when the compiler releases them at the statement's
   end.
 - A dynamic array's element read nested in the indices of more than seven
-  others, `v1[(v1[(v1[ .. ] % 8)] % 8)]` (bug 0434,
-  `.bug-report/0434-nested-dynamic-array-index-exponential-compile-cost.md`):
+  others, `v1[(v1[(v1[ .. ] % 8)] % 8)]` (bug 0435,
+  `.bug-report/0435-nested-dynamic-array-index-exponential-compile-cost.md`):
   the compiler's time grows exponentially with the nesting, and in a
   generic body its memory too, past 46 GB on swarm seed 4. An element read
   is a leaf, so its index, generated at the same depth, may hold another
