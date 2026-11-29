@@ -197,7 +197,7 @@ EXT_VSIX      := $(EXT_DIR)/cryo-analyzer.vsix
 .DEFAULT_GOAL := help
 .PHONY: help cryo cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check check-fast lsp-check cross-check vendor-check deps-flow api-index api-index-check doc-coverage-check doc-coverage-update examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
         pin-impl pin-linux-impl pin-windows-impl _pin-windows-do verify-pin verify-pin-clean incremental-check \
-        install uninstall clean lsp install-lsp cryogate cryosmith cryosmith-selftest smith-corpus-pin release release-linux release-windows install-check
+        install uninstall clean lsp install-lsp cryogate cryosmith cryosmith-selftest smith-corpus-pin smith-coverage release release-linux release-windows install-check
 
 # The help text is printed by make itself (`$(info)`), not by a shell, so it
 # reads the same under cmd and sh.  A target added to this Makefile is added
@@ -265,6 +265,12 @@ Tests and gates
                          to 24 built at -O0 and -O2 by the compiler under
                          test, each one's hash written beside it.  Writes in
                          .verify/smith-corpus.
+  make smith-coverage    How much of CryoSmith's programs runs: seeds 1 to
+                         12 generated with a probe in every block, built at
+                         -O0 by the compiler under test and run; the blocks,
+                         inner blocks and functions entered (`cryogate
+                         smith-coverage`; ARGS adds its options, `-- <generation
+                         options>` last).  Writes in .verify/smith-coverage.
   make verify-selftest   cryogate's checks (verify's, selfhost's and
                          verify-pin's among them), driven through
                          fixtures they must accept and refuse.
@@ -685,6 +691,14 @@ cryosmith-selftest: $(CRYOSMITH) $(CRYOGATE)
 # run again and kept only where it still meets its bug.
 smith-corpus-pin: cryo $(CRYOGATE) $(CRYOSMITH)
 	@$(CRYOGATE_HEAVY) $(CRYOGATE_COMMAND) corpus-check --cryo "$(STAGE2_FILE)" --stdlib "$(ROOT)/stdlib" --work .verify/smith-corpus --pin tests/smith-corpus --first-seed 1 --count 24 --interpret
+
+# How much of CryoSmith's programs runs: every statement-level block of
+# seeds 1 to 12 sets a probe when entered, each program built at -O0 by the
+# compiler under test and run, the counts summed.  `cryogate
+# smith-coverage`; ARGS adds options (`--floor P`, `--count K`, `--
+# --swarm`).
+smith-coverage: cryo $(CRYOGATE) $(CRYOSMITH)
+	@$(CRYOGATE_HEAVY) $(CRYOGATE_COMMAND) smith-coverage --cryo "$(STAGE2_FILE)" --stdlib "$(ROOT)/stdlib" --work .verify/smith-coverage --first-seed 1 --count 12 $(ARGS)
 
 # ---- CryoAnalyzer VS Code extension -----------------------------------
 # Builds and installs the server from the current tree (`lsp`), runs its

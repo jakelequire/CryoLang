@@ -1,0 +1,106 @@
+///! smith-coverage's decisions: the line a probed CryoSmith program writes
+///! on its error stream (`cryosmith ... --probe-blocks`), read back, and the
+///! totals of a run of them.  Pure over the text handed in.
+///!
+///! A probe opens every statement-level block - a function's body, an `if`
+///! or `else` block, a loop's body, a `match` statement's arm - so a body
+///! is a block too; an inner block is any other.  An inner block entered is
+///! code that ran beyond a call, which is what the hash can observe.
+
+namespace cryogate::smith::coverage;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::convert::{ TryFrom };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+
+import cryogate::core::text::{ Text };
+
+/// What one probed program reported: the blocks it entered of those it
+/// has, and the functions.
+public type struct CoverageLine {
+    public blocks_entered: i64;
+    public blocks: i64;
+    public functions_entered: i64;
+    public functions: i64;
+
+    /// The line `errors`, a probed program's error stream, holds:
+    /// `cryosmith-coverage <blocks entered> <blocks> <functions entered>
+    /// <functions>`, exactly once, each count no greater than its whole
+    /// and the functions no more than the blocks; why it does not.
+    public static parse(errors: Str) -> Result<CoverageLine, String> {
+        mut found: Option<CoverageLine> = Option::None;
+        for (line in Text::lines(errors).iterate_references()) {
+            const words: Option<Str> = line.as_str().trim().strip_prefix("cryosmith-coverage ");
+            if (words.is_none()) { continue; }
+            if (found.is_some()) { return Result::Err(String::from_str(Str::new("the program wrote two coverage lines"))); }
+            mut counts: Array<i64> = Array::<i64>::new();
+            for (word in words.unwrap().split(" ")) {
+                match (i64::try_from(word)) {
+                    Result::Ok(value) => { counts.push(value); }
+                    Result::Err(_)    => { return Result::Err(f"`{line.as_str()}` is not a coverage line"); }
+                }
+            }
+            if (counts.length() != 4 || counts[0] < 0 || counts[0] > counts[1] || counts[2] < 0 || counts[2] > counts[3] || counts[3] > counts[1]) {
+                return Result::Err(f"`{line.as_str()}` is not a coverage line");
+            }
+            found = Option::Some(CoverageLine { blocks_entered: counts[0], blocks: counts[1], functions_entered: counts[2], functions: counts[3] });
+        }
+        return match (found) {
+            Option::Some(line) => { Result::Ok(line) }
+            Option::None       => { Result::Err(String::from_str(Str::new("the program wrote no coverage line: was it generated with --probe-blocks?"))) }
+        };
+    }
+
+    /// The blocks that are no function's body.
+    public inner(&this) -> i64 { return this.blocks - this.functions; }
+
+    /// The inner blocks entered.
+    public inner_entered(&this) -> i64 { return this.blocks_entered - this.functions_entered; }
+}
+
+/// The coverage of a run of probed programs, summed.
+public type struct CoverageTotal {
+    public programs: i64;
+    public total: CoverageLine;
+
+    /// No programs yet.
+    public static new() -> CoverageTotal {
+        return CoverageTotal { programs: 0, total: CoverageLine { blocks_entered: 0, blocks: 0, functions_entered: 0, functions: 0 } };
+    }
+
+    /// Count one program's line.
+    public add(mut &this, line: &CoverageLine) -> void {
+        this.programs = this.programs + 1;
+        this.total.blocks_entered = this.total.blocks_entered + line.blocks_entered;
+        this.total.blocks = this.total.blocks + line.blocks;
+        this.total.functions_entered = this.total.functions_entered + line.functions_entered;
+        this.total.functions = this.total.functions + line.functions;
+    }
+
+    /// The share of inner blocks entered, in tenths of a percent, rounded
+    /// down; 0 of none.
+    public inner_tenths(&this) -> i64 { return CoverageTotal::tenths(this.total.inner_entered(), this.total.inner()); }
+
+    /// Whether the inner blocks entered are at least `floor` percent.
+    public meets(&this, floor: i64) -> boolean { return this.inner_tenths() >= floor * 10; }
+
+    /// `blocks A of B (P%), inner blocks C of D (Q%), functions E of F (R%)`.
+    public summary(&this) -> String {
+        const line: CoverageLine = this.total;
+        return f"blocks entered {line.blocks_entered} of {line.blocks} ({CoverageTotal::percent(line.blocks_entered, line.blocks).as_str()}), inner blocks {line.inner_entered()} of {line.inner()} ({CoverageTotal::percent(line.inner_entered(), line.inner()).as_str()}), functions {line.functions_entered} of {line.functions} ({CoverageTotal::percent(line.functions_entered, line.functions).as_str()})";
+    }
+
+    /// `part` of `whole` as a percentage with one decimal.
+    public static percent(part: i64, whole: i64) -> String {
+        const tenths: i64 = CoverageTotal::tenths(part, whole);
+        return f"{tenths / 10}.{tenths % 10}%";
+    }
+
+    private static tenths(part: i64, whole: i64) -> i64 {
+        if (whole == 0) { return 0; }
+        return part * 1000 / whole;
+    }
+}

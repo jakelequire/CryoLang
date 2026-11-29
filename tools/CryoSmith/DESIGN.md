@@ -987,6 +987,7 @@ feature list generate without raising the generator version.
 ```
 cryosmith generate --seed N [options] [--out FILE]
 cryosmith batch --first-seed N --count K --out-dir DIR [options]
+cryosmith measure --first-seed N --count K [options]
 cryosmith features
 cryosmith version
 cryosmith selftest
@@ -994,8 +995,8 @@ cryosmith selftest
 
 Generation options: `--features LIST` (default `default`), `--functions N`
 (helper functions; default chosen from the seed, 2 to 6), `--size N` (the
-statement budget of one function, default 24), `--no-header`, and
-`--plant NAME` (section 7).
+statement budget of one function, default 24), `--no-header`,
+`--plant NAME` (section 7) and `--probe-blocks` (below).
 
 - `generate` writes one program to `--out`, or to standard output without
   one.
@@ -1012,9 +1013,29 @@ statement budget of one function, default 24), `--no-header`, and
   // cryosmith 5 seed 42 features booleans,wrapping,... functions 4 size 24
   ```
 
-  Generating again from the header's fields reproduces the file.
+  Generating again from the header's fields reproduces the file. A
+  generation switch given is a word of its own after the size
+  (`size 24 probe-blocks`).
 - **The output contract:** the program prints exactly one line,
   `cryosmith-hash <decimal u64>`, and exits 0.
+- **`--probe-blocks`** opens every statement-level block - a function's
+  or `drop`'s body, an `if` or `else` block, a loop's body, a `match`
+  statement's arm, a `for` over elements - with `entered<N> = true;`, a
+  global flag of its own declared after the prelude, and `main` writes
+  `cryosmith-coverage <blocks entered> <blocks> <functions entered>
+  <functions>` on the error stream after its hash line. Nothing reads a
+  flag before that line, so the output is the unprobed program's and the
+  output contract holds; `cryogate smith-coverage` builds probed programs
+  and sums the line. A closure's body and a `match` expression's arm are
+  values on one line, not blocks, and are not probed.
+- **`measure`** generates `K` seeds' programs and reports how varied they
+  are, read from each program's model: the constructs it uses (every
+  expression kind, every statement kind with a loop counted by its shape,
+  and the items declared, 78 in all), the median, 5th percentile and
+  minimum over every pair of the cosine similarity of their construct
+  counts and of their statement kinds alone, how many `match` subjects are
+  a variant written in place, and the line counts. It counts the model,
+  not the text, so its figures are not a text search's.
 
 ## 6. Reduction-friendliness
 
@@ -1161,6 +1182,15 @@ statement budget of one function, default 24), `--no-header`, and
   likewise for a reference parameter, read from the model (a `&` of a
   variable or a temporary whose type is a reference), since a map's
   lookup spells `.get(&v1)` too.
+- **The probe audit** reads 40 programs printed with `--probe-blocks`:
+  the probes set are numbered in the order printed, each set once and
+  declared once, as many as the statement-level blocks the model holds -
+  counted from the model, apart from the printer - and the report counts
+  that many; with every probe line taken out the text is the unprobed
+  program's.
+- **The construct audit** reads the same 40 models: a program's construct
+  counts hold each of its expression and statement nodes once, its mix is
+  its own exactly, and the next seed's is not.
 - **Enum implementation coverage**: of the same 40 programs' models, some
   call a trait method on an enum value, some instantiate a trait-bounded
   function at an enum, and some borrow an enum variable for a trait
@@ -1182,6 +1212,7 @@ layers, lowest first:
 | `guarantees/` | each rule of section 3 stated once: `ArithmeticGuard`'s masks (3.1), `CostBudget` and the loop limits (3.3), `Observation`'s hash and output line (3.4), `Overloading`'s distinct signatures, `Exhaustiveness`'s arms and `Capture`'s captured values (3.2) |
 | `generate/` | `Generator`: the struct and its entry point in `generator.cryo`, and one file per stage's forms - `functions`, `control_flow`, `scalars`, `observations`, `structs`, `constants`, `generics`, `generic_structures`, `inference`, `generic_methods`, `overloads`, `enums`, `closures`, `function_values`, `traits`, `moves`, `references`, `drops`, `holders`, `arrays`, `texts`, `dynamic_arrays`, `maps` |
 | `emit/` | `Printer`: the header, the prelude, items, statements and expressions as text |
+| `measure/` | `Constructs`, a program's construct counts and the similarity of two programs' counts; `Survey`, a seed range measured together (`cryosmith measure`) |
 | `selftest/` | `SelfTest` and the static audit (section 7) |
 | `cli/` | `Cli`: the commands, the usage text, the exit codes |
 
@@ -1194,9 +1225,9 @@ layers, lowest first:
   `configuration` imports `random`; `typing` imports `model`, `random` and
   `configuration`; `guarantees` imports `model` alone; `generate` imports
   the five layers above it; `emit` imports `model`, `configuration` and
-  `guarantees`, and never reads a random stream; `selftest` imports
-  `generate`, `emit` and what those export; `cli` imports any layer,
-  and no layer imports `cli`.
+  `guarantees`, and never reads a random stream; `measure` imports
+  `model` alone; `selftest` imports `generate`, `emit`, `measure` and
+  what those export; `cli` imports any layer, and no layer imports `cli`.
 - Another layer is imported through its aggregator
   (`import cryosmith::model::{ Program };`), never by one of its files'
   paths, so a layer may move a declaration between its files without its

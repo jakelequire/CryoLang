@@ -1,0 +1,175 @@
+///! `cryogate smith-coverage --cryo <compiler> --work <directory> [--smith
+///! <cryosmith>] [--stdlib <directory>] [--first-seed N] [--count K]
+///! [--jobs N] [--floor P] [-- <generation options>...]`: how much of
+///! CryoSmith's programs runs.
+///!
+///! CryoSmith writes the programs with `--probe-blocks` added to the
+///! generation options, so every statement-level block sets a flag of its
+///! own when entered and the program writes the count on its error stream
+///! after its hash line (`smith/coverage.cryo`).  Each is built at
+///! `--opt-level=0` with the compiler named and run, as corpus-check runs
+///! its programs (`smith/run/programs.cryo`).  A program counts when its
+///! build succeeds, its run exits 0 printing one hash line, and its error
+///! stream holds one coverage line; any other ending fails the check, since
+///! a probe must not change what a program does.  The report gives each
+///! seed's counts in seed order, then the totals: the blocks entered, the
+///! inner blocks (every block but a function's body) entered, and the
+///! functions entered.  With `--floor P` the check fails when fewer than P
+///! percent of the inner blocks were entered.
+
+namespace cryogate::gates::smith_coverage;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::convert::{ TryFrom };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::fmt;
+import std::fs::directory::{ Directory };
+import std::fs::path::{ Path, PathBuf };
+
+import cryogate::core::host::{ Host };
+import cryogate::core::log::{ RunLogs };
+import cryogate::core::options::{ Options, Parsed };
+import cryogate::smith::corpus::{ CorpusLayout };
+import cryogate::smith::coverage::{ CoverageLine, CoverageTotal };
+import cryogate::smith::difference::{ Configuration };
+import cryogate::smith::run::programs::{ Attempt, SmithRun, Stage };
+
+/// `cryogate smith-coverage`.
+public type struct SmithCoverage {
+    /// Run `cryogate smith-coverage` with `arguments` from index `first`;
+    /// 0 when every program ran and the floor held, 1 when not, 2 on a
+    /// usage error.
+    public static run(repository: Path, logs: &RunLogs, arguments: &Array<String>, first: i64) -> i32 {
+        mut options: Options = Options::new(Str::new("cryogate smith-coverage --cryo <compiler> --work <directory> [--smith <cryosmith>] [--stdlib <directory>] [--first-seed N] [--count K] [--jobs N] [--floor P] [-- <generation options>...]"));
+        options.valued(Str::new("--cryo"));
+        options.valued(Str::new("--work"));
+        options.valued(Str::new("--smith"));
+        options.valued(Str::new("--stdlib"));
+        options.valued(Str::new("--first-seed"));
+        options.valued(Str::new("--count"));
+        options.valued(Str::new("--jobs"));
+        options.valued(Str::new("--floor"));
+        const parsed: Parsed = match (options.parse(arguments, first)) {
+            Result::Ok(parsed)  => { parsed }
+            Result::Err(reason) => { fmt::eprintln(f"cryogate smith-coverage: {reason.as_str()}"); return 2; }
+        };
+        const compiler: Option<Str> = parsed.value(Str::new("--cryo"));
+        const work: Option<Str> = parsed.value(Str::new("--work"));
+        if (compiler.is_none() || work.is_none() || !parsed.positionals().is_empty()) {
+            fmt::eprintln(f"cryogate smith-coverage: usage: {options.usage()}");
+            return 2;
+        }
+        const first_seed: i64 = match (SmithCoverage::number(&parsed, Str::new("--first-seed"), 1, 0)) {
+            Option::Some(value) => { value }
+            Option::None        => { return 2; }
+        };
+        const count: i64 = match (SmithCoverage::number(&parsed, Str::new("--count"), 12, 1)) {
+            Option::Some(value) => { value }
+            Option::None        => { return 2; }
+        };
+        // 0 leaves the scheduler's own count.
+        const jobs: i64 = match (SmithCoverage::number(&parsed, Str::new("--jobs"), 0, 1)) {
+            Option::Some(value) => { value }
+            Option::None        => { return 2; }
+        };
+        const floor: i64 = match (SmithCoverage::number(&parsed, Str::new("--floor"), 0, 0)) {
+            Option::Some(value) => { value }
+            Option::None        => { return 2; }
+        };
+        if (floor > 100) { fmt::eprintln("cryogate smith-coverage: --floor takes a percentage, 0 to 100"); return 2; }
+        mut generation: Array<String> = parsed.rest().clone();
+        generation.push(String::from_str(Str::new("--probe-blocks")));
+        const default_smith: PathBuf = repository.join(Str::new("tools/CryoSmith/build"));
+        const smith: String = match (parsed.value(Str::new("--smith"))) {
+            Option::Some(path) => { Host::absolute(path) }
+            Option::None       => { Host::executable_name(default_smith.as_path().join(Str::new("cryosmith")).as_path().as_str()) }
+        };
+        const work_path: PathBuf = PathBuf::from(Host::absolute(work.unwrap()).as_str());
+        match (Directory::create_all(work_path.as_path())) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { fmt::eprintln(f"cryogate smith-coverage: cannot create {work_path.as_path().as_str()}: {error.describe()}"); return 1; }
+        }
+        const tree: String = Host::absolute(compiler.unwrap());
+        mut configurations: Array<Configuration> = Array::<Configuration>::new();
+        configurations.push(Configuration::compiled(Str::new("tree"), Str::new(""), tree.as_str(), Str::new("0")));
+        const programs: SmithRun = SmithRun {
+            configurations: configurations,
+            layout:         CorpusLayout::new(work_path.as_path()),
+            work:           work_path,
+            // Every build runs in its own directory, so a relative path
+            // would name a different place in each.
+            stdlib:         match (parsed.value(Str::new("--stdlib"))) {
+                Option::Some(stdlib) => { Option::Some(Host::absolute(stdlib)) }
+                Option::None         => { Option::None }
+            },
+            build_limit:    Option::None,
+            run_limit:      Option::None,
+            jobs:           jobs,
+            log_prefix:     String::from_str(Str::new("coverage")),
+        };
+        const seeds: u64 = first_seed as u64;
+        match (programs.write_programs(smith.as_str(), seeds, count as u64, &generation, logs)) {
+            Result::Ok(_)       => { }
+            Result::Err(reason) => { fmt::println(f"smith-coverage: FAIL ({reason.as_str()})"); return 1; }
+        }
+        const attempts: Array<Array<Attempt>> = programs.attempts(seeds, count as u64, logs);
+        mut total: CoverageTotal = CoverageTotal::new();
+        mut failed: i64 = 0;
+        mut offset: i64 = 0;
+        while (offset < count) {
+            const seed: u64 = seeds.wrapping_add(offset as u64);
+            const attempt: &Attempt = &attempts[offset][0];
+            if (attempt.stage.rank() != Stage::Printed.rank()) {
+                fmt::println(f"FAIL  seed {seed}: {attempt.reason.as_str()}");
+                failed = failed + 1;
+                offset = offset + 1;
+                continue;
+            }
+            match (CoverageLine::parse(programs.run_errors(seed, &programs.configurations[0], logs).as_str())) {
+                Result::Ok(line) => {
+                    fmt::println(f"ok    seed {seed} blocks {line.blocks_entered} of {line.blocks}, inner {line.inner_entered()} of {line.inner()}, functions {line.functions_entered} of {line.functions}");
+                    total.add(&line);
+                    match (programs.remove_executables(seed)) {
+                        Result::Ok(_)       => { }
+                        Result::Err(reason) => { fmt::println(f"FAIL  seed {seed}: {reason.as_str()}"); failed = failed + 1; }
+                    }
+                }
+                Result::Err(reason) => {
+                    fmt::println(f"FAIL  seed {seed}: {reason.as_str()}");
+                    failed = failed + 1;
+                }
+            }
+            offset = offset + 1;
+        }
+        if (failed > 0) {
+            fmt::println(f"smith-coverage: FAIL ({failed} of {count} programs did not run to their coverage line; {total.summary().as_str()} over the rest)");
+            return 1;
+        }
+        if (!total.meets(floor)) {
+            fmt::println(f"smith-coverage: FAIL ({total.summary().as_str()}, below the floor of {floor}% of the inner blocks)");
+            return 1;
+        }
+        fmt::println(f"smith-coverage: OK ({count} programs, {total.summary().as_str()})");
+        return 0;
+    }
+
+    /// The value of option `name`, `default` when not given; none, with the
+    /// reason printed, when it is not a number of at least `least`.
+    private static number(parsed: &Parsed, name: Str, default: i64, least: i64) -> Option<i64> {
+        const text: Str = match (parsed.value(name)) {
+            Option::Some(text) => { text }
+            Option::None       => { return Option::Some(default); }
+        };
+        match (i64::try_from(text)) {
+            Result::Ok(value) => {
+                if (value >= least) { return Option::Some(value); }
+            }
+            Result::Err(_) => { }
+        }
+        fmt::eprintln(f"cryogate smith-coverage: {name} takes a number of at least {least}, not `{text}`");
+        return Option::None;
+    }
+}
