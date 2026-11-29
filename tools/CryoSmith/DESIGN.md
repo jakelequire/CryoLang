@@ -835,7 +835,8 @@ both, because no plain `+`, `-`, `*` or negation can overflow:
 ### 3.3 Terminates, within a budget
 
 - **Bounded loops.** Every loop counts a counter from 0 to a literal trip
-  count (at most 6) and the body never assigns the counter:
+  count (1 to 6: a loop that never runs is code the hash cannot see) and
+  the body never assigns the counter:
   `for (mut n0: u16 = 0; n0 < 4; n0 = n0 + 1)`, `while (n1 < 3) { n1 = n1 + 1; ... }`
   (the increment comes first, so a `continue` cannot skip it) and
   `for (n2 in 0..5)`. Loops nest at most three deep.
@@ -883,9 +884,14 @@ both, because no plain `+`, `-`, `*` or negation can overflow:
 - Each block ends by observing every name it declared, a function body ends
   by observing its parameters (and a method's, its receiver), a closure's
   body by observing what it captures before its value, and `main` ends
-  by observing one call of each helper the cost model allows, so every value
-  a program computes reaches the hash. A nested block spends at most half the
-  statements left, so no function is one untaken branch.
+  by observing three to six calls of each helper, each with arguments of
+  its own, as many as the cost model allows, so every value a program
+  computes reaches the hash and a helper's branches, loops and matches see
+  several values. A nested block spends at most half the statements left,
+  so no function is one untaken branch. A `match` subject reads a variable
+  holding an enum four times in five where one is in scope, since a
+  variant written in place runs one arm. The execution audit (section 7)
+  holds the calls and the trips to this.
 - **No expression both writes a struct and reads it.** A method taking
   `mut &this` returns `void` and is called only as a statement of its own,
   so the order in which an expression's operands are evaluated never
@@ -1232,6 +1238,10 @@ statement budget of one function, default 24), `--no-header`,
   same features, size and helper count give another text for at least 30
   of the 40, which only the swarm's weights can make; each draw is in
   range; and the 40 draw at least 35 feature lists and 5 sizes.
+- **The execution audit** reads 40 programs' models: no loop has zero
+  trips, and each helper `main` observes is observed at least three times
+  in its closing run of calls, unless `main`'s cost budget has no room for
+  another.
 - **The nested-index audit** reads 400 programs' text, seeds 1 to 200
   default and as swarm programs: no dynamic array's element read is
   nested in more than seven others' indices (section 2, "Kept off"),

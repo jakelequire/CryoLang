@@ -20,6 +20,7 @@ import std::collections::array::{ Array };
 
 import cryosmith::configuration::{ Feature, FeatureSet, WeightSite };
 import cryosmith::generate::generator::{ Generator };
+import cryosmith::guarantees::{ MOST_NESTED_READS };
 import cryosmith::model::{ BinaryOperator, ExpressionKind, MOST_ELEMENTS, StatementKind, ValueType, Variable, VariableRole };
 import cryosmith::typing::{ TypeChoice };
 
@@ -77,11 +78,13 @@ implement struct Generator {
     }
 
     /// The parameters and locals in scope whose elements of `wanted` may be
-    /// read here (`indexable`): no dynamic array's inside the index of
+    /// read here (`indexable`): none inside `MOST_NESTED_READS` element
+    /// reads and map lookups, and no dynamic array's inside the index of
     /// `MOST_NESTED_DYNAMIC_INDICES` dynamic arrays' element reads, which
     /// the compiler is exponential in (DESIGN.md, "Kept off").
     internal element_sources(&this, wanted: ValueType) -> Array<i64> {
         mut found: Array<i64> = Array::<i64>::new();
+        if (this.nested_reads >= MOST_NESTED_READS) { return found; }
         for (variable in this.environment.in_scope().iter()) {
             const held: ValueType = this.program.variable_at(variable).value_type;
             if (held.is_dynamic_array() && this.dynamic_indexing >= MOST_NESTED_DYNAMIC_INDICES) { continue; }
@@ -126,9 +129,11 @@ implement struct Generator {
     private in_range(mut &this, variable: i64, depth: i64) -> i64 {
         const held: ValueType = this.program.variable_at(variable).value_type;
         const dynamic: i64 = if (held.is_dynamic_array()) { 1 } else { 0 };
+        this.nested_reads = this.nested_reads + 1;
         this.dynamic_indexing = this.dynamic_indexing + dynamic;
         const operand: i64 = this.expression(ValueType::U64, depth, true);
         this.dynamic_indexing = this.dynamic_indexing - dynamic;
+        this.nested_reads = this.nested_reads - 1;
         const known: i64 = if (held.is_dynamic_array()) { this.environment.fewest_elements(variable) } else { held.array_length() };
         const length: i64 = if (held.is_slice()) {
             this.node(ExpressionKind::Cast(this.node(ExpressionKind::Length(variable), ValueType::I64)), ValueType::U64)
@@ -176,12 +181,17 @@ implement struct Generator {
     /// an array local of its element not lent exclusively, or a dynamic
     /// array local holding one, borrowed, or a slice parameter of it,
     /// passed on.  A slice is indexed below its length, so none given is
-    /// empty.
+    /// empty.  In a reference the function returns, which borrows nothing
+    /// of the function's, only a slice parameter.
     private slice_sources(&this, wanted: ValueType) -> Array<i64> {
         mut found: Array<i64> = Array::<i64>::new();
         for (variable in this.element_sources(wanted.element()).iter()) {
             const held: ValueType = this.program.variable_at(variable).value_type;
-            if (held.is_slice() || !this.environment.is_lent_exclusively(variable)) { found.push(variable); }
+            if (held.is_slice()) {
+                found.push(variable);
+            } else if (!this.returning_reference && !this.environment.is_lent_exclusively(variable)) {
+                found.push(variable);
+            }
         }
         return found;
     }
