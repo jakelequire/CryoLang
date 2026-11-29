@@ -1,18 +1,18 @@
 ///! SocketAddress: (IP, port).
 ///!
-///! Used everywhere a listener binds or a client connects. `parse_v4`
-///! accepts `a.b.c.d:port`. The bracketed `[v6]:port` form has no
-///! parser here: read the address with `IpV6Address::parse` and pair it
-///! with the port through `new`.
+///! Used everywhere a listener binds or a client connects. `parse` reads
+///! the text `Display` writes, `a.b.c.d:port` or `[v6]:port`, and says why
+///! any other text is refused.
 
 namespace std::net::address::socket_address;
 
 import std::core::option::{ Option };
 import std::core::result::{ Result };
 import std::core::convert;
+import std::core::convert::{ ConversionError };
 import std::collections::str::{ Str };
 import std::net::address::ip::{ IpAddress, IpV4Address, IpV6Address };
-import std::fmt::display::{ Display, Formatter };
+import std::fmt::display::{ Debug, Display, Formatter };
 import std::fmt::error::{ FormatError };
 
 /// An IP address and a port: the endpoint a socket binds or connects to.
@@ -23,9 +23,9 @@ import std::fmt::error::{ FormatError };
 /// import std::net::address::ip::{ IpAddress, IpV6Address };
 /// import std::net::address::socket_address::{ SocketAddress };
 ///
-/// const v4: SocketAddress = SocketAddress::parse_v4(Str::new("127.0.0.1:8080")).unwrap();
+/// const v4: SocketAddress = SocketAddress::parse("127.0.0.1:8080").unwrap();
 /// const v6: SocketAddress = SocketAddress::new(IpAddress::V6(IpV6Address::localhost()), 8080);
-/// // v4.port == 8080; v6 prints as `[::1]:8080`
+/// // v4.port == 8080; v6 prints as `[::1]:8080`, which `parse` reads back
 /// ```
 public type struct SocketAddress {
     public ip: IpAddress;
@@ -68,42 +68,52 @@ public type struct SocketAddress {
         };
     }
 
-    /// Parse `a.b.c.d:port`. Returns `None` if the address or port
-    /// is malformed or the port is out of range (u16).
-    public static parse_v4(source: Str) -> Option<SocketAddress> {
-        // Find the ':' separator from the right so IPv6 (with colons
-        // in the address) fails cleanly here rather than silently
-        // misparsing.
-        mut colon: i64 = source.length();
-        mut i: i64 = 0;
-        while (i < source.length()) {
-            match (source.byte_at(i)) {
-                Option::Some(byte) => {
-                    if (byte == 0x3A) { colon = i; }
+    /// Parse an endpoint in the form `Display` writes: `a.b.c.d:port`, or
+    /// an IPv6 address in brackets with the port after them, `[::1]:8080`
+    /// (RFC 3986).  The port is a decimal number from 0 to 65535.  Refused,
+    /// with what was wrong, when the text has neither form, its address
+    /// does not parse, an IPv6 address is not in brackets, or the port is
+    /// not such a number.
+    public static parse(source: Str) -> Result<SocketAddress, ConversionError> {
+        mut address: Str = source;
+        mut port_text: Str = source;
+        mut ip: Option<IpAddress> = Option::None;
+        if (source.starts_with("[")) {
+            match (source.split_once("]:")) {
+                Option::Some(parts) => {
+                    address = parts.first.byte_substring(1, parts.first.length());
+                    port_text = parts.second;
                 }
-                Option::None => { return Option::None; }
-            }
-            i++;
-        }
-        if (colon == source.length()) { return Option::None; }
-
-        const addr_part: Str = source.byte_substring(0, colon);
-        const port_part: Str = source.byte_substring(colon + 1, source.length());
-
-        match (IpV4Address::parse_opt(addr_part)) {
-            Option::Some(v4) => {
-                match (u16::try_from(port_part)) {
-                    Result::Ok(port) => {
-                        return Option::Some(SocketAddress {
-                            ip: IpAddress::V4(v4),
-                            port: port
-                        });
-                    }
-                    Result::Err(_) => { return Option::None; }
+                Option::None => {
+                    return Result::Err(ConversionError::new("an IPv6 socket address is written `[address]:port`"));
                 }
             }
-            Option::None => { return Option::None; }
+            match (IpV6Address::parse_opt(address)) {
+                Option::Some(v6) => { ip = Option::Some(IpAddress::V6(v6)); }
+                Option::None => { return Result::Err(ConversionError::new("invalid IPv6 address")); }
+            }
+        } else {
+            match (source.split_once_from_end(":")) {
+                Option::Some(parts) => {
+                    address = parts.first;
+                    port_text = parts.second;
+                }
+                Option::None => {
+                    return Result::Err(ConversionError::new("a socket address is written `address:port`"));
+                }
+            }
+            if (address.find_byte(0x3A).is_some()) {
+                return Result::Err(ConversionError::new("an IPv6 socket address is written `[address]:port`"));
+            }
+            match (IpV4Address::parse_opt(address)) {
+                Option::Some(v4) => { ip = Option::Some(IpAddress::V4(v4)); }
+                Option::None => { return Result::Err(ConversionError::new("invalid IPv4 address")); }
+            }
         }
+        return match (u16::try_from(port_text)) {
+            Result::Ok(port) => { Result::Ok(SocketAddress { ip: ip.unwrap(), port: port }) }
+            Result::Err(_) => { Result::Err(ConversionError::new("the port is not a number from 0 to 65535")) }
+        };
     }
 }
 
@@ -123,5 +133,13 @@ implement trait Display for struct SocketAddress {
         }
         f.write_str(Str::new(":"))?;
         return (Display for u16)::fmt(&this.port, f);
+    }
+}
+
+/// The text form, `127.0.0.1:8080`, which already says everything the
+/// value holds.
+implement trait Debug for struct SocketAddress {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return (Display for SocketAddress)::fmt(this, f);
     }
 }

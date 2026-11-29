@@ -1,7 +1,11 @@
-///! `String::as_c_string()` - borrow an owned String as a NUL-terminated C string
-///! (`u8*` / `const char*`) for `extern "C"` APIs. A String built by `push`
-///! carries no trailing NUL, so this is the accessor that makes it safe to hand
-///! to C. Verified against libc `strlen` / `strcmp`. Covers IMPROVEMENT.md section 2.
+///! `String::as_c_string()` - an owned String read as a NUL-terminated C string
+///! (`u8*` / `const char*`) for `extern "C"` APIs. A String with storage keeps
+///! a NUL right after its text on every path that changes the text or its
+///! storage, so the accessor allocates nothing and takes `&this`; a String
+///! with no storage hands out the static empty string. Each test changes a
+///! string by one path and reads it back through libc `strlen` / `strcmp`,
+///! which stop at the first NUL: a path that left the old bytes after the
+///! text unterminated reads them as text.
 
 ![config(testing)]
 namespace CryoTests::Tests::Stdlib::StringAsCstr;
@@ -10,66 +14,155 @@ import std::core::result::{ Result };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::test::error::{ TestError };
-import std::test::assert::{ expect_equal };
+import std::test::assert::{ expect_equal, expect_true };
 
 extern "C" {
     function strlen(s: u8*) -> u64;
     function strcmp(a: u8*, b: u8*) -> i32;
 }
 
-// A heap String assembled by `push` has no natural trailing NUL; `as_c_string()`
-// must add one so libc sees the right length and contents.
+// The C string of `s` is exactly `want`: the same length and the same bytes.
+function reads_as(s: &String, want: string) -> Result<(), TestError> {
+    const cs: u8* = s.as_c_string();
+    expect_equal(strlen(cs), strlen(want as u8*))?;
+    expect_equal(strcmp(cs, want as u8*), 0)?;
+    return expect_equal(s.length() as u64, strlen(want as u8*));
+}
+
 ![test]
 function as_c_string_pushed_string_round_trips() -> Result<(), TestError> {
     mut s: String = String::new();
-    s.push(Str::new("Cryo"));
-    s.push(Str::new("Lang"));            // logical content is "CryoLang"
-
-    const cs: u8* = s.as_c_string();
-    const clen: u64 = strlen(cs);        // C-side length stops at the NUL
-    const cmp: i32 = strcmp(cs, "CryoLang");
-
-
-    const want_len: u64 = 8;
-    match (expect_equal(clen, want_len)) {
-        Result::Ok(_) => { }
-        Result::Err(e) => { return Result::Err(e); }
-    }
-    return expect_equal(cmp, 0);
+    s.append(Str::new("Cryo"));
+    s.append(Str::new("Lang"));
+    return reads_as(&s, "CryoLang");
 }
 
-// `as_c_string()` writes the terminator at index `length` WITHOUT changing the
-// logical length, so the String is still fully usable afterward.
+// The terminator is outside the logical length, so the String is still fully
+// usable afterward, and reading it through a `const` binding needs no `mut`.
 ![test]
 function as_c_string_preserves_logical_length() -> Result<(), TestError> {
     mut s: String = String::from_str(Str::new("abc"));
     const before: i64 = s.length();
-
     const _cs: u8* = s.as_c_string();
-    const after: i64 = s.length();
-
-    // The terminator must not have leaked into the logical view, and a
-    // subsequent mutation must keep working over the same buffer.
-    s.push(Str::new("d"));
-    const grown: u8* = s.as_c_string();
-    const grown_len: u64 = strlen(grown);
-
-
-    match (expect_equal(before, after)) {
-        Result::Ok(_) => { }
-        Result::Err(e) => { return Result::Err(e); }
-    }
-    const want_grown: u64 = 4;            // "abcd"
-    return expect_equal(grown_len, want_grown);
+    expect_equal(s.length(), before)?;
+    s.append(Str::new("d"));
+    const read: String = s;
+    return reads_as(&read, "abcd");
 }
 
-// Empty String -> a valid empty C string (just the NUL).
+// A String with no storage reads as the static empty string, and reading it
+// allocates nothing.
 ![test]
 function as_c_string_empty_string() -> Result<(), TestError> {
-    mut s: String = String::new();
-    const cs: u8* = s.as_c_string();
-    const clen: u64 = strlen(cs);
+    const s: String = String::new();
+    expect_true(s.as_c_string() != null, Str::new("an empty string reads as a C string"))?;
+    expect_equal(strlen(s.as_c_string()), 0 as u64)?;
+    return expect_equal(s.capacity(), 0);
+}
 
-    const want: u64 = 0;
-    return expect_equal(clen, want);
+![test]
+function as_c_string_after_push_and_push_byte() -> Result<(), TestError> {
+    mut s: String = String::new();
+    s.push('a');
+    s.push_byte(98 as u8);
+    s.push('c');
+    return reads_as(&s, "abc");
+}
+
+![test]
+function as_c_string_after_push_repeated() -> Result<(), TestError> {
+    mut s: String = String::from_str(Str::new("x"));
+    s.push_repeated('-', 5);
+    return reads_as(&s, "x-----");
+}
+
+![test]
+function as_c_string_after_truncate() -> Result<(), TestError> {
+    mut s: String = String::from_str(Str::new("abcdef"));
+    s.truncate(2);
+    return reads_as(&s, "ab");
+}
+
+![test]
+function as_c_string_after_clear() -> Result<(), TestError> {
+    mut s: String = String::from_str(Str::new("abcdef"));
+    s.clear();
+    return reads_as(&s, "");
+}
+
+![test]
+function as_c_string_after_remove_and_pop() -> Result<(), TestError> {
+    mut s: String = String::from_str(Str::new("abcd"));
+    const removed: char = s.remove(0);
+    expect_equal(removed, 'a')?;
+    reads_as(&s, "bcd")?;
+    const popped: char = s.pop().unwrap();
+    expect_equal(popped, 'd')?;
+    return reads_as(&s, "bc");
+}
+
+![test]
+function as_c_string_after_insert() -> Result<(), TestError> {
+    mut s: String = String::from_str(Str::new("ac"));
+    s.insert(1, 'b');
+    return reads_as(&s, "abc");
+}
+
+// Growing the storage keeps the NUL: a string that fills its first block and
+// moves to a larger one, then reserves and shrinks.
+![test]
+function as_c_string_across_reallocation() -> Result<(), TestError> {
+    mut s: String = String::new();
+    for (mut i: i32 = 0; i < 40; i++) { s.push('z'); }
+    s.truncate(3);
+    expect_true(s.reserve(100).is_ok(), Str::new("reserve"))?;
+    reads_as(&s, "zzz")?;
+    expect_true(s.reserve_exact(500).is_ok(), Str::new("reserve_exact"))?;
+    reads_as(&s, "zzz")?;
+    s.shrink_to_fit();
+    reads_as(&s, "zzz")?;
+    s.clear();
+    s.shrink_to_fit();
+    return reads_as(&s, "");
+}
+
+// `capacity` counts bytes of text: the NUL's slot is not offered, so a string
+// made with room for four bytes takes four without growing.
+![test]
+function capacity_leaves_room_for_the_terminator() -> Result<(), TestError> {
+    mut s: String = String::with_capacity(4);
+    expect_equal(s.capacity(), 4)?;
+    s.append(Str::new("abcd"));
+    expect_equal(s.capacity(), 4)?;
+    reads_as(&s, "abcd")?;
+    s.push('e');
+    expect_true(s.capacity() >= 5, Str::new("grown past four bytes"))?;
+    return reads_as(&s, "abcde");
+}
+
+// `into_raw` hands out the buffer with its one NUL, not a second one after
+// it; an empty string with no storage is given the byte of its NUL.
+![test]
+function into_raw_keeps_one_terminator() -> Result<(), TestError> {
+    const raw: string = String::from_str(Str::new("abc")).into_raw();
+    expect_equal(strlen(raw as u8*), 3 as u64)?;
+    expect_equal(strcmp(raw as u8*, "abc" as u8*), 0)?;
+    const empty: string = String::new().into_raw();
+    expect_true((empty as u8*) != ("" as u8*),Str::new("an owned empty string"))?;
+    return expect_equal(strlen(empty as u8*), 0 as u64);
+}
+
+// `with_null` of an empty view still has storage of its own.
+![test]
+function with_null_of_empty_has_storage() -> Result<(), TestError> {
+    const s: String = String::with_null(Str::new(""));
+    expect_true(s.as_c_string() != ("" as u8*),Str::new("storage of its own"))?;
+    return reads_as(&s, "");
+}
+
+![test]
+function clone_reads_as_the_same_c_string() -> Result<(), TestError> {
+    const s: String = String::from_str(Str::new("cloned"));
+    const copy: String = s.clone();
+    return reads_as(&copy, "cloned");
 }

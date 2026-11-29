@@ -13,7 +13,7 @@ namespace compiler::resolver::name_resolution;
 import compiler::resolver::{ symbol_id, symbol_str, symbol, scope, resolver, qualified_name, intern_table };
 import compiler::resolver::res::{ DefId, DefKind, Res, ResBase, ResSlot };
 import compiler::resolver::namespace_kind::{ Namespace };
-import std::collections::pair::{ Pair };
+import std::core::pair::{ Pair };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::option::{ Option };
@@ -188,9 +188,25 @@ type struct NameResolver {
     /// the first as an enclosing symbol.
     declare_generics(mut &this, generic_params: &[DeclarationNode*]) -> void {
         if (generic_params.length() == 0) { return; }
+        mut defaulted: DeclarationNode* = null;
         for (mut i: i64 = 0; i < generic_params.length(); i++) {
             const gp_decl: DeclarationNode* = generic_params[i];
             const gp: mut GenericParamDecl* = DeclarationNode::generic_param_of(gp_decl);
+            // A parameter's default (`struct Array<T, A = GlobalAllocator>`) is
+            // written type syntax in the template's own file, stamped like any
+            // other annotation: unstamped, a reader would have only the
+            // spelling, which a leaf-keyed lookup answers from whichever
+            // module owns the leaf.  It is stamped before its own parameter is
+            // declared, so it sees the parameters ahead of it (`<T, U = T>`)
+            // and no other: a use fills the parameters in order, and a default
+            // naming its own parameter or a later one has nothing to be filled
+            // from.
+            if (gp.has_default_annotation()) {
+                this.stamp_annotation(gp.default_annotation);
+                if (defaulted == null) { defaulted = gp_decl; }
+            } else if (defaulted != null) {
+                this.refuse_parameter_after_default(gp_decl, defaulted);
+            }
             const prior_id: SymbolID = this.resolver.lookup(gp.name, this.resolver.current_scope);
             if (prior_id.is_valid()) {
                 const prior: Symbol = this.resolver.get_symbol(prior_id);
@@ -209,24 +225,21 @@ type struct NameResolver {
             }
             gp.sym_id = this.resolver.declare_generic_param(gp.name, gp_decl.span);
         }
+    }
 
-        // A parameter's default (`struct Array<T, A = GlobalAllocator>`) is written
-        // type syntax with a span, in the template's own file, and it is
-        // resolved like any other annotation - so it needs an answer like any
-        // other annotation.  Unstamped, the only thing a reader has is the
-        // spelling, which a leaf-keyed lookup would answer from whichever
-        // module happens to own the leaf.
-        //
-        // After the parameters are declared, so a default naming an earlier one
-        // (`<T, U = T>`) is answered by that parameter instead of being searched
-        // for among declarations.
-        for (mut i: i64 = 0; i < generic_params.length(); i++) {
-            const gp_decl: DeclarationNode* = generic_params[i];
-            const gp: GenericParamDecl* = DeclarationNode::generic_param_of(gp_decl);
-            if (gp.has_default_annotation()) {
-                this.stamp_annotation(gp.default_annotation);
-            }
-        }
+    /// E0321 at a type parameter with no default written after one with a
+    /// default (`<T = i64, U>`): a use leaves out trailing arguments only, so
+    /// the default ahead of it could never be the one that fills.
+    refuse_parameter_after_default(&this, parameter: DeclarationNode*, defaulted: DeclarationNode*) -> void {
+        const gp: GenericParamDecl* = DeclarationNode::generic_param_of(parameter);
+        const first: GenericParamDecl* = DeclarationNode::generic_param_of(defaulted);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0321_PARAMETER_AFTER_DEFAULT,
+            fmt::format("the type parameter `%s` has no default, and follows `%s`, which has one",
+                this.resolver.intern_table.resolve(gp.name), this.resolver.intern_table.resolve(first.name)));
+        d = d.at_with_label(parameter.span, "no default");
+        d = d.also_at(defaulted.span, "the first parameter with a default");
+        d = d.with_note("a use leaves out only trailing type arguments, so every parameter after one with a default has a default too");
+        this.ctx.emit_diagnostic(d);
     }
 
 
@@ -377,20 +390,42 @@ type struct NameResolver {
         }
     }
 
-    /// The definition an impl head names as the type its methods belong to:
-    /// the declared type, or the primitive.  Invalid for a head that names
-    /// neither.
-    impl_owner_def(&this, node: ImplBlock*) -> DefId {
+    /// The definition the methods of the implementation `node`, written at
+    /// `span`, belong to: the type its head names, or the primitive.  A head
+    /// that names neither - `for &T`, `for T*`, `for T` - leaves the methods
+    /// no type to belong to, so the implementation is registered here as a
+    /// definition of its own, in the module it is written in, and they
+    /// belong to it.  Invalid for a head the name layer refused or did not
+    /// answer: its own error has been reported.
+    impl_owner_def(&this, node: ImplBlock*, span: SourceSpan) -> DefId {
         return match (node.res) {
             ResSlot::Answered(r) => {
                 match (r) {
                     Res::Def(d)    => { d }
                     Res::PrimTy(p) => { this.ctx.defs.primitive(p) }
-                    _              => { DefId::invalid() }
+                    Res::Err       => { DefId::invalid() }
+                    _              => { this.define_implementation(node, span) }
                 }
             }
             _ => { DefId::invalid() }
         };
+    }
+
+    /// Register the implementation `node`, written at `span`, as a
+    /// definition of the module being resolved.  It has no name of its own:
+    /// its leaf is minted from its head, the trait's leaf and the target as
+    /// written (`Hash for &T`), in the generated space, so no declaration a
+    /// program writes shares its path.
+    define_implementation(&this, node: ImplBlock*, span: SourceSpan) -> DefId {
+        const target: string = this.resolver.intern_table.resolve(node.target_type);
+        const trait_def: DefId = TypeAnnotation::trait_def(node.trait_annotation);
+        const head: string = if (trait_def.is_valid()) {
+            this.resolver.intern_table.resolve(this.ctx.defs.leaf_of(trait_def).spelling()) + " for " + target
+        } else {
+            target
+        };
+        return this.ctx.register_in_module(this.resolver.current_module,
+            this.resolver.intern_table.intern(head), DefKind::Implementation, span);
     }
 
     /// E0243: the explicit import written at `at` brings in `name`, which the
@@ -1094,15 +1129,15 @@ type struct NameResolver {
                 for (mut i: i64 = 0; i < declarers.length(); i++) {
                     const parent: string = QualifiedName::parent_of(declarers[i]);
                     if (i > 0) {
-                        if (i + 1 == declarers.length()) { spellings.push(" or "); }
-                        else                            { spellings.push(", "); }
+                        if (i + 1 == declarers.length()) { spellings.append(" or "); }
+                        else                            { spellings.append(", "); }
                     }
-                    spellings.push(f"`{QualifiedName::leaf_of(parent)}::{name}`");
+                    spellings.append(f"`{QualifiedName::leaf_of(parent)}::{name}`");
                 }
                 mut declared_in: String = String::new();
                 for (mut i: i64 = 0; i < declarers.length(); i++) {
-                    if (i > 0) { declared_in.push(", "); }
-                    declared_in.push(f"`{QualifiedName::parent_of(declarers[i])}`");
+                    if (i > 0) { declared_in.append(", "); }
+                    declared_in.append(f"`{QualifiedName::parent_of(declarers[i])}`");
                 }
                 d = d.with_note(
                     f"a bare name means a declaration in this module; `{name}` is declared in {declared_in} - write {spellings}, or import it");
@@ -1238,27 +1273,26 @@ type struct NameResolver {
         return false;
     }
 
-    /// The shortest `import` that makes the public declaration in `decl_ns`
-    /// reachable: the declaring module is the floor, and any module whose
-    /// re-export closure reaches it is offered instead when its path is
-    /// shorter.  Ties break on the path itself - shorter first, then byte
-    /// order - never on discovery order: a suggestion that varied with
-    /// directory enumeration would be a binding that varies with it, moved
-    /// somewhere harder to see.
-    reaching_import_for(&this, decl_module: ModulePath) -> string {
+    /// The shortest module a brace import can name the public type
+    /// `decl_module` declares under `name` through: the declaring module is
+    /// the floor, and a module whose export list offers that same
+    /// declaration under `name` - a facade's brace export, or a whole-module
+    /// re-export - is offered instead when its path is shorter and the
+    /// writer in `use_module` may name it.  Ties break on the path itself -
+    /// shorter first, then byte order - never on discovery order: a
+    /// suggestion that varied with directory enumeration would be a binding
+    /// that varies with it, moved somewhere harder to see.
+    reaching_import_for(&this, decl_module: ModulePath, name: SymbolStr, use_module: ModulePath) -> string {
         mut best: string = this.resolver.intern_table.shown(decl_module.decl_name());
+        const declared: SymbolID = this.resolver.export_in(decl_module, name, Namespace::Type);
+        if (!declared.is_valid()) { return best; }
         const graph: ModuleGraph* = this.ctx.module_graph;
         const count: i64 = graph.module_count() as i64;
         for (mut m: i64 = 0; m < count; m++) {
             const cand: const ModuleInfo* = graph.get_module(m);
-            if (cand.reexports.length() == 0) { continue; }
             if (cand.path().equals(decl_module)) { continue; }
-            const via: [ModulePath] = graph.reexport_closure(cand.path());
-            mut reaches: boolean = false;
-            for (mut i: i64 = 0; i < via.length(); i++) {
-                if (via[i].equals(decl_module)) { reaches = true; }
-            }
-            if (!reaches) { continue; }
+            if (!this.resolver.export_in(cand.path(), name, Namespace::Type).equals(declared)) { continue; }
+            if (this.ctx.hidden_from(this.ctx.module_def_of(cand.path()), use_module)) { continue; }
             const cand_str: string = this.resolver.intern_table.shown(cand.path().decl_name());
             const cand_len: i64 = cand_str.length() as i64;
             const best_len: i64 = best.length() as i64;
@@ -1282,22 +1316,30 @@ type struct NameResolver {
             this.resolver.intern_table.shown(imported.decl_name()), this.resolver.intern_table.resolve(alias)));
     }
 
-    /// `d`, a name written at `span` out of reach, with the fix `import
-    /// <imported>;` as help and as an edit adding that line after the file's
-    /// imports.  Every name the one import would reach is the same missing
-    /// import, so the diagnostics it fixes are one report.
-    with_import_fix(&this, d: Diagnostic, span: SourceSpan, imported: string) -> Diagnostic {
-        const line: string = fmt::format("import %s;", imported).into_raw();
+    /// `d`, a name written at `span` out of reach, with the import `line`
+    /// that fixes it as help and as an edit, labelled `label`, adding the
+    /// line after the file's imports.  Every name the one line would reach
+    /// is the same missing import, so the diagnostics it fixes are one
+    /// report, headed `headline`.
+    with_import_fix(&this, d: Diagnostic, span: SourceSpan, line: string, label: string,
+                    headline: string) -> Diagnostic {
         mut r: Diagnostic = d.help(fmt::format("add `%s` to bring it into scope", line));
         const root: ProgramNode* = this.ctx.artifacts.ast.root;
         if (root == null || root.span.file != span.file) { return r; }
         const after: u32 = root.import_anchor_line();
         if (after == 0) { return r; }
         const at: SourceSpan = SourceSpan::new(span.file, after + 1, 1, after + 1, 1);
-        r = r.suggest(Suggestion::machine_applicable(at, fmt::format("%s\n", line).into_raw(),
-            fmt::format("import `%s`", imported)));
-        return r.caused_by(fmt::format("import:%s:%s", span.file, imported),
-            fmt::format("names from `%s` are used here, and this file does not import it", imported));
+        r = r.suggest(Suggestion::machine_applicable(at, fmt::format("%s\n", line).into_raw(), label));
+        return r.caused_by(fmt::format("import:%s:%s", span.file, line), headline);
+    }
+
+    /// `d` with the fix for a path whose first segment names `imported` out
+    /// of the writer's reach: the plain `import <imported>;`, since a path
+    /// is written through the module's binding.
+    with_module_import_fix(&this, d: Diagnostic, span: SourceSpan, imported: string) -> Diagnostic {
+        return this.with_import_fix(d, span, fmt::format("import %s;", imported).into_raw(),
+            fmt::format("import `%s`", imported).into_raw(),
+            fmt::format("names from `%s` are used here, and this file does not import it", imported).into_raw());
     }
 
     /// Refuse a written type spelling that no scope binds and no module
@@ -1326,7 +1368,7 @@ type struct NameResolver {
         const written: string = this.resolver.intern_table.resolve(name);
         const intern: InternTable* = this.resolver.intern_table;
 
-        if (written.contains("::")) {
+        if (Str::new(written).contains("::")) {
             const prefix: string = QualifiedName::parent_of(written);
             const mods: ModuleSpellingMatch = this.ctx.modules_written_as(prefix, use_module, ModulePath::none());
             if (mods.visible > 1) {
@@ -1351,7 +1393,7 @@ type struct NameResolver {
                 d = d.at_with_label(span, "not reachable in this scope");
                 d = d.with_note(fmt::format("`%s` is the module it would name", owner));
                 d = this.with_import_alias_note(d, use_module, mods.any);
-                this.ctx.emit_diagnostic(this.with_import_fix(d, span, owner));
+                this.ctx.emit_diagnostic(this.with_module_import_fix(d, span, owner));
                 return true;
             }
             mut d: Diagnostic = Diagnostic::error(this.not_found_code(),
@@ -1399,7 +1441,15 @@ type struct NameResolver {
                 // shorter, equally correct import.
                 d = d.with_note(fmt::format("`%s` is declared in `%s`", written, owner));
                 if (offered) {
-                    d = this.with_import_fix(d, span, this.reaching_import_for(owner_path));
+                    // A plain import binds the module and no names from it,
+                    // so what makes a bare name reachable is the brace form
+                    // naming it.
+                    const through: string = this.reaching_import_for(owner_path, name, use_module);
+                    d = this.with_import_fix(d, span,
+                        fmt::format("import %s::{ %s };", through, written).into_raw(),
+                        fmt::format("import `%s` from `%s`", written, through).into_raw(),
+                        fmt::format("`%s` from `%s` is used here, and this file does not import it",
+                            written, through).into_raw());
                 } else {
                     // A private declaration is outside its module's export
                     // set, and an internal one is offered to its own package
@@ -1471,7 +1521,7 @@ type struct NameResolver {
         const head_bound: SymbolID = this.resolver.lookup(
             this.resolver.intern_table.intern(QualifiedName::head_of(prefix)), this.resolver.current_scope);
         if (head_bound.is_valid()) {
-            if (!prefix.contains("::")) {
+            if (!Str::new(prefix).contains("::")) {
                 const hb: Symbol = this.resolver.get_symbol(head_bound);
                 const alias_ns: ModulePath = this.alias_module_of(&hb);
                 if (alias_ns.is_valid()) {
@@ -1814,7 +1864,7 @@ type struct NameResolver {
                 // and only the full path fixes that.
                 d = d.with_note(fmt::format("`%s` is the module it would name", owner));
                 d = this.with_import_alias_note(d, use_module, any);
-                this.ctx.emit_diagnostic(this.with_import_fix(d, node.scope_span, owner));
+                this.ctx.emit_diagnostic(this.with_module_import_fix(d, node.scope_span, owner));
                 node.set_scope_res(Res::Err);
             } else {
                 // Binds in scope: a type wearing a module's spelling.  The
@@ -2121,7 +2171,7 @@ type struct NameResolver {
         // `TypeRelative` states.  `I::Item` is that case and cannot be anything
         // else: no module is named `I`, so a refusal here would report a
         // failure the name layer has no standing to report.
-        if (written.contains("::")) {
+        if (Str::new(written).contains("::")) {
             // The annotation's OWN module rather than the cursor's, because a
             // qualified spelling means what the writing file's imports say it
             // means and the cursor is on whatever module the pass is walking.
@@ -2494,6 +2544,49 @@ type struct NameResolver {
             d = d.with_note(fmt::format("a bound writes the trait's type parameters, then its own associated types, in the order they are declared: %s",
                 this.trait_positions_shown(decl)));
         }
+        this.ctx.emit_diagnostic(d);
+    }
+
+    /// E0317 at an implementation head that leaves out a type parameter of
+    /// its trait that has no default (`implement trait Add for Meters` for
+    /// `Add<Rhs, Output>`): the head is a use of the trait, and a use
+    /// leaves out only parameters its defaults fill.  A head writing more
+    /// arguments than the trait has parameters binds associated types by
+    /// position, which is refused where those are bound (E0310).
+    refuse_impl_argument_count(&this, node: ImplBlock*) -> void {
+        if (node.trait_annotation == null) { return; }
+        const trait_def: DefId = TypeAnnotation::trait_def(node.trait_annotation);
+        if (!trait_def.is_valid()) { return; }
+        const decl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(trait_def);
+        if (decl == null) { return; }
+        mut required: i64 = 0;
+        for (mut i: i64 = 0; i < decl.generic_params.length(); i++) {
+            const gp: GenericParamDecl* = DeclarationNode::generic_param_of(decl.generic_params[i]);
+            if (gp != null && !gp.has_default_annotation()) { required = i + 1; }
+        }
+        const written: i64 = match (*node.trait_annotation) {
+            TypeAnnotation::Generic(g) => { g.args.length() }
+            _                          => { 0 }
+        };
+        if (written >= required) { return; }
+        const shown: string = this.resolver.intern_table.resolve(decl.name);
+        const parameters: i64 = decl.generic_params.length();
+        const counted: string = if (required == parameters) {
+            fmt::format("%lld type argument%s", required, if (required == 1) { "" } else { "s" }).into_raw()
+        } else {
+            fmt::format("at least %lld type argument%s", required, if (required == 1) { "" } else { "s" }).into_raw()
+        };
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0317_WRONG_TRAIT_ARGUMENT_COUNT,
+            fmt::format("`%s` takes %s in an implementation, and %lld %s written",
+                shown, counted, written, if (written == 1) { "is" } else { "are" }));
+        d = d.at_with_label(annotation_span(node.trait_annotation), "too few type arguments");
+        mut names: string = "";
+        for (mut i: i64 = 0; i < required; i++) {
+            const gp: GenericParamDecl* = DeclarationNode::generic_param_of(decl.generic_params[i]);
+            names = names + (if (names.length() > 0) { ", " } else { "" }) + "`" + this.resolver.intern_table.resolve(gp.name) + "`";
+        }
+        d = d.with_note(fmt::format("an implementation writes the type parameters of `%s` in the order they are declared, up to the last that has no default: %s",
+            shown, names));
         this.ctx.emit_diagnostic(d);
     }
 
@@ -2966,9 +3059,9 @@ type struct NameResolver {
         const graph: ModuleGraph* = this.ctx.module_graph;
         for (mut mi: u32 = 0; mi < graph.module_count(); mi++) {
             const cand: string = this.resolver.intern_table.shown(graph.modules[mi].path().decl_name());
-            if (!cand.starts_with(prefix)) { continue; }
-            const rest: string = cand.substring(prefix.length(), cand.length() - prefix.length());
-            if (rest.contains("::")) { continue; }
+            if (!Str::new(cand).starts_with(Str::new(prefix))) { continue; }
+            const rest: string = String::from_str(Str::new(cand).byte_substring(prefix.length(), cand.length())).into_raw();
+            if (Str::new(rest).contains("::")) { continue; }
             out.push(rest);
         }
         return out;
@@ -3615,6 +3708,17 @@ implement trait Walk for struct NameResolver {
         }
 
         this.resolver.exit_scope();
+
+        // A discriminant is a constant expression written where the enum is
+        // declared, so its names mean what they mean there, as a constant's
+        // initializer's do: a variant is named through its enum
+        // (`Flag::A`), as everywhere outside the enum's body.
+        for (mut i: i64 = 0; i < node.variants.length(); i++) {
+            const variant: EnumVariant* = DeclarationNode::variant_of(node.variants[i]);
+            if (variant != null && variant.discriminant != null) {
+                this.walk_expr(variant.discriminant);
+            }
+        }
     }
 
     walk_trait(mut &this, d: DeclarationNode*, node: mut TraitDecl*) -> void {
@@ -3746,6 +3850,7 @@ implement trait Walk for struct NameResolver {
         this.stamp_annotation_tree(node.trait_annotation);
         const outer_trait: DefId = this.this_trait;
         this.this_trait = TypeAnnotation::trait_def(node.trait_annotation);
+        this.refuse_impl_argument_count(node);
         // What the head writes AFTER the target: a parameter of its own, or
         // a declaration (`Array<T, GlobalAllocator>`), and only a stamp can say
         // which.  Read after `declare_generics` for the reason the trait
@@ -3762,7 +3867,7 @@ implement trait Walk for struct NameResolver {
         // Declare and visit methods, each a definition of the type the head
         // names - a trait implementation's too: the trait's own method is
         // the trait's definition, the implementation's is the type's.
-        const method_owner: DefId = this.impl_owner_def(node);
+        const method_owner: DefId = this.impl_owner_def(node, decl.span);
         this.declare_type_constants(method_owner,
             node.generic_params.length() > 0 || node.target_args.length() > 0, &node.constants);
         for (mut i: i64 = 0; i < node.methods.length(); i++) {
@@ -4101,7 +4206,7 @@ implement trait Walk for struct NameResolver {
                 }
             }
             _ => {
-                if (written.contains("::")) {
+                if (Str::new(written).contains("::")) {
                     const parent_sym: SymbolStr = this.resolver.intern_table.intern(
                         QualifiedName::parent_of(written));
                     match (this.type_spelling_res(parent_sym, e.span)) {

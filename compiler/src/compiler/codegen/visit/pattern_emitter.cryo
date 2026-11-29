@@ -26,7 +26,8 @@ import compiler::resolver::{ intern_table };
 import std::ffi::libc;
 import std::fmt;
 import compiler::ast::pattern::{
-    BindingPattern, ConstantPattern, EnumPattern, MatchArmNode, Pattern, PatternKind, RangePattern
+    BindingPattern, ConstantPattern, EnumPattern, LiteralPattern, MatchArmNode, Pattern, PatternKind,
+    RangePattern
 };
 import compiler::diag::{ ErrorCode };
 import compiler::codegen::context::{ CodegenContext };
@@ -34,6 +35,7 @@ import compiler::codegen::llvm_types::{
     LBasicBlock, LIntPredicate, LRealPredicate, LType, LTypeKind, LValue
 };
 import compiler::codegen::util::{ CodegenUtil };
+import compiler::codegen::visit::ir_generator::{ IRGeneratorVisitor };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::res::{ DefId, Res, ResSlot };
 import compiler::types::arena::{ TypeArena };
@@ -165,7 +167,7 @@ type struct PatternEmitter {
             // that real storage instead of a throwaway `match.subj` copy, so an
             // arm's `mut` payload binding and the subject's scope-exit drop
             // reference ONE slot. Otherwise a binding that reallocs its buffer
-            // mid-arm (e.g. `String::as_c_string`) updates only the copy, leaving
+            // mid-arm (e.g. `String::push`) updates only the copy, leaving
             // the drop to free the original's stale pointer (double free).
             info.subject_ptr = subject_addr;
             info.in_place = true;
@@ -407,7 +409,7 @@ type struct PatternEmitter {
     /// prefix differs.  On return the builder is positioned at whichever
     /// block emitted the last test (always terminated); the caller is free to
     /// reposition to `next_bb` for the following arm.
-    emit_match_arm_comparison(mut &this, arm: MatchArmNode*,
+    emit_match_arm_comparison(mut &this, visitor: mut IRGeneratorVisitor*, arm: MatchArmNode*,
             arm_bb: LBasicBlock, next_bb: LBasicBlock,
             minfo: MatchSubjectInfo, is_string_subj: boolean,
             subject: LValue, current_fn: LValue,
@@ -449,11 +451,15 @@ type struct PatternEmitter {
             mut handled: boolean = false;
             match (pat.kind) {
                 PatternKind::Literal(lit) => {
-                    // For string subjects, build the pattern as a global string
-                    // pointer and compare via strcmp; `lower_scalar_literal`
-                    // lowers every literal to an integer and would compare
-                    // pointer bits, not content.
-                    if (is_string_subj) {
+                    // A pattern the type check gave a test of its own (a
+                    // string pattern against a subject of another type) is
+                    // taken by that test.  For string subjects, build the
+                    // pattern as a global string pointer and compare via
+                    // strcmp; `lower_scalar_literal` lowers every literal to
+                    // an integer and would compare pointer bits, not content.
+                    if (lit.equals != null) {
+                        cmp = this.literal_pattern_test(visitor, lit, minfo, subject);
+                    } else if (is_string_subj) {
                         const pat_text: string = this.cg.resolve(lit.value);
                         const pat_val: LValue = this.cg.str_cache.get_or_create(
                             pat_text, pat_text.length() as i64, &this.cg.llvm_module);
@@ -461,7 +467,7 @@ type struct PatternEmitter {
                             TokenType::EqualEqual);
                     } else {
                         const pat_val: LValue = this.lower_scalar_literal(
-                            this.cg.get_intern().resolve(lit.value), lit.literal_kind,
+                            this.cg.get_intern().resolve(lit.value), lit.suffix, lit.literal_kind,
                             minfo.subject_ty);
                         if (pat_val.is_valid()) {
                             const pat_val_coerced: LValue =
@@ -551,6 +557,31 @@ type struct PatternEmitter {
         }
     }
 
+    /// The value of `lit`'s own test, `subject == <the converted literal>`:
+    /// the subject is bound to the local the test reads, its place when the
+    /// subject value is one, else a slot it is stored into, and the test is
+    /// evaluated as any expression is.
+    literal_pattern_test(mut &this, visitor: mut IRGeneratorVisitor*, lit: LiteralPattern*,
+                         minfo: MatchSubjectInfo, subject: LValue) -> LValue {
+        if (!subject.is_valid()) { return LValue::null(); }
+        mut slot: LValue = subject;
+        const value_type: mut void* = llvm::LLVMTypeOf(subject.raw);
+        const subject_t: Type* = this.cg.arena_type(minfo.subject_ty);
+        const holds_address: boolean = subject_t != null
+            && (subject_t.kind == TypeKind::Pointer || subject_t.kind == TypeKind::Reference);
+        const is_place: boolean = value_type != null && LType::kind_of(value_type) == LTypeKind::Pointer
+            && !holds_address;
+        if (!is_place) {
+            const vty: LType = this.cg.type_mapper.map_type(minfo.subject_ty);
+            if (!vty.is_valid()) { return LValue::null(); }
+            slot = this.cg.flow.temp_slot(vty, "match.text");
+            if (!slot.is_valid()) { return LValue::null(); }
+            this.cg.builder.build_store(subject, slot);
+        }
+        this.cg.values.set(lit.subject, slot);
+        return visitor.dispatch.codegen_rvalue(visitor, lit.equals);
+    }
+
     // Switch dispatch
 
     /// The integer a `switch` over this subject dispatches on: an enum's
@@ -615,7 +646,7 @@ type struct PatternEmitter {
             PatternKind::Literal(lit) => {
                 if (minfo.enum_type == null) {
                     const raw: LValue = this.lower_scalar_literal(
-                        this.cg.get_intern().resolve(lit.value), lit.literal_kind,
+                        this.cg.get_intern().resolve(lit.value), lit.suffix, lit.literal_kind,
                         minfo.subject_ty);
                     if (raw.is_valid()) {
                         v = this.cg.expr_ops.coerce_icmp_operands(subject, raw, minfo.subject_ty);
@@ -845,9 +876,12 @@ type struct PatternEmitter {
     /// "0", and `true`/`false` intern to "true"/"false".  Integer literals
     /// are built at the subject's width and signedness so the icmp operands
     /// match without a lossy widen: `match (x: i64) { -1 => ... }` compares
-    /// against a real i64 `-1`, not a zero-extended i32.  Shared by a literal
+    /// against a real i64 `-1`, not a zero-extended i32.  An integer's value
+    /// is read from its `text` and the lexer's `suffix` by
+    /// `LiteralPattern::integer_bits`; a 128-bit one is built from all 128
+    /// bits, which `const_int`'s u64 would truncate.  Shared by a literal
     /// pattern and both bounds of a range pattern (`codegen_range_compare`).
-    lower_scalar_literal(mut &this, text: string, lit_kind: LiteralKind,
+    lower_scalar_literal(mut &this, text: string, suffix: string, lit_kind: LiteralKind,
                          subj_ty: TypeRef) -> LValue {
         if (lit_kind == LiteralKind::Char) {
             return LType::const_int(LType::i32(),
@@ -869,7 +903,12 @@ type struct PatternEmitter {
                 }
                 lit_signed = this.cg.int_type_is_signed(subj_ty);
             }
-            return LType::const_int(lit_ty, text.parse_int::<u64>(), lit_signed);
+            const bits: u128 = LiteralPattern::integer_bits(text, suffix)
+                .expect("an integer pattern past u128::MAX reached codegen; the lexer refuses it");
+            if (llvm::LLVMGetIntTypeWidth(lit_ty.raw) == 128) {
+                return LType::const_int_128(lit_ty, bits);
+            }
+            return LType::const_int(lit_ty, bits as u64, lit_signed);
         }
         // String / Float literal patterns don't lower to an `icmp` operand:
         // a string pattern is routed through the caller's string-compare
@@ -890,9 +929,9 @@ type struct PatternEmitter {
         const name_prefix: string = name_prefix_text;
         const intern: InternTable* = this.cg.get_intern();
         const lo_val: LValue = this.lower_scalar_literal(
-            intern.resolve(pat.low), pat.literal_kind, subj_ty);
+            intern.resolve(pat.low), pat.low_suffix, pat.literal_kind, subj_ty);
         const hi_val: LValue = this.lower_scalar_literal(
-            intern.resolve(pat.high), pat.literal_kind, subj_ty);
+            intern.resolve(pat.high), pat.high_suffix, pat.literal_kind, subj_ty);
         if (!lo_val.is_valid() || !hi_val.is_valid()) { return LValue::null(); }
 
         const lo_c: LValue = this.cg.expr_ops.coerce_icmp_operands(

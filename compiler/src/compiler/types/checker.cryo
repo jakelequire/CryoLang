@@ -324,10 +324,13 @@ type struct TypeChecker {
             }
         }
 
-        // string -> i8*: Cryo string to C string
+        // string -> i8*: Cryo string to C string.  A `string` reads its
+        // bytes, so a pointer that writes them is made only by `as`, as a
+        // `mut T*` is made from a `T*`.
         if (from_type.kind == TypeKind::String && to_type.kind == TypeKind::Pointer) {
             const to_ptr: PointerType* = to_type.as_pointer();
             const pointee: Type* = this.arena.lookup(to_ptr.pointee);
+            if (this.writes_string_bytes(to_ptr)) { return TypeCompatibility::ExplicitCast; }
             if (pointee != null && pointee.kind == TypeKind::Int) {
                 const int_t: IntegerKind = pointee.int_kind();
                 if (int_t.bit_width() == 8) {
@@ -413,22 +416,19 @@ type struct TypeChecker {
 
         // Char <-> integer conversions.
         //
-        // `char` is a 32-bit UNSIGNED Unicode scalar - `CharType::size_bytes` is
-        // 4, `map_type` lowers it to `i32`, and indexing a `string` loads one
-        // byte and `zext`s it to i32.  So it belongs in the same width lattice
-        // as the integers: widening implicitly, narrowing only through an
-        // explicit `as`.  Returning a bare `ImplicitConvert` both ways made
-        // `i64 -> char` a silent 64->32 truncation, and made `char -> i8` a
-        // silent 32->8 one that turns any byte >= 128 negative.
+        // A `char` is a 32-bit unsigned Unicode scalar, so its code point
+        // widens into an integer the way a `u32` does: implicitly where the
+        // integer holds every code point, through `as` where it narrows.
+        // The other way an integer only becomes a character through `as`,
+        // whatever its width: a `char` parameter that silently took a byte
+        // or a count would turn `65` into `'A'` at a call written for a number.
         if (from_type.kind == TypeKind::Char && to_type.kind == TypeKind::Int) {
             const to_i: IntegerKind = to_type.int_kind();
             return TypeChecker::width_lattice(char::BITS as u64, false,
                                               to_i.bit_width(), to_i.is_signed());
         }
         if (from_type.kind == TypeKind::Int && to_type.kind == TypeKind::Char) {
-            const from_i: IntegerKind = from_type.int_kind();
-            return TypeChecker::width_lattice(from_i.bit_width(), from_i.is_signed(),
-                                              char::BITS as u64, false);
+            return TypeCompatibility::ExplicitCast;
         }
 
         // Optional wrapping: T -> T?
@@ -595,19 +595,31 @@ type struct TypeChecker {
     }
 
     /// True when `from` is `const T*` and `to` is a non-const pointer with the
-    /// same pointee: passing/assigning would silently drop const. `check_compat`
-    /// already returns `ExplicitCast` for this (so assignment and return are
-    /// rejected and an explicit `as` cast is still allowed), but call arguments
-    /// only reject `Incompatible`, so the call resolver consults this predicate
-    /// directly.
+    /// same pointee, or `from` is a `string` and `to` a pointer that writes
+    /// the bytes it reads: passing/assigning would silently drop const.
+    /// `check_compat` already returns `ExplicitCast` for this (so assignment
+    /// and return are rejected and an explicit `as` cast is still allowed),
+    /// but call arguments only reject `Incompatible`, so the call resolver
+    /// consults this predicate directly.
     is_const_drop(&this, from: TypeRef, to: TypeRef) -> boolean {
         const f: Type* = this.arena.lookup(from);
         const t: Type* = this.arena.lookup(to);
         if (f == null || t == null) { return false; }
+        if (f.kind == TypeKind::String && t.kind == TypeKind::Pointer) { return this.writes_string_bytes(t.as_pointer()); }
         if (f.kind != TypeKind::Pointer || t.kind != TypeKind::Pointer) { return false; }
         const fp: PointerType* = f.as_pointer();
         const tp: PointerType* = t.as_pointer();
         return fp.const_pointee && !tp.const_pointee && fp.pointee.equals(tp.pointee);
+    }
+
+    /// Whether a `string` seen as the pointer `to` would be written through:
+    /// `to` is a `mut` pointer to the bytes a `string` points at, or to
+    /// `void`.  A `string` only reads them.
+    writes_string_bytes(&this, to: PointerType*) -> boolean {
+        if (to.const_pointee) { return false; }
+        const pointee: Type* = this.arena.lookup(to.pointee);
+        if (pointee == null) { return false; }
+        return pointee.kind == TypeKind::Void || (pointee.kind == TypeKind::Int && pointee.int_kind().bit_width() == 8);
     }
 
     /// True when `from` and `to` are pointers whose pointees disagree on

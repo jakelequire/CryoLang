@@ -27,17 +27,19 @@ import compiler::compilation_context::{ CompilationContext };
 import compiler::module_graph::{ ModuleSpellingMatch };
 import compiler::types::{
     arena, compound, generic, generic_registry, ownership, resolver, type_base,
-    type_ref, TypeKind, user_defined
+    type_ref, IntegerKind, TypeKind, user_defined
 };
 import compiler::resolver::{ intern_table, symbol_str, resolver };
 import compiler::resolver::res::{ DeclVisibility, DefId, FamilyOwner, Res, ResBase, ResSlot };
 import compiler::decl_index::{ OverloadId };
 import std::core::mem;
 import compiler::utils::log::{ Log, LogArea, LogLevel };
-import std::collections::pair::{ Pair };
+import std::core::pair::{ Pair };
 import std::ffi::libc;
 import std::fmt;
 import std::fmt::display::{ Display };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
 import compiler::ast::cloner::{ ASTCloner };
 import compiler::ast::walk::{ Walk };
 import compiler::ast::declaration::{
@@ -60,6 +62,7 @@ import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::diag::suggestion::{ Applicability, Suggestion };
 import compiler::ast::node_locator::{ annotation_span };
+import compiler::const_table::{ ConstantValue, ConstEval, FoldedInteger };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::resolver::{ Resolver };
@@ -276,37 +279,41 @@ type struct TypeResolutionRunner {
         // have no outer params and need no binding work.
         const trait_ann: TypeAnnotation* = impl_node.trait_annotation;
         if (trait_ann == null) { return; }
-        // Read the trait args in place through the node (peel_to_generic
-        // returns the owning node, not a droppable copy of its args).
-        const gen: GenericAnnotation* = TypeResolutionPasses::peel_to_generic(trait_ann);
-        if (gen == null || gen.args.length() == 0) { return; }
         const trait_id: DefId = TypeAnnotation::trait_def(trait_ann);
         if (!trait_id.is_valid()) { return; }
         const trait_decl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(trait_id);
         if (trait_decl == null) { return; }
-
+        // Read the trait args in place through the node (peel_to_generic
+        // returns the owning node, not a droppable copy of its args).
+        const gen: GenericAnnotation* = TypeResolutionPasses::peel_to_generic(trait_ann);
+        const nargs: i64 = if (gen == null) { 0 } else { gen.args.length() };
         const ngp: i64   = trait_decl.generic_params.length();
-        const nargs: i64 = gen.args.length();
 
-        // Legacy generic-param trait (e.g. the pre-migration `Iterator<Item>`):
-        // exact-arity positional binding, mapping trait param[i] -> impl arg[i]
-        // (`Iterator<T>` binds `Item -> T`). Arity mismatch is a user error
-        // caught elsewhere; bail silently (preserves prior behavior exactly).
+        // A trait with parameters: the head's arguments, then the default of
+        // each parameter it leaves out, bind the parameters by position
+        // (`Eq` on `Str` binds `Rhs -> Str` for `Eq<Rhs = This>`).  A head
+        // that writes too many, or leaves out one with no default, is
+        // refused where it is written (`NameResolver::refuse_impl_argument_count`).
         if (ngp > 0) {
-            if (ngp != nargs) { return; }
+            if (nargs > ngp) { return; }
             mut written: [TypeRef] = [];
             for (mut i: i64 = 0; i < nargs; i++) {
-                const gp_decl: DeclarationNode* = trait_decl.generic_params[i];
-                const gp: GenericParamDecl* = DeclarationNode::generic_param_of(gp_decl);
-                if (gp == null) { continue; }
                 const arg_ty: TypeRef = this.resolver.resolve(gen.args[i], res_ctx);
-                if (!arg_ty.is_valid()) { continue; }
-                res_ctx.add_binding(gp.sym_id, gp.name, arg_ty);
+                if (!arg_ty.is_valid()) { return; }
                 written.push(arg_ty);
             }
-            if (written.length() == nargs) { impl_node.trait_arg_types = written; }
+            const given: [TypeRef] = this.resolver.trait_arguments_with_defaults(
+                trait_id, written, this.impl_this_type(impl_node, res_ctx));
+            if (given.length() != ngp) { return; }
+            for (mut i: i64 = 0; i < ngp; i++) {
+                const gp: GenericParamDecl* = DeclarationNode::generic_param_of(trait_decl.generic_params[i]);
+                if (gp == null) { return; }
+                res_ctx.add_binding(gp.sym_id, gp.name, given[i]);
+            }
+            impl_node.trait_arg_types = given;
             return;
         }
+        if (gen == null || nargs == 0) { return; }
 
         // Associated-type positional sugar: a trait with 0 generic params and
         // exactly 1 associated type binds that associated type from a single
@@ -433,6 +440,11 @@ type struct TypeResolutionRunner {
         if (!trait_id.is_valid()) { return; }
         const decl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(trait_id);
         if (decl == null) { return; }
+        // A head whose arguments do not give every parameter of its trait was
+        // refused where it is written (E0317, E0310, or an argument naming
+        // nothing); its methods have no signature of the trait to agree with.
+        if (decl.generic_params.length() > 0
+                && impl_node.trait_arg_types.length() != decl.generic_params.length()) { return; }
         const owner: TypeRef = this.ctx.decl_index.impl_owner(impl_node, this.ctx.type_arena, "type_resolution/impl conformance");
         if (!owner.is_valid()) { return; }
         const intern: InternTable* = this.ctx.get_intern_table();
@@ -1039,6 +1051,18 @@ type struct TypeResolutionRunner {
             out.push(if (gp != null) { res_ctx.lookup_binding(gp.sym_id) } else { TypeRef::invalid() });
         }
         return out;
+    }
+
+    /// What `This` names in the block `impl_node`: the type its head is for,
+    /// over the arguments the head writes after `for`; invalid for a head
+    /// whose type is not registered.
+    impl_this_type(&this, impl_node: ImplBlock*, res_ctx: ResolutionContext*) -> TypeRef {
+        const parameter_target: TypeRef = impl_node.parameter_target_type(this.resolver.arena);
+        if (parameter_target.is_valid()) { return parameter_target; }
+        const owner: TypeRef = this.ctx.decl_index.impl_owner(impl_node, this.ctx.type_arena, "type_resolution/impl this");
+        if (!owner.is_valid()) { return owner; }
+        const args: [TypeRef] = this.impl_owner_args(impl_node, res_ctx);
+        return this.resolver.owner_this_type(owner, &args, res_ctx);
     }
 
     /// Bind `This` for the methods of a head whose target is a parameter of
@@ -2666,10 +2690,10 @@ type struct TypeResolutionPasses {
         mut upper_next: boolean = true;
         for (mut i: i64 = 0; i < n; i++) {
             if (src[i] == '_') { upper_next = true; continue; }
-            mut piece: string = src.substring(i, 1);
+            mut piece: string = String::from_str(Str::new(src).byte_substring(i, i + 1)).into_raw();
             if (upper_next) {
                 for (mut k: i64 = 0; k < 26; k++) {
-                    if (src[i] == lower[k]) { piece = upper.substring(k, 1); break; }
+                    if (src[i] == lower[k]) { piece = String::from_str(Str::new(upper).byte_substring(k, k + 1)).into_raw(); break; }
                 }
             }
             out = fmt::format("%s%s", out, piece).into_raw();
@@ -3325,6 +3349,143 @@ type struct TypeResolutionPasses {
                 mem::drop(ptypes);
             }
         }
+    }
+
+    /// The discriminant of each of `node`'s variants, by position, as the
+    /// tag's 64-bit pattern.  A null slot, and a variant whose discriminant
+    /// is refused, is 0.
+    ///
+    /// The tags are folded here rather than when the enum is parsed because
+    /// a written discriminant may name a constant or a variant (`Flag::A |
+    /// Flag::B`) that only name resolution binds.  Refused here: a
+    /// discriminant that is not a compile-time integer (E0065), an operation
+    /// in one that overflows its type (E0465), a tag no 64-bit pattern
+    /// holds or the enum's declared integer `base` does not (E0010), and a
+    /// tag two variants share (E0064) - an explicit one or one a variant
+    /// takes after its predecessor's.
+    static enum_discriminants(node: EnumDecl*, base: TypeRef, ctx: mut CompilationContext*) -> [i64] {
+        const ev: ConstEval = ConstEval::new(ctx.const_table, ctx.intern_table, null);
+        const name: string = ctx.intern_table.resolve(node.name);
+        const base_type: Type* = if (base.is_valid()) { ctx.type_arena.lookup(base) } else { null };
+        const base_is_integer: boolean = base_type != null && base_type.kind == TypeKind::Int;
+        mut tags: [i64] = [];
+        mut seen_tags: [i64] = [];
+        mut seen_names: [SymbolStr] = [];
+        for (mut i: i64 = 0; i < node.variants.length(); i++) {
+            const v_decl: DeclarationNode* = node.variants[i];
+            const v: EnumVariant* = DeclarationNode::variant_of(v_decl);
+            if (v == null) { tags.push(0); continue; }
+            const variant_name: string = ctx.intern_table.resolve(v.name);
+            if (v.discriminant != null) {
+                const written: Option<ConstantValue> = ev.discriminant_of(v);
+                if (written.is_none()) {
+                    mut refusal: Diagnostic = Diagnostic::error(
+                        ErrorCode::E0065_NON_CONST_ENUM_DISCRIMINANT,
+                        fmt::format("the discriminant of `%s` is not a compile-time integer", variant_name))
+                        .at_with_label(v.discriminant.span, "not a compile-time integer");
+                    // A bare name that named nothing, spelled like one of
+                    // this enum's variants, is that variant: a variant is
+                    // named through its enum.
+                    const bare: IdentifierExpr* = ExpressionNode::identifier_of(v.discriminant);
+                    const named_nothing: boolean = bare != null && match (bare.res) {
+                        ResSlot::Answered(Res::Def(_))   => { false }
+                        ResSlot::Answered(Res::Local(_)) => { false }
+                        _                                => { true }
+                    };
+                    if (named_nothing && node.variant_position(bare.name) >= 0) {
+                        const leaf: string = ctx.intern_table.resolve(bare.name);
+                        refusal = refusal.help(fmt::format(
+                            "`%s` is a variant of `%s`, and a variant is named through its enum: write `%s::%s`",
+                            leaf, name, name, leaf));
+                    } else {
+                        refusal = refusal.help(fmt::format(
+                            "a compile-time integer is an integer literal, a named constant, a variant written `%s::Variant`, a cast between integer types, or arithmetic over them",
+                            name));
+                    }
+                    ctx.emit_diagnostic(refusal);
+                    tags.push(0);
+                    continue;
+                }
+                if (written.unwrap().overflow != null) {
+                    match (ev.overflow_in(v.discriminant, written.unwrap(),
+                            "where the discriminant is computed, in its operands' types")) {
+                        Option::Some(refusal) => { ctx.emit_diagnostic(refusal); }
+                        Option::None => { }
+                    }
+                    tags.push(0);
+                    continue;
+                }
+            }
+            const tag: Option<FoldedInteger> = ev.variant_tag(node, i);
+            // A variant after a refused discriminant takes no tag of its own;
+            // the refusal is reported where it was written.
+            if (tag.is_none()) { tags.push(0); continue; }
+            const pattern: Option<u64> = tag.unwrap().to_64_bit_pattern();
+            if (pattern.is_none()) {
+                const at: SourceSpan = if (v.discriminant != null) { v.discriminant.span } else { v_decl.span };
+                const label: string = if (v.discriminant != null) { "no 64-bit tag holds this value" }
+                    else { "the discriminant after its predecessor's, which no 64-bit tag holds" };
+                ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0010_NUMBER_TOO_LARGE,
+                    fmt::format("the discriminant of `%s`, %s, does not fit in 64 bits",
+                        variant_name, tag.unwrap().to_decimal_string()))
+                    .at_with_label(at, label));
+                tags.push(0);
+                continue;
+            }
+            // A tag is stored in the base type, so one the base does not hold
+            // would be read back as another variant's, or as none.  A
+            // pointer-sized base holds only what it holds on every target.
+            if (base_is_integer) {
+                const base_kind: IntegerKind = base_type.int_kind();
+                if (!tag.unwrap().held_in(base_kind.narrowest_bit_width(), base_kind.is_signed())) {
+                    const at: SourceSpan = if (v.discriminant != null) { v.discriminant.span } else { v_decl.span };
+                    const label: string = if (v.discriminant != null) { fmt::format("`%s` does not hold this value", base_kind.to_string()).into_raw() }
+                        else { fmt::format("the discriminant after its predecessor's, which `%s` does not hold", base_kind.to_string()).into_raw() };
+                    ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0010_NUMBER_TOO_LARGE,
+                        fmt::format("the discriminant of `%s`, %s, does not fit `%s`, the base type of `%s`",
+                            variant_name, tag.unwrap().to_decimal_string(), base_kind.to_string(), name))
+                        .at_with_label(at, label)
+                        .help(fmt::format("give `%s` a base type that holds every discriminant, or a discriminant `%s` holds",
+                            name, base_kind.to_string())));
+                    tags.push(0);
+                    continue;
+                }
+            }
+            const bits: i64 = pattern.unwrap() as i64;
+            tags.push(bits);
+            mut clash: i64 = -1;
+            for (mut k: i64 = 0; k < seen_tags.length(); k++) {
+                if (seen_tags[k] == bits) { clash = k; break; }
+            }
+            if (clash < 0) {
+                seen_tags.push(bits);
+                seen_names.push(v.name);
+                continue;
+            }
+            // The lowest non-negative tag no variant takes, searched over a
+            // bounded range so an enum of many clashes cannot spin.
+            mut free_tag: i64 = 0;
+            mut found_free: boolean = false;
+            for (mut candidate: i64 = 0; candidate < 1024; candidate += 1) {
+                mut taken: boolean = false;
+                for (mut k: i64 = 0; k < seen_tags.length(); k++) {
+                    if (seen_tags[k] == candidate) { taken = true; break; }
+                }
+                if (!taken) { free_tag = candidate; found_free = true; break; }
+            }
+            mut diag: Diagnostic = Diagnostic::error(
+                ErrorCode::E0064_DUPLICATE_ENUM_DISCRIMINANT,
+                fmt::format("variant `%s` shares discriminant %lld with `%s` in enum `%s`",
+                    variant_name, bits, ctx.intern_table.resolve(seen_names[clash]), name));
+            diag = diag.at_with_label(v_decl.span, fmt::format("duplicate discriminant %lld", bits));
+            if (found_free) {
+                diag = diag.help(fmt::format(
+                    "give `%s` a unique tag (e.g. `= %lld`) or remove the conflicting `= %lld` on the earlier variant",
+                    variant_name, free_tag, bits));
+            }
+            ctx.emit_diagnostic(diag);
+        }
+        return tags;
     }
 
     /// Record a non-generic union's resolved fields and methods on its arena
@@ -4033,12 +4194,8 @@ type struct TypeResolutionPasses {
                         mut impl_ctx: ResolutionContext = runner.make_generic_context(
                             node.generic_params, &runner.res_ctx);
                         runner.bind_trait_args_for_impl(node, &impl_ctx);
-                        const impl_args: [TypeRef] = runner.impl_owner_args(node, &impl_ctx);
-                        const impl_owner: TypeRef = ctx.decl_index.impl_owner(node, ctx.type_arena, "type_resolution/impl bodies");
-                        if (impl_owner.is_valid()) {
-                            impl_ctx.set_this_type(runner.resolver.owner_this_type(impl_owner, &impl_args, &impl_ctx));
-                        }
-                        runner.bind_parameter_head_this(node, &impl_ctx);
+                        const impl_this: TypeRef = runner.impl_this_type(node, &impl_ctx);
+                        if (impl_this.is_valid()) { impl_ctx.set_this_type(impl_this); }
                         for (mut j: i64 = 0; j < node.methods.length(); j++) {
                             const method_decl: DeclarationNode* = node.methods[j];
                             const method: MethodDecl* = DeclarationNode::method_of(method_decl);
@@ -4307,11 +4464,18 @@ type struct TypeResolutionPasses {
                 res_ctx.add_binding(gp.sym_id, gp.name, refs[gpi]);
             }
 
-            // Discriminants come from the declaration itself, which
-            // is also what a compile-time fold of `Enum::Variant`
-            // reads; computing them here as well would let the tag
-            // an expression sees drift from the tag the type carries.
-            const tags: [i64] = node.variant_tags();
+            // The explicit discriminant base (`type enum Foo : i64`), if any,
+            // lowers the tag at the declared C-ABI width instead of the
+            // default i32, and bounds every tag the variants take.
+            mut base: TypeRef = TypeRef::invalid();
+            if (node.discriminant_annotation != null) {
+                base = ctx.type_resolver.resolve(node.discriminant_annotation, &res_ctx);
+                if (base.is_valid()) {
+                    et.set_discriminant_type(base);
+                }
+            }
+
+            const tags: [i64] = TypeResolutionPasses::enum_discriminants(node, base, ctx);
             for (mut j: i64 = 0; j < node.variants.length(); j++) {
                 const variant_decl: DeclarationNode* = node.variants[j];
                 const variant: EnumVariant* = DeclarationNode::variant_of(variant_decl);
@@ -4342,19 +4506,6 @@ type struct TypeResolutionPasses {
 
                 et.add_variant(EnumVariantInfo::new(
                     variant.name, payload_types, tags[j] as u64));
-            }
-
-            // Resolve the explicit discriminant base (`type enum Foo
-            // : i64`), if any, so codegen lowers the tag at the
-            // declared C-ABI width instead of the default i32 - fixing
-            // both FFI width round-trips and large-discriminant
-            // truncation (`Hi = 4294967296` -> 0 under an i32 tag).
-            if (node.discriminant_annotation != null) {
-                const disc: TypeRef = ctx.type_resolver.resolve(
-                    node.discriminant_annotation, &res_ctx);
-                if (disc.is_valid()) {
-                    et.set_discriminant_type(disc);
-                }
             }
 
             // See `sync_struct_members` - layout attrs are propagated

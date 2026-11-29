@@ -17,15 +17,16 @@ import std::core::intrinsics;
 import std::core::option::{ Option };
 import std::core::result::{ Result };
 import std::core::slice::{ Slice, SliceRange };
-import std::core::ops::{ IndexView };
+import std::core::ops::{ Add, IndexView };
 import std::core::cmp::{ Eq, Ord, Ordering };
 import std::core::convert::{ ConversionError, TryFrom };
 import std::core::hash::{ Hash, Hasher };
 import std::core::iter::{ Iterator };
 import std::collections::string::{ String };
-import std::collections::pair::{ Pair };
+import std::core::pair::{ Pair };
 import std::encoding::utf8::{ Utf8, DecodedScalar };
 import std::ffi::libc;
+import std::core::mem;
 
 /// A read-only view of UTF-8 text owned elsewhere: a string literal, a
 /// `String`, a file's bytes. Copying a `Str` copies the view, not the
@@ -38,9 +39,12 @@ public type struct Str {
 
     /// Construct from a NUL-terminated C-style string literal.
     /// The caller certifies that `text` is valid UTF-8 and outlives this view. The
-    /// NUL terminator is not included in the view.
+    /// NUL terminator is not included in the view. A null `text` is the empty
+    /// view, as a null `string` reads as empty text, so a string a C function
+    /// returned null for need not be tested before it is viewed.
     ![implicit]
     public static new(text: string) -> Str {
+        if (text == null) { return Str { bytes: "" as u8*, length: 0 }; }
         return Str { bytes: text as u8*, length: libc::strlen(text) as i64 };
     }
 
@@ -66,15 +70,16 @@ public type struct Str {
     /// Construct a `Str` view from a text source, dispatched on `T` at
     /// compile time:
     ///   - `string` - a NUL-terminated C-string (literal or an
-    ///                   `i8*`/`u8*` cast to `string`); length via
-    ///                   `strlen`, the NUL is not part of the view.
+    ///                   `i8*`/`u8*` cast to `string`), viewed as
+    ///                   `Str::new` views it: the NUL is not part of the
+    ///                   view, and a null one is the empty view.
     ///   - `&Slice<u8>` - an existing byte slice, borrowed verbatim.
     /// The caller certifies the bytes are valid UTF-8 and outlive the
     /// view.  For a raw pointer + length use `from_raw`; the `![implicit]`
     /// `new` remains the implicit `string` -> `Str` conversion.
     public static from<T>(src: T) -> Str {
         return static match (T) {
-            string    => { Str { bytes: src as u8*, length: libc::strlen(src) as i64 } }
+            string    => { Str::new(src) }
             &Slice<u8> => { Str { bytes: src.as_pointer(), length: src.length() } }
         };
     }
@@ -145,7 +150,7 @@ public type struct Str {
     /// inside a multi-byte scalar is the caller's responsibility.
     public byte_substring(&this, start: i64, end: i64) -> Str {
         if (start < 0 || start > end || end > this.length) {
-            core::panic("Str::byte_substring: out of range", intrinsics::location());
+            panic("Str::byte_substring: out of range", intrinsics::location());
         }
         return Str {
             bytes: this.bytes + start,
@@ -171,7 +176,7 @@ public type struct Str {
     }
 
     /// True if this string begins with `prefix` (byte-wise).
-    public starts_with(&this, prefix: &Str) -> boolean {
+    public starts_with(&this, prefix: Str) -> boolean {
         const pl: i64 = prefix.length();
         if (pl > this.length) { return false; }
         if (pl == 0) { return true; }
@@ -180,7 +185,7 @@ public type struct Str {
     }
 
     /// True if this string ends with `suffix` (byte-wise).
-    public ends_with(&this, suffix: &Str) -> boolean {
+    public ends_with(&this, suffix: Str) -> boolean {
         const sl: i64 = suffix.length();
         if (sl > this.length) { return false; }
         if (sl == 0) { return true; }
@@ -192,7 +197,7 @@ public type struct Str {
     /// Byte index of the first occurrence of `needle`, or `None`.
     /// An empty needle matches at index 0. O(n*m) naive scan; inputs in
     /// practice are short. **Not UTF-8-aware** (matches on bytes).
-    public find(&this, needle: &Str) -> Option<i64> {
+    public find(&this, needle: Str) -> Option<i64> {
         const nl: i64 = needle.length();
         if (nl == 0) { return Option::Some(0); }
         if (nl > this.length) { return Option::None; }
@@ -211,7 +216,7 @@ public type struct Str {
 
     /// Byte index of the last occurrence of `needle`, or `None`. An empty
     /// needle matches at `length()`. **Not UTF-8-aware** (matches on bytes).
-    public find_last(&this, needle: &Str) -> Option<i64> {
+    public find_last(&this, needle: Str) -> Option<i64> {
         const nl: i64 = needle.length();
         if (nl > this.length) { return Option::None; }
         mut i: i64 = this.length - nl;
@@ -238,7 +243,7 @@ public type struct Str {
 
     /// The text before and after the first `separator`, or `None` when it
     /// does not occur. Neither half includes the separator.
-    public split_once(&this, separator: &Str) -> Option<Pair<Str, Str>> {
+    public split_once(&this, separator: Str) -> Option<Pair<Str, Str>> {
         match (this.find(separator)) {
             Option::Some(at) => {
                 return Option::Some(Pair::new(this.byte_substring(0, at),
@@ -250,7 +255,7 @@ public type struct Str {
 
     /// The text before and after the last `separator`, or `None` when it
     /// does not occur. Neither half includes the separator.
-    public split_once_from_end(&this, separator: &Str) -> Option<Pair<Str, Str>> {
+    public split_once_from_end(&this, separator: Str) -> Option<Pair<Str, Str>> {
         match (this.find_last(separator)) {
             Option::Some(at) => {
                 return Option::Some(Pair::new(this.byte_substring(0, at),
@@ -262,14 +267,14 @@ public type struct Str {
 
     /// The text after `prefix`, or `None` when this string does not begin
     /// with it. An empty prefix always matches.
-    public strip_prefix(&this, prefix: &Str) -> Option<Str> {
+    public strip_prefix(&this, prefix: Str) -> Option<Str> {
         if (!this.starts_with(prefix)) { return Option::None; }
         return Option::Some(this.byte_substring(prefix.length(), this.length));
     }
 
     /// The text before `suffix`, or `None` when this string does not end
     /// with it. An empty suffix always matches.
-    public strip_suffix(&this, suffix: &Str) -> Option<Str> {
+    public strip_suffix(&this, suffix: Str) -> Option<Str> {
         if (!this.ends_with(suffix)) { return Option::None; }
         return Option::Some(this.byte_substring(0, this.length - suffix.length()));
     }
@@ -277,7 +282,7 @@ public type struct Str {
     /// Length, in bytes, of the longest prefix this string shares with
     /// `other`. **Not UTF-8-aware**: the shared bytes can end inside a
     /// multi-byte scalar.
-    public common_prefix_length(&this, other: &Str) -> i64 {
+    public common_prefix_length(&this, other: Str) -> i64 {
         mut i: i64 = 0;
         while (i < this.length && i < other.length && this.bytes[i] == other.bytes[i]) {
             i = i + 1;
@@ -288,28 +293,28 @@ public type struct Str {
     /// A new `String` with every occurrence of `from` replaced by `to`,
     /// scanning left to right without overlap. An empty `from` matches
     /// nowhere, so the result is an unchanged copy.
-    public replace(&this, from: &Str, to: &Str) -> String {
+    public replace(&this, from: Str, to: Str) -> String {
         mut out: String = String::with_capacity(this.length);
         mut rest: Str = Str { bytes: this.bytes, length: this.length };
         if (from.length() != 0) {
             loop {
                 match (rest.split_once(from)) {
                     Option::Some(halves) => {
-                        out.push(halves.first);
-                        out.push(*to);
+                        out.append(halves.first);
+                        out.append(to);
                         rest = halves.second;
                     }
                     Option::None => { break; }
                 }
             }
         }
-        out.push(rest);
+        out.append(rest);
         return out;
     }
 
     /// Equality with every ASCII letter's case ignored; every other byte
     /// must match exactly.
-    public equals_case_insensitive(&this, other: &Str) -> boolean {
+    public equals_case_insensitive(&this, other: Str) -> boolean {
         if (this.length != other.length) { return false; }
         mut i: i64 = 0;
         while (i < this.length) {
@@ -322,7 +327,7 @@ public type struct Str {
     }
 
     /// True if `needle` appears anywhere in this string.
-    public contains(&this, needle: &Str) -> boolean {
+    public contains(&this, needle: Str) -> boolean {
         match (this.find(needle)) {
             Option::Some(_) => { return true; }
             Option::None    => { return false; }
@@ -371,7 +376,7 @@ public type struct Str {
     /// yields an empty piece. Each yielded
     /// `Str` borrows from this one. `split` on a one-byte separator is
     /// the common case; multi-byte separators are supported too.
-    public split(&this, sep: &Str) -> implement Iterator<Str> {
+    public split(&this, sep: Str) -> implement Iterator<Str> {
         return SplitIterator {
             bytes: this.bytes,
             length: this.length,
@@ -386,7 +391,7 @@ public type struct Str {
     /// Iterator over the pieces between occurrences of `separator`, like
     /// `split`, without the empty ones: a leading, trailing or doubled
     /// separator yields nothing, and an empty string yields no piece.
-    public split_nonempty(&this, separator: &Str) -> implement Iterator<Str> {
+    public split_nonempty(&this, separator: Str) -> implement Iterator<Str> {
         return SplitIterator {
             bytes: this.bytes,
             length: this.length,
@@ -399,8 +404,9 @@ public type struct Str {
     }
 
     /// Iterator over the Unicode scalar values of this string, decoding
-    /// UTF-8 on the fly. Each scalar is yielded as a `u32` in the range
-    /// `[0, char::MAX]`. This is the scalar-level counterpart to
+    /// UTF-8 on the fly. Each scalar is yielded as a `char`, so the
+    /// character methods read it (`c.is_digit()`), and `c as u32` is its
+    /// code point. This is the scalar-level counterpart to
     /// `byte_at`/`as_bytes`, which stay byte-level.
     ///
     /// Decoding is lenient: an invalid lead byte, a truncated or invalid
@@ -408,16 +414,16 @@ public type struct Str {
     /// scalar yields U+FFFD (the replacement character) and advances a
     /// single byte, so the iterator always terminates and never reads
     /// past the end of the view.
-    public chars(&this) -> implement Iterator<u32> {
+    public chars(&this) -> implement Iterator<char> {
         return Chars { bytes: this.bytes, length: this.length, pos: 0 };
     }
 
-    /// Iterator over `(byte_offset, scalar)` pairs: the same scalars as
+    /// Iterator over `(byte_offset, char)` pairs: the same characters as
     /// `chars`, each paired with the byte index at which it begins. The
-    /// pair is `Pair<i64, u32>` (`p.first` is the byte offset, `p.second`
-    /// the scalar). Byte offsets are into this view's bytes, so a
+    /// pair is `Pair<i64, char>` (`p.first` is the byte offset, `p.second`
+    /// the character). Byte offsets are into this view's bytes, so a
     /// four-byte scalar advances the next offset by four.
-    public char_indices(&this) -> implement Iterator<Pair<i64, u32>> {
+    public char_indices(&this) -> implement Iterator<Pair<i64, char>> {
         return CharIndices { bytes: this.bytes, length: this.length, pos: 0 };
     }
 
@@ -445,12 +451,12 @@ public type struct Str {
         const total: i64 = match (this.length.checked_multiply(count)) {
             Option::Some(n) => { n }
             Option::None => {
-                core::panic("Str::repeat: length overflows i64", intrinsics::location())
+                panic("Str::repeat: length overflows i64", intrinsics::location())
             }
         };
         mut out: String = String::with_capacity(total);
         for (mut i: i64 = 0; i < count; i++) {
-            out.push(*this);
+            out.append(*this);
         }
         return out;
     }
@@ -466,8 +472,8 @@ public type struct Str {
         loop {
             match (pieces.next()) {
                 Option::Some(piece) => {
-                    if (!first) { out.push(*this); }
-                    out.push(piece);
+                    if (!first) { out.append(*this); }
+                    out.append(piece);
                     first = false;
                 }
                 Option::None => { break; }
@@ -503,6 +509,14 @@ public type struct Str {
         return this.digits_value(16);
     }
 
+    /// This text read as a `T`: any type with a `TryFrom<Str>`, which the
+    /// integers (in decimal), the floats, `boolean` (`true` or `false`) and
+    /// `char` (exactly one character) have.
+    /// `const port: u16 = text.parse::<u16>()?;`
+    public parse<T>(&this) -> Result<T, ConversionError> where T: TryFrom<Str> {
+        return T::try_from(*this);
+    }
+
     /// The value these bytes write as digits of `radix`, every byte one,
     /// with the refusal saying which way they are not: empty, a byte that is
     /// no digit, or a value past `u64::MAX` - a run of digits that stops
@@ -514,8 +528,8 @@ public type struct Str {
         const bytes: &Slice<u8> = this.as_bytes();
         match (u64::parse_radix_prefix(bytes, radix)) {
             Option::Some(parsed) => {
-                if (parsed.1 == bytes.length()) { return Result::Ok(parsed.0); }
-                const rest: &Slice<u8> = bytes.subslice(parsed.1, bytes.length());
+                if (parsed.second == bytes.length()) { return Result::Ok(parsed.first); }
+                const rest: &Slice<u8> = bytes.subslice(parsed.second, bytes.length());
                 if (u64::parse_radix_prefix(rest, radix).is_some()) {
                     return Result::Err(ConversionError::new("overflow"));
                 }
@@ -664,12 +678,12 @@ internal type struct Chars {
     private pos:    i64;
 }
 
-implement trait Iterator<u32> for struct Chars {
-    next(mut &this) -> Option<u32> {
+implement trait Iterator<char> for struct Chars {
+    next(mut &this) -> Option<char> {
         if (this.pos >= this.length) { return Option::None; }
         const decoded: DecodedScalar = Str::lenient_scalar_at(this.bytes, this.length, this.pos);
         this.pos = this.pos + decoded.length;
-        return Option::Some(decoded.scalar);
+        return Option::Some(decoded.scalar as char);
     }
 }
 
@@ -681,13 +695,13 @@ internal type struct CharIndices {
     private pos:    i64;
 }
 
-implement trait Iterator<Pair<i64, u32>> for struct CharIndices {
-    next(mut &this) -> Option<Pair<i64, u32>> {
+implement trait Iterator<Pair<i64, char>> for struct CharIndices {
+    next(mut &this) -> Option<Pair<i64, char>> {
         if (this.pos >= this.length) { return Option::None; }
         const start: i64 = this.pos;
         const decoded: DecodedScalar = Str::lenient_scalar_at(this.bytes, this.length, this.pos);
         this.pos = this.pos + decoded.length;
-        return Option::Some(Pair::<i64, u32> { first: start, second: decoded.scalar });
+        return Option::Some(Pair::<i64, char> { first: start, second: decoded.scalar as char });
     }
 }
 
@@ -706,6 +720,21 @@ implement trait Eq for struct Str {
             other.bytes as void*,
             this.length as u64
         ) == 0;
+    }
+}
+
+/// A `Str` equals a `string` holding the same bytes, read up to its NUL:
+/// `view == "abc"`.
+implement trait Eq<string> for struct Str {
+    equals(&this, other: &string) -> boolean {
+        return this.equals(&Str::new(*other));
+    }
+}
+
+/// A `Str` equals a `String` holding the same bytes: `view == owned`.
+implement trait Eq<String> for struct Str {
+    equals(&this, other: &String) -> boolean {
+        return this.equals(&other.as_str());
     }
 }
 
@@ -744,6 +773,25 @@ implement trait Ord for struct Str {
     }
 }
 
+// `a + b` with a `Str` on the left is a new `String` holding both texts, as
+// it is with a `String` on the left.  Panics on allocation failure.
+
+implement trait Add<Str, String> for struct Str {
+    add(&this, rhs: &Str) -> String {
+        mut sum: String = String::from_str(*this);
+        sum.append(*rhs);
+        return sum;
+    }
+}
+
+implement trait Add<string, String> for struct Str {
+    add(&this, rhs: &string) -> String {
+        mut sum: String = String::from_str(*this);
+        sum.append(*rhs);
+        return sum;
+    }
+}
+
 // `s[r]` with a range `r` of byte positions is the `Str` of the bytes `r`
 // names.  It panics where the range reaches outside the bytes, starts after
 // its end, or cuts a UTF-8 character: each end must be a char boundary
@@ -754,10 +802,10 @@ implement<R> trait IndexView<R> for struct Str where R: SliceRange {
     view(&this, range: R) -> Str {
         const bounds: (i64, i64) = this.as_bytes().range_bounds(&range);
         if (!this.is_char_boundary(bounds[0])) {
-            core::panic("range start is inside a UTF-8 character: it is not a char boundary", intrinsics::location());
+            panic("range start is inside a UTF-8 character: it is not a char boundary", intrinsics::location());
         }
         if (!this.is_char_boundary(bounds[1])) {
-            core::panic("range end is inside a UTF-8 character: it is not a char boundary", intrinsics::location());
+            panic("range end is inside a UTF-8 character: it is not a char boundary", intrinsics::location());
         }
         return this.byte_substring(bounds[0], bounds[1]);
     }
@@ -807,6 +855,41 @@ implement trait TryFrom<Str> for u8 {
             return Result::Err(ConversionError::new("u8 overflow"));
         }
         return Result::Ok(value as u8);
+    }
+}
+
+implement trait TryFrom<Str> for usize {
+    static try_from(source: Str) -> Result<usize, ConversionError> {
+        const value: u64 = u64::try_from(source)?;
+        if (value > usize::MAX as u64) {
+            return Result::Err(ConversionError::new("usize overflow"));
+        }
+        return Result::Ok(value as usize);
+    }
+}
+
+// `u128` reads its digits itself, since `u64` stops at 2^64: every byte a
+// decimal digit, refused as for `u64` when there is none, a byte is no
+// digit, or the value passes `u128::MAX`.
+implement trait TryFrom<Str> for u128 {
+    static try_from(source: Str) -> Result<u128, ConversionError> {
+        if (source.length() == 0) {
+            return Result::Err(ConversionError::new("empty input"));
+        }
+        const bytes: &Slice<u8> = source.as_bytes();
+        mut value: u128 = 0;
+        for (mut at: i64 = 0; at < bytes.length(); at++) {
+            const byte: u8 = bytes[at];
+            if (byte < '0' as u8 || byte > '9' as u8) {
+                return Result::Err(ConversionError::new("non-digit byte"));
+            }
+            const digit: u128 = (byte - '0' as u8) as u128;
+            if (value > (u128::MAX - digit) / 10) {
+                return Result::Err(ConversionError::new("overflow"));
+            }
+            value = value * 10 + digit;
+        }
+        return Result::Ok(value);
     }
 }
 
@@ -890,5 +973,136 @@ implement trait TryFrom<Str> for i8 {
             return Result::Err(ConversionError::new("i8 out of range"));
         }
         return Result::Ok(value as i8);
+    }
+}
+
+implement trait TryFrom<Str> for isize {
+    static try_from(source: Str) -> Result<isize, ConversionError> {
+        const value: i64 = i64::try_from(source)?;
+        if (value < isize::MIN as i64 || value > isize::MAX as i64) {
+            return Result::Err(ConversionError::new("isize out of range"));
+        }
+        return Result::Ok(value as isize);
+    }
+}
+
+// `i128` reads as `i64` does, over a `u128` magnitude: an optional `+` or
+// `-`, then the digits `u128::try_from` reads.
+private const I128_MIN_MAGNITUDE: u128 = (i128::MAX as u128) + 1;
+
+implement trait TryFrom<Str> for i128 {
+    static try_from(source: Str) -> Result<i128, ConversionError> {
+        if (source.length() == 0) {
+            return Result::Err(ConversionError::new("empty input"));
+        }
+        const first: u8 = source.as_bytes()[0];
+        const negative: boolean = first == '-' as u8;
+        const start: i64 = if (negative || first == '+' as u8) { 1 } else { 0 };
+        if (start == source.length()) {
+            return Result::Err(ConversionError::new("sign with no digits"));
+        }
+        const magnitude: u128 = u128::try_from(source.byte_substring(start, source.length()))?;
+        if (negative) {
+            if (magnitude > I128_MIN_MAGNITUDE) {
+                return Result::Err(ConversionError::new("i128 underflow"));
+            }
+            return Result::Ok(magnitude.wrapping_negate() as i128);
+        }
+        if (magnitude > i128::MAX as u128) {
+            return Result::Err(ConversionError::new("i128 overflow"));
+        }
+        return Result::Ok(magnitude as i128);
+    }
+}
+
+// The whole of the text as one decimal or scientific number (`1.5`,
+// `-2e3`, `.5`), read with C `strtod` in the C locale, so the nearest
+// `f64` is chosen and a printed value reads back exactly. As for the
+// integers, nothing may come before or after the number, a blank
+// included (`" 1.5"`, `"1.5 "`, `"2,5"`), and there is no hexadecimal
+// float, no `inf`, `infinity` or `nan`, and no `_` separator. The decimal
+// point is `.` whatever numeric locale the program has set. Every
+// float-from-text reader in the standard library and the compiler comes
+// through here.
+implement trait TryFrom<Str> for f64 {
+    static try_from(source: Str) -> Result<f64, ConversionError> {
+        const refused: ConversionError = ConversionError::new("not a decimal number");
+        const bytes: &Slice<u8> = source.as_bytes();
+        mut first: i64 = 0;
+        if (first < bytes.length() && (bytes[first] == '+' as u8 || bytes[first] == '-' as u8)) { first = first + 1; }
+        // `strtod` also skips leading blanks and reads a hexadecimal float
+        // and the words `inf`, `infinity` and `nan`; a decimal number
+        // starts with a digit or its point.
+        if (first >= bytes.length() || !(bytes[first].is_digit() || bytes[first] == '.' as u8)) {
+            return Result::Err(refused);
+        }
+        if (bytes[first] == '0' as u8 && first + 1 < bytes.length()
+                && (bytes[first + 1] == 'x' as u8 || bytes[first + 1] == 'X' as u8)) {
+            return Result::Err(refused);
+        }
+        // `strtod` reads the numeric locale's decimal point. Under a locale
+        // whose point is not `.`, text holding that point has a byte a
+        // C-locale read stops at, and any other text is read from a copy
+        // holding the locale's point in place of its first `.`.
+        const point: Str = Str::from(libc::localeconv().decimal_point as string);
+        const point_is_dot: boolean = point.is_empty() || point == Str::new(".");
+        mut terminated: String = String::new();
+        if (point_is_dot) {
+            terminated.append(source);
+        } else {
+            if (source.contains(point)) { return Result::Err(refused); }
+            match (source.split_once(".")) {
+                Option::Some(parts) => { terminated.append(parts.first).append(point).append(parts.second); }
+                Option::None        => { terminated.append(source); }
+            }
+        }
+        const length: i64 = terminated.length();
+        const read: u8* = terminated.as_c_string();
+        mut end: u8* = null;
+        const value: f64 = libc::strtod(read, &end);
+        // `strtod` leaves `end` at the start when it converts nothing, and
+        // short of the end when bytes follow the number.
+        const whole: boolean = end != read && end == read + length;
+        mem::drop(terminated);
+        if (!whole) { return Result::Err(refused); }
+        return Result::Ok(value);
+    }
+}
+
+// An `f64` that an `f32` holds: a finite value past `f32::MAX` is refused,
+// not rounded to infinity.
+implement trait TryFrom<Str> for f32 {
+    static try_from(source: Str) -> Result<f32, ConversionError> {
+        const value: f64 = f64::try_from(source)?;
+        if (value > f32::MAX as f64 || value < f32::MIN as f64) {
+            return Result::Err(ConversionError::new("f32 out of range"));
+        }
+        return Result::Ok(value as f32);
+    }
+}
+
+// Exactly `true` or `false`.
+implement trait TryFrom<Str> for boolean {
+    static try_from(source: Str) -> Result<boolean, ConversionError> {
+        if (source == Str::new("true")) { return Result::Ok(true); }
+        if (source == Str::new("false")) { return Result::Ok(false); }
+        return Result::Err(ConversionError::new("neither true nor false"));
+    }
+}
+
+// Exactly one Unicode scalar.
+implement trait TryFrom<Str> for char {
+    static try_from(source: Str) -> Result<char, ConversionError> {
+        mut found: Option<char> = Option::None;
+        for (character in source.chars()) {
+            if (found.is_some()) {
+                return Result::Err(ConversionError::new("more than one character"));
+            }
+            found = Option::Some(character);
+        }
+        match (found) {
+            Option::Some(character) => { return Result::Ok(character); }
+            Option::None => { return Result::Err(ConversionError::new("empty input")); }
+        }
     }
 }

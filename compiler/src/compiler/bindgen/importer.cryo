@@ -27,6 +27,7 @@ namespace compiler::bindgen::importer;
 
 import compiler::bindgen::clang::{ CXCursor, CXType, CXUnsavedFile, CXSourceRange, CXToken, CXString, CXSourceLocation };
 import compiler::bindgen::type_map::{ CTypeMapper };
+import compiler::lex::{ Token, TokenType };
 import compiler::lex::lexer::{ Lexer };
 import compiler::passes::pass_id::{ PassResult };
 import compiler::diag::{ diagnostic, ErrorCode, sink, snapshot, source_span };
@@ -43,6 +44,7 @@ import compiler::resolver::{ symbol_str, intern_table };
 import compiler::utils;
 import compiler::utils::log::{ Log, LogArea, LogLevel };
 import std::fmt;
+import std::core::convert::{ TryFrom };
 import std::fmt::float;
 import std::ffi::libc;
 import std::collections::string::{ String };
@@ -94,8 +96,8 @@ implement enum CLiteralKind {
         if (spelling.find_byte('.' as u8).is_some()) { return CLiteralKind::Float; }
         // In hexadecimal `e` is a digit and `p` is the exponent, which alone
         // makes a float of `0x1p4`.
-        const hexadecimal: boolean = spelling.starts_with(&Str::new("0x"))
-                                  || spelling.starts_with(&Str::new("0X"));
+        const hexadecimal: boolean = spelling.starts_with("0x")
+                                  || spelling.starts_with("0X");
         const exponent: u8 = if (hexadecimal) { 'p' as u8 } else { 'e' as u8 };
         if (spelling.find_byte(exponent).is_some()
                 || spelling.find_byte(exponent.to_ascii_uppercase()).is_some()) {
@@ -136,8 +138,8 @@ private type struct CInteger {
         mut suffix: i64 = digits;
         match (u64::parse_radix_prefix(bytes.subslice(digits, bytes.length()), radix)) {
             Option::Some(read) => {
-                magnitude = read.0;
-                suffix = digits + read.1;
+                magnitude = read.first;
+                suffix = digits + read.second;
             }
             Option::None => { }
         }
@@ -206,7 +208,7 @@ private type struct CFloat {
             at = at + exponent;
         }
         if (at != bytes.length()) { return Option::None; }
-        return float::parse_f64(digits);
+        return f64::try_from(Str::new(digits)).ok();
     }
 
     /// How many decimal digits run from `at` in `bytes`.
@@ -226,7 +228,7 @@ private type struct CFloat {
         mut digits: i64 = 0;
         mut scale: i64 = 0;
         match (u64::parse_radix_prefix(body, 16)) {
-            Option::Some(read) => { mantissa = read.0; digits = read.1; }
+            Option::Some(read) => { mantissa = read.first; digits = read.second; }
             Option::None => { }
         }
         mut at: i64 = digits;
@@ -234,11 +236,11 @@ private type struct CFloat {
             at = at + 1;
             match (u64::parse_radix_prefix(body.subslice(at, body.length()), 16)) {
                 Option::Some(read) => {
-                    if (digits + read.1 >= u64::MAX_HEX_DIGITS) { return Option::None; }
-                    mantissa = (mantissa << ((4 * read.1) as u64)) | read.0;
-                    scale = -4 * read.1;
-                    digits = digits + read.1;
-                    at = at + read.1;
+                    if (digits + read.second >= u64::MAX_HEX_DIGITS) { return Option::None; }
+                    mantissa = (mantissa << ((4 * read.second) as u64)) | read.first;
+                    scale = -4 * read.second;
+                    digits = digits + read.second;
+                    at = at + read.second;
                 }
                 Option::None => { }
             }
@@ -920,7 +922,7 @@ type struct Importer {
     /// identifier char there and is correctly NOT treated as an operator.
     static is_operator_spelling(name: string) -> boolean {
         if (name.length() < 9) { return false; }
-        if (!name.starts_with("operator")) { return false; }
+        if (!Str::new(name).starts_with("operator")) { return false; }
         const p: u8* = name as u8*;
         const c: u8 = p[8];
         return !(c.is_alpha() || c.is_digit() || c == '_' as u8);
@@ -1465,7 +1467,16 @@ type struct Importer {
             }
         }
         const vnode: mut EnumVariant* = EnumVariant::new(cname);
-        vnode.set_explicit_value(value);
+        // The value as written source would give it: its magnitude, negated
+        // when it is below zero.
+        const magnitude: u64 = if (value < 0) { value.wrapping_negate() as u64 } else { value as u64 };
+        mut written: mut ExpressionNode* = ExpressionNode::literal(
+            fmt::format("%llu", magnitude).into_raw(), LiteralKind::Integer, SourceSpan::none());
+        if (value < 0) {
+            written = ExpressionNode::synthetic_unary(
+                Token::new(TokenType::Minus, "-", 0, 0), written, SourceSpan::none());
+        }
+        vnode.discriminant = written;
         this.cur_enum.variants.push(DeclarationNode::of(DeclKind::Variant(vnode), SourceSpan::none()));
         this.cur_enum_values.push(value);
         this.cur_enum_value_names.push(cname);
@@ -1837,17 +1848,17 @@ type struct Importer {
         // the include line, so it is reused verbatim.
         mut src: String = String::new();
         if (unsaved != null && num_unsaved > 0) {
-            src.push(Str::new((*unsaved).contents as string));
+            src.append(Str::new((*unsaved).contents as string));
             src.push_byte(10 as u8);
         } else {
-            src.push(f"#include \"{Importer::to_forward_slashes(source_filename as string)}\"\n");
+            src.append(f"#include \"{Importer::to_forward_slashes(source_filename as string)}\"\n");
         }
         // The probe must accept whatever type the expression has, which each
         // language spells differently: `auto` is C++'s, `__auto_type` the C one.
         const auto_kw: string = if (this.is_cpp) { "auto" } else { "__auto_type" };
         for (mut i: i64 = 0; i < this.probe_names.length(); i++) {
             const nm: string = this.ctx.intern_table.resolve(this.probe_names[i]);
-            src.push(f"#ifdef {nm}\n{auto_kw} {PROBE_PREFIX}{i} = ({nm});\n#endif\n");
+            src.append(f"#ifdef {nm}\n{auto_kw} {PROBE_PREFIX}{i} = ({nm});\n#endif\n");
         }
 
         // `src` is not changed again before the parse below reads it.
@@ -1883,7 +1894,7 @@ type struct Importer {
             return clang::VISIT_CONTINUE;
         }
         const imp: mut Importer* = client as mut Importer*;
-        const digits: Option<Str> = Str::new(imp.spelling_of(cursor)).strip_prefix(&Str::new(PROBE_PREFIX));
+        const digits: Option<Str> = Str::new(imp.spelling_of(cursor)).strip_prefix(Str::new(PROBE_PREFIX));
         if (digits.is_none()) { return clang::VISIT_CONTINUE; }
         const idx: i64 = u64::parse_radix(digits.unwrap().as_bytes(), 10).unwrap_or(0) as i64;
         if (idx < 0 || idx >= imp.probe_names.length()) { return clang::VISIT_CONTINUE; }
@@ -2344,9 +2355,9 @@ type struct Importer {
             for (mut i: i64 = 0; i < this.mac_names.length(); i++) {
                 if (!this.mac_names[i].equals(tsym)) { continue; }
                 // A bound const's text is a literal this importer wrote.
-                match (float::parse_f64(this.mac_texts[i])) {
-                    Option::Some(value) => { *out = value; return true; }
-                    Option::None => { return false; }
+                match (f64::try_from(Str::new(this.mac_texts[i]))) {
+                    Result::Ok(value) => { *out = value; return true; }
+                    Result::Err(_) => { return false; }
                 }
             }
         }
@@ -2361,7 +2372,7 @@ type struct Importer {
         if (sl <= 0) { return spell; }
         const last: char = spell[sl - 1];
         if (last == 'f' || last == 'F' || last == 'l' || last == 'L') {
-            return spell.substring(0, sl - 1);
+            return String::from_str(Str::new(spell).byte_substring(0, sl - 1)).into_raw();
         }
         return spell;
     }
@@ -2396,7 +2407,7 @@ type struct Importer {
         // `u`/`U`).  A `"` opens a string; a `'` opens a character.
         const slen: i64 = spell.length() as i64;
         mut open: i64 = -1;
-        mut q: char = 0;
+        mut q: char = '\0';
         for (mut p: i64 = 0; p < slen; p++) {
             const ch: char = spell[p];
             if (ch == '"' || ch == '\'') { open = p; q = ch; break; }
@@ -2409,7 +2420,7 @@ type struct Importer {
             return;
         }
 
-        const inner: string = spell.substring(open + 1, close - open - 1);
+        const inner: string = String::from_str(Str::new(spell).byte_substring(open + 1, close)).into_raw();
         if (q == '"') {
             const decoded: String = Lexer::process_escape_sequences(inner);
             const byte_length: i64 = decoded.length() as i64;
@@ -2579,10 +2590,10 @@ type struct Importer {
         const directory: Option<Path> = Path::from(executable.as_str()).parent();
         if (directory.is_none()) { return String::new(); }
         const tree: PathBuf = directory.unwrap().join("..");
-        mut stdlib: String = String::from_str(tree.as_path().join("stdlib").as_path().as_str());
+        const stdlib: String = String::from_str(tree.as_path().join("stdlib").as_path().as_str());
         if (!PrebuiltCache::shipped(stdlib.as_c_string() as string)) { return String::new(); }
         const version: Str = Str::new(LTargetMachine::llvm_version());
-        const major: Str = match (version.split_once(&Str::new("."))) {
+        const major: Str = match (version.split_once(".")) {
             Option::Some(parts) => { parts.first }
             Option::None        => { version }
         };
@@ -2709,7 +2720,7 @@ type struct Importer {
     /// `#include "..."` would otherwise put a backslash where C reads an escape;
     /// clang accepts forward slashes on every host.
     static to_forward_slashes(path: string) -> String {
-        return String::from_string(path).replace(&Str::new("\\"), &Str::new("/"));
+        return String::from_string(path).replace("\\", "/");
     }
 
     /// Extract directory component from a file path.

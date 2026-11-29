@@ -51,7 +51,7 @@ import std::core::{ option, mem };
 import std::collections::hashmap::{ HashMap };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
-import std::collections::pair::{ Pair };
+import std::core::pair::{ Pair };
 import std::core::iter::{ Iterator };
 import std::fmt;
 import compiler::utils::log::{ Log, LogArea, LogLevel };
@@ -74,7 +74,7 @@ import compiler::ast::expression::{
 import compiler::ast::node::{ ProgramNode };
 import compiler::ast::node_locator::{ annotation_span };
 import compiler::ast::pattern::{
-    ConstantPattern, EnumPattern, MatchArmNode, Pattern, PatternKind, StaticMatchArmNode
+    ConstantPattern, EnumPattern, LiteralPattern, MatchArmNode, Pattern, PatternKind, StaticMatchArmNode
 };
 import compiler::ast::statement::{
     AsmBlockStmt, AsmOperand, BlockStmt, DeclStmt, DoWhileStmt, ExprStmt, ForStmt, IfStmt,
@@ -1312,7 +1312,7 @@ type struct SemaVisitor {
                     if (node.expression != null) { node.expression.span } else { stmt.span }, "a returned value",
                     SourceSpan::none());
                 if (!this.checker.can_assign(expr_type, declared)) {
-                    match (this.convert_through_trait(node.expression, expr_type, declared)) {
+                    match (this.convert_where_declared(node.expression, expr_type, declared)) {
                         TraitConversionOutcome::Converted(c) => { node.expression = c; }
                         TraitConversionOutcome::Refused => { }
                         TraitConversionOutcome::Mismatch => {
@@ -1470,7 +1470,73 @@ type struct SemaVisitor {
         }
         this.patterns.check_match_exhaustive(node.subject, subject_type, node.arms, stmt.span);
         this.patterns.check_duplicate_default_arm(node.arms);
+        this.resolve_text_patterns(node.arms, subject_type);
         this.patterns.check_literal_patterns(node.arms, subject_type);
+    }
+
+    /// Give each string pattern of `arms` whose subject, of `subject_type`,
+    /// is not a `string` the test that takes its arm: the subject `==` the
+    /// literal converted to the subject's type, the pattern declaring that
+    /// type for it as a typed binding does (`convert_where_declared`).  The
+    /// `==` is resolved as a written one between two values of the type is,
+    /// so the type's `Eq` answers it.  The subject is read through a local
+    /// of its own, which the match binds to it where the patterns are
+    /// tested, so it is evaluated once.  A literal that does not convert is
+    /// left without a test, for `check_literal_patterns` to refuse.
+    resolve_text_patterns(mut &this, arms: &[mut MatchArmNode*], subject_type: TypeRef) -> void {
+        if (!subject_type.is_valid()) { return; }
+        const subject: Type* = this.arena.lookup(subject_type);
+        if (subject == null || subject.is_error() || subject.kind == TypeKind::String) { return; }
+        // A spelling no source can write: the local is reached through its
+        // binding identity, never by name.
+        const name: SymbolStr = this.intern.intern("match.subject");
+        mut subject_sym: SymbolID = SymbolID::invalid();
+        // The test is typed on its own, not as the value the match is.
+        const outer_expected: TypeRef = this.state.expected_type;
+        this.state.expected_type = TypeRef::invalid();
+        for (mut i: i64 = 0; i < arms.length(); i++) {
+            const arm: MatchArmNode* = arms[i];
+            if (arm == null) { continue; }
+            for (mut j: i64 = 0; j < arm.patterns.length(); j++) {
+                mut pat: mut Pattern* = arm.patterns[j];
+                if (pat == null) { continue; }
+                const lit: mut LiteralPattern* = match (pat.kind) {
+                    PatternKind::Literal(l) => { l }
+                    _                       => { null }
+                };
+                if (lit == null || lit.literal_kind != LiteralKind::String) { continue; }
+                const span: SourceSpan = pat.span;
+                mut text: mut ExpressionNode* = ExpressionNode::literal(this.intern.resolve(lit.value), LiteralKind::String, span);
+                text.generated = true;
+                const text_type: TypeRef = this.resolve_expr(text);
+                mut converted: mut ExpressionNode* = null;
+                match (this.convert_where_declared(text, text_type, subject_type)) {
+                    TraitConversionOutcome::Converted(c) => { converted = c; }
+                    TraitConversionOutcome::Refused      => { pat.has_error = true; }
+                    TraitConversionOutcome::Mismatch     => { }
+                }
+                if (converted == null) { continue; }
+                if (!subject_sym.is_valid()) { subject_sym = this.resolver.alloc_synthetic_binding(); }
+                const save: i64 = this.scopes.save_scope();
+                this.scopes.declare(subject_sym, subject_type, false);
+                mut reference: mut ExpressionNode* = ExpressionNode::identifier_expr(name, span);
+                ExpressionNode::identifier_of(reference).set_res(Res::Local(subject_sym));
+                reference.generated = true;
+                const op: Token = Token::new(TokenType::EqualEqual, "==", span.start_line as int, span.start_col as int);
+                mut equals: mut ExpressionNode* = ExpressionNode::binary_expr(op, reference, converted, span);
+                equals.generated = true;
+                const result: TypeRef = this.resolve_expr(equals);
+                this.scopes.restore_scope(save);
+                const result_type: Type* = if (result.is_valid()) { this.arena.lookup(result) } else { null };
+                if (result_type == null || result_type.kind != TypeKind::Bool) {
+                    // The `==` reported why the subject's type cannot answer it.
+                    pat.has_error = true;
+                    continue;
+                }
+                lit.set_equals(equals, subject_sym);
+            }
+        }
+        this.state.expected_type = outer_expected;
     }
 
     visit_static_match_stmt(mut &this, stmt: Stmt*, node: mut StaticMatchStmt*) -> void {
@@ -1805,39 +1871,56 @@ type struct SemaVisitor {
                 // The loop calls `Iterator::next` on this binding, so the
                 // scrutinee is an iterator when its type implements the
                 // language's `Iterator` - never because it has a method
-                // spelled `next`.  A collection that is not one is iterated
-                // through its `iter()`.
+                // spelled `next`.  Anything else is consumed through the
+                // language's `Iterable`, and the loop drives the iterator its
+                // `iterate` returns: the value itself must implement it, as a
+                // reference gives away nothing it refers to.  A reference to a
+                // slice - what a fixed array's loop is lowered to - is the one
+                // reference the loop reads through: the slice is a view, and
+                // the loop takes a copy of it.
                 const iterator_id: DefId = this.ctx.generic_registry.wellknown(LangItem::Iterator);
                 if (!this.receiver_implements(init_type, iterator_id)) {
-                    const owner_ref: TypeRef = this.types.method_owner_ref(this.receiver_subject(init_type));
-                    if (owner_ref.is_valid()) {
-                        if (this.ctx.decl_index.lookup_family_entries(
-                                FamilyOwner::Type(owner_ref), this.intern.intern("iter")).length() > 0) {
-                            const orig_init: mut ExpressionNode* = var_node.initializer;
-                            const wrap_span: SourceSpan = orig_init.span;
-                            mut iter_member: mut ExpressionNode* = ExpressionNode::member_access_expr(orig_init, this.intern.intern("iter"), wrap_span, wrap_span);
-                            mut iter_call: mut ExpressionNode* = ExpressionNode::call_expr(iter_member, wrap_span);
-                            // Nothing spells `.iter()`: the collection is
-                            // written at this span, the call around it is not.
-                            iter_member.generated = true;
-                            iter_call.generated = true;
-                            var_node.set_initializer(iter_call);
-                            init_type = this.resolve_expr(var_node.initializer);
-                        }
+                    const iterable_id: DefId = this.ctx.generic_registry.wellknown(LangItem::Iterable);
+                    if (this.arena.is_slice_reference(init_type)) {
+                        const subject: mut ExpressionNode* = var_node.initializer;
+                        const at: SourceSpan = subject.span;
+                        const star_tok: Token = Token::new(TokenType::Star, "*", at.start_line as int, at.start_col as int);
+                        mut view: mut ExpressionNode* = ExpressionNode::synthetic_unary(star_tok, subject, at);
+                        view.generated = true;
+                        var_node.set_initializer(view);
+                        init_type = this.resolve_expr(var_node.initializer);
+                    }
+                    const consumed_type: TypeRef = init_type;
+                    const consumed: boolean = init_type.is_valid() && this.value_implements(init_type, iterable_id);
+                    if (consumed) {
+                        const subject: mut ExpressionNode* = var_node.initializer;
+                        const at: SourceSpan = subject.span;
+                        mut iterate_member: mut ExpressionNode* = ExpressionNode::member_access_expr(
+                            subject, this.intern.intern("iterate"), at, at);
+                        mut access: mut MemberAccessExpr* = ExpressionNode::member_access_of(iterate_member);
+                        access.set_resolved_trait_item(iterable_id,
+                            this.ctx.generic_registry.trait_item_slot(iterable_id, access.member));
+                        mut iterate_call: mut ExpressionNode* = ExpressionNode::call_expr(iterate_member, at);
+                        // Nothing spells `.iterate()`: the value is written
+                        // at this span, the call around it is not.
+                        iterate_member.generated = true;
+                        iterate_call.generated = true;
+                        var_node.set_initializer(iterate_call);
+                        init_type = this.resolve_expr(var_node.initializer);
                     }
                     // Refused once, here, at the scrutinee: the binding keeps
                     // no type, so the `next` call the loop makes on it reports
-                    // nothing further.  An `iter()` that failed has already
-                    // said why.
+                    // nothing further.  An `iterate()` that failed has already
+                    // said why.  A generic body's subject is judged by each
+                    // copy, except one consumed through `Iterable`: there the
+                    // iterator `iterate` returns is known to no bound, and no
+                    // copy answers the loop's `next` on it, so the body is
+                    // refused once, as written.
                     if (init_type.is_valid() && !this.receiver_implements(init_type, iterator_id)) {
                         if (!this.state.in_symbolic_check) {
-                            const shown: string = this.arena.resolve_display_name_short(
-                                this.receiver_subject(init_type));
-                            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
-                                fmt::format("`%s` does not implement `Iterator`", shown));
-                            d = d.at_with_label(var_node.initializer.span,
-                                fmt::format("no `implement trait Iterator for %s` selects an implementation here", shown));
-                            this.ctx.emit_diagnostic(d);
+                            this.refuse_loop_subject(init_type, iterable_id, var_node.initializer.span);
+                        } else if (consumed) {
+                            this.refuse_generic_iterable_loop(consumed_type, init_type, var_node.initializer.span);
                         }
                         init_type = TypeRef::invalid();
                     }
@@ -1892,28 +1975,21 @@ type struct SemaVisitor {
                         SourceSpan::covering(decl.name_span.end_point(), annotation_span(var_node.type_annotation))
                     } else { SourceSpan::none() });
                 if (!this.checker.can_assign(init_type, var_node.resolved_type)) {
-                    match (this.convert_through_trait(var_node.initializer, init_type, var_node.resolved_type)) {
+                    match (this.convert_where_declared(var_node.initializer, init_type, var_node.resolved_type)) {
                         TraitConversionOutcome::Converted(c) => {
                             var_node.set_initializer(c);
                             init_type = var_node.resolved_type;
                         }
                         TraitConversionOutcome::Refused => { }
                         TraitConversionOutcome::Mismatch => {
-                            const conv: mut ExpressionNode* = this.calls.build_implicit_conversion(
-                                this, var_node.initializer, init_type, var_node.resolved_type);
-                            if (conv != null) {
-                                var_node.set_initializer(conv);
-                                init_type = var_node.resolved_type;
-                            } else {
-                                const var_name: string = this.intern.resolve(var_node.name);
-                                const value_span: SourceSpan = if (var_node.initializer != null) { var_node.initializer.span } else { decl.span };
-                                const ann_span: SourceSpan = annotation_span(var_node.type_annotation);
-                                this.diag.emit_declared_mismatch(
-                                    ErrorCode::E0200_TYPE_MISMATCH, value_span, var_node.resolved_type,
-                                    var_node.type_annotation, init_type,
-                                    fmt::format("`%s` was declared with this type; the initializer must match", var_name).into_raw(),
-                                    ann_span, var_node.initializer);
-                            }
+                            const var_name: string = this.intern.resolve(var_node.name);
+                            const value_span: SourceSpan = if (var_node.initializer != null) { var_node.initializer.span } else { decl.span };
+                            const ann_span: SourceSpan = annotation_span(var_node.type_annotation);
+                            this.diag.emit_declared_mismatch(
+                                ErrorCode::E0200_TYPE_MISMATCH, value_span, var_node.resolved_type,
+                                var_node.type_annotation, init_type,
+                                fmt::format("`%s` was declared with this type; the initializer must match", var_name).into_raw(),
+                                ann_span, var_node.initializer);
                         }
                     }
                 }
@@ -2644,6 +2720,62 @@ type struct SemaVisitor {
         return this.trait_checker().type_satisfies_opaque_bound(subject, trait_id);
     }
 
+    /// Whether a value of type `ty` - the value itself, never what it refers
+    /// or points to - implements `trait_id`: a parameter by a bound naming
+    /// it, a concrete type by an implementation.  A reference implements
+    /// only what an implementation for the reference gives.
+    value_implements(&this, ty: TypeRef, trait_id: DefId) -> boolean {
+        if (!trait_id.is_valid()) { return false; }
+        mut subject: TypeRef = ty;
+        mut t: Type* = this.arena.lookup(subject);
+        while (t != null && t.kind == TypeKind::InstantiatedType && t.as_instantiated().has_resolved_type()) {
+            subject = t.as_instantiated().resolved_type;
+            t = this.arena.lookup(subject);
+        }
+        if (t == null) { return false; }
+        if (t.kind == TypeKind::Reference || t.kind == TypeKind::Pointer) {
+            return this.trait_checker().type_satisfies_opaque_bound(subject, trait_id);
+        }
+        const param: GenericParamType* = this.binding.receiver_type_param(subject);
+        if (param != null && this.binding.param_bounded_by(param, trait_id)) { return true; }
+        return this.trait_checker().type_satisfies_opaque_bound(subject, trait_id);
+    }
+
+    /// E0306 for a `for` loop over `ty`, written at `at`, which is neither an
+    /// `Iterator` nor an `Iterable`.  A reference or a pointer to a value
+    /// that is `Iterable` is told the loop consumes what it loops over.
+    refuse_loop_subject(&this, ty: TypeRef, iterable_id: DefId, at: SourceSpan) -> void {
+        const shown: string = this.arena.resolve_display_name_short(ty);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
+            fmt::format("`%s` cannot be looped over: it implements neither `Iterator` nor `Iterable`", shown));
+        d = d.at_with_label(at,
+            fmt::format("no `implement trait Iterable for %s` selects an implementation here", shown));
+        const referred: TypeRef = this.receiver_subject(ty);
+        if (!referred.equals(ty) && this.value_implements(referred, iterable_id)) {
+            d = d.help(fmt::format(
+                "a loop consumes what it loops over, and a reference gives away nothing it refers to: loop over the `%s` itself to consume it, or over an iterator that borrows its elements, such as `iterate_references()`",
+                this.arena.resolve_display_name_short(referred)));
+        }
+        this.ctx.emit_diagnostic(d);
+    }
+
+    /// E0306 for a `for` loop in a generic body over `subject`, a value the
+    /// bounds in scope make `Iterable` and not an `Iterator`, written at
+    /// `at`: `iteration` is what its `iterate` returns, and the loop's `next`
+    /// on it is answered by no copy of the body, a bound written on the
+    /// projection included.  The help names the form that works, a
+    /// parameter bounded by `Iterator`.
+    refuse_generic_iterable_loop(&this, subject: TypeRef, iteration: TypeRef, at: SourceSpan) -> void {
+        const shown: string = this.arena.resolve_display_name_short(subject);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
+            fmt::format("`%s` cannot be looped over in a generic body: a loop over a parameter bounded by `Iterable` is not supported", shown));
+        d = d.at_with_label(at,
+            fmt::format("the loop would drive `%s`, the iterator `iterate` returns, and a generic body does not drive an iterator it reaches through `Iterable`",
+                this.arena.resolve_display_name_short(iteration)));
+        d = d.help("bound the parameter by `Iterator` and pass it the iterator, `iterate()` of the collection, or loop where the collection's type is known, outside the generic body");
+        this.ctx.emit_diagnostic(d);
+    }
+
     /// Decide whether operand type `ty` overloads `map`'s operator and, if so,
     /// build + resolve the trait-method call, returning the resolved desugar
     /// expression (its `resolved_type` set) for the caller to attach.  Returns
@@ -2990,7 +3122,7 @@ type struct SemaVisitor {
         const user_type: boolean = referent_t.kind == TypeKind::Struct || referent_t.kind == TypeKind::Enum
             || referent_t.kind == TypeKind::InstantiatedType;
         if (!equality && referent_t.kind == TypeKind::Float) {
-            const receiver: string = if (a.starts_with("&")) { fmt::format("(%s)", a).into_raw() } else { a };
+            const receiver: string = if (Str::new(a).starts_with("&")) { fmt::format("(%s)", a).into_raw() } else { a };
             diag = diag.help(fmt::format("%s; compare the values the references refer to, `%s %s %s`, or order them by `total_compare`, the IEEE-754 total order: `%s.total_compare(%s).%s()`",
                 TraitChecker::float_has_no_order(shown), a_value, op_shown, b_value, receiver, b, map.ord_pred).into_raw());
         } else if (this.checker.check_binary_op(op, referent, referent).success) {
@@ -3176,7 +3308,15 @@ type struct SemaVisitor {
         const right_text: string = if (right_t == null) { "" } else { this.arena.format_display(right_t) };
         mut bound: string = trait_path;
         mut applicability: Applicability = Applicability::MachineApplicable;
-        if (arity == 2 && right_text != "") {
+        // A parameter whose default is the right operand's type is left
+        // out, as the use would write it (`T: Eq` is `T: Eq<T>`).
+        const defaulted: [TypeRef] = this.ctx.type_resolver.trait_arguments_with_defaults(
+            lang_def, [], this.binding.peel_all_indirection(ty));
+        const right_by_default: boolean = arity == 1 && defaulted.length() == 1 && right.is_valid()
+            && defaulted[0].equals(this.binding.peel_all_indirection(right));
+        if (right_by_default) {
+            bound = trait_path;
+        } else if (arity == 2 && right_text != "") {
             bound = fmt::format("%s<%s, ...>", trait_path, right_text).into_raw();
             applicability = Applicability::HasPlaceholders;
         } else if (arity != 0) {
@@ -3259,7 +3399,7 @@ type struct SemaVisitor {
                 && this.symbolic.symbolic_judgeable(lhs) && this.symbolic.symbolic_judgeable(rhs)
                 && !this.checker.can_assign(rhs, lhs)
                 && !this.types.indirection_spelling_compatible(rhs, lhs)) {
-                match (this.convert_through_trait(bin.right, rhs, lhs)) {
+                match (this.convert_where_declared(bin.right, rhs, lhs)) {
                     TraitConversionOutcome::Converted(c) => { bin.right = c; }
                     TraitConversionOutcome::Refused => { }
                     TraitConversionOutcome::Mismatch => {
@@ -3600,9 +3740,9 @@ type struct SemaVisitor {
         if (folded.is_none() || folded.unwrap() >= 0) { return false; }
         const compound: boolean = op.is_assignment_op();
         const base: TokenType = if (compound) { op.compound_base() } else { op };
-        const value: string = folded.unwrap().to_decimal_string();
+        const value: string = folded.unwrap().to_string().into_raw();
         const magnitude: i128 = 0 - folded.unwrap();
-        const shown_magnitude: string = magnitude.to_decimal_string();
+        const shown_magnitude: string = magnitude.to_string().into_raw();
         const type_name: string = this.types.type_display_name(unsigned_type);
         const written: string = this.calls.place_text(unsigned_operand);
         const place: string = if (written.length() > 0) { written } else { "value" };
@@ -3634,7 +3774,7 @@ type struct SemaVisitor {
                 else { fmt::format("%s %s %s", place, opposite.to_string(), shown_magnitude) });
         } else if (base == TokenType::Amp || base == TokenType::Pipe || base == TokenType::Caret) {
             // A complement beside the unsigned operand is its bit pattern.
-            const complement: string = (magnitude - 1).to_decimal_string();
+            const complement: string = (magnitude - 1).to_string().into_raw();
             refusal = refusal.help_with_example(
                 fmt::format("for the bits of %s at `%s`'s width, write its complement", value, type_name),
                 fmt::format("%s %s ~%s", place, op.to_string(), complement));
@@ -3647,7 +3787,7 @@ type struct SemaVisitor {
             // The narrowest signed type holding every value of the target;
             // a 128-bit target has none, so its sign is computed in `i128`.
             const bits: u64 = target.int_kind().bit_width();
-            const signed_width: string = (if (bits >= 64) { 128 as u64 } else { bits * 2 }).to_decimal_string();
+            const signed_width: string = (if (bits >= 64) { 128 as u64 } else { bits * 2 }).to_string().into_raw();
             const signed_operand: string = fmt::format("(%s as i%s)", place, signed_width).into_raw();
             const operation: string = if (negative_first) { fmt::format("%s %s %s", value, base.to_string(), signed_operand).into_raw() }
                 else { fmt::format("%s %s %s", signed_operand, base.to_string(), value).into_raw() };
@@ -4153,8 +4293,9 @@ type struct SemaVisitor {
     /// indirection.  Indexing a pointer reads through that pointer alone -
     /// `p[i]` is `*(p + i)` - so its own level decides, whatever the
     /// element points at and whatever borrow holds the pointer: `p[0] = q`
-    /// with `p: (const u8*)*` writes the writable outer level.  Any other
-    /// indexed value is reached through its indirections as a member is.
+    /// with `p: (const u8*)*` writes the writable outer level.  A `string`
+    /// is a read-only pointer to its bytes, so `s[i]` is never written.  Any
+    /// other indexed value is reached through its indirections as a member is.
     index_access(&this, array: ExpressionNode*) -> Option<PlaceAccess> {
         mut walk: Type* = this.arena.lookup(array.resolved_type);
         while (walk != null && walk.kind == TypeKind::Reference) {
@@ -4162,6 +4303,9 @@ type struct SemaVisitor {
         }
         if (walk != null && walk.kind == TypeKind::Pointer) {
             return Option::Some(if (walk.as_pointer().const_pointee) { PlaceAccess::ReadOnlyPointer(array) } else { PlaceAccess::Writable });
+        }
+        if (walk != null && walk.kind == TypeKind::String) {
+            return Option::Some(PlaceAccess::ReadOnlyPointer(array));
         }
         return this.indirection_access(array);
     }
@@ -4199,6 +4343,12 @@ type struct SemaVisitor {
                     const inst: InstantiatedType* = walk.as_instantiated();
                     if (!inst.has_resolved_type()) { return last; }
                     walk = this.arena.lookup(inst.resolved_type);
+                }
+                TypeKind::String => {
+                    // A `string` is a read-only pointer to bytes, which only
+                    // a `*` reaches; it has no member to reach through it.
+                    if (outermost_only) { return Option::Some(PlaceAccess::ReadOnlyPointer(through)); }
+                    return last;
                 }
                 _ => { return last; }
             }
@@ -4265,7 +4415,15 @@ type struct SemaVisitor {
         diag = diag.at_with_label(span, label);
         match (access) {
             PlaceAccess::ReadOnlyPointer(_) => {
-                diag = diag.help("nothing is written through a `T*`; take a `mut T*` where the place is written");
+                mut pointer_t: Type* = this.arena.lookup(holder.resolved_type);
+                while (pointer_t != null && pointer_t.kind == TypeKind::Reference) {
+                    pointer_t = this.arena.lookup(pointer_t.as_reference().referent);
+                }
+                if (pointer_t != null && pointer_t.kind == TypeKind::String) {
+                    diag = diag.help("nothing is written through a `string`; write the bytes through a `mut u8*` to storage the program owns");
+                } else {
+                    diag = diag.help("nothing is written through a `T*`; take a `mut T*` where the place is written");
+                }
             }
             PlaceAccess::ConstBinding(_) => {
                 diag = diag.help("declare the binding with `mut` to write it");
@@ -4508,15 +4666,56 @@ type struct SemaVisitor {
             operand.span);
     }
 
+    /// Convert `expr`, of type `from`, where `to` is declared for it - a
+    /// typed binding's initializer, a returned value, an assigned value, a
+    /// struct literal's field: through a trait, and where no trait makes
+    /// the one into the other, through the `![implicit]` converter
+    /// registered for the pair.  A call's argument is converted by the
+    /// same two steps in the argument check.
+    convert_where_declared(mut &this, expr: mut ExpressionNode*, from: TypeRef, to: TypeRef) -> TraitConversionOutcome {
+        match (this.convert_through_trait(expr, from, to)) {
+            TraitConversionOutcome::Converted(c) => { return TraitConversionOutcome::Converted(c); }
+            TraitConversionOutcome::Refused      => { return TraitConversionOutcome::Refused; }
+            TraitConversionOutcome::Mismatch     => { }
+        }
+        const converted: mut ExpressionNode* = this.calls.build_implicit_conversion(this, expr, from, to);
+        if (converted == null) { return TraitConversionOutcome::Mismatch; }
+        return TraitConversionOutcome::Converted(converted);
+    }
+
     /// Convert `expr`, of type `from`, where `to` is wanted and a trait
     /// makes the one into the other: to a trait object through the trait the
-    /// object names, to a slice reference through the slice traits.
+    /// object names, to a slice reference through the slice traits, and to
+    /// any other type through `Deref` when `to` is the value's `Copy`
+    /// target.
     convert_through_trait(mut &this, expr: mut ExpressionNode*, from: TypeRef, to: TypeRef) -> TraitConversionOutcome {
         const target: Type* = this.arena.lookup(to);
         if (target != null && target.is_wide_reference()) {
             return this.convert_to_slice_reference(expr, from, to);
         }
-        return this.convert_to_object(expr, from, to);
+        if (target != null && target.kind == TypeKind::Object) {
+            return this.convert_to_object(expr, from, to);
+        }
+        return this.convert_through_deref(expr, from, to);
+    }
+
+    /// Convert `expr`, a value of type `from`, to its `Deref` target `to`:
+    /// `*expr.deref()`, the target copied out of storage the value owns
+    /// (`MethodBinding::reads_through_deref` says when).  The value is
+    /// borrowed for the read and not moved.  Anything else is a mismatch
+    /// for the site to report.
+    convert_through_deref(mut &this, expr: mut ExpressionNode*, from: TypeRef, to: TypeRef) -> TraitConversionOutcome {
+        if (expr == null || !this.binding.reads_through_deref(to, from)) { return TraitConversionOutcome::Mismatch; }
+        const at: SourceSpan = expr.span;
+        const callee: mut ExpressionNode* = this.member.lang_method_callee(expr, LangItem::DerefDeref, at);
+        if (callee == null) { return TraitConversionOutcome::Mismatch; }
+        mut call: mut ExpressionNode* = ExpressionNode::call_expr(callee, at);
+        call.generated = true;
+        const star: Token = Token::new(TokenType::Star, "*", at.start_line as int, at.start_col as int);
+        const read: mut ExpressionNode* = ExpressionNode::synthetic_unary(star, call, at);
+        const made: TypeRef = this.resolve_expr(read);
+        if (!made.is_valid() || !this.checker.can_assign(made, to)) { return TraitConversionOutcome::Mismatch; }
+        return TraitConversionOutcome::Converted(read);
     }
 
     /// Convert `expr`, a reference to a container, to the slice reference
@@ -4809,6 +5008,11 @@ type struct SemaVisitor {
             args.push(if (written != null && !node.is_generic()) { resolver.resolve(written, &rc) } else { TypeRef::invalid() });
         }
         const generic: boolean = node.is_generic() || registry.template_of(node.target_def()) != null;
+        // `This` in what the trait writes on a supertrait is the owner; a
+        // generic owner's arguments are not known here, so there it stays
+        // the placeholder, which any head's argument unifies with.
+        const this_subject: TypeRef = if (generic) {
+            this.arena.this_placeholder(this.intern.intern("This")) } else { owner };
         const checker: TraitChecker = this.trait_checker();
         const shown_owner: string = this.arena.format_display(owner_t);
         const shown_trait: string = this.intern.resolve(this.ctx.defs.path_of(node.trait_def).spelling());
@@ -4821,7 +5025,7 @@ type struct SemaVisitor {
             if (checker.is_structural_marker(base)) {
                 if (generic || checker.type_implements_trait(owner, base, 0)) { continue; }
             }
-            const base_args: [TypeRef] = resolver.supertrait_arguments(node.trait_def, &args, i);
+            const base_args: [TypeRef] = resolver.supertrait_arguments(node.trait_def, &args, i, this_subject);
             const heads: [DeclarationNode*] = registry.heads_for(base, owner, this.intern);
             mut found: boolean = false;
             for (mut h: i64 = 0; h < heads.length() && !found; h++) {
@@ -4891,13 +5095,13 @@ type struct SemaVisitor {
                     const field: FieldDecl* = DeclarationNode::field_of(s.fields[i]);
                     if (field == null) { continue; }
                     const field_name: string = this.intern.resolve(field.name);
-                    const json: boolean = item == LangItem::ToJson || item == LangItem::FromJson;
+                    const json: boolean = item == LangItem::ToValue || item == LangItem::FromValue;
                     const options: JsonFieldOptions = JsonFieldOptions::of(s.fields[i], field_name);
                     // A field read as its type's `default()` - always when
                     // skipped, when its member is absent with `default` - needs
                     // that type to have `Default`, which the implementation's
                     // bounds do not give a parameter.
-                    if (item == LangItem::FromJson && (options.skip || options.defaulted)
+                    if (item == LangItem::FromValue && (options.skip || options.defaulted)
                             && !this.json_field_default_holds(field.resolved_type, owner_name, field_name,
                                    if (options.skip) { "skip" } else { "default" }, annotation_span(field.type_annotation))) {
                         holds = false;
@@ -4967,11 +5171,11 @@ type struct SemaVisitor {
         return false;
     }
 
-    /// Whether a field a derived `FromJson` reads as its type's `default()`
+    /// Whether a field a derived `FromValue` reads as its type's `default()`
     /// - `![json(skip)]` or `![json(default)]`, `option` naming which - has a
     /// type with `Default`; refused at `span` when it has not.  A parameter
     /// of the type has no `Default`: the implementation bounds each by
-    /// `FromJson` alone.
+    /// `FromValue` alone.
     json_field_default_holds(mut &this, part: TypeRef, owner_name: string, field_name: string, option: string,
                              span: SourceSpan) -> boolean {
         const t: Type* = this.arena.lookup(part);
@@ -4989,10 +5193,10 @@ type struct SemaVisitor {
         if (holds) { return true; }
         const shown_part: string = this.arena.format_display(t);
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0318_CANNOT_DERIVE,
-            f"`{owner_name}` cannot derive `FromJson`: field `{field_name}` is `![json({option})]`, so it is read as its type's `default()`, and `{shown_part}` does not implement `Default`");
+            f"`{owner_name}` cannot derive `FromValue`: field `{field_name}` is `![json({option})]`, so it is read as its type's `default()`, and `{shown_part}` does not implement `Default`");
         d = d.at(span);
         if (t.kind == TypeKind::GenericParam) {
-            d = d.help(f"a derived `FromJson` bounds `{shown_part}` by `FromJson` only: implement `FromJson` for `{owner_name}` by hand, or remove `{option}` from the field's `![json]`");
+            d = d.help(f"a derived `FromValue` bounds `{shown_part}` by `FromValue` only: implement `FromValue` for `{owner_name}` by hand, or remove `{option}` from the field's `![json]`");
         } else {
             d = d.help(f"give `{shown_part}` `Default` - `with [Default]` on its declaration, or an implementation by hand - or remove `{option}` from the field's `![json]`");
         }
@@ -5081,7 +5285,39 @@ type struct SemaVisitor {
                     this.types.type_display_name(from_ty), this.diag.truth_test_hint(from_ty)),
                 e.span);
         }
+        if (from_ty.is_valid() && to_ty.is_valid() && this.diag.kind_or_void(to_ty) == TypeKind::Char) {
+            this.refuse_constant_beyond_char(e, cast.expression);
+        }
         return cast.resolved_target;
+    }
+
+    /// Refuse (E0010) `<constant> as char` whose constant is no Unicode
+    /// scalar value.  A `char` holds U+0000 through U+D7FF and U+E000
+    /// through U+10FFFF, so a constant outside them - past U+10FFFF, a
+    /// surrogate code point, or below zero - makes a value no `char` holds,
+    /// whenever it runs.  A run-time operand is not judged here; an operand
+    /// its own type does not hold was refused where it was computed.
+    refuse_constant_beyond_char(&this, e: ExpressionNode*, operand: ExpressionNode*) -> void {
+        const operand_type: Type* = this.arena.lookup(operand.resolved_type);
+        if (operand_type == null || operand_type.kind != TypeKind::Int) { return; }
+        const evaluator: ConstEval = ConstEval::new(this.ctx.const_table, this.ctx.intern_table, null);
+        match (evaluator.fold_value(operand)) {
+            Option::Some(folded) => {
+                const constant: ConstantValue = folded.in_type(operand_type.int_kind().to_string());
+                if (constant.overflow != null || !constant.held()) { return; }
+                const value: FoldedInteger = constant.value;
+                const why: string = if (value.negative) { "it is below zero" }
+                    else { if (value.bits > 0x10FFFF) { "it is past U+10FFFF, the last Unicode scalar value" }
+                    else { if (value.bits >= 0xD800 && value.bits <= 0xDFFF) { "it is a surrogate code point, U+D800 to U+DFFF, which is no Unicode scalar value" }
+                    else { "" } } };
+                if (why.length() == 0) { return; }
+                this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0010_NUMBER_TOO_LARGE,
+                    fmt::format("`as char` makes no `char` of %s: %s", value.to_decimal_string(), why))
+                    .at_with_label(e.span, "no `char` holds this value")
+                    .help("a `char` holds a Unicode scalar value: U+0000 to U+D7FF, or U+E000 to U+10FFFF"));
+            }
+            Option::None => { }
+        }
     }
 
     /// True when the cast operand is `this` inside a BY-REFERENCE method.
@@ -5362,6 +5598,7 @@ type struct SemaVisitor {
         if (result_was_generic) { result_type = result_value.resolved_type; }
         this.state.expected_type = outer_expected;
         this.patterns.check_match_exhaustive(match_expr.subject, subject_type, match_expr.arms, e.span);
+        this.resolve_text_patterns(match_expr.arms, subject_type);
         this.patterns.check_literal_patterns(match_expr.arms, subject_type);
         return result_type;
     }
@@ -6051,7 +6288,7 @@ type struct SemaVisitor {
             return;
         }
         if (this.checker.can_assign(value_type, field_type)) { return; }
-        match (this.convert_through_trait(value_expr, value_type, field_type)) {
+        match (this.convert_where_declared(value_expr, value_type, field_type)) {
             TraitConversionOutcome::Converted(c) => { lit.field_inits[i].value = c; }
             TraitConversionOutcome::Refused => { }
             TraitConversionOutcome::Mismatch => {
@@ -6399,7 +6636,7 @@ type struct SemaVisitor {
             this.lambda.refuse_stored_closure(value_type, field_type, cloned.span, "a field", SourceSpan::none());
             this.lambda.refuse_held_scope_handle(value_type, cloned.span, "a field", false);
             if (!skip && !this.checker.can_assign(value_type, field_type)) {
-                match (this.convert_through_trait(cloned, value_type, field_type)) {
+                match (this.convert_where_declared(cloned, value_type, field_type)) {
                     TraitConversionOutcome::Converted(c) => { value = c; }
                     TraitConversionOutcome::Refused => { }
                     TraitConversionOutcome::Mismatch => {
@@ -6852,8 +7089,18 @@ type struct SemaVisitor {
             this.state.expected_type = saved_expected;
             mut target: TypeRef = elem_expected;
             if (!target.is_valid()) { target = elem_type; }
-            this.lambda.refuse_stored_closure(t, target, arr.elements[i].span, "an array element", SourceSpan::none());            if (target.is_valid() && t.is_valid() && !this.checker.can_assign(t, target)) {
-                match (this.convert_through_trait(arr.elements[i], t, target)) {
+            this.lambda.refuse_stored_closure(t, target, arr.elements[i].span, "an array element", SourceSpan::none());
+            // An element converts as a declared place's value does, where the
+            // literal's element type is declared; with nothing declared, the
+            // first element's type is no declaration, and only a trait makes
+            // a later element into it.
+            if (target.is_valid() && t.is_valid() && !this.checker.can_assign(t, target)) {
+                const outcome: TraitConversionOutcome = if (elem_expected.is_valid()) {
+                    this.convert_where_declared(arr.elements[i], t, target)
+                } else {
+                    this.convert_through_trait(arr.elements[i], t, target)
+                };
+                match (outcome) {
                     TraitConversionOutcome::Converted(c) => {
                         arr.elements[i] = c;
                         t = target;
@@ -7098,7 +7345,12 @@ type struct SemaVisitor {
                 return this.stmt_always_returns(ifs.then_stmt) && this.stmt_always_returns(ifs.else_stmt);
             }
             StmtKind::Match(ms) => {
-                if (!this.patterns.match_is_exhaustive(ms.subject, ms.arms)) { return false; }
+                // A subject whose type did not resolve has had its error
+                // reported, and no variant of it can be found missing (E0405
+                // asks nothing of it either): only an arm that itself falls
+                // through makes the match fall through.
+                const subject_resolved: boolean = ms.subject != null && ms.subject.resolved_type.is_valid();
+                if (subject_resolved && !this.patterns.match_is_exhaustive(ms.subject, ms.arms)) { return false; }
                 for (mut i: i64 = 0; i < ms.arms.length(); i++) {
                     const arm: MatchArmNode* = ms.arms[i];
                     if (arm == null || arm.body == null) { return false; }

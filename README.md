@@ -421,7 +421,7 @@ entry_point = "src/tool/main.cryo"
 | `collections` | `Array<T, A>`, `Str` (borrowed UTF-8), `String<A>` (owned UTF-8), `HashMap<K, V, A, H>`, `HashSet<T, A, H>` (keyed `SipHasher` by default). Allocator-generic with `GlobalAllocator` default.                                                                                                                                        |
 | `io`          | `Read` and `Write` traits with rich defaults; `Stdin` / `Stdout` / `Stderr`; `BufferedWriter` / `LineWriter` / `BufferedReader`; POSIX `IoError` mapping.                                                                                                                                             |
 | `fmt`         | `Display`, `Debug`, `Formatter`, `FormatWrite`. Heap-free integer and float writers. `print` / `println` / `eprint` / `eprintln`.                                                                                                                                                           |
-| `json`        | RFC 8259 parser + serializer. `JsonValue`, `JsonNumber`, ordered `JsonObject`.                                                                                                                                                                                                              |
+| `encoding::json` | RFC 8259 JSON: `Json::parse`, `Json::to_text`, read into and written from `encoding::value`'s `Value` (`Number`, ordered `Object`; `ToValue` / `FromValue`). |
 | `encoding`    | Byte<->text codecs: `base64` (RFC 4648) `encode`/`decode`, and `sha1` (RFC 3174) 20-byte digest.                                                                                                                                                                                            |
 | `fs`          | `File` (one call to read or write a whole file, or an open handle that is `Read + Write + Seek`), `Directory` (create, list, remove), `Path` / `PathBuf` (path text, and what is at the path). Every error names its path.                                                                   |
 | `ffi`         | The C ABI boundary. `libc` houses every `extern "C"` the stdlib needs. `cstr` for `CStr` / `CString`.                                                                                                                                                                                       |
@@ -438,10 +438,9 @@ entry_point = "src/tool/main.cryo"
 ### Working with files
 
 ```cryo
-import std::collections::string::{ String };
 import std::fmt::{ println };
 import std::fs::{ Directory, File, Path };
-import std::io::error::{ IoError };
+import std::io::{ IoError };
 
 function tidy() -> Result<(), IoError> {
     const config: String = File::read_text("config.toml")?;      // the whole file, checked as UTF-8
@@ -466,7 +465,7 @@ at a time with `for (line in BufferedReader::new(&file).lines()) { ... }`.
 is removed when the value is dropped. [`examples/15-files`](./examples/15-files/)
 runs all of it.
 
-The **prelude** (auto-imported into every file) currently re-exports `core::panic`, `core::option`, `core::result`, `core::primitives`, `core::intrinsics`, `core::variadic_arguments`, `core::slice`, `core::ops`, `core::iter`, `collections::array`, `alloc::box`, and `alloc::rc`.
+The **prelude** (auto-imported into every file) binds the names of `core::panic` (`panic`, `assert`, `unreachable`, `todo`), `core::option`, `core::result`, `core::primitives`, `core::variadic_arguments`, `core::slice`, `core::ops`, `core::iter`, `core::drop`, `core::marker`, `core::cmp`, `core::clone`, `collections::array`, `collections::string`, `collections::str`, `alloc::box`, and `alloc::rc`. The rest of `core` is one brace import away: `import std::core::{ TryFrom, NonNull };`.
 
 ---
 
@@ -544,7 +543,7 @@ CryoLang/
 |   +-- bootstrap/        Retired C++23 bootstrap; kept for historical reference only
 +-- docs/                 Language reference (cryo.md), grammar, mangling spec
 +-- examples/             Standalone example projects
-|   +-- 09-json-config    std::json parsing
+|   +-- 09-json-config    std::encoding::json parsing
 |   +-- 11-http-server    net::http server
 |   +-- ...
 +-- tests/                Repo-level test suite (uses ![test])

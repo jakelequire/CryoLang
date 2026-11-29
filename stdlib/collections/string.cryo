@@ -1,13 +1,19 @@
 ///! String: owned, heap-allocated, length-typed UTF-8.
 ///!
 ///! Mutable companion to `Str`. Byte buffer plus a `Str` view of the text
-///! in it; no NUL terminator, no implicit encoding assumptions beyond "the
-///! bytes are valid UTF-8". UTF-8 in, UTF-8 out.
+///! in it; no implicit encoding assumptions beyond "the bytes are valid
+///! UTF-8". UTF-8 in, UTF-8 out.
 ///!
 ///! Storage comes from `RawBuffer<u8, A>`; the doubling growth curve
 ///! lives there. Every change to the text or its storage moves the view
 ///! with it, so `String` dereferences to `Str` and reads through `Str`'s
 ///! methods.
+///!
+///! Once a string has storage, the byte after its text is always a NUL,
+///! outside its length: every path that grows, writes or shortens the text
+///! reserves the slot and writes it. So the text is a C string as it
+///! stands (`as_c_string`), and a `String` borrows as the `string` of its
+///! text. A string with no storage reads as the static empty `""`.
 
 namespace std::collections::string;
 
@@ -15,13 +21,14 @@ import std::core::intrinsics;
 import std::core::option::{ Option };
 import std::core::result::{ Result };
 import std::core::slice::{ Slice, SliceRange };
-import std::core::ops::{ Deref, IndexView };
+import std::core::ops::{ Add, Deref, IndexView };
 import std::alloc::allocator::{ AllocationError, AllocationErrorKind, Allocator, GlobalAllocator };
 import std::collections::raw_buffer::{ RawBuffer };
 import std::collections::str::{ Str, Utf8Error };
 import std::collections::array::{ Array };
 import std::core::cmp::{ Eq, Ord, Ordering };
 import std::core::hash::{ Hash, Hasher };
+import std::core::borrow::{ Borrow };
 import std::core::drop::{ Drop };
 import std::core::clone::{ Clone };
 import std::core::default::{ Default };
@@ -36,20 +43,21 @@ private const INITIAL_CAPACITY: i64 = 8;
 /// Owned, growable UTF-8 text. It dereferences to `Str`, the read-only
 /// view most text functions take, so every `Str` method reads a `String`
 /// too (`s.contains(...)`, `s.split(...)`); `as_str` hands the view out.
-/// An f-string builds one.
+/// An f-string builds one, and so does `+` (`name + ", welcome"`), which
+/// copies both sides into a new string: in a loop, `append` onto one string.
 ///
 /// ```cryo
 /// import std::collections::string::{ String };
 ///
 /// mut greeting: String = String::from("hello");
-/// greeting.push(", world");
+/// greeting.append(", world");
 /// const shouted: String = greeting.to_ascii_uppercase();   // "HELLO, WORLD"
 /// ```
 public type struct String<A = GlobalAllocator> {
     private buffer: RawBuffer<u8, A>;
     private view: Str;
 
-    /// Empty string. No heap storage until the first `push_*` /
+    /// Empty string. No heap storage until the first `append`, `push` or
     /// `reserve`.
     public static new() -> String {
         return String {
@@ -59,7 +67,7 @@ public type struct String<A = GlobalAllocator> {
     }
 
     /// An empty string that allocates through `alloc`. No storage until
-    /// the first push.
+    /// the first append.
     public static new_in(alloc: A) -> String<A> {
         return String::<A> {
             buffer: RawBuffer::new_in(alloc),
@@ -73,7 +81,7 @@ public type struct String<A = GlobalAllocator> {
         match (String::try_with_capacity_in(capacity, GlobalAllocator::new())) {
             Result::Ok(string) => { return string; }
             Result::Err(_) => {
-                core::panic("String::with_capacity: allocation failed", intrinsics::location());
+                panic("String::with_capacity: allocation failed", intrinsics::location());
             }
         }
     }
@@ -91,7 +99,7 @@ public type struct String<A = GlobalAllocator> {
     /// allocation failure.
     public static from_str(source: Str) -> String {
         mut string: String = String::with_capacity(source.length());
-        string.push(source);
+        string.append(source);
         return string;
     }
 
@@ -118,54 +126,54 @@ public type struct String<A = GlobalAllocator> {
         return String::from_str(Str::from(text));
     }
 
-    /// Construct a NUL-terminated copy of `source` for handing to C.
-    /// The terminating NUL lives in the buffer (so `as_pointer()` yields a
-    /// valid `const char*`) but is excluded from the logical length, so
-    /// `as_str()` / `length()` see only `source`. Matches C semantics on
-    /// an interior NUL: the C side stops reading at the first one.  This is
-    /// the produce-*for*-C direction; `from_string` is the consume-*from*-C
-    /// one.  Pairs with the `as_c_string()` borrow method.
+    /// Construct a NUL-terminated copy of `source` for handing to C: a
+    /// copy that has storage even when `source` is empty, so `as_pointer()`
+    /// yields a valid `const char*` of its own. The terminating NUL is
+    /// excluded from the logical length, so `as_str()` / `length()` see
+    /// only `source`. Matches C semantics on an interior NUL: the C side
+    /// stops reading at the first one.  This is the produce-*for*-C
+    /// direction; `from_string` is the consume-*from*-C one.  Panics on
+    /// allocation failure.
     public static with_null(source: Str) -> String {
-        mut string: String = String::with_capacity(source.length() + 1);
-        string.push(source);
-        string.push_byte(0 as u8);
-        // Drop the terminator from the logical length; the byte stays in
-        // the allocation at index `length`.
-        string.truncate(source.length());
-        return string;
+        mut string: String = String::from_str(source);
+        match (string.reserve_terminator()) {
+            Result::Ok(_) => { return string; }
+            Result::Err(_) => {
+                panic("String::with_null: allocation failed", intrinsics::location());
+            }
+        }
     }
 
-    /// Create a `String` from `item`, using the SAME compile-time
-    /// `static match (T)` dispatch as `push` - the central `T`-generic
-    /// constructor.  `String::from("hi")`, `String::from(65 as u32)`,
-    /// `String::from(true)`, `String::from(some_str)` all route through `push`.
-    /// Panics on allocation failure.
-    public static from<T>(item: T) -> String {
+    /// A `String` holding `item`'s `Display` text, as `append` appends it:
+    /// `String::from("hi")`, `String::from(65 as u32)`, `String::from(true)`,
+    /// `String::from(some_str)`.  Panics on allocation failure.
+    public static from<T>(item: T) -> String where T: Display {
         mut result: String = String::new();
-        result.push(item);
+        result.append(item);
         return result;
     }
 
     /// Append `item`'s `Display` text: a `String`, `Str` or `string`'s bytes
     /// verbatim (a `string`'s terminating NUL is not copied), a `char`
-    /// UTF-8-encoded, an integer in decimal (`s.push(65 as u8)` appends
+    /// UTF-8-encoded, an integer in decimal (`s.append(65 as u8)` appends
     /// `"65"`), and any other `Display` type as its `fmt` writes it, straight
-    /// into the string.  To append a single *raw* byte (not its decimal
-    /// text) use `push_byte`.  Panics on allocation failure; use `try_push`
-    /// for the fallible form.
-    public push<T>(mut &this, item: T) -> void
+    /// into the string.  Returns the string, so calls chain:
+    /// `out.append(count).append(" items")`.  To append a single *raw* byte
+    /// (not its decimal text) use `push_byte`.  Panics on allocation failure;
+    /// use `try_append` for the fallible form.
+    public append<T>(mut &this, item: T) -> mut &String<A>
     where T: Display {
-        match (this.try_push(item)) {
-            Result::Ok(_) => { return; }
+        match (this.try_append(item)) {
+            Result::Ok(_) => { return &this; }
             Result::Err(_) => {
-                core::panic("String::push: allocation failed", intrinsics::location());
+                panic("String::append: allocation failed", intrinsics::location());
             }
         }
     }
 
-    /// Fallible `push`: returns `AllocationError` instead of panicking.  Text is
-    /// copied in directly; every other type is formatted into the string.
-    public try_push<T>(mut &this, item: T) -> Result<(), AllocationError>
+    /// Fallible `append`: returns `AllocationError` instead of panicking.  Text
+    /// is copied in directly; every other type is formatted into the string.
+    public try_append<T>(mut &this, item: T) -> Result<(), AllocationError>
     where T: Display {
         return static match (T) {
             String  => { this.push_view_bytes(item.as_str()) }
@@ -175,11 +183,13 @@ public type struct String<A = GlobalAllocator> {
         };
     }
 
-    /// Append one Unicode scalar, UTF-8-encoded; a value in the surrogate
-    /// range is appended as the replacement character U+FFFD.  Panics on
-    /// allocation failure.
-    public push_char(mut &this, c: char) -> void {
-        this.push(c);
+    /// Append one character, UTF-8-encoded: the element a `String` is a
+    /// sequence of, which `pop` removes.  A value in the surrogate range is
+    /// appended as the replacement character U+FFFD.  Text, numbers and
+    /// every other `Display` type go through `append`.  Panics on allocation
+    /// failure.
+    public push(mut &this, c: char) -> void {
+        this.append(c);
     }
 
     /// Append `count` copies of the scalar `c`, UTF-8-encoded, growing the
@@ -188,18 +198,18 @@ public type struct String<A = GlobalAllocator> {
     public push_repeated(mut &this, c: char, count: i64) -> void {
         if (count <= 0) { return; }
         const start: i64 = this.view.length();
-        this.push(c);
+        this.append(c);
         const width: i64 = this.view.length() - start;
         const additional: i64 = match (width.checked_multiply(count - 1)) {
             Option::Some(n) => { n }
             Option::None => {
-                core::panic("String::push_repeated: length overflows i64", intrinsics::location())
+                panic("String::push_repeated: length overflows i64", intrinsics::location())
             }
         };
         match (this.reserve_exact(additional)) {
             Result::Ok(_) => { }
             Result::Err(_) => {
-                core::panic("String::push_repeated: allocation failed", intrinsics::location());
+                panic("String::push_repeated: allocation failed", intrinsics::location());
             }
         }
         for (mut i: i64 = 1; i < count; i++) {
@@ -210,6 +220,7 @@ public type struct String<A = GlobalAllocator> {
             );
             this.view.set_length(this.view.length() + width);
         }
+        this.terminate();
     }
 
     /// Append a single **raw** byte (not its decimal text).  For byte-exact
@@ -220,7 +231,7 @@ public type struct String<A = GlobalAllocator> {
         match (this.try_push_byte(byte)) {
             Result::Ok(_) => { return; }
             Result::Err(_) => {
-                core::panic("String::push_byte: allocation failed", intrinsics::location());
+                panic("String::push_byte: allocation failed", intrinsics::location());
             }
         }
     }
@@ -234,12 +245,15 @@ public type struct String<A = GlobalAllocator> {
     /// Remove all the text, keeping the storage for reuse.
     public clear(mut &this) -> void {
         this.view.set_length(0);
+        this.terminate();
     }
 
-    /// How many bytes fit before the string must grow its storage.
+    /// How many bytes of text fit before the string must grow its storage;
+    /// the slot of the NUL after the text is not counted.
     ![inline]
     public capacity(&this) -> i64 {
-        return this.buffer.capacity();
+        const slots: i64 = this.buffer.capacity();
+        return if (slots == 0) { 0 } else { slots - 1 };
     }
 
     /// Borrow as a `Str`. Invalidated by the next mutating call.
@@ -248,45 +262,41 @@ public type struct String<A = GlobalAllocator> {
     }
 
     /// Borrow this String as a NUL-terminated C string (`u8*` /
-    /// `const char*`) for handing to an `extern "C"` API.
-    ///
-    /// A String built by `push`/`from_str` carries no trailing NUL, so
-    /// `as_pointer()` alone is not a valid C string. `as_c_string()` writes the
-    /// terminator at index `length` - reserving one spare byte if the
-    /// buffer is full - WITHOUT changing the logical length, mirroring
-    /// the `with_null` invariant. The work is idempotent and zero-alloc
-    /// once the spare byte exists.
+    /// `const char*`) for handing to an `extern "C"` API. Allocates
+    /// nothing: the NUL after the text is already there, and a string with
+    /// no storage hands out the static empty `""`.
     ///
     /// The returned pointer borrows this String's buffer: it is valid
-    /// until the next mutating call (`push`, `clear`, drop) and must not
-    /// be freed by the caller. Like C, an interior NUL ends the string
-    /// early; the bytes are not otherwise validated.
-    public as_c_string(mut &this) -> u8* {
-        match (this.reserve(1)) {
-            Result::Ok(_) => {
-                this.buffer.pointer()[this.view.length()] = 0 as u8;
-                return this.buffer.pointer();
-            }
-            Result::Err(_) => {
-                core::panic("String::as_c_string: allocation failed", intrinsics::location());
-            }
-        }
+    /// until the next mutating call (`append`, `push`, `clear`, drop) and
+    /// must not be freed or written through by the caller. Like C, an
+    /// interior NUL ends the string early; the bytes are not otherwise
+    /// validated.
+    public as_c_string(&this) -> u8* {
+        const bytes: u8* = this.buffer.pointer();
+        if (bytes == null) { return "" as u8*; }
+        return bytes;
     }
 
     /// Consume the String and return its NUL-terminated buffer as a raw
     /// `string` (C-string view), leaking the allocation so the caller
-    /// owns the bytes with no borrow lifetime. A NUL terminator is
-    /// appended first. The owning companion of `Str::byte_substring` etc. for
-    /// handing an owned C-string across the FFI / raw-`string` boundary.
+    /// owns the bytes with no borrow lifetime; an empty string with no
+    /// storage gets the one byte of its NUL. The owning companion of
+    /// `Str::byte_substring` etc. for handing an owned C-string across the
+    /// FFI / raw-`string` boundary.  Panics on allocation failure.
     public into_raw(mut this) -> string {
-        this.push_byte(0 as u8);
+        match (this.reserve_terminator()) {
+            Result::Ok(_) => { }
+            Result::Err(_) => {
+                panic("String::into_raw: allocation failed", intrinsics::location());
+            }
+        }
         const { buffer, view }: String<A> = this;
         return buffer.into_raw() as string;
     }
 
     /// Shrink `length` to `new_length`. No reallocation; capacity
     /// is unchanged. Bytes beyond `new_length` are no longer
-    /// considered part of the string; subsequent `push_*` calls
+    /// considered part of the string; a later `append` or `push`
     /// will overwrite them.
     ///
     /// **Not UTF-8-aware.** Truncating inside a multi-byte scalar
@@ -298,10 +308,11 @@ public type struct String<A = GlobalAllocator> {
     /// A negative `new_length` panics.
     public truncate(mut &this, new_length: i64) -> void {
         if (new_length < 0) {
-            core::panic("String::truncate: negative length", intrinsics::location());
+            panic("String::truncate: negative length", intrinsics::location());
         }
         if (new_length < this.view.length()) {
             this.view.set_length(new_length);
+            this.terminate();
         }
     }
 
@@ -310,10 +321,10 @@ public type struct String<A = GlobalAllocator> {
     /// boundary (`Str::is_char_boundary`), and on allocation failure.
     public insert(mut &this, index: i64, c: char) -> void {
         if (!this.view.is_char_boundary(index)) {
-            core::panic("String::insert: index is not a char boundary", intrinsics::location());
+            panic("String::insert: index is not a char boundary", intrinsics::location());
         }
         const old_length: i64 = this.view.length();
-        this.push(c);
+        this.append(c);
         const width: i64 = this.view.length() - old_length;
         mut encoded: [u8; 4];
         libc::memcpy(&encoded[0], this.buffer.pointer() + old_length, width as u64);
@@ -327,15 +338,16 @@ public type struct String<A = GlobalAllocator> {
     public remove(mut &this, index: i64) -> char {
         const length: i64 = this.view.length();
         if (index >= length || !this.view.is_char_boundary(index)) {
-            core::panic("String::remove: index is the end or not a char boundary", intrinsics::location());
+            panic("String::remove: index is the end or not a char boundary", intrinsics::location());
         }
         const text: Str = this.view;
         mut width: i64 = 1;
         while (!text.is_char_boundary(index + width)) { width = width + 1; }
-        const scalar: u32 = text.byte_substring(index, index + width).chars().next().unwrap();
+        const removed: char = text.byte_substring(index, index + width).chars().next().unwrap();
         libc::memmove(this.buffer.pointer() + index, this.buffer.pointer() + index + width, (length - index - width) as u64);
         this.view.set_length(length - width);
-        return scalar as char;
+        this.terminate();
+        return removed;
     }
 
     /// Remove the last scalar and return it; `None` when the string is
@@ -348,29 +360,58 @@ public type struct String<A = GlobalAllocator> {
         return Option::Some(this.remove(start));
     }
 
-    /// Room for at least `additional` more bytes; zero or less is a no-op.
+    /// Room for at least `additional` more bytes of text, and the NUL
+    /// after them; zero or less is a no-op.
     public reserve(mut &this, additional: i64) -> Result<(), AllocationError> {
-        this.buffer.reserve(this.view.length(), additional, INITIAL_CAPACITY)?;
+        if (additional <= 0) { return Result::Ok(()); }
+        this.buffer.reserve(this.view.length() + 1, additional, INITIAL_CAPACITY)?;
         this.view.set_bytes(this.buffer.pointer());
+        this.terminate();
         return Result::Ok(());
     }
 
-    /// Room for exactly `additional` more bytes; zero or less is a no-op.
+    /// Room for exactly `additional` more bytes of text, and the NUL
+    /// after them; zero or less is a no-op.
     public reserve_exact(mut &this, additional: i64) -> Result<(), AllocationError> {
-        this.buffer.reserve_exact(this.view.length(), additional)?;
+        if (additional <= 0) { return Result::Ok(()); }
+        this.buffer.reserve_exact(this.view.length() + 1, additional)?;
         this.view.set_bytes(this.buffer.pointer());
+        this.terminate();
         return Result::Ok(());
     }
 
-    /// Give back the storage beyond the text's length.
+    /// Give back the storage beyond the text and its NUL; an empty string
+    /// gives back all of it.
     public shrink_to_fit(mut &this) -> void {
-        this.buffer.shrink_to(this.view.length());
+        const length: i64 = this.view.length();
+        this.buffer.shrink_to(if (length == 0) { 0 } else { length + 1 });
         this.view.set_bytes(this.buffer.pointer());
     }
 
 private:
+    /// Write the NUL after the text, when there is storage to hold it:
+    /// every path that changes the length or the storage ends here, so the
+    /// byte at `length` is always a NUL.
+    terminate(mut &this) -> void {
+        const bytes: mut u8* = this.buffer.pointer();
+        if (bytes != null) {
+            bytes[this.view.length()] = 0 as u8;
+        }
+    }
+
+    /// Give a string with no storage the one byte its NUL needs, so its
+    /// text has an address of its own (`with_null`, `into_raw`).
+    reserve_terminator(mut &this) -> Result<(), AllocationError> {
+        if (this.buffer.pointer() == null) {
+            this.buffer.reserve_exact(0, 1)?;
+            this.view.set_bytes(this.buffer.pointer());
+            this.terminate();
+        }
+        return Result::Ok(());
+    }
+
     /// Append the bytes of a `Str` view verbatim (backs the `Str` / `string`
-    /// arms of `try_push`).  Empty input is a no-op.
+    /// arms of `try_append`).  Empty input is a no-op.
     push_view_bytes(mut &this, source: Str) -> Result<(), AllocationError> {
         const add: i64 = source.length();
         if (add == 0) {
@@ -384,21 +425,22 @@ private:
             add as u64
         );
         this.view.set_length(length + add);
+        this.terminate();
         return Result::Ok(());
     }
 
-    /// Append a single raw byte to the buffer (backs `push_byte` and the
-    /// internal C-string NUL terminators).
+    /// Append a single raw byte to the buffer (backs `push_byte`).
     push_one_byte(mut &this, byte: u8) -> Result<(), AllocationError> {
         this.reserve(1)?;
         const length: i64 = this.view.length();
         this.buffer.pointer()[length] = byte;
         this.view.set_length(length + 1);
+        this.terminate();
         return Result::Ok(());
     }
 
     /// Render `item`'s `Display` text and append it (backs every non-text
-    /// arm of `try_push`).  Formats into a temporary `String` (always
+    /// arm of `try_append`).  Formats into a temporary `String` (always
     /// `GlobalAllocator`, so this works regardless of `A`) and copies the bytes
     /// in.  An in-memory sink only ever fails on allocation, so a `FormatError`
     /// is mapped back to an `AllocationError`.
@@ -449,6 +491,23 @@ where A: Allocator {
     }
 }
 
+/// A `String` equals a `Str` holding the same bytes: `owned == view`.
+implement<A> trait Eq<Str> for struct String<A>
+where A: Allocator {
+    equals(&this, other: &Str) -> boolean {
+        return this.view.equals(other);
+    }
+}
+
+/// A `String` equals a `string` holding the same bytes, read up to its
+/// NUL: `owned == "abc"`.
+implement<A> trait Eq<string> for struct String<A>
+where A: Allocator {
+    equals(&this, other: &string) -> boolean {
+        return this.view.equals(other);
+    }
+}
+
 /// Hashes as its `Str` view does, so a `String` and a `Str` with the same
 /// bytes hash alike.
 implement<A> trait Hash for struct String<A>
@@ -457,6 +516,23 @@ where A: Allocator {
     where H: Hasher {
         this.view.hash(hasher);
     }
+}
+
+/// A `String` is looked up by its `Str` view, which compares, hashes and
+/// orders as the string does: a `HashMap<String, V>` is asked with a `Str`.
+implement<A> trait Borrow<Str> for struct String<A>
+where A: Allocator {
+    borrow(&this) -> Str { return this.view; }
+}
+
+/// A `String` is looked up by the `string` of its text, the bytes up to
+/// the NUL always kept after them, which hashes as the `Str` view does and
+/// compares by the same bytes: a `HashMap<String, V>` is asked with a
+/// literal, `ages.get("ada")`. A string holding a NUL of its own reads
+/// only up to it, so it is asked by its `Str`.
+implement<A> trait Borrow<string> for struct String<A>
+where A: Allocator {
+    borrow(&this) -> string { return this.as_c_string() as string; }
 }
 
 /// Lexicographic byte order, delegating to the borrowed `Str` view so the
@@ -488,6 +564,43 @@ implement trait Clone for struct String<GlobalAllocator> {
     }
 }
 
+// `a + b` on text is a new `String` holding `a`'s text then `b`'s; neither
+// side changes.  `a += b` builds a new string each time and copies `a` into
+// it, so a loop that adds piece by piece is quadratic: `append` onto one
+// string instead.  Each panics on allocation failure.
+
+implement<A> trait Add<Str, String> for struct String<A> where A: Allocator {
+    add(&this, rhs: &Str) -> String {
+        mut sum: String = String::from_str(this.as_str());
+        sum.append(*rhs);
+        return sum;
+    }
+}
+
+implement<A> trait Add<string, String> for struct String<A> where A: Allocator {
+    add(&this, rhs: &string) -> String {
+        mut sum: String = String::from_str(this.as_str());
+        sum.append(*rhs);
+        return sum;
+    }
+}
+
+implement<A> trait Add<String, String> for struct String<A> where A: Allocator {
+    add(&this, rhs: &String) -> String {
+        mut sum: String = String::from_str(this.as_str());
+        sum.append(rhs.as_str());
+        return sum;
+    }
+}
+
+implement<A> trait Add<char, String> for struct String<A> where A: Allocator {
+    add(&this, rhs: &char) -> String {
+        mut sum: String = String::from_str(this.as_str());
+        sum.append(*rhs);
+        return sum;
+    }
+}
+
 /// The empty string is `String`'s canonical "zero value". Allocates nothing
 /// until first mutated, so `String` can satisfy a `Default` bound.
 implement trait Default for struct String<GlobalAllocator> {
@@ -502,7 +615,7 @@ implement trait FromIterator<char> for struct String<GlobalAllocator> {
     static from_iterator<I>(source: I) -> String where I: Iterator<char> {
         mut out: String = String::new();
         for (c in source) {
-            out.push_char(c);
+            out.push(c);
         }
         return out;
     }
