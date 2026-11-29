@@ -708,18 +708,6 @@ and is lifted, with a new generator version, when the fix lands.
   loan audit refuses one inside an arm's value. Lifted, with a new
   generator version, when the compiler releases them at the statement's
   end.
-- A dynamic array's element read nested in the indices of more than seven
-  others, `v1[(v1[(v1[ .. ] % 8)] % 8)]` (bug 0435,
-  `.bug-report/0435-nested-dynamic-array-index-exponential-compile-cost.md`):
-  the compiler's time grows exponentially with the nesting, and in a
-  generic body its memory too, past 46 GB on swarm seed 4. An element read
-  is a leaf, so its index, generated at the same depth, may hold another
-  read, and only chance ends the chain; a swarm's weights made it long.
-  Tracked: an index inside eight dynamic arrays' reads holds no dynamic
-  array's (`MOST_NESTED_DYNAMIC_INDICES`, `dynamic_indexing`), and the
-  nested-index audit reads the printed text for it. No default program of
-  seeds 1 to 200 nests deeper. Lifted, with a new generator version, when
-  the compiler's cost is linear in the nesting.
 
 A `match` arm assigning its subject inside a generic body was
 kept off until a `Copy` payload binding in a generic function's copy was
@@ -1242,12 +1230,6 @@ statement budget of one function, default 24), `--no-header`,
   trips, and each helper `main` observes is observed at least three times
   in its closing run of calls, unless `main`'s cost budget has no room for
   another.
-- **The nested-index audit** reads 400 programs' text, seeds 1 to 200
-  default and as swarm programs: no dynamic array's element read is
-  nested in more than seven others' indices (section 2, "Kept off"),
-  apart from the generator - a function's dynamic arrays are the names it
-  declares with a type `[T]`, and a bracket opened right after one is its
-  index - and some program nests at least two.
 - **The construct audit** reads the same 40 models: a program's construct
   counts hold each of its expression and statement nodes once, its mix is
   its own exactly, and the next seed's is not.
