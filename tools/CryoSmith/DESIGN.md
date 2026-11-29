@@ -875,7 +875,13 @@ both, because no plain `+`, `-`, `*` or negation can overflow:
   by observing three to six calls of each helper, each with arguments of
   its own, as many as the cost model allows, so every value a program
   computes reaches the hash and a helper's branches, loops and matches see
-  several values. A nested block spends at most half the statements left,
+  several values. Then it calls each method taking a receiver three to six
+  times the same way - the methods of each struct, of each generic struct's
+  instances and of each enum, the trait implementations' and the default
+  bodies an implementor runs - on a writable local of each receiver type
+  that nothing in scope can receive, declared for it; a call returning a
+  value is observed, and a `mut &this` method's body observes the receiver
+  it wrote. A nested block spends at most half the statements left,
   so no function is one untaken branch. A `match` subject reads a variable
   holding an enum four times in five where one is in scope, since a
   variant written in place runs one arm. The execution audit (section 7)
@@ -1229,7 +1235,9 @@ statement budget of one function, default 24), `--no-header`,
 - **The execution audit** reads 40 programs' models: no loop has zero
   trips, and each helper `main` observes is observed at least three times
   in its closing run of calls, unless `main`'s cost budget has no room for
-  another.
+  another; and every method taking a receiver that some value may run (a
+  default body only where an implementor runs it) is named by a call,
+  unless it costs more than `main` had left.
 - **The construct audit** reads the same 40 models: a program's construct
   counts hold each of its expression and statement nodes once, its mix is
   its own exactly, and the next seed's is not.

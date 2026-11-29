@@ -13,6 +13,7 @@ import std::collections::array::{ Array };
 
 import cryosmith::configuration::{ Feature };
 import cryosmith::generate::generator::{ Generator };
+import cryosmith::generate::structs::{ MethodCandidate };
 import cryosmith::guarantees::{ CostBudget };
 import cryosmith::model::{
     ExpressionKind, Function, Genericity, Receiver, StatementKind, ValueType, Variable, VariableRole
@@ -132,6 +133,7 @@ implement struct Generator {
                 }
                 helper = helper + 1;
             }
+            this.observe_method_calls(&statements);
             this.observe_generic_calls(&statements);
             statements.push(this.program.statement(StatementKind::Finish));
         } else {
@@ -154,6 +156,68 @@ implement struct Generator {
             parameter_count: parameter_count, returns: this.returns, body: body, cost: this.budget.spent(),
             genericity: this.genericity, callable: ValueType::Void, implements: implements,
         });
+    }
+
+    /// `main`'s calls of the methods that take a receiver, after the
+    /// helpers': a writable local of each type a method is called on that
+    /// no variable in scope can receive, then three to six calls of each
+    /// method on each type it is called on, as many as the cost model
+    /// allows.  A call that returns a value is observed; one that returns
+    /// nothing is a statement, and the method's body observes its receiver.
+    private observe_method_calls(mut &this, statements: mut &Array<i64>) -> void {
+        this.declare_receivers(statements);
+        for (writes in [false, true]) {
+            for (chosen in this.receivable_methods(writes, true).iter()) {
+                const calls: i64 = FEWEST_CALLS + this.random.below(MOST_CALLS - FEWEST_CALLS + 1);
+                mut made: i64 = 0;
+                while (made < calls) {
+                    this.environment.begin_statement();
+                    if (!this.still_receivable(chosen, writes)) { break; }
+                    const call: i64 = this.method_call(chosen, 2);
+                    if (chosen.returns.same(ValueType::Void)) {
+                        statements.push(this.program.statement(StatementKind::Evaluate(call)));
+                    } else {
+                        this.observe_value(call, statements);
+                    }
+                    made = made + 1;
+                }
+            }
+        }
+    }
+
+    /// A writable local for each struct and enum type some method is
+    /// called on, written to receive it, that no variable in scope can
+    /// receive.  A generic struct at its own parameter is the type of
+    /// `this` in its methods and of no value, so it is never declared.
+    private declare_receivers(mut &this, statements: mut &Array<i64>) -> void {
+        mut declared: Array<ValueType> = Array::<ValueType>::new();
+        for (writes in [false, true]) {
+            for (chosen in this.receivable_methods(writes, false).iter()) {
+                const receiver_type: ValueType = chosen.receiver;
+                if (receiver_type.is_record() && this.program.structure_at(receiver_type.structure()).is_own_instance()) { continue; }
+                mut known: boolean = false;
+                for (earlier in declared.iter()) { if (earlier.same(receiver_type)) { known = true; } }
+                if (known || this.environment.receiver_roots(&this.program, receiver_type, true).length() > 0) { continue; }
+                declared.push(receiver_type);
+                this.environment.begin_statement();
+                const value: i64 = if (receiver_type.is_record()) {
+                    this.record_expression(receiver_type, this.depth())
+                } else {
+                    this.enumeration_expression(receiver_type, this.depth())
+                };
+                const variable: i64 = this.environment.declare_local(&this.program, receiver_type, true);
+                statements.push(this.program.statement(StatementKind::Declare(variable, value)));
+            }
+        }
+    }
+
+    /// Whether `chosen`'s method may still be called on its receiver type
+    /// here: the cost model still affords it and a receiver is in scope.
+    private still_receivable(&this, chosen: MethodCandidate, writes: boolean) -> boolean {
+        for (candidate in this.receivable_methods(writes, true).iter()) {
+            if (candidate.method == chosen.method && candidate.receiver.same(chosen.receiver)) { return true; }
+        }
+        return false;
     }
 
     /// A value for the function to return: a reference it returns borrows
