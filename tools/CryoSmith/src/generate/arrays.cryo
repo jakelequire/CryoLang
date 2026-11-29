@@ -18,7 +18,7 @@ namespace cryosmith::generate::arrays;
 
 import std::collections::array::{ Array };
 
-import cryosmith::configuration::{ Feature, FeatureSet };
+import cryosmith::configuration::{ Feature, FeatureSet, WeightSite };
 import cryosmith::generate::generator::{ Generator };
 import cryosmith::model::{ BinaryOperator, ExpressionKind, MOST_ELEMENTS, StatementKind, ValueType, Variable, VariableRole };
 import cryosmith::typing::{ TypeChoice };
@@ -26,6 +26,11 @@ import cryosmith::typing::{ TypeChoice };
 /// How often in a hundred a free function takes a slice, when `arrays` is
 /// on.
 const SLICE_CHANCE: i64 = 30;
+
+/// The most dynamic arrays' element reads one index is nested inside: the
+/// compiler's cost grows exponentially with that nesting, past a few GB of
+/// memory in a generic body (DESIGN.md, "Kept off").
+const MOST_NESTED_DYNAMIC_INDICES: i64 = 8;
 
 implement struct Generator {
     /// Whether arrays and slices are generated: `arrays` is on, and so are
@@ -62,7 +67,7 @@ implement struct Generator {
         weights.push(6);
         weights.push(3);
         weights.push(if (copies.length() > 0) { 3 } else { 0 });
-        const form: i64 = this.random.pick(&weights);
+        const form: i64 = this.pick(WeightSite::FixedArray, &weights);
         if (form == 2) { return this.read(copies.get(this.random.below(copies.length())).unwrap()); }
         if (form == 1) { return this.node(ExpressionKind::ArrayRepeat(this.typed_place(wanted.element(), next)), wanted); }
         mut elements: Array<i64> = Array::<i64>::new();
@@ -72,11 +77,15 @@ implement struct Generator {
     }
 
     /// The parameters and locals in scope whose elements of `wanted` may be
-    /// read here (`indexable`).
+    /// read here (`indexable`): no dynamic array's inside the index of
+    /// `MOST_NESTED_DYNAMIC_INDICES` dynamic arrays' element reads, which
+    /// the compiler is exponential in (DESIGN.md, "Kept off").
     internal element_sources(&this, wanted: ValueType) -> Array<i64> {
         mut found: Array<i64> = Array::<i64>::new();
         for (variable in this.environment.in_scope().iter()) {
-            if (this.indexable(variable) && this.program.variable_at(variable).value_type.element().same(wanted)) { found.push(variable); }
+            const held: ValueType = this.program.variable_at(variable).value_type;
+            if (held.is_dynamic_array() && this.dynamic_indexing >= MOST_NESTED_DYNAMIC_INDICES) { continue; }
+            if (this.indexable(variable) && held.element().same(wanted)) { found.push(variable); }
         }
         return found;
     }
@@ -116,7 +125,10 @@ implement struct Generator {
     /// holding at least `K` elements, `e` a `u64` that reads a name.
     private in_range(mut &this, variable: i64, depth: i64) -> i64 {
         const held: ValueType = this.program.variable_at(variable).value_type;
+        const dynamic: i64 = if (held.is_dynamic_array()) { 1 } else { 0 };
+        this.dynamic_indexing = this.dynamic_indexing + dynamic;
         const operand: i64 = this.expression(ValueType::U64, depth, true);
+        this.dynamic_indexing = this.dynamic_indexing - dynamic;
         const known: i64 = if (held.is_dynamic_array()) { this.environment.fewest_elements(variable) } else { held.array_length() };
         const length: i64 = if (held.is_slice()) {
             this.node(ExpressionKind::Cast(this.node(ExpressionKind::Length(variable), ValueType::I64)), ValueType::U64)

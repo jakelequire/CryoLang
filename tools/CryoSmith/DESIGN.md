@@ -708,6 +708,18 @@ and is lifted, with a new generator version, when the fix lands.
   loan audit refuses one inside an arm's value. Lifted, with a new
   generator version, when the compiler releases them at the statement's
   end.
+- A dynamic array's element read nested in the indices of more than seven
+  others, `v1[(v1[(v1[ .. ] % 8)] % 8)]` (bug 0434,
+  `.bug-report/0434-nested-dynamic-array-index-exponential-compile-cost.md`):
+  the compiler's time grows exponentially with the nesting, and in a
+  generic body its memory too, past 46 GB on swarm seed 4. An element read
+  is a leaf, so its index, generated at the same depth, may hold another
+  read, and only chance ends the chain; a swarm's weights made it long.
+  Tracked: an index inside eight dynamic arrays' reads holds no dynamic
+  array's (`MOST_NESTED_DYNAMIC_INDICES`, `dynamic_indexing`), and the
+  nested-index audit reads the printed text for it. No default program of
+  seeds 1 to 200 nests deeper. Lifted, with a new generator version, when
+  the compiler's cost is linear in the nesting.
 
 A `match` arm assigning its subject inside a generic body was
 kept off until a `Copy` payload binding in a generic function's copy was
@@ -956,6 +968,13 @@ both, because no plain `+`, `-`, `*` or negation can overflow:
   Eq`). Version 8 also lets a generic function call a generic struct's
   static method at its own `T`, so with `generic-methods` on a seed's
   generic functions may draw differently.
+- **A swarm program is a function of its seed** (section 5, `--swarm`): its
+  features, size and helper count from a stream of its own, its weights a
+  hash of the seed. Weighing a choice takes the same draws as the
+  unweighed choice - one per weighted pick, one per chance - so a swarm
+  program's streams are spent in the same pattern, only on other
+  outcomes, and versions 45 and 46 generate the same text for every seed
+  without the switch.
 - The header records the **generator version**, raised whenever one seed may
   produce different text, so a seed filed in a bug report names the
   generator that reproduces it.
@@ -996,7 +1015,7 @@ cryosmith selftest
 Generation options: `--features LIST` (default `default`), `--functions N`
 (helper functions; default chosen from the seed, 2 to 6), `--size N` (the
 statement budget of one function, default 24), `--no-header`,
-`--plant NAME` (section 7) and `--probe-blocks` (below).
+`--plant NAME` (section 7), `--swarm` and `--probe-blocks` (below).
 
 - `generate` writes one program to `--out`, or to standard output without
   one.
@@ -1018,6 +1037,25 @@ statement budget of one function, default 24), `--no-header`,
   (`size 24 probe-blocks`).
 - **The output contract:** the program prints exactly one line,
   `cryosmith-hash <decimal u64>`, and exits 0.
+- **`--swarm`** makes each seed's program draw its own shape: which
+  features it keeps (each with a probability the seed draws first: two in
+  five to nine in ten), its size (6 to 64 statements), its helper count (1
+  to 10), and its weights. Every weighted choice - a statement's form, an
+  integer's, a boolean's, a struct's, an enum's, a holder's, an array's, a
+  `String`'s, a value's type, and the chances an expression takes a
+  `match`, a closure's call or a call through a value, a bound or an
+  object - scales each form's weight by a quarter, one or four, from a hash
+  of the seed, the choice and the form (`configuration/swarm.cryo`). A
+  weight is never scaled to zero, so a form the program could reach stays
+  reachable and the validity rules are untouched: a swarm program is a
+  program the default distribution could have drawn, drawn with other
+  odds. Without the switch every weight is its own and every seed's text
+  is unchanged. The features, size and helper count come from a stream of
+  their own, drawn in one order whatever the command line gives, and a
+  list, size or count written out stands in for the drawn one; the weights
+  depend on the seed alone. So the header, which writes all three and the
+  word `swarm`, regenerates the program, and a reducer that changes them
+  keeps the program's weights.
 - **`--probe-blocks`** opens every statement-level block - a function's
   or `drop`'s body, an `if` or `else` block, a loop's body, a `match`
   statement's arm, a `for` over elements - with `entered<N> = true;`, a
@@ -1188,6 +1226,18 @@ statement budget of one function, default 24), `--no-header`,
   counted from the model, apart from the printer - and the report counts
   that many; with every probe line taken out the text is the unprobed
   program's.
+- **The swarm audit** generates seeds 1 to 40 as swarm programs: each is
+  the same text twice, names the switch in its header, and is generated
+  again from the options its header writes out; without the switch the
+  same features, size and helper count give another text for at least 30
+  of the 40, which only the swarm's weights can make; each draw is in
+  range; and the 40 draw at least 35 feature lists and 5 sizes.
+- **The nested-index audit** reads 400 programs' text, seeds 1 to 200
+  default and as swarm programs: no dynamic array's element read is
+  nested in more than seven others' indices (section 2, "Kept off"),
+  apart from the generator - a function's dynamic arrays are the names it
+  declares with a type `[T]`, and a bracket opened right after one is its
+  index - and some program nests at least two.
 - **The construct audit** reads the same 40 models: a program's construct
   counts hold each of its expression and statement nodes once, its mix is
   its own exactly, and the next seed's is not.
