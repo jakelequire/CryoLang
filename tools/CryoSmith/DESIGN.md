@@ -715,14 +715,23 @@ const v9: S1 = carry::<S1>(v2);
 if ((v9.checksum() != c4)) { observed = mix(observed, 7700004); fmt::println("cryosmith-identity 4"); }
 ```
 
-The value is carried by one of eight routes: a copy into a holder (a
+The value is carried by one of thirteen routes: a copy into a holder (a
 `Copy` value), a move into one (an owned value), `S1::returned(v2)`,
 `carry::<S1>(v2)` through the generic `function carry<T>(p0: T) -> T`
 (printed where some check uses it; with `generics`), `S1::checksum_of(v2)`,
 `S1::checksum_through(&v2)`, a closure capturing the value, `const r4 = ()
 -> u64 { return v2.checksum(); };` (with `closure-captures`, as a capture
-is allowed), or the checksum's formula written out over the value's fields
-or variant, a second way to the method's result. A route that moves an
+is allowed), the checksum's formula written out over the value's fields
+or variant, a second way to the method's result; or a round trip through
+a container the printer declares, `w<K>`, holding a struct, an enum or an
+owned struct: a fixed array of two copies, `[v2, v2]`, an element read
+back (a `Copy` value; with `arrays`); a dynamic array pushed to,
+`w4.push(v2)`, its element read back (with `dynamic-arrays`); a map
+inserted into at the checksum, `w4.insert(c4, v2)`, the value looked up
+(a `Copy` value; with `maps`); `Box::new(v2)`, the checksum taken through
+the box (with `boxes`); and `Option::Some(v2)`, unwrapped (a `Copy` value;
+with `options`). The program imports `Array` and `HashMap` where a check's
+container needs them. A route that moves an
 owned value takes it only where it may be moved (`Environment::movable`)
 and moves it out; a holder is a `const` local in scope after the check,
 observed with its block's locals. A failed check folds a marker and prints
