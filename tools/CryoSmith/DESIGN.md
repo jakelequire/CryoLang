@@ -1805,9 +1805,13 @@ generator never reads through an `Rc`.
     [--interpret] [--linux <compiler> [--linux-stdlib <directory>]]
     --work <directory> --findings <directory> --seeds A..B [--hours H]
     [--mutations J] [--jobs N] [--smith <cryosmith>] [--stdlib
-    <directory>] [--build-limit S] [--run-limit S] [--reduce-limit S] [--
-    <generation options>...]`. One host; a farm of several machines is
-    after 1.0 and not designed here.
+    <directory>] [--build-limit S] [--run-limit S] [--reduce-limit S]
+    [--memory-cap M] [-- <generation options>...]`. One host; a farm of
+    several machines is after 1.0 and not designed here. The nightly run is
+    `scripts/smith-farm-nightly.ps1` with the settings of
+    `tools/CryoSmith/farm/nightly.psd1` (swarm seeds, the interpreter, the
+    pin as a reference, six hours from 01:00); its scheduled task is
+    registered by hand (`scripts/README.md`).
     - **Batches are the commands themselves.** The seeds A to B are taken
       in batches of four times `--jobs` (default: a quarter of the
       scheduler's CPU count, as the test-infrastructure decisions in
