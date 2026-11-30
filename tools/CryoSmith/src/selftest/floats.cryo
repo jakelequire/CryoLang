@@ -1,0 +1,150 @@
+///! An audit of float values: every float node's magnitude has a bound read
+///! off its own shape - a literal's value, an integer masked by `& M` before
+///! its cast, a float local's `LOCAL_BOUND`, the sum of two bounds for `+`
+///! and `-`, their product for `*`, the larger of an `if`'s two, a cast's
+///! operand's - and that bound is within what its type holds exactly, so no
+///! operation rounds; every value stored to a float local is within
+///! `LOCAL_BOUND`.  Any other float node is an error.  Over the programs
+///! read, every form appears.
+
+namespace cryosmith::selftest::floats;
+
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::collections::string::{ String };
+
+import cryosmith::generate::floats::{ F32_EXACT, F64_EXACT, LOCAL_BOUND };
+import cryosmith::model::{ BinaryOperator, ExpressionKind, Program, StatementKind, ValueType };
+import cryosmith::selftest::runner::{ SelfTest };
+
+/// How many programs the float audit reads.
+const FLOAT_AUDITED_PROGRAMS: u64 = 120;
+
+/// What the float audit counts over the programs it reads.
+internal type struct FloatCounts {
+    /// Float nodes, by what they are: a literal's cast, a masked integer's
+    /// cast, a local's read, `+` or `-`, `*`, an `if`, a cast between
+    /// floats, a float cast to an integer.
+    internal forms: [i64; 8];
+    /// Comparisons of two floats.
+    internal comparisons: i64;
+
+    /// The rules over one program, its counts added; or the first it
+    /// breaks.
+    internal check(mut &this, program: &Program) -> Result<i64, String> {
+        mut index: i64 = 0;
+        while (index < program.expressions.length()) {
+            const node_type: ValueType = program.expression_at(index).value_type;
+            if (node_type.is_float()) {
+                match (FloatCounts::bound(program, index)) {
+                    Option::Some(bound) => {
+                        const exact: u64 = if (node_type.same(ValueType::F32)) { F32_EXACT } else { F64_EXACT };
+                        if (bound > exact) { return Result::Err(f"float expression {index} may reach {bound}, past what its type holds exactly"); }
+                    }
+                    Option::None => { return Result::Err(f"float expression {index} has no bound its shape shows"); }
+                }
+                this.count(program, index);
+            }
+            match (program.expression_at(index).kind) {
+                ExpressionKind::Cast(operand) => {
+                    if (program.expression_at(operand).value_type.is_float() && !node_type.is_float()) { this.forms[7] = this.forms[7] + 1; }
+                }
+                ExpressionKind::Binary(_, left, _) => {
+                    if (program.expression_at(left).value_type.is_float() && node_type.same(ValueType::Boolean)) { this.comparisons = this.comparisons + 1; }
+                }
+                _ => { }
+            }
+            index = index + 1;
+        }
+        for (statement in program.statements.iter()) {
+            const stored: i64 = match (statement.kind) {
+                StatementKind::Declare(variable, value) => { (if (program.variable_at(variable).value_type.is_float()) { value } else { -1 }) }
+                StatementKind::Assign(place, value) => { (if (program.expression_at(place).value_type.is_float()) { value } else { -1 }) }
+                _ => { -1 }
+            };
+            if (stored >= 0) {
+                const bound: u64 = FloatCounts::bound(program, stored).unwrap_or(LOCAL_BOUND + 1);
+                if (bound > LOCAL_BOUND) { return Result::Err(f"a float local is given expression {stored}, which may reach {bound}"); }
+            }
+        }
+        return Result::Ok(0);
+    }
+
+    /// Count float node `index` by its form.
+    private count(mut &this, program: &Program, index: i64) -> void {
+        const place: i64 = match (program.expression_at(index).kind) {
+            ExpressionKind::Cast(operand) => {
+                match (program.expression_at(operand).kind) {
+                    ExpressionKind::IntegerLiteral(_, _) => { 0 }
+                    _                                    => { (if (program.expression_at(operand).value_type.is_float()) { 6 } else { 1 }) }
+                }
+            }
+            ExpressionKind::Variable(_) => { 2 }
+            ExpressionKind::Binary(operator, _, _) => { (if (operator == BinaryOperator::Multiply) { 4 } else { 3 }) }
+            ExpressionKind::Conditional(_, _, _) => { 5 }
+            _ => { -1 }
+        };
+        if (place >= 0) { this.forms[place] = this.forms[place] + 1; }
+    }
+
+    /// The bound of float node `index`'s magnitude, read off its shape; none
+    /// where its shape shows none.
+    private static bound(program: &Program, index: i64) -> Option<u64> {
+        return match (program.expression_at(index).kind) {
+            ExpressionKind::Cast(operand) => {
+                if (program.expression_at(operand).value_type.is_float()) { return FloatCounts::bound(program, operand); }
+                match (program.expression_at(operand).kind) {
+                    ExpressionKind::IntegerLiteral(magnitude, _) => { Option::Some(magnitude) }
+                    ExpressionKind::Binary(operator, _, mask) => {
+                        if (operator != BinaryOperator::BitAnd) { return Option::None; }
+                        match (program.expression_at(mask).kind) {
+                            ExpressionKind::IntegerLiteral(limit, negative) => { (if (negative) { Option::None } else { Option::Some(limit) }) }
+                            _ => { Option::None }
+                        }
+                    }
+                    _ => { Option::None }
+                }
+            }
+            ExpressionKind::Variable(variable) => {
+                (if (program.variable_at(variable).value_type.is_float()) { Option::Some(LOCAL_BOUND) } else { Option::None })
+            }
+            ExpressionKind::Binary(operator, left, right) => {
+                const a: u64 = FloatCounts::bound(program, left)?;
+                const b: u64 = FloatCounts::bound(program, right)?;
+                if (operator == BinaryOperator::Add || operator == BinaryOperator::Subtract) { return Option::Some(a + b); }
+                if (operator == BinaryOperator::Multiply) {
+                    if (a != 0 && b > F64_EXACT / a) { return Option::Some(F64_EXACT + 1); }
+                    return Option::Some(a * b);
+                }
+                Option::None
+            }
+            ExpressionKind::Conditional(_, then_value, else_value) => {
+                const a: u64 = FloatCounts::bound(program, then_value)?;
+                const b: u64 = FloatCounts::bound(program, else_value)?;
+                Option::Some(if (a > b) { a } else { b })
+            }
+            _ => { Option::None }
+        };
+    }
+}
+
+implement struct SelfTest {
+    /// Every float value is exact, and every float form is generated.
+    internal float_audit(mut &this) -> void {
+        mut counts: FloatCounts = FloatCounts { forms: [0, 0, 0, 0, 0, 0, 0, 0], comparisons: 0 };
+        mut seed: u64 = 1;
+        while (seed <= FLOAT_AUDITED_PROGRAMS) {
+            match (counts.check(this.default_model(seed))) {
+                Result::Ok(_)        => { }
+                Result::Err(reason) => { this.expect(false, f"seed {seed}: {reason.as_str()}"); }
+            }
+            seed = seed + 1;
+        }
+        mut place: i64 = 0;
+        while (place < 8) {
+            this.expect(counts.forms[place] > 0, f"the float audit found no float of form {place}");
+            place = place + 1;
+        }
+        this.expect(counts.comparisons > 0, f"the float audit found no comparison of floats");
+    }
+}

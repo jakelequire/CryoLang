@@ -1,0 +1,182 @@
+///! Floats (stage 10): `f32` and `f64` locals whose every value is exact.
+///!
+///! With `floats`, a function declares float locals and stores to `mut`
+///! ones, compares two floats where a boolean is wanted, and casts one to an
+///! integer, `((f as i64) as u8)`, where an integer is.  Every float value is
+///! a whole number whose magnitude has a bound known where it is made, and
+///! every bound stays within what its type holds exactly - 2^24 for `f32`,
+///! 2^53 for `f64` - so no literal, cast or `+ - *` ever rounds, and every
+///! build and the interpreter compute the same bits.  A value is a small
+///! literal `(5 as f64)`, an integer masked into range `((e & 1023) as
+///! f64)`, a float local (which holds at most `LOCAL_BOUND`), a sum or a
+///! difference of two halves of the bound, a product of two values at most
+///! its square root, an `if` between two values, a cast from the other float
+///! type, or a value of any bound masked back into range through an `i64`.
+///! A float is observed through an `i64`, `((v as i64) as u64)`, and never
+///! formatted.
+
+namespace cryosmith::generate::floats;
+
+import std::collections::array::{ Array };
+
+import cryosmith::configuration::{ Feature, WeightSite };
+import cryosmith::generate::generator::{ Generator };
+import cryosmith::model::{ BinaryOperator, ExpressionKind, StatementKind, ValueType, Variable, VariableRole };
+
+/// The most a float local holds, in magnitude: every value stored to one is
+/// made within it.
+public const LOCAL_BOUND: u64 = 4096;
+
+/// The most a float literal is, in magnitude.
+const LITERAL_BOUND: u64 = 1024;
+
+/// The largest whole numbers `f32` and `f64` hold together with every
+/// smaller one.
+public const F32_EXACT: u64 = 16777216;
+public const F64_EXACT: u64 = 9007199254740992;
+
+implement struct Generator {
+    /// Whether float locals are generated: `floats` is on.
+    internal makes_floats(&this) -> boolean { return this.options.features.has(Feature::Floats); }
+
+    /// `f32` or `f64`, drawn.
+    private float_type(mut &this) -> ValueType {
+        return if (this.random.chance(50)) { ValueType::F32 } else { ValueType::F64 };
+    }
+
+    /// The bound up to which `value_type` holds every whole number.
+    private static exact_bound(value_type: ValueType) -> u64 {
+        return match (value_type) {
+            ValueType::F32 => { F32_EXACT }
+            _              => { F64_EXACT }
+        };
+    }
+
+    /// `const` or `mut` local of a drawn float type with its initial value.
+    internal float_declaration(mut &this) -> i64 {
+        const value_type: ValueType = this.float_type();
+        const value: i64 = this.float_value(value_type, this.depth(), LOCAL_BOUND);
+        const mutable: boolean = this.random.chance(50);
+        const variable: i64 = this.environment.declare_local(&this.program, value_type, mutable);
+        return this.program.statement(StatementKind::Declare(variable, value));
+    }
+
+    /// The float locals of `wanted` in scope.
+    private float_locals(&this, wanted: ValueType) -> Array<i64> {
+        mut found: Array<i64> = Array::<i64>::new();
+        for (variable in this.environment.in_scope().iter()) {
+            const declared: Variable = this.program.variable_at(variable);
+            const local: boolean = match (declared.role) {
+                VariableRole::Local => { true }
+                _                   => { false }
+            };
+            if (local && declared.value_type.same(wanted)) { found.push(variable); }
+        }
+        return found;
+    }
+
+    /// The largest `2^k - 1` at most `limit`, at least 1.
+    private static mask_within(limit: u64) -> u64 {
+        mut mask: u64 = 1;
+        while (mask * 2 + 1 <= limit) { mask = mask * 2 + 1; }
+        return mask;
+    }
+
+    /// The largest whole number whose square is at most `limit`.
+    private static root_within(limit: u64) -> u64 {
+        mut low: u64 = 1;
+        mut high: u64 = 4294967296;
+        while (high - low > 1) {
+            const middle: u64 = low + (high - low) / 2;
+            if (middle * middle <= limit) { low = middle; } else { high = middle; }
+        }
+        return low;
+    }
+
+    /// A value of the float type `wanted` whose magnitude is at most
+    /// `limit` (at least 1), every operation on the way exact.
+    internal float_value(mut &this, wanted: ValueType, depth: i64, limit: u64) -> i64 {
+        const deeper: boolean = depth > 0;
+        const next: i64 = if (deeper) { depth - 1 } else { 0 };
+        const locals: Array<i64> = if (limit >= LOCAL_BOUND) { this.float_locals(wanted) } else { Array::<i64>::new() };
+        mut weights: Array<i64> = Array::<i64>::new();
+        weights.push(4);
+        weights.push(5);
+        weights.push(if (locals.length() > 0) { 8 } else { 0 });
+        // Plain `+ - *` are written only with `guarded`, whose operands are
+        // kept in range, as these are.
+        const plain: boolean = deeper && this.options.features.has(Feature::Guarded);
+        weights.push(if (plain && limit >= 2) { 5 } else { 0 });
+        weights.push(if (plain && limit >= 4) { 4 } else { 0 });
+        weights.push(if (deeper && this.options.features.has(Feature::IfExpressions)) { 2 } else { 0 });
+        weights.push(if (deeper) { 2 } else { 0 });
+        weights.push(if (deeper) { 2 } else { 0 });
+        const form: i64 = this.pick(WeightSite::Float, &weights);
+        if (form == 0) {
+            const most: u64 = if (limit < LITERAL_BOUND) { limit } else { LITERAL_BOUND };
+            const magnitude: u64 = this.random.below((most + 1) as i64) as u64;
+            const negative: boolean = magnitude != 0 && this.random.chance(30);
+            return this.node(ExpressionKind::Cast(this.node(ExpressionKind::IntegerLiteral(magnitude, negative), ValueType::I32)), wanted);
+        }
+        if (form == 1) {
+            const operand: i64 = this.expression(ValueType::I64, next, true);
+            const mask: u64 = Generator::mask_within(if (limit < LITERAL_BOUND) { limit } else { LITERAL_BOUND - 1 });
+            const masked: i64 = this.node(ExpressionKind::Binary(BinaryOperator::BitAnd, operand, this.integer(mask, ValueType::I64)), ValueType::I64);
+            return this.node(ExpressionKind::Cast(masked), wanted);
+        }
+        if (form == 2) { return this.read(locals.get(this.random.below(locals.length())).unwrap()); }
+        if (form == 3) {
+            const operator: BinaryOperator = if (this.random.chance(50)) { BinaryOperator::Add } else { BinaryOperator::Subtract };
+            const left: i64 = this.float_value(wanted, next, limit / 2);
+            const right: i64 = this.float_value(wanted, next, limit / 2);
+            return this.node(ExpressionKind::Binary(operator, left, right), wanted);
+        }
+        if (form == 4) {
+            const root: u64 = Generator::root_within(limit);
+            const left: i64 = this.float_value(wanted, next, root);
+            const right: i64 = this.float_value(wanted, next, root);
+            return this.node(ExpressionKind::Binary(BinaryOperator::Multiply, left, right), wanted);
+        }
+        if (form == 5) {
+            const condition: i64 = this.condition(next);
+            const then_value: i64 = this.float_value(wanted, next, limit);
+            const else_value: i64 = this.float_value(wanted, next, limit);
+            return this.node(ExpressionKind::Conditional(condition, then_value, else_value), wanted);
+        }
+        if (form == 6) {
+            const other: ValueType = if (wanted.same(ValueType::F32)) { ValueType::F64 } else { ValueType::F32 };
+            const exact: u64 = Generator::exact_bound(other);
+            const inner: i64 = this.float_value(other, next, if (limit < exact) { limit } else { exact });
+            return this.node(ExpressionKind::Cast(inner), wanted);
+        }
+        const wide: i64 = this.float_value(wanted, next, Generator::exact_bound(wanted));
+        const whole: i64 = this.node(ExpressionKind::Cast(wide), ValueType::I64);
+        const mask: u64 = Generator::mask_within(if (limit < LOCAL_BOUND) { limit } else { LOCAL_BOUND - 1 });
+        const masked: i64 = this.node(ExpressionKind::Binary(BinaryOperator::BitAnd, whole, this.integer(mask, ValueType::I64)), ValueType::I64);
+        return this.node(ExpressionKind::Cast(masked), wanted);
+    }
+
+    /// `((v as i64) as u64)` folded into `observed`: a float's value through
+    /// an `i64`, which holds it exactly.
+    internal float_observation(mut &this, place: i64) -> i64 {
+        return this.observation(this.node(ExpressionKind::Cast(place), ValueType::I64));
+    }
+
+    /// `((f as i64) as T)` of a drawn float value, an integer of `wanted`.
+    internal float_integer(mut &this, wanted: ValueType, depth: i64) -> i64 {
+        const value_type: ValueType = this.float_type();
+        const value: i64 = this.float_value(value_type, depth, Generator::exact_bound(value_type));
+        const whole: i64 = this.node(ExpressionKind::Cast(value), ValueType::I64);
+        if (wanted.same(ValueType::I64)) { return whole; }
+        return this.node(ExpressionKind::Cast(whole), wanted);
+    }
+
+    /// Two values of one drawn float type compared.
+    internal float_comparison(mut &this, depth: i64) -> i64 {
+        const value_type: ValueType = this.float_type();
+        const exact: u64 = Generator::exact_bound(value_type);
+        const left: i64 = this.float_value(value_type, depth, exact);
+        const right: i64 = this.float_value(value_type, depth, exact);
+        return this.node(ExpressionKind::Binary(this.comparison(), left, right), ValueType::Boolean);
+    }
+}
