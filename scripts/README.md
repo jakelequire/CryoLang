@@ -36,7 +36,7 @@ Every gate is a `cryogate` subcommand (`tools/CryoGate`); none is a script.
 | script | what it does | called by |
 |---|---|---|
 | `install-lsp-windows.cmd` | Windows host: packages `tools/CryoAnalyzer` and installs it into VS Code, replacing the installed extension; the server itself is built, installed and checked by `make install-lsp` before it runs | `make install-lsp` (Windows) |
-| `smith-farm-nightly.ps1` | Windows host: builds the compiler under test, CryoSmith and CryoGate, then runs `cryogate smith-farm` with the settings of `tools/CryoSmith/farm/nightly.psd1` (`-Configuration` names another): swarm seeds, the interpreter, the pin as a reference, six hours, findings in `%LOCALAPPDATA%\cryo-smith-farm\findings` with a transcript of each night; writes the farm's `farm-host` there when it is missing | the nightly scheduled task, registered by hand (below) |
+| `smith-farm-nightly.ps1` | Windows host: builds the compiler under test, CryoSmith and CryoGate, then runs `cryogate smith-farm` with the settings of `tools/CryoSmith/farm/nightly.psd1` (`-Configuration` names another): swarm seeds, the interpreter, the formatter's configuration, the pin as a reference, six hours, findings in `%LOCALAPPDATA%\cryo-smith-farm\findings` with a transcript of each night; writes the farm's `farm-host` there when it is missing | the nightly scheduled task, registered by hand (below) |
 
 The nightly farm's task is registered once, by hand, from PowerShell; it
 builds and runs the checkout its path names:

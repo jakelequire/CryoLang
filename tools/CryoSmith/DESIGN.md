@@ -1608,7 +1608,7 @@ generator never reads through an `Rc`.
    the output contract it already has.
 
    *Design.* `cryogate smith-diff --cryo <compiler> [--reference
-   <compiler>]... [--interpret] --work <directory> [--first-seed N]
+   <compiler>]... [--interpret] [--format] --work <directory> [--first-seed N]
    [--count K] [--jobs N] [--build-limit S] [--run-limit S] [--
    <generation options>...]`.
    - **Configurations.** A configuration is one way of getting a seed's
@@ -1619,6 +1619,26 @@ generator never reads through an `Rc`.
      baseline's compiler) two more. Windows against Linux, a build or a
      run inside WSL as selfhost's Linux arm runs one, is a later unit: one
      more kind of configuration, not another command.
+   - **The formatter's configuration** (`--format`, `tree formatted
+     -O0`). CryoSmith prints the layout `cryo fmt` gives, so formatting a
+     program as written changes nothing and tests nothing. The
+     configuration writes its copy of the program with the layout
+     disturbed instead (`smith/layout.cryo`: each line's indentation
+     replaced by 0 to 12 spaces, a space and a tab after every third
+     line, three blank lines after every fifth, all from the seed and the
+     line's number) and has the compiler under test's `cryo fmt` lay it
+     out. The formatter must exit 0; what it laid out must be the lines
+     CryoSmith wrote, in order, blank lines aside, since the formatter
+     keeps up to two the disturbance added; and `cryo fmt --check` over
+     its own output must find nothing to change. Then the copy is built at
+     `-O0` and run as any other configuration, and must print the same
+     line. A failure of the first three is a *formatting* finding, its
+     detail one of `cryo fmt failed: <how>`, `laid out other than
+     CryoSmith wrote it` (the first line that differs goes to the
+     configuration's `-format-layout` log, out of the signature) and `a
+     second cryo fmt changes its layout`. CryoSmith never wraps a
+     statement across lines, so the formatter's rule for a line that
+     continues the one above it is not exercised.
    - **Each configuration's observation** of a seed is exactly one of:
      *printed* a line (exit 0, one hash line); *refused* (the compiler
      exited 1 with error diagnostics; their codes kept); *internal
@@ -1639,7 +1659,8 @@ generator never reads through an `Rc`.
      decision (`smith/` in CryoGate, unit-tested): *ok* when every
      configuration printed the same line; otherwise the first class that
      holds, in this order: compile crash, compile hang, compile memory,
-     internal error, refusal, run crash, run hang, run memory, mismatch. A generated program is valid
+     internal error, refusal, run crash, run hang, run memory,
+     formatting, mismatch. A generated program is valid
      by construction, so a refusal is a finding as much as a crash. A
      mismatch names the groups of configurations that agree (`tree -O0,
      tree -O2 | pin -O0, pin -O2`), so a disagreement between compilers
@@ -1927,15 +1948,17 @@ generator never reads through an `Rc`.
     and a report written.
 
     `cryogate smith-farm --cryo <compiler> [--reference <compiler>]...
-    [--interpret] [--linux <compiler> [--linux-stdlib <directory>]]
-    --work <directory> --findings <directory> --seeds A..B [--hours H]
+    [--interpret] [--format] [--linux <compiler> [--linux-stdlib
+    <directory>]] --work <directory> --findings <directory> --seeds A..B
+    [--hours H]
     [--mutations J] [--jobs N] [--smith <cryosmith>] [--stdlib
     <directory>] [--build-limit S] [--run-limit S] [--reduce-limit S]
     [--memory-cap M] [-- <generation options>...]`. One host; a farm of
     several machines is after 1.0 and not designed here. The nightly run is
     `scripts/smith-farm-nightly.ps1` with the settings of
     `tools/CryoSmith/farm/nightly.psd1` (swarm seeds, the interpreter, the
-    pin as a reference, six hours from 01:00); its scheduled task is
+    formatter's configuration, the pin as a reference, six hours from
+    01:00); its scheduled task is
     registered by hand (`scripts/README.md`).
     - **Batches are the commands themselves.** The seeds A to B are taken
       in batches of four times `--jobs` (default: a quarter of the

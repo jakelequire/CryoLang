@@ -45,6 +45,7 @@ try {
     $farm = @('smith-farm', '--cryo', (Join-Path $root 'compiler/build/cryo.exe'), '--stdlib', (Join-Path $root 'stdlib'))
     foreach ($reference in $settings.References) { $farm += @('--reference', (Resolve-FarmPath $reference)) }
     if ($settings.Interpret) { $farm += '--interpret' }
+    if ($settings.Format) { $farm += '--format' }
     if ($settings.LinuxCompiler) {
         $farm += @('--linux', $settings.LinuxCompiler)
         if ($settings.LinuxStdlib) { $farm += @('--linux-stdlib', $settings.LinuxStdlib) }

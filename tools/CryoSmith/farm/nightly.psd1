@@ -16,6 +16,10 @@
     # The compiler's interpreter as a configuration of its own.
     Interpret    = $true
 
+    # The compiler under test's `cryo fmt` laying each program out again
+    # from a disturbed layout, built as a configuration of its own.
+    Format       = $true
+
     # The reference compilers built and run beside the compiler under test.
     References   = @('bin/cryo.exe')
 
