@@ -37,10 +37,11 @@ implement struct Generator {
         return features.has(Feature::Arrays) && features.has(Feature::Division) && features.has(Feature::Loops);
     }
 
-    /// A fixed array type: a drawn element (`element_draw`) and 1 to
-    /// `MOST_ELEMENTS` elements.
+    /// A fixed array type: a drawn element (`element_draw`, `nested_draw`)
+    /// and 1 to `MOST_ELEMENTS` elements.
     private array_type(mut &this) -> ValueType {
-        const element: ValueType = this.element_draw();
+        const drawn: ValueType = this.element_draw();
+        const element: ValueType = this.nested_draw(drawn);
         return this.program.fixed_array(element, 1 + this.random.below(MOST_ELEMENTS));
     }
 
@@ -55,16 +56,28 @@ implement struct Generator {
     }
 
     /// A value of the fixed array type `wanted`: a literal of its elements,
-    /// a repeat of one value, or a copy of an array variable in scope.
+    /// a repeat of one value, a copy of an array variable in scope, an
+    /// element of an array of arrays, a field of a struct in scope, or a
+    /// call of a function returning one.
     internal array_value(mut &this, wanted: ValueType, depth: i64) -> i64 {
-        const next: i64 = if (depth > 0) { depth - 1 } else { 0 };
+        const deeper: boolean = depth > 0;
+        const next: i64 = if (deeper) { depth - 1 } else { 0 };
         const copies: Array<i64> = this.environment.variables_of(&this.program, wanted);
+        const sources: Array<i64> = this.element_sources(wanted);
+        const roots: Array<i64> = this.environment.field_roots(&this.program, wanted);
+        const callees: Array<i64> = this.callees(wanted);
         mut weights: Array<i64> = Array::<i64>::new();
         weights.push(6);
         weights.push(3);
         weights.push(if (copies.length() > 0) { 3 } else { 0 });
+        weights.push(if (sources.length() > 0) { 3 } else { 0 });
+        weights.push(if (roots.length() > 0) { 3 } else { 0 });
+        weights.push(if (callees.length() > 0 && deeper) { 2 } else { 0 });
         const form: i64 = this.pick(WeightSite::FixedArray, &weights);
         if (form == 2) { return this.read(copies.get(this.random.below(copies.length())).unwrap()); }
+        if (form == 3) { return this.element_read(&sources, next); }
+        if (form == 4) { return this.place(roots.get(this.random.below(roots.length())).unwrap(), wanted); }
+        if (form == 5) { return this.call(callees.get(this.random.below(callees.length())).unwrap(), next); }
         const element: ValueType = this.program.element_type(wanted);
         if (form == 1) { return this.node(ExpressionKind::ArrayRepeat(this.typed_place(element, next)), wanted); }
         mut elements: Array<i64> = Array::<i64>::new();
@@ -178,10 +191,14 @@ implement struct Generator {
     private slice_sources(&this, wanted: ValueType) -> Array<i64> {
         mut found: Array<i64> = Array::<i64>::new();
         for (variable in this.element_sources(this.program.element_type(wanted)).iter()) {
-            const held: ValueType = this.program.variable_at(variable).value_type;
-            if (held.is_slice()) {
+            const declared: Variable = this.program.variable_at(variable);
+            const local: boolean = match (declared.role) {
+                VariableRole::Local => { true }
+                _                   => { false }
+            };
+            if (declared.value_type.is_slice()) {
                 found.push(variable);
-            } else if (!this.returning_reference && !this.environment.is_lent_exclusively(variable)) {
+            } else if (local && !this.returning_reference && !this.environment.is_lent_exclusively(variable)) {
                 found.push(variable);
             }
         }
@@ -270,7 +287,7 @@ implement struct Generator {
                 declared.value_type.is_array() || (declared.value_type.is_dynamic_array()
                     && this.environment.fewest_elements(variable) > 0 && !this.environment.is_lent_exclusively(variable))
             }
-            VariableRole::Parameter => { declared.value_type.is_slice() }
+            VariableRole::Parameter => { declared.value_type.is_slice() || declared.value_type.is_array() }
             _                       => { false }
         };
     }

@@ -11,7 +11,7 @@ namespace cryosmith::selftest::aggregates;
 import std::collections::string::{ String };
 import std::core::result::{ Result };
 
-import cryosmith::model::{ CompositeShape, ExpressionKind, ExpressionNode, Program, StatementKind };
+import cryosmith::model::{ CompositeShape, ExpressionKind, ExpressionNode, Program, StatementKind, Variable };
 import cryosmith::selftest::runner::{ SelfTest };
 
 /// How many programs the aggregate audit reads.
@@ -30,20 +30,33 @@ internal type struct AggregateCounts {
     internal stores: i64;
     /// Checksums folded where one expression must fold a value.
     internal checksums: i64;
+    /// Fixed arrays holding fixed arrays.
+    internal nested: i64;
+    /// Struct fields holding a fixed array.
+    internal fields: i64;
+    /// Function parameters holding a fixed array.
+    internal parameters: i64;
+    /// Functions returning a fixed array.
+    internal returns: i64;
+    /// Calls whose value is a fixed array.
+    internal calls: i64;
 
     /// The rules over one program, its counts added; or the first rule it
     /// breaks.
     internal check(mut &this, program: &Program) -> Result<i64, String> {
         for (composite in program.composites.iter()) {
-            if (!composite.element.is_integer() && !program.has_checksum(composite.element)) {
-                return Result::Err(String::from_str("a composite type holds a type with no checksum"));
+            const nested: boolean = composite.element.is_array();
+            if (!composite.element.is_integer() && !program.has_checksum(composite.element) && !nested) {
+                return Result::Err(String::from_str("a composite type holds a type with no checksum and no fixed array"));
             }
+            if (nested && composite.shape.number() != 0) { return Result::Err(String::from_str("an array other than a fixed one holds a fixed array")); }
+            if (nested) { this.nested = this.nested + 1; }
             const keyed: boolean = match (composite.shape) {
                 CompositeShape::Keyed => { true }
                 _                     => { false }
             };
             if (keyed != composite.key.is_integer()) { return Result::Err(String::from_str("a map is keyed by no integer, or another composite has a key")); }
-            if (!composite.element.is_integer()) {
+            if (!composite.element.is_integer() && !nested) {
                 const place: i64 = composite.shape.number();
                 this.shapes[place] = this.shapes[place] + 1;
             }
@@ -88,6 +101,27 @@ internal type struct AggregateCounts {
             }
         }
         this.reads = this.reads + elements - stores;
+        for (field in program.fields.iter()) {
+            if (field.value_type.is_array()) {
+                if (field.default_value >= 0) { return Result::Err(String::from_str("a field holding a fixed array has a default")); }
+                this.fields = this.fields + 1;
+            }
+        }
+        for (defined in program.functions.iter()) {
+            if (defined.returns.is_array()) { this.returns = this.returns + 1; }
+            mut position: i64 = 0;
+            while (position < defined.parameter_count) {
+                const declared: Variable = program.variable_at(program.list_at(defined.first_parameter + position));
+                if (declared.value_type.is_array()) { this.parameters = this.parameters + 1; }
+                position = position + 1;
+            }
+        }
+        for (node in program.expressions.iter()) {
+            match (node.kind) {
+                ExpressionKind::Call(_, _, _) => { if (node.value_type.is_array()) { this.calls = this.calls + 1; } }
+                _                             => { }
+            }
+        }
         return Result::Ok(0);
     }
 }
@@ -96,7 +130,9 @@ implement struct SelfTest {
     /// Every program keeps the aggregate rules, and every aggregate form is
     /// generated somewhere.
     internal aggregate_audit(mut &this) -> void {
-        mut counts: AggregateCounts = AggregateCounts { shapes: [0, 0, 0, 0], reads: 0, lookups: 0, stores: 0, checksums: 0 };
+        mut counts: AggregateCounts = AggregateCounts {
+            shapes: [0, 0, 0, 0], reads: 0, lookups: 0, stores: 0, checksums: 0, nested: 0, fields: 0, parameters: 0, returns: 0, calls: 0,
+        };
         mut seed: u64 = 1;
         while (seed <= AGGREGATE_AUDITED_PROGRAMS) {
             match (counts.check(this.default_model(seed))) {
@@ -113,5 +149,10 @@ implement struct SelfTest {
         this.expect(counts.lookups > 0, f"no map value of a struct or an enum is looked up");
         this.expect(counts.stores > 0, f"no element of a struct or an enum is written");
         this.expect(counts.checksums > 0, f"no element is folded through its checksum");
+        this.expect(counts.nested > 0, f"no fixed array holds fixed arrays");
+        this.expect(counts.fields > 0, f"no struct field holds a fixed array");
+        this.expect(counts.parameters > 0, f"no function takes a fixed array");
+        this.expect(counts.returns > 0, f"no function returns a fixed array");
+        this.expect(counts.calls > 0, f"no call's value is a fixed array");
     }
 }

@@ -14,6 +14,16 @@
 ///! a value popped, inserted over or removed, and each entry of a map's
 ///! order-free sum.  A map operation's default for such a value is its
 ///! zero value, which takes no draw.
+///!
+///! With `aggregate-values`, a fixed array of integers is a value beyond a
+///! local too: a struct's field (no default; a checksum folds its elements
+///! in order), a fixed array's element, `[[u8; 2]; 3]`, and a free
+///! function's parameter, indexed as an array local is, and return value.
+///! One is read through a field, an element of an array of arrays or a
+///! call, wherever a fixed array is wanted; it is observed by a `for` over
+///! a local, so one reached through a field is copied to a local first,
+///! and one a call returns is bound to one.  A slice is still given only
+///! from an array local.
 
 namespace cryosmith::generate::aggregates;
 
@@ -21,14 +31,75 @@ import std::collections::array::{ Array };
 
 import cryosmith::configuration::{ Feature };
 import cryosmith::generate::generator::{ Generator };
-import cryosmith::model::{ ExpressionKind, Structure, TypeArgumentSpelling, ValueType, VariantDeclaration };
+import cryosmith::model::{ ExpressionKind, MOST_ELEMENTS, Structure, TypeArgumentSpelling, ValueType, VariantDeclaration };
 import cryosmith::typing::{ TypeChoice };
 
 /// How often in a hundred a new array's element or a new map's value is a
 /// struct or an enum, with `aggregate-elements`.
 const AGGREGATE_ELEMENT_CHANCE: i64 = 35;
 
+/// How often in a hundred, with `aggregate-values`, a struct's integer
+/// field is a fixed array of integers instead, a new fixed array's element
+/// is itself a fixed array, a free function takes one more parameter, a
+/// fixed array, and a free function returns one.
+const ARRAY_FIELD_CHANCE: i64 = 20;
+const NESTED_ARRAY_CHANCE: i64 = 20;
+const ARRAY_PARAMETER_CHANCE: i64 = 25;
+const ARRAY_RETURN_CHANCE: i64 = 15;
+
 implement struct Generator {
+    /// Whether fixed arrays are values beyond locals - a struct's field,
+    /// an array's element, a free function's parameter and return value:
+    /// `aggregate-values` is on, and arrays are generated.
+    internal makes_aggregate_values(&this) -> boolean {
+        return this.options.features.has(Feature::AggregateValues) && this.makes_arrays();
+    }
+
+    /// A fixed array of a drawn integer element and 1 to `MOST_ELEMENTS`
+    /// elements.
+    private integer_array(mut &this) -> ValueType {
+        const element: ValueType = TypeChoice::integer(&this.random);
+        return this.program.fixed_array(element, 1 + this.random.below(MOST_ELEMENTS));
+    }
+
+    /// The type of a struct's field drawn as `drawn`: with
+    /// `aggregate-values`, an integer field is a fixed array of integers
+    /// `ARRAY_FIELD_CHANCE` times in a hundred.  No draw is taken without
+    /// the feature or for any other type.
+    internal field_draw(mut &this, drawn: ValueType) -> ValueType {
+        if (!drawn.is_integer() || !this.makes_aggregate_values() || !this.random.chance(ARRAY_FIELD_CHANCE)) { return drawn; }
+        return this.integer_array();
+    }
+
+    /// The element of a new fixed array drawn as `drawn`: with
+    /// `aggregate-values`, an integer element is a fixed array of integers
+    /// `NESTED_ARRAY_CHANCE` times in a hundred, `[[u8; 2]; 3]`.  No draw
+    /// is taken without the feature or for any other element.
+    internal nested_draw(mut &this, drawn: ValueType) -> ValueType {
+        if (!drawn.is_integer() || !this.makes_aggregate_values() || !this.random.chance(NESTED_ARRAY_CHANCE)) { return drawn; }
+        return this.integer_array();
+    }
+
+    /// A fixed array parameter for a free function, sometimes: with
+    /// `aggregate-values`, `ARRAY_PARAMETER_CHANCE` times in a hundred, one
+    /// added to `parameter_types`.  No draw is taken without the feature.
+    /// Whether one was added.
+    internal add_array_parameter(mut &this, parameter_types: mut &Array<ValueType>) -> boolean {
+        if (!this.makes_aggregate_values() || !this.random.chance(ARRAY_PARAMETER_CHANCE)) { return false; }
+        parameter_types.push(this.integer_array());
+        return true;
+    }
+
+    /// What a free function drawn to return `drawn` returns: with
+    /// `aggregate-values`, a scalar or a struct is a fixed array of
+    /// integers instead `ARRAY_RETURN_CHANCE` times in a hundred.  No draw
+    /// is taken without the feature, or where `drawn` moves or is a
+    /// function type.
+    internal array_return(mut &this, drawn: ValueType) -> ValueType {
+        if (drawn.moves() || drawn.is_function() || !this.makes_aggregate_values() || !this.random.chance(ARRAY_RETURN_CHANCE)) { return drawn; }
+        return this.integer_array();
+    }
+
     /// Whether arrays and maps may hold structs and enums:
     /// `aggregate-elements` is on, and so is `checksums`, which writes the
     /// checksum their elements are folded by.
@@ -82,9 +153,10 @@ implement struct Generator {
         return this.zero_value(value_type);
     }
 
-    /// A value of `value_type` that takes no draw: `0`, `false`, a struct
-    /// literal of its fields' zero values in their declared order, or an
-    /// enum's first variant holding its payload's zero values.
+    /// A value of `value_type` that takes no draw: `0`, `false`, a fixed
+    /// array repeating its element's zero value, a struct literal of its
+    /// fields' zero values in their declared order, or an enum's first
+    /// variant holding its payload's zero values.
     internal zero_value(mut &this, value_type: ValueType) -> i64 {
         if (value_type.is_record()) {
             const declared: Structure = this.program.structure_at(value_type.structure());
@@ -113,6 +185,10 @@ implement struct Generator {
             }
             const first: i64 = this.program.list_run(&values);
             return this.node(ExpressionKind::Variant(0, TypeArgumentSpelling::Written, first, shape.payload_count), value_type);
+        }
+        if (value_type.is_array()) {
+            const element: i64 = this.zero_value(this.program.element_type(value_type));
+            return this.node(ExpressionKind::ArrayRepeat(element), value_type);
         }
         if (value_type.same(ValueType::Boolean)) { return this.node(ExpressionKind::BooleanLiteral(false), ValueType::Boolean); }
         return this.integer(0, value_type);
