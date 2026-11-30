@@ -27,6 +27,13 @@ instruments over the same seeds.
 
 ## Units
 
+**Cut for v1.0 (Jake):** S8, S9, S10, S11, S12 and S14 are deferred to
+after 1.0. Before the merge, only S13 (the `cryo fmt` oracle) and the
+farm's Linux arm (pointed at selfhost's cached Linux stage compiler)
+remain. The exact-floats generator work (S8) was taken back out of the
+branch and is parked as `.todo/0001-CryoSmith-exact-floats.patch`, which is
+untracked. The interpreter's float support stays: it stands on its own.
+
 | unit | contents | size | depends on |
 |---|---|---|---|
 | S1 | **Instruments.** `cryosmith measure`: each program's construct counts from the model and the pairwise cosine similarity over a seed range (median, 5th percentile, minimum), plus statement-kind mix and the share of `match` subjects that are written variants. `--probe-blocks`: every statement-level block (function bodies, `if`/`else`, loop bodies, `match` statement arms) sets a flag of its own on entry, and `main` prints `cryosmith-coverage <blocks entered> <blocks> <functions entered> <functions>` after the hash line; the hash must not move. `cryogate smith-coverage`: builds and runs probed programs and sums the line | 1 | - |

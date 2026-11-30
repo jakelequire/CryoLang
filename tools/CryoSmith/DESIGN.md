@@ -788,24 +788,6 @@ array local. A `for` walks a variable, so an array reached through a field
 is copied to a `const` local and walked there, and one a call returns is
 bound to a local first.
 
-**Floats.** With `floats`, a function declares `f32` and `f64` locals
-(`const v3: f64 = (((p0 & 1023) as f64) * (12 as f64));`) and stores to
-`mut` ones, a boolean may compare two floats of one type, and an integer may
-be a float cast through an `i64`, `((f as i64) as u8)`. Every float value is
-a whole number whose magnitude has a bound known where it is made, within
-what its type holds exactly (2^24 for `f32`, 2^53 for `f64`), so no
-literal, cast, `+`, `-` or `*` rounds and every build and the interpreter
-compute the same bits: a literal at most 1024 cast from an integer, an
-integer masked by `& M` and cast, a local (every value stored to one is at
-most 4096), a sum or difference of two values at most half the bound, a
-product of two at most its square root (the plain operators only with
-`guarded`, which owns plain `+ - *`), an `if` between two, a cast from the
-other float type within that type's bound, and a value of any bound masked
-back into range through an `i64`. A float is observed through an `i64`,
-`((v as i64) as u64)`, which holds it exactly, and never formatted. The
-float audit reads every float node's bound off its shape and refuses one
-past its type's, or a store past a local's.
-
 **Kept off.** A shape the generator keeps off because of a compiler or
 standard library bug is listed here with the bug file that records it,
 and is lifted, with a new generator version, when the fix lands.
@@ -1123,7 +1105,13 @@ every feature of the current stage; `no-<name>` removes one.
 | 7 | `moves`: owned structs with a destructor that folds into the hash, moved between locals, into calls and out of returns (section 2); `subject-assignments`: `match` arms assigning their subject another variant, then observing their bindings; `references`: `&D0` and `mut &D0` parameters, `&D0` returns, kept shared or exclusive per statement; `drops`: `mem::drop`, discarded results, borrowed temporaries and whole stores through `mut &D0`; `boxes`: `Box<D0>` read and written through, `Rc<D0>` cloned and counted; `options`: `Option<D0>` and `Result<D0, u32>` matched, unwrapped where certainly holding a value, and propagated with `?`; `sibling-variants`: a `?`'s `if` operand leaving a variant's type arguments to its sibling arm (section 2) |
 | 8 | `arrays`: fixed arrays of integers built by a literal, a repeat or a copy, their elements read and written at an index reduced into the length, and `&Slice<E>` parameters given `&v` of one, each observed by a `for` over its elements (section 2); `strings`: `String` locals built from a literal, an integer's digits or nothing, appended to, compared and measured, observed by their length and bytes; `dynamic-arrays`: `[E]` locals built by a literal, a repeat, empty or as a clone, pushed, popped, indexed below the fewest elements they hold and given `&v` for a slice, observed by their length and elements; `maps`: `HashMap<K, V>` locals inserted into, removed from, looked up and asked for keys below 8, measured, and observed by their length and a sum over their entries that no iteration order changes. The stage is complete |
 | 9 | `checksums`: a `checksum` method on every declared struct, declared enum and owned struct, and identity checks comparing a value's checksum before and after a copy, a move, a call, a return, a generic function, a capture, its formula written out, or a container's round trip (section 2); `enum-fields`: struct fields holding a declared enum; `aggregate-elements`: fixed arrays, dynamic arrays and maps of declared structs and enums, their elements read, written, pushed, popped, looked up and observed through their fields or their checksum; `aggregate-values`: fixed arrays of integers as struct fields, array elements, free functions' parameters and return values |
-| 10 | `floats`: `f32` and `f64` locals whose every value is a whole number of a known bound - built from small literals, masked integers, `+ - *` (with `guarded`), `if`, casts between the two and a value masked back into range - stored, compared, cast to integers and observed through an `i64`, never formatted; exact under every build and the interpreter (section 2) |
+
+Later stages wait until after 1.0: exact floats, recursion bounded by
+fuel, more control flow and patterns (`loop`, guards, range patterns),
+`char`s, tuples and f-strings, programs printed across several modules,
+and the rest of the audit's medium items (a live-object counter, more
+build configurations in the farm, a per-function checksum trace). The
+interpreter already computes `f32` and `f64`.
 
 Section 9 places each stage among the rest of the work, the tools that
 run what the stages generate.
