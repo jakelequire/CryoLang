@@ -752,6 +752,28 @@ of its own), so it stands as a `match` subject, an operand, an argument or
 a store's value, and it is written and observed through the struct as any
 field is; a checksum folds it through the enum's own `checksum`.
 
+**Composite types.** A fixed array, a slice, a dynamic array and a map are
+each a place among the program's composite types (`Program.composites`),
+which holds its element type (a map's value type), a map's key type and a
+fixed array's length, each composite kept once, so two composite types are
+the same type exactly when their places are; `Program::element_type`,
+`key_type` and `array_length` read them, and the reducer marks an element
+type a composite holds. With `aggregate-elements` (and `checksums`), a new
+array's element and a new map's value is a declared struct or a declared
+enum 35 times in a hundred, drawn only then: `[S1; 3]`, `[E0]`,
+`HashMap<u8, S1>`. Their elements are read where a value of their type is
+wanted - a struct or an enum expression has a form of each - at an index
+reduced into range, written in place, appended and popped; a map of them
+is looked up and changed as an integer one is. They are `Copy`, so nothing
+moves. A `for` over such an array observes each element through its fields
+or its variant; a value one expression must fold - a pop, an insert's or a
+removal's old value, a map entry in its order-free sum - is folded through
+its checksum, `(v3.pop().unwrap()).checksum()`. A map operation's default
+for one is its zero value (fields zero, an enum's first variant), which
+takes no draw. Such an array is never cloned: an `Array` is `Clone` only
+where its elements are, and the program's structs and enums implement no
+`Clone`.
+
 **Kept off.** A shape the generator keeps off because of a compiler or
 standard library bug is listed here with the bug file that records it,
 and is lifted, with a new generator version, when the fix lands.
@@ -1055,7 +1077,7 @@ every feature of the current stage; `no-<name>` removes one.
 | 6 | `traits`: traits of `&this` methods, implemented for the declared structs and called on their values (section 2); `trait-bounds`: generic functions bounded by a trait, calling its methods on `T` values; `trait-objects`: free functions taking `virtual &Tr<N>`, calling through the table; `trait-defaults`: methods with a default body calling the trait's earlier methods on `this`, left out by some implementations; `supertraits`: a trait declared over another, its bounds, objects and defaults calling both traits' methods; `enum-implementations`: traits implemented for the declared enums, their methods matching on `this`, called on the enums' values, through bounds at an enum and through objects borrowing one. The stage is complete |
 | 7 | `moves`: owned structs with a destructor that folds into the hash, moved between locals, into calls and out of returns (section 2); `subject-assignments`: `match` arms assigning their subject another variant, then observing their bindings; `references`: `&D0` and `mut &D0` parameters, `&D0` returns, kept shared or exclusive per statement; `drops`: `mem::drop`, discarded results, borrowed temporaries and whole stores through `mut &D0`; `boxes`: `Box<D0>` read and written through, `Rc<D0>` cloned and counted; `options`: `Option<D0>` and `Result<D0, u32>` matched, unwrapped where certainly holding a value, and propagated with `?`; `sibling-variants`: a `?`'s `if` operand leaving a variant's type arguments to its sibling arm (section 2) |
 | 8 | `arrays`: fixed arrays of integers built by a literal, a repeat or a copy, their elements read and written at an index reduced into the length, and `&Slice<E>` parameters given `&v` of one, each observed by a `for` over its elements (section 2); `strings`: `String` locals built from a literal, an integer's digits or nothing, appended to, compared and measured, observed by their length and bytes; `dynamic-arrays`: `[E]` locals built by a literal, a repeat, empty or as a clone, pushed, popped, indexed below the fewest elements they hold and given `&v` for a slice, observed by their length and elements; `maps`: `HashMap<K, V>` locals inserted into, removed from, looked up and asked for keys below 8, measured, and observed by their length and a sum over their entries that no iteration order changes. The stage is complete |
-| 9 | `checksums`: a `checksum` method on every declared struct, declared enum and owned struct, and identity checks comparing a value's checksum before and after a copy, a move, a call, a return, a generic function, a capture, its formula written out, or a container's round trip (section 2); `enum-fields`: struct fields holding a declared enum |
+| 9 | `checksums`: a `checksum` method on every declared struct, declared enum and owned struct, and identity checks comparing a value's checksum before and after a copy, a move, a call, a return, a generic function, a capture, its formula written out, or a container's round trip (section 2); `enum-fields`: struct fields holding a declared enum; `aggregate-elements`: fixed arrays, dynamic arrays and maps of declared structs and enums, their elements read, written, pushed, popped, looked up and observed through their fields or their checksum |
 
 Section 9 places each stage among the rest of the work, the tools that
 run what the stages generate.

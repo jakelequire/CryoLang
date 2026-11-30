@@ -1,0 +1,120 @@
+///! Aggregate elements (stage 9): fixed arrays, dynamic arrays and maps
+///! holding a declared struct or a declared enum, `[S1; 3]`, `[E0]`,
+///! `HashMap<u8, S1>`.
+///!
+///! With `aggregate-elements`, a new array's element type and a new map's
+///! value type is sometimes a struct or an enum the program writes a
+///! checksum for.  Every other rule of arrays, dynamic arrays and maps
+///! holds as it does for integers: such an element is read where a value
+///! of its type is wanted, at an index reduced into range, and written in
+///! place; such a map is looked up where its value type is wanted.  The
+///! values are `Copy`, so a read copies and nothing moves.  An element is
+///! observed through its fields or its variant where a statement observes
+///! it alone, and through its checksum where one expression must fold it:
+///! a value popped, inserted over or removed, and each entry of a map's
+///! order-free sum.  A map operation's default for such a value is its
+///! zero value, which takes no draw.
+
+namespace cryosmith::generate::aggregates;
+
+import std::collections::array::{ Array };
+
+import cryosmith::configuration::{ Feature };
+import cryosmith::generate::generator::{ Generator };
+import cryosmith::model::{ ExpressionKind, Structure, TypeArgumentSpelling, ValueType, VariantDeclaration };
+import cryosmith::typing::{ TypeChoice };
+
+/// How often in a hundred a new array's element or a new map's value is a
+/// struct or an enum, with `aggregate-elements`.
+const AGGREGATE_ELEMENT_CHANCE: i64 = 35;
+
+implement struct Generator {
+    /// Whether arrays and maps may hold structs and enums:
+    /// `aggregate-elements` is on, and so is `checksums`, which writes the
+    /// checksum their elements are folded by.
+    private makes_aggregate_elements(&this) -> boolean {
+        return this.options.features.has(Feature::AggregateElements) && this.checks_identities();
+    }
+
+    /// The element type of a new array or the value type of a new map: with
+    /// `aggregate-elements`, `AGGREGATE_ELEMENT_CHANCE` times in a hundred
+    /// one of the structs and enums with a checksum, otherwise a drawn
+    /// integer.  Without the feature, or with no such type, only the
+    /// integer is drawn.
+    internal element_draw(mut &this) -> ValueType {
+        if (this.makes_aggregate_elements()) {
+            const candidates: Array<ValueType> = this.checksummed_types();
+            if (candidates.length() > 0 && this.random.chance(AGGREGATE_ELEMENT_CHANCE)) {
+                return candidates.get(this.random.below(candidates.length())).unwrap();
+            }
+        }
+        return TypeChoice::integer(&this.random);
+    }
+
+    /// The declared structs, then the declared enums, the program writes a
+    /// checksum for.
+    private checksummed_types(&this) -> Array<ValueType> {
+        mut found: Array<ValueType> = Array::<ValueType>::new();
+        mut index: i64 = 0;
+        while (index < this.program.structures.length()) {
+            if (this.program.has_checksum(ValueType::Record(index))) { found.push(ValueType::Record(index)); }
+            index = index + 1;
+        }
+        index = 0;
+        while (index < this.program.enumerations.length()) {
+            if (this.program.has_checksum(ValueType::Enumeration(index))) { found.push(ValueType::Enumeration(index)); }
+            index = index + 1;
+        }
+        return found;
+    }
+
+    /// `observed = mix(observed, value)` of a value of an element type: an
+    /// integer folded as it is, a struct or an enum through its checksum.
+    internal element_observation(mut &this, value: i64) -> i64 {
+        if (this.program.expression_at(value).value_type.is_integer()) { return this.observation(value); }
+        return this.observation(this.node(ExpressionKind::Checksum(value), ValueType::U64));
+    }
+
+    /// A map operation's default of `value_type`: a drawn literal of an
+    /// integer, the zero value of anything else.
+    internal map_default(mut &this, value_type: ValueType) -> i64 {
+        if (value_type.is_integer()) { return this.literal(value_type); }
+        return this.zero_value(value_type);
+    }
+
+    /// A value of `value_type` that takes no draw: `0`, `false`, a struct
+    /// literal of its fields' zero values in their declared order, or an
+    /// enum's first variant holding its payload's zero values.
+    internal zero_value(mut &this, value_type: ValueType) -> i64 {
+        if (value_type.is_record()) {
+            const declared: Structure = this.program.structure_at(value_type.structure());
+            mut values: Array<i64> = Array::<i64>::new();
+            mut field: i64 = declared.first_field;
+            while (field < declared.first_field + declared.field_count) {
+                values.push(this.zero_value(this.program.field_at(field).value_type));
+                field = field + 1;
+            }
+            const first: i64 = this.program.lists.length();
+            mut index: i64 = 0;
+            while (index < values.length()) {
+                this.program.lists.push(declared.first_field + index);
+                this.program.lists.push(values.get(index).unwrap());
+                index = index + 1;
+            }
+            return this.node(ExpressionKind::StructureLiteral(value_type.structure(), TypeArgumentSpelling::Written, first, values.length()), value_type);
+        }
+        if (value_type.is_enumeration()) {
+            const shape: VariantDeclaration = this.program.variant_of(value_type.enumeration(), 0);
+            mut values: Array<i64> = Array::<i64>::new();
+            mut position: i64 = 0;
+            while (position < shape.payload_count) {
+                values.push(this.zero_value(this.program.payload_type(shape, position)));
+                position = position + 1;
+            }
+            const first: i64 = this.program.list_run(&values);
+            return this.node(ExpressionKind::Variant(0, TypeArgumentSpelling::Written, first, shape.payload_count), value_type);
+        }
+        if (value_type.same(ValueType::Boolean)) { return this.node(ExpressionKind::BooleanLiteral(false), ValueType::Boolean); }
+        return this.integer(0, value_type);
+    }
+}
