@@ -62,6 +62,11 @@ import std::io::traits::{ Read, Write };
 import std::ffi::libc;
 import std::sys::syscall;
 import std::process::signal::{ Signal };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fs::file::{ File };
+import std::fs::path::{ Path };
+import std::process::memory;
 import std::future::poll::{ Poll };
 import std::future::waker::{ Context };
 import std::future::traits::{ Future };
@@ -125,6 +130,39 @@ private function os_process_exit_status(h: u8*) -> Result<ExitStatus, IoError> {
         peak = counters.PeakWorkingSetSize;
     }
     return Result::Ok(ExitStatus { code: code as i32, signal: 0, signaled: false, peak_memory: peak });
+}
+
+/// The memory the process holds now: `VmRSS` in `/proc/<pid>/status`.
+/// Fails with the error reading the file gave, or `InvalidData` when the
+/// line is missing or not a number.
+![target(linux)]
+private function os_process_memory(pid: i32, handle: u64) -> Result<u64, IoError> {
+    const text: String = File::read_text(Path::from(f"/proc/{pid}/status".as_str()))?;
+    for (line in text.as_str().lines()) {
+        match (line.split_once(":")) {
+            Option::Some(pair) => {
+                if (pair.first == Str::new("VmRSS")) {
+                    return match (memory::kibibytes(pair.second)) {
+                        Option::Some(bytes) => { Result::Ok(bytes) }
+                        Option::None        => { Result::Err(IoError::new(IoErrorKind::InvalidData, 0)) }
+                    };
+                }
+            }
+            Option::None => { }
+        }
+    }
+    return Result::Err(IoError::new(IoErrorKind::InvalidData, 0));
+}
+/// The memory the process `handle` holds now: the private memory committed
+/// to it (`PagefileUsage`).
+![target(windows)]
+private function os_process_memory(pid: i32, handle: u64) -> Result<u64, IoError> {
+    mut counters: syscall::PROCESS_MEMORY_COUNTERS;
+    counters.cb = 72;
+    if (syscall::K32GetProcessMemoryInfo(handle as u8*, &counters, 72) == 0) {
+        return Result::Err(IoError::last_os_error());
+    }
+    return Result::Ok(counters.PagefileUsage);
 }
 
 /// True when a waitpid `wstatus` reports a state change that is NOT a real
@@ -706,6 +744,19 @@ public:
             return Result::Err(IoError::new(IoErrorKind::InvalidInput, 0));
         }
         return os_process_kill_tree(this.tree);
+    }
+
+    /// The memory the child holds now, in bytes: the private memory
+    /// committed to it on Windows, its resident set (`VmRSS`) on Linux.
+    /// The child alone, not the processes it started.
+    ///
+    /// A child already waited for is refused with `InvalidInput`, as
+    /// `send_signal` refuses it: its process id may name another process.
+    memory_bytes(&this) -> Result<u64, IoError> {
+        if (this.waited) {
+            return Result::Err(IoError::new(IoErrorKind::InvalidInput, 0));
+        }
+        return os_process_memory(this.pid, this.handle);
     }
 
     /// Close the child's stdin now, if it is still held, so the child sees

@@ -63,6 +63,9 @@ public type enum Outcome {
     Signalled(i32);
     /// The program ran past its limit and was killed.
     TimedOut;
+    /// The program held more memory than its cap, in bytes, and was
+    /// killed.
+    Capped(u64);
     /// The program never ran: the reason it could not be started.
     CouldNotStart(String);
     /// Part of the program's output could not be written to its log, so
@@ -88,12 +91,14 @@ implement enum Outcome {
     }
 
     /// The outcome as a report writes it: `exit 0`, `signal 9`,
-    /// `timed out`, `could not start: <reason>`, `output lost: <reason>`.
+    /// `timed out`, `over its memory cap of 4096 MiB`, `could not start:
+    /// <reason>`, `output lost: <reason>`.
     public describe(&this) -> String {
         return match (&this) {
             Outcome::Exited(code)          => { f"exit {code}" }
             Outcome::Signalled(signal)     => { f"signal {signal}" }
             Outcome::TimedOut              => { String::from_str(Str::new("timed out")) }
+            Outcome::Capped(cap)           => { f"over its memory cap of {cap / 1048576} MiB" }
             Outcome::CouldNotStart(reason) => { f"could not start: {reason.as_str()}" }
             Outcome::OutputLost(reason)    => { f"output lost: {reason.as_str()}" }
         };
@@ -119,6 +124,7 @@ implement trait Clone for Outcome {
             Outcome::Exited(code)          => { Outcome::Exited(code) }
             Outcome::Signalled(signal)     => { Outcome::Signalled(signal) }
             Outcome::TimedOut              => { Outcome::TimedOut }
+            Outcome::Capped(cap)           => { Outcome::Capped(cap) }
             Outcome::CouldNotStart(reason) => { Outcome::CouldNotStart(reason.clone()) }
             Outcome::OutputLost(reason)    => { Outcome::OutputLost(reason.clone()) }
         };
@@ -255,6 +261,8 @@ public type struct Running {
     child: Child;
     started: Instant;
     limit: Option<Duration>;
+    /// The most memory the child may hold, in bytes.
+    cap: Option<u64>;
     log: String;
     /// Whether the child roots a process tree, killed whole at the limit.
     tree: boolean;
@@ -271,9 +279,10 @@ public type struct Running {
 
     /// The job's completion once it has finished, `None` while it runs.  A
     /// job past its limit is killed here, with every process it started
-    /// when it roots a tree, and completes as `TimedOut`; one whose output
-    /// could not all be written to its log is killed the same way and
-    /// completes as `OutputLost`.
+    /// when it roots a tree, and completes as `TimedOut`; one whose child
+    /// holds more memory than its cap is killed the same way and completes
+    /// as `Capped`; one whose output could not all be written to its log is
+    /// killed the same way and completes as `OutputLost`.
     public poll(mut &this) -> Option<Completion> {
         if (this.ended.is_none()) {
             match (this.output_lost()) {
@@ -290,6 +299,25 @@ public type struct Running {
                 }
                 Result::Ok(Option::None)         => { }
                 Result::Err(error)               => { return Option::Some(this.complete(Outcome::CouldNotStart(f"waiting for it failed: {error.describe()}"), false)); }
+            }
+        }
+        if (this.ended.is_none()) {
+            match (this.cap) {
+                Option::Some(cap) => {
+                    // A reading the system refuses leaves the child running:
+                    // the time limit still ends it.
+                    match (this.child.memory_bytes()) {
+                        Result::Ok(bytes) => {
+                            if (bytes > cap) {
+                                this.end_child();
+                                this.ended = Option::Some(Outcome::Capped(cap));
+                                this.ended_at = Instant::now();
+                            }
+                        }
+                        Result::Err(_) => { }
+                    }
+                }
+                Option::None => { }
             }
         }
         if (this.ended.is_none()) {
@@ -391,6 +419,7 @@ public type struct Job {
     log: String;
     errors: String;
     limit: Option<Duration>;
+    cap: Option<u64>;
     tree: boolean;
 
     /// A job running `program`, writing to the console.  A program named by
@@ -407,6 +436,7 @@ public type struct Job {
             log:       String::new(),
             errors:    String::new(),
             limit:     Option::None,
+            cap:       Option::None,
             tree:      false,
         };
     }
@@ -464,6 +494,11 @@ public type struct Job {
 
     /// Kill the job and report it `TimedOut` once it has run this long.
     public limit(mut &this, limit: Duration) -> void { this.limit = Option::Some(limit); }
+
+    /// Kill the job and report it `Capped` once its child holds more than
+    /// `bytes` of memory, as `Child.memory_bytes` reads it at each poll: the
+    /// child alone, not the processes it started.
+    public cap(mut &this, bytes: u64) -> void { this.cap = Option::Some(bytes); }
 
     /// Start the job as the root of a process tree every process it starts
     /// joins, so a job past its limit is killed with all of them: a child
@@ -538,6 +573,7 @@ public type struct Job {
             child:   child,
             started: started,
             limit:   this.limit,
+            cap:     this.cap,
             log:     this.log.clone(),
             tree:    this.tree,
             command: this.command_line(),

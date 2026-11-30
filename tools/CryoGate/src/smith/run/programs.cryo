@@ -78,6 +78,10 @@ public type struct SmithRun {
     public build_limit: Option<Duration>;
     /// How long a built program may run; none: no limit.
     public run_limit: Option<Duration>;
+    /// The most memory a host build, run or interpretation may hold, in
+    /// bytes; none: no cap.  Inside WSL the child is `wsl.exe`, whose own
+    /// memory is not the compiler's, so a Linux configuration is not capped.
+    public memory_cap: Option<u64>;
     /// How many children run at once; 0 leaves the scheduler's own count.
     public jobs: i64;
     /// What the names of this run's logs start with.
@@ -230,7 +234,7 @@ public type struct SmithRun {
             // A copy that fails is reported by the build finding no program.
             const _: Result<i64, IoError> = File::copy(this.layout.source(seed).as_path(), program.as_path());
         }
-        mut job: Job = SmithRun::started(configuration, configuration.compiler.as_str(), this.build_limit);
+        mut job: Job = this.started(configuration, configuration.compiler.as_str(), this.build_limit);
         job.argument(Str::new("build"));
         job.argument(SmithRun::named(configuration, program.as_path()).as_str());
         job.argument(f"--opt-level={level}".as_str());
@@ -251,7 +255,7 @@ public type struct SmithRun {
     /// The run of `seed`'s build in `configuration`.
     private execute(&this, seed: u64, configuration: &Configuration, logs: &RunLogs) -> Job {
         const program: PathBuf = this.layout.executable(seed, configuration.key.as_str());
-        mut job: Job = SmithRun::started(configuration, SmithRun::named(configuration, program.as_path()).as_str(), this.run_limit);
+        mut job: Job = this.started(configuration, SmithRun::named(configuration, program.as_path()).as_str(), this.run_limit);
         job.directory(this.work.as_path().as_str());
         job.log_to(this.log(seed, configuration, Str::new("-run"), logs).as_str());
         job.errors_to(this.log(seed, configuration, Str::new("-run-errors"), logs).as_str());
@@ -271,22 +275,30 @@ public type struct SmithRun {
             Option::Some(limit) => { job.limit(limit); }
             Option::None        => { }
         }
+        match (this.memory_cap) {
+            Option::Some(cap) => { job.cap(cap); }
+            Option::None      => { }
+        }
         job.log_to(this.log(seed, configuration, Str::new("-run"), logs).as_str());
         job.errors_to(this.log(seed, configuration, Str::new("-run-errors"), logs).as_str());
         return job;
     }
 
     /// The job that starts `program` for `configuration` under `limit`: the
-    /// program itself on the host; inside WSL, `wsl.exe` running it under
-    /// `timeout` with the same limit, the job's own a little longer, since
-    /// stopping `wsl.exe` does not stop what it started there.  The
-    /// program's arguments follow.
-    private static started(configuration: &Configuration, program: Str, limit: Option<Duration>) -> Job {
+    /// program itself on the host, under the run's memory cap; inside WSL,
+    /// `wsl.exe` running it under `timeout` with the same limit, the job's
+    /// own a little longer, since stopping `wsl.exe` does not stop what it
+    /// started there.  The program's arguments follow.
+    private started(&this, configuration: &Configuration, program: Str, limit: Option<Duration>) -> Job {
         if (configuration.wsl.is_none()) {
             mut job: Job = Job::new(program);
             match (limit) {
                 Option::Some(limit) => { job.limit(limit); }
                 Option::None        => { }
+            }
+            match (this.memory_cap) {
+                Option::Some(cap) => { job.cap(cap); }
+                Option::None      => { }
             }
             return job;
         }
@@ -333,6 +345,12 @@ public type struct SmithRun {
     /// is killed from the host: `timeout`'s own kill comes five seconds
     /// after the limit.
     const WSL_GRACE: u64 = 15;
+
+    /// The memory cap, in MiB, a command gives its runs unless
+    /// `--memory-cap` names another: far above what a generated program's
+    /// build needs, and far below what a runaway build takes from the host
+    /// before it fails.
+    public const MEMORY_CAP_MEBIBYTES: u64 = 4096;
 
     /// `path` as `configuration`'s children name it: as it is on the host,
     /// its path inside WSL there.

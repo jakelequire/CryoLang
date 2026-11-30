@@ -2,10 +2,11 @@
 ///! [--interpret] [--linux <compiler inside WSL> [--linux-stdlib <directory
 ///! inside WSL>]] --work <directory> --findings <directory> --seeds A..B
 ///! [--hours H] [--mutations J] [--jobs N] [--smith <cryosmith>] [--stdlib
-///! <directory>] [--build-limit S] [--run-limit S] [--reduce-limit S] [--
-///! <generation options>...]`: smith-diff and smith-crash run over a range
-///! of seeds in batches, overnight, each finding deduplicated by its
-///! signature and each new one reduced once.
+///! <directory>] [--build-limit S] [--run-limit S] [--reduce-limit S]
+///! [--memory-cap M] [-- <generation options>...]`: smith-diff and
+///! smith-crash run over a range of seeds in batches, overnight, each
+///! finding deduplicated by its signature and each new one reduced once.
+///! Every child is given `--memory-cap`, so no build of theirs holds more.
 ///!
 ///! The seeds A to B are taken in batches of four times the most jobs
 ///! (`--jobs`, default a quarter of the CPUs); each batch is one `cryogate
@@ -108,6 +109,8 @@ public type struct SmithFarm {
     build_limit: u64;
     run_limit: u64;
     reduce_limit: u64;
+    /// In MiB.
+    memory_cap: u64;
     work: PathBuf;
     findings: PathBuf;
     /// `<findings>/farm-host`.
@@ -128,7 +131,7 @@ public type struct SmithFarm {
     /// when nothing new was found, 1 on a new finding or a stop short, 2
     /// on a usage error.
     public static run(repository: Path, logs: &RunLogs, arguments: &Array<String>, first: i64) -> i32 {
-        mut options: Options = Options::new(Str::new("cryogate smith-farm --cryo <compiler> [--reference <compiler>]... [--interpret] [--linux <compiler inside WSL> [--linux-stdlib <directory inside WSL>]] --work <directory> --findings <directory> --seeds A..B [--hours H] [--mutations J] [--jobs N] [--smith <cryosmith>] [--stdlib <directory>] [--build-limit S] [--run-limit S] [--reduce-limit S] [-- <generation options>...]"));
+        mut options: Options = Options::new(Str::new("cryogate smith-farm --cryo <compiler> [--reference <compiler>]... [--interpret] [--linux <compiler inside WSL> [--linux-stdlib <directory inside WSL>]] --work <directory> --findings <directory> --seeds A..B [--hours H] [--mutations J] [--jobs N] [--smith <cryosmith>] [--stdlib <directory>] [--build-limit S] [--run-limit S] [--reduce-limit S] [--memory-cap M] [-- <generation options>...]"));
         options.valued(Str::new("--cryo"));
         options.valued(Str::new("--reference"));
         options.flag(Str::new("--interpret"));
@@ -145,6 +148,7 @@ public type struct SmithFarm {
         options.valued(Str::new("--build-limit"));
         options.valued(Str::new("--run-limit"));
         options.valued(Str::new("--reduce-limit"));
+        options.valued(Str::new("--memory-cap"));
         const parsed: Parsed = match (options.parse(arguments, first)) {
             Result::Ok(parsed)  => { parsed }
             Result::Err(reason) => { fmt::eprintln(f"cryogate smith-farm: {reason.as_str()}"); return 2; }
@@ -162,11 +166,11 @@ public type struct SmithFarm {
             Option::None        => { fmt::eprintln(f"cryogate smith-farm: --seeds takes A..B, the first and last seed, A at most B"); return 2; }
         };
         mut numbers: Array<u64> = Array::<u64>::new();
-        const named: [Str; 6] = [Str::new("--hours"), Str::new("--mutations"), Str::new("--jobs"), Str::new("--build-limit"), Str::new("--run-limit"), Str::new("--reduce-limit")];
+        const named: [Str; 7] = [Str::new("--hours"), Str::new("--mutations"), Str::new("--jobs"), Str::new("--build-limit"), Str::new("--run-limit"), Str::new("--reduce-limit"), Str::new("--memory-cap")];
         const quarter: i64 = Scheduler::new().slots() / 4;
-        const defaults: [u64; 6] = [0, 0, if (quarter > 1) { quarter as u64 } else { 1 }, 300, 60, 3600];
-        const least: [u64; 6] = [0, 0, 1, 1, 1, 1];
-        for (index in 0..6) {
+        const defaults: [u64; 7] = [0, 0, if (quarter > 1) { quarter as u64 } else { 1 }, 300, 60, 3600, SmithRun::MEMORY_CAP_MEBIBYTES];
+        const least: [u64; 7] = [0, 0, 1, 1, 1, 1, 1];
+        for (index in 0..7) {
             match (parsed.number(named[index], defaults[index], least[index])) {
                 Result::Ok(value)   => { numbers.push(value); }
                 Result::Err(reason) => { fmt::eprintln(f"cryogate smith-farm: {reason.as_str()}"); return 2; }
@@ -264,6 +268,7 @@ public type struct SmithFarm {
             build_limit:             numbers[3],
             run_limit:               numbers[4],
             reduce_limit:            numbers[5],
+            memory_cap:              numbers[6],
             work:                    work_path,
             findings:                findings_path,
             host:                    host,
@@ -404,9 +409,9 @@ public type struct SmithFarm {
             }
         }
         for (argument in this.shared_arguments.iterate_references()) { child.argument(argument.as_str()); }
-        const numbered: [Str; 4] = [Str::new("--first-seed"), Str::new("--count"), Str::new("--jobs"), Str::new("--build-limit")];
-        const values: [u64; 4] = [batch.first, batch.second, jobs as u64, this.build_limit];
-        for (index in 0..4) {
+        const numbered: [Str; 5] = [Str::new("--first-seed"), Str::new("--count"), Str::new("--jobs"), Str::new("--build-limit"), Str::new("--memory-cap")];
+        const values: [u64; 5] = [batch.first, batch.second, jobs as u64, this.build_limit, this.memory_cap];
+        for (index in 0..5) {
             child.argument(numbered[index]);
             child.argument(f"{values[index]}".as_str());
         }
@@ -510,6 +515,8 @@ public type struct SmithFarm {
             for (argument in this.shared_arguments.iterate_references()) { child.argument(argument.as_str()); }
             child.argument(Str::new("--build-limit"));
             child.argument(f"{this.build_limit}".as_str());
+            child.argument(Str::new("--memory-cap"));
+            child.argument(f"{this.memory_cap}".as_str());
             child.argument(Str::new("--signature"));
             child.argument(finding.signature.as_str());
             child.argument(Str::new("--work"));

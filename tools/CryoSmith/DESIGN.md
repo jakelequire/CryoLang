@@ -1501,11 +1501,17 @@ generator never reads through an `Rc`.
      other than one hash line); *run hang* (past `--run-limit`, default
      60 s). Every generated program terminates within its cost budget
      (section 3.3), so a run past the limit is a finding, not a slow run.
+     A host build, run or interpretation whose child holds more than
+     `--memory-cap` MiB (default 4096; the child alone, sampled at each
+     of the job's polls) is killed: *compile memory* or *run memory*. A
+     runaway build would otherwise take the host's memory before it
+     failed, starving every other job; a Linux configuration's child is
+     `wsl.exe`, so it is not capped.
    - **A seed's verdict** comes from its observations alone, in a pure
      decision (`smith/` in CryoGate, unit-tested): *ok* when every
      configuration printed the same line; otherwise the first class that
-     holds, in this order: compile crash, compile hang, internal error,
-     refusal, run crash, run hang, mismatch. A generated program is valid
+     holds, in this order: compile crash, compile hang, compile memory,
+     internal error, refusal, run crash, run hang, run memory, mismatch. A generated program is valid
      by construction, so a refusal is a finding as much as a crash. A
      mismatch names the groups of configurations that agree (`tree -O0,
      tree -O2 | pin -O0, pin -O2`), so a disagreement between compilers
