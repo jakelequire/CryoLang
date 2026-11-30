@@ -100,6 +100,9 @@ public type struct Command {
     private stdin_cfg: Stdio;
     private stdout_cfg: Stdio;
     private stderr_cfg: Stdio;
+    /// The command line `shell_command` gave the Windows shell, written
+    /// after `/c` as it is, unquoted; `None` for any other command.
+    private shell_line: Option<String>;
 
     /// Start a new command targeting `program`. The name is looked up at
     /// spawn time: against `$PATH` by `execvp` on POSIX, by
@@ -115,7 +118,8 @@ public type struct Command {
             current_directory: Option::None,
             stdin_cfg: Stdio::Inherit,
             stdout_cfg: Stdio::Inherit,
-            stderr_cfg: Stdio::Inherit
+            stderr_cfg: Stdio::Inherit,
+            shell_line: Option::None
         };
     }
 
@@ -364,36 +368,43 @@ public type struct Command {
     /// raw `system(3)` intrinsic when a command genuinely needs shell
     /// semantics (pipes, redirects, glob expansion). For a plain program
     /// invocation, build the argv with `new`/`argument` and call `status` instead.
-    ![target(unix)]
     public static shell(command: Str) -> i32 {
-        mut c: Command = Command::new(Str::new("/bin/sh"));
-        c.argument(Str::new("-c")).argument(command);
-        return decode_shell_status(c.status());
+        return decode_shell_status(Command::shell_command(command).status());
     }
 
-    // Windows: delegate to the C runtime's `system`, which drives `cmd /c`
-    // with the correct command-line quoting.  Re-spawning `cmd /c <command>`
-    // through `CreateProcess` argv instead mangles the embedded quotes of a
-    // link/archiver command line (cmd's `/c` quote-stripping rules differ from
-    // argv joining).  `system` returns the child's exit code directly (0 on
-    // success), or -1 if the command interpreter could not be started.
-    /// Run `command` through the platform shell (`/bin/sh -c` on POSIX,
-    /// `cmd /c` on Windows, by way of the C runtime's `system`), inheriting
-    /// stdio, and return the child's exit code (0 on success), or -1 if the
-    /// shell could not be started. For a plain program invocation, build the
-    /// argv with `new`/`argument` and call `status` instead.
+    /// A command running `command` through the platform shell, as `shell`
+    /// runs it, to configure and start like any other: spawned, waited for
+    /// with a limit, and killed with its tree.  On POSIX it is `/bin/sh -c
+    /// <command>`.  On Windows the command line is `%COMSPEC% /c <command>`
+    /// (`cmd.exe` when `COMSPEC` is unset), `command` written as it is, as
+    /// the C runtime's `system` writes it: quoting it as an argument would
+    /// change what `cmd` makes of the quotes inside it.  An argument added
+    /// afterwards follows `command`, quoted.
+    ![target(unix)]
+    public static shell_command(command: Str) -> Command {
+        mut c: Command = Command::new(Str::new("/bin/sh"));
+        c.argument(Str::new("-c")).argument(command);
+        return c;
+    }
+    /// A command running `command` through `%COMSPEC% /c` (`cmd.exe` when
+    /// `COMSPEC` is unset), `command` written after `/c` as it is, as the
+    /// C runtime's `system` writes it; the POSIX copy says more.
     ![target(windows)]
-    public static shell(command: Str) -> i32 {
-        const text: String = String::with_null(command);
-        return libc::system(text.as_pointer());
+    public static shell_command(command: Str) -> Command {
+        const interpreter: String = match (std::env::var(Str::new("COMSPEC"))) {
+            Option::Some(path) => { path }
+            Option::None       => { String::from_str(Str::new("cmd.exe")) }
+        };
+        mut c: Command = Command::new(interpreter.as_str());
+        c.shell_line = Option::Some(String::from_str(command));
+        return c;
     }
 
 }
 
 /// Collapse a `status()` Result into a plain exit code: the child's code on
 /// a normal exit (0 on success), or -1 on spawn failure / signal death.
-/// Backs the POSIX `Command::shell` (the Windows one delegates to `system`).
-![target(unix)]
+/// Backs `Command::shell`.
 private function decode_shell_status(r: Result<ExitStatus, IoError>) -> i32 {
     match (r) {
         Result::Ok(st) => {
@@ -940,7 +951,11 @@ private function clone_command(cmd: &Command) -> Command {
         current_directory: Option::None,
         stdin_cfg: cmd.stdin_cfg,
         stdout_cfg: cmd.stdout_cfg,
-        stderr_cfg: cmd.stderr_cfg
+        stderr_cfg: cmd.stderr_cfg,
+        shell_line: match (&cmd.shell_line) {
+            Option::Some(line) => { Option::Some(String::from_str(line.as_str())) }
+            Option::None       => { Option::None }
+        }
     };
     mut i: i64 = 0;
     while (i < cmd.args.length()) {
@@ -1176,11 +1191,19 @@ private function win_append_quoted(out: mut &String, arg: &String) -> void {
 }
 
 // Build the NUL-terminated UTF-16 command line "program arg1 arg2 ..." for
-// CreateProcessW (which may modify the buffer in place).
+// CreateProcessW (which may modify the buffer in place); a shell command's
+// line follows `/c` unquoted, before any argument.
 ![target(windows)]
 private function build_cmdline(cmd: &Command) -> Array<u16> {
     mut cl: String = String::new();
     win_append_quoted(&cl, &cmd.program);
+    match (&cmd.shell_line) {
+        Option::Some(line) => {
+            cl.append(Str::new(" /c "));
+            cl.append(line.as_str());
+        }
+        Option::None => { }
+    }
     mut i: i64 = 0;
     while (i < cmd.args.length()) {
         match (cmd.args.get_reference(i)) {

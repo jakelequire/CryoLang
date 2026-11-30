@@ -27,6 +27,7 @@ import std::fs::path;
 import std::fs::metadata;
 import std::core::mem;
 import std::process::command::{ Command };
+import std::process::child::{ Child };
 import std::process;
 import std::thread;
 import std::time::duration::{ Duration };
@@ -206,6 +207,15 @@ type struct ProjSpec {
     rebuild_sources: [String];
     rebuild_arguments: [String];
     rebuild_sets_arguments: boolean;
+    /// test.json `time_limit`: the seconds each command the project runs (a
+    /// step, the fixture's own command) may take before it is stopped with
+    /// every process it started, which fails the project.
+    time_limit: u64;
+
+    /// The time limit of a project whose test.json writes none: far above
+    /// what any project's build and run takes, far below a build that does
+    /// not end.
+    const TIME_LIMIT_SECONDS: u64 = 1200;
 
     static empty() -> ProjSpec {
         return ProjSpec {
@@ -216,7 +226,7 @@ type struct ProjSpec {
             file: String::new(), file_contains: [], file_excludes: [],
             applied: false, applied_exit_code: 0,
             rebuild: false, rebuild_files: [], rebuild_sources: [], rebuild_arguments: [],
-            rebuild_sets_arguments: false
+            rebuild_sets_arguments: false, time_limit: ProjSpec::TIME_LIMIT_SECONDS
         };
     }
 
@@ -227,6 +237,7 @@ type struct ProjSpec {
     first_build(&this) -> ProjSpec {
         mut first: ProjSpec = ProjSpec::empty();
         first.outcome = if (this.outcome == 0) { 0 } else { 1 };
+        first.time_limit = this.time_limit;
         for (mut i: i64 = 0; i < this.environment.length(); i++) {
             first.environment.push(this.environment[i].clone());
         }
@@ -243,6 +254,7 @@ type struct ProjSpec {
         mut run: ProjSpec = ProjSpec::empty();
         run.outcome = 2;
         run.exit_code = this.applied_exit_code;
+        run.time_limit = this.time_limit;
         for (mut i: i64 = 0; i < this.environment.length(); i++) {
             run.environment.push(this.environment[i].clone());
         }
@@ -273,8 +285,43 @@ type struct ProjStep {
 /// One action of a suite job, run in order until one fails: a shell
 /// command, or a file the runner writes itself between two of them.
 type enum SuiteAction {
-    Shell(String);
+    Shell(ShellRun);
     Write(StepWrite);
+}
+
+/// A shell command a suite job runs, and the seconds it may take; 0 for no
+/// limit.
+type struct ShellRun {
+    command: String;
+    seconds: u64;
+
+    /// Run the command; its exit status, or `SuiteAction::TIMED_OUT` when it
+    /// ran past its limit and was stopped with every process it started.
+    perform(&this) -> i32 {
+        if (this.seconds == 0) { return Command::shell(this.command.as_str()); }
+        mut shell: Command = Command::shell_command(this.command.as_str());
+        shell.group_descendants();
+        mut child: Child = match (shell.spawn()) {
+            Result::Ok(child) => { child }
+            Result::Err(_)    => { return -1; }
+        };
+        match (child.wait_timeout(Duration::from_seconds(this.seconds))) {
+            Result::Ok(Option::Some(status)) => {
+                return match (status.exit_code()) {
+                    Option::Some(code) => { code }
+                    Option::None       => { -1 }
+                };
+            }
+            Result::Ok(Option::None) => {
+                // The verdict is decided; the kill and the reap report
+                // nothing it needs.
+                mem::drop(child.kill_tree());
+                mem::drop(child.wait());
+                return SuiteAction::TIMED_OUT;
+            }
+            Result::Err(_) => { return -1; }
+        }
+    }
 }
 
 /// A write step as its job performs it: `path` absolute, and `log` the
@@ -297,11 +344,17 @@ implement enum SuiteAction {
         return code;
     }
 
+    /// The status of a shell command stopped at its time limit.  A POSIX
+    /// exit is 0 to 255; a Windows exit may be any 32 bits, but no status
+    /// the system reports for a crashed process is `0x80000000`, and the
+    /// compiler and the programs it builds exit with small codes.
+    const TIMED_OUT: i32 = i32::MIN;
+
     /// Perform the action; its status, 0 on success.  A write step's
     /// failure says why in its log.
     perform(&this) -> i32 {
         match (this) {
-            SuiteAction::Shell(command) => { return Command::shell(command.as_str()); }
+            SuiteAction::Shell(run) => { return run.perform(); }
             SuiteAction::Write(step) => {
                 const target: path::Path = path::Path::from(step.path.as_str());
                 match (target.parent()) {
@@ -2584,7 +2637,7 @@ type struct Executor {
                         mut command: String = f"{self_exe} check {full.as_path().as_str()}";
                         if (stdlib_abs.length() > 0) { command.append(f" --stdlib={stdlib_abs}"); }
                         command.append(f" > {out_path} 2>&1");
-                        cmds.push([SuiteAction::Shell(command)]);
+                        cmds.push([SuiteAction::Shell(ShellRun { command: command, seconds: 0 })]);
                     }
                     names.push(String::from_str(name));
                     contents.push(content);
@@ -2979,6 +3032,18 @@ type struct Executor {
                         }
                     }
                     Option::None => { }
+                }
+            }
+            Option::None => { }
+        }
+        const time_limit_shape: string = "\"time_limit\" is a whole number of seconds above 0, as in \"time_limit\": 60";
+        match (root.get(str::Str::new("time_limit"))) {
+            Option::Some(tp) => {
+                match (tp.as::<i64>()) {
+                    Option::Some(n) => {
+                        if (n > 0) { spec.time_limit = n as u64; } else { problems.push(String::from_string(time_limit_shape)); }
+                    }
+                    Option::None => { problems.push(String::from_string(time_limit_shape)); }
                 }
             }
             Option::None => { }
@@ -3584,7 +3649,7 @@ type struct Executor {
             }
             if (stdlib_abs.length() > 0) { step.append(f" --stdlib={stdlib_abs}"); }
             step.append(f" >> {steps_output} 2>&1");
-            actions.push(SuiteAction::Shell(shell_in_dir(proj_dir.as_str(), step.as_str())));
+            actions.push(SuiteAction::Shell(ShellRun { command: shell_in_dir(proj_dir.as_str(), step.as_str()), seconds: spec.time_limit }));
         }
         mut command: String = environment;
         // A `command` project's command is a step's, judged as the fixture:
@@ -3607,7 +3672,7 @@ type struct Executor {
         }
         command.append(f" > {tmp} 2> ");
         command.append(Executor::stderr_path(tmp));
-        actions.push(SuiteAction::Shell(shell_in_dir(proj_dir.as_str(), command.as_str())));
+        actions.push(SuiteAction::Shell(ShellRun { command: shell_in_dir(proj_dir.as_str(), command.as_str()), seconds: spec.time_limit }));
         return actions;
     }
 
@@ -3901,6 +3966,11 @@ type struct Executor {
             if (spec.outcome == 4) { "the command" } else { Executor::fixture_verb(spec.outcome) }
         };
         const ec: i64 = st as i64;
+        // A command stopped at the limit fails the project whatever it
+        // expects: what it printed is cut short.
+        if (st == SuiteAction::TIMED_OUT) {
+            return ProjOutcome { passed: false, detail: f"stopped after {spec.time_limit} s, its time limit" };
+        }
         if (spec.fails) {
             passed = ec != 0;
             if (!passed) { detail = fmt::format("expected %s to fail (exit non-zero)", verb); }
