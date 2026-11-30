@@ -239,9 +239,11 @@ Tests and gates
                          (ARGS=--merge after adding, --update after removing).
   make verify            Build once; census, examples, lsp-check, cross-check,
                          incremental-instance-check, incremental-runtime-check,
-                         runtime-abi-check, CryoSmith's pinned corpus
-                         (tests/smith-corpus, built in .verify/smith-corpus),
-                         deps-flow and check-fast run
+                         runtime-abi-check, CryoSmith's pinned corpora
+                         (tests/smith-corpus and tests/smith-corpus-swarm,
+                         built in .verify/smith-corpus and
+                         .verify/smith-corpus-swarm), deps-flow and
+                         check-fast run
                          concurrently and their objects are hashed
                          (ARGS="--baseline HEAD --require-identical";
                          --baseline-stdlib builds the baseline against
@@ -260,11 +262,13 @@ Tests and gates
                          guarded division and shifts, and its plant; split
                          into parts run at once (`cryogate smith-selftest`,
                          CRYOGATE_JOBS of them, default the logical CPUs).
-  make smith-corpus-pin  Re-pin tests/smith-corpus (verify's `smith` gate)
-                         after a CryoSmith generator version change: seeds 1
-                         to 24 built at -O0 and -O2 by the compiler under
-                         test, each one's hash written beside it.  Writes in
-                         .verify/smith-corpus.
+  make smith-corpus-pin  Re-pin tests/smith-corpus and tests/smith-corpus-swarm
+                         (verify's `smith` and `smith-swarm` gates) after a
+                         CryoSmith generator version change: seeds 1 to 24,
+                         default and `--swarm`, built at -O0 and -O2 by the
+                         compiler under test, each one's hash written beside
+                         it.  Writes in .verify/smith-corpus and
+                         .verify/smith-corpus-swarm.
   make smith-coverage    How much of CryoSmith's programs runs: seeds 1 to
                          12 generated with a probe in every block, built at
                          -O0 by the compiler under test and run; the blocks,
@@ -681,16 +685,18 @@ endif
 cryosmith-selftest: $(CRYOSMITH) $(CRYOGATE)
 	@$(CRYOGATE_COMMAND) smith-selftest --smith "$(CRYOSMITH)"
 
-# Re-pin tests/smith-corpus, the corpus verify's `smith` gate checks, after
-# the generator version changes: seeds 1 to 24 at the default features, each
-# built at -O0 and -O2 and interpreted by the compiler under test, and each
-# hash written beside its seed once every program passes, the interpreter
-# agreeing on all of them.  `cryogate corpus-check --pin --interpret`.  The
-# known-compiler-bug list, tests/smith-known-bugs, is at the generator
-# version too, and is written at the new one by hand: each entry's seed is
-# run again and kept only where it still meets its bug.
+# Re-pin tests/smith-corpus and tests/smith-corpus-swarm, the corpora verify's
+# `smith` and `smith-swarm` gates check, after the generator version
+# changes: seeds 1 to 24 at the default features, and seeds 1 to 24 with
+# `--swarm`, each built at -O0 and -O2 and interpreted by the compiler under
+# test, and each hash written beside its seed once every program passes, the
+# interpreter agreeing on all of them.  `cryogate corpus-check --pin
+# --interpret`.  The known-compiler-bug list, tests/smith-known-bugs, is at
+# the generator version too, and is written at the new one by hand: each
+# entry's seed is run again and kept only where it still meets its bug.
 smith-corpus-pin: cryo $(CRYOGATE) $(CRYOSMITH)
 	@$(CRYOGATE_HEAVY) $(CRYOGATE_COMMAND) corpus-check --cryo "$(STAGE2_FILE)" --stdlib "$(ROOT)/stdlib" --work .verify/smith-corpus --pin tests/smith-corpus --first-seed 1 --count 24 --interpret
+	@$(CRYOGATE_HEAVY) $(CRYOGATE_COMMAND) corpus-check --cryo "$(STAGE2_FILE)" --stdlib "$(ROOT)/stdlib" --work .verify/smith-corpus-swarm --pin tests/smith-corpus-swarm --first-seed 1 --count 24 --interpret -- --swarm
 
 # How much of CryoSmith's programs runs: every statement-level block of
 # seeds 1 to 12 sets a probe when entered, each program built at -O0 by the
