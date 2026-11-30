@@ -1173,7 +1173,11 @@ statement budget of one function, default 24), `--no-header`,
   list, size or count written out stands in for the drawn one; the weights
   depend on the seed alone. So the header, which writes all three and the
   word `swarm`, regenerates the program, and a reducer that changes them
-  keeps the program's weights.
+  keeps the program's weights. Swarm programs are the nightly farm's
+  (item 10): verify's `smith` gate checks the default corpus,
+  `tests/smith-corpus`, alone. `tests/smith-corpus-swarm`, seeds 1 to 24
+  with `--swarm`, is pinned beside it by `make smith-corpus-pin`, which is
+  the only check it gets.
 - **`--probe-blocks`** opens every statement-level block - a function's
   or `drop`'s body, an `if` or `else` block, a loop's body, a `match`
   statement's arm, a `for` over elements - with `entered<N> = true;`, a
@@ -1956,8 +1960,9 @@ generator never reads through an `Rc`.
     [--memory-cap M] [-- <generation options>...]`. One host; a farm of
     several machines is after 1.0 and not designed here. The nightly run is
     `scripts/smith-farm-nightly.ps1` with the settings of
-    `tools/CryoSmith/farm/nightly.psd1` (swarm seeds, the interpreter, the
-    formatter's configuration, the pin as a reference, the Linux arm, six
+    `tools/CryoSmith/farm/nightly.psd1` (swarm seeds - the farm is where
+    swarm programs run; verify checks only the default corpus - the
+    interpreter, the formatter's configuration, the pin as a reference, the Linux arm, six
     hours from 01:00); its scheduled task is registered by hand
     (`scripts/README.md`). The Linux arm is the stage-3 compiler and the
     stdlib of the copy of the checkout that selfhost-check's Linux arm runs

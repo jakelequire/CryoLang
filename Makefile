@@ -263,9 +263,10 @@ Tests and gates
                          into parts run at once (`cryogate smith-selftest`,
                          CRYOGATE_JOBS of them, default the logical CPUs,
                          fewer when the host's free commit holds fewer).
-  make smith-corpus-pin  Re-pin tests/smith-corpus and tests/smith-corpus-swarm
-                         (verify's `smith` and `smith-swarm` gates) after a
-                         CryoSmith generator version change: seeds 1 to 24,
+  make smith-corpus-pin  Re-pin tests/smith-corpus (verify's `smith` gate) and
+                         tests/smith-corpus-swarm (no verify gate: swarm is
+                         the nightly farm's; the pin is its only check) after
+                         a CryoSmith generator version change: seeds 1 to 24,
                          default and `--swarm`, built at -O0 and -O2 by the
                          compiler under test, each one's hash written beside
                          it.  Writes in .verify/smith-corpus and
@@ -686,9 +687,10 @@ endif
 cryosmith-selftest: $(CRYOSMITH) $(CRYOGATE)
 	@$(CRYOGATE_COMMAND) smith-selftest --smith "$(CRYOSMITH)"
 
-# Re-pin tests/smith-corpus and tests/smith-corpus-swarm, the corpora verify's
-# `smith` and `smith-swarm` gates check, after the generator version
-# changes: seeds 1 to 24 at the default features, and seeds 1 to 24 with
+# Re-pin tests/smith-corpus, the corpus verify's `smith` gate checks, and
+# tests/smith-corpus-swarm, which no verify gate checks (swarm programs are
+# the nightly farm's; pinning them here is their check), after the generator
+# version changes: seeds 1 to 24 at the default features, and seeds 1 to 24 with
 # `--swarm`, each built at -O0 and -O2 and interpreted by the compiler under
 # test, and each hash written beside its seed once every program passes, the
 # interpreter agreeing on all of them.  `cryogate corpus-check --pin
