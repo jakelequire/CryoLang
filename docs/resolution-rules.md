@@ -111,7 +111,8 @@ or reads the store by identity.  Locked so far:
 | `primitive` | `ResBase::is_primitive_spelling` | `compiler/src/compiler/resolver/res.cryo` | the fixed primitive table |
 | `primitive` | `ResBase::primitive_of_alias` | `compiler/src/compiler/resolver/res.cryo` | the fixed primitive table: alias keywords |
 | `primitive` | `ResBase::primitive_position` | `compiler/src/compiler/resolver/res.cryo` | the fixed primitive table: a primitive's position, which its definition is kept under |
-| `lang-item` | `GenericRegistry::claim_wellknown` | `compiler/src/compiler/types/generic_registry.cryo` | the fixed language-item table |
+| `lang-item` | `LangItem::named` | `compiler/src/compiler/resolver/lang_item.cryo` | the fixed language-item table: a `![language("name")]` directive's text to its item |
+| `lang-item` | `LangItem::derivable_spelled` | `compiler/src/compiler/resolver/lang_item.cryo` | the fixed table of derivable traits: a `with [...]` entry's leaf as written to the item it generates |
 | `lang-item` | `LangModule::is_written` | `compiler/src/compiler/resolver/lang_item.cryo` | the fixed table of modules the compiler imports on a program's behalf: whether an import's written path names one (the prelude a file already globs) |
 | `lang-item` | `IntrinsicKind::from_name` | `compiler/src/compiler/intrinsic_kind.cryo` | the fixed intrinsic table: an `intrinsic function` declaration's name to the operation it lowers as |
 | `intern` | `InternTable::intern` | `compiler/src/compiler/resolver/intern_table.cryo` | text to `SymbolStr` |
@@ -132,6 +133,43 @@ caller of a door, or an identity lookup.
 Decisions Jake made in plain text on questions the rules above leave open.
 Each is stated as the behaviour it requires; whether the compiler has it
 yet is recorded with the change that builds it, not here.
+
+### 2026-11-29
+
+739. **A language item is known before any name is resolved.**  An item
+     is claimed where its definition is minted: a type, trait, enum,
+     union, function or extern function when the name layer declares its
+     module's names, a method when the name layer defines it.  Every
+     reference compiler-written code makes to an item - a desugaring's,
+     and a derived implementation's head, bounds and body - is answered by
+     the item's definition once, after every module has declared its names
+     and before any module's names are resolved; the name layer finds it
+     answered and keeps that answer, as it keeps any node answered when it
+     was made, so no scope is asked for its spelling and nothing settles
+     it afterwards.  A spelling becomes an item only through the
+     `lang-item` door: the text of `![language("name")]`
+     (`LangItem::named`) and the leaf a `with [...]` entry is written with
+     (`LangItem::derivable_spelled`).  The definition behind an item is
+     read by the item, never by a name.  A type's place in the type arena
+     (the slice template, the thread scope) is given where the type is
+     created, asked by the same identity.  A second claim of one item is
+     refused while the names are declared, which stops the build there.
+     (Jake)
+
+740. **A text format's trait in a `with` clause derives the data-model
+     trait it is implemented through.**  `with [FromJson]` (`FromYaml`,
+     `FromToml`) generates the implementation of `FromValue`, and `ToJson`
+     (`ToYaml`, `ToToml`) that of `ToValue`, since every type with that
+     trait has the format's through an implementation for every type.
+     Which trait a format's trait is derived as is a fixed compiler table,
+     the six format traits being language items.  The entry still chooses
+     by its spelling (698) and is resolved where it is written; the type
+     check refuses it (E0318) unless it names the standard library's trait
+     of that name.  The generated head and bounds name the data-model
+     trait by identity, so the module need not import it.  Two entries
+     derived as one trait (`with [FromValue, FromJson]`) are refused
+     (E0318), and every refusal about a field names the entry as written.
+     (Jake)
 
 ### 2026-11-28
 

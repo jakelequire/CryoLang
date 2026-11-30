@@ -8,7 +8,11 @@
 ///!
 ///! Which implementation is generated is chosen by the trait's spelling as
 ///! written in the clause; the head names the trait by that spelling in the
-///! type's scope, and the type check confirms the two agree.  Everything
+///! type's scope, and the type check confirms the two agree.  A text
+///! format's trait (`FromJson`) is implemented for every type of the
+///! data-model trait it reads through (`FromValue`), so its entry generates
+///! that trait's implementation, the head naming it by identity, and the
+///! entry is resolved on its own for the check.  Everything
 ///! else the generated code names - `Ordering`, `Formatter`, the traits'
 ///! methods - it names by identity: those spellings are placeholders the
 ///! parser turns into language-item references, so a module that declares
@@ -422,7 +426,11 @@ implement struct Parser {
             shape.parameters.push(this.ctx.resolve_str(DeclarationNode::generic_param_of(parameters[i]).name));
         }
 
+        // What each entry generated, the trait it asked for and its text:
+        // two entries derived as one trait would implement it twice.
         mut derived: [LangItem] = [];
+        mut asked_for: [LangItem] = [];
+        mut asked_text: [string] = [];
         for (mut i: i64 = 0; i < clause.entries.length(); i++) {
             const entry: DerivedTrait = clause.entries[i];
             mut item: Option<LangItem> = Option::None;
@@ -435,32 +443,42 @@ implement struct Parser {
             match (item) {
                 Option::None => {
                     this.refuse_derive(entry.span, f"`{entry.text}` cannot be derived",
-                        "a `with` clause generates implementations of `Eq`, `Ord`, `Hash`, `Clone`, `Debug`, `Default`, `ToValue` and `FromValue`, written by those names; implement any other trait by hand",
+                        "a `with` clause generates implementations of `Eq`, `Ord`, `Hash`, `Clone`, `Debug`, `Default`, `ToValue` and `FromValue`, and of the text formats' traits `FromJson`, `ToJson`, `FromYaml`, `ToYaml`, `FromToml` and `ToToml`, written by those names; implement any other trait by hand",
                         entry.removal, f"remove `{entry.text}` from the `with` clause, and implement it by hand");
                 }
-                Option::Some(trait_item) => {
-                    mut listed: boolean = false;
+                Option::Some(asked) => {
+                    const trait_item: LangItem = asked.derived_through();
+                    mut listed: i64 = -1;
                     for (mut k: i64 = 0; k < derived.length(); k++) {
-                        if (derived[k] == trait_item) { listed = true; }
+                        if (derived[k] == trait_item) { listed = k; }
                     }
-                    if (listed) {
+                    if (listed >= 0 && asked_for[listed] == asked) {
                         this.refuse_derive(entry.span, f"`{entry.text}` is listed twice in the `with` clause",
                             "list each trait once",
                             entry.removal, f"remove the second `{entry.text}`");
-                    } else if (shape.is_enum && trait_item == LangItem::Default) {
-                        derived.push(trait_item);
-                        this.refuse_derive(entry.span, "an enum cannot derive `Default`",
-                            "which variant is the default is the type's own choice; implement `Default` by hand",
-                            entry.removal, f"remove `{entry.text}` from the `with` clause, and implement `Default` by hand returning the default variant");
-                    } else if (shape.is_enum && (trait_item == LangItem::ToValue || trait_item == LangItem::FromValue)
-                            && shape.carries_values()) {
-                        derived.push(trait_item);
-                        this.refuse_derive(entry.span, f"`{entry.text}` cannot be derived for an enum whose variants carry values",
-                            "a derived JSON form writes an enum as its variant's name, which says nothing of the values a variant carries; implement it by hand",
-                            entry.removal, f"remove `{entry.text}` from the `with` clause, and implement it by hand");
+                    } else if (listed >= 0) {
+                        const first: string = asked_text[listed];
+                        const through: string = trait_item.derived_spelling();
+                        this.refuse_derive(entry.span,
+                            f"`{first}` and `{entry.text}` are both derived as `{through}`",
+                            f"every type with `{through}` has the methods of both `{first}` and `{entry.text}`; list one of them".into_raw(),
+                            entry.removal, f"remove `{entry.text}` from the `with` clause");
                     } else {
                         derived.push(trait_item);
-                        this.generate_implementation(decl, &shape, &entry, trait_item, i);
+                        asked_for.push(asked);
+                        asked_text.push(entry.text);
+                        if (shape.is_enum && trait_item == LangItem::Default) {
+                            this.refuse_derive(entry.span, "an enum cannot derive `Default`",
+                                "which variant is the default is the type's own choice; implement `Default` by hand",
+                                entry.removal, f"remove `{entry.text}` from the `with` clause, and implement `Default` by hand returning the default variant");
+                        } else if (shape.is_enum && (trait_item == LangItem::ToValue || trait_item == LangItem::FromValue)
+                                && shape.carries_values()) {
+                            this.refuse_derive(entry.span, f"`{entry.text}` cannot be derived for an enum whose variants carry values",
+                                "a derived JSON form writes an enum as its variant's name, which says nothing of the values a variant carries; implement it by hand",
+                                entry.removal, f"remove `{entry.text}` from the `with` clause, and implement it by hand");
+                        } else {
+                            this.generate_implementation(decl, &shape, &entry, asked, i);
+                        }
                     }
                 }
             }
@@ -483,17 +501,24 @@ implement struct Parser {
         this.error_count += 1;
     }
 
-    /// Write, parse and record the implementation of `item` for `shape`,
-    /// asked for by `entry`, the `index`-th entry of its clause.
+    /// Write, parse and record the implementation `asked` is derived as
+    /// (`LangItem::derived_through`) for `shape`, asked for by `entry`, the
+    /// `index`-th entry of its clause.  An entry asking for its own trait is
+    /// the head's spelling; one derived through another names that one by
+    /// identity, in the head and its bounds, and is kept to be resolved on
+    /// its own.
     generate_implementation(mut &this, decl: DeclarationNode*, shape: &DerivedShape, entry: &DerivedTrait,
-                            item: LangItem, index: i64) -> void {
-        mut head: string = "implement" + shape.parameter_list() + " trait " + entry.text
+                            asked: LangItem, index: i64) -> void {
+        const item: LangItem = asked.derived_through();
+        const through: boolean = item != asked;
+        const head_trait: string = if (through) { PLACEHOLDER_PREFIX + item.derived_spelling() } else { entry.text };
+        mut head: string = "implement" + shape.parameter_list() + " trait " + head_trait
             + " for " + shape.self_type();
         if (shape.parameters.length() > 0) {
             head = head + " where ";
             for (mut i: i64 = 0; i < shape.parameters.length(); i++) {
                 if (i > 0) { head = head + ", "; }
-                head = head + shape.parameters[i] + ": " + entry.text;
+                head = head + shape.parameters[i] + ": " + head_trait;
             }
         }
         const method: string = match (item) {
@@ -517,15 +542,29 @@ implement struct Parser {
         const block: mut ImplBlock* = DeclarationNode::impl_of(generated);
         if (block == null) { return; }
 
-        // The head and the bounds name the trait as the entry writes it, so
-        // a reference to them is a reference to the entry.
-        Parser::respan_annotation(block.trait_annotation, entry.span);
         // The target is the type itself, not written at the entry; a report
         // about the head falls back to the block's span, the entry.
         block.target_type_span = SourceSpan::none();
-        for (mut b: i64 = 0; b < block.where_bounds.length(); b++) {
-            for (mut r: i64 = 0; r < block.where_bounds[b].trait_refs.length(); r++) {
-                block.where_bounds[b].trait_refs[r].span = entry.span;
+        if (through) {
+            // The head and each parameter's bound name the trait by
+            // identity, a trait the entry does not spell: they keep their
+            // generated places, so the entry, resolved on its own, is the
+            // only reference at its place.
+            for (mut b: i64 = 0; b < block.where_bounds.length(); b++) {
+                for (mut r: i64 = 0; r < block.where_bounds[b].trait_refs.length(); r++) {
+                    const parameter_ref: mut TraitRef* = &block.where_bounds[b].trait_refs[r];
+                    parameter_ref.path = [];
+                    this.ctx.note_lang_bound(parameter_ref, item);
+                }
+            }
+        } else {
+            // The head and the bounds name the trait as the entry writes it,
+            // so a reference to them is a reference to the entry.
+            Parser::respan_annotation(block.trait_annotation, entry.span);
+            for (mut b: i64 = 0; b < block.where_bounds.length(); b++) {
+                for (mut r: i64 = 0; r < block.where_bounds[b].trait_refs.length(); r++) {
+                    block.where_bounds[b].trait_refs[r].span = entry.span;
+                }
             }
         }
         // The type's own bounds hold of each implementation.
@@ -541,6 +580,10 @@ implement struct Parser {
         block.derived_trait = Option::Some(item);
         block.derived_for = decl;
         block.derived_removal = entry.removal;
+        if (through) {
+            block.derived_entry_trait = Option::Some(asked);
+            block.derived_entry = entry.annotation;
+        }
         generated.span = entry.span;
 
         mut names: DerivedNames = DerivedNames { ctx: this.ctx };

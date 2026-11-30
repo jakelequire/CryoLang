@@ -318,11 +318,28 @@ type struct NameResolver {
 
     /// Stamp a function declaration with the definition it is: the id every
     /// reference to the function resolves to (`Res::Def` off the same
-    /// symbol), so the declaration and its uses agree by construction.
+    /// symbol), so the declaration and its uses agree by construction.  A
+    /// function or extern function that is a language item is claimed here,
+    /// where its definition is minted.
     stamp_function_def(&this, fn_node_decl: DeclarationNode*, sym_id: SymbolID) -> void {
         const fn_node: mut FunctionDecl* = DeclarationNode::fn_of(fn_node_decl);
         fn_node.def = this.resolver.get_symbol(sym_id).def;
         this.ctx.decl_index.keep_declaration(fn_node.def, fn_node_decl);
+        this.ctx.claim_language_item(fn_node.def, fn_node_decl);
+    }
+
+    /// Whether a node compiler-written code made reaches the walk already
+    /// answered: a reference to a language item is answered by the item's
+    /// definition once every module has declared its names, before any is
+    /// resolved, and that answer stands.  One whose item no declaration
+    /// claims (a build without the standard library) stays `Lang`, which no
+    /// scope answers either.  A node written in the source is `Pending`.
+    static answered_before_walk(slot: ResSlot) -> boolean {
+        return match (slot) {
+            ResSlot::Answered(_) => { true }
+            ResSlot::Lang(_)     => { true }
+            _                    => { false }
+        };
     }
 
     /// The definition a type declaration's binding was registered as, for
@@ -595,6 +612,7 @@ type struct NameResolver {
                 // a projection written in any of them can ask which
                 // associated types the trait declares.
                 this.ctx.generic_registry.register_trait_decl(trait_node.def, trait_node);
+                this.ctx.claim_language_item(trait_node.def, decl);
             }
             DeclKind::Enum(enum_node) => {
                 if (!enum_node.binding_namespace.is_valid()) {
@@ -607,6 +625,7 @@ type struct NameResolver {
                         enum_node.binding_namespace, enum_node.name, decl.span));
                 }
                 this.record_enum_decl(enum_node);
+                this.ctx.claim_language_item(enum_node.def, decl);
             }
             DeclKind::Struct(struct_node) => {
                 // A C-imported struct (binding_namespace set) is reachable
@@ -629,6 +648,7 @@ type struct NameResolver {
                     struct_node.def = this.type_def_of(this.declare_c_imported(
                         struct_node.binding_namespace, struct_node.name, decl.span));
                 }
+                this.ctx.claim_language_item(struct_node.def, decl);
             }
             DeclKind::Union(union_node) => {
                 // Same binding_namespace rule as structs (see above).
@@ -641,6 +661,7 @@ type struct NameResolver {
                     union_node.def = this.type_def_of(this.declare_c_imported(
                         union_node.binding_namespace, union_node.name, decl.span));
                 }
+                this.ctx.claim_language_item(union_node.def, decl);
             }
             DeclKind::TypeAlias(alias_node) => {
                 this.ctx.note_alias_decl(decl);
@@ -2637,8 +2658,8 @@ type struct NameResolver {
         // refused over a stamp that placed it.
         match (n.res) {
             ResSlot::Answered(_) => { return; }
-            // Compiler-written code naming a language item, answered once
-            // the item is claimed; no scope is asked for its spelling.
+            // Compiler-written code naming a language item no declaration
+            // claims; no scope is asked for its spelling.
             ResSlot::Lang(_)     => { return; }
             _                    => { }
         }
@@ -3846,6 +3867,9 @@ implement trait Walk for struct NameResolver {
         const trait_head: TypeAnnotation* = TypeAnnotation::head_base(node.trait_annotation);
         this.naming_trait = true;
         this.stamp_annotation_tree(trait_head);
+        // A `with [...]` entry derived through another trait names a trait
+        // of its own, which the head does not spell.
+        this.stamp_annotation_tree(node.derived_entry);
         this.naming_trait = false;
         this.stamp_annotation_tree(node.trait_annotation);
         const outer_trait: DefId = this.this_trait;
@@ -4015,9 +4039,10 @@ implement trait Walk for struct NameResolver {
 
     walk_identifier(mut &this, e: mut ExpressionNode*, node: mut IdentifierExpr*) -> void {
         // A call an f-string lowered to names its builder by the language
-        // item, settled once the item is claimed; its spelling is not the
-        // writing module's to answer.
-        if (node.res.is_lang()) { return; }
+        // item, answered before the walk; its spelling is not the writing
+        // module's to answer, and its answer stands.  An item no declaration
+        // claims leaves the slot `Lang`, which no scope answers either.
+        if (NameResolver::answered_before_walk(node.res)) { return; }
         // A bare identifier in expression position names a VALUE, so it is
         // asked in the value namespace alone: a type spelled the same is not
         // an answer, and when a module holds both a type and a function under
@@ -4062,10 +4087,11 @@ implement trait Walk for struct NameResolver {
     }
 
     walk_scope_resolution(mut &this, e: mut ExpressionNode*, node: mut ScopeResolutionExpr*) -> void {
-        // `a..b`'s constructor names the language's range type, settled once
-        // the item is claimed; its scope segment is not the writing module's
-        // to look up.  The types written beside it are, as on any path.
-        if (node.scope_res.is_lang()) {
+        // `a..b`'s constructor names the language's range type, answered
+        // before the walk; its scope segment is not the writing module's to
+        // look up, and its answer stands.  The types written beside it are,
+        // as on any path.
+        if (NameResolver::answered_before_walk(node.scope_res)) {
             this.stamp_type_argument_list(&node.scope_generic_args);
             this.stamp_type_argument_list(&node.generic_args);
             this.stamp_annotation_tree(node.impl_trait);
@@ -4421,9 +4447,9 @@ implement trait Walk for struct NameResolver {
     }
 
     walk_enum_pattern(mut &this, p: mut Pattern*, node: mut EnumPattern*) -> void {
-        // A desugaring's `Option::Some` names the language's enum, settled
-        // once the item is claimed; only its bindings are this scope's.
-        if (!node.res.is_lang()) {
+        // A desugaring's `Option::Some` names the language's enum, answered
+        // before the walk; only its bindings are this scope's.
+        if (!NameResolver::answered_before_walk(node.res)) {
             const enum_sym: SymbolID = this.resolver.lookup(
                 node.enum_name, this.resolver.current_scope);
             if (enum_sym.is_valid()) {

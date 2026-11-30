@@ -976,6 +976,16 @@ both for a struct or a field-less enum, as follows.
   is refused with `unexpected(Str::new("a Color"), value)`.  An enum whose
   variants carry values is out of scope for the first version, and a
   derive on one is refused (E0318).
+- **Format names.**  Each format names the two steps together beside its
+  own type: `FromJson`/`ToJson`, `FromYaml`/`ToYaml` and
+  `FromToml`/`ToToml`, implemented for every type with `FromValue` (or
+  `ToValue`), so `Server::from_json(text)` and `server.to_json()` need
+  nothing more than the derive above.  A refused read is a
+  `FromTextError<E>`, `Parse(E)` or `Decode(ValueDecodeError)`.  The
+  error type's name and shape, `to_pretty_json`/`to_pretty_yaml`, and
+  whether the traits stay out of the prelude are provisional.  A format's
+  trait in the derive list (`with [FromJson]`) derives the data-model
+  trait it goes through.
 
 ## libc bindings spelled as their C headers
 
