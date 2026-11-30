@@ -46,9 +46,38 @@ try {
     foreach ($reference in $settings.References) { $farm += @('--reference', (Resolve-FarmPath $reference)) }
     if ($settings.Interpret) { $farm += '--interpret' }
     if ($settings.Format) { $farm += '--format' }
-    if ($settings.LinuxCompiler) {
-        $farm += @('--linux', $settings.LinuxCompiler)
-        if ($settings.LinuxStdlib) { $farm += @('--linux-stdlib', $settings.LinuxStdlib) }
+    $linuxCompiler = $settings.LinuxCompiler
+    $linuxStdlib = $settings.LinuxStdlib
+    if ($settings.LinuxFromSelfhost) {
+        if ($linuxCompiler -or $linuxStdlib) {
+            Write-Host 'smith-farm-nightly: LinuxFromSelfhost takes the Linux arm from selfhost-check''s copy; LinuxCompiler and LinuxStdlib must be empty'
+            exit 2
+        }
+        # selfhost-check's Linux arm runs from a copy of this checkout inside
+        # WSL, at $HOME/.cache/cryo-selfhost/ and twelve hex digits of the
+        # sha256 of the checkout's path (tools/CryoGate/src/selfhost/mirror.cryo);
+        # its stage-3 compiler is the compiler under test as the last
+        # selfhost-check run from this checkout built it, for Linux.
+        $digest = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($root))
+        $key = (($digest | ForEach-Object { $_.ToString('x2') }) -join '').Substring(0, 12)
+        $wslHome = & wsl.exe -e sh -c 'printf %s "$HOME"'
+        if ($LASTEXITCODE -ne 0 -or -not $wslHome) {
+            Write-Host 'smith-farm-nightly: WSL could not be asked for its home directory, so the Linux arm cannot be found'
+            exit 2
+        }
+        $copy = "$wslHome/.cache/cryo-selfhost/$key"
+        $linuxCompiler = "$copy/compiler/build/self/s3/cryo"
+        $linuxStdlib = "$copy/stdlib"
+        $version = & wsl.exe -e $linuxCompiler version
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "smith-farm-nightly: selfhost-check's Linux stage-3 compiler $linuxCompiler does not run; run make selfhost-check in $root first"
+            exit 2
+        }
+        Write-Host "smith-farm-nightly: the Linux arm is $linuxCompiler ($version)"
+    }
+    if ($linuxCompiler) {
+        $farm += @('--linux', $linuxCompiler)
+        if ($linuxStdlib) { $farm += @('--linux-stdlib', $linuxStdlib) }
     }
     if ($settings.Mutations -gt 0) { $farm += @('--mutations', [string] $settings.Mutations) }
     $farm += @('--work', $work, '--findings', $findings,

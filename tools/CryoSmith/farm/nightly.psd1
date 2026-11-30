@@ -26,8 +26,14 @@
     # Crash-fuzzer mutations per batch; 0 runs none.
     Mutations    = 0
 
-    # The Linux arm: a Linux compiler and its stdlib, paths inside WSL.
-    # Empty leaves the arm out.
+    # The Linux arm.  LinuxFromSelfhost takes it from the copy of this
+    # checkout that selfhost-check's Linux arm runs from inside WSL: that
+    # copy's stage-3 compiler and its stdlib, so the arm tests the compiler
+    # as the last selfhost-check run here built it.  The farm refuses to
+    # start when that compiler does not run.  Otherwise LinuxCompiler and
+    # LinuxStdlib name a Linux compiler and its stdlib by their paths inside
+    # WSL; all three empty or off leaves the arm out.
+    LinuxFromSelfhost = $true
     LinuxCompiler = ''
     LinuxStdlib   = ''
 
