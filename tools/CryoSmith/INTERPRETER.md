@@ -436,6 +436,7 @@ seeds generated with only the features covered so far.
 | I5 | 6 | traits, bounded calls, trait objects, default methods, supertraits, enum implementations |
 | I6 | 7 | owned values, moves, references, `mem::drop`, discarded results, `Box`, `Rc`, `Option`, `Result`, `?` |
 | I7 | 8 | strings, arrays, collections |
+| - | 9 | checksums and identity checks: an enum's own methods matching `this`, `&` of a local given to a static method, a closure capturing a struct or an enum, a generic function at an owned struct; they ran with no change to the interpreter |
 
 Generics are interpreted as the monomorphiser instantiated them: each call
 runs the copy its pin names. The interpreter checks the language's rules on

@@ -1,0 +1,98 @@
+///! Identity checks (stage 9): a value's checksum, taken before and after
+///! the value is carried somewhere, must not change.
+///!
+///! With `checksums`, every declared struct, declared enum and owned struct
+///! has a `checksum(&this) -> u64` the printer writes from its fields or
+///! variants (`emit/checksums`), and a statement may check a variable of
+///! one: `const c4: u64 = v2.checksum();`, folded into `observed`, then the
+///! value carried by a route and its checksum taken again, a difference
+///! folding a marker and printing the check's line.  The routes: a copy, a
+///! move, a pass by value and a return, a generic function's round trip, a
+///! pass by value or by reference to a function taking the checksum, a
+///! closure's capture, and the formula written out over the fields.
+///!
+///! A route that moves takes an owned value only where it may be moved
+///! here (`Environment::movable`) and moves it out, so the move audit holds
+///! every later use to the rule; a holder is a `const` local of the value's
+///! type, in scope after the statement and observed with its block's
+///! locals.  A copy, a capture and a return of a value of a struct or enum
+///! copy it, so the variable keeps its value.
+
+namespace cryosmith::generate::checksums;
+
+import std::collections::array::{ Array };
+
+import cryosmith::configuration::{ Feature, WeightSite };
+import cryosmith::generate::generator::{ Generator };
+import cryosmith::guarantees::{ Capture };
+import cryosmith::model::{ IdentityRoute, StatementKind, ValueType, Variable, VariableRole };
+
+/// The work one identity check is charged: two checksums, each folding a
+/// handful of fields, nested ones through their own.
+const IDENTITY_COST: u64 = 12;
+
+implement struct Generator {
+    /// Whether the program checks identities: `checksums` is on.
+    internal checks_identities(&this) -> boolean {
+        return this.options.features.has(Feature::Checksums);
+    }
+
+    /// The variables in scope an identity check may take: parameters,
+    /// locals and bindings holding a value of a type with a checksum, and
+    /// not lent exclusively by the statement; none without checksums.
+    internal identity_subjects(&this) -> Array<i64> {
+        mut found: Array<i64> = Array::<i64>::new();
+        if (!this.checks_identities()) { return found; }
+        for (variable in this.environment.in_scope().iter()) {
+            const declared: Variable = this.program.variable_at(variable);
+            const named: boolean = match (declared.role) {
+                VariableRole::Parameter => { true }
+                VariableRole::Local     => { true }
+                VariableRole::Binding   => { true }
+                _                       => { false }
+            };
+            if (named && this.program.has_checksum(declared.value_type) && !this.environment.is_lent_exclusively(variable)) {
+                found.push(variable);
+            }
+        }
+        return found;
+    }
+
+    /// An identity check of one of `subjects`, by a route its value
+    /// allows here.
+    internal identity_check(mut &this, subjects: &Array<i64>) -> i64 {
+        const subject: i64 = subjects.get(this.random.below(subjects.length())).unwrap();
+        const value_type: ValueType = this.program.variable_at(subject).value_type;
+        const owned: boolean = value_type.is_owned();
+        const movable: boolean = owned && this.environment.movable(&this.program, value_type).contains(&subject);
+        const captures: boolean = !owned && this.declares_closures() && this.options.features.has(Feature::ClosureCaptures)
+            && Capture::admits(this.program.variable_at(subject), false);
+        mut weights: Array<i64> = Array::<i64>::new();
+        weights.push(if (!owned) { 3 } else { 0 });
+        weights.push(if (movable) { 3 } else { 0 });
+        weights.push(if (!owned || movable) { 2 } else { 0 });
+        weights.push(if ((!owned || movable) && this.options.features.has(Feature::Generics)) { 2 } else { 0 });
+        weights.push(if (!owned || movable) { 2 } else { 0 });
+        weights.push(if (!owned || this.options.features.has(Feature::References)) { 2 } else { 0 });
+        weights.push(if (captures) { 2 } else { 0 });
+        weights.push(2);
+        const route: IdentityRoute = match (this.pick(WeightSite::Identity, &weights)) {
+            0 => { IdentityRoute::Copied }
+            1 => { IdentityRoute::Moved }
+            2 => { IdentityRoute::Returned }
+            3 => { IdentityRoute::Carried }
+            4 => { IdentityRoute::ByValue }
+            5 => { IdentityRoute::ByReference }
+            6 => { IdentityRoute::Captured }
+            _ => { IdentityRoute::Inline }
+        };
+        this.budget.charge(IDENTITY_COST);
+        match (route) {
+            IdentityRoute::ByReference => { this.environment.lend(subject, false); }
+            _                          => { }
+        }
+        if (owned && route.moves_owned()) { this.environment.move_out(subject); }
+        const holder: i64 = if (route.has_holder()) { this.environment.declare_local(&this.program, value_type, false) } else { -1 };
+        return this.program.statement(StatementKind::Identity(route, subject, holder));
+    }
+}

@@ -694,6 +694,46 @@ overflow rule. Addition modulo 2^62 is commutative and associative, so the
 sum, and the hash, is the same in any order. The map audit (section 7)
 holds the model to these rules.
 
+**Checksums and identity checks.** With `checksums`, every declared
+struct, declared enum and owned struct has four methods the printer
+writes from its declaration (`emit/checksums.cryo`): `checksum(&this) ->
+u64`, folding by `mix` its fields - in an order and from a starting value
+hashed from the type's kind and number, so no random stream is read - or
+its variant's number and payload, a nested struct or enum through its own
+`checksum`; `checksum_of(p0: S1)`, the checksum of a value passed by value;
+`checksum_through(p0: &S1)`, the same through a reference (for an owned
+struct, with `references` only); and `returned(p0: S1) -> S1`. An enum's
+are in an `implement enum E0 { .. }` of their own. An instance of a
+generic struct or enum has none, since nothing converts its `T` to a
+`u64`. A statement may check the identity of a parameter, local or
+binding holding such a value (`StatementKind::Identity`):
+
+```
+const c4: u64 = v2.checksum();
+observed = mix(observed, c4);
+const v9: S1 = carry::<S1>(v2);
+if ((v9.checksum() != c4)) { observed = mix(observed, 7700004); fmt::println("cryosmith-identity 4"); }
+```
+
+The value is carried by one of eight routes: a copy into a holder (a
+`Copy` value), a move into one (an owned value), `S1::returned(v2)`,
+`carry::<S1>(v2)` through the generic `function carry<T>(p0: T) -> T`
+(printed where some check uses it; with `generics`), `S1::checksum_of(v2)`,
+`S1::checksum_through(&v2)`, a closure capturing the value, `const r4 = ()
+-> u64 { return v2.checksum(); };` (with `closure-captures`, as a capture
+is allowed), or the checksum's formula written out over the value's fields
+or variant, a second way to the method's result. A route that moves an
+owned value takes it only where it may be moved (`Environment::movable`)
+and moves it out; a holder is a `const` local in scope after the check,
+observed with its block's locals. A failed check folds a marker and prints
+`cryosmith-identity <K>` before the hash line: the output is then not one
+hash line, so every judge reports the program whatever the configurations
+agree on - a value every configuration changes the same way is still
+found, with no reference compiler and outside the pinned seeds. CryoGate
+reports it as a run crash, `identity check failed`. The plant
+`changed-by-value` flips the lowest bit of every `checksum_of`'s result,
+the control that a check can fail.
+
 **Kept off.** A shape the generator keeps off because of a compiler or
 standard library bug is listed here with the bug file that records it,
 and is lifted, with a new generator version, when the fix lands.
@@ -997,6 +1037,7 @@ every feature of the current stage; `no-<name>` removes one.
 | 6 | `traits`: traits of `&this` methods, implemented for the declared structs and called on their values (section 2); `trait-bounds`: generic functions bounded by a trait, calling its methods on `T` values; `trait-objects`: free functions taking `virtual &Tr<N>`, calling through the table; `trait-defaults`: methods with a default body calling the trait's earlier methods on `this`, left out by some implementations; `supertraits`: a trait declared over another, its bounds, objects and defaults calling both traits' methods; `enum-implementations`: traits implemented for the declared enums, their methods matching on `this`, called on the enums' values, through bounds at an enum and through objects borrowing one. The stage is complete |
 | 7 | `moves`: owned structs with a destructor that folds into the hash, moved between locals, into calls and out of returns (section 2); `subject-assignments`: `match` arms assigning their subject another variant, then observing their bindings; `references`: `&D0` and `mut &D0` parameters, `&D0` returns, kept shared or exclusive per statement; `drops`: `mem::drop`, discarded results, borrowed temporaries and whole stores through `mut &D0`; `boxes`: `Box<D0>` read and written through, `Rc<D0>` cloned and counted; `options`: `Option<D0>` and `Result<D0, u32>` matched, unwrapped where certainly holding a value, and propagated with `?`; `sibling-variants`: a `?`'s `if` operand leaving a variant's type arguments to its sibling arm (section 2) |
 | 8 | `arrays`: fixed arrays of integers built by a literal, a repeat or a copy, their elements read and written at an index reduced into the length, and `&Slice<E>` parameters given `&v` of one, each observed by a `for` over its elements (section 2); `strings`: `String` locals built from a literal, an integer's digits or nothing, appended to, compared and measured, observed by their length and bytes; `dynamic-arrays`: `[E]` locals built by a literal, a repeat, empty or as a clone, pushed, popped, indexed below the fewest elements they hold and given `&v` for a slice, observed by their length and elements; `maps`: `HashMap<K, V>` locals inserted into, removed from, looked up and asked for keys below 8, measured, and observed by their length and a sum over their entries that no iteration order changes. The stage is complete |
+| 9 | `checksums`: a `checksum` method on every declared struct, declared enum and owned struct, and identity checks comparing a value's checksum before and after a copy, a move, a call, a return, a generic function, a capture, or its formula written out (section 2) |
 
 Section 9 places each stage among the rest of the work, the tools that
 run what the stages generate.
@@ -1218,6 +1259,16 @@ statement budget of one function, default 24), `--no-header`,
   modulo 2^62; and, reading `UseWalk`, no map is lent exclusively or
   assigned inside a `for` over its keys. It finds some inserts, removals,
   lookups, `contains_key` calls and loops over keys.
+- **The identity audit** reads the model of 200 programs: each identity
+  check takes a variable of a type with a checksum, by a route its value
+  allows (a copy or a capture of a `Copy` value only, a move of an owned
+  one only), a route with a holder declares a local of the value's type
+  and no other route declares one; every route is taken somewhere. The
+  first 20 are printed, and each prints one `cryosmith-identity` line per
+  check and one `checksum` method per type that has one. The move and
+  loan audits read a check as its printed statements: the checksum taken,
+  the value carried - a move, a shared borrow or a read - and the holder
+  read.
 - **Borrow coverage**: of 40 programs, at least half of those declaring a
   trait object parameter pass `&v` to one, read from the text, and
   likewise for a reference parameter, read from the model (a `&` of a

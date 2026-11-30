@@ -8,7 +8,7 @@ import std::collections::array::{ Array };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 
-import cryosmith::configuration::{ GENERATOR_VERSION, GenerationOptions, Plant };
+import cryosmith::configuration::{ Feature, GENERATOR_VERSION, GenerationOptions, Plant };
 import cryosmith::guarantees::{ Observation };
 import cryosmith::model::{
     Enumeration, Field, Function, Omission, OwnedStructure, Program, Receiver, Signature, StatementKind, Structure, TraitDeclaration,
@@ -20,7 +20,7 @@ public type struct Printer {
     /// The text written so far.
     internal text: String;
     /// The deliberate defect the program is printed with, or none.
-    private plant: Plant;
+    internal plant: Plant;
     /// How many observed values have been bound to a local `o<N>`.
     internal observation_locals: i64;
     /// Whether each block printed opens by setting its probe,
@@ -30,15 +30,26 @@ public type struct Printer {
     internal probes: i64;
     /// The probes that open a function's body, in the order printed.
     internal function_probes: Array<i64>;
+    /// Whether every declared struct, enum and owned struct gets its
+    /// checksum methods.
+    internal checksums: boolean;
+    /// Whether an owned struct's checksum may be taken through a
+    /// reference: `references` is on.
+    internal owned_references: boolean;
+    /// How many identity checks have been printed, each numbering its
+    /// locals `c<N>` and `r<N>` and its line.
+    internal identity_checks: i64;
 
     /// The source of `program`, generated with `options`.
     public static print(program: &Program, options: &GenerationOptions) -> String {
         mut printer: Printer = Printer {
             text: String::new(), plant: options.plant, observation_locals: 0, probing: options.probe_blocks, probes: 0,
-            function_probes: Array::<i64>::new(),
+            function_probes: Array::<i64>::new(), checksums: options.features.has(Feature::Checksums),
+            owned_references: options.features.has(Feature::References), identity_checks: 0,
         };
         if (options.header) { printer.header(program, options); }
         printer.prelude(program);
+        if (printer.checksums) { printer.carry_function(program); }
         const probe_site: i64 = printer.text.length();
         mut index: i64 = 0;
         while (index < program.enumerations.length()) {
@@ -46,6 +57,7 @@ public type struct Printer {
             if (!declared.is_instance() && !program.omits(Omission::Enumeration(index))) {
                 const name: String = f"E{declared.number}";
                 printer.enumeration(program, declared, name.as_str());
+                if (printer.checksums) { printer.enumeration_checksums(program, index); }
             }
             index = index + 1;
         }
@@ -61,18 +73,18 @@ public type struct Printer {
         index = 0;
         while (index < program.structures.length()) {
             const declared: Structure = program.structure_at(index);
-            if (!declared.is_instance() && !program.omits(Omission::Structure(index))) { printer.structure(program, declared, f"S{declared.number}", index); }
+            if (!declared.is_instance() && !program.omits(Omission::Structure(index))) { printer.structure(program, declared, f"S{declared.number}", index, ValueType::Record(index)); }
             index = index + 1;
         }
         index = 0;
         while (index < program.templates.length()) {
             const declared: Structure = program.template_at(index);
-            if (!program.omits(Omission::Template(index))) { printer.structure(program, declared, f"B{declared.number}<T>", program.own_instance(index)); }
+            if (!program.omits(Omission::Template(index))) { printer.structure(program, declared, f"B{declared.number}<T>", program.own_instance(index), ValueType::Void); }
             index = index + 1;
         }
         index = 0;
         while (index < program.owned_structures.length()) {
-            if (!program.omits(Omission::Owned(index))) { printer.owned_structure(program, program.owned_at(index)); }
+            if (!program.omits(Omission::Owned(index))) { printer.owned_structure(program, program.owned_at(index), index); }
             index = index + 1;
         }
         index = 0;
@@ -146,7 +158,7 @@ public type struct Printer {
 
     /// `type struct D<N> { .. }` and its `implement trait Drop for struct
     /// D<N> { drop(mut &this) -> void { .. } }`.
-    private owned_structure(mut &this, program: &Program, declared: OwnedStructure) -> void {
+    private owned_structure(mut &this, program: &Program, declared: OwnedStructure, index: i64) -> void {
         this.text.append(f"\ntype struct D{declared.number} ");
         this.text.append(Str::new("{\n"));
         mut field: i64 = declared.first_field;
@@ -156,6 +168,7 @@ public type struct Printer {
             this.text.append(f"f{named.number}: {program.type_name(named.value_type).as_str()};\n");
             field = field + 1;
         }
+        if (this.checksums) { this.checksum_methods(program, ValueType::Owned(index), 1); }
         this.text.append(Str::new("}\n"));
         this.text.append(f"\nimplement trait Drop for struct D{declared.number} ");
         this.text.append(Str::new("{\n"));
@@ -301,8 +314,9 @@ public type struct Printer {
 
     /// A struct's declaration under `name`: its fields, then the methods of
     /// the structure at `owner` - a generic struct's own instance owns its
-    /// methods - or none for -1.
-    private structure(mut &this, program: &Program, declared: Structure, name: String, owner: i64) -> void {
+    /// methods - or none for -1, then with checksums the checksum methods
+    /// of `checksummed`, a declared struct's type, or none for `void`.
+    private structure(mut &this, program: &Program, declared: Structure, name: String, owner: i64, checksummed: ValueType) -> void {
         this.text.append(f"\ntype struct {name.as_str()} ");
         this.text.append(Str::new("{\n"));
         mut index: i64 = declared.first_field;
@@ -327,6 +341,7 @@ public type struct Printer {
             if (owner >= 0 && defined.owner.structure() == owner && defined.implements < 0 && !program.omits_function(index)) { this.definition(program, defined, 1); }
             index = index + 1;
         }
+        if (this.checksums && checksummed.is_record()) { this.checksum_methods(program, checksummed, 1); }
         this.text.append(Str::new("}\n"));
     }
 
@@ -413,16 +428,21 @@ public type struct Printer {
     /// A variable's name: `observed`, `p<N>`, `v<N>`, `n<N>`, `this`,
     /// `b<N>` or `q<N>`.
     internal name(mut &this, program: &Program, variable: i64) -> void {
+        this.text.append(Printer::variable_name(program, variable).as_str());
+    }
+
+    /// The name `name` writes for `variable`.
+    internal static variable_name(program: &Program, variable: i64) -> String {
         const named: Variable = program.variable_at(variable);
-        match (named.role) {
-            VariableRole::Observed  => { this.text.append(Str::new("observed")); }
-            VariableRole::Parameter => { this.text.append(f"p{named.number}"); }
-            VariableRole::Local     => { this.text.append(f"v{named.number}"); }
-            VariableRole::Counter   => { this.text.append(f"n{named.number}"); }
-            VariableRole::Receiver  => { this.text.append(Str::new("this")); }
-            VariableRole::Binding   => { this.text.append(f"b{named.number}"); }
-            VariableRole::ClosureParameter => { this.text.append(f"q{named.number}"); }
-        }
+        return match (named.role) {
+            VariableRole::Observed  => { String::from_str(Str::new("observed")) }
+            VariableRole::Parameter => { f"p{named.number}" }
+            VariableRole::Local     => { f"v{named.number}" }
+            VariableRole::Counter   => { f"n{named.number}" }
+            VariableRole::Receiver  => { String::from_str(Str::new("this")) }
+            VariableRole::Binding   => { f"b{named.number}" }
+            VariableRole::ClosureParameter => { f"q{named.number}" }
+        };
     }
 
     /// Four spaces per level of `depth`.
