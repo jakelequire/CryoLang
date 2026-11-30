@@ -19,6 +19,7 @@ import std::fs::directory::{ Directory };
 import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
 import std::io::error::{ IoError };
+import std::time::clock;
 import std::time::duration::{ Duration };
 
 import cryogate::core::child::{ Completion, Job };
@@ -82,10 +83,21 @@ public type struct SmithRun {
     /// bytes; none: no cap.  Inside WSL the child is `wsl.exe`, whose own
     /// memory is not the compiler's, so a Linux configuration is not capped.
     public memory_cap: Option<u64>;
-    /// How many children run at once; 0 leaves the scheduler's own count.
+    /// How many children run at once; 0 leaves the scheduler's own count,
+    /// as many as the host's free commit holds (`job_megabytes`).
     public jobs: i64;
     /// What the names of this run's logs start with.
     public log_prefix: String;
+
+    /// The memory one build, run or interpretation is sized at against the
+    /// host's free commit: its cap, the most it may hold, or with no cap a
+    /// compiler's own estimate.
+    public job_megabytes(&this) -> i64 {
+        return match (this.memory_cap) {
+            Option::Some(bytes) => { (bytes / 1048576) as i64 }
+            Option::None        => { SmithRun::UNCAPPED_JOB_MEBIBYTES }
+        };
+    }
 
     /// Have the CryoSmith at `smith` write the programs of `count` seeds
     /// from `first_seed` into the work directory, from the generation
@@ -124,6 +136,7 @@ public type struct SmithRun {
     public attempts(&this, first_seed: u64, count: u64, logs: &RunLogs) -> Array<Array<Attempt>> {
         mut builds: Scheduler = Scheduler::new();
         builds.set_slots(this.jobs);
+        builds.fit_free_commit(this.job_megabytes());
         mut built_at: Array<i64> = Array::<i64>::new();
         mut offset: u64 = 0;
         while (offset < count) {
@@ -141,6 +154,7 @@ public type struct SmithRun {
         // and every interpretation.
         mut runs: Scheduler = Scheduler::new();
         runs.set_slots(this.jobs);
+        runs.fit_free_commit(this.job_megabytes());
         mut problems: Array<Option<String>> = Array::<Option<String>>::new();
         mut ran_at: Array<i64> = Array::<i64>::new();
         mut at: i64 = 0;
@@ -352,6 +366,17 @@ public type struct SmithRun {
     /// before it fails.
     public const MEMORY_CAP_MEBIBYTES: u64 = 4096;
 
+    /// How many times, and how many milliseconds apart, a refused removal
+    /// of a build directory is tried again to see how long its holder
+    /// keeps it (`refusal`).
+    const REMOVAL_RETRIES: i64 = 40;
+    const REMOVAL_RETRY_MILLISECONDS: u64 = 250;
+
+    /// What an uncapped build, run or interpretation is sized at against
+    /// the host's free commit, in MiB: the cap's own figure, since nothing
+    /// bounds it lower.
+    public const UNCAPPED_JOB_MEBIBYTES: i64 = 4096;
+
     /// `path` as `configuration`'s children name it: as it is on the host,
     /// its path inside WSL there.
     private static named(configuration: &Configuration, path: Path) -> String {
@@ -369,12 +394,60 @@ public type struct SmithRun {
     }
 
     /// Why the build directory of a successful build of `seed` cannot be
-    /// removed.
+    /// removed, with what the refusal met (`refusal`).
     private clear(&this, seed: u64, configuration: &Configuration) -> Option<String> {
         const directory: PathBuf = this.layout.build_directory(seed, configuration.key.as_str());
         return match (Directory::remove_all(directory.as_path())) {
             Result::Ok(_)      => { Option::None }
-            Result::Err(error) => { Option::Some(f"cannot remove {directory.as_path().as_str()}: {error.describe()}") }
+            Result::Err(error) => {
+                const met: String = SmithRun::refusal(directory.as_path());
+                Option::Some(f"cannot remove {directory.as_path().as_str()}: {error.describe()} ({met.as_str()})")
+            }
+        };
+    }
+
+    /// What a refused removal of `directory` met: the first entry, depth
+    /// first, whose own removal is refused, and how long the rest then
+    /// took to go, tried again every `REMOVAL_RETRY_MILLISECONDS` up to
+    /// `REMOVAL_RETRIES` times.  The removal stays a failure whatever this
+    /// finds: it is the evidence of who holds the directory, not a cure.
+    private static refusal(directory: Path) -> String {
+        const refused: String = SmithRun::first_refused(directory);
+        const held: String = if (refused.length() == 0) { String::from_str("no entry refused on a second look") } else { refused };
+        mut attempts: i64 = 0;
+        while (attempts < SmithRun::REMOVAL_RETRIES) {
+            clock::sleep(Duration::from_milliseconds(SmithRun::REMOVAL_RETRY_MILLISECONDS));
+            attempts = attempts + 1;
+            if (Directory::remove_all(directory).is_ok()) {
+                return f"{held.as_str()}; removed {attempts * (SmithRun::REMOVAL_RETRY_MILLISECONDS as i64)} ms later";
+            }
+        }
+        return f"{held.as_str()}; still refused {attempts * (SmithRun::REMOVAL_RETRY_MILLISECONDS as i64)} ms later";
+    }
+
+    /// The first entry under `directory`, depth first, whose removal is
+    /// refused, as `refused <path>: <error>`, each file before it removed;
+    /// empty when everything, the directory too, could be removed.
+    private static first_refused(directory: Path) -> String {
+        match (Directory::entries(directory)) {
+            Result::Ok(entries) => {
+                for (entry in entries) {
+                    if (entry.is_directory()) {
+                        const inner: String = SmithRun::first_refused(entry.path());
+                        if (inner.length() > 0) { return inner; }
+                    } else {
+                        match (File::remove(entry.path())) {
+                            Result::Ok(_)      => { }
+                            Result::Err(error) => { return f"refused {entry.path().as_str()}: {error.describe()}"; }
+                        }
+                    }
+                }
+            }
+            Result::Err(error) => { return f"refused listing {directory.as_str()}: {error.describe()}"; }
+        }
+        return match (Directory::remove(directory)) {
+            Result::Ok(_)      => { String::new() }
+            Result::Err(error) => { f"refused {directory.as_str()} itself, its entries gone: {error.describe()}" }
         };
     }
 

@@ -261,7 +261,8 @@ Tests and gates
                          program; the feature switches; the static audit of
                          guarded division and shifts, and its plant; split
                          into parts run at once (`cryogate smith-selftest`,
-                         CRYOGATE_JOBS of them, default the logical CPUs).
+                         CRYOGATE_JOBS of them, default the logical CPUs,
+                         fewer when the host's free commit holds fewer).
   make smith-corpus-pin  Re-pin tests/smith-corpus and tests/smith-corpus-swarm
                          (verify's `smith` and `smith-swarm` gates) after a
                          CryoSmith generator version change: seeds 1 to 24,
