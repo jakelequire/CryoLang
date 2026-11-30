@@ -16,7 +16,7 @@ each.
 | `io`, `fs`, `env`, `process` | readers and writers, files and paths, the environment and arguments, child processes |
 | `time`, `sync`, `thread`, `future` | durations and clocks, locks and atomics and channels, threads, the async executor |
 | `net` | addresses, DNS, TCP and UDP sockets; HTTP/1.1, HTTP/2, WebSocket and TLS |
-| `encoding`, `hash`, `random`, `math`, `log`, `test` | the JSON, YAML and TOML value model and the byte codecs; SHA-1 and SHA-256; random numbers; float functions; logging; the test framework |
+| `encoding`, `hash`, `random`, `math`, `log`, `test` | the JSON, YAML and TOML value model, each format's `from_json` / `to_json`-style traits for every type of the model, and the byte codecs; SHA-1 and SHA-256; random numbers; float functions; logging; the test framework |
 | `ffi`, `sys` | the C library, OpenSSL and raw system calls |
 
 The prelude, imported into every file, brings in `Option`, `Result`, `Error`,

@@ -976,6 +976,16 @@ both for a struct or a field-less enum, as follows.
   is refused with `unexpected(Str::new("a Color"), value)`.  An enum whose
   variants carry values is out of scope for the first version, and a
   derive on one is refused (E0318).
+- **Format names.**  Each format names the two steps together beside its
+  own type: `FromJson`/`ToJson`, `FromYaml`/`ToYaml` and
+  `FromToml`/`ToToml`, implemented for every type with `FromValue` (or
+  `ToValue`), so `Server::from_json(text)` and `server.to_json()` need
+  nothing more than the derive above.  A refused read is a
+  `FromTextError<E>`, `Parse(E)` or `Decode(ValueDecodeError)`.  The
+  error type's name and shape, `to_pretty_json`/`to_pretty_yaml`, and
+  whether the traits stay out of the prelude are provisional.  Listing a
+  format's trait in the derive list (`with [FromJson]`) is an open
+  question, below.
 
 ## libc bindings spelled as their C headers
 
@@ -1111,6 +1121,16 @@ Jake's answers to the test-infrastructure plan.
   cover all of them - which places it applies at, whether a receiver is
   one, and which mechanism wins where two could - is open, and none is
   added until it is answered.
+- **A text format's trait in the derive list.**  `with [FromJson]` would
+  generate `FromValue`'s implementation, since every `FromValue` type has
+  `from_json`.  The generated head must then name `FromValue`, which the
+  clause does not spell, and an implementation's head is resolved, and its
+  definition named, by the name layer, before any language item is claimed
+  (`TypeDeclaration`), so a head naming `FromValue` by identity is not
+  answered there.  It needs either language items claimed before name
+  resolution, so the name layer can answer a language-item head, or a
+  generated head re-answered after it; until one is chosen the entry is
+  refused (E0318) and a type derives `FromValue`.
 - **How wide a `char` is**, and so what a character literal holds above
   255 (`'\u{e9}'` fits either way; `'\u{1F600}'` does not fit a byte).
   Undecided.
