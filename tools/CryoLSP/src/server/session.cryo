@@ -13,8 +13,15 @@
 ///! its diagnostics and is then released, leaving the previous answers in
 ///! place - a half-typed line does not take every answer away.
 ///!
+///! A project lives while it answers for an open document: when a close
+///! leaves it answering none, it is released with its analyses, and a
+///! change on disk to a file of a project that does not exist makes none.
+///! An analysis is a whole program and the standard library, so a project
+///! kept past its last document grows the server by one analysis for every
+///! project ever opened or touched on disk.
+///!
 ///! An analysis runs when a project's first file is opened, when one of its
-///! files is saved, and when a `.cryo` file changes on disk.  Edits between
+///! files is saved, and when a `.cryo` file of it changes on disk.  Edits between
 ///! saves change only the buffers; positions are carried between a buffer
 ///! and the text its analysis read by `docs::Document`.  Every analysis
 ///! reads every open buffer in place of its file.  While one runs, the
@@ -257,15 +264,31 @@ type struct Project {
     /// cryoconfig and its key is this project's.
     owns(&this, path: str::Str) -> boolean {
         mut cfg: String = PathFinder::discover_project_cryoconfig(path);
-        mut key: String = if (cfg.length() == 0 || cfg.as_str().equals(&this.config.as_str())) {
-            Projects::key_for(cfg.as_str(), &this.layout, path)
+        const yes: boolean = this.owns_under(cfg.as_str(), path);
+        mem::drop(cfg);
+        return yes;
+    }
+
+    /// Whether file `path`, whose nearest cryoconfig is `cfg` (empty for
+    /// none), belongs to this project.
+    owns_under(&this, cfg: str::Str, path: str::Str) -> boolean {
+        mut key: String = if (cfg.length() == 0 || cfg.equals(&this.config.as_str())) {
+            Projects::key_for(cfg, &this.layout, path)
         } else {
             String::new()
         };
         const yes: boolean = key.as_str().equals(&this.key.as_str());
         mem::drop(key);
-        mem::drop(cfg);
         return yes;
+    }
+
+    /// Whether an open document is answered from this project: one of its
+    /// own files, or a library file its analysis holds.
+    answers_open(&this, docs: &docs::Docs) -> boolean {
+        for (d in docs.by_uri.value_references()) {
+            if (this.owns(d.path.as_str()) || this.holds_library(d.path.as_str())) { return true; }
+        }
+        return false;
     }
 
     /// The analysis whose diagnostics are owed: the last one, adopted or not.
@@ -355,10 +378,13 @@ type struct Projects {
     analysing: boolean;
     /// How many analyses have run in this process.
     analyses: u64;
+    /// A document was closed: a project may now answer no open document,
+    /// and is owed its release (`release_unanswering`).
+    release_owed: boolean;
 
     static new() -> Projects {
         return Projects { by_key: HashMap::<String, Project>::new(), yield_hook: null,
-                          analysing: false, analyses: 0 };
+                          analysing: false, analyses: 0, release_owed: false };
     }
 
     /// Run project `p`'s owed analysis, unless one is already running.
@@ -425,14 +451,28 @@ type struct Projects {
         return best;
     }
 
-    /// The project whose analysis answers for file `path`: an analysed
-    /// project holding it as a library module, or else the project its own
-    /// directory names.  A library file never becomes a project of its own
-    /// while an analysis holds it, so jumping into the standard library
-    /// starts no analysis of the library.
-    project_for(mut &this, path: str::Str) -> mut Project* {
+    /// The project already made whose analysis answers for file `path`: an
+    /// analysed project holding it as a library module, or else the
+    /// project its own directory names; null when there is none.
+    existing_project_for(mut &this, path: str::Str) -> mut Project* {
         const held: mut Project* = this.library_holder(path);
         if (held != null) { return held; }
+        mut cfg: String = PathFinder::discover_project_cryoconfig(path);
+        mut found: mut Project* = null;
+        for (p in this.by_key.values_mutable()) {
+            if (p.owns_under(cfg.as_str(), path)) { found = p; break; }
+        }
+        mem::drop(cfg);
+        return found;
+    }
+
+    /// The project whose analysis answers for file `path`
+    /// (`existing_project_for`), made when there is none.  A library file
+    /// never becomes a project of its own while an analysis holds it, so
+    /// jumping into the standard library starts no analysis of the library.
+    project_for(mut &this, path: str::Str) -> mut Project* {
+        const existing: mut Project* = this.existing_project_for(path);
+        if (existing != null) { return existing; }
         mut cfg: String = PathFinder::discover_project_cryoconfig(path);
         const layout: ProjectConfig = if (cfg.length() > 0) {
             this.layout_of(cfg.as_str())
@@ -440,10 +480,6 @@ type struct Projects {
             ProjectConfig::default()
         };
         mut key: String = Projects::key_for(cfg.as_str(), &layout, path);
-        match (this.by_key.get_mutable(&key)) {
-            Option::Some(p) => { mem::drop(key); mem::drop(cfg); return p; }
-            Option::None    => { }
-        }
         const p: Project = Project::new(key.as_str(), cfg.as_str(), layout);
         mem::drop(cfg);
         this.by_key.insert(String::from_str(key.as_str()), p);
@@ -468,9 +504,13 @@ type struct Projects {
 
     /// A file was saved, or changed on disk: its project is analysed again.
     /// A library file saved is analysed again as part of the project that
-    /// holds it, whose focus (its entry, or its target view) stays put.
+    /// holds it, whose focus (its entry, or its target view) stays put.  A
+    /// file no project answers for is no reason to make one: an analysis
+    /// answers only for open documents, and a change on disk to a project
+    /// with none open (a build's output, a rewrite across many projects)
+    /// would otherwise keep a whole analysis per project touched.
     note_saved(mut &this, path: str::Str) -> void {
-        const p: mut Project* = this.project_for(path);
+        const p: mut Project* = this.existing_project_for(path);
         if (p == null) { return; }
         if (p.holds_library(path)) {
             p.owed = true;
@@ -484,7 +524,31 @@ type struct Projects {
         p.set_focus(path);
     }
 
+    /// A document was closed: release, at the next flush, every project it
+    /// leaves answering no open document.
+    note_closed(mut &this) -> void { this.release_owed = true; }
+
+    /// Release every project that answers no open document
+    /// (`Project::answers_open`), with its analyses: one is made again when
+    /// a file of it is next opened.  Never while an analysis runs, since
+    /// the analysis and the requests answered between its modules hold
+    /// pointers to projects; it stays owed until the next flush.
+    release_unanswering(mut &this, docs: &docs::Docs) -> void {
+        if (!this.release_owed || this.analysing) { return; }
+        this.release_owed = false;
+        mut unanswering: Array<String> = Array::<String>::new();
+        for (p in this.by_key.value_references()) {
+            if (!p.answers_open(docs)) { unanswering.push(String::from_str(p.key.as_str())); }
+        }
+        for (key in unanswering.iterate_references()) {
+            mut released: Option<Project> = this.by_key.remove(&*key);
+            mem::drop(released);
+        }
+        mem::drop(unanswering);
+    }
+
     has_owed(&this) -> boolean {
+        if (this.release_owed) { return true; }
         for (p in this.by_key.value_references()) {
             if (p.owed || p.unpublished) { return true; }
         }

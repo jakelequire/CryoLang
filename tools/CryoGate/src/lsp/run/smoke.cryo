@@ -2,7 +2,8 @@
 ///!
 ///! Two kinds of check.  Protocol checks, written here: the lifecycle, the
 ///! error replies, requests behind one that starts an analysis, a file
-///! outside any project typed one character at a time, and a jump into the
+///! outside any project typed one character at a time, an analysis released
+///! with its project's last open document, and a jump into the
 ///! standard library followed the way an editor follows it (twice: with the
 ///! library found from the project, and with its root spelled through
 ///! `..`).  Fixture checks: every directory under
@@ -120,6 +121,7 @@ public type struct Smoke {
             run.protocol_errors(&tally);
             run.during_analysis(&tally);
             run.outside_project(&tally);
+            run.retention(&tally);
             const jump: PathBuf = fixtures.as_path().join(Str::new("stdlib_jump"));
             run.stdlib_files(&tally, Str::new("stdlib files"), jump.as_path().as_str(), run.stdlib.as_str());
             // A project outside the repository, so no search upward from its
@@ -434,6 +436,74 @@ public type struct Smoke {
         Smoke::shutdown(&server, tally, label);
         server.stop();
         Smoke::report_errors(&server, tally, failed_before);
+    }
+
+    /// An analysis is held only while its project answers for an open
+    /// document.  One server opens one fixture's file; another opens and
+    /// closes the files of several fixtures in turn, and is told first that
+    /// files of several more changed on disk, none of them open.  Each
+    /// analysis is a whole program and the standard library, so a server
+    /// that kept the closed projects' analyses, or made one for each
+    /// project changed on disk, reaches a peak several times the first
+    /// server's; one that releases them stays near it.
+    private retention(&this, tally: mut &Tally) -> void {
+        const label: Str = Str::new("retention");
+        tally.say(String::from_str(label));
+        mut one: Array<String> = Array::<String>::new();
+        one.push(String::from_str(Str::new("two_modules")));
+        const nothing: Array<String> = Array::<String>::new();
+        const single: Option<u64> = this.peak_after(tally, f"{label}, one project".as_str(), &one, &nothing);
+        mut opened: Array<String> = Array::<String>::new();
+        for (name in Str::new("two_modules names positions for_in").split(" ")) { opened.push(String::from_str(name)); }
+        mut watched: Array<String> = Array::<String>::new();
+        for (name in Str::new("function_values keyword_members derive_clause missing_bound").split(" ")) { watched.push(String::from_str(name)); }
+        const several: Option<u64> = this.peak_after(tally, f"{label}, several projects".as_str(), &opened, &watched);
+        match (single) {
+            Option::Some(base) => {
+                match (several) {
+                    Option::Some(peak) => {
+                        tally.check(peak < 2 * base,
+                                    f"{label}: four projects opened and closed in turn and four changed on disk peak below twice one project's".as_str(),
+                                    f"one project {base / 1048576} MB, several {peak / 1048576} MB".as_str());
+                    }
+                    Option::None => { tally.check(false, f"{label}: the second server's peak memory is reported".as_str(), Str::new("")); }
+                }
+            }
+            Option::None => { tally.check(false, f"{label}: the first server's peak memory is reported".as_str(), Str::new("")); }
+        }
+    }
+
+    /// Start a server over the fixtures, tell it that the main file of each
+    /// fixture in `watched` changed on disk, then open each fixture's main
+    /// file in `opened` in turn, waiting for its diagnostics and closing it
+    /// before the next; shut it down, and return its peak memory.  The
+    /// changes on disk arrive before the first open, so a server that
+    /// analyses the projects they name does so before that open's
+    /// diagnostics are published.
+    private peak_after(&this, tally: mut &Tally, label: Str, opened: &Array<String>, watched: &Array<String>) -> Option<u64> {
+        const failed_before: i64 = tally.failed;
+        mut server: Server = this.start(tally, this.fixtures.as_str(), this.stdlib.as_str(), Option::None)?;
+        const _: Value = Smoke::initialize(&server, this.fixtures.as_str(), tally, label);
+        for (name in watched.iterate_references()) {
+            const main: PathBuf = Path::from(this.fixtures.as_str()).join(name.as_str()).as_path().join(Str::new("src/main.cryo"));
+            const uri: String = Locations::uri_for(main.as_path().as_str());
+            server.notify(Str::new("workspace/didChangeWatchedFiles"),
+                          f"{{\"changes\":[{{\"uri\":{Frames::quoted(uri.as_str()).as_str()},\"type\":2}}]}}".as_str());
+        }
+        for (name in opened.iterate_references()) {
+            const main: PathBuf = Path::from(this.fixtures.as_str()).join(name.as_str()).as_path().join(Str::new("src/main.cryo"));
+            const text: String = File::read_text(main.as_path()).unwrap_or(String::new());
+            const uri: String = Locations::uri_for(main.as_path().as_str());
+            Smoke::open_document(&server, uri.as_str(), text.as_str());
+            const published: Option<i64> = Smoke::wait_published(&server, uri.as_str(), Smoke::COLD_SECONDS);
+            tally.check(published.is_some(), f"{label}: {name.as_str()} is analysed on open".as_str(), Smoke::server_state(&server).as_str());
+            server.notify(Str::new("textDocument/didClose"), Smoke::document(uri.as_str()).as_str());
+        }
+        Smoke::shutdown(&server, tally, label);
+        const peak: Option<u64> = server.peak_memory_bytes();
+        server.stop();
+        Smoke::report_errors(&server, tally, failed_before);
+        return peak;
     }
 
     /// A jump from a project into the standard library, followed the way an
