@@ -743,6 +743,15 @@ reports it as a run crash, `identity check failed`. The plant
 `changed-by-value` flips the lowest bit of every `checksum_of`'s result,
 the control that a check can fail.
 
+**Enum fields.** With `enum-fields` (and `structs`, `enums`), a declared
+struct's field that would be a scalar holds a declared enum a quarter of
+the time, `f1: E0;`, drawn only then, so without the feature every program
+is the text it was. Such a field has no default; a literal gives it a
+value as any field's, an enum value may be read from it (`v2.f1`, a form
+of its own), so it stands as a `match` subject, an operand, an argument or
+a store's value, and it is written and observed through the struct as any
+field is; a checksum folds it through the enum's own `checksum`.
+
 **Kept off.** A shape the generator keeps off because of a compiler or
 standard library bug is listed here with the bug file that records it,
 and is lifted, with a new generator version, when the fix lands.
@@ -1046,7 +1055,7 @@ every feature of the current stage; `no-<name>` removes one.
 | 6 | `traits`: traits of `&this` methods, implemented for the declared structs and called on their values (section 2); `trait-bounds`: generic functions bounded by a trait, calling its methods on `T` values; `trait-objects`: free functions taking `virtual &Tr<N>`, calling through the table; `trait-defaults`: methods with a default body calling the trait's earlier methods on `this`, left out by some implementations; `supertraits`: a trait declared over another, its bounds, objects and defaults calling both traits' methods; `enum-implementations`: traits implemented for the declared enums, their methods matching on `this`, called on the enums' values, through bounds at an enum and through objects borrowing one. The stage is complete |
 | 7 | `moves`: owned structs with a destructor that folds into the hash, moved between locals, into calls and out of returns (section 2); `subject-assignments`: `match` arms assigning their subject another variant, then observing their bindings; `references`: `&D0` and `mut &D0` parameters, `&D0` returns, kept shared or exclusive per statement; `drops`: `mem::drop`, discarded results, borrowed temporaries and whole stores through `mut &D0`; `boxes`: `Box<D0>` read and written through, `Rc<D0>` cloned and counted; `options`: `Option<D0>` and `Result<D0, u32>` matched, unwrapped where certainly holding a value, and propagated with `?`; `sibling-variants`: a `?`'s `if` operand leaving a variant's type arguments to its sibling arm (section 2) |
 | 8 | `arrays`: fixed arrays of integers built by a literal, a repeat or a copy, their elements read and written at an index reduced into the length, and `&Slice<E>` parameters given `&v` of one, each observed by a `for` over its elements (section 2); `strings`: `String` locals built from a literal, an integer's digits or nothing, appended to, compared and measured, observed by their length and bytes; `dynamic-arrays`: `[E]` locals built by a literal, a repeat, empty or as a clone, pushed, popped, indexed below the fewest elements they hold and given `&v` for a slice, observed by their length and elements; `maps`: `HashMap<K, V>` locals inserted into, removed from, looked up and asked for keys below 8, measured, and observed by their length and a sum over their entries that no iteration order changes. The stage is complete |
-| 9 | `checksums`: a `checksum` method on every declared struct, declared enum and owned struct, and identity checks comparing a value's checksum before and after a copy, a move, a call, a return, a generic function, a capture, or its formula written out (section 2) |
+| 9 | `checksums`: a `checksum` method on every declared struct, declared enum and owned struct, and identity checks comparing a value's checksum before and after a copy, a move, a call, a return, a generic function, a capture, its formula written out, or a container's round trip (section 2); `enum-fields`: struct fields holding a declared enum |
 
 Section 9 places each stage among the rest of the work, the tools that
 run what the stages generate.
