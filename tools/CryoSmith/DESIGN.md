@@ -884,8 +884,11 @@ both, because no plain `+`, `-`, `*` or negation can overflow:
   it wrote. A nested block spends at most half the statements left,
   so no function is one untaken branch. A `match` subject reads a variable
   holding an enum four times in five where one is in scope, since a
-  variant written in place runs one arm. The execution audit (section 7)
-  holds the calls and the trips to this.
+  variant written in place runs one arm; where none is, with
+  `if-expressions`, it is `if (c) { E::Va } else { E::Vb }`, two different
+  variants chosen by a condition that reads a name. The execution audit
+  (section 7) holds the calls, the trips and the share of written-variant
+  subjects (under one in ten over seeds 1-40) to this.
 - **No expression both writes a struct and reads it.** A method taking
   `mut &this` returns `void` and is called only as a statement of its own,
   so the order in which an expression's operands are evaluated never
