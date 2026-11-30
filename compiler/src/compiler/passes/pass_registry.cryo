@@ -40,7 +40,7 @@ import std::fmt;
 import compiler::artifacts::{ ASTOutput, TokenStream };
 import compiler::ast::declaration::{
     DeclarationNode, DeclKind, ImplBlock, ImportDecl,
-    MethodDecl, StructDecl,
+    StructDecl,
     TraitDecl, UnionDecl
 };
 import compiler::ast::node::{ Node, ProgramNode };
@@ -634,11 +634,17 @@ type struct PassRegistry {
                     const struct_ref: TypeRef =
                         arena.create_struct(qualified_sym, ctx.declaring_module(node.def));
                     ctx.decl_index.register_type(node.def, struct_ref, node.visibility);
-                    PassRegistry::claim_method_items(ctx, &node.methods);
-                    // Whether this IS the language's `Array`, `Slice`, `Rc`,
-                    // ... is decided by the identity, claimed where it is
-                    // minted.
-                    ctx.claim_language_item(node.def, stmt);
+                    // The arena learns which type is the slice template and
+                    // which the thread scope here, where the type is made,
+                    // asked by the identity the name layer claimed.
+                    if (node.def.is_valid()) {
+                        if (node.def.equals(ctx.generic_registry.wellknown(LangItem::Slice))) {
+                            arena.set_slice_template(struct_ref);
+                        }
+                        if (node.def.equals(ctx.generic_registry.wellknown(LangItem::ThreadScope))) {
+                            arena.set_thread_scope(struct_ref);
+                        }
+                    }
                     type_count++;
                 }
                 DeclKind::Trait(node) => {
@@ -646,16 +652,6 @@ type struct PassRegistry {
                     const trait_ref: TypeRef =
                         arena.create_trait(qualified_sym, ctx.declaring_module(node.def));
                     ctx.decl_index.register_type(node.def, trait_ref, node.visibility);
-                    // Whether this IS the language's `Drop`/`Copy`/`Add`/... is
-                    // decided by the identity, and claimed here, where the identity
-                    // is first minted: an ownership query of a module resolved
-                    // before this trait's asks by the identity and must find it.
-                    ctx.claim_language_item(node.def, stmt);
-                    for (mut mi: i64 = 0; mi < node.methods.length(); mi++) {
-                        if (node.methods[mi] != null) {
-                            ctx.claim_language_item(DeclarationNode::fn_of(node.methods[mi]).def, node.methods[mi]);
-                        }
-                    }
                     type_count++;
                 }
                 DeclKind::Enum(node) => {
@@ -666,10 +662,6 @@ type struct PassRegistry {
                     const enum_ref: TypeRef =
                         arena.create_enum(qualified_sym, ctx.declaring_module(node.def));
                     ctx.decl_index.register_type(node.def, enum_ref, node.visibility);
-                    // Whether this IS the language's `Result`/`Option` - the enums
-                    // `?` desugars through - is decided by the identity, claimed
-                    // here where it is first minted, as a trait's is below.
-                    ctx.claim_language_item(node.def, stmt);
                     type_count++;
                 }
                 DeclKind::TypeAlias(node) => {
@@ -700,23 +692,10 @@ type struct PassRegistry {
                     const union_ref: TypeRef =
                         arena.create_union(qualified_sym, ctx.declaring_module(node.def));
                     ctx.decl_index.register_type(node.def, union_ref, node.visibility);
-                    PassRegistry::claim_method_items(ctx, &node.methods);
                     type_count++;
                 }
-                // An impl block declares no type; its methods are items.
-                DeclKind::Impl(node) => {
-                    PassRegistry::claim_method_items(ctx, &node.methods);
-                }
-                // A function generated code calls is claimed here with the
-                // types, before any reference a desugaring wrote is settled:
-                // an f-string's builder calls are answered at the end of this
-                // stage, and the identity is the one the name layer stamped
-                // when it bound the function.
-                DeclKind::Function(node) => {
-                    ctx.claim_language_item(node.def, stmt);
-                }
                 // No other kind with a payload declares a type.
-                DeclKind::Import(_) | DeclKind::Intrinsic(_)
+                DeclKind::Import(_) | DeclKind::Intrinsic(_) | DeclKind::Impl(_) | DeclKind::Function(_)
                 | DeclKind::Module(_) | DeclKind::Variant(_) | DeclKind::Destructure(_)
                 | DeclKind::Extern(_) | DeclKind::Field(_) | DeclKind::GenericParam(_)
                 | DeclKind::Variable(_) | DeclKind::Method(_) => {}
@@ -770,25 +749,12 @@ type struct PassRegistry {
             Log::debug(LogArea::Types, f"created {type_count} type declarations ({arena.type_count()} types in the arena)");
         }
 
-        PassRegistry::settle_lang_refs(ctx);
         return PassResult::from_snapshot(ctx.diagnostics, snap);
     }
 
 
     // DirectiveProcessing: see compiler/passes/directive_processing.cryo.
 
-
-    /// Claim each method `methods` holds that is a language item, as a
-    /// type is claimed where its identity is first known.  The directive
-    /// sits on the method's own declaration, its function on `m.func`.
-    static claim_method_items(ctx: mut CompilationContext*, methods: &[DeclarationNode*]) -> void {
-        for (mut i: i64 = 0; i < methods.length(); i++) {
-            const m_decl: DeclarationNode* = methods[i];
-            const m: MethodDecl* = DeclarationNode::method_of(m_decl);
-            if (m == null || m.func == null) { continue; }
-            ctx.claim_language_item(DeclarationNode::fn_of(m.func).def, m_decl);
-        }
-    }
 
     /// A primitive's definition: a root of the definition tree, its spelling
     /// the leaf, the same id the name layer registered it as when a method
@@ -798,11 +764,12 @@ type struct PassRegistry {
     }
 
     /// Answer every language-item reference the parser wrote whose item has
-    /// been claimed.  Run at the end of each module's type declarations: an
-    /// item is claimed by the stage that registers its declaration, and a
-    /// reference can precede its item in module order, so an unclaimed one
-    /// waits for a later module.  One claimed id answers every reference to
-    /// the item; none is made here.
+    /// been claimed.  Run once, after every module has declared its names and
+    /// before any module's names are resolved: every reference exists by
+    /// then, and every type-level item and function is claimed, so the name
+    /// layer finds each reference answered and keeps that answer.  A
+    /// reference whose item no declaration claims stays unanswered.  One
+    /// claimed id answers every reference to the item; none is made here.
     ///
     /// The desugaring cannot know how the item's declaration is spelled, so
     /// the node's own name is written here from the declaration that
@@ -810,15 +777,10 @@ type struct PassRegistry {
     /// A member name (`next`, `compare`) is the trait's method and is not
     /// the item's spelling.
     static settle_lang_refs(ctx: mut CompilationContext*) -> void {
-        mut kept: i64 = 0;
         for (mut i: i64 = 0; i < ctx.lang_refs.length(); i++) {
             const r: LangRef = ctx.lang_refs[i];
             const id: DefId = ctx.generic_registry.wellknown(r.item);
-            if (!id.is_valid()) {
-                ctx.lang_refs[kept] = r;
-                kept++;
-                continue;
-            }
+            if (!id.is_valid()) { continue; }
             const spelling: SymbolStr = ctx.defs.leaf_of(id).spelling();
             match (r.site) {
                 LangSite::Annotation(annotation) => {
@@ -832,9 +794,7 @@ type struct PassRegistry {
                 LangSite::Node(node) => { PassRegistry::settle_lang_node(ctx, node, id, spelling); }
             }
         }
-        while (ctx.lang_refs.length() > kept) {
-            ctx.lang_refs.pop();
-        }
+        ctx.lang_refs.clear();
     }
 
     /// Answer one expression or pattern a desugaring wrote naming the
