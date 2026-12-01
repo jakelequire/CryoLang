@@ -2040,11 +2040,14 @@ type struct CallResolver {
     /// mismatched count and the arity diagnostic would never run.  The only
     /// candidate is the call's whatever its arguments are, so a generic
     /// one's mismatches are reported against it.  Among several, a type
-    /// argument written on the call or on its path names the one generic
-    /// candidate; otherwise the arguments choose, typed: none when a
-    /// non-generic candidate accepts them, since that one is the call's
-    /// (and a generic that fits too ties with it), else the one generic
-    /// whose type parameters bind to them and whose where-clause they meet.
+    /// argument written on the call or on its path names a generic
+    /// candidate, the only one when there is one, and otherwise the one
+    /// generic that the written arguments and the call's fit; without one
+    /// the arguments choose, typed: none when a non-generic candidate
+    /// accepts them, since that one is the call's (and a generic that fits
+    /// too ties with it), else the one generic whose type parameters bind
+    /// to them and whose where-clause they meet.  Two generics that fit
+    /// call none: the call ties (`report_free_generic_tie`).
     /// A bare call and a module-qualified one ask this alike, so every path
     /// to a family agrees on which generic a call is.
     family_template_for_call(mut &this, callee: DefId, call: CallExpr*) -> const TemplateEntry* {
@@ -2065,23 +2068,20 @@ type struct CallResolver {
         mut written: boolean = call.generic_args.length() > 0;
         const path: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(call.callee);
         if (path != null && path.generic_args.length() > 0) { written = true; }
-        if (written) {
-            if (generic.length() == 1) { return generic[0]; }
-            return null;
-        }
+        if (written && generic.length() == 1) { return generic[0]; }
         mut arg_types: [TypeRef] = [];
         for (mut ai: i64 = 0; ai < call.arguments.length(); ai++) {
             const arg: ExpressionNode* = call.arguments[ai];
             if (arg == null || !arg.resolved_type.is_valid()) { return null; }
             arg_types.push(arg.resolved_type);
         }
-        for (mut pi: i64 = 0; pi < plain.length(); pi++) {
+        for (mut pi: i64 = 0; pi < plain.length() && !written; pi++) {
             if (this.signature_accepts(this.ctx.decl_index.entry_signature(plain[pi]), &arg_types)) { return null; }
         }
         mut chosen: const TemplateEntry* = null;
         for (mut gi: i64 = 0; gi < generic.length(); gi++) {
-            if (!this.template_fits(generic[gi], call, null, &arg_types)) { continue; }
-            if (this.where_bound_refuses(call, null, generic[gi])) { continue; }
+            if (!this.template_fits(generic[gi], call, path, &arg_types)) { continue; }
+            if (this.where_bound_refuses(call, path, generic[gi])) { continue; }
             if (chosen != null) { return null; }
             chosen = generic[gi];
         }
@@ -2238,7 +2238,24 @@ type struct CallResolver {
     check_generic_free_call(mut &this, call_e: ExpressionNode*, call: mut CallExpr*, ident: IdentifierExpr*,
                             refused: mut &boolean) -> TypeRef {
         const entry: const TemplateEntry* = this.find_fn_template_for_call(ident, call);
-        if (entry == null) { return TypeRef::invalid(); }
+        if (entry == null) {
+            // Written type arguments name a generic function of the family;
+            // when they and the arguments fit two, the call is a tie and
+            // calls neither.
+            if (call.generic_args.length() > 0) {
+                mut arg_types: [TypeRef] = [];
+                for (mut ai: i64 = 0; ai < call.arguments.length(); ai++) {
+                    const arg: ExpressionNode* = call.arguments[ai];
+                    if (arg == null || !arg.resolved_type.is_valid()) { return TypeRef::invalid(); }
+                    arg_types.push(arg.resolved_type);
+                }
+                if (this.report_free_generic_tie(call_e, call, ident.res.require("call_resolver:free-call tie").def_id(),
+                        null, &arg_types)) {
+                    *refused = true;
+                }
+            }
+            return TypeRef::invalid();
+        }
         const tmpl_decl: DeclarationNode* = entry.ast_node;
         const tmpl: FunctionDecl* = DeclarationNode::fn_of(tmpl_decl);
         if (tmpl == null) { return TypeRef::invalid(); }
@@ -3999,11 +4016,12 @@ type struct CallResolver {
     /// module-qualified one alike, whichever declaration the name layer
     /// stamped; the caller keeps whatever it pinned, so the tie is the one
     /// error the call reports.  A type argument, on the call or on the path
-    /// `scope` (null for a bare call), names the generic function, so no tie.
+    /// `scope` (null for a bare call), names a generic function, so no
+    /// non-generic one ties; two generic functions that the written type
+    /// arguments and the call's arguments both fit still do.
     report_free_generic_tie(mut &this, call_e: ExpressionNode*, call: CallExpr*, callee: DefId,
                             scope: ScopeResolutionExpr*, arg_types: &[TypeRef]) -> boolean {
-        if (call.generic_args.length() > 0) { return false; }
-        if (scope != null && scope.generic_args.length() > 0) { return false; }
+        const written: boolean = call.generic_args.length() > 0 || (scope != null && scope.generic_args.length() > 0);
         const entries: [OverloadId] = this.family_entries(callee);
         if (entries.length() < 2) { return false; }
         mut plain: OverloadId = OverloadId::invalid();
@@ -4014,7 +4032,7 @@ type struct CallResolver {
             const f_decl: DeclarationNode* = d;
             const f: FunctionDecl* = DeclarationNode::fn_of(f_decl);
             if (f.generic_params.length() == 0) {
-                if (!plain.is_valid()
+                if (!written && !plain.is_valid()
                         && this.signature_accepts(this.ctx.decl_index.entry_signature(entries[i]), arg_types)) {
                     plain = entries[i];
                 }
@@ -4022,8 +4040,8 @@ type struct CallResolver {
             }
             const t: const TemplateEntry* = this.ctx.generic_registry.template_of(f.def);
             if (t == null || t.kind != TemplateKind::Function) { continue; }
-            if (!this.template_fits(t, call, null, arg_types)) { continue; }
-            if (this.where_bound_refuses(call, null, t)) { continue; }
+            if (!this.template_fits(t, call, scope, arg_types)) { continue; }
+            if (this.where_bound_refuses(call, scope, t)) { continue; }
             generics.push(entries[i]);
         }
         if (generics.length() == 0 || (!plain.is_valid() && generics.length() < 2)) { return false; }
@@ -4036,7 +4054,9 @@ type struct CallResolver {
                 tie = tie.with_note_at(fmt::format("candidate #%d: `%s`, generic", (i + 1) as i32, leaf),
                     this.ctx.decl_index.entry_span(generics[i]));
             }
-            tie = tie.help("no generic function is preferred over another; rename one of them");
+            tie = tie.help(if (written) {
+                "the type arguments written fit more than one of them, and no generic function is preferred over another; rename one of them"
+            } else { "no generic function is preferred over another; rename one of them" });
             this.ctx.emit_diagnostic(tie);
             return true;
         }
