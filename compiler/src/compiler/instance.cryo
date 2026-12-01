@@ -50,7 +50,6 @@ import std::collections::str::{ Str };
 import compiler::build_manifest::{ ContentHasher, ModuleObjectCache };
 import compiler::prebuilt_stdlib::{ PrebuiltStdlib };
 import compiler::prebuilt_runtime::{ PrebuiltRuntime, RuntimeConfiguration };
-import compiler::codegen::passes::{ LinkerConfig };
 import std::core::mem;
 import std::ffi::libc;
 import compiler::artifacts::{ ASTOutput, IROutput, TokenStream };
@@ -160,6 +159,9 @@ type struct CompilerConfig {
     /// keeps the fast dynamic link.  Linux host only for v1.  Consumed at link
     /// time in `CodegenPasses::run_linking`; does not affect emitted IR.
     release_static:      boolean;
+    /// `cryo build --no-link`: compile every module to its object and stop
+    /// before the link.  A library's archive is still bundled.
+    no_link:             boolean;
     /// `--no-std`: build without the standard library (no prelude, no
     /// stdlib module discovery, no libcryo.a at link time).  For project
     /// builds this is OR'd with the cryoconfig `no_std` key (the flag can
@@ -223,6 +225,7 @@ type struct CompilerConfig {
             overflow_checks_override: -1,
             incremental:         true,
             release_static:      false,
+            no_link:             false,
             no_std:              false,
             no_runtime:          false,
             panic:               PanicStrategy::Unspecified,
@@ -251,6 +254,9 @@ type struct CompilationResult {
     /// How many machine-applicable suggestions `--apply-fixes` made in the
     /// build's files; 0 without the flag.
     fixes_applied: i64;
+    /// Every target found its inputs unchanged and its artifacts in place,
+    /// compiled nothing, and said so.
+    up_to_date:    boolean;
 
     static ok(output_path: PathBuf) -> CompilationResult {
         return CompilationResult {
@@ -260,6 +266,7 @@ type struct CompilationResult {
             output_path:   output_path,
             stdlib_root:   "",
             fixes_applied: 0,
+            up_to_date:    false,
         };
     }
 
@@ -271,6 +278,7 @@ type struct CompilationResult {
             output_path:   PathBuf::new(),
             stdlib_root:   "",
             fixes_applied: 0,
+            up_to_date:    false,
         };
     }
 }
@@ -693,6 +701,7 @@ type struct CompilerInstance {
         // back the first target's stale LLVMTypeRef and crashes during
         // IRGen on the first generic instantiation it tries to map.
         mut last_output: PathBuf = PathBuf::new();
+        mut every_up_to_date: boolean = true;
 
         // A project with `[[bin]]` targets builds its executables; its
         // `[lib]` names what a dependent compiles (a dependency is compiled
@@ -712,6 +721,7 @@ type struct CompilerInstance {
             const r: CompilationResult = this.compile_project_with_config(lib_view);
             if (!r.success) { return r; }
             if (!r.output_path.as_path().is_empty()) { last_output = PathBuf::from(r.output_path.as_str()); }
+            every_up_to_date = every_up_to_date && r.up_to_date;
         }
 
         for (mut i: i64 = 0; i < base.bins.length(); i++) {
@@ -722,6 +732,7 @@ type struct CompilerInstance {
             const r: CompilationResult = this.compile_project_with_config(bin_view);
             if (!r.success) { return r; }
             if (!r.output_path.as_path().is_empty()) { last_output = PathBuf::from(r.output_path.as_str()); }
+            every_up_to_date = every_up_to_date && r.up_to_date;
         }
 
         // Workspace `[[lib]]` members: build each as an independent library
@@ -739,9 +750,12 @@ type struct CompilerInstance {
             const r: CompilationResult = this.compile_project_with_config(lib_view);
             if (!r.success) { return r; }
             if (!r.output_path.as_path().is_empty()) { last_output = PathBuf::from(r.output_path.as_str()); }
+            every_up_to_date = every_up_to_date && r.up_to_date;
         }
 
-        return CompilationResult::ok(last_output);
+        mut result: CompilationResult = CompilationResult::ok(last_output);
+        result.up_to_date = every_up_to_date;
+        return result;
     }
 
     /// Compile a single target view of a project.  Shared between the
@@ -854,6 +868,7 @@ type struct CompilerInstance {
         mut options: BuildOptions = BuildOptions::defaults(mode);
         options.output = OutputOverride::from_cli(this.config.output_kind,
                                                   this.config.output_path_override);
+        options.link = !this.config.no_link;
         // Base from the profile (debug => O0, release => O2).  An explicit
         // `[compiler] optimize` wins over the profile the cryoconfig selects,
         // but not over one the command line names: `--dev` is a fast debug
@@ -1138,6 +1153,13 @@ type struct CompilerInstance {
         // binary links against them with no hand-written `[link]` flags.
         if (ctx.project_config != null) {
             loader.merge_vendor_links(ctx.project_config);
+            // Each library the program builds from brings its own `[link]`,
+            // its relative paths read from its own directory.
+            for (mut dl: i64 = 0; dl < dep_outcome.links.length(); dl++) {
+                const directory: PathBuf = CompilerInstance::under_project_root(
+                    config.project_root, dep_outcome.links[dl].directory.as_str());
+                ctx.project_config.absorb_links(&dep_outcome.links[dl].config, directory.as_path());
+            }
         }
 
         // Vendor reproducibility lock: record (or, under `--locked`, verify) the
@@ -1145,8 +1167,10 @@ type struct CompilerInstance {
         // the `cryoconfig.lock` vendor section.  A normal build pins/updates it;
         // `--locked` instead FAILS when a binding drifts from the lock (e.g. a
         // system header or libclang upgrade silently changed the bound API).
+        // A run that generates no code (`cryo check`, the language server)
+        // only reads: it verifies under `--locked` and writes nothing.
         const used_locks: [LockedVendor] = loader.collect_vendor_locks();
-        if (used_locks.length() > 0) {
+        if (used_locks.length() > 0 && (ctx.options.mode.codegen_enabled() || this.config.locked)) {
             if (!CompilerInstance::sync_vendor_lock(lock_path.as_path(), &used_locks, this.config.locked)) {
                 // Only `--locked` returns false (a drift/missing-entry gate
                 // failure); the diagnostic was already printed.
@@ -1419,10 +1443,8 @@ type struct CompilerInstance {
         // stdlib modules it reaches itself.
         const links_prebuilt_stdlib: boolean = ctx.options.mode.codegen_enabled()
             && !config.no_std && stdlib_root.length() > 0
-            && config.requires_entry_point()
-            && !ctx.options.output.is_unlinked_artifact()
-            && !ctx.options.freestanding() && !ctx.options.native_heap()
-            && LinkerConfig::linker_config_for_triple(ctx.options.target_triple).supported;
+            && config.requires_entry_point() && CodegenPasses::links(ctx)
+            && !ctx.options.freestanding() && !ctx.options.native_heap();
         stage_start = TimeTrace::now();
         if (links_prebuilt_stdlib) {
             match (PrebuiltStdlib::ensure(stdlib_root, ctx.options.target_triple,
@@ -1446,9 +1468,7 @@ type struct CompilerInstance {
         // fingerprint below folds it.  The runtime's own build is a
         // library's, so it never asks for itself.
         const links_runtime: boolean = ctx.options.mode.codegen_enabled()
-            && config.requires_entry_point()
-            && !ctx.options.output.is_unlinked_artifact()
-            && LinkerConfig::linker_config_for_triple(ctx.options.target_triple).supported;
+            && config.requires_entry_point() && CodegenPasses::links(ctx);
         stage_start = TimeTrace::now();
         if (links_runtime) {
             const failure: String = CompilerInstance::open_runtime(ctx, stdlib_root);
@@ -1549,6 +1569,7 @@ type struct CompilerInstance {
                 fmt::println(f"{config.project_name} is up to date ({config.profile})");
                 mut utd_result: CompilationResult = CompilationResult::ok(up_to_date_out);
                 utd_result.stdlib_root = ctx.options.stdlib_root;
+                utd_result.up_to_date = true;
                 return utd_result;
             }
         }
@@ -2387,13 +2408,14 @@ type struct CompilerInstance {
         // (`<output_dir>/<project_name>[.exe]`, at the build root - same
         // shape as `bin_artifact_path_for_target` / CodegenPasses::run_linking)
         // so `cryo run` knows where to exec.  Library / stdlib targets have
-        // no entry point, so we leave output_path empty for those.  Test-mode
+        // no entry point, and a build that stops at its objects links
+        // nothing, so output_path is left empty for those.  Test-mode
         // builds add a `-test` suffix to coexist with a regular build of the
         // same project; `run_linking` applies the same suffix.  On Windows
         // targets the helper appends `.exe` so the reported path matches
         // what the linker actually wrote.
         const exe_path: PathBuf = if (ctx.project_config != null
-                && ctx.project_config.requires_entry_point()) {
+                && ctx.project_config.requires_entry_point() && CodegenPasses::links(ctx)) {
             CodegenPasses::bin_artifact_path_for_target(ctx.project_config, ctx)
         } else {
             PathBuf::new()

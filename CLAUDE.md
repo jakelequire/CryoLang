@@ -68,8 +68,7 @@ make warnings-check      # compiler/ + stdlib archive built with -Werror by the 
                          # under test, the stdlib for both OSes and both panic strategies;
                          # DELETES the host's prebuilt stdlib archives first
 make cross-check         # runtime/stdlib/compiler/LSP/cryogate/cryosmith for the OTHER OS, objects only, ~80s;
-                         # from WINDOWS only - a Linux host links the windows-gnu
-                         # build and fails without mingw + the LLVM-C import lib
+                         # `cryo build --no-link`, so from either host
 make vendor-check        # every constant shape survives `cryo vendor`
 make deps-flow           # init a library and a program, fetch, run, test, update and build
                          # offline against a local git repository, scratch cache (needs git);
@@ -132,7 +131,8 @@ proved on its own, then committed **locally**:
 - `make check-fast`, and a `-Werror` build of `compiler/` by the compiler
   under test;
 - the objects it moves declared in **its own commit**, each with the
-  reason: `moved:`, `moved-instances:`, `moved-archive:`, `moved-runtime:`.
+  reason: `moved:`, `moved-instances:`, `moved-synthesized:`, `moved-archive:`,
+  `moved-runtime:`.
 
 Then **one** `make verify ARGS="--baseline <last pushed tip>
 --require-identical"` at the end of the session covers every local

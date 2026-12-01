@@ -133,7 +133,7 @@ manual dispatch.  As it stands:
 | census (`test-census`) | yes | yes, both hosts |
 | examples build | yes | yes, both hosts |
 | `lsp-check` | yes | yes, both hosts |
-| `cross-check` | yes | windows native only: a Linux host links the windows-gnu build and needs mingw and the LLVM-C import lib, until `cryo build` can stop at objects (below) |
+| `cross-check` | yes | windows native only, though the gate's `--no-link` builds now run on a Linux host too (below) |
 | `incremental-instance-check` | yes | yes, both hosts |
 | `incremental-runtime-check` | yes | yes, both hosts |
 | `check-fast` (the two self-tests) | yes | yes, both hosts |
@@ -335,13 +335,9 @@ normalised before the comparison.
 - **`scripts/` is restructured** into `gates/`, `pin/`, `release/`,
   `toolchain/` and `dev/` (ruling 273: the restructure happens after the
   merge).  Renames only, with every caller updated in the same commit.
-- **`cryo build` can stop at object files** (ruling 322: on the roadmap,
-  not built yet).  A Linux host links a windows-gnu build rather than
-  stopping at objects, so `make cross-check` there needs mingw and the
-  LLVM-C import lib, and `make verify` cannot pass on Linux; CI runs
-  cross-check from the Windows job only.  A flag that ends the build before
-  the link lets the gate check what it claims to, objects only, from either
-  host.
+- **CI's Linux job runs cross-check.**  `cryo build --no-link` stops at
+  objects from either host, so the gate no longer needs mingw or the LLVM-C
+  import lib on Linux; CI still runs it from the Windows job only.
 - **The Windows release zip is tested on a real Windows host before the
   first tagged release** (ruling 323): unpacked, and a hello-world built and
   run with the mingw `gcc` an installed `cryo.exe` finds there.  Until then
