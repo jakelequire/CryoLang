@@ -3772,7 +3772,7 @@ A submodule is public: `module x;` declares one, and `module { a; b; }` declares
 
 A `module` line is **structure only**: it declares that a submodule exists, drives discovery, and suppresses a build-order edge. It does not bring the child's name or the child's symbols into any importer's scope. Importing `std::collections` therefore does not let you name `Array` — reaching a submodule takes an `import` of that submodule, or an `export` in the aggregator (see [section 13.5](#135-re-exports)).
 
-A submodule's file is found under its name as written, in lowercase, or in snake case: `module NodeLocator;` finds `node_locator.cryo`. Whichever spelling found it, the file is named as its directory spells it - in diagnostics, panic locations and `location()` - so a filesystem that ignores case does not change the name a program reports.
+A `module` line declares a module of its own package, never one of another: a program's `internal module { log; }` is never the standard library's `std::log`. Its path is looked for first in the directory of the file writing it, so `module abi;` in `gates/_module.cryo` declares `gates/abi.cryo` even when the package has a top-level `abi` too; a path not found there is looked for as an import's is, within the package. A submodule's file is found under its name as written, in lowercase, or in snake case: `module NodeLocator;` finds `node_locator.cryo`. Whichever spelling found it, the file is named as its directory spells it - in diagnostics, panic locations and `location()` - so a filesystem that ignores case does not change the name a program reports.
 
 ### 13.3 Imports
 
