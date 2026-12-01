@@ -155,7 +155,8 @@ Param              ::= BindingName ":" Type
                      | "const" "&this"            (* `&this`, written with `const` *)
                      | "this"  | "mut" "this"     (* by-value (consuming) receiver *)
                        (* A method that is not `static` writes its receiver
-                          first; one with none is refused (E0118). *)
+                          first; one with none is refused (E0118), and one
+                          written after another parameter (E0119). *)
 VariadicParam      ::= Ident ":" Type "..."
 
 WhereClause        ::= Ident ":" BoundEntry ("+" BoundEntry)*
