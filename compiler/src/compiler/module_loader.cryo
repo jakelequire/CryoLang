@@ -728,7 +728,7 @@ public:
         for (mut k: i64 = 0; k < this.module_lines.length(); k++) {
             if (this.module_lines[k].resolved) { continue; }
             this.module_lines[k].target = ModuleGraph::module_key(this.resolve_import_path(
-                intern, this.module_lines[k].written, this.module_lines[k].writer));
+                intern, this.module_lines[k].written, this.module_lines[k].writer, PathLine::Declares));
             this.module_lines[k].resolved = true;
         }
         mut chain: [String] = [String::from_str(norm_path)];
@@ -756,27 +756,45 @@ public:
     /// that namespace, or a file at that path under the project root, the
     /// entry point's directory, the standard library, and last the
     /// directory of `writer`, the file that wrote it ("" asks none).  A
-    /// file of a package `writer`'s may not name is passed over, so a
-    /// program's `core/_module.cryo` is never the standard library's
-    /// `core::_module`.  "" when none is found.
-    resolve_import_path(mut &this, intern: InternTable*, written: SymbolStr, writer: string) -> string {
+    /// `module` line declares a submodule, so its path is looked for in
+    /// that directory first: `module abi;` beside a `gates/_module.cryo`
+    /// is `gates/abi.cryo` even when the package has a top-level `abi`.  A
+    /// file the `line` written in `writer`'s package cannot name is passed
+    /// over (`names_reachable_file`), so a program's `core/_module.cryo` is
+    /// never the standard library's `core::_module`, and a program's
+    /// `module log;` never the standard library's `log`.  "" when none is
+    /// found.
+    resolve_import_path(mut &this, intern: InternTable*, written: SymbolStr, writer: string, line: PathLine) -> string {
         const writer_package: ModulePackage = this.package_roots.package_of(Path::from(writer));
-        const found: string = this.resolve_written_path(intern.resolve(written), &writer_package);
-        if (found.length() > 0 || writer.length() == 0) { return found; }
-        // A path found here names a module for the rest of the build.
+        const declares: boolean = match (line) {
+            PathLine::Declares => { true }
+            PathLine::Names    => { false }
+        };
+        // A path found beside the writer names a module for the rest of the build.
         const writer_directory: string = String::from_str(Path::from(writer).parent().unwrap_or(Path::from(".")).as_str()).into_raw();
         const fs_path: string = Str::new(intern.resolve(written)).replace("::", "/").into_raw();
+        if (declares && writer.length() > 0) {
+            const beside: String = this.search_location(writer_directory, fs_path);
+            if (beside.length() > 0) { return beside.into_raw(); }
+        }
+        const found: string = this.resolve_written_path(intern.resolve(written), &writer_package, line);
+        if (found.length() > 0 || declares || writer.length() == 0) { return found; }
         return this.search_location(writer_directory, fs_path).into_raw();
     }
 
-    /// Whether a module path written in `writer`'s package may name `file`.
-    names_reachable_file(&this, writer: &ModulePackage, file: Str) -> boolean {
+    /// Whether a module path written in a `line` of `writer`'s package may
+    /// name `file`: an import or an export names a file of any package
+    /// `writer` may name, a `module` line a file of `writer` itself.
+    names_reachable_file(&this, writer: &ModulePackage, file: Str, line: PathLine) -> boolean {
         const target: ModulePackage = this.package_roots.package_of(Path::from(file));
-        return this.package_roots.may_name(writer, &target);
+        return match (line) {
+            PathLine::Names    => { this.package_roots.may_name(writer, &target) }
+            PathLine::Declares => { target.is(writer) }
+        };
     }
 
     /// `resolve_import_path`'s search before the writing file's directory.
-    resolve_written_path(mut &this, import_path: string, writer: &ModulePackage) -> string {
+    resolve_written_path(mut &this, import_path: string, writer: &ModulePackage, line: PathLine) -> string {
         // Vendor libraries: `import vendor::Name` resolves through the vendor
         // registry to the bindings generated for the active target triple,
         // never the project tree or stdlib.  Handled before any filesystem
@@ -832,7 +850,7 @@ public:
         // the map was built by walking the actual filesystem.
         match (this.ns_map.get(&String::from_string(import_path))) {
             Option::Some(file) => {
-                if (this.names_reachable_file(writer, Str::new(file))) { return file; }
+                if (this.names_reachable_file(writer, Str::new(file), line)) { return file; }
             }
             Option::None => { }
         }
@@ -843,14 +861,14 @@ public:
         // for the rest of the build.
         // 1. Project root
         mut from_root: String = this.search_location(this.project_root, fs_path);
-        if (from_root.length() > 0 && this.names_reachable_file(writer, from_root.as_str())) {
+        if (from_root.length() > 0 && this.names_reachable_file(writer, from_root.as_str(), line)) {
             return from_root.into_raw();
         }
 
         // 2. Entry point directory (if different from root)
         if (!this.entry_dir.eq(this.project_root) && this.entry_dir.length() > 0) {
             mut from_entry: String = this.search_location(this.entry_dir, fs_path);
-            if (from_entry.length() > 0 && this.names_reachable_file(writer, from_entry.as_str())) {
+            if (from_entry.length() > 0 && this.names_reachable_file(writer, from_entry.as_str(), line)) {
                 return from_entry.into_raw();
             }
         }
@@ -867,7 +885,9 @@ public:
                 stdlib_fs_path = fs_path + 4;  // skip "std/"
             }
             mut from_stdlib: String = this.search_location(this.stdlib_root, stdlib_fs_path);
-            if (from_stdlib.length() > 0) { return from_stdlib.into_raw(); }
+            if (from_stdlib.length() > 0 && this.names_reachable_file(writer, from_stdlib.as_str(), line)) {
+                return from_stdlib.into_raw();
+            }
         }
 
         return "";
@@ -1042,7 +1062,7 @@ public:
         mut moved: [String] = [];
         mut views: [Str] = [];
         for (entry in this.ns_map.entries()) {
-            if (!this.names_reachable_file(&writer_package, Str::new(*entry.second))) { continue; }
+            if (!this.names_reachable_file(&writer_package, Str::new(*entry.second), PathLine::Names)) { continue; }
             const name: String* = entry.first;
             views.push(name.as_str());
             if (QualifiedName::leaf_of(name.as_str()) == leaf) { moved.push(name.clone()); }
@@ -1183,7 +1203,7 @@ public:
             // Resolve to filesystem path, last relative to the declaring
             // file's directory (bare `module X;` declarations in
             // _module.cryo).
-            mut resolved: string = this.resolve_import_path(intern, import_sym, file_path);
+            mut resolved: string = this.resolve_import_path(intern, import_sym, file_path, PathLine::Names);
             if (Log::enabled(LogArea::Loader, LogLevel::Trace)) {
                 Log::trace(LogArea::Loader, f"import '{import_path}' resolved to '{resolved}'");
             }
@@ -1199,7 +1219,7 @@ public:
                 const already_idx: i64 = graph.find_module_index(graph.module_of_written_path(import_sym));
                 const writer_package: ModulePackage = this.package_roots.package_of(Path::from(file_path));
                 if (already_idx >= 0
-                        && this.names_reachable_file(&writer_package, Str::new(graph.modules[already_idx].file_path))) {
+                        && this.names_reachable_file(&writer_package, Str::new(graph.modules[already_idx].file_path), PathLine::Names)) {
                     // Module already in graph: use its recorded file path
                     resolved = graph.modules[already_idx].file_path;
                     if (Log::enabled(LogArea::Loader, LogLevel::Trace)) {
@@ -1283,7 +1303,7 @@ public:
         for (mut ii: i64 = 0; ii < scan.import_item_count; ii++) {
             const item_sym: SymbolStr = scan.import_items[ii];
             const item_path: string = intern.resolve(item_sym);
-            const item_resolved: string = this.resolve_import_path(intern, item_sym, file_path);
+            const item_resolved: string = this.resolve_import_path(intern, item_sym, file_path, PathLine::Names);
             if (item_resolved.length() > 0) {
                 if (!this.discover_module(intern, graph, sink, item_resolved)) {
                     success = false;
@@ -1362,7 +1382,7 @@ public:
             const braced: boolean = scan.export_braced[ei];
             const exp_sym: SymbolStr = scan.export_paths[ei];
             const exp_path: string = intern.resolve(exp_sym);
-            const exp_resolved: string = this.resolve_import_path(intern, exp_sym, file_path);
+            const exp_resolved: string = this.resolve_import_path(intern, exp_sym, file_path, PathLine::Names);
             if (Log::enabled(LogArea::Loader, LogLevel::Trace)) {
                 Log::trace(LogArea::Loader, f"export '{exp_path}' resolved to '{exp_resolved}'");
             }
@@ -1421,7 +1441,7 @@ public:
         // inside the path, mirroring the import-item loop above.
         for (mut eii: i64 = 0; eii < scan.export_item_count; eii++) {
             const eitem_sym: SymbolStr = scan.export_items[eii];
-            const eitem_resolved: string = this.resolve_import_path(intern, eitem_sym, file_path);
+            const eitem_resolved: string = this.resolve_import_path(intern, eitem_sym, file_path, PathLine::Names);
             if (eitem_resolved.length() > 0) {
                 if (!this.discover_module(intern, graph, sink, eitem_resolved)) {
                     success = false;
@@ -1458,7 +1478,7 @@ public:
         // creates false cycles (e.g., AST -> Specializer -> Types -> AST).
         for (mut s: i64 = 0; s < scan.submodule_count; s++) {
             const sub_sym: SymbolStr = scan.submodule_paths[s];
-            const sub_resolved: string = this.resolve_import_path(intern, sub_sym, file_path);
+            const sub_resolved: string = this.resolve_import_path(intern, sub_sym, file_path, PathLine::Declares);
             if (Log::enabled(LogArea::Loader, LogLevel::Trace)) {
                 Log::trace(LogArea::Loader, f"submodule '{intern.resolve(sub_sym)}' resolved to '{sub_resolved}'");
             }
@@ -2113,8 +2133,16 @@ type struct ModuleScanResult {
     uses_fstring:    boolean;     // file contains at least one f-string (`f"..."`)
 }
 
+/// The kind of line a module path is written in: an `import` or an
+/// `export` names a module, a `module` line declares one of its own
+/// package.
+type enum PathLine {
+    Names;
+    Declares;
+}
+
 /// A `module` line the pre-scan read: the path as written, the file
-/// writing it (which resolves it as an import's path is), that file
+/// writing it (which resolves it as a declaring line's path), that file
 /// lower-cased, and whether it is `internal module`.  `target` is the file
 /// the path names, lower-cased, once `resolved`.
 type struct ModuleLine {
