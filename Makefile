@@ -161,7 +161,13 @@ TEST_HELPERS_A   := $(TEST_HELPERS_DIR)/libabihelpers-$(HELPER_OS).a
 TEST_CPP_HELPERS_CPP := $(TEST_HELPERS_DIR)/cpp_link_helper.cpp
 TEST_CPP_HELPERS_O   := $(TEST_HELPERS_DIR)/cpp_link_helper-unix.o
 TEST_CPP_HELPERS_A   := $(TEST_HELPERS_DIR)/libcpplinkhelper-unix.a
-CXX                  ?= c++
+# `c++` unless the command line or the environment names a compiler.  A `?=`
+# would assign nothing: while this file is read make's built-in `CXX` is
+# still defined, and `--no-builtin-variables` (above) removes it before a
+# recipe runs, so the recipe's `$(CXX)` would be empty.
+ifneq ($(filter default undefined,$(origin CXX)),)
+CXX                  := c++
+endif
 
 # C startup hooks (a .preinit_array entry, a constructor, a destructor) for the
 # linux_startup_runs_c_initializers_once project, which runs only on Linux.
