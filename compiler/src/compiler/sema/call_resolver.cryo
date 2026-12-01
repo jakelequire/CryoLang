@@ -7349,7 +7349,7 @@ type struct CallResolver {
         // trait that delivers nothing leaves the path to the bare reading.
         if (scope.resolved_trait.is_valid()) {
             const directed: [OverloadId] = this.trait_delivered_entries(FamilyOwner::Type(owner), scope.resolved_trait, member_sym);
-            if (directed.length() > 0 && this.pin_trait_delivered_call(call, scope, &directed, owner)) { return; }
+            if (directed.length() > 0 && this.pin_trait_delivered_call(call, scope, &directed, owner) == 1) { return; }
         }
         if (this.try_pin_static_method_overload(call_e, call, scope, owner, member_sym)) { return; }
         // Single-entry static method: pin the entry, consistent with
@@ -8488,26 +8488,26 @@ type struct CallResolver {
     /// Pin `call` to the one of `entries` its arguments select, with the two
     /// passes every static pin uses, and type the path from that entry:
     /// the implementation's signature, not the trait declaration's, which
-    /// may spell it in terms the impl decides.  Answers whether one was
-    /// pinned.  An argument with no type yet, or a fit count other than one,
-    /// pins nothing; a wrong count or a wrong type is reported by the
-    /// argument checks, and the one mismatch those accept - a shared
-    /// reference where the parameter is exclusive - is reported here.
+    /// may spell it in terms the impl decides.  Answers how many entries the
+    /// arguments fit, the call pinned when that is one.  An argument with no
+    /// type yet pins nothing and fits none; a wrong count or a wrong type is
+    /// reported by the argument checks, and the one mismatch those accept - a
+    /// shared reference where the parameter is exclusive - is reported here.
     pin_trait_delivered_call(mut &this, call: mut CallExpr*, scope: ScopeResolutionExpr*,
-                             entries: &[OverloadId], owner: TypeRef) -> boolean {
+                             entries: &[OverloadId], owner: TypeRef) -> i64 {
         mut arg_types: [TypeRef] = [];
         for (mut ai: i64 = 0; ai < call.arguments.length(); ai++) {
             const arg: ExpressionNode* = call.arguments[ai];
-            if (arg == null || !arg.resolved_type.is_valid()) { return false; }
+            if (arg == null || !arg.resolved_type.is_valid()) { return 0; }
             arg_types.push(arg.resolved_type);
         }
         mut fits: [OverloadId] = this.select_static_overload(entries, &arg_types, false, call, scope);
         if (fits.length() == 0) { fits = this.select_static_overload(entries, &arg_types, true, call, scope); }
         if (fits.length() == 0) { this.report_shared_for_exclusive(call, scope, entries, &arg_types); }
-        if (fits.length() != 1) { return false; }
+        if (fits.length() != 1) { return fits.length(); }
         this.type_from_delivered_entry(call.callee, fits[0]);
         this.pin_static_entry(call, scope, fits[0], owner);
-        return true;
+        return 1;
     }
 
     /// A call through a trait's path has the selected implementation's
@@ -8734,12 +8734,75 @@ type struct CallResolver {
                             owner_sym: SymbolStr, owner: TypeRef, member_sym: SymbolStr) -> void {
         const trait_sym: DefId = this.impl_qualified_trait(scope);
         if (!trait_sym.is_valid()) { return; }
-        const entries: [OverloadId] = this.trait_delivered_entries(FamilyOwner::Type(owner), trait_sym, member_sym);
-        if (entries.length() > 0) {
-            this.pin_trait_delivered_call(call, scope, &entries, owner);
+        const entries: [OverloadId] = this.head_delivered_entries(FamilyOwner::Type(owner), scope, trait_sym);
+        if (entries.length() == 0) {
+            this.report_impl_qualified_miss(scope, owner_sym, owner, trait_sym, member_sym);
             return;
         }
-        this.report_impl_qualified_miss(scope, owner_sym, owner, trait_sym, member_sym);
+        // The arguments fit the member of more than one implementation the
+        // head leaves open: a tie, never a pick by registration order.
+        if (this.pin_trait_delivered_call(call, scope, &entries, owner) <= 1) { return; }
+        const heads: [DeclarationNode*] = this.ctx.generic_registry.heads_for(trait_sym, owner, this.intern);
+        if (heads.length() < 2) { return; }
+        if (this.state.in_symbolic_check && this.types.contains_generic_param(owner)) { return; }
+        const trait_leaf: string = this.intern.shown(this.ctx.defs.leaf_of(trait_sym));
+        const owner_shown: string = this.arena.resolve_display_name_short(owner);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0156_AMBIGUOUS_TRAIT_METHOD,
+            f"`{trait_leaf}` is implemented for `{owner_shown}` more than once, and `({TypeAnnotation::spell(scope.impl_trait, this.intern)} for {owner_shown})` names no one implementation");
+        d = d.at_with_label(scope.scope_span, "which implementation is meant here is ambiguous");
+        mut help: string = "";
+        for (mut h: i64 = 0; h < heads.length(); h++) {
+            const head_str: string = TypeAnnotation::spell(DeclarationNode::impl_of(heads[h]).trait_annotation, this.intern);
+            d = d.with_note_at(f"candidate #{h + 1}: `implement trait {head_str} for {owner_shown}`", heads[h].span);
+            const form: string = f"`({head_str} for {owner_shown})::{this.intern.resolve(member_sym)}`".into_raw();
+            help = if (help.length() == 0) { form } else { help + " or " + form };
+        }
+        d = d.help(f"write the trait's arguments in the head: {help}");
+        this.ctx.emit_diagnostic(d);
+    }
+
+    /// The entries of `owner`'s family `scope.member_name` that an
+    /// impl-qualified head `(Trait for Type)` names.  A trait implemented for
+    /// the type at several argument lists (`Tag<i64>` and `Tag<i32>`) is
+    /// implemented as many times; arguments the head writes, each a type,
+    /// name the implementation whose head they unify with, and only its
+    /// entries are candidates.  A head writing no arguments, or arguments
+    /// naming the body's own parameters, leaves every implementation's
+    /// entries to the call's arguments, as does a head no implementation or
+    /// several unify with - the trait-bound check reports a head the type
+    /// does not implement.
+    head_delivered_entries(mut &this, owner: FamilyOwner, scope: ScopeResolutionExpr*, trait_sym: DefId) -> [OverloadId] {
+        const delivered: [OverloadId] = this.trait_delivered_entries(owner, trait_sym, scope.member_name);
+        const owner_ty: TypeRef = match (owner) {
+            FamilyOwner::Type(t)     => { t }
+            FamilyOwner::Def(_)      => { TypeRef::invalid() }
+            FamilyOwner::Template(_) => { TypeRef::invalid() }
+        };
+        const heads: [DeclarationNode*] = this.ctx.generic_registry.heads_for(trait_sym, owner_ty, this.intern);
+        if (heads.length() < 2) { return delivered; }
+        mut written: [TypeRef] = [];
+        match (*scope.impl_trait) {
+            TypeAnnotation::Generic(g) => { written = this.resolve_turbofish(&g.args); }
+            _                          => { }
+        }
+        if (written.length() == 0) { return delivered; }
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            if (!written[i].is_valid() || this.types.contains_generic_param(written[i])) { return delivered; }
+        }
+        mut named: [DeclarationNode*] = [];
+        for (mut h: i64 = 0; h < heads.length(); h++) {
+            if (this.ctx.generic_registry.trait_args_unify(DeclarationNode::impl_of(heads[h]), &written, this.intern)) {
+                named.push(heads[h]);
+            }
+        }
+        if (named.length() != 1) { return delivered; }
+        mut entries: [OverloadId] = [];
+        for (mut i: i64 = 0; i < delivered.length(); i++) {
+            if (MethodDecl::is_method_of(this.ctx.decl_index.entry_method(delivered[i]), named[0])) {
+                entries.push(delivered[i]);
+            }
+        }
+        return entries;
     }
 
     /// `(Trait for Type)::member` where `Trait`'s implementation for `Type`
@@ -11707,7 +11770,7 @@ type struct CallResolver {
         if (TypeAnnotation::refused(scope.impl_trait)) { return; }
         const trait_sym: DefId = TypeAnnotation::trait_def(scope.impl_trait);
         if (!trait_sym.is_valid()) { return; }
-        const entries: [OverloadId] = this.trait_delivered_entries(owner, trait_sym, scope.member_name);
+        const entries: [OverloadId] = this.head_delivered_entries(owner, scope, trait_sym);
         this.check_delivered_args(visitor, &entries, scope, call_e, call);
     }
 
