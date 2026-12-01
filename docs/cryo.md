@@ -487,7 +487,9 @@ A call through a function value - a parameter, a local, a global, or a value an 
 
 A function value can be a named function or a **lambda expression**:
 `(params) -> Ret { body }`. The body is always brace-delimited; each parameter
-and the return type are written out explicitly.
+and the return type are written out explicitly. A lambda whose return type is
+not `void` returns on every path through its body, as a function does; one
+that can reach the end of its body is refused (`E0403`).
 
 ```cryo
 const inc: (int) -> int       = (n: int) -> int { return n + 1; };
