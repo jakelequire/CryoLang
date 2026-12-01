@@ -2476,18 +2476,21 @@ type struct Importer {
 
                 if (is_system) {
                     const count: i32 =
-                        Importer::import_system_header(include_path, extern_node, functions_only, ctx);
+                        Importer::import_system_header(include_path, node.span, extern_node, functions_only, ctx);
                     total_imported += count;
                     continue;
                 }
 
                 const resolved: string = Importer::resolve_include_path(source_dir.as_str(), include_path);
                 if (resolved == "") {
-                    Log::warn(LogArea::Bindgen, f"header not found: '{include_path}' (relative to '{source_dir}')");
+                    mut missing: Diagnostic = Diagnostic::error(ErrorCode::E0806_HEADER_PREPROC_FAILED,
+                        f"C header '{include_path}' not found: a quoted `#include` is read relative to the importing file, and '{source_dir}/{include_path}' does not exist");
+                    missing = missing.at_with_label(node.span, "imported here");
+                    ctx.diagnostics.emit(missing);
                     continue;
                 }
 
-                const count: i32 = Importer::import_local_header(resolved, extern_node,
+                const count: i32 = Importer::import_local_header(resolved, node.span, extern_node,
                                                                  functions_only, ctx);
                 total_imported += count;
             }
@@ -2504,12 +2507,12 @@ type struct Importer {
 
     /// Parse a local quoted header (`#include "foo.h"`) from its resolved
     /// path and emit its function prototypes.  Returns the count.
-    static import_local_header(resolved_path_text: string, extern_node: mut ExternBlock*,
+    static import_local_header(resolved_path_text: string, at: SourceSpan, extern_node: mut ExternBlock*,
                                functions_only: boolean, ctx: mut CompilationContext*) -> i32 {
         const resolved_path: string = resolved_path_text;
         mut no_extra: [u8*] = [];
         return Importer::collect_from_tu(resolved_path as u8*, null, 0,
-                                         &no_extra, resolved_path_text, extern_node,
+                                         &no_extra, resolved_path_text, at, extern_node,
                                          functions_only, ctx, null, "c", "");
     }
 
@@ -2517,14 +2520,14 @@ type struct Importer {
     /// a one-line `#include <...>` to libclang as an in-memory unsaved file - 
     /// libclang resolves it against its own system search path.  The header
     /// name is validated to path-safe characters first.
-    static import_system_header(header_text: string, extern_node: mut ExternBlock*,
+    static import_system_header(header_text: string, at: SourceSpan, extern_node: mut ExternBlock*,
                                 functions_only: boolean, ctx: mut CompilationContext*) -> i32 {
         const header: string = header_text;
         if (!Importer::is_safe_header_name(header)) {
             ctx.diagnostics.emit(Diagnostic::error(
                 ErrorCode::E0806_HEADER_PREPROC_FAILED,
                 fmt::format("invalid system header name '<%s>': only letters, digits, and '. _ / + -' are allowed",
-                    header)));
+                    header)).at_with_label(at, "imported here"));
             return 0;
         }
         mut content: String = f"#include <{header}>\n";
@@ -2535,7 +2538,7 @@ type struct Importer {
         };
         mut no_extra: [u8*] = [];
         return Importer::collect_from_tu("cryo_syshdr.c" as u8*, &uf, 1,
-                                         &no_extra, header_text, extern_node,
+                                         &no_extra, header_text, at, extern_node,
                                          functions_only, ctx, null, "c", "");
     }
 
@@ -2612,7 +2615,7 @@ type struct Importer {
     /// recorded on `ctx` (`note_imported_header`): the build fingerprint and
     /// the vendor generator's include-graph `.deps` sidecar both read it.
     static collect_from_tu(source_filename: u8*, unsaved: CXUnsavedFile*, num_unsaved: u32,
-                           extra_args: &[u8*], label: Str, extern_node: mut ExternBlock*,
+                           extra_args: &[u8*], label: Str, at: SourceSpan, extern_node: mut ExternBlock*,
                            functions_only: boolean,
                            ctx: mut CompilationContext*, out_report: mut ImportReport*,
                            lang: Str, cpp_std: Str) -> i32 {
@@ -2662,7 +2665,36 @@ type struct Importer {
         if ((tu as void*) == null) {
             ctx.diagnostics.emit(Diagnostic::error(
                 ErrorCode::E0806_HEADER_PREPROC_FAILED,
-                f"libclang failed to parse C header '{label}'"));
+                f"libclang failed to parse C header '{label}'").at_with_label(at, "imported here"));
+            clang::clang_disposeIndex(index);
+            return 0;
+        }
+
+        // A header clang could not read as written - an `#include` it could
+        // not find, a declaration it could not parse - is refused with
+        // clang's own report, and nothing is bound from it: what clang
+        // recovers with binds wrong types (a `size_t` read as `int`) or
+        // defines one twice.
+        mut unreadable: boolean = false;
+        const diagnostic_count: u32 = clang::clang_getNumDiagnostics(tu);
+        for (mut di: u32 = 0; di < diagnostic_count; di++) {
+            const diagnostic: void* = clang::clang_getDiagnostic(tu, di);
+            if (clang::clang_getDiagnosticSeverity(diagnostic) >= clang::DIAGNOSTIC_ERROR) {
+                const rendered: CXString = clang::clang_formatDiagnostic(
+                    diagnostic, clang::clang_defaultDiagnosticDisplayOptions());
+                const report: string = clang::clang_getCString(rendered) as string;
+                mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0806_HEADER_PREPROC_FAILED,
+                    f"C header '{label}' could not be read: {report}");
+                refusal = refusal.at_with_label(at, "imported here");
+                refusal = refusal.help("nothing is bound from a header libclang could not read; fix what it reports, then build again");
+                ctx.diagnostics.emit(refusal);
+                clang::clang_disposeString(rendered);
+                unreadable = true;
+            }
+            clang::clang_disposeDiagnostic(diagnostic);
+        }
+        if (unreadable) {
+            clang::clang_disposeTranslationUnit(tu);
             clang::clang_disposeIndex(index);
             return 0;
         }
