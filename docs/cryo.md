@@ -3816,7 +3816,7 @@ import Json as Loc;
 type struct Loc { n: i32; }        // error[E0205]
 ```
 
-A library registered with `cryo vendor` is imported as `vendor::<Name>`, and that is its module's name: `import vendor::RayLib;` binds the module, and `RayLib::InitWindow(..)` reaches its items. The generated binding declares `namespace RayLib;`, but a module reached through a `vendor::` import is named by the path the import writes.
+A library registered with `cryo vendor` is imported as `vendor::<Name>`, and that is its module's name: `import vendor::RayLib;` binds the module, and `RayLib::InitWindow(..)` reaches its items. The generated binding declares `namespace RayLib;`, but a module reached through a `vendor::` import is named by the path the import writes. A build checks the bindings of each library it imports, pinned by a `[vendor.<Name>]` section or not: when the library's headers, include directories, defines, target, libclang or the generator have changed since they were generated, they are generated again before the import reads them.
 
 Each `import` declaration imports from a single path. To bring two items from the same module into scope, use the selective brace form (`import M::{A, B};`) or write two separate `import` statements.
 

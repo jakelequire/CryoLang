@@ -1,29 +1,19 @@
-///! Auto-Vendor Pre-Build Hook
+///! Vendor binding freshness
 ///!
-///! Honors cryoconfig `[vendor.<Name>]` project pins.  Before module discovery,
-///! `AutoVendor::ensure_pins` makes sure each pinned library has generated
-///! bindings cached for its pinned target triple, regenerating them from the
-///! globally-registered library's source (headers / include dirs / defines)
-///! via libclang on a cache miss.
-///!
-///! This is where the "auto-vendor on build" half of a project pin lives.  It
-///! keeps the module loader libclang-free (the loader only ever READS an
-///! already-generated `.cryo`) by doing all libclang work here, in the build
-///! orchestration path, exactly as `cryo vendor` does.  The freshly generated
-///! bindings are persisted to the global registry, so the loader's subsequent
-///! `VendorRegistry::load_global` (in `set_vendor_context`) resolves them and
-///! later builds get a clean cache hit.
-///!
-///! Best-effort by design: a pin naming an unregistered library, a non-headers
-///! binding source, or a generation failure is reported to stderr and skipped,
-///! leaving the normal E0500 "cannot find module" diagnostic to fire when the
-///! `import vendor::<Name>` still doesn't resolve downstream.
+///! `AutoVendor::refresh` makes sure a registered library's cached bindings
+///! for a target triple still match their provenance (headers, include
+///! dirs, defines, triple, libclang and generator version), regenerating
+///! them from the library's source via libclang when they do not.  The
+///! module loader calls it for the first `import vendor::<Name>` of a build,
+///! pinned or not, so a binding generated before a header or the generator
+///! changed is regenerated wherever it is imported.  The regenerated
+///! bindings are persisted to the global registry, so later builds get a
+///! clean cache hit.
 
 namespace compiler::vendor::auto_vendor;
 
 import compiler::vendor::registry::{ VendorEntry, VendorLock, VendorRegistry };
 import compiler::bindgen::generator::{ VendorGenerator };
-import compiler::project_config::{ VendorPin };
 import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
 import std::fmt;
@@ -31,68 +21,32 @@ import std::collections::string::{ String };
 import std::collections::str::{ Str };
 
 type struct AutoVendor {
-    /// Ensure every `[vendor.<Name>]` pin in `pins` has bindings cached for its
-    /// effective triple (the pin's own `triple`, or `default_triple` when the
-    /// pin leaves it blank).  Generates from the global registry entry on a
-    /// cache miss and persists any new bindings back to the global registry so
-    /// the loader resolves them.  No-op when `pins` is empty.
-    static ensure_pins(pins: &[VendorPin], default_triple: string) -> void {
-        if (pins.length() == 0) { return; }
-        // Serialize the whole load -> (maybe generate) -> save against other
-        // builds / `cryo vendor` runs sharing this machine's registry, so two
-        // parallel builds pinning different libs don't clobber each other's
-        // entry.  Best-effort: a timed-out lock proceeds unlocked (the atomic
-        // save still prevents a torn file).
+    /// Bring library `lib`'s bindings for `triple` up to date in `registry`.
+    /// Under the registry lock, `registry` is reloaded from the global
+    /// registry (another build may have regenerated them meanwhile), checked,
+    /// regenerated on a provenance miss and saved back.  Only a "headers" or
+    /// "cxx-headers" library can be regenerated; any other is left as it was
+    /// registered.  Checking only reads header bytes, so a hit is cheap.
+    static refresh(registry: mut VendorRegistry*, lib: Str, triple: Str) -> void {
         mut lock: VendorLock = VendorLock::acquire();
-        mut reg: VendorRegistry = VendorRegistry::load_global();
-        mut changed: boolean = false;
-        for (mut i: i64 = 0; i < pins.length(); i++) {
-            const eff_triple: string = if ((pins[i].triple).length() > 0) {
-                pins[i].triple
-            } else {
-                default_triple
-            };
-            if (AutoVendor::ensure_one(&reg, pins[i].name, eff_triple)) {
-                changed = true;
-            }
-        }
-        if (changed && !reg.save_global()) {
-            fmt::eprint(f"warning: could not persist auto-vendored bindings to {VendorRegistry::registry_path().as_path().as_str()}\n");
+        *registry = VendorRegistry::load_global();
+        if (AutoVendor::regenerate_stale(registry, lib, triple) && !registry.save_global()) {
+            fmt::eprint(f"warning: could not persist regenerated vendor bindings to {VendorRegistry::registry_path().as_path().as_str()}\n");
         }
         lock.release();
     }
 
-    /// Ensure one library `lib` (matched by import namespace or registry key)
-    /// has bindings for `triple` in `reg`.  Returns true only when it generated
-    /// new bindings (and thus mutated `reg`).  A cache hit, an unregistered
-    /// library, or a non-"headers" binding source all return false.
-    static ensure_one(reg: mut VendorRegistry*, lib: Str, triple: Str) -> boolean {
-        const idx: i64 = reg.find_index(lib);
-        if (idx < 0) {
-            fmt::eprint(f"warning: [vendor.{lib}] pins a library that is not registered;\n         register it with `cryo vendor <path>` (the pin is ignored).\n");
-            return false;
-        }
+    /// Regenerate `lib`'s bindings for `triple` in `registry` when the cached
+    /// file is missing or its provenance key no longer matches.  Returns true
+    /// only when it wrote new bindings (and so changed `registry`).
+    static regenerate_stale(registry: mut VendorRegistry*, lib: Str, triple: Str) -> boolean {
+        const idx: i64 = registry.find_index(lib);
+        if (idx < 0) { return false; }
         const norm: Str = VendorRegistry::normalize_triple(triple);
-        const entry: &VendorEntry = &reg.entries[idx];
+        const entry: &VendorEntry = &registry.entries[idx];
+        if (!entry.is_generated() || entry.headers.length() == 0) { return false; }
         const have_file: String = String::from_str(entry.cache_file_for(norm));
         const have_key:  String = String::from_str(entry.cache_key_for(norm));
-
-        // Only a libclang-driven "headers" (C) or "cxx-headers" (C++) source can
-        // be regenerated here; a "manual" / bindings_file entry is whatever was
-        // copied in at register time, so we resolve it as-is when present and
-        // warn when it is not.
-        if (!entry.is_generated() || entry.headers.length() == 0) {
-            if (have_file.length() == 0
-                    || !Path::from(have_file.as_str()).exists()) {
-                fmt::eprint(f"warning: [vendor.{lib}] has no bindings for target '{norm}' and cannot be\n         auto-generated (binding_source is not \"headers\"/\"cxx-headers\"); the pin is ignored.\n");
-            }
-            return false;
-        }
-
-        // Cache hit: an existing file whose provenance still matches the
-        // current headers + triple + libclang + generator version.  Computing
-        // the provenance key only reads header bytes (no libclang parse), so a
-        // normal up-to-date build stays cheap.
         const provenance: String = VendorGenerator::provenance_key(
             entry.source_path.as_str(), &entry.headers, &entry.include_dirs, &entry.defines,
             norm, have_file.as_str(), entry.lang_arg());
@@ -102,8 +56,7 @@ type struct AutoVendor {
             && Path::from(have_file.as_str()).exists();
         if (hit) { return false; }
 
-        // Miss: (re)generate via libclang and cache the result.
-        fmt::print(f"note: generating pinned bindings for '{entry.name}' (target '{norm}')...\n");
+        fmt::print(f"note: generating bindings for '{entry.name}' (target '{norm}')...\n");
         const dest: PathBuf = VendorRegistry::cache_dir_for(entry.key.as_str(), triple)
             .join(f"{entry.name}.cryo".as_str());
         mut inputs: [String] = [];
@@ -112,25 +65,24 @@ type struct AutoVendor {
             &entry.headers, &entry.include_dirs, &entry.defines, &inputs,
             entry.lang_arg(), entry.std.as_str());
         if (source_text.length() == 0) {
-            fmt::eprint(f"warning: auto-vendor for '{entry.name}' produced no output (no header parsed); the pin is ignored.\n");
+            fmt::eprint(f"warning: generating bindings for '{entry.name}' produced no output (no header parsed); the cached bindings are kept.\n");
             return false;
         }
         match (File::write_text(dest.as_path(), source_text.as_str())) {
             Result::Ok(_)      => { }
             Result::Err(error) => {
-                fmt::eprint(f"warning: cannot write auto-vendored bindings to {dest.as_path().as_str()}: {error}\n");
+                fmt::eprint(f"warning: cannot write generated bindings to {dest.as_path().as_str()}: {error}\n");
                 return false;
             }
         }
-        // Sidecar the include graph so the next build's provenance check folds
-        // transitive headers (matches the `cryo vendor` path).
+        // The include graph sidecar lets the next check fold transitive
+        // headers, and the key is folded from it so an unchanged next build
+        // hits.
         VendorGenerator::write_depfile(dest.as_path().as_str(), &inputs);
-        // Store the key folded FROM the just-written depfile so the next
-        // unchanged build hits without a spurious one-time regeneration.
         const store_key: String = VendorGenerator::provenance_key(
             entry.source_path.as_str(), &entry.headers, &entry.include_dirs, &entry.defines,
             norm, dest.as_path().as_str(), entry.lang_arg());
-        reg.entries[idx].set_cache(norm, dest.as_path().as_str(), store_key.as_str());
+        registry.entries[idx].set_cache(norm, dest.as_path().as_str(), store_key.as_str());
         return true;
     }
 }
