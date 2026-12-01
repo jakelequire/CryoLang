@@ -50,12 +50,15 @@ import std::io::stdio;
 import std::alloc::arena;
 
 import compiler::compilation_context::{ SourceOverride, YieldHook };
-import compiler::module_graph::{ ModuleGraph, ModuleOrigin };
+import compiler::module_graph::{ ModuleGraph, ModuleOrigin, ModulePath };
 import compiler::project_config::{ ProjectConfig };
 import compiler::diag::diagnostic;
 import compiler::diag::severity::{ Severity };
 import compiler::instance;
 import compiler::ast::node_arena;
+import compiler::ast::node;
+import compiler::ast::node_locator;
+import compiler::ast::declaration;
 
 import lsp::protocol::conv;
 import lsp::server::docs;
@@ -354,6 +357,74 @@ type struct Project {
             text.append(" ...");
         }
         return Option::Some(text);
+    }
+
+    /// An error on each import in this project's file `path` whose library
+    /// holds errors: the analysis holds a library file as a module of the
+    /// program, but publishes only the project's own documents, so a
+    /// library's errors are shown on the line importing it.  A library's
+    /// own imports of library modules are followed; a module of the
+    /// project is not, since its own imports carry its errors.
+    import_notices(&this, path: str::Str) -> Array<conv::LineNotice> {
+        mut notices: Array<conv::LineNotice> = Array::<conv::LineNotice>::new();
+        if (!this.analysed) { return notices; }
+        const ctx: compilation_context::CompilationContext* = this.published_analysis().ctx;
+        if (ctx == null) { return notices; }
+        const graph: ModuleGraph* = ctx.module_graph;
+        const at: i64 = graph.find_module_by_path(path);
+        if (at < 0) { return notices; }
+        const program: node::ProgramNode* = graph.get_module_ast(at as u32);
+        if (program == null) { return notices; }
+        for (mut s: i64 = 0; s < program.statements.length(); s++) {
+            const decl: declaration::DeclarationNode* = node_locator::NodeLocator::unwrap_decl_stmt(program.statements[s]).as_decl();
+            // The prelude's import is generated, and written on no line.
+            if (decl == null || decl.generated) { continue; }
+            const imp: declaration::ImportDecl* = declaration::DeclarationNode::import_of(decl);
+            if (imp == null || !imp.resolved_module.is_valid() || graph.is_local(imp.resolved_module)) { continue; }
+            // The library modules the import reaches, by index.
+            mut reached: Array<i64> = Array::<i64>::new();
+            const first: i64 = graph.find_module_index(imp.resolved_module);
+            if (first >= 0) { reached.push(first); }
+            for (mut r: i64 = 0; r < reached.length(); r++) {
+                const deps: &[ModulePath] = &graph.get_module(reached[r]).dependencies;
+                for (mut k: i64 = 0; k < deps.length(); k++) {
+                    const next: i64 = graph.find_module_index(deps[k]);
+                    if (next < 0 || graph.is_local(deps[k]) || reached.contains(&next)) { continue; }
+                    reached.push(next);
+                }
+            }
+            // The first three errors in those modules' files, and how many.
+            mut listed: String = String::new();
+            mut count: i64 = 0;
+            const diags: &[diagnostic::Diagnostic] = &ctx.diagnostics.diagnostics;
+            for (mut i: i64 = 0; i < diags.length(); i++) {
+                const d: &diagnostic::Diagnostic = &diags[i];
+                const is_error: boolean = match (d.severity) {
+                    Severity::Error => { true }
+                    _               => { false }
+                };
+                if (!is_error || !d.span.has_location()) { continue; }
+                const owner: i64 = graph.find_module_by_path(str::Str::new(d.span.file));
+                if (owner < 0 || !reached.contains(&owner)) { continue; }
+                count = count + 1;
+                if (count > 3) { continue; }
+                listed.append(str::Str::new("; "));
+                listed.append(str::Str::new(d.span.file));
+                listed.append(f":{d.span.start_line}: ");
+                listed.append(d.message.as_str());
+            }
+            if (count == 0) { continue; }
+            const name: string = ctx.intern_table.resolve(imp.module_path);
+            mut text: String = if (count == 1) {
+                f"`{name}` does not compile: 1 error in its files"
+            } else {
+                f"`{name}` does not compile: {count} errors in its files"
+            };
+            text.append(listed.as_str());
+            if (count > 3) { text.append(f"; and {count - 3} more"); }
+            notices.push(conv::LineNotice { span: decl.span, message: text });
+        }
+        return notices;
     }
 
     set_focus(mut &this, path: str::Str) -> void {
