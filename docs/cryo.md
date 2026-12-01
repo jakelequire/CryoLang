@@ -1024,12 +1024,12 @@ mut it         = arr.iter();   // inferred: the concrete iterator type
 mut y: int;                     // declared without an initialiser; assigned later
 ```
 
-**A value before every use.** A local whose type is not `Copy` and that is declared without an initialiser holds nothing until it is given a value: by an assignment to the whole local, or by an assignment to each of its fields - each slot, for a fixed-size array - outside any branch or loop. Storing to a member is not a use. Until every path to a use has given it one, the use is refused (`E0219`) - reading it, calling a method on it, and borrowing it with `&` alike, since a reference always names a value and a store through one releases what it displaces. The one exception is `&x` taken where a raw pointer (`T*`) is wanted: a pointer may address storage that holds nothing yet, which is how a function is handed a place to fill, and the local is taken to hold a value from there on. The rule holds for a local of every type - a number, a `Copy` struct, a reference and a pointer as much as an owning value - since reading storage that was never written reads whatever the stack held, and a reference or pointer read that way points anywhere. For a local of a `Copy` type the use is reported as a warning (`W0018`) while existing code gives such locals their values, and becomes `E0219` after that ([section 15.5](#155-memory-safety)). A buffer that is filled slot by slot at run-time positions is not followed slot by slot: give it a value where it is declared (`mut digits: [u8; 20] = [0; 20];`).
+**A value before every use.** A local declared without an initialiser holds nothing until it is given a value: by an assignment to the whole local, or by an assignment to each of its fields - each slot, for a fixed-size array - outside any branch or loop. Storing to a member is not a use. Until every path to a use has given it one, the use is refused (`E0219`) - reading it, calling a method on it, and borrowing it with `&` alike, since a reference always names a value and a store through one releases what it displaces. The one exception is `&x` taken where a raw pointer (`T*`) is wanted: a pointer may address storage that holds nothing yet, which is how a function is handed a place to fill, and the local is taken to hold a value from there on. The rule holds for a local of every type - a number, a `Copy` struct, a reference and a pointer as much as an owning value - since reading storage that was never written reads whatever the stack held, and a reference or pointer read that way points anywhere. A buffer that is filled slot by slot at run-time positions is not followed slot by slot: give it a value where it is declared (`mut digits: [u8; 20] = [0; 20];`).
 
 ```cryo
 mut count: i64;
 if (ready) { count = 1; }
-print(count);                   // W0018: not given a value when `ready` is false
+print(count);                   // E0219: not given a value when `ready` is false
 
 mut owned: Buffer;
 if (ready) { owned = Buffer::new(); }
@@ -4548,7 +4548,7 @@ standard library, the compiler and the tools build with none:
 
 | phase | rules | today |
 |---|---|---|
-| 1 | initialisation of every local (rule 2: `E0219`, and warning `W0018` for a `Copy` local until it becomes `E0219`); a reference carried out of its function through a local, a by-value parameter or a by-value receiver (rule 4, `E0455`); generic bodies checked once against their own type parameters; the shift check; `unsafe` no longer accepting the reads of [section 15.3](#153-move-checking) that release a value twice | initialisation enforced (`W0018` for `Copy` locals, which becomes `E0219` after one merge to the main line has carried it with none reported); a reference carried out of its function enforced; `unsafe` accepting none of those reads enforced, a take written `pointer::read`; generic bodies checked once enforced; the shift check enforced (`E0464` for a constant amount) |
+| 1 | initialisation of every local (rule 2: `E0219`); a reference carried out of its function through a local, a by-value parameter or a by-value receiver (rule 4, `E0455`); generic bodies checked once against their own type parameters; the shift check; `unsafe` no longer accepting the reads of [section 15.3](#153-move-checking) that release a value twice | initialisation enforced, for a local of every type; a reference carried out of its function enforced; `unsafe` accepting none of those reads enforced, a take written `pointer::read`; generic bodies checked once enforced; the shift check enforced (`E0464` for a constant amount) |
 | 2 | unsafe operations (rule 7): warning `W0019`, then `E0462` | not yet |
 | 3 | views (rule 3): warning `W0020`, then `E0461`; collections hand out `&T` instead of `T*` | not yet |
 | 4 | loans and shared-or-writable (rules 5 and 6): warnings `W0021` and `W0022`, then `E0450` and `E0451` | not yet |
@@ -4566,8 +4566,7 @@ A program 1.0 accepts:
   ([section 15.3](#153-move-checking)): a read through a pointer or reference that
   would make a second owner is refused (`E0453`) inside `unsafe` as outside it, and a
   take is written `std::core::pointer::read`;
-- reads no local before it holds a value on every path: an owning local is refused
-  (`E0219`), a `Copy` local is reported (`W0018`);
+- reads no local before it holds a value on every path, of any type (`E0219`);
 - returns no reference rooted in its own locals, by-value parameters or by-value
   receiver (`E0455`);
 - checks each generic body once, against its own type parameters and their bounds,

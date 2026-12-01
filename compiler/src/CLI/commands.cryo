@@ -27,7 +27,7 @@ import std::fs::path;
 import std::fs::metadata;
 import std::core::mem;
 import std::process::command::{ Command };
-import std::process::child::{ Child };
+import std::process::child::{ Child, ExitStatus };
 import std::process;
 import std::thread;
 import std::time::duration::{ Duration };
@@ -296,22 +296,23 @@ type struct ShellRun {
     seconds: u64;
 
     /// Run the command; its exit status, or `SuiteAction::TIMED_OUT` when it
-    /// ran past its limit and was stopped with every process it started.
+    /// ran past its limit and was stopped with every process it started, or
+    /// -1 when the shell could not be started.
     perform(&this) -> i32 {
-        if (this.seconds == 0) { return Command::shell(this.command.as_str()); }
         mut shell: Command = Command::shell_command(this.command.as_str());
+        if (this.seconds == 0) {
+            return match (shell.status()) {
+                Result::Ok(status) => { ShellRun::code_of(status) }
+                Result::Err(_)     => { -1 }
+            };
+        }
         shell.group_descendants();
         mut child: Child = match (shell.spawn()) {
             Result::Ok(child) => { child }
             Result::Err(_)    => { return -1; }
         };
         match (child.wait_timeout(Duration::from_seconds(this.seconds))) {
-            Result::Ok(Option::Some(status)) => {
-                return match (status.exit_code()) {
-                    Option::Some(code) => { code }
-                    Option::None       => { -1 }
-                };
-            }
+            Result::Ok(Option::Some(status)) => { return ShellRun::code_of(status); }
             Result::Ok(Option::None) => {
                 // The verdict is decided; the kill and the reap report
                 // nothing it needs.
@@ -322,6 +323,22 @@ type struct ShellRun {
             Result::Err(_) => { return -1; }
         }
     }
+
+    /// The exit status a command ended with: its exit code, or for a process
+    /// ended by a signal, the status a POSIX shell gives one, 128 plus the
+    /// signal, so a signal death reads the same whether the shell or the
+    /// program it started received the signal.
+    static code_of(status: ExitStatus) -> i32 {
+        match (status.terminating_signal()) {
+            Option::Some(signal) => { return ShellRun::SIGNAL_STATUS_BASE + signal; }
+            Option::None         => { }
+        }
+        return status.exit_code().unwrap_or(-1);
+    }
+
+    /// What a POSIX shell adds to the signal that ended a process to make
+    /// its exit status.
+    const SIGNAL_STATUS_BASE: i32 = 128;
 }
 
 /// A write step as its job performs it: `path` absolute, and `log` the
@@ -1975,18 +1992,20 @@ type struct Executor {
         // Flush so the build's own output appears before the child binary's;
         // otherwise the libc buffer can interleave them.
         libc::fflush(null);
-        // Run the produced binary through the platform shell (`Command::shell`
-        // under the hood), inheriting stdio so its output reaches the terminal.
-        // `exec_path` host-normalizes the leading path for the `cmd /c` route on
-        // Windows.  The decoded exit code is surfaced so the caller's `$?`
-        // matches what the inner binary returned; a negative value signals a
-        // spawn failure.
-        const status: i32 = Command::shell(exec_path(result.output_path.as_str()).as_str());
-        if (status < 0) {
-            fmt::eprintln(f"Error: failed to spawn '{result.output_path.as_str()}'");
-            return 1;
-        }
-        return status as int;
+        // Run the produced binary through the platform shell, inheriting
+        // stdio so its output reaches the terminal.  `exec_path`
+        // host-normalizes the leading path for the `cmd /c` route on Windows.
+        // The binary's exit status is surfaced so the caller's `$?` matches
+        // it: a crash's status on Windows, 128 plus the signal for a process
+        // a signal ended on POSIX, as a shell reports it.
+        mut shell: Command = Command::shell_command(exec_path(result.output_path.as_str()).as_str());
+        return match (shell.status()) {
+            Result::Ok(status) => { ShellRun::code_of(status) as int }
+            Result::Err(_) => {
+                fmt::eprintln(f"Error: failed to spawn '{result.output_path.as_str()}'");
+                1
+            }
+        };
     }
 
     /// `cryo test [pattern...] [flags]`: build the project's tests and
@@ -2143,11 +2162,14 @@ type struct Executor {
             // Flush parent stdio before spawning so the build's own output lands
             // before the child's.  Same precaution as `cmd_run`.
             libc::fflush(null);
-            const status: i32 = Command::shell(cmd.as_str());
-            if (status < 0) {
-                fmt::eprintln(f"Error: failed to spawn '{test_binary.as_str()}'");
-                return 1;
-            }
+            mut shell: Command = Command::shell_command(cmd.as_str());
+            const status: i32 = match (shell.status()) {
+                Result::Ok(ended) => { ShellRun::code_of(ended) }
+                Result::Err(_) => {
+                    fmt::eprintln(f"Error: failed to spawn '{test_binary.as_str()}'");
+                    return 1;
+                }
+            };
             unit_matched_nothing = status == NO_TEST_MATCHES_EXIT_CODE;
             exit_code = if (unit_matched_nothing) { 0 } else { status as int };
             unit_ok = exit_code == 0;
@@ -4169,6 +4191,7 @@ type struct Executor {
         mut interpreter: Interpreter = Interpreter::new(build.ctx, step_limit);
         const ending: Result<i32, Stop> = interpreter.run();
         fmt::print(interpreter.output.as_str());
+        fmt::eprint(interpreter.errors.as_str());
         return match (ending) {
             Result::Ok(code) => { code as int }
             Result::Err(stop) => {
