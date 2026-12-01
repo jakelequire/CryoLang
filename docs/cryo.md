@@ -5922,6 +5922,8 @@ static = ["helpers/libhelpers-windows.a"]
 system = ["ws2_32"]                  # winsock, windows targets only
 ```
 
+A library's `[link]` sections are its own: a program that depends on it, directly or through another library, links what every one of them declares, with no `[link]` of its own for them. A relative `search` directory or `static` archive in a library's sections is read from the library's directory.
+
 `[link.release-static]` carries the same three keys and is read only by a `--release-static` build, which links it in place of `[link.unix]`: the unix overlay names the host's shared libraries, which a fully static link refuses, and this section names their static equivalents. The compiler's own project uses it for the static libclang archive its release links; LLVM's static archives come from `llvm-config` either way.
 
 ```ini
