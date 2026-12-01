@@ -27,7 +27,9 @@
 ///   * whole `![target(...)]`-gated METHODS inside struct/impl
 ///     bodies (filtered out of the owning node's `methods` list);
 ///   * inline `![dir] { stmt; ... }` blocks inside function AND method
-///     bodies (see `process_block`).
+///     bodies (see `process_block`);
+///   * `asm { ... }` blocks, at module scope and in a body, by the
+///     directives written above them.
 /// Struct FIELDS and enum VARIANTS are intentionally NOT gated:
 /// gating a data member would diverge a type's layout per platform.  Gate
 /// the whole type instead (write two same-named decls, one per OS).
@@ -292,19 +294,17 @@ type struct ConfigGatingPasses {
     }
 
 
-    // Declaration filtering
+    // Filtering
 
-    /// True if this declaration's attached_directives include at least one
-    /// platform gate that evaluates to Inactive.  A decl is stripped only if
-    /// some gate disqualifies it; if no gates are present (or all are
-    /// NotAGate / Active), the decl survives.  Multiple gates on a single
-    /// decl are AND'd: `![windows] ![linux] fn` would be impossible to
-    /// satisfy, which is the sensible behavior; both must be active.
-    static decl_is_active(decl: DeclarationNode*, env: CfgEnv) -> boolean {
-        if (decl == null) { return true; }
-        for (mut i: i64 = 0; i < decl.attached_directives.length(); i++) {
-            const d: DirectiveNode* = decl.attached_directives[i];
-            const r: CfgEvalResult = ConfigGatingPasses::eval_directive(d, env);
+    /// False if `directives` include at least one platform gate that
+    /// evaluates to Inactive.  The one predicate for everything a gate is
+    /// written on: a declaration, a method, a `![dir] { ... }` block and an
+    /// `asm { ... }` block.  With no gates (or all NotAGate / Active) the
+    /// construct survives.  Multiple gates are AND'd: `![windows] ![linux]`
+    /// can never be satisfied.
+    static directives_active(directives: &[DirectiveNode*], env: CfgEnv) -> boolean {
+        for (mut i: i64 = 0; i < directives.length(); i++) {
+            const r: CfgEvalResult = ConfigGatingPasses::eval_directive(directives[i], env);
             if (match (r) { CfgEvalResult::Inactive => { true } _ => { false } }) {
                 return false;
             }
@@ -312,36 +312,35 @@ type struct ConfigGatingPasses {
         return true;
     }
 
-    /// Same predicate for block-attached directives.  Used by the
-    /// function-body walker to decide whether `![dir] { ... }` blocks
-    /// survive.
-    static block_is_active(block: BlockStmt*, env: CfgEnv) -> boolean {
-        for (mut i: i64 = 0; i < block.attached_directives.length(); i++) {
-            const d: DirectiveNode* = block.attached_directives[i];
-            const r: CfgEvalResult = ConfigGatingPasses::eval_directive(d, env);
-            if (match (r) { CfgEvalResult::Inactive => { true } _ => { false } }) {
-                return false;
+    /// The gate predicate for a statement: a `![dir] { ... }` block's or an
+    /// `asm { ... }` block's directives; any other statement carries none.
+    static statement_active(stmt: Stmt*, env: CfgEnv) -> boolean {
+        mut active: boolean = true;
+        match (stmt.kind) {
+            StmtKind::Block(inner) => {
+                active = ConfigGatingPasses::directives_active(&inner.attached_directives, env);
             }
+            StmtKind::Asm(asm_block) => {
+                active = ConfigGatingPasses::directives_active(&asm_block.attached_directives, env);
+            }
+            _ => {}
         }
-        return true;
+        return active;
     }
 
 
     // Function-body walker
 
-    /// Walk a block's statements, filtering out child BlockStmt nodes whose
-    /// attached cfg directives are inactive.  Recurses into nested blocks
-    /// so gates can sit at any nesting level.  Active gated blocks have
-    /// their `attached_directives` cleared once kept; downstream passes
-    /// see them as plain blocks.
+    /// Walk a block's statements, filtering out child BlockStmt and
+    /// AsmBlockStmt nodes whose attached cfg directives are inactive.
+    /// Recurses into nested blocks so gates can sit at any nesting level.
     static process_block(block_stmt: Stmt*, env: CfgEnv, ctx: mut CompilationContext*) -> void {
         if (block_stmt == null) { return; }
         const block: mut BlockStmt* = block_stmt.as_block();
-        // Fast-path scan: most function bodies have no inline cfg-gated
-        // sub-blocks at all.  Skip the rebuild loop in that case so we
-        // don't touch `block.statements`; array assignment through a
-        // field write through a pointer is a known-fragile codegen path on
-        // the current pin.
+        // Fast-path scan: most function bodies have no gated statements at
+        // all.  Skip the rebuild loop in that case so we don't touch
+        // `block.statements`; array assignment through a field write through
+        // a pointer is a known-fragile codegen path on the current pin.
         mut needs_filter: boolean = false;
         for (mut i: i64 = 0; i < block.statements.length(); i++) {
             const stmt: Stmt* = block.statements[i];
@@ -350,6 +349,7 @@ type struct ConfigGatingPasses {
                 StmtKind::Block(inner) => {
                     if (inner.has_directives()) { needs_filter = true; break; }
                 }
+                StmtKind::Asm(_) => { needs_filter = true; break; }
                 _ => {}
             }
         }
@@ -360,20 +360,18 @@ type struct ConfigGatingPasses {
             const stmt: Stmt* = block.statements[i];
             if (stmt == null) { continue; }
 
-            match (stmt.kind) {
-                StmtKind::Block(inner) => {
-                    if (inner.has_directives() && !ConfigGatingPasses::block_is_active(inner, env)) {
-                        // `outer_span`, not `span`: the gating `![dir]` sits before
-                        // the `{` and is part of what got compiled out, so the LSP
-                        // must dim it too.
-                        ctx.note_inactive(stmt.outer_span());
-                        if (Log::enabled(LogArea::Sema, LogLevel::Trace)) {
-                            Log::trace(LogArea::Sema, f"config gating stripped an inline block at line {stmt.span.start_line}");
-                        }
-                        continue;
-                    }
-                    ConfigGatingPasses::process_block(stmt, env, ctx);
+            if (!ConfigGatingPasses::statement_active(stmt, env)) {
+                // `outer_span`, not `span`: the gating `![dir]` sits before
+                // the block and is part of what got compiled out, so the LSP
+                // must dim it too.
+                ctx.note_inactive(stmt.outer_span());
+                if (Log::enabled(LogArea::Sema, LogLevel::Trace)) {
+                    Log::trace(LogArea::Sema, f"config gating stripped a block at line {stmt.span.start_line}");
                 }
+                continue;
+            }
+            match (stmt.kind) {
+                StmtKind::Block(_) => { ConfigGatingPasses::process_block(stmt, env, ctx); }
                 _ => {}
             }
             kept.push(stmt);
@@ -409,7 +407,7 @@ type struct ConfigGatingPasses {
             const m_decl: DeclarationNode* = methods[i];
             const m: MethodDecl* = DeclarationNode::method_of(m_decl);
             if (m == null) { continue; }
-            if (!ConfigGatingPasses::decl_is_active(m_decl as DeclarationNode*, env)) { return true; }
+            if (!ConfigGatingPasses::directives_active(&m_decl.attached_directives, env)) { return true; }
         }
         return false;
     }
@@ -418,7 +416,7 @@ type struct ConfigGatingPasses {
     /// The caller assigns the result back onto the owning struct/impl
     /// node; only invoked after `methods_need_filter` confirms a rebuild is
     /// needed.  A method survives unless one of its attached gates evaluates
-    /// Inactive - the same predicate (`decl_is_active`) used for top-level
+    /// Inactive - the same predicate (`directives_active`) used for top-level
     /// declarations, so `![target(windows)]` / `![target(unix)]` on a method
     /// behaves exactly like it does on a free function.
     static active_methods(methods: &[DeclarationNode*], env: CfgEnv,
@@ -428,7 +426,7 @@ type struct ConfigGatingPasses {
             const m_decl: DeclarationNode* = methods[i];
             const m: MethodDecl* = DeclarationNode::method_of(m_decl);
             if (m == null) { continue; }
-            if (!ConfigGatingPasses::decl_is_active(m_decl as DeclarationNode*, env)) {
+            if (!ConfigGatingPasses::directives_active(&m_decl.attached_directives, env)) {
                 ctx.note_inactive(m_decl.outer_span());
                 continue;
             }
@@ -474,14 +472,20 @@ type struct ConfigGatingPasses {
             const item: Node = root.statements[i];
             if (item.is_null()) { continue; }
 
-            // Only declarations carry attached directives.  Everything else
-            // passes through.
+            // Declarations and module-level `asm { ... }` blocks carry
+            // attached directives.  Everything else passes through.
             const decl: DeclarationNode* = item.as_decl();
             if (decl == null) {
+                const stmt: Stmt* = item.as_stmt();
+                if (stmt != null && !ConfigGatingPasses::statement_active(stmt, env)) {
+                    stripped += 1;
+                    ctx.note_inactive(stmt.outer_span());
+                    continue;
+                }
                 kept.push(item);
                 continue;
             }
-            if (!ConfigGatingPasses::decl_is_active(decl, env)) {
+            if (!ConfigGatingPasses::directives_active(&decl.attached_directives, env)) {
                 stripped += 1;
                 // Remember where it was before it's dropped from the AST, so
                 // the LSP can dim this compiled-out declaration.  `outer_span`
@@ -496,7 +500,7 @@ type struct ConfigGatingPasses {
             // Recurse into function/method bodies for inline `![dir] { ... }`
             // gates, and strip whole `![target(...)]`-gated methods inside
             // struct / impl bodies.  Method-list filtering uses the
-            // same `decl_is_active` predicate as top-level decls, so a
+            // same `directives_active` predicate as top-level decls, so a
             // platform gate on a method behaves identically to one on a free
             // function - no more delegate-to-free-helper workaround needed.
             // Each cast sits in its own straight-line `if` (never in `match`
