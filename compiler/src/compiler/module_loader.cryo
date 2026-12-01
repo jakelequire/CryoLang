@@ -553,7 +553,7 @@ public:
         if (!cached) {
             mut scan_sink: DiagnosticSink = DiagnosticSink::new();
             mut lexer: Lexer = Lexer::new(file_path, source, &scan_sink);
-            const tokens: [Token] = lexer.lex();
+            const tokens: [Token] = lexer.lex_for_parsing();
             const scan: ModuleScanResult = ModuleLoader::scan_tokens(intern, &tokens);
             declared.content = String::from_string(content);
             if (scan.namespace_name.is_valid()) {
@@ -933,17 +933,11 @@ public:
     }
 
 
-    /// Best-effort "did you mean" for an unresolved import. Scans the
-    /// pre-built namespace map - every discoverable module's declared
-    /// namespace - for the closest name by Damerau-Levenshtein distance.
-    /// Catches the common case mismatch (`utils` -> `Utils`) and small
-    /// typos (`compiler::Reslover` -> `compiler::resolver`). Returns ""
-    /// when nothing is close enough or the map is empty.
     /// E0500 for the import at `scan.import_spans[at]`, which names no
     /// module: `path` is the module it was read as.  The diagnostic is
-    /// anchored at the path and, when a near-match exists in the discovered
-    /// namespace map, suggests it.  The lockstep span carries no file
-    /// (`scan_tokens` has none), so it is rebuilt with this file's path.
+    /// anchored at the path and notes the modules `suggest_module` finds.
+    /// The lockstep span carries no file (`scan_tokens` has none), so it is
+    /// rebuilt with this file's path.
     module_not_found(&this, file_path: string, scan: &ModuleScanResult, at: i64, path: string) -> Diagnostic {
         mut span: SourceSpan = SourceSpan::none();
         if (at < scan.import_spans.length()) {
@@ -956,7 +950,7 @@ public:
             Option::Some(target) => { return ModuleLoader::undeclared_dependency_diagnostic(&target, this.package_roots.package_of(Path::from(file_path)), path, span); }
             Option::None => { }
         }
-        const suggestion: Option<String> = this.suggest_module(path);
+        const suggestions: [String] = this.suggest_module(file_path, path);
         mut diag: Diagnostic = Diagnostic::error(
             ErrorCode::E0500_MODULE_NOT_FOUND,
             fmt::format("cannot find module `%s`", path));
@@ -964,9 +958,15 @@ public:
             diag = diag.at_with_label(span,
                 fmt::format("no module named `%s` is in scope", path));
         }
-        match (suggestion) {
-            Option::Some(name) => { diag = diag.with_note(f"did you mean `{name}`?"); }
-            Option::None => { }
+        if (suggestions.length() == 1) {
+            diag = diag.with_note(f"did you mean `{suggestions[0]}`?");
+        } else if (suggestions.length() > 1) {
+            mut listed: String = String::new();
+            for (mut s: i64 = 0; s < suggestions.length(); s++) {
+                if (s > 0) { listed.append(", "); }
+                listed.append(f"`{suggestions[s]}`");
+            }
+            diag = diag.with_note(f"the modules named `{QualifiedName::leaf_of(Str::new(path))}` are {listed}");
         }
         // A path below a library's namespace names one of that library's
         // modules, so the help lists the ones it has.
@@ -1031,15 +1031,32 @@ public:
         return diag.help(f"a package's imports name its own modules, the standard library's, and those of the dependencies its own cryoconfig declares; add `{target.origin_name}` to the [dependencies] of {writer_text}'s cryoconfig");
     }
 
-    suggest_module(&this, import_path: string) -> Option<String> {
+    /// The "did you mean" for `import_path`, written in `writer`, which
+    /// names no module: among the discoverable modules `writer`'s package
+    /// may name, those whose last segment is the path's (the module moved),
+    /// sorted; else the one nearest the whole path by edit distance (a
+    /// typo); else none.  The result flows only into message text.
+    suggest_module(&this, writer: string, import_path: string) -> [String] {
+        const writer_package: ModulePackage = this.package_roots.package_of(Path::from(writer));
+        const leaf: Str = QualifiedName::leaf_of(Str::new(import_path));
+        mut moved: [String] = [];
         mut views: [Str] = [];
-        for (name in this.ns_map.key_references()) {
+        for (entry in this.ns_map.entries()) {
+            if (!this.names_reachable_file(&writer_package, Str::new(*entry.second))) { continue; }
+            const name: String* = entry.first;
             views.push(name.as_str());
+            if (QualifiedName::leaf_of(name.as_str()) == leaf) { moved.push(name.clone()); }
         }
-        return match (find_best_candidate(import_path, &views)) {
-            Option::Some(at) => { Option::Some(String::from_str(views[at])) }
-            Option::None     => { Option::None }
-        };
+        if (moved.length() > 0) {
+            moved.sort();
+            return moved;
+        }
+        mut nearest: [String] = [];
+        match (find_best_candidate(import_path, &views)) {
+            Option::Some(at) => { nearest.push(String::from_str(views[at])); }
+            Option::None     => { }
+        }
+        return nearest;
     }
 
 
@@ -1099,7 +1116,7 @@ public:
         scan_sink.set_config(DiagConfig::keeping_every_report());
         const read: Option<string> = this.source_for(file_path);
         mut lexer: Lexer = Lexer::new(file_path, read.unwrap_or(""), &scan_sink);
-        mut tokens: [Token] = lexer.lex();
+        mut tokens: [Token] = lexer.lex_for_parsing();
 
         // Extract namespace and imports from token stream
         const scan: ModuleScanResult = ModuleLoader::scan_tokens(intern, &tokens);

@@ -371,9 +371,9 @@ type struct PassRegistry {
 
     // Lexing Pass
 
-    /// Takes the module's tokens as discovery lexed them, reports what lexing
-    /// them reported, and cleans them for the parser.  Populates
-    /// ctx.artifacts.tokens.
+    /// Takes the module's tokens as discovery lexed them for parsing, reports
+    /// what lexing them reported, and merges adjacent string literals.
+    /// Populates ctx.artifacts.tokens.
     static run_lexing_pass(ctx: mut CompilationContext*) -> PassResult {
         const snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
         const source_path: string = ctx.source_file;
@@ -402,24 +402,6 @@ type struct PassRegistry {
             return PassResult::failure(1);
         }
 
-        // Filter out error tokens and plain comments so the parser doesn't see them.
-        // Diagnostics were already emitted by the Lexer via the DiagnosticSink.
-        // Doc comments (DocCommentLine, DocCommentBlock) are kept for the parser
-        // to collect as documentation on declarations.
-        // Also merge adjacent string literals ("foo" "bar" -> "foobar") like C.
-        mut clean_tokens: [Token] = [];
-        mut had_errors: boolean = false;
-        mut had_comments: boolean = false;
-        for (mut i: i64 = 0; i < tokens.length(); i++) {
-            if (tokens[i].kind == TokenType::Unknown) {
-                had_errors = true;
-            } else if (tokens[i].kind == TokenType::Comment) {
-                had_comments = true;
-            } else {
-                clean_tokens.push(tokens[i]);
-            }
-        }
-
         // Merge adjacent string literals: "abc" "def" -> "abcdef" (C-style).
         // The lexer strips quotes from string lexemes, so concatenation
         // is just `combined + next`; no quote-stripping dance required.
@@ -430,62 +412,40 @@ type struct PassRegistry {
         mut merged_tokens: [Token] = [];
         {
             mut j: i64 = 0;
-            while (j < clean_tokens.length()) {
-                if (clean_tokens[j].kind == TokenType::StringLiteral
-                    && j + 1 < clean_tokens.length()
-                    && clean_tokens[j + 1].kind == TokenType::StringLiteral) {
-                    mut combined: string = clean_tokens[j].lexeme;
+            while (j < tokens.length()) {
+                if (tokens[j].kind == TokenType::StringLiteral
+                    && j + 1 < tokens.length()
+                    && tokens[j + 1].kind == TokenType::StringLiteral) {
+                    mut combined: string = tokens[j].lexeme;
                     // Each piece's byte count, not its text's: a NUL inside
                     // one is kept with what follows it.
-                    mut clen: i64 = clean_tokens[j].text_length;
-                    const start_line:    int = clean_tokens[j].line;
-                    const start_col:     int = clean_tokens[j].column;
-                    mut total_src_extent: int = clean_tokens[j].source_length;
-                    while (j + 1 < clean_tokens.length() &&
-                           clean_tokens[j + 1].kind == TokenType::StringLiteral) {
+                    mut clen: i64 = tokens[j].text_length;
+                    const start_line:    int = tokens[j].line;
+                    const start_col:     int = tokens[j].column;
+                    mut total_src_extent: int = tokens[j].source_length;
+                    while (j + 1 < tokens.length() &&
+                           tokens[j + 1].kind == TokenType::StringLiteral) {
                         j += 1;
-                        const next: string = clean_tokens[j].lexeme;
-                        const nlen: i64 = clean_tokens[j].text_length;
+                        const next: string = tokens[j].lexeme;
+                        const nlen: i64 = tokens[j].text_length;
                         mut sb: String = String::with_capacity(clen + nlen + 1);
                         sb.append(Str::from_raw(combined as u8*, clen));
                         sb.append(Str::from_raw(next as u8*, nlen));
                         combined = sb.into_raw();
                         clen = clen + nlen;
-                        total_src_extent += clean_tokens[j].source_length;
+                        total_src_extent += tokens[j].source_length;
                     }
                     const merged: Token = Token::new_string(combined, clen, start_line, start_col,
                                                             total_src_extent);
                     merged_tokens.push(merged);
                 } else {
-                    merged_tokens.push(clean_tokens[j]);
+                    merged_tokens.push(tokens[j]);
                 }
                 j += 1;
             }
         }
 
-        const had_merges: boolean = merged_tokens.length() < clean_tokens.length();
-        const needs_filter: boolean = had_errors || had_comments || had_merges;
-
-        // Copy the chosen token list into an independently-owned buffer for the
-        // TokenStream.  Selecting a local via an if-expression and storing it
-        // would only ALIAS that local's buffer; the locals (`tokens`,
-        // `clean_tokens`, `merged_tokens`) are then dropped at pass exit, which
-        // would free the buffer the context now references.  Token is Copy, so
-        // this is a shallow element-wise duplication; the locals drop cleanly,
-        // each freeing its own distinct buffer exactly once.
-        mut final_tokens: [Token] = [];
-        if (needs_filter) {
-            for (mut fi: i64 = 0; fi < merged_tokens.length(); fi++) {
-                final_tokens.push(merged_tokens[fi]);
-            }
-        } else {
-            for (mut fi: i64 = 0; fi < tokens.length(); fi++) {
-                final_tokens.push(tokens[fi]);
-            }
-        }
-
-        // Store results in artifacts
-        ctx.artifacts.tokens = TokenStream::new(final_tokens, source_path);
+        ctx.artifacts.tokens = TokenStream::new(merged_tokens, source_path);
         return PassResult::from_snapshot(ctx.diagnostics, snap);
     }
 
