@@ -49,7 +49,7 @@ import compiler::ast::statement::{
 };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::diag::suggestion::{ Applicability, Suggestion };
+import compiler::diag::suggestion::{ Applicability, Suggestion, SuggestionPart };
 import compiler::parser::expr_parser::{ g_for_in_counter };
 import compiler::resolver::qualified_name::{ QualifiedName };
 import compiler::resolver::symbol_str::{ SymbolStr };
@@ -949,6 +949,29 @@ implement struct Parser {
             }
         }
 
+        // A receiver is the first parameter (E0119).  One written later is
+        // refused and moved first, so later stages see the list the fix
+        // writes.
+        if (params.length() > 1 && !DeclarationNode::var_of(params[0]).is_receiver()) {
+            for (mut i: i64 = 1; i < params.length(); i++) {
+                const receiver: DeclarationNode* = params[i];
+                if (!DeclarationNode::var_of(receiver).is_receiver()) { continue; }
+                const written: string = this.written_text_of(receiver.span);
+                this.error_count += 1;
+                mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0119_RECEIVER_NOT_FIRST,
+                    fmt::format("the receiver `%s` is not the first parameter", written));
+                diag = diag.at_with_label(receiver.span, "written after another parameter");
+                mut parts: [SuggestionPart] = [];
+                parts.push(SuggestionPart::new(params[0].span.start_point(), written + ", "));
+                parts.push(SuggestionPart::new(SourceSpan::covering(params[i - 1].span.end_point(), receiver.span), ""));
+                diag = diag.suggest(Suggestion::multipart(parts, "write the receiver first",
+                    Applicability::MachineApplicable));
+                this.ctx.emit_diagnostic(diag);
+                params.insert(0, params.remove(i));
+                break;
+            }
+        }
+
         return params;
     }
 
@@ -1125,10 +1148,20 @@ implement struct Parser {
             return param_decl;
         }
 
-        // Type annotation
+        // Type annotation.  Every parameter writes one except the by-value
+        // receiver, which the type it is declared on types.
         if (this.match_tok(TokenType::Colon)) {
             const type_ann: mut TypeAnnotation* = this.parse_type_annotation();
             param.set_type_annotation(type_ann);
+        } else if (name_tok.kind != TokenType::KwThis) {
+            const name_span: SourceSpan = this.span_from_token(name_tok);
+            this.error_count += 1;
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE,
+                fmt::format("parameter `%s` has no type", name_tok.lexeme));
+            diag = diag.at_with_label(name_span, "no `: Type` written");
+            diag = diag.suggest(Suggestion::single(name_span.end_point(), ": <type>",
+                "write the parameter's type", Applicability::HasPlaceholders));
+            this.ctx.emit_diagnostic(diag);
         }
 
         // Default value

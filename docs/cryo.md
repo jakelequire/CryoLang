@@ -1080,7 +1080,7 @@ function main() -> int {
 }
 ```
 
-The return type follows the parameter list, separated by `->`. If you omit it, the function returns `void`. Parameters take the form `name: Type` and may not be inferred.
+The return type follows the parameter list, separated by `->`. If you omit it, the function returns `void`. Parameters take the form `name: Type` and may not be inferred: a parameter written without its type is refused where it is written (`E0104`).
 
 Functions can be recursive, and there is no forward-declaration requirement: the compiler collects every function signature in a dedicated pass before type-checking any body, so call ordering in source is irrelevant.
 
@@ -1107,7 +1107,7 @@ const n: int    = identity::<int>(42);
 const s: string = identity::<string>("hello");
 ```
 
-The `::` is required: in an expression `<` after a name compares, so `identity<int>(42)` parses as `(identity < int) > (42)`. Where the name between the angle brackets is a type and no value, a name, path or member followed by `<Type>(arguments)` is read as the call it was meant to be and refused at its `<` (`E0111`, "type arguments in an expression are written with `::<`"), with nothing reported against the comparisons; the fix inserting the `::` is offered when that call is otherwise accepted. Values on both sides, `a < b > (c)`, stay comparisons.
+The `::` is required: in an expression `<` after a name compares, so `identity<int>(42)` parses as `(identity < int) > (42)`. Where the name between the angle brackets is a type and no value, a name, path or member followed by `<Type>(arguments)` is read as the call it was meant to be and refused at its `<` (`E0111`, "type arguments in an expression are written with `::<`"), with nothing reported against the comparisons; the fix inserting the `::` is offered when that call is otherwise accepted. Values on both sides, `a < b > (c)`, stay comparisons. A written list holds at least one type: an empty `::<>`, or `<>` after a type's name, is refused (`E0104`), with the fix that deletes it.
 
 A call with type arguments written takes the arguments its instance's parameters number, and is refused for any other count (`E0216` too few, `E0215` too many). A static call through a generic owner written bare - `String::new()`, `HashMap::new()`, its arguments defaulted or left to inference - is counted against the owner's methods of that name before its instance exists.
 
@@ -2114,7 +2114,7 @@ type struct Rect {
 
 The receiver shape is part of the signature, so a caller knows whether a method borrows or consumes the receiver without reading the body.
 
-Every method that is not `static` writes its receiver: a method in a type body, an implement block or a trait with no receiver is refused where it is named (`E0118`), with a help naming the three forms. No form is assumed, since reading the receiver and changing it are different signatures.
+Every method that is not `static` writes its receiver: a method in a type body, an implement block or a trait with no receiver is refused where it is named (`E0118`), with a help naming the three forms. No form is assumed, since reading the receiver and changing it are different signatures. The receiver is the first parameter; one written after another is refused (`E0119`), with the fix that writes it first.
 
 The receiver is the type the method is declared on, `This`. In a generic type's body that is the type over its own parameters, and in an `implement` block the type its head names, so a method of `type struct String<A = GlobalAllocator>` is a method of `String<NativeHeap>` as much as of `String<GlobalAllocator>`, and a method of `implement<A> trait Eq for String<A>` is one of every `String<A>`. A parameter's default never narrows it: the defaults fill a parameter a *use* of the type leaves out, and the receiver is not a use.
 
