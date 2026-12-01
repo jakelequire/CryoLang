@@ -733,6 +733,11 @@ the comparison reads:
   one declares its member once per configuration whose archive it moved in.
   Against a baseline whose runtime is laid out as one archive per tier, the
   runtime population is reported as not compared: no member pairs with one.
+  The baseline's members are recorded as its stdlib archives are, under a
+  key of the baseline compiler and the runtime sources, so a baseline whose
+  every program is replayed from its record compares the runtime those
+  programs linked without building it; a run that builds programs lists
+  the runtime again and merges it into the record.
 
 `ARGS="--baseline REV --baseline-stdlib --require-identical"` builds the
 baseline compiler and its programs against REV's own stdlib instead, in a
@@ -740,8 +745,8 @@ home of its own in `.verify/baseline/`, so each object an edit of the stdlib
 moves shows, in the archives and in the programs, and is declared as above.
 Such a change declares those moves once, for that run.  The default run
 cannot show them, its two sides building one stdlib, so while the tree's
-stdlib differs from REV's it leaves the declared modules', projects' and
-examples' objects out without requiring them to have moved (`declared moved
+stdlib differs from REV's it leaves the declared unit-test files', modules',
+projects' and examples' objects out without requiring them to have moved (`declared moved
 ... left out, not judged`); a run against REV's own stdlib judges every
 declaration.  A stdlib change therefore passes both runs with
 `--require-identical`, and an undeclared move fails either.  The programs

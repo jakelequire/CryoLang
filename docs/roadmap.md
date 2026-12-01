@@ -278,6 +278,30 @@ What is left:
   every request over async and `?` programs found no wrong answer, but
   nothing holds the mark there.
 
+## One standard library analysis, shared across projects (after v1.0)
+
+Every analysis holds the whole standard library's analysis beside its own
+program's, and nothing shares one between two analyses.  In the language
+server each open project carries its own copy, about 340 MB of a small
+test project's analysis, so a workspace with several projects open holds
+the library once per project; and a re-analysis keeps the previous one
+answering while the next builds, so the peak is two copies.  A build does
+the same work again for every project and every build of it, though the
+library's analysis depends only on the compiler and the library's sources.
+
+The work is to analyse the library once and share it: in the server,
+between the projects it holds and across their analyses; in builds,
+between builds by the same compiler, as the library's archive already is
+between links.  It is the frozen standard library layer above, taken past
+one project: every table an analysis keeps must retract to the library's
+mark, specializations a project asks of a library generic must live with
+the project, and the shared state must be read-only to every analysis
+that uses it.
+
+Open: whether builds keep the shared analysis on disk, keyed as the
+archive is, or only a long-running process (the server, a build daemon)
+holds it in memory.
+
 ## CI
 
 CI runs the gate list `make verify` runs (ruling 266), so green on `main`

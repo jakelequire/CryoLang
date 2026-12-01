@@ -50,14 +50,16 @@ public type struct BaselinePlan {
     /// census run records them all.
     public everything: boolean;
 
-    /// The plan over the record names `keyed` (every program and the two
+    /// The plan over the record names `keyed` (every program and the three
     /// archive records) of which `recorded` have a record.  The archives a
     /// sweep links are built by the programs that link them, each archive
     /// variant (panic strategy, optimisation, debug information) only by
     /// the programs built with those options, so a sweep whose archives
     /// have no record runs every one of its programs again: a part of it
     /// would record only the variants that part links, and the variants
-    /// left out would be compared against nothing.
+    /// left out would be compared against nothing.  The runtime is built
+    /// the same way, a configuration by the programs linking it, so a
+    /// runtime with no record runs every census-side program too.
     public static of(keyed: &Array<String>, recorded: &Array<String>) -> BaselinePlan {
         mut examples: Array<String> = Array::<String>::new();
         mut census_side: Array<String> = Array::<String>::new();
@@ -71,7 +73,8 @@ public type struct BaselinePlan {
         if (missing.contains(&String::from_str(Programs::example_archives()))) {
             for (name in examples.iterate_references()) { missing.push(name.clone()); }
         }
-        if (missing.contains(&String::from_str(Programs::census_archives()))) {
+        if (missing.contains(&String::from_str(Programs::census_archives()))
+            || missing.contains(&String::from_str(Programs::runtime_archives()))) {
             for (name in census_side.iterate_references()) { missing.push(name.clone()); }
         }
         missing = Text::sorted_distinct(missing);
@@ -203,24 +206,31 @@ public type struct BaselineTotals {
     /// Every program's record.
     public records: Array<BaselineRecord>;
 
-    /// The totals over `records` and the runtime rows `runtime`: each
-    /// record's rows go to its population (an archive record's to the
-    /// stdlib's, an example's to the examples', the rest to the tests'),
-    /// and two records naming one object must agree on its bytes.  The
-    /// unit suite's record is required: the census verdict counts its
-    /// failed tests.
-    public static of(records: Array<BaselineRecord>, runtime: Array<String>) -> Result<BaselineTotals, String> {
-        // tests, examples, stdlib: path to row.
+    /// The totals over `records`: each record's rows go to its population
+    /// (the runtime archives' record's to the runtime's, another archive
+    /// record's to the stdlib's, an example's to the examples', the rest
+    /// to the tests'), and two records naming one object must agree on its
+    /// bytes.  The unit suite's record is required, since the census
+    /// verdict counts its failed tests, and so is the runtime's, the
+    /// population every program links.
+    public static of(records: Array<BaselineRecord>) -> Result<BaselineTotals, String> {
+        // tests, examples, stdlib, runtime: path to row.
         mut maps: Array<HashMap<String, String>> = Array::<HashMap<String, String>>::new();
+        maps.push(HashMap::<String, String>::new());
         maps.push(HashMap::<String, String>::new());
         maps.push(HashMap::<String, String>::new());
         maps.push(HashMap::<String, String>::new());
         mut failed: Array<String> = Array::<String>::new();
         mut negatives_failed: i64 = 0;
         mut unit_failed: Option<i64> = Option::None;
+        mut runtime_recorded: boolean = false;
         for (record in records.iterate_references()) {
             const name: Str = record.name.as_str();
-            const into: i64 = if (name.starts_with("archives/")) { 2 } else { if (name.starts_with("examples/")) { 1 } else { 0 } };
+            const runtime: boolean = name == Programs::runtime_archives();
+            if (runtime) { runtime_recorded = true; }
+            const into: i64 = if (runtime) { 3 } else {
+                if (name.starts_with("archives/")) { 2 } else { if (name.starts_with("examples/")) { 1 } else { 0 } }
+            };
             for (row in record.rows.iterate_references()) {
                 const path: String = BaselineTotals::path_of(row.as_str());
                 const agrees: boolean = match (maps[into].get_reference(&path)) {
@@ -245,9 +255,9 @@ public type struct BaselineTotals {
             Option::Some(count) => { count }
             Option::None        => { return Result::Err(String::from_str(Str::new("the baseline has no record of the unit suite"))); }
         };
+        if (!runtime_recorded) { return Result::Err(String::from_str(Str::new("the baseline has no record of its runtime"))); }
         mut lists: Array<Array<String>> = Array::<Array<String>>::new();
         for (map in maps.iterate_references()) { lists.push(BaselineTotals::rows_of(map)); }
-        lists.push(runtime);
         return Result::Ok(BaselineTotals {
             census: BaselineCensus { accounted: true, unit_failed: unit_failed_count, negatives_failed: negatives_failed, failed: Text::sorted_distinct(failed) },
             lists: lists, records: records,
@@ -393,6 +403,13 @@ public type struct BaselinePrograms {
             archives.rows = ObjectHashes::rows(repository, &ObjectPopulation::Stdlib, Path::from(""), stdlib)?;
             fresh.push(archives);
         }
+        // The programs that ran linked the runtime in the home; with none
+        // run, its record answers.
+        if (!plan.examples.is_empty() || !plan.census.is_empty()) {
+            mut linked: BaselineRecord = BaselineRecord::new(Programs::runtime_archives(), Str::new("ok"));
+            linked.rows = RuntimeArchives::rows(baseline.runtime_archives.as_path())?;
+            fresh.push(linked);
+        }
         mut unanswered: Array<String> = Array::<String>::new();
         for (name in plan.missing.iterate_references()) {
             mut answered: boolean = false;
@@ -434,7 +451,7 @@ public type struct BaselinePrograms {
             if (!replaced) { every.push(record.clone()); }
         }
         for (record in fresh.iterate_references()) { every.push(record.clone()); }
-        const totals: BaselineTotals = BaselineTotals::of(every, RuntimeArchives::rows(baseline.runtime_archives.as_path())?)?;
+        const totals: BaselineTotals = BaselineTotals::of(every)?;
         mut index: i64 = 0;
         for (population in ObjectPopulation::all().iterate_references()) {
             PopulationRun::write_list(directory.join(f"base.{population.name()}.sha256".as_str()).as_path(), &totals.lists[index])?;

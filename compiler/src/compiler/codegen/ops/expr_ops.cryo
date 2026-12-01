@@ -2385,127 +2385,54 @@ type struct ExprOps {
 
     /// The single heap-allocation site every `new` / `new[]` / array-literal /
     /// box routes through, so "the allocator" is one lookup instead of a copy
-    /// of the fallback ladder per emitter (a precondition for making the
-    /// allocator a weak, overridable `__cryo_alloc` lang item).
+    /// per emitter.
     ///
-    /// Resolution ladder, emitting the exact same call each caller did:
+    /// The allocator, each called `(size, align)`:
     ///   - a valid `alloc_fn` (the `allocate` of the `Allocate` the type
-    ///     implements): `alloc_fn(size, align)`.
-    ///   - otherwise the canonical `GlobalAllocator` via `std::alloc::allocator::allocate`
-    ///     (`{size, align}`), so every heap object shares the same arena routing.
-    ///   - if the stdlib is not linked (`--no-std`), the `intrinsics::malloc` intrinsic (libc's `malloc`)
-    ///     (`{size}` only — no alignment).
+    ///     implements): the type chose its own allocator;
+    ///   - otherwise the function claiming the `alloc` language item, which
+    ///     the standard library declares, so every heap object of a program
+    ///     built with it shares one allocator;
+    ///   - in a build where nothing claims it - one without the standard
+    ///     library - the runtime's `__cryo_alloc`, which every runtime
+    ///     configuration defines.
     ///
     /// `size_val` is a computed i64 value; `align` is a compile-time constant
     /// (built into an i64 constant here). `label` names the result SSA value.
-    /// `what` names the construct for diagnostics. Returns a null `LValue`
-    /// (after emitting a diagnostic) when no allocator can be resolved.
     emit_raw_alloc(mut &this, alloc_fn: LValue, size_val: LValue, align: u64,
-                   label: string, span: SourceSpan, what: string) -> LValue {
-        const align_val: LValue = LType::const_int(LType::i64(), align, false);
-
-        if (alloc_fn.is_valid()) {
-            const alloc_ty: LType = LType { raw: llvm::LLVMGlobalGetValueType(alloc_fn.raw) };
-            mut alloc_args: [Pair<LValue, TypeRef>] = [];
-            alloc_args.push(Pair::<LValue, TypeRef>::new(size_val, TypeRef::invalid()));
-            alloc_args.push(Pair::<LValue, TypeRef>::new(align_val, TypeRef::invalid()));
-            return this.codegen_call(alloc_fn, alloc_ty, alloc_args, label);
-        }
-
-        const raw_fn: LValue = this.lang_function(LangItem::Alloc);
-        if (raw_fn.is_valid()) {
-            const raw_ty: LType = LType { raw: llvm::LLVMGlobalGetValueType(raw_fn.raw) };
-            mut raw_args: [Pair<LValue, TypeRef>] = [];
-            raw_args.push(Pair::<LValue, TypeRef>::new(size_val, TypeRef::invalid()));
-            raw_args.push(Pair::<LValue, TypeRef>::new(align_val, TypeRef::invalid()));
-            return this.codegen_call(raw_fn, raw_ty, raw_args, label);
-        }
-
-        // Freestanding: `-nostdlib` means there is no libc `malloc` to fall
-        // back to, and `no_std` means the stdlib allocator above never resolves
-        // either — so without this step every `new` in a freestanding program
-        // fails codegen with "'malloc' not declared".  Route to the allocator
-        // lang item, which the freestanding runtime supplies.
-        if (this.intrinsics != null && this.intrinsics.no_runtime) {
-            const rt_fn: LValue = this.intrinsics.get_or_decl_cryo_alloc();
-            if (rt_fn.is_valid()) {
-                const rt_ty: LType = LType { raw: llvm::LLVMGlobalGetValueType(rt_fn.raw) };
-                mut rt_args: [Pair<LValue, TypeRef>] = [];
-                rt_args.push(Pair::<LValue, TypeRef>::new(size_val, TypeRef::invalid()));
-                rt_args.push(Pair::<LValue, TypeRef>::new(align_val, TypeRef::invalid()));
-                return this.codegen_call(rt_fn, rt_ty, rt_args, label);
-            }
-        }
-
-        const malloc_fn: LValue = this.lang_function(LangItem::Malloc);
-        if (!malloc_fn.is_valid()) {
-            this.diag.emit_error_at_span(ErrorCode::E0636_UNDEFINED_FUNCTION_CALL,
-                fmt::format("codegen: %s: `intrinsics::malloc` not declared", what), span);
-            return LValue::null();
-        }
-        const malloc_ty: LType = LType { raw: llvm::LLVMGlobalGetValueType(malloc_fn.raw) };
-        if (!malloc_ty.is_valid()) {
-            this.diag.emit_error_at_span(ErrorCode::E0602_INVALID_LLVM_TYPE,
-                fmt::format("codegen: %s: failed to retrieve malloc function type", what), span);
-            return LValue::null();
-        }
-        mut malloc_args: [Pair<LValue, TypeRef>] = [];
-        malloc_args.push(Pair::<LValue, TypeRef>::new(size_val, TypeRef::invalid()));
-        return this.codegen_call(malloc_fn, malloc_ty, malloc_args, label);
+                   label: string) -> LValue {
+        mut allocator: LValue = alloc_fn;
+        if (!allocator.is_valid()) { allocator = this.lang_function(LangItem::Alloc); }
+        if (!allocator.is_valid()) { allocator = this.intrinsics.get_or_decl_cryo_alloc(); }
+        const allocator_type: LType = LType { raw: llvm::LLVMGlobalGetValueType(allocator.raw) };
+        mut arguments: [Pair<LValue, TypeRef>] = [];
+        arguments.push(Pair::<LValue, TypeRef>::new(size_val, TypeRef::invalid()));
+        arguments.push(Pair::<LValue, TypeRef>::new(LType::const_int(LType::i64(), align, false), TypeRef::invalid()));
+        return this.codegen_call(allocator, allocator_type, arguments, label);
     }
 
-    /// The dealloc counterpart to `emit_raw_alloc`, for `delete`. Bitcasts the
-    /// pointer to `i8*`, then frees through `std::alloc::allocator::free`
-    /// (`{ptr, align}` — the shim takes the alignment so it pairs with the
-    /// aligned `alloc` on platforms where free is alignment-sensitive), or a
-    /// direct libc `free` (`{ptr}`) when the stdlib is not linked. A null or
-    /// invalid pointer is a silent no-op (nothing was allocated).
-    emit_raw_dealloc(mut &this, ptr: LValue, align: u64, span: SourceSpan) -> void {
-        // Freestanding: pair with the `__cryo_alloc` the allocation went
-        // through, for the same reason there is no libc `free` here either.
-        // The lang item's `size` parameter is passed 0: a `delete` site does not
-        // carry the allocation size, and the runtime recovers the exact mapping
-        // from its own header rather than the argument.
-        if (this.intrinsics != null && this.intrinsics.no_runtime && ptr.is_valid()) {
-            const rt_fn: LValue = this.intrinsics.get_or_decl_cryo_dealloc();
-            if (rt_fn.is_valid()) {
-                const rt_ty: LType = LType { raw: llvm::LLVMGlobalGetValueType(rt_fn.raw) };
-                const rt_ptr: LValue = this.builder.build_pointer_cast(
-                    ptr, LType::pointer_to(LType::i8()), "delcast");
-                mut rt_args: [Pair<LValue, TypeRef>] = [];
-                rt_args.push(Pair::<LValue, TypeRef>::new(rt_ptr, TypeRef::invalid()));
-                rt_args.push(Pair::<LValue, TypeRef>::new(
-                    LType::const_int(LType::i64(), 0, false), TypeRef::invalid()));
-                rt_args.push(Pair::<LValue, TypeRef>::new(
-                    LType::const_int(LType::i64(), align, false), TypeRef::invalid()));
-                this.codegen_call(rt_fn, rt_ty, rt_args, "");
-                return;
-            }
-        }
-
-        mut free_fn: LValue = this.lang_function(LangItem::Dealloc);
-        const free_via_shim: boolean = free_fn.is_valid();
-        if (!free_via_shim) {
-            free_fn = this.lang_function(LangItem::Free);
-        }
-        if (!free_fn.is_valid() || !ptr.is_valid()) { return; }
-
-        const void_ptr: LValue = this.builder.build_pointer_cast(
+    /// The dealloc counterpart to `emit_raw_alloc`, for `delete`: the function
+    /// claiming the `dealloc` language item, called `(ptr, align)`, or in a
+    /// build where nothing claims it the runtime's `__cryo_dealloc`, called
+    /// `(ptr, 0, align)` - a `delete` site does not carry the allocation's
+    /// size, and the runtime recovers the region from its own header. Either
+    /// pairs with the allocator `emit_raw_alloc` chose in the same build. An
+    /// invalid pointer is a no-op (nothing was allocated).
+    emit_raw_dealloc(mut &this, ptr: LValue, align: u64) -> void {
+        if (!ptr.is_valid()) { return; }
+        const released: LValue = this.builder.build_pointer_cast(
             ptr, LType::pointer_to(LType::i8()), "delcast");
-        const free_ty: LType = LType { raw: llvm::LLVMGlobalGetValueType(free_fn.raw) };
-        if (!free_ty.is_valid()) {
-            this.diag.emit_error_at_span(ErrorCode::E0602_INVALID_LLVM_TYPE,
-                "codegen: `delete` expression: failed to retrieve free function type",
-                span);
-            return;
+        const align_val: LValue = LType::const_int(LType::i64(), align, false);
+        mut arguments: [Pair<LValue, TypeRef>] = [];
+        arguments.push(Pair::<LValue, TypeRef>::new(released, TypeRef::invalid()));
+        mut releaser: LValue = this.lang_function(LangItem::Dealloc);
+        if (!releaser.is_valid()) {
+            releaser = this.intrinsics.get_or_decl_cryo_dealloc();
+            arguments.push(Pair::<LValue, TypeRef>::new(LType::const_int(LType::i64(), 0, false), TypeRef::invalid()));
         }
-        mut free_args: [Pair<LValue, TypeRef>] = [];
-        free_args.push(Pair::<LValue, TypeRef>::new(void_ptr, TypeRef::invalid()));
-        if (free_via_shim) {
-            const align_val: LValue = LType::const_int(LType::i64(), align, false);
-            free_args.push(Pair::<LValue, TypeRef>::new(align_val, TypeRef::invalid()));
-        }
-        this.codegen_call(free_fn, free_ty, free_args, "");
+        arguments.push(Pair::<LValue, TypeRef>::new(align_val, TypeRef::invalid()));
+        const releaser_type: LType = LType { raw: llvm::LLVMGlobalGetValueType(releaser.raw) };
+        this.codegen_call(releaser, releaser_type, arguments, "");
     }
 
 
@@ -2528,7 +2455,7 @@ type struct ExprOps {
         // Box the enum through the shared allocation funnel, exactly like
         // `new T()` in new_delete_emitter, so a boxed `new T::V` shares the
         // per-target arena routing.
-        const raw_ptr: LValue = this.emit_raw_alloc(LValue::null(), size_val, 16, "newenum", span, "new T::V");
+        const raw_ptr: LValue = this.emit_raw_alloc(LValue::null(), size_val, 16, "newenum");
         if (!raw_ptr.is_valid()) { return LValue::null(); }
 
         const enum_llvm: LType = this.type_mapper.map_type(enum_ref);
