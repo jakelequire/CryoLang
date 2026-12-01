@@ -628,6 +628,22 @@ Open: which of today's passes (drop insertion, async lowering, the move
 checker, monomorphization) move to which level, and in what order the
 move happens.
 
+## The compiler library in layers (after v1.0)
+
+A program that builds syntax-tree nodes through the compiler library links
+nearly the whole compiler, code generation and LLVM included, so a library
+test of the syntax tree cannot run without LLVM's library at hand.  The
+syntax tree, the type data and the name indexes are reached through module
+files that also list the passes, and the compilation context imports code
+generation.  Moving only the name tables to a package of their own was
+built and measured, and was not enough: the build still reached code
+generation.
+
+The direction: the syntax tree, the type data and the indexes form a layer
+below the passes, which imports nothing above it; the compilation context
+that ties the passes to code generation sits above that layer.  Then a test
+of the syntax tree links that layer alone.
+
 ## Compile-time execution
 
 Code runs at compile time by interpreting MIR, so it needs the pipeline
