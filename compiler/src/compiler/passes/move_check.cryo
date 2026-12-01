@@ -1,22 +1,25 @@
 ///! Move Check Pass.
 ///!
-///! Walks function bodies after sema and rejects a non-Copy local that
-///! is used after a `let`-RHS or call-arg move. Diagnostics are
-///! `fatal_on_failure`, so the pipeline aborts before codegen and an
-///! unsound binary is never emitted.
+///! Walks function bodies after sema and rejects a non-Copy local that is
+///! used after a move, and a local of any type that is read before it holds
+///! a value on every path. Diagnostics are `fatal_on_failure`, so the
+///! pipeline aborts before codegen and an unsound binary is never emitted.
 ///!
-///! Scope: bare-identifier moves at let initializers and at function-call
-///! arguments. `if`/`else` and `match` branches ARE merged at their join
-///! (`merge_branches`): a binding moved on any branch that can fall through
-///! to the join is possibly-moved afterwards and - because Cryo has no
-///! partial-move tracking - is conservatively treated as Moved, so a reuse
-///! past the join is reported. Branches that diverge (`return`/`break`/
-///! `continue`, or all sub-branches diverge) never reach the join, so their
-///! moves are dropped - that is what keeps the `if (c) { consume(x); return; }
-///! use(x);` guard pattern false-positive-free.
-///! Every diagnostic is an unambiguous (or, across a branch join, a possible)
-///! double-free; within-iteration, across-branch, and loop-carried
-///! use-after-move are all hard errors.
+///! The moved-set is one flow fact for both questions: a binding declared
+///! without a value enters it at its declaration, as a moved one does, and
+///! leaves it when it is assigned. `if`/`else` and `match` branches are
+///! merged at their join (`merge_branches`): a binding moved on any branch
+///! that can fall through to the join is possibly moved afterwards and is
+///! treated as moved, so a reuse past the join is reported. Branches that
+///! diverge (`return`/`break`/`continue`, or all sub-branches diverge) never
+///! reach the join, so their moves are dropped - that is what keeps the
+///! `if (c) { consume(x); return; } use(x);` guard pattern accepted.
+///! A field moved out of a local is tracked on its own (the partial-move
+///! set) where the move is unconditional, and refused where it is not.
+///!
+///! A second flow fact, joined at the same places, records which of the
+///! function's own bindings each reference local may point into
+///! (`ReferenceRoots`); a `return` of a reference into one is refused (E0455).
 
 namespace compiler::passes::move_check;
 
@@ -135,6 +138,98 @@ type struct LoopExitMove {
 }
 
 
+/// A binding of the function being walked that a reference may point into,
+/// and where that reference was made.  The binding is released when the
+/// function returns: a local, a by-value parameter, a by-value receiver, or
+/// a pattern binding over one of them.
+type struct FrameRoot {
+    owner: u64;
+    name:  SymbolStr;
+    site:  SourceSpan;
+}
+
+/// The frame roots each reference local may point into, as parallel arrays:
+/// the local's key and one root.  A flow fact beside the moved-set, with the
+/// same meet: an assignment replaces a local's roots, and where paths join a
+/// local may point into the roots it has on any of them.
+type struct ReferenceRoots {
+    references: [u64];
+    roots:      [FrameRoot];
+
+    static empty() -> ReferenceRoots {
+        return ReferenceRoots { references: [], roots: [] };
+    }
+
+    /// An element-wise copy, for a branch or a loop to start from.
+    copy(&this) -> ReferenceRoots {
+        mut out: ReferenceRoots = ReferenceRoots::empty();
+        out.append(this, 0);
+        return out;
+    }
+
+    length(&this) -> i64 {
+        return this.references.length();
+    }
+
+    /// `reference` now points into exactly `roots`.
+    assign(mut &this, reference: u64, roots: &[FrameRoot]) -> void {
+        mut kept_references: [u64]       = [];
+        mut kept_roots:      [FrameRoot] = [];
+        for (mut i: i64 = 0; i < this.references.length(); i++) {
+            if (this.references[i] == reference) { continue; }
+            kept_references.push(this.references[i]);
+            kept_roots.push(this.roots[i]);
+        }
+        for (mut i: i64 = 0; i < roots.length(); i++) {
+            kept_references.push(reference);
+            kept_roots.push(roots[i]);
+        }
+        this.references = kept_references;
+        this.roots      = kept_roots;
+    }
+
+    /// Add every entry of `other` from position `from` on that this does
+    /// not hold: the join of the paths each describes.
+    join(mut &this, other: &ReferenceRoots, from: i64) -> void {
+        for (mut i: i64 = from; i < other.references.length(); i++) {
+            if (!this.holds(other.references[i], other.roots[i].owner)) {
+                this.references.push(other.references[i]);
+                this.roots.push(other.roots[i]);
+            }
+        }
+    }
+
+    /// Add every entry of `other` from position `from` on, held or not.
+    append(mut &this, other: &ReferenceRoots, from: i64) -> void {
+        for (mut i: i64 = from; i < other.references.length(); i++) {
+            this.references.push(other.references[i]);
+            this.roots.push(other.roots[i]);
+        }
+    }
+
+    truncate(mut &this, length: i64) -> void {
+        while (this.references.length() > length) {
+            this.references.pop();
+            this.roots.pop();
+        }
+    }
+
+    holds(&this, reference: u64, owner: u64) -> boolean {
+        for (mut i: i64 = 0; i < this.references.length(); i++) {
+            if (this.references[i] == reference && this.roots[i].owner == owner) { return true; }
+        }
+        return false;
+    }
+
+    /// Add the roots `reference` may point into to `out`.
+    collect(&this, reference: u64, out: mut &[FrameRoot]) -> void {
+        for (mut i: i64 = 0; i < this.references.length(); i++) {
+            if (this.references[i] == reference) { out.push(this.roots[i]); }
+        }
+    }
+}
+
+
 type struct MoveChecker {
     ctx:      mut CompilationContext*;
     arena:    mut TypeArena*;
@@ -238,11 +333,13 @@ type struct MoveChecker {
     /// identity, `pm_field[i]` the moved field's name id - a field IS named by
     /// its leaf within the owner in hand, which is why only the owner half
     /// moves to an identity.  A move is recorded
-    /// (and ALLOWED) only when the owner is a straight-line (`branch_depth ==
-    /// 0`) bare local of a struct with no user `Drop`, so
+    /// (and ALLOWED) only when the owner is a bare local of a struct with no
+    /// user `Drop`, moved at the branch depth it was declared at, so
     /// drop_insertion can skip exactly these fields at the owner's scope exit
-    /// - no drop flags needed because an unconditional move is definitely gone
-    /// at every scope exit.  Everything else stays a hard E0453.  Mirrors
+    /// - no drop flags needed because the move is made on every path from the
+    /// declaration and is gone at every scope exit after it.  Everything else
+    /// stays a hard E0453.  An entry outlives its owner's scope, and is
+    /// cleared when the declaration is walked again.  Mirrors
     /// drop_insertion's `pm_binding`/`pm_field`; the two passes MUST classify
     /// the identical set (a divergence is a double-free or a leak).  Reset in
     /// `enter_function`.  `pm_site[i]` is where the field was moved out,
@@ -266,24 +363,6 @@ type struct MoveChecker {
     assigned_member_keys: [u64];
     assigned_members:     [u64];
 
-    /// Depth of enclosing `unsafe` blocks.
-    ///
-    /// `unsafe` does NOT turn the pass off - a use-after-move is a
-    /// use-after-move wherever it is written, and the two things this pass
-    /// shares with drop_insertion (the move set and the partial-move set) have
-    /// to stay in agreement inside an `unsafe` block as much as outside one.
-    /// What it marks is narrower: the programmer taking responsibility for
-    /// ownership the compiler cannot follow, which in a language without
-    /// lifetimes means exactly the ownership reached through a raw pointer.
-    /// Only `check_deref_move_out` consults it.
-    ///
-    /// Before this existed the pass had no `UnsafeBlockStatement` case at all,
-    /// so it never descended and `unsafe` silently disabled move checking
-    /// wholesale - while drop_insertion, which does walk the block, went on
-    /// suppressing drops for moves this pass never saw.  That divergence is
-    /// the leak-or-double-free both passes' comments warn about.
-    unsafe_depth: i64;
-
     /// Set while walking an argument whose parameter sema could NOT resolve.
     ///
     /// The move set and the raw-pointer rejection want OPPOSITE defaults for
@@ -306,12 +385,19 @@ type struct MoveChecker {
     arg_binding_unknown: boolean;
 
     /// Depth of enclosing conditional / loop bodies.  A partial field move is
-    /// tracked only at `branch_depth == 0`; inside any `if`/`match`/
-    /// loop body it stays a hard E0453, because drop-skip without per-field
-    /// drop flags is sound only for an *unconditional* move.  Incremented
-    /// around `merge_branches` / `walk_loop_body`;
+    /// tracked only at the depth its owner was declared at: an `if`/`match`/
+    /// loop body entered after the declaration makes it a hard E0453, because
+    /// drop-skip without per-field drop flags is sound only for a move made
+    /// on every path from the declaration to the owner's scope end.
+    /// Incremented around `merge_branches` / `walk_loop_body`;
     /// mirrored in drop_insertion.
     branch_depth: i64;
+
+    /// The `branch_depth` each binding of the function being walked was
+    /// declared at.  A loop body's local is declared and released within one
+    /// iteration, so a field moved out of it at its own depth is moved on
+    /// every pass that reaches its scope end.
+    declaration_depths: HashMap<SymbolKey, i64, GlobalAllocator, FnvHasher>;
 
     /// True while a loop's repeated expressions - its condition and a `for`'s
     /// update - are walked again at the back edge.  A value or field moved
@@ -366,6 +452,19 @@ type struct MoveChecker {
     closure_move_sites:    [SourceSpan];
     closure_move_closures: [SourceSpan];
 
+    /// The frame roots each reference local of the function being walked may
+    /// point into here; a `return` of a reference rooted in one is refused
+    /// (E0455).
+    reference_roots: ReferenceRoots;
+    /// The reference roots the `break`s and `continue`s of the loops being
+    /// walked left with, the innermost loop's last.
+    loop_exit_roots: ReferenceRoots;
+    /// The pattern bindings of this function that are the caller's storage
+    /// (`aliases_caller`), and its parameters: a reference to the first is
+    /// the caller's, and the second say so in the refusal's help.
+    caller_alias_keys: [u64];
+    parameter_keys:    [u64];
+
     fired: i64;
     /// Count of fatal (loop-carried) use-after-move errors.  Non-zero
     /// fails the pass, which (MoveCheck being fatal_on_failure) aborts
@@ -403,9 +502,9 @@ type struct MoveChecker {
             assigned_member_keys: [],
             assigned_members:     [],
             branch_depth:       0,
+            declaration_depths: HashMap::<SymbolKey, i64, GlobalAllocator, FnvHasher>::new(),
             loop_repeat:        false,
             repeat_declarations_start: 0,
-            unsafe_depth:        0,
             arg_binding_unknown: false,
             drop_receiver:       SymbolID::invalid(),
             capture_alias_keys:    [],
@@ -419,6 +518,10 @@ type struct MoveChecker {
             statement_serial:      0,
             closure_move_sites:    [],
             closure_move_closures: [],
+            reference_roots:       ReferenceRoots::empty(),
+            loop_exit_roots:       ReferenceRoots::empty(),
+            caller_alias_keys:     [],
+            parameter_keys:        [],
             fired: 0,
             fatal: 0,
         };
@@ -456,9 +559,9 @@ type struct MoveChecker {
         this.assigned_member_keys = [];
         this.assigned_members     = [];
         this.branch_depth       = 0;
+        this.declaration_depths = HashMap::<SymbolKey, i64, GlobalAllocator, FnvHasher>::new();
         this.loop_repeat        = false;
         this.repeat_declarations_start = 0;
-        this.unsafe_depth       = 0;
         this.arg_binding_unknown = false;
         this.drop_receiver       = SymbolID::invalid();
         this.capture_alias_keys    = [];
@@ -471,15 +574,43 @@ type struct MoveChecker {
         this.open_statements       = [];
         this.closure_move_sites    = [];
         this.closure_move_closures = [];
+        this.reference_roots       = ReferenceRoots::empty();
+        this.loop_exit_roots       = ReferenceRoots::empty();
+        this.caller_alias_keys     = [];
+        this.parameter_keys        = [];
         const drop_trait: DefId = this.registry.wellknown(LangItem::Drop);
         const is_destructor: boolean = drop_trait.is_valid() && func.origin_trait.equals(drop_trait);
-        for (mut i: i64 = 0; i < func.parameters.length(); i++) {
-            const param_decl: DeclarationNode* = func.parameters[i];
+        this.register_parameters(&func.parameters, is_destructor);
+    }
+
+    /// Register a function's parameters; a destructor's receiver is
+    /// `drop_receiver`.
+    register_parameters(mut &this, parameters: &[DeclarationNode*], is_destructor: boolean) -> void {
+        for (mut i: i64 = 0; i < parameters.length(); i++) {
+            const param_decl: DeclarationNode* = parameters[i];
             const param: VarDecl* = DeclarationNode::var_of(param_decl);
             if (param == null) { continue; }
             this.register_binding(param.sym_id, param.resolved_type, param.name, param_decl.span);
+            this.parameter_keys.push(param.sym_id.key());
             if (is_destructor && param.is_receiver()) { this.drop_receiver = param.sym_id; }
         }
+    }
+
+    /// Walk the body of `lam`, a closure that captures nothing.  It is
+    /// compiled as a function of its own and no synthesised method stands
+    /// for it, so it is walked as one, by a checker of its own, under the
+    /// bounds in scope here.  Walked once: a loop's silent discovery walk
+    /// leaves it to the walk that reports.
+    walk_closure_body(mut &this, lam: LambdaExpr*) -> void {
+        if (lam.body == null || this.suppress_emit) { return; }
+        mut nested: MoveChecker = MoveChecker::new(this.ctx);
+        for (mut i: i64 = 0; i < this.copy_params.length(); i++) {
+            nested.copy_params.push(this.copy_params[i]);
+        }
+        nested.register_parameters(&lam.parameters, false);
+        nested.walk_stmt(lam.body);
+        this.fired += nested.fired;
+        this.fatal += nested.fatal;
     }
 
 
@@ -487,6 +618,15 @@ type struct MoveChecker {
                      span: SourceSpan) -> void {
         if (!this.require_identity(sym, name, span)) { return; }
         this.types.insert(sym.table_key(), ty);
+        this.declaration_depths.insert(sym.table_key(), this.branch_depth);
+        // A declaration walked again (a loop body's second walk) makes a
+        // whole value: no field of it is moved out yet.
+        for (mut i: i64 = this.pm_binding.length() - 1; i >= 0; i--) {
+            if (this.pm_binding[i] != sym.key()) { continue; }
+            this.pm_binding.remove(i);
+            this.pm_field.remove(i);
+            this.pm_site.remove(i);
+        }
         // A binding holding a borrowing closure keeps it able to run while
         // the binding is in scope.
         this.arena.frame_borrowing_closures(ty, &this.holder_closures);
@@ -535,6 +675,7 @@ type struct MoveChecker {
                     if (this.require_identity(b.binding_sym, b.name, pat.span)) {
                         this.pat_binding_keys.push(b.binding_sym.key());
                         this.register_binding(b.binding_sym, b.binding_type, b.name, pat.span);
+                        if (b.aliases_caller) { this.caller_alias_keys.push(b.binding_sym.key()); }
                     }
                 }
                 PatternKind::Enum(e) => { this.register_enum_pat_bindings(e); }
@@ -554,6 +695,7 @@ type struct MoveChecker {
                     // the subject: giving it away twice releases it twice,
                     // exactly as for a declared local.
                     this.register_binding(pb.sym_id, pb.resolved_type, pb.name, pb.span);
+                    if (pb.aliases_caller) { this.caller_alias_keys.push(pb.sym_id.key()); }
                 }
                 continue;
             }
@@ -660,10 +802,8 @@ type struct MoveChecker {
     /// type (e.g. builtin `string`, a primitive-only struct) is safe to
     /// reuse after a by-value move: there is no drop to run twice.
     type_needs_drop(&this, ty: TypeRef) -> boolean {
-        if (!ty.is_valid())   { return false; }
-        if (this.is_copy(ty)) { return false; }
-        return OwnershipQuery::needs_drop(this.arena, this.registry,
-                                          this.intern, ty);
+        if (!ty.is_valid()) { return false; }
+        return OwnershipQuery::owns_given(this.arena, this.registry, this.intern, ty, &this.copy_params);
     }
 
     is_polled(&this, sym: SymbolID) -> boolean {
@@ -955,8 +1095,9 @@ type struct MoveChecker {
     /// value is walked.
     merge_branches(mut &this, bodies: [Stmt*], arms: [ExpressionNode*],
                    result: BranchResult) -> void {
-        // Inside a conditional: a field-move-out here is NOT an unconditional
-        // partial move, so partial_move_allowed rejects it (stays E0453).
+        // Inside a conditional: a field moved out here of a value declared
+        // before it is NOT an unconditional partial move, so
+        // partial_move_allowed rejects it (stays E0453).
         this.branch_depth += 1;
         // Full pre-branch snapshot (element-wise copy). A length checkpoint
         // alone is unsound here: an in-branch assignment (`x = ...`) calls
@@ -975,6 +1116,11 @@ type struct MoveChecker {
             pre_real.push(this.moved_real[i]);
         }
         const pre_len: i64 = pre_keys.length();
+        // The reference roots join as the moves do: each branch starts from
+        // the pre-branch roots, and after the join a reference may point
+        // into what it does on any path that falls through.
+        const pre_roots: ReferenceRoots = this.reference_roots.copy();
+        mut joined_roots: ReferenceRoots = ReferenceRoots::empty();
 
         // Branches are separate scopes. A binding DECLARED inside a branch
         // (e.g. `Ok(handle) => { mut f = handle; ... }`) is dead at the join,
@@ -1022,6 +1168,7 @@ type struct MoveChecker {
                         u_real.push(real);
                     }
                 }
+                joined_roots.join(&pre_roots, 0);
                 continue;
             }
             const branch_cap_start: i64 = this.captured_decl_keys.length();
@@ -1057,10 +1204,12 @@ type struct MoveChecker {
                         u_real.push(real);
                     }
                 }
+                joined_roots.join(&this.reference_roots, 0);
             }
             // Restore the FULL pre-branch state for the next branch (a plain
             // truncate cannot undo an in-branch revival).
             this.restore_full(pre_keys, pre_spans, pre_real);
+            this.reference_roots = pre_roots.copy();
             // Outside a loop-discovery walk, the captured branch-locals are
             // only needed for the exclusion above - drop them so the stack
             // doesn't grow. Inside one (prev_capture true), leave them: they
@@ -1074,6 +1223,7 @@ type struct MoveChecker {
         for (mut i: i64 = 0; i < u_keys.length(); i++) {
             this.mark_moved_key(u_keys[i], u_spans[i], u_real[i]);
         }
+        this.reference_roots = joined_roots;
         this.branch_depth -= 1;
     }
 
@@ -1150,6 +1300,20 @@ type struct MoveChecker {
         this.fatal += 1;
     }
 
+    /// `diag` with the bound a generic body needs when `ty` is a type
+    /// parameter no bound in scope makes `Copy`: the body is checked over
+    /// its own parameters, so a value of one is moved wherever it is used,
+    /// whatever the calls instantiate it at.  Shown, not applied: the bound
+    /// narrows what every caller may pass.
+    with_copy_bound_help(&this, diag: Diagnostic, ty: TypeRef) -> Diagnostic {
+        const t: Type* = this.arena.lookup(ty);
+        if (t == null || t.kind != TypeKind::GenericParam) { return diag; }
+        const shown: string = this.arena.resolve_display_name_short(ty);
+        return diag.help_with_example(fmt::format(
+            "`%s` is a type parameter that no bound in scope makes `Copy`, so its values are moved whatever the body is instantiated at; if it is meant only for `Copy` types, bound it in the `where` clause",
+            shown), fmt::format("where %s: Copy", shown));
+    }
+
     /// `diag`, a refused use of a value of type `ty` that was first moved
     /// at `moved_at`, with the way to keep the value: a type implementing
     /// `Clone` is offered `.clone()` where the value is first moved, which
@@ -1159,8 +1323,9 @@ type struct MoveChecker {
     /// moved, or null when the move is of a named variable: one that binds
     /// looser than a postfix call (`*r`) is bracketed before `.clone()`, or
     /// the fix would clone the wrong thing.
-    with_clone_hint(&this, diag: Diagnostic, ty: TypeRef, moved_at: SourceSpan,
+    with_clone_hint(&this, refused: Diagnostic, ty: TypeRef, moved_at: SourceSpan,
                     moved: ExpressionNode*) -> Diagnostic {
+        const diag: Diagnostic = this.with_copy_bound_help(refused, ty);
         const clone_trait: DefId = this.ctx.generic_registry.wellknown(LangItem::Clone);
         if (!clone_trait.is_valid() || !ty.is_valid() || !moved_at.has_location()) { return diag; }
         const shown: string = this.arena.resolve_display_name_short(ty);
@@ -1352,12 +1517,25 @@ type struct MoveChecker {
     walk_function(mut &this, func_decl: DeclarationNode*) -> void {
         const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
         if (func == null || func.body == null) { return; }
-        if (func.is_generic()) { return; }
-        if (Log::enabled(LogArea::Drop, LogLevel::Trace)) {
+        // An implementation's copy of a trait's default method is the
+        // trait's body: checked once in the trait, over the trait's
+        // parameters.  While the copy is still generic its nodes hold the
+        // answers of whichever instance was made last, not its own; each
+        // instance is checked where it is made.
+        if (func.is_synth_default && func.is_generic()) { return; }        if (Log::enabled(LogArea::Drop, LogLevel::Trace)) {
             Log::trace(LogArea::Drop, f"move checking function '{this.intern.resolve(func.name)}'");
         }
+        // A generic function's body is checked once, over its own type
+        // parameters, as a template's methods are: a parameter its bounds do
+        // not make `Copy` owns at some instance, so the verdict does not
+        // wait for a call that instantiates it at an owning type.  What the
+        // walk's questions build over the parameters is built without
+        // demanding it (see `walk_methods`).
+        const was: boolean = this.arena.symbolic_no_demand_active;
+        if (func.is_generic()) { this.arena.set_symbolic_no_demand(true); }
         this.enter_function(func_decl);
         this.walk_stmt(func.body);
+        this.arena.set_symbolic_no_demand(was);
     }
 
     /// Walk `stmt` as an open statement (`open_statements`); a block drops
@@ -1397,15 +1575,14 @@ type struct MoveChecker {
                 }
             }
             StmtKind::UnsafeBlock(u) => {
-                // Walked like any other block, with `unsafe_depth` raised so
-                // the raw-pointer rules stand down inside it.  Everything else
-                // this pass checks stays in force.
-                this.unsafe_depth += 1;
+                // Walked like any other block: `unsafe` allows the unchecked
+                // operations and relaxes nothing this pass checks.  A take
+                // through a pointer is written `pointer::read`.
                 this.walk_stmt(u.block);
-                this.unsafe_depth -= 1;
             }
             StmtKind::Return(r) => {
                 if (r.expression != null) {
+                    this.refuse_returned_frame_reference(r.expression);
                     this.walk_expr_move(r.expression, true);
                 }
             }
@@ -1512,6 +1689,7 @@ type struct MoveChecker {
     /// (`is_break`) or the `continue`.
     record_loop_exit(mut &this, is_break: boolean) -> void {
         if (this.loop_walks.length() == 0) { return; }
+        this.loop_exit_roots.append(&this.reference_roots, 0);
         const walk: LoopWalk = this.loop_walks[this.loop_walks.length() - 1];
         // A `continue` reaches the back edge, where only the body's own
         // moves matter; a `break` leaves the loop, after which everything
@@ -1559,8 +1737,9 @@ type struct MoveChecker {
                    condition: ExpressionNode*, exits: LoopExits) -> void {
         if (body == null) { return; }
         const loops_back: boolean = !this.leaves_loop(body);
-        // A loop body is conditional (0+ iterations): a field-move-out inside
-        // it is not an unconditional partial move, so it stays E0453.
+        // A loop body is conditional (0+ iterations): a field moved out
+        // inside it of a value declared before the loop is not an
+        // unconditional partial move, so it stays E0453.
         this.branch_depth += 1;
         // All bookkeeping uses persistent parallel-array stacks with
         // length checkpoints (like `moved_keys`), so nested loops just
@@ -1580,6 +1759,12 @@ type struct MoveChecker {
             pre_spans.push(this.moved_spans[i]);
             pre_real.push(this.moved_real[i]);
         }
+        // A reference assigned in the body points there on the next
+        // iteration, after a `break` or a `continue`, and after the loop: the
+        // real walk starts from what the discovery walk reached, and the
+        // loop ends with that joined with every exit's.
+        const pre_roots: ReferenceRoots = this.reference_roots.copy();
+        const exit_roots_start: i64 = this.loop_exit_roots.length();
         const walk: LoopWalk = LoopWalk {
             moves_start:        snap,
             declarations_start: cap_snap,
@@ -1623,6 +1808,11 @@ type struct MoveChecker {
         }
         this.truncate_loop_exits(walk);
         this.restore_full(pre_keys, pre_spans, pre_real);
+        mut seed_roots: ReferenceRoots = pre_roots.copy();
+        seed_roots.join(&this.reference_roots, 0);
+        seed_roots.join(&this.loop_exit_roots, exit_roots_start);
+        this.loop_exit_roots.truncate(exit_roots_start);
+        this.reference_roots = seed_roots.copy();
 
         // real walk: carried bindings are moved-on-entry, so the
         // re-move at the top of the body reports use-after-move.
@@ -1658,6 +1848,9 @@ type struct MoveChecker {
             const exit: LoopExitMove = this.break_moves[i];
             this.mark_moved_key(exit.key, exit.span, true);
         }
+        this.reference_roots.join(&seed_roots, 0);
+        this.reference_roots.join(&this.loop_exit_roots, exit_roots_start);
+        this.loop_exit_roots.truncate(exit_roots_start);
         this.truncate_loop_exits(walk);
         this.truncate_captured(cap_snap);
         this.loop_walks.pop();
@@ -1711,9 +1904,14 @@ type struct MoveChecker {
         }
         if (!vd.is_global) {
             this.register_binding(vd.sym_id, vd.resolved_type, vd.name, d.span);
+            if (vd.initializer != null && !vd.is_capture_alias && this.is_reference(vd.resolved_type)) {
+                this.reference_roots.assign(vd.sym_id.key(), &this.roots_of(vd.initializer));
+            }
         }
+        // A value made of no members - an empty array, a struct with no
+        // fields - is whole with nothing written to it.
         if (vd.initializer == null && !vd.is_global && vd.sym_id.is_valid()
-            && !this.is_copy(vd.resolved_type)) {
+            && this.member_count_of(vd.resolved_type) != 0) {
             this.mark_moved(vd.sym_id, d.span, false);
             this.uninitialised_keys.push(vd.sym_id.key());
             this.uninitialised_spans.push(d.span);
@@ -1858,6 +2056,140 @@ type struct MoveChecker {
     /// Where `sym` was declared without a value, when the moved-set still
     /// holds that declaration's own entry for it - it has not been given a
     /// value on every path to here.  None otherwise.
+    is_reference(&this, ty: TypeRef) -> boolean {
+        if (!ty.is_valid()) { return false; }
+        const t: Type* = this.arena.lookup(ty);
+        return t != null && t.kind == TypeKind::Reference;
+    }
+
+    /// The frame roots the reference `e` evaluates to may point into.
+    roots_of(&this, e: ExpressionNode*) -> [FrameRoot] {
+        mut out: [FrameRoot] = [];
+        this.collect_value_roots(e, &out);
+        return out;
+    }
+
+    /// Add to `out` the frame roots of the reference `e` is: a reference
+    /// local's, those of the place a `&` borrows, and those of every branch
+    /// a branching expression may yield.  A reference a call returns is not
+    /// followed into its arguments.
+    collect_value_roots(&this, e: ExpressionNode*, out: mut &[FrameRoot]) -> void {
+        if (e == null) { return; }
+        match (e.kind) {
+            ExprKind::Identifier(id) => {
+                this.reference_roots.collect(id.res.local_sym().key(), out);
+            }
+            ExprKind::Unary(u) => {
+                if (u.desugared_call == null && u.operand != null && u.op.kind == TokenType::Amp) {
+                    this.collect_place_roots(u.operand, e.span, out);
+                }
+            }
+            // A cast to a number keeps no reference, to a pointer or a
+            // reference the one it converts.
+            ExprKind::Cast(cv) => {
+                if (this.is_ptr_or_ref(e.resolved_type)) { this.collect_value_roots(cv.expression, out); }
+            }
+            ExprKind::ObjectConversion(oc) => { this.collect_value_roots(oc.operand, out); }
+            ExprKind::If(ie) => {
+                this.collect_value_roots(ie.then_expr, out);
+                this.collect_value_roots(ie.else_expr, out);
+            }
+            ExprKind::Ternary(t) => {
+                this.collect_value_roots(t.true_expr, out);
+                this.collect_value_roots(t.false_expr, out);
+            }
+            ExprKind::Match(m) => {
+                for (mut i: i64 = 0; i < m.arms.length(); i++) {
+                    const arm: MatchArmNode* = m.arms[i];
+                    if (arm == null || arm.body == null) { continue; }
+                    this.collect_value_roots(arm.body.tail_expression(), out);
+                }
+            }
+            _ => { }
+        }
+    }
+
+    /// Add to `out` the frame roots of the place `place`, borrowed at
+    /// `site`.  A binding of this function is one, unless it holds a
+    /// reference, which a borrow of reborrows, or is the caller's storage
+    /// (a pattern binding over it, a closure's capture).  A field or element
+    /// is its value's, and what a reference points at is the reference's;
+    /// what a raw pointer points at is no binding's this pass can see.
+    collect_place_roots(&this, place: ExpressionNode*, site: SourceSpan, out: mut &[FrameRoot]) -> void {
+        if (place == null) { return; }
+        match (place.kind) {
+            ExprKind::Identifier(id) => {
+                const sym: SymbolID = id.res.local_sym();
+                const ty: TypeRef = this.lookup_type(sym);
+                if (!ty.is_valid()) { return; }
+                if (this.is_reference(ty)) {
+                    this.reference_roots.collect(sym.key(), out);
+                    return;
+                }
+                if (this.is_caller_alias(sym.key()) || this.is_capture_alias(sym.key())) { return; }
+                out.push(FrameRoot { owner: sym.key(), name: id.name, site: site });
+            }
+            ExprKind::MemberAccess(ma) => { this.collect_roots_below(ma.object, site, out); }
+            ExprKind::ArrayAccess(aa)  => { this.collect_roots_below(aa.array, site, out); }
+            ExprKind::Unary(u) => {
+                if (u.desugared_call == null && u.op.kind == TokenType::Star && this.is_reference(u.operand.resolved_type)) {
+                    this.collect_value_roots(u.operand, out);
+                }
+            }
+            _ => { }
+        }
+    }
+
+    /// The roots of a place inside `object`: `object`'s own when it is a
+    /// value, those of the reference when it is one.
+    collect_roots_below(&this, object: ExpressionNode*, site: SourceSpan, out: mut &[FrameRoot]) -> void {
+        if (object == null) { return; }
+        if (this.is_reference(object.resolved_type)) {
+            this.collect_value_roots(object, out);
+            return;
+        }
+        if (this.is_ptr_or_ref(object.resolved_type)) { return; }
+        this.collect_place_roots(object, site, out);
+    }
+
+    is_caller_alias(&this, key: u64) -> boolean {
+        for (mut i: i64 = 0; i < this.caller_alias_keys.length(); i++) {
+            if (this.caller_alias_keys[i] == key) { return true; }
+        }
+        return false;
+    }
+
+    is_parameter(&this, key: u64) -> boolean {
+        for (mut i: i64 = 0; i < this.parameter_keys.length(); i++) {
+            if (this.parameter_keys[i] == key) { return true; }
+        }
+        return false;
+    }
+
+    /// E0455: `returned` evaluates to a reference into a binding this
+    /// function owns, which is released when it returns.
+    refuse_returned_frame_reference(mut &this, returned: ExpressionNode*) -> void {
+        if (this.suppress_emit) { return; }
+        const roots: [FrameRoot] = this.roots_of(returned);
+        if (roots.length() == 0) { return; }
+        const root: FrameRoot = roots[0];
+        const name: string = this.intern.resolve(root.name);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0455_DANGLING_POINTER,
+            fmt::format("cannot return a reference to `%s`, which is released when this function returns", name));
+        diag = diag.at_with_label(returned.span, fmt::format("`%s` is owned by this function", name));
+        if (root.site.start_line != returned.span.start_line || root.site.start_col != returned.span.start_col) {
+            diag = diag.also_at(root.site, "the reference is made here");
+        }
+        if (this.is_parameter(root.owner)) {
+            diag = diag.help(fmt::format("return the value itself, or take `%s` by reference, so that the caller owns what is returned", name));
+        } else {
+            diag = diag.help("return the value itself, or a reference into storage the caller owns");
+        }
+        this.ctx.emit_diagnostic(diag);
+        this.fired += 1;
+        this.fatal += 1;
+    }
+
     uninitialised_at(&this, sym: SymbolID) -> SourceSpan {
         if (!sym.is_valid() || !this.is_moved(sym)) { return SourceSpan::none(); }
         const moved_span: SourceSpan = this.moved_at_span(sym);
@@ -1872,23 +2204,33 @@ type struct MoveChecker {
 
     /// E0219: `name`, declared without a value at `declared`, is used at
     /// `span` - borrowed by a reference when `by_reference` - on a path that
-    /// has not given it one.
+    /// has not given it one.  For a local of a `Copy` type it is W0018, the
+    /// same rule as a warning: such a local owns nothing a read could release
+    /// twice, and the buffers existing code fills slot by slot read as
+    /// unset to an analysis that cannot follow a run-time index.
     emit_uninitialised_use(mut &this, name: SymbolStr, span: SourceSpan,
-                           declared: SourceSpan, by_reference: boolean) -> void {
+                           declared: SourceSpan, by_reference: boolean, copy: boolean) -> void {
         const spelled: string = this.intern.resolve(name);
         const what: string = if (by_reference) { "reference to" } else { "use of" };
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0219_UNINITIALIZED_VAR,
-            fmt::format("%s `%s`, which is not initialised on every path here", what, spelled));
+        const headline: String =
+            fmt::format("%s `%s`, which is not initialised on every path here", what, spelled);
+        mut diag: Diagnostic = if (copy) {
+            Diagnostic::warning(ErrorCode::W0018_UNINITIALIZED_VAR, headline)
+        } else {
+            Diagnostic::error(ErrorCode::E0219_UNINITIALIZED_VAR, headline)
+        };
         diag = diag.at_with_label(span, if (by_reference) { "borrowed here" } else { "used here" });
         diag = diag.also_at(declared, "declared here without a value");
         diag = diag.help(if (by_reference) {
             "a reference always names a value; give the variable one on every path first, or pass a raw pointer (`T*`) to a function that fills it"
+        } else { if (copy) {
+            "give the variable a value on every path before this use; a buffer filled slot by slot is declared with one (`[0; N]`)"
         } else {
             "give the variable a value on every path before this use"
-        });
+        } });
         this.ctx.emit_diagnostic(diag);
         this.fired += 1;
-        this.fatal += 1;
+        if (!copy) { this.fatal += 1; }
     }
 
     /// True when `place` is a member of a binding that has not been given a
@@ -1928,6 +2270,35 @@ type struct MoveChecker {
         if (assigned == this.member_count_of(this.lookup_type(root))) {
             this.unmark_moved(root);
         }
+    }
+
+    /// The place a store writes, walked for what the store reads: the
+    /// run-time indices on the way to it, and any pointer or reference it is
+    /// reached through.  A field or element of a local's own storage
+    /// (`buffer[i] = v`, `p.x = v`) writes into the local and reads nothing
+    /// of it, so a local that holds no value yet is not used by the store.
+    walk_store_place(mut &this, place: ExpressionNode*) -> void {
+        const element: ArrayAccessExpr* = ExpressionNode::array_access_of(place);
+        if (element != null && element.array != null && this.is_fixed_array(element.array.resolved_type)) {
+            this.walk_store_place(element.array);
+            this.walk_expr_read(element.index);
+            return;
+        }
+        const field: MemberAccessExpr* = ExpressionNode::member_access_of(place);
+        if (field != null && field.object != null && this.aggregate_type_of(field.object.resolved_type) != null) {
+            this.walk_store_place(field.object);
+            return;
+        }
+        const id: IdentifierExpr* = ExpressionNode::identifier_of(place);
+        if (id != null && this.uninitialised_at(id.res.local_sym()).has_location()) { return; }
+        this.walk_expr_read(place);
+    }
+
+    /// Whether `ty` is a fixed-size array (`[T; N]`), whose elements are the
+    /// array's own storage.
+    is_fixed_array(&this, ty: TypeRef) -> boolean {
+        const t: Type* = if (ty.is_valid()) { this.arena.lookup(ty) } else { null as Type* };
+        return t != null && t.kind == TypeKind::Array && t.as_array().size >= 0;
     }
 
     /// How many members a value of `ty` is made of for `initialise_member`:
@@ -2126,13 +2497,18 @@ type struct MoveChecker {
     /// (`borrow_closures`).  A capture of a value holding a borrowing closure
     /// carries that closure's borrows into this one.
     ///
-    /// Bodies aren't walked here: sema synthesises a closure struct +
-    /// `__call__` method for capturing lambdas and injects them into the
-    /// program, so MoveCheck visits the body when it walks the
-    /// synthesised method.  Non-capturing lambdas have no outer-state
-    /// effect at the construction site.
+    /// A capturing closure's body is not walked here: sema synthesises a
+    /// closure struct + `__call__` method for it and injects them into the
+    /// program, so MoveCheck visits the body when it walks the synthesised
+    /// method.  A closure that captures nothing has no outer-state effect at
+    /// the construction site, and its body is walked as the function it is
+    /// (`walk_closure_body`).
     read_lambda(mut &this, e: ExpressionNode*, lam: LambdaExpr*) -> void {
         if (lam == null) { return; }
+        if (lam.captured_names.length() == 0) {
+            this.walk_closure_body(lam);
+            return;
+        }
         const closure: TypeRef = e.resolved_type;
         const statement: i64 = if (this.open_statements.length() > 0) {
             this.open_statements[this.open_statements.length() - 1]
@@ -2370,6 +2746,9 @@ type struct MoveChecker {
                 // binding).
                 if (b.right != null) { this.walk_expr_move(b.right, false); }
                 this.unmark_moved(left_id.res.local_sym());
+                if (this.is_reference(this.lookup_type(left_id.res.local_sym()))) {
+                    this.reference_roots.assign(left_id.res.local_sym().key(), &this.roots_of(b.right));
+                }
                 this.refuse_assigned_borrow_of_released_temporary(left_id, b.left.span, b.right, b.left.resolved_type);
                 return;
             }
@@ -2378,7 +2757,7 @@ type struct MoveChecker {
             // A member of a binding declared without a value is written, not
             // read (`initialise_member`).
             const fills_member: boolean = this.fills_unset_member(b.left);
-            if (b.left != null && !fills_member) { this.walk_expr_read(b.left); }
+            if (b.left != null && !fills_member) { this.walk_store_place(b.left); }
             if (b.right != null) { this.walk_expr_move(b.right, false); }
             if (fills_member) { this.initialise_member(b.left); }
             this.reinitialise_moved_field(b.left);
@@ -2416,7 +2795,8 @@ type struct MoveChecker {
                 if (u.borrowed_as_pointer) {
                     this.unmark_moved(sym);
                 } else if (!this.suppress_emit) {
-                    this.emit_uninitialised_use(id.name, u.operand.span, declared, true);
+                    this.emit_uninitialised_use(id.name, u.operand.span, declared, true,
+                        this.is_copy(this.lookup_type(sym)));
                 }
                 return;
             }
@@ -2582,15 +2962,15 @@ type struct MoveChecker {
     /// `this.r = this.r.with_flag();`) gives the owner that field back, so
     /// the owner is whole again and its later uses are not partial-move
     /// uses. Only an unconditional assignment does: one in a branch or a
-    /// loop leaves the field moved on the paths that skip it, so the entry
-    /// stays. Mirrored in drop_insertion, whose scope-exit drop then
-    /// releases the field again.
+    /// loop entered after the owner's declaration leaves the field moved on
+    /// the paths that skip it, so the entry stays. Mirrored in
+    /// drop_insertion, whose scope-exit drop then releases the field again.
     reinitialise_moved_field(mut &this, place: ExpressionNode*) -> void {
-        if (this.branch_depth != 0 || place == null) { return; }
+        if (place == null) { return; }
         const ma: MemberAccessExpr* = ExpressionNode::member_access_of(place);
         if (ma == null) { return; }
         const id: IdentifierExpr* = ExpressionNode::identifier_of(ma.object);
-        if (id == null) { return; }
+        if (id == null || !this.at_declaration_depth(id.res.local_sym())) { return; }
         const moved: i64 = this.pm_position(id.res.local_sym().key(), ma.member.id);
         if (moved < 0) { return; }
         this.pm_binding.remove(moved);
@@ -2644,9 +3024,12 @@ type struct MoveChecker {
     /// Resolve `ty` to the underlying struct Type* whose per-field drop
     /// glue we can enumerate, peeling `InstantiatedType` wrappers.  Returns
     /// null for anything we can't safely drop field-by-field (unions, enums,
-    /// arrays, primitives, unresolved generics).  Mirrors
-    /// drop_insertion::aggregate_type_of so both passes agree on which owners
-    /// admit a partial move.
+    /// arrays, primitives).  Mirrors drop_insertion::aggregate_type_of so
+    /// both passes agree on which owners admit a partial move.  An instance
+    /// written over a generic body's own parameters (`Pair<K, V>` in
+    /// `from_iterator<I>`) has no resolved type, and its template answers:
+    /// it is the same kind of value, with the same fields, at every instance.
+    /// Drop insertion meets only instances that have one.
     aggregate_type_of(&this, ty: TypeRef) -> Type* {
         if (!ty.is_valid() || this.arena == null) { return null as Type*; }
         mut cur: TypeRef = ty;
@@ -2654,8 +3037,7 @@ type struct MoveChecker {
         mut guard: i32 = 0;
         while (t != null && t.kind == TypeKind::InstantiatedType && guard < 16) {
             const inst: InstantiatedType* = t.as_instantiated();
-            if (!inst.has_resolved_type()) { return null as Type*; }
-            cur = inst.resolved_type;
+            cur = if (inst.has_resolved_type()) { inst.resolved_type } else { inst.generic_base };
             t = this.arena.lookup(cur);
             guard = guard + 1;
         }
@@ -2668,14 +3050,25 @@ type struct MoveChecker {
         return null as Type*;
     }
 
-    /// v1 allow-rule for a field-move-out `ma` (`p.field`): permit (and track)
-    /// it ONLY when the owner is a straight-line bare local of a non-`Drop`
-    /// struct value.  Anything else keeps the conservative E0453.
+    /// The allow-rule for a field-move-out `ma` (`p.field`): permit (and
+    /// track) it ONLY when the owner is a bare local of a non-`Drop` struct
+    /// value, moved at the branch depth it was declared at.  Anything else
+    /// keeps the conservative E0453.
     partial_move_allowed(&this, ma: MemberAccessExpr*) -> boolean {
         // Unconditional only: drop-skip without per-field flags is sound only
-        // for a definitely-moved field.
-        if (this.branch_depth != 0) { return false; }
-        return this.partial_move_shape(ma);
+        // for a field moved on every path to the owner's scope end.
+        if (!this.partial_move_shape(ma)) { return false; }
+        return this.at_declaration_depth(ExpressionNode::identifier_of(ma.object).res.local_sym());
+    }
+
+    /// True when the walk is at the branch depth `sym` was declared at: no
+    /// `if`, `match`, loop body or conditional operand was entered since, so
+    /// whatever runs here runs on every path from the declaration onwards.
+    at_declaration_depth(&this, sym: SymbolID) -> boolean {
+        match (this.declaration_depths.get(&sym.table_key())) {
+            Option::Some(depth) => { return depth == this.branch_depth; }
+            Option::None        => { return false; }
+        }
     }
 
     /// The owner shape `partial_move_allowed` accepts, whatever the branch
@@ -2823,7 +3216,8 @@ type struct MoveChecker {
             return;
         }
         // Partial-move model ("allow + track" half): a non-Copy *droppable*
-        // field moved out of a straight-line, non-`Drop` owned local is
+        // field moved out of a non-`Drop` owned local, at the depth the local
+        // was declared at, is
         // ALLOWED and recorded, so drop_insertion skips exactly this field at
         // the owner's scope exit (per-field glue makes that sound).  Every
         // other shape - `Drop` owner, in-branch (conditional) move, pattern
@@ -2892,18 +3286,23 @@ type struct MoveChecker {
     /// into a second owner - the binding, the caller, the callee, the match's
     /// temporary - while the storage `h` names still holds the field and
     /// drops it again.  It is the `*p` read `check_deref_move_out` refuses,
-    /// one projection further, with the same `unsafe` escape for a
-    /// deliberate take.  An owning array field is
+    /// one projection further; a deliberate take is written
+    /// `pointer::read(&h.slot)`.  An owning array field is
     /// `check_array_field_move_out`'s, and a destructor's own receiver
     /// `check_destructor_field_move_out`'s.
     check_field_read_through_pointer(mut &this, e: ExpressionNode*, ma: MemberAccessExpr*,
                                      field_ty: TypeRef, site: FieldReadSite) -> void {
-        if (this.unsafe_depth > 0 || this.arg_binding_unknown) { return; }
+        if (this.arg_binding_unknown) { return; }
         if (!this.type_needs_drop(field_ty) || this.is_owning_array(field_ty)) { return; }
         if (this.drop_receiver.is_valid() && this.is_receiver_value_place(ma.object)) { return; }
         if (!this.reaches_through_pointer(ma.object)) { return; }
         if (this.suppress_emit) { return; }
         const field: string = this.intern.resolve(ma.member);
+        const named: IdentifierExpr* = ExpressionNode::identifier_of(ma.object);
+        const owner_text: string = if (named != null) { this.intern.resolve(named.name) } else { "owner" };
+        const take_example: String = fmt::format(
+            "const taken = std::core::pointer::read(&%s.%s);\nstd::core::pointer::write(&%s.%s, <a value to leave behind>);",
+            owner_text, field, owner_text, field);
         const diag: Diagnostic = match (site) {
             FieldReadSite::MatchSubject => {
                 Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE,
@@ -2917,10 +3316,13 @@ type struct MoveChecker {
                     fmt::format("cannot move field `%s` out through a pointer or reference", field))
                     .at_with_label(e.span,
                         "this copies the field's owning handle into a second owner; the storage it is in still drops it too (double free)")
-                    .help("borrow the field or clone it; if this really is a take, swap a replacement in with `std::core::mem::swap`, or take it by value from an owned receiver (`mut this`)")
+                    .help("borrow the field or clone it; or take it by value from an owned receiver (`mut this`)")
+                    .help_with_example(
+                        "if this really is a take, take it with `std::core::pointer::read` and write a new value over the storage it leaves",
+                        take_example)
             }
         };
-        this.ctx.emit_diagnostic(diag);
+        this.ctx.emit_diagnostic(this.with_copy_bound_help(diag, field_ty));
         this.fired += 1;
         this.fatal += 1;
     }
@@ -3016,12 +3418,11 @@ type struct MoveChecker {
     /// Cryo has no lifetimes, so the pointer carries no record of who owns the
     /// storage it names; the pass cannot tell a take (the owner is finished
     /// with it, or is about to be overwritten) from a copy (the owner will
-    /// still drop it), and the two are spelled identically.  That judgement
-    /// belongs to the programmer, and `unsafe` is where they make it: inside
-    /// one, this rule stands down and the destructive read is written plainly
-    /// as `*p`.  The block is the right granularity because the argument for
-    /// soundness usually spans more than the read - in `mem::swap` it is the
-    /// store that immediately replaces what was taken.
+    /// still drop it), and `*p` reads the same either way.  A take is
+    /// written as one, `pointer::read(p)`, so `*p` in a by-value position is
+    /// always a copy and always refused, inside `unsafe` too; what makes the
+    /// take sound - in `mem::swap` the `pointer::write` that refills the
+    /// storage - is the program's to keep.
     ///
     /// Only reached from a storage-duplicating (`real`) position, so a borrow
     /// - `p.field`, `p.method()`, `&*p`, an argument bound to a `&T`/`T*`
@@ -3030,7 +3431,6 @@ type struct MoveChecker {
     /// looked like a by-value transfer, this rule fired on arguments the callee
     /// never takes.
     check_deref_move_out(mut &this, expr: ExpressionNode*) -> void {
-        if (this.unsafe_depth > 0) { return; }
         const u: UnaryExpr* = ExpressionNode::unary_of(expr);
         if (u == null) { return; }
         if (this.arg_binding_unknown) { return; }
@@ -3051,11 +3451,11 @@ type struct MoveChecker {
     /// `return this;` in a `&this` or `mut &this` method reads the receiver
     /// by its implicit dereference: the caller gets a second owner of the
     /// storage the receiver names, and both are released.  It is the read
-    /// `check_deref_move_out` refuses for a written `*p`, with the same
-    /// `unsafe` escape for a deliberate take.  A by-value `this` is not a
-    /// reference, so its `return this;` is an ordinary move.
+    /// `check_deref_move_out` refuses for a written `*p`; a deliberate take
+    /// is `pointer::read(this)`.  A by-value `this` is not a reference, so
+    /// its `return this;` is an ordinary move.
     check_reference_binding_move_out(mut &this, expr: ExpressionNode*) -> void {
-        if (this.unsafe_depth > 0 || this.arg_binding_unknown) { return; }
+        if (this.arg_binding_unknown) { return; }
         const id: IdentifierExpr* = ExpressionNode::identifier_of(expr);
         if (id == null) { return; }
         const sym: SymbolID = id.res.local_sym();
@@ -3082,9 +3482,10 @@ type struct MoveChecker {
     /// destructor: the call dereferences the receiver implicitly and moves
     /// the pointee into the method, which releases it, while the storage it
     /// was read from still releases it too.  It is the move `check_deref_move_out`
-    /// refuses for a written `(*p).method()`, with the same `unsafe` escape.
+    /// refuses for a written `(*p).method()`; a deliberate take calls the
+    /// method on `pointer::read(p)`.
     check_consumed_through_indirection(mut &this, receiver: ExpressionNode*) -> void {
-        if (this.unsafe_depth > 0 || this.arg_binding_unknown) { return; }
+        if (this.arg_binding_unknown) { return; }
         if (receiver == null) { return; }
         const written: TypeRef = receiver.resolved_type;
         if (!written.is_valid() || !this.is_ptr_or_ref(written)) { return; }
@@ -3100,7 +3501,12 @@ type struct MoveChecker {
         diag = diag.at_with_label(receiver.span,
             "the method takes its receiver by value, so the call reads the pointee out by value; the storage this points at is still dropped by its owner (double free)");
         diag = diag.help(
-            "call a method that borrows its receiver (`&this`) instead, or clone the value first; if this really is a take - the storage is yours to empty, or you overwrite it straight after - say so with an `unsafe` block around the sequence that makes it sound");
+            "call a method that borrows its receiver (`&this`) instead, or clone the value first");
+        const named: IdentifierExpr* = ExpressionNode::identifier_of(receiver);
+        const pointer_text: string = if (named != null) { this.intern.resolve(named.name) } else { "p" };
+        diag = diag.help_with_example(
+            "if this really is a take - the storage is yours to empty, or you overwrite it straight after - take the value with `pointer::read` and call the method on it",
+            fmt::format("pointer::read(%s).<method>(...)", pointer_text));
         this.ctx.emit_diagnostic(diag);
         this.fired += 1;
         this.fatal += 1;
@@ -3112,7 +3518,13 @@ type struct MoveChecker {
         diag = diag.at_with_label(expr.span,
             "reading the pointee by value copies its owning handle; the storage this points at is still dropped by its owner (double free)");
         diag = diag.help(
-            "borrow it instead (read a field, or call a method that borrows its receiver with `&this`), or clone it; if this really is a take - the storage is yours to empty, or you overwrite it straight after - say so with an `unsafe` block around the sequence that makes it sound");
+            "borrow it instead (read a field, or call a method that borrows its receiver with `&this`), or clone it");
+        const u: UnaryExpr* = ExpressionNode::unary_of(expr);
+        const named: IdentifierExpr* = if (u != null) { ExpressionNode::identifier_of(u.operand) } else { null as IdentifierExpr* };
+        const pointer_text: string = if (named != null) { this.intern.resolve(named.name) } else { "p" };
+        diag = diag.help_with_example(
+            "if this really is a take - the storage is yours to empty, or you overwrite it straight after - write it as one with `pointer::read`",
+            fmt::format("const taken = pointer::read(%s);", pointer_text));
         this.ctx.emit_diagnostic(this.with_clone_hint(diag, expr.resolved_type, expr.span, expr));
         this.fired += 1;
         this.fatal += 1;
@@ -3129,7 +3541,7 @@ type struct MoveChecker {
         mut label: String = String::from("moving this field out leaves the source to drop it again at scope exit (double free)");
         if (this.has_user_drop(ma.object.resolved_type)) {
             headline = fmt::format("cannot move field `%s` out of a value that owns a destructor", field);
-        } else if (this.branch_depth != 0 && this.partial_move_shape(ma)) {
+        } else if (this.partial_move_shape(ma) && !this.partial_move_allowed(ma)) {
             const owner: string = this.intern.resolve(ExpressionNode::identifier_of(ma.object).name);
             headline = fmt::format("cannot move field `%s` out of `%s` on only some paths", field, owner);
             label = fmt::format("moved only when this runs, so `%s` cannot tell at scope exit whether to drop `%s` (double free)",
@@ -3137,9 +3549,11 @@ type struct MoveChecker {
         }
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, headline);
         diag = diag.at_with_label(e.span, label);
+        const named: IdentifierExpr* = ExpressionNode::identifier_of(ma.object);
+        const owner_text: string = if (named != null) { this.intern.resolve(named.name) } else { "owner" };
         diag = diag.help_with_example(
             "swap the field out with `std::core::mem::swap`, leaving a valid value to be dropped in place; or use a `Copy` field type",
-            fmt::format("mut taken = <a value to leave behind>;\nstd::core::mem::swap(&taken, &owner.%s);", field));
+            fmt::format("mut taken = <a value to leave behind>;\nstd::core::mem::swap(&taken, &%s.%s);", owner_text, field));
         this.ctx.emit_diagnostic(diag);
         this.fired += 1;
         this.fatal += 1;
@@ -3228,7 +3642,16 @@ type struct MoveChecker {
         if (Log::enabled(LogArea::Drop, LogLevel::Trace)) {
             Log::trace(LogArea::Drop, f"identifier '{this.intern.resolve(name)}': type {ty.key()}, copy {_is_copy}, moved {this.is_moved(sym)}, in move context {in_move_context}");
         }
-        if (_is_copy) { return; }
+        if (_is_copy) {
+            // A `Copy` value is never moved, so the moved-set holds one only
+            // from a declaration without a value: reading it reads storage
+            // nothing wrote.
+            const unset: SourceSpan = this.uninitialised_at(sym);
+            if (unset.has_location() && !this.suppress_emit) {
+                this.emit_uninitialised_use(name, e.span, unset, false, true);
+            }
+            return;
+        }
 
         // A closure's capture stays the closure's, or its owner's, for every
         // call.
@@ -3273,7 +3696,7 @@ type struct MoveChecker {
             if (this.suppress_emit) { return; }
             const declared: SourceSpan = this.uninitialised_at(sym);
             if (declared.has_location()) {
-                this.emit_uninitialised_use(name, e.span, declared, false);
+                this.emit_uninitialised_use(name, e.span, declared, false, false);
                 return;
             }
             if (this.is_carried(sym)) {

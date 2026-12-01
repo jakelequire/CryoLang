@@ -220,7 +220,7 @@ What is left:
   file under no project takes 0.85 s, all but a few milliseconds of it the
   standard library: discovery 0.33 s, name resolution 0.19 s.  Every pass
   after semantic analysis reports diagnostics the editor shows (move
-  checking, the dead-code lint, E0456 from drop insertion, E0236 and E0237
+  checking, the dead-code lint, E0236 and E0237
   from type lowering), so the editor's mode skips none of them.  In order:
   1. The frozen standard library layer.  Every table of an analysis lives
      in one context and one arena, and monomorphization routes the
@@ -905,8 +905,8 @@ unwind.
 ## One definition of the runtime's check handlers
 
 `runtime/panic/abort.cryo` and `runtime/panic/unwind.cryo` each define the
-four check handlers (`__cryo_panic_bounds_check`, `_overflow`, `_div_zero`,
-`_no_match`), and the two copies are the same: each formats its operands and
+check handlers (`__cryo_panic_bounds_check`, `_overflow`, `_div_zero`,
+`_div_overflow`, `_shift`, `_no_match`), and the two copies are the same: each formats its operands and
 diverges through the strategy's `__cryo_panic`. They belong once, ungated,
 beside the report they write (`runtime/sys.cryo`), leaving each strategy file
 only what differs between the strategies. Decided for after the merge of the
@@ -915,15 +915,36 @@ runtime work.
 ## Moving a value out from behind a reference
 
 A field that owns a resource, moved by value out of a place reached through
-a reference or a pointer, is refused (`E0453`) in every body, each copy of
-a generic body included, and in a closure's or an `async` function's;
-inside an `unsafe` block it is the programmer's.  The legitimate takes are
-written with `mem::swap` or `Option::take`, and a store through a reference
-releases the value it displaces.
+a reference or a pointer, is refused (`E0453`) in every body, each generic
+body once against its own parameters, and in a closure's or an `async`
+function's, inside an `unsafe` block as outside it.  The legitimate takes
+are written with `mem::swap`, `Option::take` or `std::core::pointer::read`
+(a write that releases nothing is `std::core::pointer::write`), and a store
+through a reference releases the value it displaces.  Built.
 
-Open: whether a raw-pointer root should stay refused outside `unsafe` (the
-compiler's own AST cloner moves array fields through node pointers), and the
-spelling of a take for an owning type that is no `Option` (below).
+## Memory safety after v1.0
+
+Version 1.0 enforces phase 1 of `docs/cryo.md`'s memory-safety rollout and
+nothing after it (the spec's "What version 1.0 checks").  Designed, not
+built, and decided for after v1.0:
+
+- phase 2, the unsafe boundary: the operations that need `unsafe`, refused
+  outside it;
+- phase 3, views: a reference kept only where it cannot outlive its owner,
+  and the collections handing out `&T` instead of `T*`;
+- phase 4, loans: a place not moved, released or assigned while a reference
+  to it is used, and shared-or-writable at every loan.
+
+Each arrives in a 1.x release as a warning (`W0019` to `W0022`), so programs
+can move to it, and becomes an error (`E0462`, `E0461`, `E0450`, `E0451`)
+at 2.0.  Phases 5 (threads, with the thread-marker type) and 6 (the
+collections' change counters) are later still.  The phase-2 design and its
+open questions are kept with the memory-safety work's records, outside the
+tree.
+
+Also owed from phase 1: `W0018`, the report of a `Copy` local read before
+it holds a value, becomes `E0219` once the main line has carried it with
+none reported.
 
 ## `mem::replace` and `Option::take`
 
