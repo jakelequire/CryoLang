@@ -4631,6 +4631,11 @@ type struct CallResolver {
         }
         if (want_trait.is_valid() && this.select_in_set(visitor, call, member, base_ref, base_t,
                 methods_ref, &arg_types, tmpl, want_trait, true, &sel)) {
+            if (tmpl == null && this.report_implementation_tie(call, member, base_ref, methods_ref, &arg_types, sel)) {
+                mut tied: Selection = Selection::none();
+                tied.reported = true;
+                return tied;
+            }
             if (tmpl == null) { this.check_trait_item_table(call, member, base_ref, sel.chosen); }
             this.pin_minted_method(call, sel, base_ref);
             return this.commit_selection(visitor, call, sel);
@@ -4648,6 +4653,11 @@ type struct CallResolver {
         }
         if (this.select_in_set(visitor, call, member, base_ref, base_t, methods_ref,
                 &arg_types, tmpl, DefId::invalid(), true, &sel)) {
+            if (tmpl == null && this.report_implementation_tie(call, member, base_ref, methods_ref, &arg_types, sel)) {
+                mut tied: Selection = Selection::none();
+                tied.reported = true;
+                return tied;
+            }
             if (tmpl == null || !this.types.contains_generic_param(owner_inst)) {
                 this.report_generic_tie(visitor, call, member, base_ref, base_t,
                     methods_ref, &arg_types, tmpl, owner_inst, true, sel.chosen);
@@ -4998,6 +5008,60 @@ type struct CallResolver {
         const args_text: string = this.receiver_call_args_text(call, member);
         this.report_trait_method_tie(call.callee.span, member.member, owner,
             traits, decl_spans, args_text, true);
+    }
+
+    /// E0156 for a method call `recv.member(args)` that a trait implemented
+    /// for `owner` at several argument lists answers in more than one of
+    /// those implementations: the arguments bind the method `sel` chose and
+    /// another implementation's method of the trait at the same tier, so
+    /// they choose neither (`Tag<i64>` and `Tag<i32>` both delivering
+    /// `twice(&this)`).  Never a pick by the order the implementations are
+    /// written; the impl-qualified path's head names one.  Arguments that
+    /// bind one implementation's method better than the other's choose it.
+    /// True when reported.  Silent over a receiver that still holds a
+    /// generic body's parameters: each copy of the body is asked.
+    report_implementation_tie(mut &this, call: CallExpr*, member: MemberAccessExpr*, owner: TypeRef,
+                              methods_ref: &Slice<MethodInfo>, arg_types: &[TypeRef], sel: Selection) -> boolean {
+        if (sel.chosen == null || this.types.contains_generic_param(owner)) { return false; }
+        const named: [DeclarationNode*] = this.ctx.decl_index.methods_named(FamilyOwner::Type(owner), member.member);
+        mut chosen_at: i64 = -1;
+        for (mut mi: i64 = 0; mi < methods_ref.length() && chosen_at < 0; mi++) {
+            const node: DeclarationNode* = methods_ref.get_reference(mi).unwrap().ast_node;
+            if (node == sel.chosen) { chosen_at = mi; }
+        }
+        if (chosen_at < 0) { return false; }
+        const origin: DefId = this.method_origin_trait(methods_ref.get_reference(chosen_at).unwrap());
+        if (!origin.is_valid()) { return false; }
+        const heads: [DeclarationNode*] = this.ctx.generic_registry.heads_for(origin, owner, this.intern);
+        if (heads.length() < 2) { return false; }
+        mut tied: boolean = false;
+        for (mut mi: i64 = 0; mi < methods_ref.length() && !tied; mi++) {
+            const m: MethodInfo* = methods_ref.get_reference(mi).unwrap();
+            if (mi == chosen_at || m.is_static || !DeclarationIndex::holds_method(&named, m.ast_node)) { continue; }
+            if (!this.method_origin_trait(m).equals(origin)) { continue; }
+            const m_decl: DeclarationNode* = m.ast_node;
+            const mfn_decl: DeclarationNode* = DeclarationNode::method_of(m_decl).func;
+            tied = this.method_args_bind(call, arg_types, m.param_types.as_slice(),
+                this.method_type_is_variadic(m.function_type), sel.tier, mfn_decl, null);
+        }
+        if (!tied) { return false; }
+        const trait_leaf: string = this.intern.shown(this.ctx.defs.leaf_of(origin));
+        const owner_shown: string = this.arena.resolve_display_name_short(owner);
+        const leaf: string = this.intern.resolve(member.member);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0156_AMBIGUOUS_TRAIT_METHOD,
+            f"`{trait_leaf}` is implemented for `{owner_shown}` more than once, and more than one implementation's `{leaf}` accepts these arguments");
+        d = d.at_with_label(call.callee.span, "which implementation is meant here is ambiguous");
+        const args_text: string = this.receiver_call_args_text(call, member);
+        mut help: string = "";
+        for (mut h: i64 = 0; h < heads.length(); h++) {
+            const head_str: string = TypeAnnotation::spell(DeclarationNode::impl_of(heads[h]).trait_annotation, this.intern);
+            d = d.with_note_at(f"candidate #{h + 1}: `implement trait {head_str} for {owner_shown}`", heads[h].span);
+            const form: string = f"`({head_str} for {owner_shown})::{leaf}({args_text})`".into_raw();
+            help = if (help.length() == 0) { form } else { help + " or " + form };
+        }
+        d = d.help(f"name the implementation with the impl-qualified path: {help}");
+        this.ctx.emit_diagnostic(d);
+        return true;
     }
 
     /// A method call's arguments as the impl-qualified form writes them:
