@@ -3481,7 +3481,7 @@ where T: Display {
 }
 ```
 
-**Statement and expression position both work.** As an expression, every arm's body yields the value of its final expression, and all arms must agree on a type — as in the `try_append` example above, where each arm yields `Result<(), AllocationError>`.
+**Statement and expression position both work.** As an expression, every arm's body yields the value of its final expression, the one before the body's `}`, which alone may go without its `;` (a closure's body follows the same rule, and `return` always ends with `;`); and all arms must agree on a type — as in the `try_append` example above, where each arm yields `Result<(), AllocationError>`.
 
 **Every arm is checked, each against its own type.** The arms are type-checked on the generic body, before monomorphisation, so a broken arm is an error even if no instantiation selects it:
 
