@@ -694,6 +694,100 @@ overflow rule. Addition modulo 2^62 is commutative and associative, so the
 sum, and the hash, is the same in any order. The map audit (section 7)
 holds the model to these rules.
 
+**Checksums and identity checks.** With `checksums`, every declared
+struct, declared enum and owned struct has four methods the printer
+writes from its declaration (`emit/checksums.cryo`): `checksum(&this) ->
+u64`, folding by `mix` its fields - in an order and from a starting value
+hashed from the type's kind and number, so no random stream is read - or
+its variant's number and payload, a nested struct or enum through its own
+`checksum`; `checksum_of(p0: S1)`, the checksum of a value passed by value;
+`checksum_through(p0: &S1)`, the same through a reference (for an owned
+struct, with `references` only); and `returned(p0: S1) -> S1`. An enum's
+are in an `implement enum E0 { .. }` of their own. An instance of a
+generic struct or enum has none, since nothing converts its `T` to a
+`u64`. A statement may check the identity of a parameter, local or
+binding holding such a value (`StatementKind::Identity`):
+
+```
+const c4: u64 = v2.checksum();
+observed = mix(observed, c4);
+const v9: S1 = carry::<S1>(v2);
+if ((v9.checksum() != c4)) { observed = mix(observed, 7700004); fmt::println("cryosmith-identity 4"); }
+```
+
+The value is carried by one of thirteen routes: a copy into a holder (a
+`Copy` value), a move into one (an owned value), `S1::returned(v2)`,
+`carry::<S1>(v2)` through the generic `function carry<T>(p0: T) -> T`
+(printed where some check uses it; with `generics`), `S1::checksum_of(v2)`,
+`S1::checksum_through(&v2)`, a closure capturing the value, `const r4 = ()
+-> u64 { return v2.checksum(); };` (with `closure-captures`, as a capture
+is allowed), the checksum's formula written out over the value's fields
+or variant, a second way to the method's result; or a round trip through
+a container the printer declares, `w<K>`, holding a struct, an enum or an
+owned struct: a fixed array of two copies, `[v2, v2]`, an element read
+back (a `Copy` value; with `arrays`); a dynamic array pushed to,
+`w4.push(v2)`, its element read back (with `dynamic-arrays`); a map
+inserted into at the checksum, `w4.insert(c4, v2)`, the value looked up
+(a `Copy` value; with `maps`); `Box::new(v2)`, the checksum taken through
+the box (with `boxes`); and `Option::Some(v2)`, unwrapped (a `Copy` value;
+with `options`). The program imports `Array` and `HashMap` where a check's
+container needs them. A route that moves an
+owned value takes it only where it may be moved (`Environment::movable`)
+and moves it out; a holder is a `const` local in scope after the check,
+observed with its block's locals. A failed check folds a marker and prints
+`cryosmith-identity <K>` before the hash line: the output is then not one
+hash line, so every judge reports the program whatever the configurations
+agree on - a value every configuration changes the same way is still
+found, with no reference compiler and outside the pinned seeds. CryoGate
+reports it as a run crash, `identity check failed`. The plant
+`changed-by-value` flips the lowest bit of every `checksum_of`'s result,
+the control that a check can fail.
+
+**Enum fields.** With `enum-fields` (and `structs`, `enums`), a declared
+struct's field that would be a scalar holds a declared enum a quarter of
+the time, `f1: E0;`, drawn only then, so without the feature every program
+is the text it was. Such a field has no default; a literal gives it a
+value as any field's, an enum value may be read from it (`v2.f1`, a form
+of its own), so it stands as a `match` subject, an operand, an argument or
+a store's value, and it is written and observed through the struct as any
+field is; a checksum folds it through the enum's own `checksum`.
+
+**Composite types.** A fixed array, a slice, a dynamic array and a map are
+each a place among the program's composite types (`Program.composites`),
+which holds its element type (a map's value type), a map's key type and a
+fixed array's length, each composite kept once, so two composite types are
+the same type exactly when their places are; `Program::element_type`,
+`key_type` and `array_length` read them, and the reducer marks an element
+type a composite holds. With `aggregate-elements` (and `checksums`), a new
+array's element and a new map's value is a declared struct or a declared
+enum 35 times in a hundred, drawn only then: `[S1; 3]`, `[E0]`,
+`HashMap<u8, S1>`. Their elements are read where a value of their type is
+wanted - a struct or an enum expression has a form of each - at an index
+reduced into range, written in place, appended and popped; a map of them
+is looked up and changed as an integer one is. They are `Copy`, so nothing
+moves. A `for` over such an array observes each element through its fields
+or its variant; a value one expression must fold - a pop, an insert's or a
+removal's old value, a map entry in its order-free sum - is folded through
+its checksum, `(v3.pop().unwrap()).checksum()`. A map operation's default
+for one is its zero value (fields zero, an enum's first variant), which
+takes no draw. Such an array is never cloned: an `Array` is `Clone` only
+where its elements are, and the program's structs and enums implement no
+`Clone`.
+
+With `aggregate-values` (and `arrays`), a fixed array of integers is a
+value beyond a local: a struct's integer field is one a fifth of the time
+(no default; the checksum folds its elements in order from a start of its
+own, `mix(mix(3000002, (this.f1[0] as u64)), (this.f1[1] as u64))`), a new
+fixed array's element is one a fifth of the time, `[[u8; 2]; 3]`, a free
+function takes one more parameter, a fixed array, a quarter of the time, and
+returns one instead of a scalar or a struct 15 times in a hundred; each
+drawn only with the feature. A fixed array value is also read through a
+struct's field, an element of an array of arrays, or a call. An array
+parameter is indexed as an array local is; a slice is given only from an
+array local. A `for` walks a variable, so an array reached through a field
+is copied to a `const` local and walked there, and one a call returns is
+bound to a local first.
+
 **Kept off.** A shape the generator keeps off because of a compiler or
 standard library bug is listed here with the bug file that records it,
 and is lifted, with a new generator version, when the fix lands.
@@ -708,6 +802,19 @@ and is lifted, with a new generator version, when the fix lands.
   loan audit refuses one inside an arm's value. Lifted, with a new
   generator version, when the compiler releases them at the statement's
   end.
+- A closure written in a call's argument after an argument that moves,
+  `h1(D1 { .. }, g2(.., (q2: u64) -> u64 { return (0 as u64).wrapping_subtract(..); }))`
+  (bug 0395,
+  `.bug-report/0395-check-cleanup-names-another-functions-argument-temporary.md`):
+  the closure's body is emitted while the earlier argument's temporary is
+  live, and the cleanup of a call in it drops that temporary from another
+  function, which LLVM refuses. Tracked: while an argument that moves is
+  live (`owned_argument_live`), no call that would write a closure - for a
+  callable-bounded or a function-typed parameter - is made
+  (`closure_kept_off`), and the capture audit refuses a closure node made
+  after such an argument and before its call. Lifted, with a new generator
+  version, when the compiler keeps a nested function's argument temporaries
+  apart from its caller's.
 
 A `match` arm assigning its subject inside a generic body was
 kept off until a `Copy` payload binding in a generic function's copy was
@@ -823,7 +930,8 @@ both, because no plain `+`, `-`, `*` or negation can overflow:
 ### 3.3 Terminates, within a budget
 
 - **Bounded loops.** Every loop counts a counter from 0 to a literal trip
-  count (at most 6) and the body never assigns the counter:
+  count (1 to 6: a loop that never runs is code the hash cannot see) and
+  the body never assigns the counter:
   `for (mut n0: u16 = 0; n0 < 4; n0 = n0 + 1)`, `while (n1 < 3) { n1 = n1 + 1; ... }`
   (the increment comes first, so a `continue` cannot skip it) and
   `for (n2 in 0..5)`. Loops nest at most three deep.
@@ -871,9 +979,23 @@ both, because no plain `+`, `-`, `*` or negation can overflow:
 - Each block ends by observing every name it declared, a function body ends
   by observing its parameters (and a method's, its receiver), a closure's
   body by observing what it captures before its value, and `main` ends
-  by observing one call of each helper the cost model allows, so every value
-  a program computes reaches the hash. A nested block spends at most half the
-  statements left, so no function is one untaken branch.
+  by observing three to six calls of each helper, each with arguments of
+  its own, as many as the cost model allows, so every value a program
+  computes reaches the hash and a helper's branches, loops and matches see
+  several values. Then it calls each method taking a receiver three to six
+  times the same way - the methods of each struct, of each generic struct's
+  instances and of each enum, the trait implementations' and the default
+  bodies an implementor runs - on a writable local of each receiver type
+  that nothing in scope can receive, declared for it; a call returning a
+  value is observed, and a `mut &this` method's body observes the receiver
+  it wrote. A nested block spends at most half the statements left,
+  so no function is one untaken branch. A `match` subject reads a variable
+  holding an enum four times in five where one is in scope, since a
+  variant written in place runs one arm; where none is, with
+  `if-expressions`, it is `if (c) { E::Va } else { E::Vb }`, two different
+  variants chosen by a condition that reads a name. The execution audit
+  (section 7) holds the calls, the trips and the share of written-variant
+  subjects (under one in ten over seeds 1-40) to this.
 - **No expression both writes a struct and reads it.** A method taking
   `mut &this` returns `void` and is called only as a statement of its own,
   so the order in which an expression's operands are evaluated never
@@ -956,6 +1078,13 @@ both, because no plain `+`, `-`, `*` or negation can overflow:
   Eq`). Version 8 also lets a generic function call a generic struct's
   static method at its own `T`, so with `generic-methods` on a seed's
   generic functions may draw differently.
+- **A swarm program is a function of its seed** (section 5, `--swarm`): its
+  features, size and helper count from a stream of its own, its weights a
+  hash of the seed. Weighing a choice takes the same draws as the
+  unweighed choice - one per weighted pick, one per chance - so a swarm
+  program's streams are spent in the same pattern, only on other
+  outcomes, and versions 45 and 46 generate the same text for every seed
+  without the switch.
 - The header records the **generator version**, raised whenever one seed may
   produce different text, so a seed filed in a bug report names the
   generator that reproduces it.
@@ -975,6 +1104,14 @@ every feature of the current stage; `no-<name>` removes one.
 | 6 | `traits`: traits of `&this` methods, implemented for the declared structs and called on their values (section 2); `trait-bounds`: generic functions bounded by a trait, calling its methods on `T` values; `trait-objects`: free functions taking `virtual &Tr<N>`, calling through the table; `trait-defaults`: methods with a default body calling the trait's earlier methods on `this`, left out by some implementations; `supertraits`: a trait declared over another, its bounds, objects and defaults calling both traits' methods; `enum-implementations`: traits implemented for the declared enums, their methods matching on `this`, called on the enums' values, through bounds at an enum and through objects borrowing one. The stage is complete |
 | 7 | `moves`: owned structs with a destructor that folds into the hash, moved between locals, into calls and out of returns (section 2); `subject-assignments`: `match` arms assigning their subject another variant, then observing their bindings; `references`: `&D0` and `mut &D0` parameters, `&D0` returns, kept shared or exclusive per statement; `drops`: `mem::drop`, discarded results, borrowed temporaries and whole stores through `mut &D0`; `boxes`: `Box<D0>` read and written through, `Rc<D0>` cloned and counted; `options`: `Option<D0>` and `Result<D0, u32>` matched, unwrapped where certainly holding a value, and propagated with `?`; `sibling-variants`: a `?`'s `if` operand leaving a variant's type arguments to its sibling arm (section 2) |
 | 8 | `arrays`: fixed arrays of integers built by a literal, a repeat or a copy, their elements read and written at an index reduced into the length, and `&Slice<E>` parameters given `&v` of one, each observed by a `for` over its elements (section 2); `strings`: `String` locals built from a literal, an integer's digits or nothing, appended to, compared and measured, observed by their length and bytes; `dynamic-arrays`: `[E]` locals built by a literal, a repeat, empty or as a clone, pushed, popped, indexed below the fewest elements they hold and given `&v` for a slice, observed by their length and elements; `maps`: `HashMap<K, V>` locals inserted into, removed from, looked up and asked for keys below 8, measured, and observed by their length and a sum over their entries that no iteration order changes. The stage is complete |
+| 9 | `checksums`: a `checksum` method on every declared struct, declared enum and owned struct, and identity checks comparing a value's checksum before and after a copy, a move, a call, a return, a generic function, a capture, its formula written out, or a container's round trip (section 2); `enum-fields`: struct fields holding a declared enum; `aggregate-elements`: fixed arrays, dynamic arrays and maps of declared structs and enums, their elements read, written, pushed, popped, looked up and observed through their fields or their checksum; `aggregate-values`: fixed arrays of integers as struct fields, array elements, free functions' parameters and return values |
+
+Later stages wait until after 1.0: exact floats, recursion bounded by
+fuel, more control flow and patterns (`loop`, guards, range patterns),
+`char`s, tuples and f-strings, programs printed across several modules,
+and the rest of the audit's medium items (a live-object counter, more
+build configurations in the farm, a per-function checksum trace). The
+interpreter already computes `f32` and `f64`.
 
 Section 9 places each stage among the rest of the work, the tools that
 run what the stages generate.
@@ -987,6 +1124,7 @@ feature list generate without raising the generator version.
 ```
 cryosmith generate --seed N [options] [--out FILE]
 cryosmith batch --first-seed N --count K --out-dir DIR [options]
+cryosmith measure --first-seed N --count K [options]
 cryosmith features
 cryosmith version
 cryosmith selftest
@@ -994,8 +1132,8 @@ cryosmith selftest
 
 Generation options: `--features LIST` (default `default`), `--functions N`
 (helper functions; default chosen from the seed, 2 to 6), `--size N` (the
-statement budget of one function, default 24), `--no-header`, and
-`--plant NAME` (section 7).
+statement budget of one function, default 24), `--no-header`,
+`--plant NAME` (section 7), `--swarm` and `--probe-blocks` (below).
 
 - `generate` writes one program to `--out`, or to standard output without
   one.
@@ -1012,9 +1150,52 @@ statement budget of one function, default 24), `--no-header`, and
   // cryosmith 5 seed 42 features booleans,wrapping,... functions 4 size 24
   ```
 
-  Generating again from the header's fields reproduces the file.
+  Generating again from the header's fields reproduces the file. A
+  generation switch given is a word of its own after the size
+  (`size 24 probe-blocks`).
 - **The output contract:** the program prints exactly one line,
   `cryosmith-hash <decimal u64>`, and exits 0.
+- **`--swarm`** makes each seed's program draw its own shape: which
+  features it keeps (each with a probability the seed draws first: two in
+  five to nine in ten), its size (6 to 64 statements), its helper count (1
+  to 10), and its weights. Every weighted choice - a statement's form, an
+  integer's, a boolean's, a struct's, an enum's, a holder's, an array's, a
+  `String`'s, a value's type, and the chances an expression takes a
+  `match`, a closure's call or a call through a value, a bound or an
+  object - scales each form's weight by a quarter, one or four, from a hash
+  of the seed, the choice and the form (`configuration/swarm.cryo`). A
+  weight is never scaled to zero, so a form the program could reach stays
+  reachable and the validity rules are untouched: a swarm program is a
+  program the default distribution could have drawn, drawn with other
+  odds. Without the switch every weight is its own and every seed's text
+  is unchanged. The features, size and helper count come from a stream of
+  their own, drawn in one order whatever the command line gives, and a
+  list, size or count written out stands in for the drawn one; the weights
+  depend on the seed alone. So the header, which writes all three and the
+  word `swarm`, regenerates the program, and a reducer that changes them
+  keeps the program's weights. Swarm programs are the nightly farm's
+  (item 10): verify's `smith` gate checks the default corpus,
+  `tests/smith-corpus`, alone. `tests/smith-corpus-swarm`, seeds 1 to 24
+  with `--swarm`, is pinned beside it by `make smith-corpus-pin`, which is
+  the only check it gets.
+- **`--probe-blocks`** opens every statement-level block - a function's
+  or `drop`'s body, an `if` or `else` block, a loop's body, a `match`
+  statement's arm, a `for` over elements - with `entered<N> = true;`, a
+  global flag of its own declared after the prelude, and `main` writes
+  `cryosmith-coverage <blocks entered> <blocks> <functions entered>
+  <functions>` on the error stream after its hash line. Nothing reads a
+  flag before that line, so the output is the unprobed program's and the
+  output contract holds; `cryogate smith-coverage` builds probed programs
+  and sums the line. A closure's body and a `match` expression's arm are
+  values on one line, not blocks, and are not probed.
+- **`measure`** generates `K` seeds' programs and reports how varied they
+  are, read from each program's model: the constructs it uses (every
+  expression kind, every statement kind with a loop counted by its shape,
+  and the items declared, 78 in all), the median, 5th percentile and
+  minimum over every pair of the cosine similarity of their construct
+  counts and of their statement kinds alone, how many `match` subjects are
+  a variant written in place, and the line counts. It counts the model,
+  not the text, so its figures are not a text search's.
 
 ## 6. Reduction-friendliness
 
@@ -1156,11 +1337,42 @@ statement budget of one function, default 24), `--no-header`, and
   modulo 2^62; and, reading `UseWalk`, no map is lent exclusively or
   assigned inside a `for` over its keys. It finds some inserts, removals,
   lookups, `contains_key` calls and loops over keys.
+- **The identity audit** reads the model of 200 programs: each identity
+  check takes a variable of a type with a checksum, by a route its value
+  allows (a copy or a capture of a `Copy` value only, a move of an owned
+  one only), a route with a holder declares a local of the value's type
+  and no other route declares one; every route is taken somewhere. The
+  first 20 are printed, and each prints one `cryosmith-identity` line per
+  check and one `checksum` method per type that has one. The move and
+  loan audits read a check as its printed statements: the checksum taken,
+  the value carried - a move, a shared borrow or a read - and the holder
+  read.
 - **Borrow coverage**: of 40 programs, at least half of those declaring a
   trait object parameter pass `&v` to one, read from the text, and
   likewise for a reference parameter, read from the model (a `&` of a
   variable or a temporary whose type is a reference), since a map's
   lookup spells `.get(&v1)` too.
+- **The probe audit** reads 40 programs printed with `--probe-blocks`:
+  the probes set are numbered in the order printed, each set once and
+  declared once, as many as the statement-level blocks the model holds -
+  counted from the model, apart from the printer - and the report counts
+  that many; with every probe line taken out the text is the unprobed
+  program's.
+- **The swarm audit** generates seeds 1 to 40 as swarm programs: each is
+  the same text twice, names the switch in its header, and is generated
+  again from the options its header writes out; without the switch the
+  same features, size and helper count give another text for at least 30
+  of the 40, which only the swarm's weights can make; each draw is in
+  range; and the 40 draw at least 35 feature lists and 5 sizes.
+- **The execution audit** reads 40 programs' models: no loop has zero
+  trips, and each helper `main` observes is observed at least three times
+  in its closing run of calls, unless `main`'s cost budget has no room for
+  another; and every method taking a receiver that some value may run (a
+  default body only where an implementor runs it) is named by a call,
+  unless it costs more than `main` had left.
+- **The construct audit** reads the same 40 models: a program's construct
+  counts hold each of its expression and statement nodes once, its mix is
+  its own exactly, and the next seed's is not.
 - **Enum implementation coverage**: of the same 40 programs' models, some
   call a trait method on an enum value, some instantiate a trait-bounded
   function at an enum, and some borrow an enum variable for a trait
@@ -1182,6 +1394,7 @@ layers, lowest first:
 | `guarantees/` | each rule of section 3 stated once: `ArithmeticGuard`'s masks (3.1), `CostBudget` and the loop limits (3.3), `Observation`'s hash and output line (3.4), `Overloading`'s distinct signatures, `Exhaustiveness`'s arms and `Capture`'s captured values (3.2) |
 | `generate/` | `Generator`: the struct and its entry point in `generator.cryo`, and one file per stage's forms - `functions`, `control_flow`, `scalars`, `observations`, `structs`, `constants`, `generics`, `generic_structures`, `inference`, `generic_methods`, `overloads`, `enums`, `closures`, `function_values`, `traits`, `moves`, `references`, `drops`, `holders`, `arrays`, `texts`, `dynamic_arrays`, `maps` |
 | `emit/` | `Printer`: the header, the prelude, items, statements and expressions as text |
+| `measure/` | `Constructs`, a program's construct counts and the similarity of two programs' counts; `Survey`, a seed range measured together (`cryosmith measure`) |
 | `selftest/` | `SelfTest` and the static audit (section 7) |
 | `cli/` | `Cli`: the commands, the usage text, the exit codes |
 
@@ -1194,9 +1407,9 @@ layers, lowest first:
   `configuration` imports `random`; `typing` imports `model`, `random` and
   `configuration`; `guarantees` imports `model` alone; `generate` imports
   the five layers above it; `emit` imports `model`, `configuration` and
-  `guarantees`, and never reads a random stream; `selftest` imports
-  `generate`, `emit` and what those export; `cli` imports any layer,
-  and no layer imports `cli`.
+  `guarantees`, and never reads a random stream; `measure` imports
+  `model` alone; `selftest` imports `generate`, `emit`, `measure` and
+  what those export; `cli` imports any layer, and no layer imports `cli`.
 - Another layer is imported through its aggregator
   (`import cryosmith::model::{ Program };`), never by one of its files'
   paths, so a layer may move a declaration between its files without its
@@ -1399,7 +1612,7 @@ generator never reads through an `Rc`.
    the output contract it already has.
 
    *Design.* `cryogate smith-diff --cryo <compiler> [--reference
-   <compiler>]... [--interpret] --work <directory> [--first-seed N]
+   <compiler>]... [--interpret] [--format] --work <directory> [--first-seed N]
    [--count K] [--jobs N] [--build-limit S] [--run-limit S] [--
    <generation options>...]`.
    - **Configurations.** A configuration is one way of getting a seed's
@@ -1410,6 +1623,26 @@ generator never reads through an `Rc`.
      baseline's compiler) two more. Windows against Linux, a build or a
      run inside WSL as selfhost's Linux arm runs one, is a later unit: one
      more kind of configuration, not another command.
+   - **The formatter's configuration** (`--format`, `tree formatted
+     -O0`). CryoSmith prints the layout `cryo fmt` gives, so formatting a
+     program as written changes nothing and tests nothing. The
+     configuration writes its copy of the program with the layout
+     disturbed instead (`smith/layout.cryo`: each line's indentation
+     replaced by 0 to 12 spaces, a space and a tab after every third
+     line, three blank lines after every fifth, all from the seed and the
+     line's number) and has the compiler under test's `cryo fmt` lay it
+     out. The formatter must exit 0; what it laid out must be the lines
+     CryoSmith wrote, in order, blank lines aside, since the formatter
+     keeps up to two the disturbance added; and `cryo fmt --check` over
+     its own output must find nothing to change. Then the copy is built at
+     `-O0` and run as any other configuration, and must print the same
+     line. A failure of the first three is a *formatting* finding, its
+     detail one of `cryo fmt failed: <how>`, `laid out other than
+     CryoSmith wrote it` (the first line that differs goes to the
+     configuration's `-format-layout` log, out of the signature) and `a
+     second cryo fmt changes its layout`. CryoSmith never wraps a
+     statement across lines, so the formatter's rule for a line that
+     continues the one above it is not exercised.
    - **Each configuration's observation** of a seed is exactly one of:
      *printed* a line (exit 0, one hash line); *refused* (the compiler
      exited 1 with error diagnostics; their codes kept); *internal
@@ -1420,11 +1653,18 @@ generator never reads through an `Rc`.
      other than one hash line); *run hang* (past `--run-limit`, default
      60 s). Every generated program terminates within its cost budget
      (section 3.3), so a run past the limit is a finding, not a slow run.
+     A host build, run or interpretation whose child holds more than
+     `--memory-cap` MiB (default 4096; the child alone, sampled at each
+     of the job's polls) is killed: *compile memory* or *run memory*. A
+     runaway build would otherwise take the host's memory before it
+     failed, starving every other job; a Linux configuration's child is
+     `wsl.exe`, so it is not capped.
    - **A seed's verdict** comes from its observations alone, in a pure
      decision (`smith/` in CryoGate, unit-tested): *ok* when every
      configuration printed the same line; otherwise the first class that
-     holds, in this order: compile crash, compile hang, internal error,
-     refusal, run crash, run hang, mismatch. A generated program is valid
+     holds, in this order: compile crash, compile hang, compile memory,
+     internal error, refusal, run crash, run hang, run memory,
+     formatting, mismatch. A generated program is valid
      by construction, so a refusal is a finding as much as a crash. A
      mismatch names the groups of configurations that agree (`tree -O0,
      tree -O2 | pin -O0, pin -O2`), so a disagreement between compilers
@@ -1712,12 +1952,27 @@ generator never reads through an `Rc`.
     and a report written.
 
     `cryogate smith-farm --cryo <compiler> [--reference <compiler>]...
-    [--interpret] [--linux <compiler> [--linux-stdlib <directory>]]
-    --work <directory> --findings <directory> --seeds A..B [--hours H]
+    [--interpret] [--format] [--linux <compiler> [--linux-stdlib
+    <directory>]] --work <directory> --findings <directory> --seeds A..B
+    [--hours H]
     [--mutations J] [--jobs N] [--smith <cryosmith>] [--stdlib
-    <directory>] [--build-limit S] [--run-limit S] [--reduce-limit S] [--
-    <generation options>...]`. One host; a farm of several machines is
-    after 1.0 and not designed here.
+    <directory>] [--build-limit S] [--run-limit S] [--reduce-limit S]
+    [--memory-cap M] [-- <generation options>...]`. One host; a farm of
+    several machines is after 1.0 and not designed here. The nightly run is
+    `scripts/smith-farm-nightly.ps1` with the settings of
+    `tools/CryoSmith/farm/nightly.psd1` (swarm seeds - the farm is where
+    swarm programs run; verify checks only the default corpus - the
+    interpreter, the formatter's configuration, the pin as a reference, the Linux arm, six
+    hours from 01:00); its scheduled task is registered by hand
+    (`scripts/README.md`). The Linux arm is the stage-3 compiler and the
+    stdlib of the copy of the checkout that selfhost-check's Linux arm runs
+    from inside WSL (`$HOME/.cache/cryo-selfhost/<key>`, the key twelve hex
+    digits of the sha256 of the checkout's path): no Linux compiler is
+    built anywhere else on a Windows host. It is the compiler as the last
+    `make selfhost-check` in that checkout built it, which may be older
+    than the compiler under test the farm has just built; the script names
+    it and its version in the night's transcript, and refuses to start when
+    it does not run.
     - **Batches are the commands themselves.** The seeds A to B are taken
       in batches of four times `--jobs` (default: a quarter of the
       scheduler's CPU count, as the test-infrastructure decisions in

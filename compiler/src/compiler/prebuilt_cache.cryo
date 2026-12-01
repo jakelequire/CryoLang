@@ -11,21 +11,26 @@
 ///! whole.  Each use rewrites the directory's `last-use`, and a build that
 ///! makes a new archive removes the least recently used beyond the few a
 ///! machine runs at once.
+///!
+///! A source tree keeps its archives in its own `.bin`, except a tree a
+///! release shipped, whose `.bin` holds the file `shipped`: an installed
+///! tree may belong to another user or be replaced by the next upgrade, so
+///! it is only read.  Its shipped archives link as they are, and an archive
+///! it lacks is built in the user's cache instead (`home`).
 
 namespace compiler::prebuilt_cache;
 
 import compiler::build_manifest::{ ContentHasher, Manifest };
-import utils::log::{ Log, LogArea };
+import compiler::deps::cache::{ Cache };
+import compiler::utils::log::{ Log, LogArea };
+import compiler::utils::directory_lock::{ DirectoryLock };
 import std::fmt;
 import std::env;
-import std::thread;
-import std::time::duration::{ Duration };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
 import std::fs::directory::{ Directory, DirectoryEntries };
 import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
-import std::io::error::{ IoErrorKind };
 import std::process::command::{ Command, Output };
 import std::time::clock::{ SystemTime };
 
@@ -44,9 +49,10 @@ const ARCHIVE_IDLE_SECONDS: i64 = 3600;
 /// The file an archive's every use rewrites, so its time is the last use.
 const LAST_USE_NAME: string = "last-use";
 
-/// Lock attempts refused with the lock absent (200 ms apart) before the
-/// refusal is reported rather than waited out.
-const LOCK_REFUSALS_REPORTED: i64 = 25;
+/// The file in a source tree's `.bin` that marks the tree as shipped by a
+/// release, and so only read.
+const SHIPPED_NAME: string = "shipped";
+
 
 /// One archive's place: its directory, the key that names it, its
 /// manifest's file name, and what it is, for messages ("the stdlib
@@ -59,6 +65,24 @@ type struct PrebuiltCache {
 
     static new(directory: string, key: string, manifest_name: string, what: string) -> PrebuiltCache {
         return PrebuiltCache { directory: directory, key: key, manifest_name: manifest_name, what: what };
+    }
+
+    /// Whether the source tree at `root` was shipped by a release, so its
+    /// archives are only read.
+    static shipped(root: string) -> boolean {
+        return Path::from(root).join(".bin").join(SHIPPED_NAME).as_path().exists();
+    }
+
+    /// Where archives of the source tree at `root` are built and kept: the
+    /// tree's own `.bin`, or for a shipped tree `<cache root>/archives/<tree>`,
+    /// `tree` naming the sources they are built from (`stdlib`, `runtime`).
+    /// An archive's key names every input that decides its bytes, so the
+    /// trees of different releases share that directory without colliding.
+    static home(root: string, tree: string) -> PathBuf {
+        if (PrebuiltCache::shipped(root)) {
+            return Cache::cache_root().join("archives").join(tree);
+        }
+        return Path::from(root).join(".bin");
     }
 
     /// Whether the directory's manifest is there and records this key: the
@@ -79,11 +103,7 @@ type struct PrebuiltCache {
     /// Wait for the lock beside the directory.  Answers true holding it,
     /// with the archive still to build, or false when another build
     /// published the archive meanwhile (the lock is then not held).
-    /// Windows refuses to create a directory whose deletion is pending, so
-    /// a lock another build is releasing can fail to be taken with access
-    /// denied for a moment; only a failure that outlasts that is reported.
     take_lock(&this) -> Result<boolean, String> {
-        const lock: string = this.directory + ".lock";
         match (Path::from(this.directory).parent()) {
             Option::Some(parent) => {
                 match (Directory::create_all(parent)) {
@@ -95,58 +115,31 @@ type struct PrebuiltCache {
             }
             Option::None => { }
         }
-        mut refusals: i64 = 0;
+        mut lock: DirectoryLock = this.lock();
         loop {
-            match (Directory::create(Path::from(lock))) {
-                Result::Ok(_) => {
-                    // Another build may have finished it between the last
-                    // look and the lock.
-                    if (this.published()) {
-                        PrebuiltCache::release(lock);
-                        return Result::Ok(false);
-                    }
-                    return Result::Ok(true);
+            if (lock.attempt()?) {
+                // Another build may have finished it between the last look
+                // and the lock.
+                if (this.published()) {
+                    lock.release();
+                    return Result::Ok(false);
                 }
-                Result::Err(error) => {
-                    const held: boolean = match (error.kind) {
-                        IoErrorKind::AlreadyExists => { true }
-                        _                          => { Path::from(lock).exists() }
-                    };
-                    if (held) {
-                        refusals = 0;
-                    } else {
-                        refusals = refusals + 1;
-                        if (refusals > LOCK_REFUSALS_REPORTED) {
-                            return Result::Err(f"cannot take the lock {lock} to build {this.what}: {error}");
-                        }
-                    }
-                }
+                return Result::Ok(true);
             }
             if (this.published()) { return Result::Ok(false); }
-            // A lock older than any archive's build takes was left by one
-            // that died.
-            const expired: boolean = match (Path::from(lock).metadata()) {
-                Result::Ok(m)  => { SystemTime::now().unix_seconds() - m.modified_seconds() > LOCK_EXPIRY_SECONDS }
-                Result::Err(_) => { false }
-            };
-            if (expired) {
-                PrebuiltCache::release(lock);
-                continue;
-            }
-            thread::sleep(Duration::from_milliseconds(200));
+            lock.pause();
         }
     }
 
     /// Give up the lock `take_lock` took.
     unlock(&this) -> void {
-        PrebuiltCache::release(this.directory + ".lock");
+        this.lock().release();
     }
 
-    static release(lock: string) -> void {
-        match (Directory::remove_all(Path::from(lock))) {
-            Result::Ok(_)  => { }
-            Result::Err(_) => { }
-        }
+    /// The lock beside the directory.  One older than any archive's build
+    /// takes was left by a build that died.
+    lock(&this) -> DirectoryLock {
+        return DirectoryLock::new(Str::new(this.directory + ".lock"), f"to build {this.what}".as_str(), LOCK_EXPIRY_SECONDS);
     }
 
     /// Note that a build is about to link the archive in `directory`, so a
@@ -179,8 +172,8 @@ type struct PrebuiltCache {
                 mut output: Output = result;
                 if (!output.status().success()) {
                     mut report: String = f"building {this.what} in {this.directory} failed:\n";
-                    report.push(Str::from_raw(output.stdout().as_pointer(), output.stdout().length()));
-                    report.push(Str::from_raw(output.stderr().as_pointer(), output.stderr().length()));
+                    report.append(Str::from_raw(output.stdout().as_pointer(), output.stdout().length()));
+                    report.append(Str::from_raw(output.stderr().as_pointer(), output.stderr().length()));
                     return report;
                 }
                 // A warning the archive's build reports is the archive's
@@ -248,12 +241,12 @@ type struct PrebuiltCache {
         names.sort();
         for (mut i: i64 = 0; i < names.length(); i++) {
             const name: Str = names[i].as_str();
-            if (name.starts_with(&Str::new("."))) { continue; }
+            if (name.starts_with(".")) { continue; }
             const child: String = if (relative.length() == 0) { String::from_str(name) } else { f"{relative}/{name}" };
             const full: PathBuf = Path::from(root).join(child.as_str());
             if (full.as_path().is_directory()) {
                 PrebuiltCache::fold_sources(h, root, child.as_str());
-            } else if (name.ends_with(&Str::new(".cryo")) || name == Str::new("cryoconfig")) {
+            } else if (name.ends_with(".cryo") || name == Str::new("cryoconfig")) {
                 h.fold_text(child.as_str());
                 Manifest::fold_file::<ContentHasher>(h, full.as_path());
             }
@@ -301,7 +294,7 @@ type struct PrebuiltCache {
                         Option::Some(entry) => {
                             const name: Str = entry.name();
                             const at: PathBuf = parent.join(name);
-                            if (name.contains(&Str::new(".")) || !at.as_path().is_directory()) { continue; }
+                            if (name.contains(".") || !at.as_path().is_directory()) { continue; }
                             last_uses.push(PrebuiltCache::last_use_secs(at.as_path().as_str(), this.manifest_name));
                             archives.push(at);
                         }

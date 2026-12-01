@@ -35,9 +35,9 @@ import compiler::diag::fix_applier::{ FixApplier };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::diag::source_span::{ ProgramFileNames };
 import compiler::lex::lexer;
-import utils;
-import utils::log::{ Log, LogArea, LogLevel };
-import utils::time_trace::{ TimeTrace };
+import compiler::utils;
+import compiler::utils::log::{ Log, LogArea, LogLevel };
+import compiler::utils::time_trace::{ TimeTrace };
 import std::fmt;
 import std::fs::path::{ Path, PathBuf };
 import std::env;
@@ -68,7 +68,7 @@ import compiler::compilation_context::{
 };
 import compiler::compile_mode::{ CompileMode };
 import compiler::diag::{ ErrorCode };
-import compiler::module_graph::{ ModuleInfo, ModuleOrigin, ModulePackage, PackageRoots };
+import compiler::module_graph::{ ModuleInfo, ModuleOrigin, ModulePackage, PackageDeclaration, PackageLibrary, PackageRoots };
 import compiler::module_loader::{ ModuleLoader };
 import compiler::passes::pass_id::{ PassID, PassResult, Provision, ProvisionSet };
 import compiler::passes::pass_registry::{ PassRegistry };
@@ -81,7 +81,7 @@ import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::module_graph::{ ModulePath };
 import compiler::types::generic_registry;
 import compiler::resolver::lang_item::{ LangModule };
-import utils::worker_pool::{ WorkerPool };
+import compiler::utils::worker_pool::{ WorkerPool };
 
 // Default codegen worker count: the online CPU count.  Each module is emitted
 // on a worker thread in its own LLVM context (see the codegen loop).
@@ -143,6 +143,9 @@ type struct CompilerConfig {
     /// profile names the per-profile cache subtree and supplies the default
     /// optimization level / debug-info state.
     profile_override:    string;
+    /// `--overflow-checks=on|off`: 1 or 0, over the profile's
+    /// `overflow_checks`; -1 when the command line names neither.
+    overflow_checks_override: i32;
     /// Incremental build short-circuit. When true (default), a build whose
     /// inputs fingerprint matches the saved one and whose artifacts still
     /// exist is skipped, and a build manifest + fingerprint sidecar are
@@ -217,6 +220,7 @@ type struct CompilerConfig {
             opt_level_override:  -1,
             emit_debug_info:     false,
             profile_override:    "",
+            overflow_checks_override: -1,
             incremental:         true,
             release_static:      false,
             no_std:              false,
@@ -333,6 +337,14 @@ type struct CompilerInstance {
     /// intentionally leaked (it outlives the build).
     static dup_survivor(s: string) -> string {
         return String::from_str(Str::new(s)).into_raw();
+    }
+
+    /// `path`, written relative to the project, in the form the loader
+    /// indexes the project's files by: as written when the project root is
+    /// the current directory, below the root otherwise.
+    static under_project_root(project_root: string, path: Str) -> PathBuf {
+        if (project_root.length() == 0 || project_root.eq(".")) { return PathBuf::from(path); }
+        return Path::from(project_root).join(path);
     }
 
     /// Build a ProjectConfig view that compiles the `[lib]` half of a
@@ -490,9 +502,10 @@ type struct CompilerInstance {
     /// the language server's file outside any project all build this view.
     single_file_config(&this, source: string) -> ProjectConfig {
         mut config: ProjectConfig = ProjectConfig::default();
-        config.project_root = source.parent_directory();
-        config.entry_point  = source.basename();
-        config.project_name = source.stem();
+        const source_path: Path = Path::from(source);
+        config.project_root = String::from_str(source_path.parent().unwrap_or(Path::from(".")).as_str()).into_raw();
+        config.entry_point  = String::from_str(source_path.file_name().unwrap_or(Str::new(""))).into_raw();
+        config.project_name = String::from_str(source_path.stem().unwrap_or(Str::new(""))).into_raw();
         config.no_std       = this.config.no_std;
         config.no_runtime   = this.config.no_runtime;
         config.panic        = this.config.panic;
@@ -538,7 +551,7 @@ type struct CompilerInstance {
         // LSP picks the view whose discovery graph actually reaches
         // the file the user is editing; picking the lib unconditionally
         // would miss bin entry points (e.g. `src/main.cryo`) that no
-        // module under the lib's `_module.cryo` imports.
+        // module under the lib's `lib.cryo` imports.
         //
         // Heuristic:
         //   1. If the focus is a `[[bin]]` entry_point, use that bin view.
@@ -688,9 +701,17 @@ type struct CompilerInstance {
         if (base.lib.is_present() && base.bins.length() == 0) {
             Log::debug(LogArea::Driver, f"building lib '{base.lib.name}' from {base.lib.source_dir}");
             // Clone so `base` survives for the per-bin views below.
-            const lib_view: ProjectConfig = CompilerInstance::make_lib_view(base.clone());
+            mut lib_view: ProjectConfig = CompilerInstance::make_lib_view(base.clone());
+            // `cryo test` runs a library's tests from an executable: the
+            // library's files, from its lib.cryo, and the project's tests,
+            // with the test main.
+            if (this.config.test_mode) {
+                lib_view.target_type = TargetType::Executable;
+                lib_view.entry_point = Path::from(lib_view.source_dir).join("lib.cryo").into_raw();
+            }
             const r: CompilationResult = this.compile_project_with_config(lib_view);
             if (!r.success) { return r; }
+            if (!r.output_path.as_path().is_empty()) { last_output = PathBuf::from(r.output_path.as_str()); }
         }
 
         for (mut i: i64 = 0; i < base.bins.length(); i++) {
@@ -800,7 +821,7 @@ type struct CompilerInstance {
         // Release this target's arena chunks back to the OS (the bulk of the
         // per-target heap) so the next target builds from a low baseline
         // instead of climbing on top of the prior target's retained arena.
-        compiler::codegen::ast_arena::cryo_ast_arena_release();
+        compiler::ast::node_arena::cryo_ast_arena_release();
         return result;
     }
 
@@ -852,6 +873,11 @@ type struct CompilerInstance {
         Log::debug(LogArea::Driver, f"optimization level O{options.opt_level}, from {opt_level_source}");
         options.debug_info = ProjectConfig::profile_base_debug_info(config.profile)
             || this.config.emit_debug_info;
+        options.overflow_checks = if (this.config.overflow_checks_override >= 0) {
+            this.config.overflow_checks_override == 1
+        } else {
+            config.overflow_checks_for(config.profile)
+        };
         options.no_std = config.no_std;
         options.runtime = if (config.no_runtime) { Runtime::Freestanding } else { Runtime::Hosted };
         options.panic = if (config.resolve_panic_unwind()) { PanicMode::Unwind } else { PanicMode::Abort };
@@ -903,12 +929,12 @@ type struct CompilerInstance {
             _                => { false }
         };
         if (!lsp_owns_arena) {
-            compiler::codegen::ast_arena::cryo_ast_arena_reset();
+            compiler::ast::node_arena::cryo_ast_arena_reset();
             // Defensive: guarantee this target STARTS with arena routing OFF, so
             // its survivor construction (below, pre-activation) always lands in
             // libc - even on the impossible-by-construction path where a prior
             // target leaked the active flag.  The bracket re-enables it at Frontend.
-            compiler::codegen::ast_arena::cryo_alloc_arena_set_active(false);
+            compiler::ast::node_arena::cryo_alloc_arena_set_active(false);
         }
         // Same defensive reset for the LLVM context: dispose any leftover from
         // a prior target so this target starts on the global-context fallback
@@ -952,8 +978,8 @@ type struct CompilerInstance {
         for (mut ip: i64 = 0; ip < config.source_paths.length(); ip++) {
             effective_roots.push(config.source_paths[ip]);
         }
-        // Build mode: read the lockfile, materialize any missing git
-        // checkouts, harvest source roots.  Failure here means the user
+        // Build mode: read the lockfile, extract any missing commit from
+        // its bare clone, harvest source roots.  Failure here means the user
         // hasn't run `cryo fetch` yet (or the lockfile is stale relative
         // to cryoconfig); we surface a hard error rather than dropping
         // dep roots and reporting confusing "namespace not found"
@@ -984,15 +1010,47 @@ type struct CompilerInstance {
             stdlib_root: if (config.no_std) { PathBuf::new() } else { PathBuf::from(Str::new(stdlib_root)) },
             dep_roots:   [],
             dep_names:   [],
+            dep_identities: [],
+            declarations: [],
+            libraries: [],
         };
-        for (mut drc: i64 = 0; drc < dep_outcome.roots.length(); drc++) {
-            const dr_path: Str = Str::new(dep_outcome.roots[drc].path);
-            roots.dep_roots.push(if (config.project_root.length() == 0 || config.project_root.eq(".")) {
-                PathBuf::from(dr_path)
-            } else {
-                Path::from(config.project_root).join(dr_path)
+        for (mut dd: i64 = 0; dd < dep_outcome.declarations.length(); dd++) {
+            roots.declarations.push(PackageDeclaration {
+                declarer: dep_outcome.declarations[dd].declarer.clone(),
+                declared: dep_outcome.declarations[dd].declared.clone(),
             });
+        }
+        for (mut drc: i64 = 0; drc < dep_outcome.roots.length(); drc++) {
+            roots.dep_roots.push(CompilerInstance::under_project_root(
+                config.project_root, Str::new(dep_outcome.roots[drc].path)));
             roots.dep_names.push(String::from_string(dep_outcome.roots[drc].name));
+            roots.dep_identities.push(dep_outcome.roots[drc].package.clone());
+            if (dep_outcome.roots[drc].library) {
+                roots.libraries.push(PackageLibrary {
+                    package: ModulePackage::of(ModuleOrigin::Dep,
+                        String::from_string(dep_outcome.roots[drc].name),
+                        dep_outcome.roots[drc].package.clone()),
+                    file: roots.dep_roots[drc].join(Str::new("lib.cryo")),
+                    namespace: String::new(),
+                });
+            }
+        }
+        // The program's own `[lib]` is held to a library's rules in every
+        // build that indexes it, not only where a dependent compiles it: its
+        // `lib.cryo` declares the library's one namespace, and every file
+        // under its directory declares that one or one below.  The pre-scan
+        // indexes the files under the entry point's directory, so a library
+        // outside it is not part of this build.
+        if (config.lib.is_present() && config.lib.source_dir.length() > 0) {
+            const library_directory: PathBuf = CompilerInstance::under_project_root(
+                config.project_root, Str::new(config.lib.source_dir));
+            if (library_directory.as_path().starts_with(Path::from(root_path).parent().unwrap_or(Path::from(".")))) {
+                roots.libraries.push(PackageLibrary {
+                    package: ModulePackage::of(ModuleOrigin::Local, String::new(), String::new()),
+                    file: library_directory.join(Str::new("lib.cryo")),
+                    namespace: String::new(),
+                });
+            }
         }
         loader.set_package_roots(roots);
 
@@ -1070,7 +1128,7 @@ type struct CompilerInstance {
             // Deactivate the arena in case LSP mode activated it early (above);
             // no-op on the build path, which activates only at ~1396.  Keeps the
             // active flag from leaking past this pre-frontend early return.
-            compiler::codegen::ast_arena::cryo_alloc_arena_set_active(false);
+            compiler::ast::node_arena::cryo_alloc_arena_set_active(false);
             return CompilationResult::failed(ctx.diagnostics.error_count, ctx.diagnostics.warning_count);
         }
         ctx.modules_discovered = true;
@@ -1328,8 +1386,8 @@ type struct CompilerInstance {
                 const uinfo: ModuleInfo* =
                     &ctx.module_graph.modules[unplaced[ui]];
                 const uname: string = ctx.intern_table.shown(uinfo.path().decl_name());
-                cyc_msg.push(if (ui == 0) { Str::new(". Modules in the cycle: ") } else { Str::new(", ") });
-                cyc_msg.push(uname);
+                cyc_msg.append(if (ui == 0) { Str::new(". Modules in the cycle: ") } else { Str::new(", ") });
+                cyc_msg.append(uname);
             }
             ctx.emit_error(ErrorCode::E0501_CIRCULAR_IMPORT, cyc_msg);
             // Diagnostics are buffered until flush(); an early return that
@@ -1367,14 +1425,13 @@ type struct CompilerInstance {
         if (links_prebuilt_stdlib) {
             match (PrebuiltStdlib::ensure(stdlib_root, ctx.options.target_triple,
                     ctx.options.opt_level, ctx.options.debug_info, ctx.options.unwinds(),
-                    ctx.options.warnings_as_errors)) {
+                    ctx.options.overflow_checks, ctx.options.warnings_as_errors)) {
                 Result::Ok(found) => {
                     ctx.prebuilt_stdlib = Box::<PrebuiltStdlib>::new(found).into_raw();
                     Log::debug(LogArea::Driver, f"linking the stdlib archive {ctx.prebuilt_stdlib.archive()}");
                 }
                 Result::Err(reason) => {
-                    mut text: String = reason;
-                    ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR, text.as_c_string() as string);
+                    ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR, reason.as_c_string() as string);
                     ctx.diagnostics.flush();
                     return CompilationResult::failed(ctx.diagnostics.error_count, 0);
                 }
@@ -1394,8 +1451,7 @@ type struct CompilerInstance {
         if (links_runtime) {
             const failure: String = CompilerInstance::open_runtime(ctx, stdlib_root);
             if (failure.length() > 0) {
-                mut text: String = failure;
-                ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR, text.as_c_string() as string);
+                ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR, failure.as_c_string() as string);
                 ctx.diagnostics.flush();
                 return CompilationResult::failed(ctx.diagnostics.error_count, 0);
             }
@@ -1507,7 +1563,7 @@ type struct CompilerInstance {
         // clone at ~844, ctx.options.stdlib_root at ~879).  Deactivated before result
         // construction below (success) and in `project_failure_release` (every
         // pass-failure path), so the active flag never leaks past a target.
-        compiler::codegen::ast_arena::cryo_alloc_arena_set_active(true);
+        compiler::ast::node_arena::cryo_alloc_arena_set_active(true);
 
         // -- Per-target LLVM context: CREATE -----------------------------
         // Publish a fresh LLVMContextRef for this target's codegen.  All leaf
@@ -1810,9 +1866,11 @@ type struct CompilerInstance {
                         ModuleOrigin::Vendor => { n_vendor += 1; }
                     }
                 }
-                fmt::printf(
-                    "Building %s [%s]: %u local",
-                    config.project_name, config.profile, n_local);
+                // A library's build names its version beside its name.
+                const versioned: boolean = config.lib.version.length() > 0 && config.project_name.eq(config.lib.name);
+                fmt::printf("Building %s", config.project_name);
+                if (versioned) { fmt::printf(" %s", config.lib.version); }
+                fmt::printf(" [%s]: %u local", config.profile, n_local);
                 if (n_std > 0) { fmt::printf(", %u std", n_std); }
                 if (n_dep > 0) { fmt::printf(", %u dep", n_dep); }
                 if (n_vendor > 0) { fmt::printf(", %u vendor", n_vendor); }
@@ -2295,7 +2353,7 @@ type struct CompilerInstance {
         // manifest side-files) land in libc and outlive the next target's
         // reset.  Free/realloc still recognise arena pointers via `owns()`,
         // so this flip never strands a live arena block to libc `free`.
-        compiler::codegen::ast_arena::cryo_alloc_arena_set_active(false);
+        compiler::ast::node_arena::cryo_alloc_arena_set_active(false);
 
         // -- Per-target LLVM context: DISPOSE (success path) -------------
         // Codegen + linking are done (linking reads on-disk objects, not LLVM
@@ -2471,6 +2529,11 @@ type struct CompilerInstance {
             }
             pipeline.reset();
         }
+
+        // Every module has declared its names, and with them claimed every
+        // type-level language item: compiler-written references to one are
+        // answered now, so the name layer meets them answered.
+        PassRegistry::settle_lang_refs(ctx);
 
         pipeline.set_passes([PassID::NameResolution]);
         mut stamps: StampCheck = StampCheck::new(this.config.plant_unanswered_name);
@@ -2883,7 +2946,7 @@ type struct CompilerInstance {
         // chokepoint for all 12 pass-failure returns in
         // run_project, so the active flag never leaks past a
         // failed target into the next target's survivor construction.
-        compiler::codegen::ast_arena::cryo_alloc_arena_set_active(false);
+        compiler::ast::node_arena::cryo_alloc_arena_set_active(false);
         // Dispose this target's LLVM context too (frees any modules/types
         // built before the failure).  Single chokepoint for all 12
         // pass-failure returns, so the context never leaks past a failed target.
@@ -3057,7 +3120,7 @@ type struct CompilerInstance {
                 // Move into a local so the env value drops cleanly at scope
                 // exit; a borrowed cstr view builds the (independently
                 // allocated) candidate paths, which outlive the drop.
-                mut s: String = v;
+                const s: String = v;
                 const home_path: string = s.as_c_string() as string;
                 const cand_home_simple: string = home_path + "/stdlib";
                 if (Path::from(cand_home_simple + "/lib.cryo").exists()) {
@@ -3245,7 +3308,7 @@ type struct CompilerInstance {
                     // A leading unsigned count; the String drops at the
                     // arm's end.
                     match (u64::parse_radix_prefix(v.as_str().as_bytes(), 10)) {
-                        Option::Some(run) => { if (run.0 >= 1) { n = run.0 as u32; } }
+                        Option::Some(run) => { if (run.first >= 1) { n = run.first as u32; } }
                         Option::None      => { }
                     }
                 }
@@ -3264,7 +3327,7 @@ type struct CompilerInstance {
         match (env::var(Str::new("CRYO_CODEGEN_MODE"))) {
             Option::Some(v) => {
                 // The owned String drops at the arm's end, after the compare.
-                mut s: String = v;
+                const s: String = v;
                 const view: string = s.as_c_string() as string;
                 return view == "serial";
             }
@@ -3348,7 +3411,7 @@ type struct CompilerInstance {
         };
         const ll_rel: string = compiler::build_manifest::Manifest::path_module(mod_name);
         const ll_path: string = ir_dir.join(f"{ll_rel}.ll".as_str()).into_raw();
-        ProjectConfig::mkdir_p(Path::from(ll_path.parent_directory()));
+        ProjectConfig::mkdir_p(Path::from(ll_path).parent().unwrap_or(Path::from(".")));
         mut ll_err: i8* = null;
         const ll_rc: i32 = llvm::LLVMPrintModuleToFile(llvm_module, ll_path, &ll_err as mut void*);
         if (ll_rc != 0 && ll_err != null) {

@@ -105,13 +105,14 @@ or reads the store by identity.  Locked so far:
 | `module-by-path` | `ModuleGraph::module_named` | `compiler/src/compiler/module_graph.cryo` | written module path to its module |
 | `module-by-path` | `ModuleGraph::module_path_over` | `compiler/src/compiler/module_graph.cryo` | an import's written path to itself as a path to list modules within, when the graph holds a module at it or under it, whether or not it names a module (`import std::`) |
 | `module-by-path` | `ModuleGraph::modules_in_view` | `compiler/src/compiler/module_graph.cryo` | a path written in a body to the modules it names, among those the writing file can see: its own, the ones it imports, the prelude, or a package root written whole |
-| `loader-path` | `ModuleLoader::resolve_import_path` | `compiler/src/compiler/module_loader.cryo` | a module path written in an `import`, an `export` or a `module` line to the file of the module it names: a vendored library, a file declaring the namespace, or a file at the path on disk, only ever in a package the writing file's package may name (`ModulePackage::may_name`) |
+| `loader-path` | `ModuleLoader::resolve_import_path` | `compiler/src/compiler/module_loader.cryo` | a module path written in an `import`, an `export` or a `module` line to the file of the module it names: a vendored library, a file declaring the namespace, or a file at the path on disk, only ever in a package the writing file's package may name (`PackageRoots::may_name`): its own, the standard library, a vendored library, and the dependencies its own cryoconfig declares |
 | `loader-path` | `ModuleLoader::binding_of` | `compiler/src/compiler/module_loader.cryo` | a body path's head to the import of the file that binds it |
 | `loader-path` | `ModuleLoader::sub_module_file` | `compiler/src/compiler/module_loader.cryo` | a path's continuation past an import binding to the file of the sub-module it names |
 | `primitive` | `ResBase::is_primitive_spelling` | `compiler/src/compiler/resolver/res.cryo` | the fixed primitive table |
 | `primitive` | `ResBase::primitive_of_alias` | `compiler/src/compiler/resolver/res.cryo` | the fixed primitive table: alias keywords |
 | `primitive` | `ResBase::primitive_position` | `compiler/src/compiler/resolver/res.cryo` | the fixed primitive table: a primitive's position, which its definition is kept under |
-| `lang-item` | `GenericRegistry::claim_wellknown` | `compiler/src/compiler/types/generic_registry.cryo` | the fixed language-item table |
+| `lang-item` | `LangItem::named` | `compiler/src/compiler/resolver/lang_item.cryo` | the fixed language-item table: a `![language("name")]` directive's text to its item |
+| `lang-item` | `LangItem::derivable_spelled` | `compiler/src/compiler/resolver/lang_item.cryo` | the fixed table of derivable traits: a `with [...]` entry's leaf as written to the item it generates |
 | `lang-item` | `LangModule::is_written` | `compiler/src/compiler/resolver/lang_item.cryo` | the fixed table of modules the compiler imports on a program's behalf: whether an import's written path names one (the prelude a file already globs) |
 | `lang-item` | `IntrinsicKind::from_name` | `compiler/src/compiler/intrinsic_kind.cryo` | the fixed intrinsic table: an `intrinsic function` declaration's name to the operation it lowers as |
 | `intern` | `InternTable::intern` | `compiler/src/compiler/resolver/intern_table.cryo` | text to `SymbolStr` |
@@ -132,6 +133,329 @@ caller of a door, or an identity lookup.
 Decisions Jake made in plain text on questions the rules above leave open.
 Each is stated as the behaviour it requires; whether the compiler has it
 yet is recorded with the change that builds it, not here.
+
+### 2026-11-29
+
+739. **A language item is known before any name is resolved.**  An item
+     is claimed where its definition is minted: a type, trait, enum,
+     union, function or extern function when the name layer declares its
+     module's names, a method when the name layer defines it.  Every
+     reference compiler-written code makes to an item - a desugaring's,
+     and a derived implementation's head, bounds and body - is answered by
+     the item's definition once, after every module has declared its names
+     and before any module's names are resolved; the name layer finds it
+     answered and keeps that answer, as it keeps any node answered when it
+     was made, so no scope is asked for its spelling and nothing settles
+     it afterwards.  A spelling becomes an item only through the
+     `lang-item` door: the text of `![language("name")]`
+     (`LangItem::named`) and the leaf a `with [...]` entry is written with
+     (`LangItem::derivable_spelled`).  The definition behind an item is
+     read by the item, never by a name.  A type's place in the type arena
+     (the slice template, the thread scope) is given where the type is
+     created, asked by the same identity.  A second claim of one item is
+     refused while the names are declared, which stops the build there.
+     (Jake)
+
+740. **A text format's trait in a `with` clause derives the data-model
+     trait it is implemented through.**  `with [FromJson]` (`FromYaml`,
+     `FromToml`) generates the implementation of `FromValue`, and `ToJson`
+     (`ToYaml`, `ToToml`) that of `ToValue`, since every type with that
+     trait has the format's through an implementation for every type.
+     Which trait a format's trait is derived as is a fixed compiler table,
+     the six format traits being language items.  The entry still chooses
+     by its spelling (698) and is resolved where it is written; the type
+     check refuses it (E0318) unless it names the standard library's trait
+     of that name.  The generated head and bounds name the data-model
+     trait by identity, so the module need not import it.  Two entries
+     derived as one trait (`with [FromValue, FromJson]`) are refused
+     (E0318), and every refusal about a field names the entry as written.
+     (Jake)
+
+### 2026-11-28
+
+733. **A pointer is not read where its pointee's type is declared.**  A
+     `T*` passed where `T` is declared is refused everywhere a `&T` is
+     (731), with the fix writing `*value`: `iterate_references()` yields
+     a `T*`, and a free function used to read through it while a static
+     method and an enum payload took its address.  (Jake, the v1 freeze)
+
+734. **The freeze's last smaller calls.**  A result internal to the
+     standard library may stay a tuple; only a public two-value result is
+     a `Pair`.  The owner-as-view read of 728 keeps reading any `Copy`
+     `Deref` target.  Member lookup on an unbounded type parameter does
+     not ask the heads for every type (`T::from(value)` needs its bound
+     written), as 729 says.  `fmt::println(name)` with a `String` stays
+     refused for v1.0 and gets no overload: `name.as_str()` or an
+     f-string is written.  (Jake, the v1 freeze)
+
+735. **An implementation for no named type is a definition of its own.**
+     An implementation whose head names no type definition and no
+     primitive - one for a reference `&T`, a pointer `T*`, a type
+     parameter `T` - is registered by the name layer as a definition of
+     the module it is written in, and its methods are definitions of it.
+     So everything keyed by a method's definition (a generic method's
+     instances among them) works for its methods as for any other's.  An
+     implementation for a named type or a primitive is not one: its
+     methods stay definitions of that type.  (Jake, the v1 freeze)
+
+736. **A `for` loop consumes what it loops over, through `Iterable`.**
+     The loop's subject is an iterator when its type implements the
+     `Iterator` language item.  Otherwise it is asked once whether the
+     value itself implements the `iterable` language item (`Iterable`,
+     `iterate(this)`), and the loop drives what `iterate` returns, the
+     call stamped with the trait's item so no spelling is looked up.  No
+     method is found by its name, and nothing falls back to one.  A
+     `&Slice<T>`, found by the slice item's identity, is the one reference
+     read through first, as the compiler views a fixed array; every other
+     reference implements only what an implementation for the reference
+     gives it, so a loop over `&[T]` is refused, with help naming
+     `iterate_references()`, until `&T` iteration after v1.0.  Maps and
+     sets are `Iterable` only where their entries are `Copy`; a map's key
+     is looked up in one form, `map.get(&key)`.  The names are `Iterable`,
+     its associated type `Iteration`, a public `ArrayIterator`, and
+     `SliceIterator` made public.  (Jake, the v1 freeze)
+
+737. **A trait's type parameter may have a default, and a use that leaves
+     the argument out gets it.**  `type trait Eq<Rhs = This>`.  The uses
+     of a trait are an implementation head, a bound, and a supertrait; each
+     gives the trait the arguments it writes, then the default of each
+     parameter it leaves out, so `implement trait Eq for Str` is
+     `Eq<Str>`, `where T: Eq` is `T: Eq<T>`, and `Ord : Eq` is
+     `Eq<This>`, `This` there the type the subtrait is used on: a bound
+     `T: Ord` gives `T: Eq<T>`, which is `T: Eq`, and an implementation of
+     `Ord` for `Meters` needs `Eq<Meters>`.  The subject is passed into the
+     one walk that carries arguments to a supertrait
+     (`trait_arguments_along`); no reader substitutes it afterwards.  A
+     trait in a diagnostic leaves out each trailing argument its default
+     gives the subject, as a use would write it (`U: Eq`, not `U:
+     Eq<U>`).  A default is answered where the trait is declared, as a
+     type's is: its names carry the stamps of the trait's own scope, and a
+     use gives it only the arguments before it and the type the trait is
+     used on, which is what `This` names in it.  It goes through the
+     default expansion types already have (`expand_default_type_args`);
+     there is no new door and no lookup at the use.  An implementation
+     head leaving out a parameter with no default is refused (E0317).
+     An object type still writes every position.  Ordering, for every
+     generic parameter list (types, traits, functions): a parameter with
+     no default may not follow one with a default (E0321); a default sees
+     the parameters ahead of it and no later one, so naming its own
+     parameter or a later one is looked up where the declaration is
+     written without them (E0203 when nothing else has the name).  A
+     default is checked against a bound where it fills, as a written
+     argument is (E0306).  (Jake, the v1 freeze)
+
+738. **`==` is `Eq` at the right operand's type.**  `Eq` is `Eq<Rhs =
+     This>`, and `a == b` and `a != b` call the `equals` of the
+     implementation of `Eq<B>` for `A`, as `a + b` calls `Add<B, _>`'s
+     `add`: the operator's call is stamped with the trait and chosen among
+     the left operand's implementations by the right operand's type.  No
+     operand is converted.  The text implementations are `Str` and
+     `String` each at `string`, `Str` and `String`; a `string` on the left
+     keeps its primitive `==`.  Every use of `Eq` that writes no argument
+     (`T: Eq`, `Ord : Eq`, a derived implementation) is `Eq` of the type
+     itself.  A call stamped with its trait records the arguments its bound
+     gave it, and in a generic body the method chosen on a concrete
+     operand, so each copy calls the implementation chosen where the call
+     is written.  (Jake, the v1 freeze)
+
+### 2026-11-27
+
+728. **An owner is read as its view where the view is declared.**  At
+     every site that declares a type (an argument, a typed binding, a
+     returned or assigned value, a struct field, an array element), a
+     value whose `Deref` target is the declared type, where that target is
+     `Copy`, is read as `*value.deref()`.  It is the first question those
+     sites already share, answered by the `Deref` language item and the
+     value's implementation by identity: no new door, and no type named.
+     One step only, never chained with a converter.  (Jake, the v1 freeze)
+
+729. **A head for every type with no `where` clause answers a bound on a
+     type parameter.**  In a generic body, a bound on the body's own
+     parameter (`T: Make<T>`) holds when an implementation for every type
+     with no `where` clause gives it at those arguments, as when a bound
+     of the body does; 656's "any type whose arguments it binds" includes
+     a type parameter.  A head with a `where` clause does not answer for a
+     parameter.  It answers bounds only: member lookup on a parameter is
+     unchanged.  (Jake, the v1 freeze)
+
+730. **A `match` arm is a statement of its own.**  The temporaries an
+     arm's value borrows are released when the arm ends, before the arm's
+     locals, as the compiled code does; `cryo interpret` and the spec
+     follow it.  An `if` expression's branch stays an expression, whose
+     temporaries are released with the enclosing statement's.  (Jake, the
+     v1 freeze)
+
+731. **A reference is not read where its referent's type is declared.**
+     A `&T` passed where `T` is declared is refused everywhere (E0214),
+     with the fix writing `*value`: a free function read through it, a
+     static method and an enum payload took its address, and an instance
+     method was refused as a missing method.  A `T*` for `T` is 733's.
+     (Jake, the v1 freeze)
+
+732. **The freeze's smaller calls stand as built.**  A scoped thread's
+     panic that a `join` collected belongs to the caller of `join`; the
+     scope re-panics only for one no `join` took.  `SocketAddress::parse`
+     is the one socket-address parser.  A string pattern matches any
+     subject type a string converts to and that has `Eq`.  Buffered
+     readers and writers borrow their source; locks do not poison; HMAC is
+     the two concrete types `HmacSha256` and `HmacSha1`; `step_by` below 1
+     panics; the local UTC offset is a whole minute, UTC where the system
+     cannot place the instant.  The trait-bound budget is a named
+     constant.  (Jake, the v1 freeze)
+
+### 2026-11-26
+
+725. **`Str`'s text methods take their text by value.**  `contains`,
+     `starts_with`, `ends_with`, `find`, `find_last`, `split`,
+     `split_nonempty`, `split_once`, `split_once_from_end`, `strip_prefix`,
+     `strip_suffix`, `replace`, `equals_case_insensitive` and
+     `common_prefix_length` take a `Str`, not a `&Str`, so a literal
+     argument is converted where it is passed and a `String` is passed as
+     its view.  `Eq`, `Ord` and `Add` keep their trait shapes.  (Jake, the
+     v1 freeze)
+
+726. **A `string` keeps `length` and `eq` and nothing else.**  They are
+     the door for a NUL-terminated string from C, and may be removed after
+     1.0.  `parse_int`, `join`, `split_char`, `to_ascii_upper`,
+     `extension` and `common_prefix_length` are deleted; a number is read
+     by `Str.parse::<T>()`, which is `T::try_from(Str)`, so 718's one
+     reader stands without `string.parse_int`.  (Jake, the v1 freeze)
+
+727. **The standard library's stability tiers.**  Stable: every module
+     but those named here, networking's addresses, DNS and TCP and UDP
+     sockets included.  Preview, which may change shape in a 1.x:
+     `net::http`, `net::http2`, `net::ws`, `net::tls`.  Unstable: `ffi`
+     and `sys`.  A standard-library enum may gain variants (`Option`,
+     `Result`, `Ordering` and `Bound` excepted), so a `match` over one
+     keeps a `_` arm.  `printf`, `eprintf` and `format` stay public as
+     the legacy text path.  (Jake, the v1 freeze, the four fixed enums
+     included)
+
+724. **The HTTP/2 and WebSocket wire records are internal.**  HTTP/2's
+     decoded `Frame`, the `Settings` record a connection folds and the
+     buffered stream's `read_http2_frame` are internal to the standard
+     library, and WebSocket's `frame` and `handshake` modules are internal
+     modules.  `HeaderCodec` and `Http2Connection` stay public, so a
+     connection still takes a caller's own header codec; the protocol's
+     constants and `queue_http2_frame` stay public.  A test peer writes
+     and reads frames by hand.  The chunked encoder, which nothing in the
+     standard library called, is deleted with its module.  (Jake for the
+     records and the two public types; the encoder's deletion is
+     provisional)
+
+### 2026-11-25
+
+723. **`Error` is a prelude name; its carriers are imported.**  The prelude
+     lists `core::common`, a module that re-exports `Error` alone from
+     `std::core::error`, since a prelude module binds every name it offers
+     and `std::core::error` offers `ErrorReport` and `BoxedError` too.  Both
+     carriers are reached through `std::core::error` or the `std::core`
+     facade.  `BoxedError` owns an error of any type and every `Error`
+     converts into it through `From`, beside `ErrorReport`'s `From`; neither
+     carrier implements `Error`.  (Jake, who named the carrier `BoxedError`; its API
+     delegated)
+
+722. **The prelude binds the panic helpers from `std::core::panic`, and
+     `std::core` is not a prelude module.**  `panic`, `assert`,
+     `unreachable` and `todo` are declared in `std::core::panic`, which
+     the prelude lists in place of `core::_module`, so they stay bare in
+     every file through the same prelude tier.  A body path through
+     `core` (`core::panic(...)`, `core::mem::swap(...)`) reaches nothing
+     in a file that does not import `std::core`, a file of `std::core`'s
+     own children included: a module's parent is not in its view.  The
+     `std::core` facade re-exports core's types and traits from their
+     own modules with brace exports (`import std::core::{ TryFrom,
+     NonNull };`); since the module is out of the prelude, those exports
+     bind nothing bare.  (Jake)
+
+721. **YAML is `std::encoding::yaml`, a safe subset of YAML 1.2 with the
+     core schema, read into and written from the shared `Value`.**
+     `yaml::Yaml::parse(text)` reads the one document a text holds (none
+     is null, two or more `MultipleDocuments`), `Yaml::parse_all(text)`
+     every document; `Yaml::to_text(&value)` writes flow style on one
+     line and `Yaml::to_pretty_text(&value)` block style.  Read: block and
+     flow collections, plain, quoted and block scalars, comments,
+     documents, anchors and aliases, an alias being a copy of its node
+     and a document's copies bounded by `MAX_EXPANDED_NODES` nodes.
+     Refused, each with a `YamlErrorKind` of its own: tags outside the
+     core schema, complex keys (an anchor or a tag on a key among them),
+     the merge key `<<`, directives and a repeated key.  A plain scalar's
+     type is the core schema's, so `yes` is text; a key is text whatever
+     its spelling.  `Value`, `Object` and `Number` are `Clone`.  (Jake;
+     the subset's edges, the error kinds, the expansion limit and the
+     writer's shapes delegated)
+
+720. **An enum discriminant is a compile-time integer expression.**  It is
+     parsed as an expression and folded by `ConstEval`, the folder of
+     every other compile-time integer, once names are resolved; the type
+     arena's tags and a constant written `Enum::Variant` both read it
+     through `ConstEval::variant_tag`.  Its names are resolved where the
+     enum is declared, as a constant's initializer's are, so a variant of
+     the same enum is written `Enum::Variant` and a bare name is looked up
+     as any bare name is there.  A discriminant that does not fold is
+     E0065 at the variant, which replaces 647's E0102 for a float literal
+     in that place; one past 64 bits is E0010, an overflow in its
+     operands' type E0465, and a value two variants share E0064, now
+     checked when the tags are folded rather than before resolution.
+     (Jake; the scope of its names, the codes and the wording delegated)
+
+719. **The data model the text formats share is `std::encoding::value`,
+     and a format's entry points are statics of its own type.**  `Value`,
+     `Number`, `Object`, `ToValue`, `FromValue` and `ValueDecodeError` carry
+     no format's name; a type derives the conversions as `with [ToValue,
+     FromValue]`.  The model's error is `ValueDecodeError`, not
+     `DecodeError`, which is the byte codecs' (`std::encoding::error`).  JSON is `json::Json::parse(text)`,
+     `Json::to_text(&value)` and `Json::to_pretty_text(&value)`; no free
+     `parse` or `stringify` is kept beside them, and `std::encoding::json`
+     offers only JSON's own names.
+
+### 2026-11-24
+
+718. **`string.parse_int` reads decimal text and can fail; a literal's
+     value is the lexer's to read.**  `parse_int<T>()`, `where T: Integer +
+     TryFrom<Str>`, returns `Result<T, ConversionError>` and is
+     `T::try_from(Str::new(text))`: one reader, so the two cannot
+     disagree, and bad input is an `Err`, never 0 or a wrapped value.
+     Every integer width, `usize`, `isize`, `u128` and `i128` included,
+     has `TryFrom<Str>`.  An integer literal's value, in an expression or
+     a pattern, is read only by `Lexer::integer_literal_value` from its
+     lexeme and the type suffix the lexer found in it; a literal or range
+     pattern keeps that suffix for each bound, and a `-` the parser
+     records before a pattern's lexeme negates the value at 128 bits.  A
+     range pattern's bounds are ordered as the subject's values are,
+     unsigned for an unsigned integer or a `char`.  Supersedes the
+     wrapping `parse_int` of 620 and the literal reading by
+     `string.parse_int` of 644.  (Jake)
+
+717. **`ByteReader` and `ByteWriter` take the integer type as a type
+     argument and name the byte order.**  `read_big_endian<T>()`,
+     `read_little_endian<T>()`, `write_big_endian<T>(value)` and
+     `write_little_endian<T>(value)`, `where T: Integer`, replace one
+     method per width and order: the type sets how many bytes, every
+     width from `u8` to `i128` included, and the order is in the name,
+     since it is always a constant where the call is written.  A
+     one-byte type reads and writes the same in either order.  A read
+     that finds too few bytes fails with `UnexpectedEof` and does not
+     move.  (Jake)
+
+716. **`String.append` adds text; `String.push` adds one `char`.**
+     `append` and `try_append` take any `T: Display`: text is copied in,
+     every other type is formatted, and `append` returns the string so
+     calls chain (`out.append(count).append(" items")`).  `push(c)`
+     appends one scalar, the element a `String` is a sequence of and the
+     one `pop` removes, so `push` means "add one element" on a `String`
+     as on an `Array`; `push_repeated(c, count)` appends `count` copies.
+     Every `char` is encoded by the one private encoder behind
+     `FormatWrite.write_char`, which writes a surrogate or an
+     out-of-range value as U+FFFD.  (Jake)
+
+### 2026-11-23
+
+715. **Nothing is exported at the root of `std`.**  A standard library
+     module offers its common names one level up, from its own facade
+     (`import std::sync::{ Mutex };`), and `stdlib/lib.cryo` exports
+     nothing: `import std::{ String };` and `std::Range` stay refused.
+     The text types are reached bare through the prelude instead.  (Jake)
 
 ### 2026-11-16
 
@@ -185,6 +509,55 @@ yet is recorded with the change that builds it, not here.
 706. **`thread::sleep` takes a `Duration`**, as `time::clock::sleep`
      does, and there is no `sleep_ms`: a length of time is written as a
      `Duration` wherever the library takes one.  (Jake)
+
+### 2026-11-16
+
+710. **A package's module paths name only the packages its own cryoconfig
+     declares.**  A path written in an `import`, an `export` or a `module`
+     line names a file of the writer's own package, of the standard
+     library, of a vendored C library, or of a dependency the writer's
+     package lists in its own `[dependencies]`, and of no other package in
+     the build.  The program is a package: it names its direct
+     dependencies, not its dependencies' dependencies.  A path whose only file is in
+     an undeclared package is E0508 at the path, naming that package and
+     the cryoconfig to add it to.  Packages are told apart by their
+     directory, canonicalized, so two spellings of the path to one package
+     are one package.  Supersedes the rule that let a dependency name any
+     package but the program's.  (Jake)
+
+711. **A top-level namespace belongs to one package in a build.**  Two
+     packages whose files declare the same first namespace segment - the
+     program and a dependency, two dependencies, or any package and the
+     standard library's `std` - are E0507 before any import is resolved,
+     naming both packages and a file of each.  An import of the namespace
+     would otherwise name whichever file was indexed last, and the two
+     packages' symbols would share mangled names.  `alias` in a dependency
+     entry is refused: an import names a dependency by the namespace its
+     files declare, and no entry renames it.  (Jake)
+
+712. **A library's namespace is the one its `lib.cryo` declares.**  A
+     dependency's `[lib]` has a `lib.cryo` in its `source_dir`, and the
+     namespace that file declares is the library's, the one a program
+     imports it by; no cryoconfig key names it, so nothing can disagree
+     with the file.  A dependency library with no `lib.cryo`, or whose
+     `lib.cryo` declares no namespace, is E0509 before any import is
+     resolved.  `cryo init` writes a library's `lib.cryo` beginning with
+     that namespace.  (Jake)
+
+713. **A library has one top-level namespace.**  Every file of a
+     dependency library declares its `lib.cryo`'s namespace or one below
+     it, matched on whole segments; a file declaring any other is E0510
+     before any import is resolved, naming the namespace, the library's and
+     the file.  The namespace rule (711) then compares one name per
+     library.  (Jake)
+
+714. **A library's rules hold in its own project's build.**  712 and 713
+     apply to a project's own `[lib]` in every build of it that indexes the
+     library's directory, not only where a dependent compiles it, so a
+     library is refused where it is written rather than where it is first
+     used.  The library's files there are those under its `source_dir`: a
+     binary's entry point beside it is the program's.  (Decided on Jake's
+     behalf; his to overrule.)
 
 ### 2026-11-12
 
@@ -618,14 +991,18 @@ yet is recorded with the change that builds it, not here.
      the connection chooses for itself are private; `Frame`, `Settings`,
      `HeaderField` and `RequestOnStream` are plain records with public
      fields; `Http2Connection` keeps its state private behind its
-     handshake, request, serve and frame-level calls.  Sockets, TLS
-     streams and their futures keep their handles private behind public
-     methods; the TLS error normaliser is private to the futures that use
-     it; the unused ALPN length constant, which held the wrong length, is
-     deleted.  WebSocket's records and handshake functions are public and
-     its own caps private.  (Jake for headers, the conversion, the
-     preface, the normaliser and the constant; the rest delegated under
-     587)
+     handshake, request, serve and frame-level calls.  Sockets and TLS
+     streams keep their handles private behind public methods, and the
+     operation futures behind those methods are internal: TCP's and UDP's
+     futures with their outcome records, the module `net::tls::future`,
+     `TlsStream::from_parts` and the contexts' `start_connect` and
+     `start_accept`, since a program awaits the sockets' and the
+     contexts' `async` methods.  The TLS error normaliser is private to
+     the futures that use it; the unused ALPN length constant, which held
+     the wrong length, is deleted.  WebSocket's records and handshake
+     functions are public and its own caps private.  (Jake for headers,
+     the conversion, the preface, the normaliser, the constant and the
+     internal futures; the rest delegated under 587)
 
 600. **The unused-code lints run on the package being built.**  W0001,
      W0002 and W0009 report a module that belongs to the package a build
@@ -669,7 +1046,7 @@ yet is recorded with the change that builds it, not here.
      `Display` writes through `write_char`.  The format spec's fill, the
      JSON escape decoder and serializer, the HTTP client's decimal writers
      and the test runner's number text use these instead of their own
-     loops.  (Jake)
+     loops.  (Jake)  Superseded by 716.
 
 604. **A `?` in a generic body converts through a bound.**  A generic
      body is typed once, by its bounds, and every instance carries what
@@ -729,7 +1106,7 @@ yet is recorded with the change that builds it, not here.
      so no stored value keeps a borrow of a hole past the call.
      `FormatWrite.write(arguments)` is a default every sink gets, and
      `Formatter.write(arguments)` writes through a formatter;
-     `String.push(f"...")` still builds the text first.  A number in a
+     `String.append(f"...")` still builds the text first.  A number in a
      hole with a spec is rendered on the stack.  `Stdout` and `Stderr`
      are no longer `FormatWrite` sinks: they write text through
      `io::Write.write`, whose name the default made ambiguous on them.
@@ -945,7 +1322,7 @@ yet is recorded with the change that builds it, not here.
      `cmp::min`/`max`/`clamp` order any `Ord` type, `math::align_up`
      aligns a size, and `f32.min`/`max` and `f64.min`/`max` keep the
      NaN-ignoring float `min`/`max`.  `f32` has `f64`'s class methods.
-     (Jake)
+     (Jake)  The wrapping `parse_int` is superseded by 718.
 
 621. **A constant pattern is held to the subject's type.**  A constant
      pattern - a bare name, a module path or a type path - matches only
@@ -1135,21 +1512,25 @@ yet is recorded with the change that builds it, not here.
      gated to POSIX, the only target that calls them.  (Jake; each split
      delegated)
 
-635. **`future` is marked.**  `Future`, `Poll`, `Waker`, `Context`,
-     `block_on`, the sample futures, `Sleep`, the combinators with
-     `Futures` and `Elapsed`, `Executor`, `JoinHandle` and `JoinError` are
-     public, and so is the blocking pool: `BlockingJob` with its `init`,
-     `arm`, `retain` and `release`, the job states, `BlockingPool` and its
-     default ceiling, since a caller embeds a job in a block of its own and
-     submits it.  A waker's vtable and data, a context's waker (read
+635. **`future` is marked.**  `Future`, `Poll`, `Waker` (with `new`, the
+     way to build a waker for an executor that is not the library's),
+     `Context`, `block_on`, `Ready`, `Sleep`, `Futures` and `Elapsed`,
+     `Executor`, `JoinHandle`, `JoinError` and `Task` are public.  The
+     combinators' machines (`Join`, `TryJoin`, `Select`, `Timeout`) are
+     internal: `Futures`' statics return `implement Future<...>`, so a
+     program names the output and never the machine.  The blocking pool is
+     internal - `BlockingJob`, the job states, `BlockingPool` and its
+     default ceiling - since work that blocks goes to
+     `Task::spawn_blocking`.  `PendingThenReady`, a fixture pending a set
+     number of times, is public in `std::test::pending`, beside the other
+     test support.  A waker's vtable and data, a context's waker (read
      through `waker()`), a sleep's deadline and arming, every combinator's
      children and progress, and a job's header past its methods are
-     private; a job's state is read through `arm`.  The pool's queue, its
-     threads' loop and a job's completion are private, and
-     `BlockingPool::set_current`, which an executor worker calls to publish
-     its pool, is internal, as the reactor is.  The executor's tasks,
-     queue, shared blocks, thunks and worker are private behind `spawn`,
-     `block_on` and the join handle.  (Jake; each split delegated)
+     private.  The pool's queue, its threads' loop and a job's completion
+     are private.  The executor's tasks, queue, shared blocks, thunks and
+     worker are private behind `spawn`, `block_on` and the join handle.
+     (Jake, the internal machines and the fixture's move included; each
+     split delegated)
 
 636. **`collections` is marked.**  `Array`, `String`, `HashMap`,
      `HashSet`, `Pair`, `RawBuffer` and `from_iter` are public with every
@@ -1268,7 +1649,8 @@ yet is recorded with the change that builds it, not here.
      `char.is_whitespace`.  A tuple index too large for a `u64` is no tuple
      index (E0204); it used to wrap.  `IoError::from_windows_error` and
      `IoError::from_wsa` are `match`es on the `syscall` constants.
-     (Jake; the identifier rule's home delegated)
+     (Jake; the identifier rule's home delegated)  Reading a literal's text
+     by `string.parse_int` is superseded by 718.
 
 645. **The compiler and the LSP split names and join paths through the
      standard library.**  A qualified name's head, leaf, parent and segment
@@ -1322,7 +1704,7 @@ yet is recorded with the change that builds it, not here.
      scalar value, so no `char` holds one and UTF-8 has no encoding of
      one.  The lexer refuses it where it refuses a malformed octal escape,
      so the escape decoder only ever meets a scalar value, and the
-     compiler encodes a string's `\u{...}` through `String.push_char`; its
+     compiler encodes a string's `\u{...}` through `String.push`; its
      own UTF-8 encoder is gone.  An f-string's `\u{...}` is refused the
      same way (654).  (Jake; the code and wording delegated)
 
@@ -4925,7 +5307,6 @@ dropped or deferred says so; a deferred one is listed in
 - **Q3.** A module cycle is E0501, which names the modules in the cycle.
   Whether it prints the cycle's path, in order, is open; see
   `docs/roadmap.md`.
-- **Q4.** Whether `std::Range` is a name: nothing re-exports `Range` at the
-  root of `std` today, so the path is refused.  Open; see
-  `docs/roadmap.md`.
+- **Q4.** *Answered by 715.* `std::Range` is not a name: nothing is
+  exported at the root of `std`.
 - **Q13.** *Answered by D68.*

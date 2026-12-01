@@ -17,12 +17,12 @@
 namespace compiler::types::trait_checker;
 
 import compiler::ast::{
-    declaration, expression, node, ObjectForm, pattern, statement, TraitBound, TraitRef,
-    TypeAnnotation, Visibility
+    declaration, expression, node, ObjectForm, pattern, ProjectionAnnotation, statement,
+    TraitBound, TraitRef, TypeAnnotation, Visibility
 };
 import compiler::types::{
     generic, user_defined, compound, type_base, arena, type_ref,
-    substitution, inference, generic_registry, ownership, TypeKind
+    substitution, inference, generic_registry, ownership, TypeKind, RefMutability
 };
 import compiler::diag::{ diagnostic, ErrorCode, sink, source_span };
 import compiler::resolver::{ intern_table, symbol_str };
@@ -45,8 +45,14 @@ import compiler::types::ownership::{ OwnershipQuery };
 import compiler::types::substitution::{ TypeSubstitution };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
-import compiler::types::resolver::{ TypeResolver };
+import compiler::types::resolver::{ ResolutionContext, TypeResolver };
 
+/// How many steps a trait-bound question may take to a type no smaller than
+/// the one that asked it before it is refused as a cycle
+/// (`TraitChecker::type_implements_trait`).  Steps to a smaller type - a
+/// pointee, an element, a part - are free, so the budget bounds only a chain
+/// that repeats a question or grows its type.
+const BOUND_STEP_BUDGET: i32 = 16;
 
 /// Read-only trait-satisfaction query engine. See file header.
 type struct TraitChecker {
@@ -76,11 +82,15 @@ type struct TraitChecker {
     ///   2. If the impl has a `where T: Eq` clause, recursively verify
     ///      `X: Eq` with the impl's generic params bound to the
     ///      InstantiatedType's args.
-    /// `depth` guards against pathological loops in cyclic impl chains;
-    /// the depth limit is conservative (we don't expect realistic chains
-    /// past a handful of levels) and a depleted depth conservatively
-    /// returns false so an unsatisfiable bound never accidentally enables
-    /// body specialization.
+    /// `depth` counts the steps of the chain of questions that led here
+    /// whose subject was no smaller (`TypeArena::term_size`) than the type
+    /// that asked it: a pointee, an element, or a where-clause bound on a
+    /// type the subject is made of is a smaller question and is not counted,
+    /// so a chain as long as its type is deep (a wrapper per piece of an
+    /// interpolated string) is answered, while a cycle - the same question
+    /// again, or one about an ever larger type - spends the budget and
+    /// stops.  A spent budget returns false so an unsatisfiable bound never
+    /// enables body specialization.
     /// `trait_name` is the trait's IDENTITY (`TraitRef::identity()`, a
     /// stamped annotation, or `GenericRegistry::wellknown`), never a written
     /// leaf: the marker comparisons below are identity comparisons, and a leaf
@@ -89,8 +99,8 @@ type struct TraitChecker {
     /// The trait-impl registry is keyed by that identity too, so one name
     /// asks both questions.
     type_implements_trait(&this, ty: TypeRef, trait_name: DefId, depth: i32) -> boolean {
-        if (depth >= 16) {
-            // Depth budget exhausted on a deep or cyclic impl/where-clause
+        if (depth >= BOUND_STEP_BUDGET) {
+            // Budget spent on a cyclic or ever-growing impl/where-clause
             // chain. Return false (unchanged) so an unsatisfiable bound never
             // accidentally enables body specialization - but surface a clean
             // diagnostic. Without this, the `false` propagates into
@@ -104,7 +114,8 @@ type struct TraitChecker {
             const tn: string = this.intern_table.shown(this.arena.defs.path_of(trait_name));
             this.diagnostics.emit(Diagnostic::error(
                 ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-                fmt::format("trait-bound resolution exceeded the recursion limit (16) while checking `%s`; the impl or where-clause chain may be cyclic", tn)));
+                fmt::format("trait-bound resolution exceeded the recursion limit (%d steps to a type no smaller than the one before) while checking `%s`; the impl or where-clause chain may be cyclic",
+                    BOUND_STEP_BUDGET, tn)));
             return false;
         }
 
@@ -153,7 +164,7 @@ type struct TraitChecker {
             const t_ptr: Type* = this.arena.lookup(ty);
             if (t_ptr != null && t_ptr.kind == TypeKind::Pointer) {
                 const pt: PointerType* = t_ptr.as_pointer();
-                return this.type_implements_trait(pt.pointee, trait_name, depth + 1);
+                return this.type_implements_trait(pt.pointee, trait_name, depth);
             }
 
             // A non-pointer `Copy` type owns no resources, so dropping it is a
@@ -176,7 +187,7 @@ type struct TraitChecker {
         // implementation of each holds exactly when the element's does.
         const array_t: Type* = this.arena.lookup(ty);
         if (array_t != null && array_t.kind == TypeKind::Array && this.answered_through_slice(trait_name)) {
-            return this.type_implements_trait(array_t.as_array().element, trait_name, depth + 1);
+            return this.type_implements_trait(array_t.as_array().element, trait_name, depth);
         }
 
         const object_t: Type* = this.arena.lookup(ty);
@@ -213,6 +224,23 @@ type struct TraitChecker {
         return false;
     }
 
+    /// Whether the bound `tr` on `subject`, a fixed array, asks a trait its
+    /// slice answers at the array's own type - every argument, `subst`
+    /// applied, the array itself (`[u8; 4]: Eq<[u8; 4]>`, what `Eq`'s
+    /// `Rhs = This` gives it): the slice stands in for `&This`, so that is
+    /// the question `type_implements_trait` answers for the array.  At any
+    /// other argument no implementation can name the array's length.
+    slice_answers_at(&this, subject: TypeRef, tr: const TraitRef*, subst: TypeSubstitution*) -> boolean {
+        const array_t: Type* = this.arena.lookup(subject);
+        if (array_t == null || array_t.kind != TypeKind::Array) { return false; }
+        if (!this.answered_through_slice(tr.definition())) { return false; }
+        for (mut ai: i64 = 0; ai < tr.argument_types.length(); ai++) {
+            const arg: TypeRef = if (subst != null) { subst.apply(tr.argument_types[ai], this.arena) } else { tr.argument_types[ai] };
+            if (!arg.equals(subject)) { return false; }
+        }
+        return true;
+    }
+
     /// The traits `answered_through_slice` accepts, those this program's
     /// module graph declares.
     traits_answered_through_slice(&this) -> [DefId] {
@@ -244,7 +272,8 @@ type struct TraitChecker {
         mut traits: [DefId] = [];
         if (this.generic_registry == null) { return traits; }
         const items: [LangItem] = [LangItem::Primitive, LangItem::Numeric, LangItem::Integer,
-                                   LangItem::SignedInteger, LangItem::UnsignedInteger, LangItem::Float];
+                                   LangItem::SignedInteger, LangItem::UnsignedInteger, LangItem::Float,
+                                   LangItem::Bitwise];
         for (mut i: i64 = 0; i < items.length(); i++) {
             const trait_def: DefId = this.generic_registry.wellknown(items[i]);
             if (trait_def.is_valid()) { traits.push(trait_def); }
@@ -265,8 +294,9 @@ type struct TraitChecker {
     /// Whether `ty` has the primitive trait `trait_def`: `Primitive` is
     /// every integer, float, `boolean`, `char` and `string`; `Numeric` the
     /// integers and floats; `Integer` the integers, `SignedInteger` and
-    /// `UnsignedInteger` each sign's; `Float` the floats.  False for any
-    /// other trait.
+    /// `UnsignedInteger` each sign's; `Float` the floats; `Bitwise` the
+    /// integers and `boolean`, the types whose bits are their value.  False
+    /// for any other trait.
     primitive_trait_admits(&this, trait_def: DefId, ty: TypeRef) -> boolean {
         const t: Type* = this.arena.lookup(ty);
         if (t == null || this.generic_registry == null) { return false; }
@@ -285,6 +315,9 @@ type struct TraitChecker {
             return integer && !t.int_kind().is_signed();
         }
         if (trait_def.equals(this.generic_registry.wellknown(LangItem::Float))) { return float; }
+        if (trait_def.equals(this.generic_registry.wellknown(LangItem::Bitwise))) {
+            return integer || t.kind == TypeKind::Bool;
+        }
         return false;
     }
 
@@ -388,7 +421,7 @@ type struct TraitChecker {
     /// `implementation_at`, sharing the recursion budget of the bound check
     /// that asks it.
     implementation_at_depth(&this, trait_def: DefId, args: &[TypeRef], value: TypeRef, depth: i32) -> DeclarationNode* {
-        if (this.generic_registry == null || depth >= 16) { return null; }
+        if (this.generic_registry == null || depth >= BOUND_STEP_BUDGET) { return null; }
         const heads: [DeclarationNode*] = this.generic_registry.heads_for(trait_def, value, this.intern_table);
         for (mut i: i64 = 0; i < heads.length(); i++) {
             const block: mut ImplBlock* = DeclarationNode::impl_of(heads[i]);
@@ -434,15 +467,36 @@ type struct TraitChecker {
 
     /// The trait `tr` names, as a diagnostic shows it: with the arguments a
     /// bound on a type that is not a parameter gives it, substituted by
-    /// `subst` (`From<OtherError>`), else its leaf.
-    trait_as_required(&this, tr: const TraitRef*, subst: TypeSubstitution*) -> string {
+    /// `subst` (`From<OtherError>`), else its leaf.  A trailing argument
+    /// that the trait's default gives `subject` is left out, as a use on
+    /// `subject` leaves it out: `U: Eq`, not `U: Eq<U>`, for `Eq<Rhs = This>`.
+    trait_as_required(&this, tr: const TraitRef*, subst: TypeSubstitution*, subject: TypeRef) -> string {
         mut shown: string = this.intern_table.resolve(tr.path[tr.path.length() - 1]);
+        mut args: [TypeRef] = [];
         for (mut ai: i64 = 0; ai < tr.argument_types.length(); ai++) {
-            const arg: TypeRef = if (subst != null) { subst.apply(tr.argument_types[ai], this.arena) } else { tr.argument_types[ai] };
-            shown = shown + (if (ai == 0) { "<" } else { ", " }) + this.arena.format_display(this.arena.lookup(arg));
+            args.push(if (subst != null) { subst.apply(tr.argument_types[ai], this.arena) } else { tr.argument_types[ai] });
         }
-        if (tr.argument_types.length() > 0) { shown = shown + ">"; }
+        mut count: i64 = args.length();
+        while (count > 0 && this.type_resolver != null) {
+            mut before: [TypeRef] = [];
+            for (mut ai: i64 = 0; ai < count - 1; ai++) { before.push(args[ai]); }
+            const filled: [TypeRef] = this.type_resolver.trait_arguments_with_defaults(tr.definition(), before, subject);
+            if (filled.length() < count || !filled[count - 1].equals(args[count - 1])) { break; }
+            count = count - 1;
+        }
+        for (mut ai: i64 = 0; ai < count; ai++) {
+            shown = shown + (if (ai == 0) { "<" } else { ", " }) + this.arena.format_display(this.arena.lookup(args[ai]));
+        }
+        if (count > 0) { shown = shown + ">"; }
         return shown;
+    }
+
+    /// The subject of a bound written on a type, `subst` applied; invalid
+    /// for a bound on a parameter or a projection.
+    written_bound_subject(&this, bound: const TraitBound*, subst: TypeSubstitution*) -> TypeRef {
+        if (!bound.subject_type.is_valid()) { return TypeRef::invalid(); }
+        if (subst == null) { return bound.subject_type; }
+        return subst.apply(bound.subject_type, this.arena);
     }
 
     /// The trait of `bound`, written on a type that is neither a parameter
@@ -457,8 +511,7 @@ type struct TraitChecker {
     /// still names a parameter, which the copy that binds it decides.
     unmet_written_trait(&this, bound: const TraitBound*, subst: TypeSubstitution*, depth: i32,
                         out_subject: mut TypeRef*) -> const TraitRef* {
-        if (!bound.subject_type.is_valid()) { return null; }
-        const subject: TypeRef = if (subst != null) { subst.apply(bound.subject_type, this.arena) } else { bound.subject_type };
+        const subject: TypeRef = this.written_bound_subject(bound, subst);
         if (!subject.is_valid() || this.arena.contains_generic_param(subject)) { return null; }
         for (mut ri: i64 = 0; ri < bound.trait_refs.length(); ri++) {
             const tr: const TraitRef* = &bound.trait_refs[ri];
@@ -501,7 +554,8 @@ type struct TraitChecker {
                 if (!this.thread_safe_structurally(subject)) { return tr; }
                 continue;
             }
-            if (object || tr.argument_types.length() == 0) {
+            if (object || tr.argument_types.length() == 0
+                    || this.slice_answers_at(subject, tr, subst)) {
                 if (!this.type_implements_trait(subject, tr.definition(), depth)) { return tr; }
                 continue;
             }
@@ -607,18 +661,43 @@ type struct TraitChecker {
         return this.arena.holds_frame_borrow(ty) && this.thread_safe_structurally(ty);
     }
 
+    /// Why the float `float_shown` is not `Ord`: the start of every help
+    /// that shows a float `total_compare`, the order it has in its place.
+    static float_has_no_order(float_shown: string) -> string {
+        return fmt::format("`%s` has no total order - a NaN is neither less than, equal to nor greater than any value - so it does not implement `Ord`",
+            float_shown).into_raw();
+    }
+
     /// The help an unmet bound of `trait_def` on `ty` carries.  No
     /// implementation can be written for an object, so an object is told to
     /// give way to a type that implements the trait: one whose trait reaches
     /// `trait_def` is blocked by a method a table cannot hold, and one whose
     /// trait does not reach it never implements it.  An internal trait can
     /// be implemented only in the package that declares it, so the advice
-    /// to implement it is withheld and a type that does is asked for.  Any
-    /// other type gets `written_help`, the site's own advice.
+    /// to implement it is withheld and a type that does is asked for.  A
+    /// float, or a reference to one, is not `Ord` by design - a NaN is
+    /// unordered against every value - so no implementation is advised; it
+    /// is shown `total_compare`, the total order it has, in a comparator.
+    /// Any other type gets `written_help`, the site's own advice.
     bound_failure_help(&this, ty: TypeRef, trait_def: DefId, trait_shown: string, ty_shown: string,
                        written_help: string) -> string {
         if (this.borrowing_closure_not_thread_safe(ty, trait_def)) {
             return "write `move` before the closure, so it owns what it captures";
+        }
+        if (this.generic_registry != null && trait_def.equals(this.generic_registry.wellknown(LangItem::Ord))) {
+            const outer: Type* = this.arena.lookup(ty);
+            const by_reference: boolean = outer != null && outer.kind == TypeKind::Reference;
+            const float_t: Type* = if (by_reference) { this.arena.lookup(outer.as_reference().referent) } else { outer };
+            if (float_t != null && float_t.kind == TypeKind::Float) {
+                const float_shown: string = this.arena.format_display(float_t);
+                const comparator: string = if (by_reference) {
+                    fmt::format("(a: & %s, b: & %s) -> Ordering { return (*a).total_compare(*b); }", ty_shown, ty_shown).into_raw()
+                } else {
+                    fmt::format("(a: &%s, b: &%s) -> Ordering { return a.total_compare(b); }", ty_shown, ty_shown).into_raw()
+                };
+                return fmt::format("%s; order by `total_compare`, the IEEE-754 total order, where a comparator is taken: `sort_by(%s)`",
+                    TraitChecker::float_has_no_order(float_shown), comparator).into_raw();
+            }
         }
         if (this.is_primitive_trait(trait_def)) {
             const one: [DefId] = [trait_def];
@@ -693,6 +772,31 @@ type struct TraitChecker {
         return this.impl_applies_at(head, head.trait_def, &no_trait_args, subject, depth);
     }
 
+    /// Whether a head for the references of `reference`'s mutability
+    /// implements `trait_def` exactly where the referent does, its
+    /// where-clause bounding its own parameter by that trait
+    /// (`implement<T> trait Ord for &T where T: Ord`): then the reference
+    /// lacks the trait because what it refers to does.
+    reference_head_follows_referent(&this, trait_def: DefId, reference: TypeRef) -> boolean {
+        const t: Type* = this.arena.lookup(reference);
+        if (t == null || t.kind != TypeKind::Reference || this.generic_registry == null) { return false; }
+        const mutable: boolean = t.as_reference().mutability == RefMutability::Mutable;
+        const heads: [DeclarationNode*] = this.generic_registry.blanket_heads_of(trait_def);
+        for (mut h: i64 = 0; h < heads.length(); h++) {
+            const head: ImplBlock* = DeclarationNode::impl_of(heads[h]);
+            if (head == null || !head.target_reference || head.target_reference_mutable != mutable) { continue; }
+            const param: SymbolID = head.target_param();
+            for (mut b: i64 = 0; b < head.where_bounds.length(); b++) {
+                const bound: TraitBound* = &head.where_bounds[b];
+                if (!bound.subject_param().equals(param)) { continue; }
+                for (mut r: i64 = 0; r < bound.trait_refs.length(); r++) {
+                    if (bound.trait_refs[r].definition().equals(trait_def)) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
     /// The implementation for references that gives a method call its
     /// method, by the step a call takes before it looks through a
     /// reference.  The call's receiver is `&X`, written so or borrowed for
@@ -753,6 +857,26 @@ type struct TraitChecker {
         return null;
     }
 
+    /// Whether a head for every type with no where-clause gives `param`, a
+    /// type parameter of the body being checked, `trait_def` at `args`
+    /// (`implement<T> trait Make<T> for T` gives a body's `U` `Make<U>`).
+    /// Such a head holds for every type, so it holds for whatever each copy
+    /// of the body binds the parameter to.  A head with a where-clause is
+    /// not asked here: whether the body's bounds entail its clause is not
+    /// what it answers, and each copy would be refused or not on its own.
+    /// A head for every reference does not give a parameter, which may be
+    /// bound to a value.
+    every_type_head_gives(&this, param: TypeRef, trait_def: DefId, args: &[TypeRef]) -> boolean {
+        if (this.generic_registry == null || !param.is_valid()) { return false; }
+        for (mut h: i64 = 0; h < this.generic_registry.blanket_heads.length(); h++) {
+            if (!this.generic_registry.blanket_heads[h].trait_id.equals(trait_def)) { continue; }
+            const head: mut ImplBlock* = DeclarationNode::impl_of(this.generic_registry.blanket_heads[h].block);
+            if (head == null || head.target_reference || head.where_bounds.length() > 0) { continue; }
+            if (this.generic_registry.blanket_binds(head, trait_def, args, param, this.intern_table)) { return true; }
+        }
+        return false;
+    }
+
     /// `impl_applies` for a head of `trait_def` asked at the trait arguments
     /// `trait_args`, which also bind the head's parameters written in them.
     impl_applies_at(&this, head: mut ImplBlock*, trait_def: DefId, trait_args: &[TypeRef], subject: TypeRef,
@@ -781,29 +905,9 @@ type struct TraitChecker {
         if (impl_block == null) { return false; }
         if (impl_block.where_bounds.length() == 0) { return true; }
         mut bindings: TypeSubstitution = TypeSubstitution::empty();
-        // A head for every type: its parameter is the subject itself, or
-        // what the subject refers to for a head for every reference.
+        if (!this.head_bindings(impl_block, trait_def, trait_args, subject, &bindings)) { return false; }
         const target: SymbolID = impl_block.target_param();
-        if (target.is_valid()) {
-            if (!impl_block.target_parameter_binding(this.arena, subject).is_valid()) { return false; }
-            bindings = impl_block.parameter_substitution(this.arena, subject);
-        }
-        // The impl's TARGET arguments - the names the type itself is
-        // parameterized by (`I` in `for TakeIterator<I>`) - bound to the
-        // instantiation's.  A where-clause can introduce parameters the type
-        // does not carry (`A` in `implement<I, A> Iterator<A> for
-        // TakeIterator<I> where I: Iterator<A>`), so the head is matched by its
-        // target arguments, never by its whole parameter list.
         const subject_arg_count: i64 = this.arena.inst_type_arg_count(subject);
-        if (!target.is_valid() && subject_arg_count > 0) {
-            if (impl_block.target_args.length() != subject_arg_count) { return false; }
-            mut args: [TypeRef] = [];
-            for (mut gi: i64 = 0; gi < subject_arg_count; gi++) {
-                args.push(this.arena.inst_type_arg_at(subject, gi));
-            }
-            this.add_head_param_bindings(impl_block, &args, &bindings);
-        }
-        this.add_trait_argument_bindings(impl_block, trait_def, trait_args, &bindings);
         if (!target.is_valid() && subject_arg_count == 0 && bindings.replacements.length() == 0) {
             // A bound written on a type names no parameter, and is checked
             // as written.  One on a parameter the block lends its methods is
@@ -812,9 +916,55 @@ type struct TraitChecker {
                 const bound: const TraitBound* = &impl_block.where_bounds[bi];
                 if (!bound.subject_type.is_valid() && !impl_block.lends_param(bound.subject_param())) { return false; }
             }
-            return this.bounds_satisfied_at_depth(impl_block.where_bounds, null, depth + 1);
+            return this.bounds_satisfied_at_depth(impl_block.where_bounds, null, depth, subject);
         }
-        return this.bounds_satisfied_at_depth(impl_block.where_bounds, &bindings, depth + 1);
+        return this.bounds_satisfied_at_depth(impl_block.where_bounds, &bindings, depth, subject);
+    }
+
+    /// What `impl_block`'s head binds its parameters to for `subject` at the
+    /// trait arguments `trait_args`, added to `bindings`; false when the head
+    /// is not for `subject`.  A head for every type binds its parameter to
+    /// the subject itself, or to what the subject refers to for a head for
+    /// every reference.  Any other head binds the names the type itself is
+    /// parameterized by (`I` in `for TakeIterator<I>`) to the
+    /// instantiation's arguments: a where-clause can introduce parameters
+    /// the type does not carry (`A` in `implement<I, A> Iterator<A> for
+    /// TakeIterator<I> where I: Iterator<A>`), so the head is matched by its
+    /// target arguments, never by its whole parameter list.  Then the
+    /// parameters the head writes in its trait's arguments.
+    head_bindings(&this, impl_block: mut ImplBlock*, trait_def: DefId, trait_args: &[TypeRef], subject: TypeRef,
+                  bindings: mut TypeSubstitution*) -> boolean {
+        const target: SymbolID = impl_block.target_param();
+        if (target.is_valid()) {
+            if (!impl_block.target_parameter_binding(this.arena, subject).is_valid()) { return false; }
+            *bindings = impl_block.parameter_substitution(this.arena, subject);
+        }
+        const subject_arg_count: i64 = this.arena.inst_type_arg_count(subject);
+        if (!target.is_valid() && subject_arg_count > 0) {
+            if (impl_block.target_args.length() != subject_arg_count) { return false; }
+            mut args: [TypeRef] = [];
+            for (mut gi: i64 = 0; gi < subject_arg_count; gi++) {
+                args.push(this.arena.inst_type_arg_at(subject, gi));
+            }
+            this.add_head_param_bindings(impl_block, &args, bindings);
+        }
+        this.add_trait_argument_bindings(impl_block, trait_def, trait_args, bindings);
+        return true;
+    }
+
+    /// The first bound of `impl_block`'s where-clause that does not hold
+    /// for `subject`, the head's parameters bound as `head_bindings` binds
+    /// them into `bindings`, and through `out_subject` the type it was
+    /// checked against (`String` for `where K: Copy` on a map keyed by
+    /// `String`).  Null when every bound holds, when one is deferred as
+    /// `unsatisfied_trait_ref` defers it, and when the head is not for
+    /// `subject`.
+    unmet_impl_bound(&this, impl_block: mut ImplBlock*, subject: TypeRef, bindings: mut TypeSubstitution*,
+                     out_subject: mut TypeRef*) -> const TraitRef* {
+        if (impl_block == null || impl_block.where_bounds.length() == 0) { return null; }
+        const no_trait_args: [TypeRef] = [];
+        if (!this.head_bindings(impl_block, impl_block.trait_def, &no_trait_args, subject, bindings)) { return null; }
+        return this.unsatisfied_trait_ref(impl_block.where_bounds, bindings, true, out_subject);
     }
 
     /// Bind the parameters `impl_block`'s head writes in the arguments of
@@ -934,24 +1084,22 @@ type struct TraitChecker {
     /// to distinguish "this method genuinely doesn't exist" from "the trait
     /// providing this method has a where-clause that isn't satisfied for this
     /// specialization".  Walks the heads that unify with `receiver` and
-    /// returns the IDENTITY of the first trait whose head provides
-    /// `method_name` (by the trait-method door) but whose `where_bounds` do
-    /// not hold for the receiver's type args.  Returns `DeclName::empty()`
-    /// when no such trait exists.
+    /// returns the first whose trait provides `method_name` (by the
+    /// trait-method door) but is not implemented for the receiver, its
+    /// where-clause unmet (`unmet_impl_bound` names the bound).  Null when
+    /// no such head exists.
     diagnose_method_bounds_failure(&this, receiver: TypeRef,
-                                    method_name: SymbolStr) -> DeclName {
-        if (this.generic_registry == null) { return DeclName::empty(); }
+                                    method_name: SymbolStr) -> mut ImplBlock* {
+        if (this.generic_registry == null) { return null; }
         const blocks: [DeclarationNode*] = this.generic_registry.trait_impls_of(receiver, this.intern_table);
         for (mut i: i64 = 0; i < blocks.length(); i++) {
             const impl_block: mut ImplBlock* = DeclarationNode::impl_of(blocks[i]);
             const m_decl: DeclarationNode* = this.generic_registry.impl_method_by_leaf(impl_block, method_name);
             const m: MethodDecl* = DeclarationNode::method_of(m_decl);
             if (m == null || m.func == null) { continue; }
-            if (!this.type_implements_trait(receiver, impl_block.trait_def, 0)) {
-                return this.arena.defs.path_of(impl_block.trait_def);
-            }
+            if (!this.type_implements_trait(receiver, impl_block.trait_def, 0)) { return impl_block; }
         }
-        return DeclName::empty();
+        return null;
     }
 
     /// Check whether every trait bound in `bounds` holds under `subst`.
@@ -1027,13 +1175,17 @@ type struct TraitChecker {
 
     /// `bounds_satisfied` with explicit recursion depth, used by
     /// `type_implements_trait` so the recursive chain shares a single
-    /// depth budget.
+    /// depth budget.  `asking` is the type whose implementation wrote the
+    /// bounds: a bound on a smaller type asks at `depth`, any other at one
+    /// more (`step_depth`).
     bounds_satisfied_at_depth(&this, bounds: &[TraitBound],
-                               subst: TypeSubstitution*, depth: i32) -> boolean {
+                               subst: TypeSubstitution*, depth: i32, asking: TypeRef) -> boolean {
         if (bounds.length() == 0) { return true; }
         mut unmet_subject: TypeRef = TypeRef::invalid();
         for (mut bi: i64 = 0; bi < bounds.length(); bi++) {
-            if (this.unmet_written_trait(&bounds[bi], subst, depth, &unmet_subject) != null) { return false; }
+            const written: TypeRef = this.written_bound_subject(&bounds[bi], subst);
+            const step: i32 = this.step_depth(asking, written, depth);
+            if (this.unmet_written_trait(&bounds[bi], subst, step, &unmet_subject) != null) { return false; }
         }
         if (subst == null || subst.replacements.length() == 0) { return true; }
         for (mut bi: i64 = 0; bi < bounds.length(); bi++) {
@@ -1048,9 +1200,95 @@ type struct TraitChecker {
             // target alone - is decided by the copy that binds it.
             const concrete: TypeRef = this.lookup_subst_for_param(bound.subject_param(), subst);
             if (!concrete.is_valid()) { continue; }
-            if (this.unmet_parameter_trait(bound, concrete, subst, depth) != null) { return false; }
+            if (this.unmet_parameter_trait(bound, concrete, subst, this.step_depth(asking, concrete, depth)) != null) {
+                return false;
+            }
         }
         return true;
+    }
+
+    /// The depth a question about `subject`, asked by `asking`'s
+    /// implementation at `depth`, is answered at: `depth` when `subject` is
+    /// the smaller type, else one more.  A chain of smaller questions ends
+    /// on its own, since a type has finitely many terms; only the others can
+    /// make a cycle, and they are what the budget counts.
+    step_depth(&this, asking: TypeRef, subject: TypeRef, depth: i32) -> i32 {
+        if (asking.is_valid() && subject.is_valid()
+                && this.arena.term_size(subject) < this.arena.term_size(asking)) {
+            return depth;
+        }
+        return depth + 1;
+    }
+
+    /// Whether every bound `func_decl` writes on an associated type of its
+    /// trait (`min`'s `where This::Item: Ord`) holds for `this_type`, read
+    /// off `this_type`'s implementation of that trait.  A trait default whose
+    /// bound does not hold is no method of the implementation.
+    projection_bounds_hold(&this, func_decl: DeclarationNode*, this_type: TypeRef) -> boolean {
+        mut member: TypeRef = TypeRef::invalid();
+        mut associated: SymbolStr = SymbolStr::empty();
+        return this.unmet_projection_bound(func_decl, this_type, &member, &associated) == null;
+    }
+
+    /// The trait of the first bound `projection_bounds_hold` finds unmet,
+    /// with the associated type it is written on in `out_associated` and
+    /// that type's binding, which lacks the trait, in `out_member`; null
+    /// when every bound holds.
+    unmet_projection_bound(&this, func_decl: DeclarationNode*, this_type: TypeRef,
+                           out_member: mut TypeRef*, out_associated: mut SymbolStr*) -> const TraitRef* {
+        const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
+        if (func == null || !this_type.is_valid()) { return null; }
+        for (mut bi: i64 = 0; bi < func.trait_bounds.length(); bi++) {
+            const bound: TraitBound* = &func.trait_bounds[bi];
+            const projection: ProjectionAnnotation* = bound.projection_subject();
+            if (projection == null) { continue; }
+            const trait_ty: TypeRef = this.type_resolver.projection_trait(projection);
+            const trait_decl: TraitDecl* = this.type_resolver.trait_decl_of(trait_ty);
+            if (trait_decl == null) { continue; }
+            mut unbound: ResolutionContext = ResolutionContext::new("");
+            const trait_args: [TypeRef] = this.type_resolver.projection_trait_arguments(projection, trait_ty, &unbound);
+            const member: TypeRef = this.type_resolver.concrete_projection(
+                this_type, trait_decl.assoc_type_index(projection.member), trait_ty, &trait_args);
+            const unmet: const TraitRef* = this.projected_member_unmet_trait(bound, member);
+            if (unmet != null) {
+                *out_member = member;
+                *out_associated = projection.member;
+                return unmet;
+            }
+        }
+        return null;
+    }
+
+    /// The trait `bound` names that `member`, the type an implementation
+    /// binds the associated type `bound` is written on to, lacks; null when
+    /// it has them all.  A member still unknown, or that is itself a type
+    /// parameter or another projection, is decided by the copy that binds
+    /// it, and lacks nothing here.  A member that names a parameter inside
+    /// it (`Pair<u64, A>`, `&T`) lacks a trait only when no implementation
+    /// of it could be for any type of its shape, and a structural marker
+    /// until a copy has a shape to walk lacks nothing.  A reference has the
+    /// traits an implementation for references gives it, as any type does,
+    /// not its referent's.
+    projected_member_unmet_trait(&this, bound: TraitBound*, member: TypeRef) -> const TraitRef* {
+        const member_type: Type* = this.arena.lookup(member);
+        if (member_type == null || member_type.kind == TypeKind::GenericParam
+                || member_type.kind == TypeKind::AssocProjection) {
+            return null;
+        }
+        const names_parameter: boolean = this.arena.contains_generic_param(member);
+        for (mut ti: i64 = 0; ti < bound.trait_refs.length(); ti++) {
+            const trait_ref: const TraitRef* = &bound.trait_refs[ti];
+            if (trait_ref.path.length() == 0 || trait_ref.refused) { continue; }
+            const trait_def: DefId = trait_ref.definition();
+            const has: boolean = if (names_parameter) {
+                this.is_structural_marker(trait_def)
+                    || this.generic_registry.heads_for(trait_def, member, this.intern_table).length() > 0
+            } else {
+                this.type_implements_trait(member, trait_def, 0)
+            };
+            if (!has) { return trait_ref; }
+        }
+        return null;
     }
 
     /// Returns true when a function's own where-bounds are satisfiable under

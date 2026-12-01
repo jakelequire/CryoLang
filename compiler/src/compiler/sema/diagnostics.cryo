@@ -44,6 +44,7 @@ import compiler::sema::state::{ SemaState };
 import compiler::sema::type_utils::{ TypeUtils };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::compound::{ PointerType, ReferenceType };
+import compiler::types::ownership::{ OwnershipQuery };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
 import compiler::types::user_defined::{ EnumType, MethodInfo, StructType };
@@ -177,14 +178,14 @@ type struct Diagnostics {
         if (this.kind_or_void(expected) == TypeKind::Bool) {
             diag = diag.with_note(this.truth_test_hint(found));
         }
+        if (this.kind_or_void(expected) == TypeKind::Char && this.kind_or_void(found) == TypeKind::Int) {
+            diag = diag.help("an integer becomes a `char` only through `as char`; a character is written in quotes, as `'A'` or `'\\0'`");
+        }
         if (this.types.checker.changes_inner_const(found, expected)) {
             diag = diag.with_note("a read-only level is added only at the outermost `*`: below it, every level keeps its `const` as written");
         }
         if (this.types.value_for_pointer(found, expected)) {
             diag = diag.help("a pointer holds the address of a value: write `&` before the value, as in `&x`");
-        }
-        if (this.types.pointer_for_value(found, expected)) {
-            diag = diag.help("the parameter takes the value, not its address: read it through the pointer, as in `*p`; a value that owns a resource is cloned (`p.clone()`) or the parameter takes a pointer");
         }
         diag = this.attach_type_coercion_suggestion(diag, span,
             expected, found, expected_name, value_expr);
@@ -243,6 +244,28 @@ type struct Diagnostics {
         if (lit == null && want_numeric && found_numeric && value_expr.span.has_location()) {
             return diag.help(fmt::format("convert it with `as %s`, if a value that may change in the conversion is what is meant",
                 expected_name).into_raw());
+        }
+        // A reference or a pointer where its target's type is declared: the
+        // value it reaches is read explicitly, `*reference` or `*pointer`.
+        // Only a `Copy` target is read that way: reading an owning value out
+        // through the indirection is a second owner of what its storage still
+        // releases (E0453), so that edit is no fix.
+        const found_t: Type* = this.arena.lookup(found);
+        if (this.types.indirection_for_target(found, expected)
+                && !OwnershipQuery::is_copy(this.ctx.type_arena, this.ctx.generic_registry, this.intern, expected)) {
+            return diag.help("the parameter takes the value, and the value is owned where the indirection points: clone it (`x.clone()`), or declare the parameter to take a reference");
+        }
+        if (found_t != null && found_t.kind == TypeKind::Reference && !found_t.is_wide_reference()
+                && this.types.checker.is_same_type(found_t.as_reference().referent, expected)
+                && value_expr.span.has_location()) {
+            return diag.suggest(Suggestion::single(value_expr.span.start_point(), "*",
+                "read the value the reference refers to", Applicability::MachineApplicable));
+        }
+        if (found_t != null && found_t.kind == TypeKind::Pointer
+                && this.types.checker.is_same_type(found_t.as_pointer().pointee, expected)
+                && value_expr.span.has_location()) {
+            return diag.suggest(Suggestion::single(value_expr.span.start_point(), "*",
+                "read the value the pointer points to", Applicability::MachineApplicable));
         }
         if (lit == null) { return diag; }
 

@@ -5,7 +5,7 @@
 namespace cryogate::verify::run::declared;
 
 import std::collections::array::{ Array };
-import std::collections::pair::{ Pair };
+import std::core::pair::{ Pair };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::option::{ Option };
@@ -14,8 +14,8 @@ import std::fmt;
 import std::fs::directory::{ Directory };
 import std::fs::path::{ Path, PathBuf };
 
+import cryogate::baseline::keys::{ ProgramStdlib };
 import cryogate::core::child::{ Completion, Job, Outcome };
-import cryogate::core::host::{ Host };
 import cryogate::core::text::{ Text };
 import cryogate::core::tree::{ Tree };
 import cryogate::verify::declarations::{ Declaration, DeclarationKind, Declarations, RuntimeMember };
@@ -67,7 +67,16 @@ public type struct DeclaredBuilds {
             DeclarationKind::Archive => {
                 if (fixed) { return DeclaredBuilds::unit_file(repository, name, file); }
             }
-            DeclarationKind::MovedArchive | DeclarationKind::MovedInstances => {
+            DeclarationKind::MovedArchive => {
+                if (!fixed) {
+                    return Result::Err(f"{name}: a standard-library module's moved objects are declared in tests/started-passing, not {file}");
+                }
+                // A module the tree no longer declares is one the change
+                // deletes: the comparison requires that the baseline's
+                // archives hold its objects and the tree's do not.
+                return Result::Ok(false);
+            }
+            DeclarationKind::MovedInstances => {
                 if (!fixed) {
                     return Result::Err(f"{name}: a standard-library module's moved objects are declared in tests/started-passing, not {file}");
                 }
@@ -110,7 +119,7 @@ public type struct DeclaredBuilds {
         for (line in fixed.iterate_references()) { entries.push(f"{line.name.as_str()}\n1"); }
         mut problems: Array<String> = Array::<String>::new();
         for (entry in Text::sorted_distinct(entries).iterate_references()) {
-            const parts: Pair<Str, Str> = entry.as_str().split_once(&Str::new("\n")).unwrap();
+            const parts: Pair<Str, Str> = entry.as_str().split_once("\n").unwrap();
             const name: Str = parts.first;
             const is_fixed: boolean = parts.second == Str::new("1");
             const build: boolean = match (DeclaredBuilds::step(repository, name, is_fixed)) {
@@ -119,8 +128,8 @@ public type struct DeclaredBuilds {
             };
             if (!build) { continue; }
             const base: Pair<i32, String> = DeclaredBuilds::build(repository, baseline.compiler.as_path().as_str(),
-                baseline.runtime_home.as_path().as_str(), name, directory.join(f"declared/base/{name}".as_str()).as_path());
-            const tree: Pair<i32, String> = DeclaredBuilds::build(repository, cryo, Str::new(""), name,
+                baseline.runtime_home.as_path().as_str(), &baseline.stdlib, true, name, directory.join(f"declared/base/{name}".as_str()).as_path());
+            const tree: Pair<i32, String> = DeclaredBuilds::build(repository, cryo, Str::new(""), &ProgramStdlib::of_checkout(repository), false, name,
                 directory.join(f"declared/tree/{name}".as_str()).as_path());
             const found: Array<String> = VerifyJudges::builds(name, base.first, base.second.as_str(), tree.first, tree.second.as_str(), is_fixed);
             const label: Str = if (is_fixed) { Str::new("passing") } else { Str::new("declared") };
@@ -141,10 +150,12 @@ public type struct DeclaredBuilds {
     }
 
     /// `cryo build --stdlib=<stdlib>` over a fresh copy of the test project
-    /// `name` at `copy`, leaving out its build directory, logged to
+    /// `name` at `copy`, with `runtime` and `libraries_beside` as
+    /// `VerifyChild::job` takes them, leaving out its build directory, logged to
     /// `<copy>.log`: the exit and the output.  An exit that is no exit (a
     /// signal, a timeout, a compiler that would not start) reads as -1.
-    private static build(repository: Path, cryo: Str, runtime: Str, name: Str, copy: Path) -> Pair<i32, String> {
+    private static build(repository: Path, cryo: Str, runtime: Str, stdlib: &ProgramStdlib, libraries_beside: boolean, name: Str,
+                         copy: Path) -> Pair<i32, String> {
         if (copy.exists()) {
             match (Directory::remove_all(copy)) { Result::Ok(_) => { } Result::Err(_) => { } }
         }
@@ -158,9 +169,9 @@ public type struct DeclaredBuilds {
             Result::Ok(_)       => { }
             Result::Err(reason) => { return Pair::new(-1, reason); }
         }
-        mut job: Job = VerifyChild::job(cryo, runtime);
+        mut job: Job = VerifyChild::job(cryo, runtime, stdlib.variable().as_str(), libraries_beside);
         job.argument(Str::new("build"));
-        job.argument(f"--stdlib={Host::stdlib_directory(repository).as_str()}".as_str());
+        job.argument(f"--stdlib={stdlib.spelling().as_str()}".as_str());
         job.directory(copy.as_str());
         job.log_to(f"{copy.as_str()}.log".as_str());
         const done: Completion = job.run();

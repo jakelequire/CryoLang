@@ -4,6 +4,8 @@ import std::fmt;
 import std::env;
 import std::fs::file::{ File };
 import std::fs::directory::{ Directory, DirectoryEntries };
+import std::io::error::{ IoError };
+import compiler::deps::cache::{ Cache };
 import std::io::stdio;
 import compiler::{ compilation_context, instance, project_config };
 import compiler::codegen::{ llvm_types };
@@ -14,35 +16,37 @@ import compiler::interpret::outcome::{ Stop };
 import cli::api_index;
 import compiler::vendor::registry;
 import compiler::bindgen::generator;
-import utils;
-import utils::log::{ Log, LogArea };
+import compiler::utils;
+import compiler::utils::log::{ Log, LogArea };
 import std::collections::string::{ String };
 import std::collections::str;
 import std::collections::str::{ Str };
-import std::collections::pair::{ Pair };
+import std::core::pair::{ Pair };
 import std::fs::file;
 import std::fs::path;
 import std::fs::metadata;
 import std::core::mem;
 import std::process::command::{ Command };
+import std::process::child::{ Child };
 import std::process;
 import std::thread;
 import std::time::duration::{ Duration };
 import std::sync::atomic::{ Atomic, MemoryOrder };
-import std::json::parser;
-import std::json::value;
-import std::json::serializer;
+import std::encoding::json;
+import std::encoding::value;
+import std::test::runner::{ NO_TEST_MATCHES_EXIT_CODE };
 import cli;
 import std::ffi::libc;
 import compiler::codegen::llvm_types;
 import compiler::compilation_context;
 import compiler::instance;
 import compiler::project_config;
-import utils::keyword::{ Keyword };
-import utils::build_stamp::{ BuildStamp, StampSlot, VersionReport };
+import compiler::utils::keyword::{ Keyword };
+import compiler::utils::build_stamp::{ BuildStamp, StampSlot, VersionReport };
 import compiler::build_manifest;
 import compiler::diag::{ ErrorCode };
 import compiler::toolchain::{ ExecutablePath };
+import compiler::format::{ SourceFormatter };
 
 // Test-output framing (ASCII only). 80-column rules; kept in sync with the
 // unit runner's framing in stdlib/test/runner.cryo so the two suites read
@@ -106,7 +110,7 @@ type struct NegDiag {
 
 /// Parsed `test.json` for a multi-module test project (see
 /// `run_projects_suite`). The FIXTURE (`outcome`: 0 = collect, 1 = build,
-/// 2 = run), with its `environment` and `arguments`, and the ASSERTIONS (the
+/// 2 = run, 3 = command), with its `environment` and `arguments`, and the ASSERTIONS (the
 /// `expect` fields) are orthogonal.
 /// `compile_fail` is a recognized alias for `build` + `fails`, and
 /// `expect.diagnostic` is sugar for `fails` + an `error[<code>]` marker in
@@ -114,7 +118,8 @@ type struct NegDiag {
 type struct ProjSpec {
     /// FIXTURE: 0 = collect (run the project's own `cryo test`), 1 = build
     /// (`cryo build`), 2 = run (`cryo run`), 3 = interpret (`cryo
-    /// interpret`, given the file `arguments` names).  The fixture (what is set up) and
+    /// interpret`, given the file `arguments` names), 4 = command
+    /// (`command`).  The fixture (what is set up) and
     /// the ASSERTION (what is checked, via the `expect` fields below) are
     /// orthogonal: `compile_fail` is simply `build` + `expect.fails`.
     outcome:    i32;
@@ -139,7 +144,8 @@ type struct ProjSpec {
     /// where every token holds, and is otherwise SKIPPED with a reason (not a
     /// failure).  Recognized tokens: `"display"` (an X11/Wayland display is
     /// present), `"vendor:<Name>"` (that vendor library is registered with
-    /// host bindings), `"cxx"` (a C++ toolchain responds), and `"os:<name>"`
+    /// host bindings), `"cxx"` (a C++ toolchain responds), `"git"` (`git`
+    /// is on PATH, for a project with git fixtures), and `"os:<name>"`
     /// (the host OS is `linux`/`windows`/`macos` - for projects whose sources
     /// hard-use one platform's surface).  Lets a real integration test (e.g.
     /// the raylib window demo) stay live without turning a portable
@@ -151,6 +157,22 @@ type struct ProjSpec {
     /// Extra arguments (test.json `arguments`) given to the compiler after
     /// the fixture's own verb and flags.
     arguments:  [String];
+    /// The fixture of outcome 3 (test.json `command`): the compiler's
+    /// arguments, verb first, run as a step is and judged by the `expect`
+    /// fields as a build is.  Present exactly when the outcome is
+    /// `command`.
+    command:    [String];
+    /// Commands of the compiler (test.json `steps`), run in order in the
+    /// project's directory before the fixture's own; each must exit 0, or
+    /// the project fails with that step's output and the fixture never runs.
+    /// A project with steps starts from no `build/` folder, so what a step
+    /// writes there is that run's.
+    steps:      [ProjStep];
+    /// Git repositories (test.json `git_fixtures`) built before the steps
+    /// from directories the project commits.  A project with fixtures runs
+    /// in a copy of itself, outside the tree, whose cryoconfigs name each
+    /// repository as `{fixture:<name>}`, with its own `CRYO_HOME`.
+    fixtures:   [ProjFixture];
     /// Every entry must appear in the compiler's stderr alone; no entry of
     /// `stderr_excludes` may.
     stderr_contains: [String];
@@ -185,17 +207,26 @@ type struct ProjSpec {
     rebuild_sources: [String];
     rebuild_arguments: [String];
     rebuild_sets_arguments: boolean;
+    /// test.json `time_limit`: the seconds each command the project runs (a
+    /// step, the fixture's own command) may take before it is stopped with
+    /// every process it started, which fails the project.
+    time_limit: u64;
+
+    /// The time limit of a project whose test.json writes none: far above
+    /// what any project's build and run takes, far below a build that does
+    /// not end.
+    const TIME_LIMIT_SECONDS: u64 = 1200;
 
     static empty() -> ProjSpec {
         return ProjSpec {
             outcome: 0, ignore: false, exit_code: 0, fails: false, stdout_sub: String::new(),
             output_contains: [], output_excludes: [], output_in_order: [], requires: [],
-            environment: [], arguments: [], stderr_contains: [], stderr_excludes: [],
+            environment: [], arguments: [], command: [], steps: [], fixtures: [], stderr_contains: [], stderr_excludes: [],
             stdout_line_prefixes: [], stderr_line_prefixes: [],
             file: String::new(), file_contains: [], file_excludes: [],
             applied: false, applied_exit_code: 0,
             rebuild: false, rebuild_files: [], rebuild_sources: [], rebuild_arguments: [],
-            rebuild_sets_arguments: false
+            rebuild_sets_arguments: false, time_limit: ProjSpec::TIME_LIMIT_SECONDS
         };
     }
 
@@ -206,6 +237,7 @@ type struct ProjSpec {
     first_build(&this) -> ProjSpec {
         mut first: ProjSpec = ProjSpec::empty();
         first.outcome = if (this.outcome == 0) { 0 } else { 1 };
+        first.time_limit = this.time_limit;
         for (mut i: i64 = 0; i < this.environment.length(); i++) {
             first.environment.push(this.environment[i].clone());
         }
@@ -222,6 +254,7 @@ type struct ProjSpec {
         mut run: ProjSpec = ProjSpec::empty();
         run.outcome = 2;
         run.exit_code = this.applied_exit_code;
+        run.time_limit = this.time_limit;
         for (mut i: i64 = 0; i < this.environment.length(); i++) {
             run.environment.push(this.environment[i].clone());
         }
@@ -229,6 +262,138 @@ type struct ProjSpec {
         run.output_contains.push(String::from_str(Str::new("building again")));
         return run;
     }
+}
+
+/// One of a project's `steps`: a command of the compiler, its arguments
+/// verb first (test.json `["fetch"]`), or a file the runner writes itself,
+/// its missing parent directories made first (test.json `{"write": <path>,
+/// "text": <text>}`), which with `"fails": true` must be refused instead.
+/// In a project with git fixtures, `{cache:<fixture>@<tag>}` in either
+/// stands for the directory the project's package cache extracts that
+/// commit of that fixture to.
+type struct ProjStep {
+    /// The compiler's arguments; empty for a step that writes a file.
+    arguments: [String];
+    /// The file a write step writes, relative to the project's directory
+    /// unless absolute, and what it writes there.
+    write: String;
+    text:  String;
+    /// The write must be refused: the step fails if it is not.
+    refused: boolean;
+}
+
+/// One action of a suite job, run in order until one fails: a shell
+/// command, or a file the runner writes itself between two of them.
+type enum SuiteAction {
+    Shell(ShellRun);
+    Write(StepWrite);
+}
+
+/// A shell command a suite job runs, and the seconds it may take; 0 for no
+/// limit.
+type struct ShellRun {
+    command: String;
+    seconds: u64;
+
+    /// Run the command; its exit status, or `SuiteAction::TIMED_OUT` when it
+    /// ran past its limit and was stopped with every process it started.
+    perform(&this) -> i32 {
+        if (this.seconds == 0) { return Command::shell(this.command.as_str()); }
+        mut shell: Command = Command::shell_command(this.command.as_str());
+        shell.group_descendants();
+        mut child: Child = match (shell.spawn()) {
+            Result::Ok(child) => { child }
+            Result::Err(_)    => { return -1; }
+        };
+        match (child.wait_timeout(Duration::from_seconds(this.seconds))) {
+            Result::Ok(Option::Some(status)) => {
+                return match (status.exit_code()) {
+                    Option::Some(code) => { code }
+                    Option::None       => { -1 }
+                };
+            }
+            Result::Ok(Option::None) => {
+                // The verdict is decided; the kill and the reap report
+                // nothing it needs.
+                mem::drop(child.kill_tree());
+                mem::drop(child.wait());
+                return SuiteAction::TIMED_OUT;
+            }
+            Result::Err(_) => { return -1; }
+        }
+    }
+}
+
+/// A write step as its job performs it: `path` absolute, and `log` the
+/// file its failure is reported in, after the steps before it.
+type struct StepWrite {
+    path:    String;
+    text:    String;
+    refused: boolean;
+    log:     String;
+}
+
+implement enum SuiteAction {
+    /// Perform `actions` in order until one fails; the status of the last
+    /// performed, 0 when every one succeeded.
+    static perform_all(actions: &[SuiteAction]) -> i32 {
+        mut code: i32 = 0;
+        for (mut a: i64 = 0; code == 0 && a < actions.length(); a++) {
+            code = actions[a].perform();
+        }
+        return code;
+    }
+
+    /// The status of a shell command stopped at its time limit.  A POSIX
+    /// exit is 0 to 255; a Windows exit may be any 32 bits, but no status
+    /// the system reports for a crashed process is `0x80000000`, and the
+    /// compiler and the programs it builds exit with small codes.
+    const TIMED_OUT: i32 = i32::MIN;
+
+    /// Perform the action; its status, 0 on success.  A write step's
+    /// failure says why in its log.
+    perform(&this) -> i32 {
+        match (this) {
+            SuiteAction::Shell(run) => { return run.perform(); }
+            SuiteAction::Write(step) => {
+                const target: path::Path = path::Path::from(step.path.as_str());
+                match (target.parent()) {
+                    // A directory that cannot be made fails the write below.
+                    Option::Some(parent) => { mem::drop(Directory::create_all(parent)); }
+                    Option::None         => { }
+                }
+                const written: Result<(), IoError> = File::write_text(target, step.text.as_str());
+                if (written.is_ok() != step.refused) { return 0; }
+                mut log: String = Executor::read_file_or_empty(path::Path::from(step.log.as_str()));
+                match (written) {
+                    Result::Ok(_)      => { log.append(f"step: writing {step.path} succeeded; the step expects it refused\n"); }
+                    Result::Err(error) => { log.append(f"step: cannot write {step.path}: {error}\n"); }
+                }
+                // The step fails either way; a log that cannot be written
+                // loses only its explanation.
+                mem::drop(File::write_text(path::Path::from(step.log.as_str()), log.as_str()));
+                return 1;
+            }
+        }
+    }
+}
+
+/// One of a project's `git_fixtures`: a repository named `name`, whose
+/// commits are made in order, each holding exactly the files of one
+/// directory below `from` and tagged.
+type struct ProjFixture {
+    name:    String;
+    from:    String;
+    commits: [ProjFixtureCommit];
+}
+
+/// One commit of a git fixture: the directory below the fixture's `from`
+/// whose files it holds, and the tag it carries.
+type struct ProjFixtureCommit {
+    tree: String;
+    tag:  String;
+    /// The commit's id, once the fixture is built.
+    commit: String;
 }
 
 /// Result of dispatching one project: did it meet its declared outcome, and
@@ -317,26 +482,27 @@ function shell_set_environment(setting: Str) -> String {
     return f"export \"{setting}\" && ";
 }
 
-/// One batch of shell commands for a suite's worker pool, copied into each
-/// worker.  The pointers alias arrays the suite owns and keeps alive
-/// until its scope has joined every worker.  A worker takes the next index off
-/// `cursor`, runs that command, stores its exit status, and only then
-/// publishes `done` for it (release); the suite reads a result only after
-/// seeing `done` (acquire), and reads them strictly in index order, so what it
+/// One batch of jobs for a suite's worker pool, copied into each worker;
+/// a job is its actions, run in order until one fails.  The pointers
+/// alias arrays the suite owns and keeps alive until its scope has joined
+/// every worker.  A worker takes the next index off `cursor`, runs that
+/// job, stores the status of its last action, and only then publishes
+/// `done` for it (release); the suite reads a result only after seeing
+/// `done` (acquire), and reads them strictly in index order, so what it
 /// prints does not depend on which worker finished first.
 type struct ShellJobs {
     cursor: Atomic<u64>*;
-    cmds:   String*;
+    jobs:   [SuiteAction]*;
     n:      u64;
     status: mut i32*;
     done:   Atomic<u32>*;
 
-    /// A pool worker's body: run commands off the cursor until none is left.
+    /// A pool worker's body: run jobs off the cursor until none is left.
     run(&this) -> void {
         loop {
             const k: u64 = (*this.cursor).fetch_add(1, MemoryOrder::Relaxed);
             if (k >= this.n) { break; }
-            this.status[k] = Command::shell(this.cmds[k].as_str());
+            this.status[k] = SuiteAction::perform_all(&this.jobs[k]);
             this.done[k].store(1, MemoryOrder::Release);
         }
     }
@@ -357,6 +523,7 @@ type enum CommandKind {
     Run;
     Test;
     Check;
+    Fmt;
     Interpret;
     Demangle;
     ApiIndex;
@@ -377,6 +544,7 @@ implement enum CommandKind {
             CommandKind::Run     => { "run"     }
             CommandKind::Test    => { "test"    }
             CommandKind::Check   => { "check"   }
+            CommandKind::Fmt     => { "fmt"     }
             CommandKind::Interpret => { "interpret" }
             CommandKind::Demangle => { "demangle" }
             CommandKind::ApiIndex => { "api-index" }
@@ -397,6 +565,7 @@ implement enum CommandKind {
             CommandKind::Run      => { "Build the project and run the resulting binary" }
             CommandKind::Test     => { "Build and run the project's tests"             }
             CommandKind::Check    => { "Check a file for errors (no codegen)"         }
+            CommandKind::Fmt      => { "Lay out Cryo source files: indentation, trailing space, blank lines" }
             CommandKind::Interpret => { "Run a file by interpreting it (no codegen)"  }
             CommandKind::Demangle => { "Decode a mangled symbol to its source form"   }
             CommandKind::ApiIndex => { "Write or check the standard library's one-line-per-declaration index" }
@@ -415,8 +584,9 @@ implement enum CommandKind {
             CommandKind::Init     => { "cryo init [dir]"                  }
             CommandKind::Build    => { "cryo build [file|dir] [flags]"  }
             CommandKind::Run      => { "cryo run [flags]"                 }
-            CommandKind::Test     => { "cryo test [pattern] [flags]"       }
+            CommandKind::Test     => { "cryo test [pattern...] [flags]"    }
             CommandKind::Check    => { "cryo check <file> [flags]"       }
+            CommandKind::Fmt      => { "cryo fmt [file|dir ...] [--check]" }
             CommandKind::Interpret => { "cryo interpret <file> [flags]"  }
             CommandKind::Demangle => { "cryo demangle <mangled-symbol>"  }
             CommandKind::ApiIndex => { "cryo api-index write|check <stdlib root> <index file>" }
@@ -448,10 +618,11 @@ implement enum CommandKind {
             CommandKind::Version => {
                 fmt::printf("Prints the compiler's name and version string, then exits.\n");
                 fmt::printf("Equivalent to the global `--version` / `-v` flag.\n\n");
-                fmt::printf("The version is the release number, its pre-release label, and after\n");
-                fmt::printf("a `+` the first eight hex digits of the commit the compiler was built\n");
-                fmt::printf("from, with `-dirty` when tracked files differed from that commit:\n");
-                fmt::printf("  cryo version 1.0.0-alpha+3f9c2a1b\n");
+                fmt::printf("The version is the release number, its pre-release label numbered by\n");
+                fmt::printf("the commits in its history, and after a `+` the first eight hex digits\n");
+                fmt::printf("of the commit the compiler was built from, with `-dirty` when tracked\n");
+                fmt::printf("files differed from that commit:\n");
+                fmt::printf("  cryo version 1.0.0-alpha.4073+3f9c2a1b\n");
                 fmt::printf("A compiler that was never stamped (see `cryo help stamp`) prints\n");
                 fmt::printf("`+unknown` there.\n\n");
                 fmt::printf("Flags:\n");
@@ -462,13 +633,24 @@ implement enum CommandKind {
                 fmt::printf("  --triple    Print only the triple a build with no --target= uses\n");
             }
             CommandKind::Init => {
-                fmt::printf("Interactively scaffolds a new Cryo project.  Prompts for the\n");
-                fmt::printf("project name, source directory (default: src), output directory\n");
-                fmt::printf("(default: build) and target type (executable/library/stdlib),\n");
-                fmt::printf("then writes a `cryoconfig` and a starter `main.cryo`.\n\n");
-                fmt::printf("With a [dir] argument the directory is created if needed and its\n");
-                fmt::printf("name is offered as the default project name.  Pressing Enter at\n");
-                fmt::printf("every prompt accepts the bracketed default.\n");
+                fmt::printf("Scaffolds a new Cryo project.  Asks for the project name, source\n");
+                fmt::printf("directory (default: src), output directory (default: build) and\n");
+                fmt::printf("target type (executable or library), then writes a `cryoconfig` and\n");
+                fmt::printf("either a starter `main.cryo` (executable) or a `lib.cryo` (library).\n\n");
+                fmt::printf("A library's `lib.cryo` begins with its namespace, derived from the\n");
+                fmt::printf("project name (`my-lib` -> `my_lib`): that is the namespace a program\n");
+                fmt::printf("depending on the library imports.\n\n");
+                fmt::printf("With a [dir] argument the directory, and any missing parent, is\n");
+                fmt::printf("created and its name is offered as the default project name.\n");
+                fmt::printf("Pressing Enter at a prompt accepts the bracketed default.\n\n");
+                fmt::printf("Init never overwrites a file: in a directory that already has a\n");
+                fmt::printf("cryoconfig it asks nothing and writes nothing, and it stops before\n");
+                fmt::printf("writing a source file that is already there.\n\n");
+                fmt::printf("Flags (each answers its prompt, so giving all four reads nothing):\n");
+                fmt::printf("  --name=NAME         The project name\n");
+                fmt::printf("  --type=TYPE         executable or library\n");
+                fmt::printf("  --source-dir=DIR    The source directory\n");
+                fmt::printf("  --output-dir=DIR    The output directory\n");
             }
             CommandKind::Build => {
                 fmt::printf("  cryo build <file.cryo>   Compile a single source file directly.\n");
@@ -509,7 +691,9 @@ implement enum CommandKind {
                 fmt::printf("Builds the project's tests and runs them.  Behaves like `run`\n");
                 fmt::printf("but suppresses the user's `main` and drives every `![test]`\n");
                 fmt::printf("function from a synthesized test main.\n\n");
-                fmt::printf("An optional [pattern] positional filters which tests run.\n\n");
+                fmt::printf("Each [pattern] positional filters which tests run: a unit test,\n");
+                fmt::printf("a compile-fail file or a project runs when its name contains\n");
+                fmt::printf("any of them.  With none, everything runs.\n\n");
                 fmt::printf("Flags:\n");
                 fmt::printf("  --debug            Compiler logging on in every area (--log=debug)\n");
                 fmt::printf("  --log=SPEC         Compiler logging by area and level (cryo help log)\n");
@@ -522,7 +706,7 @@ implement enum CommandKind {
                 fmt::printf("                     projects (default: all three, in that order)\n");
                 fmt::printf("  --ignored          Run only tests marked ignored\n");
                 fmt::printf("  --list             List matching unit tests without running them\n");
-                fmt::printf("  --exact            Match [pattern] exactly instead of by substring\n");
+                fmt::printf("  --exact            A unit test's name must be one [pattern], whole\n");
                 fmt::printf("  -q, --quiet        Reduce test-runner output\n");
                 fmt::printf("  --jobs=N           Worker threads (0/auto = CPU count; 1 = sequential)\n");
                 fmt::printf("  --timeout=N        Per-test wall-clock limit in seconds (0 disables)\n");
@@ -543,6 +727,21 @@ implement enum CommandKind {
                 fmt::printf("  --ast            Dump the AST after parsing\n");
                 fmt::printf("  --stdlib=PATH    Standard library root for this run\n");
                 fmt::printf("  --target=TRIPLE  Cross-compile for the given LLVM target triple\n");
+            }
+            CommandKind::Fmt => {
+                fmt::printf("Lays out each file named, and every .cryo file below each directory\n");
+                fmt::printf("named (directories starting with `.` skipped); with no argument, the\n");
+                fmt::printf("current directory.  Only where each line starts is decided: a line\n");
+                fmt::printf("that begins a statement or entry of a { } block is indented four\n");
+                fmt::printf("spaces past the line that opened the block, and any other line keeps\n");
+                fmt::printf("its offset from the line it continues.  Spacing inside a line is left\n");
+                fmt::printf("as written, so hand-aligned columns stay aligned.  Trailing\n");
+                fmt::printf("whitespace, blank lines at either end, and blank lines past two in a\n");
+                fmt::printf("row are removed.  String literals are never changed, and a file that\n");
+                fmt::printf("does not lex or whose brackets do not balance is left alone.\n\n");
+                fmt::printf("Flags:\n");
+                fmt::printf("  --check   Change nothing; list the files that would change and exit 1\n");
+                fmt::printf("            if there are any\n");
             }
             CommandKind::Interpret => {
                 fmt::printf("Analyses <file> as `check` does, then runs its `main` by walking\n");
@@ -575,14 +774,18 @@ implement enum CommandKind {
             }
             CommandKind::Fetch => {
                 fmt::printf("Resolves every dependency declared in cryoconfig against its\n");
-                fmt::printf("remote, materializes missing checkouts, and writes\n");
-                fmt::printf("`cryoconfig.lock`.  Reuses existing lockfile entries when the\n");
-                fmt::printf("cryoconfig spec is unchanged.\n");
+                fmt::printf("remote, extracts the files of each pinned commit, and writes\n");
+                fmt::printf("`cryoconfig.lock`.  Keeps the commit the lock pins while the\n");
+                fmt::printf("entry's ref is unchanged and its version meets the requirement.\n\n");
+                fmt::printf("A build holds one version of each library: entries asking for\n");
+                fmt::printf("two major versions of one are refused, and compatible ones build\n");
+                fmt::printf("the newest version they name that every requirement accepts.\n");
             }
             CommandKind::Update => {
-                fmt::printf("Like `fetch`, but ignores the existing lockfile and re-resolves\n");
-                fmt::printf("every dependency from scratch - use it to bump pinned git SHAs\n");
-                fmt::printf("to the latest tag or branch tip.\n");
+                fmt::printf("Like `fetch`, but ignores the existing lockfile and resolves\n");
+                fmt::printf("every ref again: a `branch` dependency, or one on the default\n");
+                fmt::printf("branch, moves to the branch's newest commit.  A `tag` or `rev`\n");
+                fmt::printf("names the commit it named before.\n");
             }
             CommandKind::Vendor => {
                 fmt::printf("Registers a C library so its API is usable via `import vendor::Name`,\n");
@@ -781,8 +984,8 @@ implement enum FlagKind {
             }
             FlagKind::Exact => {
                 fmt::printf("--exact - Match the test pattern exactly\n\n");
-                fmt::printf("Test-runner flag: treats the [pattern] positional as an exact\n");
-                fmt::printf("match instead of a substring match.\n\n");
+                fmt::printf("Test-runner flag: a unit test runs when its name is one of the\n");
+                fmt::printf("[pattern] positionals, whole, instead of when it contains one.\n\n");
                 fmt::printf("Accepted by: test\n");
             }
             FlagKind::Quiet => {
@@ -819,6 +1022,9 @@ type struct Executor {
         const check: CommandKind = CommandKind::Check;
         runner.add_command(cli::Command::new(check.name(), check.description(), check.usage()));
 
+        const format_command: CommandKind = CommandKind::Fmt;
+        runner.add_command(cli::Command::new(format_command.name(), format_command.description(), format_command.usage()));
+
         const interpret: CommandKind = CommandKind::Interpret;
         runner.add_command(cli::Command::new(interpret.name(), interpret.description(), interpret.usage()));
 
@@ -846,7 +1052,10 @@ type struct Executor {
     ///   --release           select the `release` profile (O2, no debug info)
     ///   --dev               select the `debug` profile (O0 + DWARF)
     ///   --profile=NAME      select an arbitrary named profile
-    ///   --no-incremental    force a full build (no up-to-date short-circuit,
+    ///   --overflow-checks=on|off
+    ///                       check integer arithmetic for overflow, or wrap,
+    ///                       whatever the profile's `overflow_checks`
+    ///   --no-incremental   force a full build (no up-to-date short-circuit,
     ///                       no manifest/fingerprint write)
     ///   --locked            verify the cryoconfig.lock vendor pins instead of
     ///                       updating them; fail the build on binding drift
@@ -872,6 +1081,17 @@ type struct Executor {
         } else if (args.has_arg("profile")) {
             config.profile_override = args.get_value("profile");
         }
+        if (args.has_arg("overflow-checks")) {
+            const written: string = args.get_value("overflow-checks");
+            if (written == "on") {
+                config.overflow_checks_override = 1;
+            } else if (written == "off") {
+                config.overflow_checks_override = 0;
+            } else {
+                fmt::eprintln(f"Error: --overflow-checks={written}: write `--overflow-checks=on` or `--overflow-checks=off`.");
+                return false;
+            }
+        }
         if (args.has_flag("no-incremental")) {
             config.incremental = false;
         }
@@ -886,7 +1106,7 @@ type struct Executor {
         if (args.has_arg("Werror")) {
             const comma: str::Str = str::Str::new(",");
             const written: string = args.get_value("Werror");
-            for (piece in str::Str::new(written).split(&comma)) {
+            for (piece in str::Str::new(written).split(comma)) {
                 const name: str::Str = piece.trim();
                 match (ErrorCode::warning_named(name)) {
                     Option::Some(code) => { config.promoted_warnings.push(code.to_u32()); }
@@ -939,6 +1159,72 @@ type struct Executor {
         fmt::printf("%.*s", rendered.length() as i32, rendered.as_str().as_pointer());
     }
 
+    /// `cryo fmt [file|dir ...] [--check]`: lay out the files named, and the
+    /// `.cryo` files below the directories named (the current directory when
+    /// none is).  Exits 1 when a file could not be laid out, or under
+    /// `--check` when one would change.
+    static cmd_fmt(args: cli::ParsedArgs) -> int {
+        const check_only: boolean = args.has_flag("check");
+        mut files: [String] = [];
+        mut roots: [String] = [];
+        for (mut i: int = 0; i < args.positional_count(); i++) {
+            roots.push(String::from_string(args.positional_at(i)));
+        }
+        if (roots.length() == 0) { roots.push(String::from_string(".")); }
+        for (mut i: i64 = 0; i < roots.length(); i++) {
+            match (SourceFormatter::collect_files(path::Path::from(roots[i].as_str()), &files)) {
+                Result::Ok(_) => {}
+                Result::Err(reason) => {
+                    fmt::eprintln(f"error: {reason}");
+                    return 1;
+                }
+            }
+        }
+
+        mut changed: i64 = 0;
+        mut refused: i64 = 0;
+        for (mut i: i64 = 0; i < files.length(); i++) {
+            const name: Str = files[i].as_str();
+            const text: String = match (File::read_text(path::Path::from(name))) {
+                Result::Ok(text) => { text }
+                Result::Err(error) => {
+                    fmt::eprintln(f"error: {name}: {error}");
+                    refused = refused + 1;
+                    continue;
+                }
+            };
+            match (SourceFormatter::format(text.as_str())) {
+                Result::Err(refusal) => {
+                    fmt::eprintln(f"error: {name}: left as it is: {refusal.reason}");
+                    if (refusal.in_source) {
+                        fmt::eprintln(f"help: `cryo check {name}` reports where; once it is fixed, `cryo fmt {name}` lays the file out");
+                    }
+                    refused = refused + 1;
+                }
+                Result::Ok(laid_out) => {
+                    if (laid_out.as_str() == text.as_str()) { continue; }
+                    changed = changed + 1;
+                    if (check_only) {
+                        fmt::println(f"{name}");
+                        continue;
+                    }
+                    match (File::write_text(path::Path::from(name), laid_out.as_str())) {
+                        Result::Ok(_) => { fmt::println(f"formatted {name}"); }
+                        Result::Err(error) => {
+                            fmt::eprintln(f"error: {name}: {error}");
+                            refused = refused + 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        const verb: Str = if (check_only) { Str::new("would change") } else { Str::new("formatted") };
+        fmt::println(f"{changed} of {files.length()} files {verb}, {refused} left as they are");
+        if (refused > 0 || (check_only && changed > 0)) { return 1; }
+        return 0;
+    }
+
     /// `cryo stamp <binary>`: write the checkout in the current directory
     /// into the binary's stamp region.  Outside a checkout the region is
     /// cleared rather than left holding an earlier checkout's stamp.
@@ -951,7 +1237,9 @@ type struct Executor {
         const target: string = args.positional_at(0);
         mut exclude: [string] = [];
         if (args.has_arg("exclude")) {
-            exclude = args.get_value("exclude").split_nonempty(",");
+            for (pattern in Str::new(args.get_value("exclude")).split_nonempty(",")) {
+                exclude.push(String::from_str(pattern).into_raw());
+            }
         }
         const profile: string = if (args.has_arg("profile")) { args.get_value("profile") } else { "" };
         mut stamp: BuildStamp = BuildStamp::from_checkout(exclude, Str::new(profile));
@@ -987,6 +1275,7 @@ type struct Executor {
             "run"      => { CommandKind::Run }
             "test"     => { CommandKind::Test }
             "check"    => { CommandKind::Check }
+            "fmt"      => { CommandKind::Fmt }
             "interpret" => { CommandKind::Interpret }
             "demangle" => { CommandKind::Demangle }
             "api-index" => { CommandKind::ApiIndex }
@@ -1032,6 +1321,7 @@ type struct Executor {
             CommandKind::Run     => { return Executor::cmd_run(args); }
             CommandKind::Test    => { return Executor::cmd_test(args); }
             CommandKind::Check   => { return Executor::cmd_check(args); }
+            CommandKind::Fmt     => { return Executor::cmd_fmt(args); }
             CommandKind::Interpret => { return Executor::cmd_interpret(args); }
             CommandKind::Demangle => { return Executor::cmd_demangle(args); }
             CommandKind::ApiIndex => {
@@ -1176,17 +1466,22 @@ type struct Executor {
 
     /// `cryo init [dir]`: scaffold a new Cryo project.
     ///
-    /// Interactively prompts for project_name (required) and three values
-    /// with defaults (source_dir = "src", output_dir = "build",
-    /// target_type = "executable"), then writes:
+    /// Asks for the project name and three values with defaults (source
+    /// directory "src", output directory "build", target type
+    /// "executable"), each unless its flag answers it (`--name=`,
+    /// `--source-dir=`, `--output-dir=`, `--type=`), so a run given all four
+    /// reads nothing from the terminal.  Then writes:
     ///   <dir>/cryoconfig
-    ///   <dir>/<source_dir>/main.cryo  (Hello-world boilerplate)
+    ///   <dir>/<source_dir>/main.cryo  an executable's hello world, or
+    ///   <dir>/<source_dir>/lib.cryo   a library's namespace and one public
+    ///                                 function
     ///
-    /// With no positional arg, scaffolds in CWD.  When `cryo init <dir>` is
-    /// passed, the directory is created and offered as the default for the
-    /// project-name prompt; pressing Enter at any prompt accepts the
-    /// default in brackets, so `cryo init hello && (echo; echo; echo)` is
-    /// effectively non-interactive.
+    /// With no positional argument, scaffolds in the current directory.
+    /// With `cryo init <dir>`, the directory and any missing parent are
+    /// created, and the directory's own name is the default project name.
+    /// A file already there is never overwritten: an existing cryoconfig
+    /// stops init before it asks anything, an existing source file before
+    /// it writes anything.
     static cmd_init(args: cli::ParsedArgs) -> int {
         const has_positional: boolean = args.positional_count() > 0;
         const target_dir: string = if (has_positional) {
@@ -1194,13 +1489,18 @@ type struct Executor {
         } else {
             "."
         };
-
-        // Create the target dir if it doesn't already exist.  493 = 0755.
-        // mkdir(2) returns -1 with errno=EEXIST when the dir is already
-        // there; we don't have errno-aware bindings yet, so just attempt
-        // and let the file writes below fail loudly if the dir is bogus.
+        // A directory that is already a project keeps its cryoconfig: init
+        // asks nothing and writes nothing there.
+        const config_path: path::PathBuf = path::Path::from(Str::new(target_dir)).join("cryoconfig");
+        if (!Executor::refuse_existing_scaffold_file(config_path.as_path())) { return 1; }
         if (target_dir != ".") {
-            libc::mkdir(target_dir, 493);
+            match (Directory::create_all(path::Path::from(Str::new(target_dir)))) {
+                Result::Ok(_)  => { }
+                Result::Err(_) => {
+                    fmt::eprintln(f"Error: cannot create the directory {target_dir}");
+                    return 1;
+                }
+            }
         }
 
         // Read the interactive answers straight from fd 0 through the
@@ -1210,28 +1510,29 @@ type struct Executor {
 
         fmt::printf("Initializing Cryo project in %s\n\n", target_dir);
 
-        // When the user passed `cryo init <dir>`, offer the directory name
-        // as the default project name; `cryo init hello` + Enter at every
-        // prompt is the documented shortcut path.
-        const name: String = if (has_positional) {
-            Executor::prompt_default(&input, "Project name", Str::new(target_dir))
+        mut name: String = String::new();
+        if (args.has_arg("name")) {
+            name = String::from_str(Str::new(args.get_value("name")));
+        } else if (has_positional) {
+            const directory_name: Str = path::Path::from(Str::new(target_dir)).file_name()
+                .unwrap_or(Str::new(target_dir));
+            name = Executor::prompt_default(&input, "Project name", directory_name);
         } else {
-            Executor::prompt_required(&input, "Project name")
-        };
+            name = Executor::prompt_required(&input, "Project name");
+        }
         if (name.is_empty()) {
             fmt::eprintf("Error: project name is required\n");
             return 1;
         }
-        const src_dir: String = Executor::prompt_default(&input, "Source directory", Str::new("src"));
-        const out_dir: String = Executor::prompt_default(&input, "Output directory", Str::new("build"));
-        const ttype:   String = Executor::prompt_default(&input, "Target type (executable/library/stdlib)", Str::new("executable"));
+        const src_dir: String = Executor::answer_or_prompt(&args, "source-dir", &input, "Source directory", Str::new("src"));
+        const out_dir: String = Executor::answer_or_prompt(&args, "output-dir", &input, "Output directory", Str::new("build"));
+        const ttype:   String = Executor::answer_or_prompt(&args, "type", &input, "Target type (executable/library)", Str::new("executable"));
 
-        // Validate target_type; silently accepting "exe" or typos would
-        // produce a cryoconfig the parser can't load.
-        if (ttype.as_str() != Str::new("executable")
-                && ttype.as_str() != Str::new("library")
-                && ttype.as_str() != Str::new("stdlib")) {
-            fmt::eprintln(f"Error: target type must be one of: executable, library, stdlib (got '{ttype.as_str()}')");
+        // A typo ("exe", "lib") would write a cryoconfig the parser cannot
+        // load, so the type is one of the two spellings or nothing is written.
+        const is_library: boolean = ttype.as_str() == Str::new("library");
+        if (!is_library && ttype.as_str() != Str::new("executable")) {
+            fmt::eprintln(f"Error: target type must be executable or library (got '{ttype.as_str()}')");
             return 1;
         }
 
@@ -1251,22 +1552,63 @@ type struct Executor {
             }
         }
 
-        const main_path: path::PathBuf = src_path.join("main.cryo");
-        const ns_name: String = Executor::derive_namespace(name.as_str());
-        if (!Executor::write_main_cryo(main_path.as_path(), ns_name.as_str())) { return 1; }
+        // A library's namespace is its name, which every program that uses
+        // it imports; an executable's is its name capitalized.
+        const ns_name: String = Executor::derive_namespace(name.as_str(), !is_library);
+        const source_path: path::PathBuf = src_path.join(if (is_library) { "lib.cryo" } else { "main.cryo" });
+        const source_text: String = if (is_library) {
+            Executor::library_source(name.as_str(), ns_name.as_str())
+        } else {
+            Executor::program_source(ns_name.as_str())
+        };
+        // A library also gets a test of its function and a README saying
+        // how a program depends on it.  Every file is checked before any
+        // is written, so a refusal leaves the directory as it was.
+        const tests_path: path::PathBuf = path::Path::from(Str::new(target_dir)).join("tests");
+        const test_path: path::PathBuf = tests_path.join(f"{ns_name}_tests.cryo".as_str());
+        const readme_path: path::PathBuf = path::Path::from(Str::new(target_dir)).join("README.md");
+        if (!Executor::refuse_existing_scaffold_file(source_path.as_path())) { return 1; }
+        if (is_library && (!Executor::refuse_existing_scaffold_file(test_path.as_path())
+                || !Executor::refuse_existing_scaffold_file(readme_path.as_path()))) { return 1; }
+        if (!Executor::write_scaffold_file(source_path.as_path(), source_text.as_str())) { return 1; }
+        if (is_library) {
+            match (Directory::create_all(tests_path.as_path())) {
+                Result::Ok(_)  => { }
+                // A directory that cannot be made is reported by the write.
+                Result::Err(_) => { }
+            }
+            if (!Executor::write_scaffold_file(test_path.as_path(), Executor::library_test_source(ns_name.as_str()).as_str())) { return 1; }
+            if (!Executor::write_scaffold_file(readme_path.as_path(), Executor::library_readme(name.as_str(), ns_name.as_str()).as_str())) { return 1; }
+        }
 
-        const config_path: path::PathBuf = path::Path::from(Str::new(target_dir)).join("cryoconfig");
         if (!Executor::write_cryoconfig(config_path.as_path(), name.as_str(), src_dir.as_str(),
-                                        out_dir.as_str(), ttype.as_str())) { return 1; }
+                                        out_dir.as_str(), is_library)) { return 1; }
 
         fmt::print(f"\n  Created {config_path.as_str()}\n");
-        fmt::print(f"  Created {main_path.as_str()}\n");
+        fmt::print(f"  Created {source_path.as_str()}\n");
+        if (is_library) {
+            fmt::print(f"  Created {test_path.as_str()}\n");
+            fmt::print(f"  Created {readme_path.as_str()}\n");
+        }
         fmt::printf("\nNext steps:\n");
         if (target_dir != ".") {
             fmt::printf("  cd %s\n", target_dir);
         }
-        fmt::printf("  cryo run\n");
+        if (is_library) {
+            fmt::printf("  cryo build\n  cryo test\n");
+        } else {
+            fmt::printf("  cryo run\n");
+        }
         return 0;
+    }
+
+    /// The answer to one `cryo init` question: the value of its flag
+    /// `flag` when the command line gives it, otherwise what the user
+    /// types at the prompt `label`, with `def` on Enter.
+    static answer_or_prompt(args: &cli::ParsedArgs, flag: string, input: mut &stdio::Stdin,
+                            label: string, def: Str) -> String {
+        if (args.has_arg(flag)) { return String::from_str(Str::new(args.get_value(flag))); }
+        return Executor::prompt_default(input, label, def);
     }
 
     /// Read a line from `input`, returning `def` when the user
@@ -1316,16 +1658,73 @@ type struct Executor {
         return n;
     }
 
-    static write_main_cryo(path: path::Path, ns_name: Str) -> boolean {
+    /// A new executable's `main.cryo`: its namespace and a hello world.
+    static program_source(ns_name: Str) -> String {
         mut text: String = String::new();
-        text.push("namespace ");
-        text.push(ns_name);
-        text.push(";\n\nimport std::fmt;\n\n");
-        text.push("function main() -> int {\n");
-        text.push("    fmt::printf(\"Hello, world!\\n\");\n");
-        text.push("    return 0;\n");
-        text.push("}\n");
-        return Executor::write_scaffold_file(path, text.as_str());
+        text.append("namespace ");
+        text.append(ns_name);
+        text.append(";\n\nimport std::fmt;\n\n");
+        text.append("function main() -> int {\n");
+        text.append("    fmt::printf(\"Hello, world!\\n\");\n");
+        text.append("    return 0;\n");
+        text.append("}\n");
+        return text;
+    }
+
+    /// A new library's `lib.cryo`, for the project `name`: the namespace
+    /// line, which makes `ns_name` the library's namespace, and one
+    /// documented public function.
+    static library_source(name: Str, ns_name: Str) -> String {
+        mut text: String = String::new();
+        text.append(f"///! The `{name}` library.  A program that depends on it imports\n");
+        text.append(f"///! `{ns_name}`, the namespace this file declares; every other file of\n");
+        text.append(f"///! the library declares a namespace below it (`{ns_name}::<name>`).\n\n");
+        text.append(f"namespace {ns_name};\n\n");
+        text.append("/// The sum of `a` and `b`.\n");
+        text.append("public function add(a: int, b: int) -> int {\n");
+        text.append("    return a + b;\n");
+        text.append("}\n");
+        return text;
+    }
+
+    /// A new library's first test, of the function `library_source` writes:
+    /// a file under `tests/`, which `cryo test` builds with the library.
+    static library_test_source(ns_name: Str) -> String {
+        mut text: String = String::new();
+        text.append(f"![config(testing)]\nnamespace {ns_name}_tests;\n\n");
+        text.append(f"import {ns_name};\n");
+        text.append("import std::test::assert::{ expect_equal };\n");
+        text.append("import std::test::error::{ TestError };\n\n");
+        text.append("![test]\n");
+        text.append("function add_sums_its_arguments() -> Result<(), TestError> {\n");
+        text.append(f"    return expect_equal({ns_name}::add(2, 3), 5);\n");
+        text.append("}\n");
+        return text;
+    }
+
+    /// A new library's README: what it is, and how a program depends on it
+    /// and imports it.
+    static library_readme(name: Str, ns_name: Str) -> String {
+        mut text: String = String::new();
+        text.append(f"# {name}\n\nA Cryo library.\n\n");
+        text.append("## Use\n\nA program names it in its cryoconfig, by the git repository it is\n");
+        text.append("published in (or by a `path` on this machine), with the versions it accepts:\n\n");
+        text.append(f"```\n[dependencies]\n{name} = {{ git = \"https://example.com/you/{name}\", version = \"0.1\" }}\n```\n\n");
+        text.append(f"and imports it by its namespace, `{ns_name}`:\n\n");
+        text.append(f"```\nimport {ns_name};\n\nconst sum: int = {ns_name}::add(2, 3);\n```\n\n");
+        text.append("## Version\n\nThe library's version is the `version` under `[lib]` in its cryoconfig.\n");
+        text.append("A program that writes `version = \"0.1\"` accepts 0.1.0 and every later 0.1.x.\n\n");
+        text.append("## Develop\n\n```\ncryo build\ncryo test\n```\n");
+        return text;
+    }
+
+    /// Whether `path`, a file `cryo init` would write, is free; when a file
+    /// is already there, says so, naming it, and false.  Init never
+    /// overwrites a file: a project's cryoconfig and sources are the user's.
+    static refuse_existing_scaffold_file(path: path::Path) -> boolean {
+        if (!path.exists()) { return true; }
+        fmt::eprintln(f"Error: {path.as_str()} already exists; `cryo init` does not overwrite a file");
+        return false;
     }
 
     /// Write one file of a new project, reporting a failure the way every
@@ -1340,10 +1739,11 @@ type struct Executor {
         }
     }
 
-    /// Derive a PascalCase namespace identifier from a project name.
+    /// Derive a namespace identifier from a project name, its first letter
+    /// upper-case when `capitalized`.
     ///
-    /// Examples:  `hello` -> `Hello`, `my-app` -> `My_app`,
-    /// `123foo` -> `Foo` (leading non-letters dropped),
+    /// Examples:  `hello` -> `Hello` (or `hello`), `my-app` -> `My_app`
+    /// (or `my_app`), `123foo` -> `Foo` (leading non-letters dropped),
     /// `--` -> `Main` (no usable chars -> fallback).
     ///
     /// The first emitted byte is always an ASCII letter; subsequent bytes
@@ -1351,14 +1751,14 @@ type struct Executor {
     /// Anything else is dropped.  The output compiles as-is even when the
     /// input contains characters the Cryo parser would reject in an
     /// identifier.
-    static derive_namespace(name: Str) -> String {
+    static derive_namespace(name: Str, capitalized: boolean) -> String {
         mut out: String = String::with_capacity(name.length());
         for (byte in name.as_bytes().iter()) {
             const ch: char = byte as char;
             if (out.is_empty()) {
-                // First byte: only letters allowed; lowercase gets upcased.
-                // Digits, symbols and hyphens at the start are skipped.
-                if (ch.is_alpha()) { out.push_byte(ch.to_ascii_uppercase() as u8); }
+                // First byte: only letters allowed.  Digits, symbols and
+                // hyphens at the start are skipped.
+                if (ch.is_alpha()) { out.push_byte(if (capitalized) { ch.to_ascii_uppercase() as u8 } else { ch as u8 }); }
             } else if (ch.is_alphanumeric() || ch == '_') {
                 out.push_byte(ch as u8);
             } else if (ch == '-' || ch == ' ') {
@@ -1369,27 +1769,31 @@ type struct Executor {
         return out;
     }
 
+    /// A new project's cryoconfig.  An executable's names its entry point,
+    /// `<src_dir>/main.cryo`; a library's is a `[lib]` whose source
+    /// directory holds the `lib.cryo` that declares its namespace.
     static write_cryoconfig(path: path::Path, name: Str, src_dir: Str,
-                            out_dir: Str, target_type: Str) -> boolean {
-        // Build the entry_point as "<src_dir>/main.cryo" (or just
-        // "main.cryo" when source_dir is "." / empty).  Only emit the
-        // entry_point key for executables; libraries discover via
-        // <source_dir>/lib.cryo instead.
+                            out_dir: Str, is_library: boolean) -> boolean {
         mut text: String = String::new();
-        text.push("[project]\n");
-        text.push(f"project_name = \"{name}\"\n");
-        text.push(f"output_dir = \"{out_dir}\"\n");
-        text.push(f"target_type = \"{target_type}\"\n");
-        text.push(f"source_dir = \"{src_dir}\"\n");
-        if (target_type == Str::new("executable")) {
+        text.append("[project]\n");
+        text.append(f"project_name = \"{name}\"\n");
+        text.append(f"output_dir = \"{out_dir}\"\n");
+        if (is_library) {
+            text.append("\n[lib]\n");
+            text.append(f"name = \"{name}\"\n");
+            text.append(f"source_dir = \"{src_dir}\"\n");
+            text.append("version = \"0.1.0\"\n");
+        } else {
+            text.append("target_type = \"executable\"\n");
+            text.append(f"source_dir = \"{src_dir}\"\n");
             if (src_dir.is_empty() || src_dir == Str::new(".")) {
-                text.push("entry_point = \"main.cryo\"\n");
+                text.append("entry_point = \"main.cryo\"\n");
             } else {
-                text.push(f"entry_point = \"{src_dir}/main.cryo\"\n");
+                text.append(f"entry_point = \"{src_dir}/main.cryo\"\n");
             }
         }
-        text.push("\n[compiler]\n");
-        text.push("\n[dependencies]\n");
+        text.append("\n[compiler]\n");
+        text.append("\n[dependencies]\n");
         return Executor::write_scaffold_file(path, text.as_str());
     }
 
@@ -1585,13 +1989,13 @@ type struct Executor {
         return status as int;
     }
 
-    /// `cryo test [pattern] [flags]`: build the project's tests and
+    /// `cryo test [pattern...] [flags]`: build the project's tests and
     /// run them.  Behaves like `cryo run` but forces `CompileMode::Test`
     /// so the user's `main` is suppressed and a synthesized test main
     /// drives every `![test]` function.  Accepts the same surface flags
     /// as `cryo run` (`--debug`, `--build-dir=...`, `--stdlib=...`)
     /// plus the test-runner flags forwarded to the produced binary:
-    /// optional positional pattern, `--ignored`, `--list`, `--exact`,
+    /// every positional pattern, `--ignored`, `--list`, `--exact`,
     /// `-q` / `--quiet`, and every option the compiler declares no flag
     /// for, which the runner judges.  The compile-fail and project suites
     /// follow the unit suite; `--suite=NAME` runs one of the three alone.
@@ -1601,7 +2005,7 @@ type struct Executor {
         const config_path: string = project_config::ProjectConfig::find_cryoconfig(".");
         if (config_path == "") {
             fmt::eprintf("Error: No cryoconfig found in '.' or parent directories.\n");
-            fmt::eprintf("Usage: cryo test [pattern] [flags]   (run from a Cryo project)\n");
+            fmt::eprintf("Usage: cryo test [pattern...] [flags]   (run from a Cryo project)\n");
             return 1;
         }
 
@@ -1664,29 +2068,37 @@ type struct Executor {
             }
         }
 
-        // Build the command for the produced test binary, forwarding the
-        // pattern (first positional) and the runner-side flags.  The leading
-        // binary path is host-normalized (`/`->`\` on Windows) so `cmd` can
-        // execute it; the appended flags carry no path separators.
-        mut cmd: String = exec_path(test_binary.as_str());
-        if (args.positional_count() > 0) {
-            cmd.push(fmt::format(" %s", args.input_file()).as_str());
+        // Every positional is a pattern, and all three suites read the same
+        // ones: a unit test, a compile-fail file or a project runs when its
+        // name contains any of them.
+        mut patterns: [String] = [];
+        for (mut i: int = 0; i < args.positional_count(); i++) {
+            patterns.push(String::from_string(args.positional_at(i)));
         }
-        if (args.has_flag("ignored")) { cmd.push(Str::new(" --ignored")); }
-        if (args.has_flag("list"))    { cmd.push(Str::new(" --list")); }
-        if (args.has_flag("exact"))   { cmd.push(Str::new(" --exact")); }
-        if (args.has_flag("quiet"))   { cmd.push(Str::new(" --quiet")); }
-        if (args.has_flag("q"))       { cmd.push(Str::new(" -q")); }
+
+        // Build the command for the produced test binary, forwarding the
+        // patterns and the runner-side flags.  The leading binary path is
+        // host-normalized (`/`->`\` on Windows) so `cmd` can execute it; the
+        // appended flags carry no path separators.
+        mut cmd: String = exec_path(test_binary.as_str());
+        for (mut i: i64 = 0; i < patterns.length(); i++) {
+            cmd.append(f" {patterns[i].as_str()}".as_str());
+        }
+        if (args.has_flag("ignored")) { cmd.append(Str::new(" --ignored")); }
+        if (args.has_flag("list"))    { cmd.append(Str::new(" --list")); }
+        if (args.has_flag("exact"))   { cmd.append(Str::new(" --exact")); }
+        if (args.has_flag("quiet"))   { cmd.append(Str::new(" --quiet")); }
+        if (args.has_flag("q"))       { cmd.append(Str::new(" -q")); }
         // Worker count and per-test timeout (value-bearing); capture controls
         // (boolean). Forwarded so `cryo test --jobs=1 --nocapture` reaches the
         // runner; each also has a `CRYO_TEST_*` env fallback.
-        if (args.has_arg("jobs"))        { cmd.push(fmt::format(" --jobs=%s", args.get_value("jobs")).as_str()); }
-        if (args.has_arg("timeout"))     { cmd.push(fmt::format(" --timeout=%s", args.get_value("timeout")).as_str()); }
-        if (args.has_flag("nocapture"))  { cmd.push(Str::new(" --nocapture")); }
-        if (args.has_flag("show-output")) { cmd.push(Str::new(" --show-output")); }
+        if (args.has_arg("jobs"))        { cmd.append(fmt::format(" --jobs=%s", args.get_value("jobs")).as_str()); }
+        if (args.has_arg("timeout"))     { cmd.append(fmt::format(" --timeout=%s", args.get_value("timeout")).as_str()); }
+        if (args.has_flag("nocapture"))  { cmd.append(Str::new(" --nocapture")); }
+        if (args.has_flag("show-output")) { cmd.append(Str::new(" --show-output")); }
         // Any option the compiler declares no flag for is the runner's to
         // judge, and reaches it as written.
-        cmd.push(args.undeclared_options().as_str());
+        cmd.append(args.undeclared_options().as_str());
 
         // Resolve --format and --color once. CLI wins over cryoconfig; the
         // resolved values are forwarded to the unit-test binary AND drive the
@@ -1709,10 +2121,10 @@ type struct Executor {
             }
         }
         if (fmt_choice.length() > 0) {
-            cmd.push(fmt::format(" --format=%s", fmt_choice).as_str());
+            cmd.append(fmt::format(" --format=%s", fmt_choice).as_str());
         }
         if (col_choice.length() > 0) {
-            cmd.push(fmt::format(" --color=%s", col_choice).as_str());
+            cmd.append(fmt::format(" --color=%s", col_choice).as_str());
         }
 
         // Resolve this compiler's own path (via /proc/self/exe) and the
@@ -1723,6 +2135,9 @@ type struct Executor {
 
         mut exit_code: int = 0;
         mut unit_ok: boolean = true;
+        // The unit suite's patterns matched no test's name: the same patterns
+        // may still select a compile-fail file or a project.
+        mut unit_matched_nothing: boolean = false;
         if (runs_unit) {
             Log::debug(LogArea::Driver, f"running {cmd.as_str()}");
             // Flush parent stdio before spawning so the build's own output lands
@@ -1733,15 +2148,14 @@ type struct Executor {
                 fmt::eprintln(f"Error: failed to spawn '{test_binary.as_str()}'");
                 return 1;
             }
-            exit_code = status as int;
+            unit_matched_nothing = status == NO_TEST_MATCHES_EXIT_CODE;
+            exit_code = if (unit_matched_nothing) { 0 } else { status as int };
             unit_ok = exit_code == 0;
         }
 
         // Compile-fail suite: run each tests/negative/*.cryo file through
         // `cryo check` and assert it fails with its declared error code.
         const proj_root: string = Executor::dir_of(config_path);
-        mut pattern: string = "";
-        if (args.positional_count() > 0) { pattern = args.input_file(); }
         mut jobs_value: string = "";
         if (args.has_arg("jobs")) { jobs_value = args.get_value("jobs"); }
         const jobs: u32 = Executor::suite_jobs(jobs_value);
@@ -1753,7 +2167,7 @@ type struct Executor {
             const neg_dir: path::PathBuf = path::Path::from(proj_root).join("tests/negative");
             const neg_res: NegSuiteResult =
                 Executor::run_negative_suite(self_exe.as_str(), stdlib_abs, neg_dir.as_path(),
-                                             pattern, fmt_choice, col_choice, jobs);
+                                             &patterns, fmt_choice, col_choice, jobs);
             neg_ran      = neg_res.ran;
             neg_failures = neg_res.failures;
             if (neg_failures > 0 && exit_code == 0) {
@@ -1775,12 +2189,37 @@ type struct Executor {
             const proj_dir: path::PathBuf = path::Path::from(proj_root).join("tests/projects");
             const proj_res: NegSuiteResult =
                 Executor::run_projects_suite(self_exe.as_str(), stdlib_abs, proj_dir.as_path(),
-                                             pattern, fmt_choice, col_choice, jobs, promoted.as_str());
+                                             &patterns, fmt_choice, col_choice, jobs, promoted.as_str());
             proj_ran      = proj_res.ran;
             proj_failures = proj_res.failures;
             if (proj_failures > 0 && exit_code == 0) {
                 exit_code = 1;
             }
+        }
+
+        // Patterns that select nothing in any suite the run reads fail it:
+        // a misspelt pattern would otherwise run nothing and pass.
+        const selected_nothing: boolean = patterns.length() > 0 && !args.has_flag("list")
+            && (!runs_unit || unit_matched_nothing) && neg_ran == 0 && proj_ran == 0;
+        if (selected_nothing) {
+            mut suites: [String] = [];
+            if (runs_unit)     { suites.push(String::from_str(Str::new("unit test"))); }
+            if (runs_negative) { suites.push(String::from_str(Str::new("compile-fail file"))); }
+            if (runs_projects) { suites.push(String::from_str(Str::new("project"))); }
+            mut named: String = String::new();
+            for (mut i: i64 = 0; i < suites.length(); i++) {
+                if (i > 0) { named.append(Str::new(if (i == suites.length() - 1) { " or " } else { ", " })); }
+                named.append(suites[i].as_str());
+            }
+            mut written: String = String::new();
+            for (mut i: i64 = 0; i < patterns.length(); i++) {
+                if (i > 0) { written.append(Str::new(", ")); }
+                written.append(f"`{patterns[i].as_str()}`".as_str());
+            }
+            const which: string = if (patterns.length() == 1) { "" } else { "any of " };
+            libc::fflush(null);
+            fmt::eprintln(f"error: no {named.as_str()} matches {which}{written.as_str()}");
+            exit_code = 1;
         }
 
         // Unified OVERALL footer: a single verdict line that quotes every
@@ -1791,7 +2230,7 @@ type struct Executor {
         // run happened).
         if (!args.has_flag("list")) {
             const overall_pass: boolean =
-                unit_ok && (neg_failures == 0) && (proj_failures == 0);
+                unit_ok && (neg_failures == 0) && (proj_failures == 0) && !selected_nothing;
             const overall_active: boolean = Executor::neg_color_active(col_choice);
             fmt::printf("\n%s\n", TEST_RULE_HEAVY);
             if (overall_active && overall_pass) {
@@ -1803,18 +2242,18 @@ type struct Executor {
             }
             mut quoted: String = String::new();
             if (runs_unit) {
-                const unit_label: string = if (unit_ok) { "ok" } else { "failed" };
-                quoted.push(fmt::format("; unit: %s", unit_label).as_str());
+                const unit_label: string = if (unit_matched_nothing) { "none matched" } else { if (unit_ok) { "ok" } else { "failed" } };
+                quoted.append(fmt::format("; unit: %s", unit_label).as_str());
             }
             if (neg_ran > 0 || suite == "compile-fail") {
-                quoted.push(fmt::format("; compile-fail: %d passed", neg_ran - neg_failures).as_str());
-                if (neg_failures > 0) { quoted.push(fmt::format(", %d failed", neg_failures).as_str()); }
+                quoted.append(fmt::format("; compile-fail: %d passed", neg_ran - neg_failures).as_str());
+                if (neg_failures > 0) { quoted.append(fmt::format(", %d failed", neg_failures).as_str()); }
             }
             if (proj_ran > 0 || suite == "projects") {
-                quoted.push(fmt::format("; projects: %d passed", proj_ran - proj_failures).as_str());
-                if (proj_failures > 0) { quoted.push(fmt::format(", %d failed", proj_failures).as_str()); }
+                quoted.append(fmt::format("; projects: %d passed", proj_ran - proj_failures).as_str());
+                if (proj_failures > 0) { quoted.append(fmt::format(", %d failed", proj_failures).as_str()); }
             }
-            const listed: Str = quoted.as_str().strip_prefix(&Str::new("; ")).unwrap_or(quoted.as_str());
+            const listed: Str = quoted.as_str().strip_prefix("; ").unwrap_or(quoted.as_str());
             fmt::printf("  (%.*s)\n", listed.length() as i32, listed.as_pointer());
             fmt::printf("%s\n", TEST_RULE_HEAVY);
         }
@@ -1857,9 +2296,9 @@ type struct Executor {
     static neg_code_from(content: Str) -> String {
         const directive: str::Str = str::Str::new("config(negative,");
         const close: str::Str = str::Str::new(")");
-        const after: Option<Pair<str::Str, str::Str>> = content.split_once(&directive);
+        const after: Option<Pair<str::Str, str::Str>> = content.split_once(directive);
         if (after.is_none()) { return String::new(); }
-        const arguments: Option<Pair<str::Str, str::Str>> = after.unwrap().second.split_once(&close);
+        const arguments: Option<Pair<str::Str, str::Str>> = after.unwrap().second.split_once(close);
         if (arguments.is_none()) { return String::new(); }
         return String::from_str(arguments.unwrap().first.trim());
     }
@@ -1871,13 +2310,13 @@ type struct Executor {
     /// unparseable.
     static neg_arrow_site(arrow: str::Str) -> Pair<str::Str, i64> {
         const colon: str::Str = str::Str::new(":");
-        const column: Option<Pair<str::Str, str::Str>> = arrow.split_once_from_end(&colon);
+        const column: Option<Pair<str::Str, str::Str>> = arrow.split_once_from_end(colon);
         if (column.is_none()) { return Pair::new(str::Str::new(""), -1); }
-        const line: Option<Pair<str::Str, str::Str>> = column.unwrap().first.split_once_from_end(&colon);
+        const line: Option<Pair<str::Str, str::Str>> = column.unwrap().first.split_once_from_end(colon);
         if (line.is_none()) { return Pair::new(str::Str::new(""), -1); }
         const place: Pair<str::Str, str::Str> = line.unwrap();
         const after_arrow: str::Str = place.first.trim_start();
-        const file: str::Str = after_arrow.strip_prefix(&str::Str::new("-->")).unwrap_or(after_arrow).trim();
+        const file: str::Str = after_arrow.strip_prefix(str::Str::new("-->")).unwrap_or(after_arrow).trim();
         return match (u64::parse_radix(place.second.as_bytes(), 10)) {
             Option::Some(number) => { Pair::new(file, number as i64) }
             Option::None         => { Pair::new(file, -1) }
@@ -1896,17 +2335,17 @@ type struct Executor {
         const open: str::Str = str::Str::new("[");
         const close: str::Str = str::Str::new("]");
         mut line_no: i64 = 0;
-        for (line in content.split(&newline)) {
+        for (line in content.split(newline)) {
             line_no += 1;
-            const annotation: Option<Pair<str::Str, str::Str>> = line.split_once(&marker);
+            const annotation: Option<Pair<str::Str, str::Str>> = line.split_once(marker);
             if (annotation.is_none()) { continue; }
             mut rest: str::Str = annotation.unwrap().second;
             mut up: i64 = 0;
-            while (rest.starts_with(&caret)) {
+            while (rest.starts_with(caret)) {
                 up += 1;
                 rest = rest.byte_substring(1, rest.length());
             }
-            const found: Option<Pair<str::Str, str::Str>> = rest.trim_start().split_once(&open);
+            const found: Option<Pair<str::Str, str::Str>> = rest.trim_start().split_once(open);
             if (found.is_none()) { continue; }
             const severity_and_code: Pair<str::Str, str::Str> = found.unwrap();
             const written: str::Str = severity_and_code.first;
@@ -1919,7 +2358,7 @@ type struct Executor {
             rest = severity_and_code.second;
             mut code: str::Str = rest;
             mut message: str::Str = str::Str::new("");
-            match (rest.split_once(&close)) {
+            match (rest.split_once(close)) {
                 Option::Some(parts) => { code = parts.first; message = parts.second.trim(); }
                 Option::None        => { }
             }
@@ -1944,7 +2383,7 @@ type struct Executor {
                 return f"{severity}[{expected}]";
             }
         }
-        if (expected.starts_with(&str::Str::new("W"))) { return f"warning[{expected}]"; }
+        if (expected.starts_with(str::Str::new("W"))) { return f"warning[{expected}]"; }
         return f"error[{expected}]";
     }
 
@@ -1968,13 +2407,13 @@ type struct Executor {
         // arrow, stacked under the header, and each is a diagnostic of that
         // code at that line.
         mut stacked: Option<i64> = Option::None;
-        for (raw in out.split(&newline)) {
+        for (raw in out.split(newline)) {
             const line: str::Str = raw.trim_end();
             if (stacked.is_some()) {
-                if (line.trim_start().starts_with(&arrow)) {
+                if (line.trim_start().starts_with(arrow)) {
                     const head: i64 = stacked.unwrap();
                     const place: Pair<str::Str, i64> = Executor::neg_arrow_site(line);
-                    if ((file_name.is_empty() || line.contains(&file_name)) && place.second >= 0) {
+                    if ((file_name.is_empty() || line.contains(file_name)) && place.second >= 0) {
                         const site: NegDiag = NegDiag { line: place.second, severity: diags[head].severity,
                                                         code: diags[head].code.clone(),
                                                         message: diags[head].message.clone(),
@@ -1986,17 +2425,17 @@ type struct Executor {
                 stacked = Option::None;
             }
             mut severity: string = "";
-            if (line.starts_with(&error_header)) { severity = "error"; }
-            else if (line.starts_with(&warning_header)) { severity = "warning"; }
+            if (line.starts_with(error_header)) { severity = "error"; }
+            else if (line.starts_with(warning_header)) { severity = "warning"; }
             if (severity.length() > 0) {
                 // `severity[CODE]: message`.
-                const found: Option<Pair<str::Str, str::Str>> = line.split_once(&close);
+                const found: Option<Pair<str::Str, str::Str>> = line.split_once(close);
                 pending = Option::None;
                 if (found.is_none()) { continue; }
                 const header: Pair<str::Str, str::Str> = found.unwrap();
                 const code: str::Str = header.first.byte_substring(severity.length() + 1, header.first.length());
                 mut message: str::Str = header.second;
-                message = message.strip_prefix(&colon).unwrap_or(message);
+                message = message.strip_prefix(colon).unwrap_or(message);
                 pending = Option::Some(NegDiag { line: -1, severity: severity,
                                                  code: String::from_str(code),
                                                  message: String::from_str(message.trim_start()),
@@ -2005,9 +2444,9 @@ type struct Executor {
             }
             // The diagnostic's first arrow places it, and binds it to the test
             // file only when that arrow's own line names the file.
-            if (pending.is_none() || !line.trim_start().starts_with(&arrow)) { continue; }
+            if (pending.is_none() || !line.trim_start().starts_with(arrow)) { continue; }
             mut diagnostic: NegDiag = pending.take().unwrap();
-            if (!file_name.is_empty() && !line.contains(&file_name)) { continue; }
+            if (!file_name.is_empty() && !line.contains(file_name)) { continue; }
             const place: Pair<str::Str, i64> = Executor::neg_arrow_site(line);
             diagnostic.line = place.second;
             diagnostic.file = String::from_str(place.first);
@@ -2032,7 +2471,7 @@ type struct Executor {
             for (mut d: i64 = 0; d < diags.length(); d++) {
                 const g: const NegDiag* = &diags[d];
                 if (g.severity == e.severity && g.code == e.code && g.line == e.line
-                        && (e.msg.length() == 0 || g.message.contains(&e.msg.as_str()))) {
+                        && (e.msg.length() == 0 || g.message.contains(e.msg.as_str()))) {
                     matched = true; break;
                 }
             }
@@ -2093,14 +2532,18 @@ type struct Executor {
         }
     }
 
-    /// Run every compile-fail case under `neg_dir`. Each file is compiled
-    /// on its own with `cryo check`; it must fail AND emit the code named by
-    /// its `![config(negative, <code>)]` directive. A case that compiles
-    /// cleanly, or emits a different code, is a real failure. `pattern`,
-    /// when non-empty, filters by filename substring (mirrors the runtime
-    /// runner's positional filter). `fmt_choice` / `col_choice` mirror the
-    /// unit runner's `--format=` / `--color=` surface so the two halves of
-    /// `cryo test` paint identically.
+    /// Whether a compile-fail file or a project named `name` is one of
+    /// `cryo test`'s `patterns` selects: every one when there are none,
+    /// else one whose name contains any of them, as the unit runner
+    /// selects a test.
+    static selected(name: Str, patterns: &[String]) -> boolean {
+        if (patterns.length() == 0) { return true; }
+        for (mut i: i64 = 0; i < patterns.length(); i++) {
+            if (name.contains(patterns[i].as_str())) { return true; }
+        }
+        return false;
+    }
+
     /// Worker count for the compile-fail and project suites, resolved the way
     /// the unit runner resolves its own: `--jobs=N` (`cli_value`, "" when the
     /// flag is absent), else `CRYO_TEST_JOBS`; 0, neither, or a value that is
@@ -2152,30 +2595,37 @@ type struct Executor {
         }
     }
 
+    /// Run every compile-fail case under `neg_dir` whose file name
+    /// `patterns` selects. Each file is compiled on its own with `cryo
+    /// check`; it must fail AND emit the code named by its
+    /// `![config(negative, <code>)]` directive. A case that compiles
+    /// cleanly, or emits a different code, is a real failure.
+    /// `fmt_choice` / `col_choice` mirror the unit runner's `--format=` /
+    /// `--color=` surface so the two halves of `cryo test` paint
+    /// identically.
     static run_negative_suite(self_exe: Str, stdlib_abs: Str,
-                              neg_dir: path::Path, pattern: string,
+                              neg_dir: path::Path, patterns: &[String],
                               fmt_choice: string, col_choice: string,
                               jobs: u32)
             -> NegSuiteResult {
         // Collect the entries in directory order first.  Only the `cryo check`
         // children run on the worker pool; every verdict below is judged and
         // printed in this order, whatever order the children finish in.  A
-        // missing tests/negative, or a `cryo test <pattern>` that matches
-        // nothing here, prints no compile-fail section at all.
+        // missing tests/negative, or patterns that match nothing here, print
+        // no compile-fail section at all.
         const tmp: path::PathBuf = neg_tmp_path();
         const cryo_extension: str::Str = str::Str::new(".cryo");
-        const filter: str::Str = str::Str::new(pattern);
-        mut names:    [String] = [];
+        mut names:   [String] = [];
         mut contents: [String] = [];
         mut expects:  [String] = [];
         mut job_of:   [i64]    = [];
-        mut cmds:     [String] = [];
+        mut cmds:     [[SuiteAction]] = [];
         match (Directory::entries(neg_dir)) {
             Result::Ok(entries) => {
                 for (entry in entries) {
                     const name: str::Str = entry.name();
-                    if (name.length() <= 5 || !name.ends_with(&cryo_extension)) { continue; }
-                    if (!filter.is_empty() && !name.contains(&filter)) { continue; }
+                    if (name.length() <= 5 || !name.ends_with(cryo_extension)) { continue; }
+                    if (!Executor::selected(name, patterns)) { continue; }
                     const full: path::PathBuf = neg_dir.join(name);
                     const content: String = Executor::read_file_or_empty(full.as_path());
                     const expected: String = Executor::neg_code_from(content.as_str());
@@ -2185,9 +2635,9 @@ type struct Executor {
                         const out_path: String = Executor::job_tmp_path(tmp.as_path(), cmds.length() as u64);
                         job_of.push(cmds.length() as i64);
                         mut command: String = f"{self_exe} check {full.as_path().as_str()}";
-                        if (stdlib_abs.length() > 0) { command.push(f" --stdlib={stdlib_abs}"); }
-                        command.push(f" > {out_path} 2>&1");
-                        cmds.push(command);
+                        if (stdlib_abs.length() > 0) { command.append(f" --stdlib={stdlib_abs}"); }
+                        command.append(f" > {out_path} 2>&1");
+                        cmds.push([SuiteAction::Shell(ShellRun { command: command, seconds: 0 })]);
                     }
                     names.push(String::from_str(name));
                     contents.push(content);
@@ -2229,7 +2679,7 @@ type struct Executor {
         // The workers share the job table through `batch`; `thread::scope`
         // joins them after the last verdict is read.
         const batch: ShellJobs = ShellJobs {
-            cursor: &cursor, cmds: cmds.as_pointer(), n: n_jobs,
+            cursor: &cursor, jobs: cmds.as_pointer(), n: n_jobs,
             status: status.as_mutable_pointer(), done: done.as_pointer()
         };
         const tally: NegSuiteResult = thread::scope((scope: mut &thread::Scope) -> NegSuiteResult {
@@ -2277,7 +2727,7 @@ type struct Executor {
                 // rendered marker, not the exit status.
                 const anns: [NegExpect] = Executor::parse_neg_expectations(content);
                 const want: String = Executor::neg_expected_marker(expected, &anns);
-                mut passed: boolean = out.contains(&want.as_str());
+                mut passed: boolean = out.contains(want.as_str());
                 // When the file carries `//~` annotations, ALSO assert each one's
                 // message text and source line, and that every diagnostic anchored in
                 // the file is annotated (so an unexpected cascade fails).  Files with
@@ -2367,7 +2817,8 @@ type struct Executor {
         for (mut i: i64 = 0; i < reqs.length(); i++) {
             const r: Str = reqs[i].as_str();
             const known: boolean = r.equals(&Str::new("display")) || r.equals(&Str::new("cxx"))
-                || r.starts_with(&Str::new("vendor:")) || r.starts_with(&Str::new("os:"));
+                || r.equals(&Str::new("git"))
+                || r.starts_with("vendor:") || r.starts_with("os:");
             if (!known) { return r; }
         }
         return Str::new("");
@@ -2386,9 +2837,14 @@ type struct Executor {
             }
             return false;
         }
+        if (req.equals(&Str::new("git"))) {
+            // `git` answers on PATH: a project with git fixtures builds its
+            // repositories with it, and `cryo fetch` reads them with it.
+            return ExecutablePath::find("git").length() > 0;
+        }
         const vendor_prefix: Str = Str::new("vendor:");
         const os_prefix: Str = Str::new("os:");
-        if (req.starts_with(&vendor_prefix)) {
+        if (req.starts_with(vendor_prefix)) {
             const lib: Str = req.byte_substring(vendor_prefix.length(), req.length());
             const reg: registry::VendorRegistry = registry::VendorRegistry::load_global();
             const idx: i64 = reg.find_index(lib);
@@ -2397,7 +2853,7 @@ type struct Executor {
                 registry::VendorRegistry::normalize_triple(Str::new("")));
             return f.length() > 0 && path::Path::from(f).exists();
         }
-        if (req.starts_with(&os_prefix)) {
+        if (req.starts_with(os_prefix)) {
             // The project's sources hard-use one platform's surface (e.g.
             // native_syscalls_gate's Linux `syscall`-instruction asm), so it
             // can only compile and run on that host.  Matched against the
@@ -2420,14 +2876,18 @@ type struct Executor {
         return true;
     }
 
-    /// Parse a project's `test.json` into a `ProjSpec`. Returns `None` if the
-    /// file is malformed (the caller reports that as a failing project).
-    static parse_test_json(content: Str) -> Option<ProjSpec> {
-        mut root: value::JsonValue = match (parser::parse(content)) {
+    /// Parse a project's `test.json` into a `ProjSpec`, or say what makes the
+    /// file malformed (the caller reports that as a failing project).  A key
+    /// whose value has the wrong shape makes the file malformed: read as
+    /// absent, it would drop the assertion it spells and pass whatever the
+    /// project does.
+    static parse_test_json(content: Str) -> Result<ProjSpec, String> {
+        mut root: value::Value = match (json::Json::parse(content)) {
             Result::Ok(v)      => { v }
-            Result::Err(e)     => { mem::drop(e); return Option::None; }
+            Result::Err(e)     => { return Result::Err(f"not JSON: {e.describe()}"); }
         };
         mut spec: ProjSpec = ProjSpec::empty();
+        mut problems: [String] = [];
 
         // Outcome selects the FIXTURE: collect (default) / build / run.
         // `compile_fail` is a recognized alias for `build` + `fails`, so the
@@ -2436,6 +2896,9 @@ type struct Executor {
         const cf_str:    str::Str = str::Str::new("compile_fail");
         const run_str:   str::Str = str::Str::new("run");
         const interpret_str: str::Str = str::Str::new("interpret");
+        const command_str: str::Str = str::Str::new("command");
+        const collect_str: str::Str = str::Str::new("collect");
+        const outcome_shape: string = "\"outcome\" names one of collect, build, compile_fail, run, interpret or command, as in \"outcome\": \"run\"";
         match (root.get(str::Str::new("outcome"))) {
             Option::Some(vp) => {
                 match (vp.as::<str::Str>()) {
@@ -2444,8 +2907,10 @@ type struct Executor {
                         else if (os.equals(&cf_str))  { spec.outcome = 1; spec.fails = true; }
                         else if (os.equals(&run_str)) { spec.outcome = 2; }
                         else if (os.equals(&interpret_str)) { spec.outcome = 3; }
+                        else if (os.equals(&command_str)) { spec.outcome = 4; }
+                        else if (!os.equals(&collect_str)) { problems.push(String::from_string(outcome_shape)); }
                     }
-                    Option::None => { }
+                    Option::None => { problems.push(String::from_string(outcome_shape)); }
                 }
             }
             Option::None => { }
@@ -2454,14 +2919,108 @@ type struct Executor {
             Option::Some(vp) => {
                 match (vp.as::<boolean>()) {
                     Option::Some(b) => { spec.ignore = b; }
-                    Option::None    => { }
+                    Option::None    => { problems.push(String::from_string("\"ignore\" is true or false, as in \"ignore\": true")); }
                 }
             }
             Option::None => { }
         }
-        Executor::read_strings(&root, "requires", &spec.requires);
-        Executor::read_strings(&root, "environment", &spec.environment);
-        Executor::read_strings(&root, "arguments", &spec.arguments);
+        Executor::read_strings(&root, "requires", &spec.requires, &problems);
+        Executor::read_strings(&root, "environment", &spec.environment, &problems);
+        Executor::read_strings(&root, "arguments", &spec.arguments, &problems);
+        Executor::read_strings(&root, "command", &spec.command, &problems);
+        // A step is a list of strings, its verb first, or an object naming
+        // the file it writes and its text; anything else makes the file
+        // malformed rather than running a different command.
+        const step_shape: string = "a step is a list of strings, its verb first, as in [\"build\"], or names the file it writes and its text, as in { \"write\": \"build/src/a.cryo\", \"text\": \"...\" }";
+        match (root.get(str::Str::new("steps"))) {
+            Option::Some(sp) => {
+                if (!sp.is_array()) { problems.push(f"\"steps\" is a list of steps; {step_shape}"); }
+                for (mut i: i64 = 0; i < sp.length(); i++) {
+                    match (sp.at(i)) {
+                        Option::Some(step) => {
+                            mut one: ProjStep = ProjStep { arguments: [], write: String::new(), text: String::new(), refused: false };
+                            if (step.is_object()) {
+                                one.write = registry::VendorRegistry::text_field(step, str::Str::new("write"), str::Str::new(""));
+                                one.text = registry::VendorRegistry::text_field(step, str::Str::new("text"), str::Str::new(""));
+                                match (step.get(str::Str::new("fails"))) {
+                                    Option::Some(fp) => {
+                                        match (fp.as::<boolean>()) {
+                                            Option::Some(b) => { one.refused = b; }
+                                            Option::None    => { problems.push(String::from_string("a step's \"fails\" is true or false, as in { \"write\": \"build/src/a.cryo\", \"text\": \"...\", \"fails\": true }")); }
+                                        }
+                                    }
+                                    Option::None => { }
+                                }
+                                if (one.write.is_empty() || step.get(str::Str::new("text")).is_none()) { problems.push(String::from_string(step_shape)); }
+                                spec.steps.push(one);
+                                continue;
+                            }
+                            for (mut j: i64 = 0; j < step.length(); j++) {
+                                match (step.at(j)) {
+                                    Option::Some(av) => {
+                                        match (av.as::<str::Str>()) {
+                                            Option::Some(a) => { one.arguments.push(String::from_str(a)); }
+                                            Option::None    => { problems.push(String::from_string(step_shape)); }
+                                        }
+                                    }
+                                    Option::None => { }
+                                }
+                            }
+                            if (one.arguments.length() == 0) { problems.push(String::from_string(step_shape)); }
+                            spec.steps.push(one);
+                        }
+                        Option::None => { }
+                    }
+                }
+            }
+            Option::None => { }
+        }
+        // A fixture needs a name, a directory and at least one commit, and
+        // each commit a tree and a tag; anything less makes the file
+        // malformed rather than building a repository the project did not
+        // describe.
+        const fixture_shape: string = "a git fixture names itself, the directory it is made from and at least one commit with a tree and a tag, as in { \"name\": \"greeter\", \"from\": \"fixtures/greeter\", \"commits\": [{ \"tree\": \"v1\", \"tag\": \"v1\" }] }";
+        match (root.get(str::Str::new("git_fixtures"))) {
+            Option::Some(fp) => {
+                if (!fp.is_array()) { problems.push(f"\"git_fixtures\" is a list; {fixture_shape}"); }
+                for (mut i: i64 = 0; i < fp.length(); i++) {
+                    match (fp.at(i)) {
+                        Option::Some(fixture) => {
+                            mut one: ProjFixture = ProjFixture {
+                                name: registry::VendorRegistry::text_field(fixture, str::Str::new("name"), str::Str::new("")),
+                                from: registry::VendorRegistry::text_field(fixture, str::Str::new("from"), str::Str::new("")),
+                                commits: [],
+                            };
+                            match (fixture.get(str::Str::new("commits"))) {
+                                Option::Some(cp) => {
+                                    for (mut j: i64 = 0; j < cp.length(); j++) {
+                                        match (cp.at(j)) {
+                                            Option::Some(commit) => {
+                                                const made: ProjFixtureCommit = ProjFixtureCommit {
+                                                    tree: registry::VendorRegistry::text_field(commit, str::Str::new("tree"), str::Str::new("")),
+                                                    tag:  registry::VendorRegistry::text_field(commit, str::Str::new("tag"), str::Str::new("")),
+                                                    commit: String::new(),
+                                                };
+                                                if (made.tree.is_empty() || made.tag.is_empty()) { problems.push(String::from_string(fixture_shape)); }
+                                                one.commits.push(made);
+                                            }
+                                            Option::None => { }
+                                        }
+                                    }
+                                }
+                                Option::None => { }
+                            }
+                            if (one.name.is_empty() || one.from.is_empty() || one.commits.length() == 0) {
+                                problems.push(String::from_string(fixture_shape));
+                            }
+                            spec.fixtures.push(one);
+                        }
+                        Option::None => { }
+                    }
+                }
+            }
+            Option::None => { }
+        }
         match (root.get(str::Str::new("applied"))) {
             Option::Some(ap) => {
                 spec.applied = true;
@@ -2469,10 +3028,22 @@ type struct Executor {
                     Option::Some(xp) => {
                         match (xp.as::<i64>()) {
                             Option::Some(n) => { spec.applied_exit_code = n; }
-                            Option::None    => { }
+                            Option::None    => { problems.push(String::from_string("the \"exit_code\" of \"applied\" is a whole number, as in \"applied\": { \"exit_code\": 0 }")); }
                         }
                     }
                     Option::None => { }
+                }
+            }
+            Option::None => { }
+        }
+        const time_limit_shape: string = "\"time_limit\" is a whole number of seconds above 0, as in \"time_limit\": 60";
+        match (root.get(str::Str::new("time_limit"))) {
+            Option::Some(tp) => {
+                match (tp.as::<i64>()) {
+                    Option::Some(n) => {
+                        if (n > 0) { spec.time_limit = n as u64; } else { problems.push(String::from_string(time_limit_shape)); }
+                    }
+                    Option::None => { problems.push(String::from_string(time_limit_shape)); }
                 }
             }
             Option::None => { }
@@ -2481,16 +3052,16 @@ type struct Executor {
         // build the same project twice and prove nothing about the second
         // build, and a replacement missing either side names nothing to
         // copy: both make the test.json malformed.
-        mut rebuild_malformed: boolean = false;
+        const rebuild_shape: string = "\"rebuild\" replaces a file or changes the arguments, as in \"rebuild\": { \"replace\": [{ \"file\": \"src/value.cryo\", \"with\": \"edits/value.cryo\" }] } or \"rebuild\": { \"arguments\": [\"--release\"] }";
         match (root.get(str::Str::new("rebuild"))) {
             Option::Some(rp) => {
                 spec.rebuild = true;
-                if (!rp.is_object()) { rebuild_malformed = true; }
+                if (!rp.is_object()) { problems.push(String::from_string(rebuild_shape)); }
                 match (rp.get(str::Str::new("replace"))) {
                     Option::Some(list) => {
-                        if (!list.is_array()) { rebuild_malformed = true; }
+                        if (!list.is_array()) { problems.push(String::from_string(rebuild_shape)); }
                         for (mut i: i64 = 0; i < list.length(); i++) {
-                            const entry: value::JsonValue* = list.at(i).unwrap();
+                            const entry: value::Value* = list.at(i).unwrap();
                             const target: Option<str::Str> = match (entry.get(str::Str::new("file"))) {
                                 Option::Some(fp) => { fp.as::<str::Str>() }
                                 Option::None     => { Option::None }
@@ -2499,7 +3070,7 @@ type struct Executor {
                                 Option::Some(wp) => { wp.as::<str::Str>() }
                                 Option::None     => { Option::None }
                             };
-                            if (target.is_none() || source.is_none()) { rebuild_malformed = true; continue; }
+                            if (target.is_none() || source.is_none()) { problems.push(String::from_string(rebuild_shape)); continue; }
                             spec.rebuild_files.push(String::from_str(target.unwrap()));
                             spec.rebuild_sources.push(String::from_str(source.unwrap()));
                         }
@@ -2508,19 +3079,20 @@ type struct Executor {
                 }
                 if (rp.get(str::Str::new("arguments")).is_some()) {
                     spec.rebuild_sets_arguments = true;
-                    Executor::read_strings(rp, "arguments", &spec.rebuild_arguments);
+                    Executor::read_strings(rp, "arguments", &spec.rebuild_arguments, &problems);
                 }
-                if (spec.rebuild_files.length() == 0 && !spec.rebuild_sets_arguments) { rebuild_malformed = true; }
+                if (spec.rebuild_files.length() == 0 && !spec.rebuild_sets_arguments) { problems.push(String::from_string(rebuild_shape)); }
             }
             Option::None => { }
         }
         match (root.get(str::Str::new("expect"))) {
             Option::Some(ep) => {
+                if (!ep.is_object()) { problems.push(String::from_string("\"expect\" holds the assertions by name, as in \"expect\": { \"exit_code\": 0, \"output_contains\": [\"text\"] }")); }
                 match (ep.get(str::Str::new("exit_code"))) {
                     Option::Some(xp) => {
                         match (xp.as::<i64>()) {
                             Option::Some(n) => { spec.exit_code = n; }
-                            Option::None    => { }
+                            Option::None    => { problems.push(String::from_string("\"exit_code\" is a whole number, as in \"exit_code\": 0")); }
                         }
                     }
                     Option::None => { }
@@ -2529,7 +3101,7 @@ type struct Executor {
                     Option::Some(fp) => {
                         match (fp.as::<boolean>()) {
                             Option::Some(b) => { spec.fails = b; }
-                            Option::None    => { }
+                            Option::None    => { problems.push(String::from_string("\"fails\" is true or false, as in \"fails\": true")); }
                         }
                     }
                     Option::None => { }
@@ -2544,58 +3116,70 @@ type struct Executor {
                                 spec.fails = true;
                                 spec.output_contains.push(f"error[{ds}]");
                             }
-                            Option::None     => { }
+                            Option::None     => { problems.push(String::from_string("\"diagnostic\" names one error code, as in \"diagnostic\": \"E0201\"")); }
                         }
                     }
                     Option::None => { }
                 }
+                // One substring of stdout; several, or any output stream, are
+                // `output_contains`.
                 match (ep.get(str::Str::new("stdout_contains"))) {
                     Option::Some(sp) => {
                         match (sp.as::<str::Str>()) {
                             Option::Some(ss) => { spec.stdout_sub = String::from_str(ss); }
-                            Option::None     => { }
+                            Option::None     => { problems.push(String::from_string("\"stdout_contains\" is one string, as in \"stdout_contains\": \"text\"; for several, write \"output_contains\": [\"text\", \"more text\"]")); }
                         }
                     }
                     Option::None => { }
                 }
-                Executor::read_strings(ep, "output_contains", &spec.output_contains);
-                Executor::read_strings(ep, "output_excludes", &spec.output_excludes);
-                Executor::read_strings(ep, "output_in_order", &spec.output_in_order);
-                Executor::read_strings(ep, "stderr_contains", &spec.stderr_contains);
-                Executor::read_strings(ep, "stderr_excludes", &spec.stderr_excludes);
-                Executor::read_strings(ep, "stdout_line_prefixes", &spec.stdout_line_prefixes);
-                Executor::read_strings(ep, "stderr_line_prefixes", &spec.stderr_line_prefixes);
+                Executor::read_strings(ep, "output_contains", &spec.output_contains, &problems);
+                Executor::read_strings(ep, "output_excludes", &spec.output_excludes, &problems);
+                Executor::read_strings(ep, "output_in_order", &spec.output_in_order, &problems);
+                Executor::read_strings(ep, "stderr_contains", &spec.stderr_contains, &problems);
+                Executor::read_strings(ep, "stderr_excludes", &spec.stderr_excludes, &problems);
+                Executor::read_strings(ep, "stdout_line_prefixes", &spec.stdout_line_prefixes, &problems);
+                Executor::read_strings(ep, "stderr_line_prefixes", &spec.stderr_line_prefixes, &problems);
                 match (ep.get(str::Str::new("file"))) {
                     Option::Some(fp) => {
                         match (fp.as::<str::Str>()) {
                             Option::Some(fs) => { spec.file = String::from_str(fs); }
-                            Option::None     => { }
+                            Option::None     => { problems.push(String::from_string("\"file\" names one file, as in \"file\": \"build/src/a.cryo\"")); }
                         }
                     }
                     Option::None => { }
                 }
-                Executor::read_strings(ep, "file_contains", &spec.file_contains);
-                Executor::read_strings(ep, "file_excludes", &spec.file_excludes);
+                Executor::read_strings(ep, "file_contains", &spec.file_contains, &problems);
+                Executor::read_strings(ep, "file_excludes", &spec.file_excludes, &problems);
             }
             Option::None => { }
         }
         mem::drop(root);
-        if (rebuild_malformed) { return Option::None; }
-        return Option::Some(spec);
+        // A `command` project with nothing to run, or a `command` given to
+        // another outcome, would judge a command the file does not describe.
+        if ((spec.outcome == 4) != (spec.command.length() > 0)) {
+            problems.push(String::from_string("\"command\" goes with \"outcome\": \"command\", and that outcome needs one, as in \"outcome\": \"command\", \"command\": [\"fmt\", \"--check\", \"src\"]"));
+        }
+        if (problems.length() > 0) { return Result::Err(problems[0].clone()); }
+        return Result::Ok(spec);
     }
 
     /// Append each string of the array `object.key` to `into`; a missing key
-    /// or a non-string element adds nothing.
-    static read_strings(object: &value::JsonValue, key: string, into: mut &[String]) -> void {
+    /// adds nothing, and a value that is not a list of strings adds its
+    /// correct form to `problems`.
+    static read_strings(object: &value::Value, key: string, into: mut &[String], problems: mut &[String]) -> void {
         match (object.get(str::Str::new(key))) {
             Option::Some(ap) => {
+                if (!ap.is_array()) {
+                    problems.push(f"\"{key}\" is a list of strings, as in \"{key}\": [\"text\"]");
+                    return;
+                }
                 const n: i64 = ap.length();
                 for (mut i: i64 = 0; i < n; i++) {
                     match (ap.at(i)) {
                         Option::Some(iv) => {
                             match (iv.as::<str::Str>()) {
                                 Option::Some(is) => { into.push(String::from_str(is)); }
-                                Option::None     => { }
+                                Option::None     => { problems.push(f"\"{key}\" is a list of strings, as in \"{key}\": [\"text\"]"); }
                             }
                         }
                         Option::None => { }
@@ -2606,7 +3190,8 @@ type struct Executor {
         }
     }
 
-    /// Run every multi-module test project under `projects_dir`. Each project
+    /// Run every multi-module test project under `projects_dir` whose
+    /// directory name `patterns` selects. Each project
     /// is a real Cryo package (its own `cryoconfig` + `src/`) carrying a
     /// `test.json` that selects how it is checked (collect / build / run).
     /// This is the `cryo test` META-RUNNER: it `chdir`s into each
@@ -2615,7 +3200,7 @@ type struct Executor {
     /// `projects_dir` is a clean no-op (returns {0,0}).  `build_flags` is
     /// written into every project's command after its verb.
     static run_projects_suite(self_exe: Str, stdlib_abs: Str,
-                              projects_dir: path::Path, pattern: string,
+                              projects_dir: path::Path, patterns: &[String],
                               fmt_choice: string, col_choice: string,
                               jobs: u32, build_flags: str::Str)
             -> NegSuiteResult {
@@ -2623,7 +3208,7 @@ type struct Executor {
         // requirements, and - for the ones that run - its command.  Only the
         // commands run on the worker pool; every verdict below is reported in
         // this order, whatever order the children finish in.  A missing or
-        // empty `projects_dir`, or a pattern no project matches, prints no
+        // empty `projects_dir`, or patterns no project matches, print no
         // section at all.
         //   verdict_of[i]: 0 run job_of[i], 1 malformed test.json, 2 ignored,
         //                  3 unknown requirement, 4 unmet requirement,
@@ -2631,7 +3216,6 @@ type struct Executor {
         //                  `expect.file` that could not be removed, 7 a
         //                  `rebuild` whose first build or replacement failed
         const tmp: path::PathBuf = neg_tmp_path();
-        const filter: str::Str = str::Str::new(pattern);
         mut names:      [String]   = [];
         mut verdict_of: [i32]      = [];
         mut reason_of:  [String]   = [];
@@ -2639,33 +3223,33 @@ type struct Executor {
         //   applied_job_of[i]: the job running the copy of project i with its
         //                      fixes applied, or -1 when it has no `applied`
         mut applied_job_of: [i64]  = [];
-        //   copy_of[i]: the copy a `rebuild` project was built twice in, or
-        //               empty
+        //   copy_of[i]: the copy project i runs in - the one holding its git
+        //               fixtures, or the one a `rebuild` project was built
+        //               twice in - or empty when it runs in place
         mut copy_of:    [String]   = [];
         mut specs:      [ProjSpec] = [];
-        mut cmds:       [String]   = [];
+        mut cmds:       [[SuiteAction]] = [];
         const entries: DirectoryEntries = match (Directory::entries(projects_dir)) {
             Result::Ok(listing) => { listing }
             Result::Err(_)      => { return NegSuiteResult { ran: 0, failures: 0, warnings: 0 }; }
         };
         for (entry in entries) {
             const name: str::Str = entry.name();
-            if (!filter.is_empty() && !name.contains(&filter)) { continue; }
+            if (!Executor::selected(name, patterns)) { continue; }
             const proj_dir: path::PathBuf = projects_dir.join(name);
             const marker: path::PathBuf = proj_dir.as_path().join("test.json");
             if (!marker.as_path().exists()) { continue; }
 
             const content: String = Executor::read_file_or_empty(marker.as_path());
             mut spec: ProjSpec = ProjSpec::empty();
-            mut parsed_ok: boolean = false;
-            match (Executor::parse_test_json(content.as_str())) {
-                Option::Some(s) => { spec = s; parsed_ok = true; }
-                Option::None    => { parsed_ok = false; }
-            }
             mut verdict: i32 = 0;
             mut reason: String = String::new();
-            if (!parsed_ok) {
-                verdict = 1;
+            match (Executor::parse_test_json(content.as_str())) {
+                Result::Ok(s)     => { spec = s; }
+                Result::Err(why)  => { verdict = 1; reason = why; }
+            }
+            if (verdict == 1) {
+                // Malformed: reported with its reason, nothing run.
             } else if (spec.ignore) {
                 verdict = 2;
             } else {
@@ -2687,14 +3271,25 @@ type struct Executor {
                         verdict = 5; reason = String::from_str(proj_dir.as_path().as_str());
                     } else if (!Executor::remove_project_file(proj_dir.as_path(), &spec)) {
                         verdict = 6; reason = spec.file.clone();
+                    } else if (spec.steps.length() > 0 && !Executor::remove_build_folder(proj_dir.as_path())) {
+                        verdict = 6; reason = String::from_str(Str::new("build/"));
                     }
                 }
             }
-            // A `rebuild` project's job is its second build, in the copy its
-            // first build ran in; its project directory is that copy from
-            // here on.  A first build that failed fails the project (7).
+            // A project with git fixtures runs in a copy of itself, which
+            // names its fixtures' repositories.  A `rebuild` project's job is
+            // its second build, in the copy its first build ran in.  Either
+            // way its project directory is that copy from here on; a copy
+            // that cannot be prepared, or a first build that failed, fails
+            // the project (7).  Every other project runs in place.
             mut copy_text: String = String::new();
-            if (verdict == 0 && spec.rebuild) {
+            if (verdict == 0 && spec.fixtures.length() > 0) {
+                copy_text = f"{tmp.as_path().as_str()}.fixtures.{names.length()}";
+                match (Executor::prepare_fixture_copy(proj_dir.as_path(), copy_text.as_str(), &spec)) {
+                    Result::Ok(_)    => { }
+                    Result::Err(why) => { verdict = 7; reason = why; }
+                }
+            } else if (verdict == 0 && spec.rebuild) {
                 copy_text = f"{tmp.as_path().as_str()}.rebuild.{cmds.length()}";
                 const failure: String = Executor::build_first(self_exe, stdlib_abs, proj_dir.as_path(),
                     path::Path::from(copy_text.as_str()), &spec, build_flags);
@@ -2715,6 +3310,13 @@ type struct Executor {
             if (verdict == 0) {
                 const out_path: String = Executor::job_tmp_path(tmp.as_path(), cmds.length() as u64);
                 job_of.push(cmds.length() as i64);
+                // Whether the fixture's command ran is read off its capture
+                // being there, so none may be left from an earlier run; the
+                // steps add to their log, which starts empty.
+                if (spec.steps.length() > 0) {
+                    Executor::remove_capture(path::Path::from(out_path.as_str()));
+                    Executor::remove_capture(path::Path::from(Executor::steps_path(out_path.as_str()).as_str()));
+                }
                 cmds.push(Executor::project_command(self_exe, stdlib_abs, run_dir.as_path(), &spec,
                     out_path.as_str(), build_flags));
                 // The fixes are made in a copy, never in the tree's own
@@ -2776,7 +3378,7 @@ type struct Executor {
         // The workers share the job table through `batch`; `thread::scope`
         // joins them after the last verdict is read.
         const batch: ShellJobs = ShellJobs {
-            cursor: &cursor, cmds: cmds.as_pointer(), n: n_jobs,
+            cursor: &cursor, jobs: cmds.as_pointer(), n: n_jobs,
             status: status.as_mutable_pointer(), done: done.as_pointer()
         };
         const tally: NegSuiteResult = thread::scope((scope: mut &thread::Scope) -> NegSuiteResult {
@@ -2801,8 +3403,8 @@ type struct Executor {
                 const verdict: i32 = verdict_of[i];
                 const reason: str::Str = reason_of[i].as_str();
                 if (verdict == 1) {
-                    Executor::proj_report(is_pretty, is_compact, color_on, false,
-                        str::Str::new("malformed test.json"));
+                    const malformed: String = f"malformed test.json: {reason}";
+                    Executor::proj_report(is_pretty, is_compact, color_on, false, malformed.as_str());
                     failures += 1; ran += 1; continue;
                 }
                 if (verdict == 2) {
@@ -2846,6 +3448,11 @@ type struct Executor {
                 const out_path: String = Executor::job_tmp_path(tmp.as_path(), k);
                 const proj_dir: path::PathBuf = if (copy_text.length() > 0) { path::PathBuf::from(copy_text) } else { projects_dir.join(name) };
                 mut res: ProjOutcome = Executor::project_outcome(&specs[i], status[k as i64], out_path.as_str(), proj_dir.as_path());
+                const steps_output: String = Executor::steps_path(out_path.as_str());
+                if (specs[i].steps.length() > 0 && !path::Path::from(out_path.as_str()).exists()) {
+                    res = ProjOutcome { passed: false,
+                        detail: String::from_str(str::Str::new("a step failed; its output follows")) };
+                }
                 if (!Executor::remove_project_file(proj_dir.as_path(), &specs[i]) && res.passed) {
                     res = ProjOutcome { passed: false,
                         detail: f"cannot remove the {specs[i].file} it wrote" };
@@ -2885,6 +3492,8 @@ type struct Executor {
                     // Surface the captured subprocess output on failure so the
                     // reason is visible (kept quiet on success).
                     if (!is_compact) {
+                        const steps_text: String = Executor::read_file_or_empty(path::Path::from(steps_output.as_str()));
+                        if (steps_text.length() > 0) { fmt::printf("%.*s\n", steps_text.length() as i32, steps_text.as_str().as_pointer()); }
                         const shown_path: str::Str = if (show_applied) { applied_out.as_str() } else { out_path.as_str() };
                         const out: String = Executor::read_file_or_empty(path::Path::from(shown_path));
                         if (out.length() > 0) { fmt::printf("%.*s\n", out.length() as i32, out.as_str().as_pointer()); }
@@ -2897,6 +3506,7 @@ type struct Executor {
                 const out_error: String = Executor::stderr_path(out_path.as_str());
                 Executor::remove_capture(path::Path::from(out_path.as_str()));
                 Executor::remove_capture(path::Path::from(out_error.as_str()));
+                Executor::remove_capture(path::Path::from(steps_output.as_str()));
                 if (copy_text.length() > 0) {
                     match (Directory::remove_all(path::Path::from(copy_text))) { Result::Ok(_) => { } Result::Err(_) => { } }
                 }
@@ -2994,7 +3604,8 @@ type struct Executor {
         }
     }
 
-    /// The `cryo` command a project's fixture runs.
+    /// The `cryo` command a project's fixture runs; a `command` project's
+    /// comes from its own `command` list instead.
     static fixture_verb(outcome: i32) -> string {
         if (outcome == 1) { return "build"; }
         if (outcome == 2) { return "run"; }
@@ -3002,32 +3613,67 @@ type struct Executor {
         return "test --format=plain";
     }
 
-    /// The shell command that drives one project to its declared outcome: this
-    /// compiler run in the project directory, its combined output captured in
-    /// `tmp`.  The directory is set inside the command's own shell, never by
-    /// `chdir`, because projects run concurrently and the process working
+    /// The actions that drive one project to its declared outcome: its steps,
+    /// then this compiler run in the project directory, its output captured
+    /// in `tmp`.  The directory is set inside each command's own shell, never
+    /// by `chdir`, because projects run concurrently and the process working
     /// directory is shared.  All paths handed to the subprocess (`self_exe`,
     /// `stdlib_abs`, `tmp`) are absolute so the changed cwd doesn't break them.
     static project_command(self_exe: Str, stdlib_abs: Str, proj_dir: path::Path,
-                           spec: &ProjSpec, tmp: Str, build_flags: str::Str) -> String {
+                           spec: &ProjSpec, tmp: Str, build_flags: str::Str) -> [SuiteAction] {
         // FIXTURE build (`cryo build`), run (`cryo run`), interpret (`cryo
-        // interpret`) or collect (the project's own `cryo test`).  Stdout and
-        // stderr are captured apart so the ASSERTIONS in `project_outcome` can
-        // tell the streams apart.
-        const verb: string = Executor::fixture_verb(spec.outcome);
-        mut command: String = String::new();
+        // interpret`), the `command` given, or collect (the project's own
+        // `cryo test`).  Stdout and stderr are captured apart so the
+        // ASSERTIONS in `project_outcome` can tell the streams apart.
+        mut environment: String = String::new();
         for (mut i: i64 = 0; i < spec.environment.length(); i++) {
-            command.push(shell_set_environment(spec.environment[i].as_str()));
+            environment.append(shell_set_environment(spec.environment[i].as_str()));
         }
-        command.push(f"{self_exe} {verb}");
-        if (stdlib_abs.length() > 0) { command.push(f" --stdlib={stdlib_abs}"); }
-        command.push(build_flags);
+        // Each step runs only once the one before it succeeded, and the
+        // fixture's command only once every step has.
+        mut actions: [SuiteAction] = [];
+        const steps_output: String = Executor::steps_path(tmp);
+        for (mut s: i64 = 0; s < spec.steps.length(); s++) {
+            if (spec.steps[s].arguments.length() == 0) {
+                const target: path::PathBuf = proj_dir.join(spec.steps[s].write.as_str());
+                actions.push(SuiteAction::Write(StepWrite {
+                    path: String::from_str(target.as_path().as_str()), text: spec.steps[s].text.clone(),
+                    refused: spec.steps[s].refused, log: steps_output.clone(),
+                }));
+                continue;
+            }
+            mut step: String = environment.clone();
+            step.append(self_exe);
+            for (mut a: i64 = 0; a < spec.steps[s].arguments.length(); a++) {
+                step.append(f" \"{spec.steps[s].arguments[a]}\"");
+            }
+            if (stdlib_abs.length() > 0) { step.append(f" --stdlib={stdlib_abs}"); }
+            step.append(f" >> {steps_output} 2>&1");
+            actions.push(SuiteAction::Shell(ShellRun { command: shell_in_dir(proj_dir.as_str(), step.as_str()), seconds: spec.time_limit }));
+        }
+        mut command: String = environment;
+        // A `command` project's command is a step's, judged as the fixture:
+        // its own arguments and the suite's `--stdlib`, none of the build's
+        // flags.
+        if (spec.outcome == 4) {
+            command.append(self_exe);
+            for (mut a: i64 = 0; a < spec.command.length(); a++) {
+                command.append(f" \"{spec.command[a]}\"");
+            }
+            if (stdlib_abs.length() > 0) { command.append(f" --stdlib={stdlib_abs}"); }
+        } else {
+            const verb: string = Executor::fixture_verb(spec.outcome);
+            command.append(f"{self_exe} {verb}");
+            if (stdlib_abs.length() > 0) { command.append(f" --stdlib={stdlib_abs}"); }
+            command.append(build_flags);
+        }
         for (mut i: i64 = 0; i < spec.arguments.length(); i++) {
-            command.push(f" \"{spec.arguments[i]}\"");
+            command.append(f" \"{spec.arguments[i]}\"");
         }
-        command.push(f" > {tmp} 2> ");
-        command.push(Executor::stderr_path(tmp));
-        return shell_in_dir(proj_dir.as_str(), command.as_str());
+        command.append(f" > {tmp} 2> ");
+        command.append(Executor::stderr_path(tmp));
+        actions.push(SuiteAction::Shell(ShellRun { command: shell_in_dir(proj_dir.as_str(), command.as_str()), seconds: spec.time_limit }));
+        return actions;
     }
 
     /// A `rebuild` project's first build, in a fresh copy of it at
@@ -3047,8 +3693,8 @@ type struct Executor {
         }
         const first: ProjSpec = spec.first_build();
         const capture: String = f"{copy_dir.as_str()}.first";
-        const status: i32 = Command::shell(Executor::project_command(self_exe, stdlib_abs, copy_dir, &first,
-            capture.as_str(), build_flags).as_str());
+        const status: i32 = SuiteAction::perform_all(&Executor::project_command(self_exe, stdlib_abs, copy_dir, &first,
+            capture.as_str(), build_flags));
         const outcome: ProjOutcome = Executor::project_outcome(&first, status, capture.as_str(), copy_dir);
         const capture_error: String = Executor::stderr_path(capture.as_str());
         Executor::remove_capture(path::Path::from(capture.as_str()));
@@ -3076,6 +3722,203 @@ type struct Executor {
         return !file_path.as_path().exists() || File::remove(file_path.as_path()).is_ok();
     }
 
+    /// Copy the project at `proj_dir` to `copy_text`, outside the tree and
+    /// without its `build/`, build its git fixtures there, write each
+    /// fixture's `file://` URL for `{fixture:<name>}` in every cryoconfig of
+    /// the copy (a fixture's own commits included, so one fixture package
+    /// can name another), and give the project's commands a `CRYO_HOME` of
+    /// their own in the copy.  `Err` says what could not be done.
+    static prepare_fixture_copy(proj_dir: path::Path, copy_text: Str, spec: mut &ProjSpec) -> Result<(), String> {
+        const copy: path::Path = path::Path::from(copy_text);
+        if (copy.exists() && Directory::remove_all(copy).is_err()) {
+            return Result::Err(f"cannot remove the earlier run's copy {copy_text}");
+        }
+        if (Directory::copy_all(proj_dir, copy).is_err()) {
+            return Result::Err(f"cannot copy the project to {copy_text}");
+        }
+        const build: path::PathBuf = copy.join(str::Str::new("build"));
+        if (build.as_path().exists() && Directory::remove_all(build.as_path()).is_err()) {
+            return Result::Err(f"cannot remove the copy's {build.as_path().as_str()}");
+        }
+        const repositories: path::PathBuf = build.join(str::Str::new("fixtures"));
+        mut urls: [String] = [];
+        for (mut i: i64 = 0; i < spec.fixtures.length(); i++) {
+            const repository: path::PathBuf = repositories.join(f"{spec.fixtures[i].name}.git".as_str());
+            const written: String = repository.as_path().as_str().replace(str::Str::new("\\"), str::Str::new("/"));
+            // An absolute path begins with `/` on Unix and with a drive on
+            // Windows; either way the URL's path is the whole of it.
+            urls.push(if (written.as_str().starts_with(str::Str::new("/"))) { f"file://{written}" } else { f"file:///{written}" });
+        }
+        if (!Executor::substitute_fixture_urls(copy, &spec.fixtures, &urls)) {
+            return Result::Err(f"cannot write the fixtures' URLs into the cryoconfigs of {copy_text}");
+        }
+        for (mut i: i64 = 0; i < spec.fixtures.length(); i++) {
+            if (!Executor::build_git_fixture(repositories.as_path(), copy, &spec.fixtures[i])) {
+                return Result::Err(f"cannot build the git fixture `{spec.fixtures[i].name}`");
+            }
+        }
+        const home: path::PathBuf = build.join(str::Str::new("cryo-home"));
+        const cache_root: path::PathBuf = Cache::root_in_home(home.as_path());
+        for (mut s: i64 = 0; s < spec.steps.length(); s++) {
+            for (mut a: i64 = 0; a < spec.steps[s].arguments.length(); a++) {
+                spec.steps[s].arguments[a] = Executor::resolve_cache_placeholders(spec.steps[s].arguments[a].as_str(),
+                    &spec.fixtures, &urls, cache_root.as_path())?;
+            }
+            spec.steps[s].write = Executor::resolve_cache_placeholders(spec.steps[s].write.as_str(),
+                &spec.fixtures, &urls, cache_root.as_path())?;
+        }
+        spec.environment.push(f"CRYO_HOME={home.as_path().as_str()}");
+        return Result::Ok(());
+    }
+
+    /// `text` with each `{cache:<fixture>@<tag>}` written as the directory
+    /// the package cache at `cache_root` extracts that commit of that
+    /// fixture to (`urls` beside `fixtures`).  `Err` names a placeholder
+    /// that is not closed or names no fixture's tag.
+    static resolve_cache_placeholders(text: Str, fixtures: &[ProjFixture], urls: &[String],
+                                      cache_root: path::Path) -> Result<String, String> {
+        const open: str::Str = str::Str::new("{cache:");
+        mut out: String = String::new();
+        mut rest: str::Str = text;
+        loop {
+            const at: i64 = rest.find(open).unwrap_or(-1);
+            if (at < 0) { break; }
+            out.append(rest.byte_substring(0, at));
+            const after: str::Str = rest.byte_substring(at + open.length(), rest.length());
+            const close: i64 = after.find(str::Str::new("}")).unwrap_or(-1);
+            if (close < 0) { return Result::Err(f"a cache placeholder in `{text}` is not closed"); }
+            const named: str::Str = after.byte_substring(0, close);
+            const separator: i64 = named.find(str::Str::new("@")).unwrap_or(-1);
+            mut directory: String = String::new();
+            for (mut i: i64 = 0; separator > 0 && directory.is_empty() && i < fixtures.length(); i++) {
+                if (fixtures[i].name.as_str() != named.byte_substring(0, separator)) { continue; }
+                for (mut c: i64 = 0; c < fixtures[i].commits.length(); c++) {
+                    if (fixtures[i].commits[c].tag.as_str() == named.byte_substring(separator + 1, named.length())) {
+                        const extracted: path::PathBuf = Cache::extraction_dir_in(cache_root, urls[i].as_str(),
+                            fixtures[i].commits[c].commit.as_str());
+                        directory = String::from_str(extracted.as_path().as_str());
+                    }
+                }
+            }
+            if (directory.is_empty()) {
+                return Result::Err(f"`{named}` in `{text}` names no tag of a git fixture (write `<fixture>@<tag>`)");
+            }
+            out.append(directory.as_str());
+            rest = after.byte_substring(close + 1, after.length());
+        }
+        out.append(rest);
+        return Result::Ok(out);
+    }
+
+    /// Write each fixture's URL (`urls`, beside `fixtures`) for its
+    /// `{fixture:<name>}` in every file named `cryoconfig` below `directory`.
+    static substitute_fixture_urls(directory: path::Path, fixtures: &[ProjFixture], urls: &[String]) -> boolean {
+        const entries: DirectoryEntries = match (Directory::entries(directory)) {
+            Result::Ok(listing) => { listing }
+            Result::Err(_)      => { return false; }
+        };
+        for (entry in entries) {
+            const child: path::PathBuf = directory.join(entry.name());
+            if (entry.is_directory()) {
+                if (!Executor::substitute_fixture_urls(child.as_path(), fixtures, urls)) { return false; }
+            } else if (entry.name() == str::Str::new("cryoconfig")) {
+                mut text: String = match (File::read_text(child.as_path())) {
+                    Result::Ok(t)  => { t }
+                    Result::Err(_) => { return false; }
+                };
+                for (mut i: i64 = 0; i < fixtures.length(); i++) {
+                    mut placeholder: String = String::from_str(str::Str::new("{fixture:"));
+                    placeholder.append(fixtures[i].name.as_str());
+                    placeholder.append("}");
+                    text = text.as_str().replace(placeholder.as_str(), urls[i].as_str());
+                }
+                if (File::write_text(child.as_path(), text.as_str()).is_err()) { return false; }
+            }
+        }
+        return true;
+    }
+
+    /// Build the bare repository `<repositories>/<name>.git` of `fixture`,
+    /// whose default branch is `main`: one commit per entry, in order, each
+    /// holding exactly the files of
+    /// `<copy>/<from>/<tree>` and carrying its tag.  Every git command runs
+    /// with a fixed author, committer and date and with no system or user
+    /// configuration, so a fixture's commits do not depend on who runs it.
+    /// Each commit's id is recorded in `fixture`.
+    static build_git_fixture(repositories: path::Path, copy: path::Path, fixture: mut &ProjFixture) -> boolean {
+        const repository: path::PathBuf = repositories.join(f"{fixture.name}.git".as_str());
+        if (Directory::create_all(repository.as_path()).is_err()) { return false; }
+        const no_config: path::PathBuf = repositories.join(str::Str::new("no-user-config"));
+        const git_dir: String = f"--git-dir={repository.as_path().as_str()}";
+        if (!Executor::fixture_git(no_config.as_path(), [str::Str::new("init"), str::Str::new("--bare"), str::Str::new("-q"), str::Str::new("--initial-branch=main"), repository.as_path().as_str()])) {
+            return false;
+        }
+        for (mut c: i64 = 0; c < fixture.commits.length(); c++) {
+            const tree: path::PathBuf = copy.join(fixture.from.as_str()).join(fixture.commits[c].tree.as_str());
+            if (!tree.as_path().is_directory()) { return false; }
+            const work_tree: String = f"--work-tree={tree.as_path().as_str()}";
+            const tag: str::Str = fixture.commits[c].tag.as_str();
+            // The index is emptied first: it holds the previous tree's
+            // entries, and a file of this tree with the same size and time
+            // as one of those would be taken for it, unread.
+            if (!Executor::fixture_git(no_config.as_path(), [git_dir.as_str(), str::Str::new("read-tree"), str::Str::new("--empty")])) { return false; }
+            if (!Executor::fixture_git(no_config.as_path(), [git_dir.as_str(), work_tree.as_str(), str::Str::new("add"), str::Str::new("-A")])) { return false; }
+            if (!Executor::fixture_git(no_config.as_path(), [git_dir.as_str(), work_tree.as_str(), str::Str::new("commit"), str::Str::new("-q"), str::Str::new("--allow-empty"), str::Str::new("-m"), tag])) { return false; }
+            if (!Executor::fixture_git(no_config.as_path(), [git_dir.as_str(), str::Str::new("tag"), tag])) { return false; }
+            match (Executor::fixture_git_output(no_config.as_path(), [git_dir.as_str(), str::Str::new("rev-parse"), str::Str::new("HEAD")])) {
+                Option::Some(id) => { fixture.commits[c].commit = id; }
+                Option::None     => { return false; }
+            }
+        }
+        return true;
+    }
+
+    /// Run `git` with `arguments` for a fixture, its output kept, with a
+    /// fixed identity and date and no configuration but `no_config`, a
+    /// file that does not exist.  True when it exits 0.
+    static fixture_git(no_config: path::Path, arguments: [str::Str]) -> boolean {
+        return Executor::fixture_git_output(no_config, arguments).is_some();
+    }
+
+    /// What `fixture_git` prints on stdout, without its line ending, or
+    /// `None` when git does not exit 0.
+    static fixture_git_output(no_config: path::Path, arguments: [str::Str]) -> Option<String> {
+        mut git: Command = Command::new(str::Str::new("git"));
+        for (mut i: i64 = 0; i < arguments.length(); i++) { git.argument(arguments[i]); }
+        git.env(str::Str::new("GIT_CONFIG_NOSYSTEM"), str::Str::new("1"));
+        git.env(str::Str::new("GIT_CONFIG_GLOBAL"), no_config.as_str());
+        git.env(str::Str::new("GIT_AUTHOR_NAME"), str::Str::new("cryo fixture"));
+        git.env(str::Str::new("GIT_AUTHOR_EMAIL"), str::Str::new("fixture@cryo.invalid"));
+        git.env(str::Str::new("GIT_AUTHOR_DATE"), str::Str::new("2026-01-01T00:00:00Z"));
+        git.env(str::Str::new("GIT_COMMITTER_NAME"), str::Str::new("cryo fixture"));
+        git.env(str::Str::new("GIT_COMMITTER_EMAIL"), str::Str::new("fixture@cryo.invalid"));
+        git.env(str::Str::new("GIT_COMMITTER_DATE"), str::Str::new("2026-01-01T00:00:00Z"));
+        match (git.output()) {
+            Result::Ok(out) => {
+                if (!out.status().success()) { return Option::None; }
+                return match (str::Str::from_utf8(out.stdout())) {
+                    Result::Ok(text) => { Option::Some(String::from_str(text.trim())) }
+                    Result::Err(_)   => { Option::None }
+                };
+            }
+            Result::Err(_) => { return Option::None; }
+        }
+    }
+
+    /// Remove a project's `build/` folder, so what its steps write there is
+    /// this run's.  False when one is there that could not be removed.
+    static remove_build_folder(proj_dir: path::Path) -> boolean {
+        const build: path::PathBuf = proj_dir.join(str::Str::new("build"));
+        return !build.as_path().exists() || Directory::remove_all(build.as_path()).is_ok();
+    }
+
+    /// Where a project's steps capture their output, beside `stdout_path`.
+    /// The fixture's own command writes `stdout_path` only once every step
+    /// has exited 0, so its absence says a step failed.
+    static steps_path(stdout_path: Str) -> String {
+        return f"{stdout_path}.steps";
+    }
+
     /// Where a project's command captures its stderr, beside `stdout_path`.
     static stderr_path(stdout_path: Str) -> String {
         return f"{stdout_path}.err";
@@ -3085,12 +3928,12 @@ type struct Executor {
     /// empty view when every non-empty line starts with one of them.
     static first_unexpected_line(stream: Str, prefixes: &[String]) -> Str {
         const newline: str::Str = str::Str::new("\n");
-        for (raw in stream.split(&newline)) {
+        for (raw in stream.split(newline)) {
             const line: str::Str = raw.trim();
             if (line.is_empty()) { continue; }
             mut expected: boolean = false;
             for (mut i: i64 = 0; !expected && i < prefixes.length(); i++) {
-                expected = line.starts_with(&prefixes[i].as_str());
+                expected = line.starts_with(prefixes[i].as_str());
             }
             if (!expected) { return line; }
         }
@@ -3106,7 +3949,7 @@ type struct Executor {
         const error_path: String = Executor::stderr_path(tmp);
         const standard_error: String = Executor::read_file_or_empty(path::Path::from(error_path.as_str()));
         mut combined: String = String::from_str(standard_output.as_str());
-        combined.push(standard_error.as_str());
+        combined.append(standard_error.as_str());
         const out: str::Str = combined.as_str();
 
         // The fixture and the checks are orthogonal: a failing build is just
@@ -3119,8 +3962,15 @@ type struct Executor {
         // runner exit codes that converts failures into passes flips the
         // canary's exit to 0 and fails the canary project (and the suite)
         // instead of shipping silently.
-        const verb: string = if (spec.outcome == 0) { "project tests" } else { Executor::fixture_verb(spec.outcome) };
+        const verb: string = if (spec.outcome == 0) { "project tests" } else {
+            if (spec.outcome == 4) { "the command" } else { Executor::fixture_verb(spec.outcome) }
+        };
         const ec: i64 = st as i64;
+        // A command stopped at the limit fails the project whatever it
+        // expects: what it printed is cut short.
+        if (st == SuiteAction::TIMED_OUT) {
+            return ProjOutcome { passed: false, detail: f"stopped after {spec.time_limit} s, its time limit" };
+        }
         if (spec.fails) {
             passed = ec != 0;
             if (!passed) { detail = fmt::format("expected %s to fail (exit non-zero)", verb); }
@@ -3132,17 +3982,17 @@ type struct Executor {
         // stdout is its `cryo test` run, which is what a runner option that
         // reaches the test binary changes.
         if (passed && spec.stdout_sub.length() > 0) {
-            passed = out.contains(&spec.stdout_sub.as_str());
+            passed = out.contains(spec.stdout_sub.as_str());
             if (!passed) { detail = f"output missing \"{spec.stdout_sub}\""; }
         }
         for (mut i: i64 = 0; passed && i < spec.output_contains.length(); i++) {
-            if (!out.contains(&spec.output_contains[i].as_str())) {
+            if (!out.contains(spec.output_contains[i].as_str())) {
                 passed = false;
                 detail = f"output missing \"{spec.output_contains[i]}\"";
             }
         }
         for (mut i: i64 = 0; passed && i < spec.output_excludes.length(); i++) {
-            if (out.contains(&spec.output_excludes[i].as_str())) {
+            if (out.contains(spec.output_excludes[i].as_str())) {
                 passed = false;
                 detail = f"output must not contain \"{spec.output_excludes[i]}\"";
             }
@@ -3150,7 +4000,7 @@ type struct Executor {
         mut rest: str::Str = out;
         for (mut i: i64 = 0; passed && i < spec.output_in_order.length(); i++) {
             const entry: str::Str = spec.output_in_order[i].as_str();
-            match (rest.find(&entry)) {
+            match (rest.find(entry)) {
                 Option::Some(at) => {
                     rest = rest.byte_substring(at + entry.length(), rest.length());
                 }
@@ -3165,13 +4015,13 @@ type struct Executor {
             }
         }
         for (mut i: i64 = 0; passed && i < spec.stderr_contains.length(); i++) {
-            if (!standard_error.contains(&spec.stderr_contains[i].as_str())) {
+            if (!standard_error.contains(spec.stderr_contains[i].as_str())) {
                 passed = false;
                 detail = f"stderr missing \"{spec.stderr_contains[i]}\"";
             }
         }
         for (mut i: i64 = 0; passed && i < spec.stderr_excludes.length(); i++) {
-            if (standard_error.contains(&spec.stderr_excludes[i].as_str())) {
+            if (standard_error.contains(spec.stderr_excludes[i].as_str())) {
                 passed = false;
                 detail = f"stderr must not contain \"{spec.stderr_excludes[i]}\"";
             }
@@ -3198,13 +4048,13 @@ type struct Executor {
             }
             const written: String = Executor::read_file_or_empty(file_path.as_path());
             for (mut i: i64 = 0; passed && i < spec.file_contains.length(); i++) {
-                if (!written.contains(&spec.file_contains[i].as_str())) {
+                if (!written.contains(spec.file_contains[i].as_str())) {
                     passed = false;
                     detail = f"{spec.file} missing \"{spec.file_contains[i]}\"";
                 }
             }
             for (mut i: i64 = 0; passed && i < spec.file_excludes.length(); i++) {
-                if (written.contains(&spec.file_excludes[i].as_str())) {
+                if (written.contains(spec.file_excludes[i].as_str())) {
                     passed = false;
                     detail = f"{spec.file} must not contain \"{spec.file_excludes[i]}\"";
                 }
@@ -3221,18 +4071,18 @@ type struct Executor {
                 const failed_row: str::Str = str::Str::new("failed");
                 mut in_summary: boolean = false;
                 mut tests_ran: u64 = 0;
-                for (raw in standard_output.as_str().split(&newline)) {
+                for (raw in standard_output.as_str().split(newline)) {
                     const line: str::Str = raw.trim();
                     if (line.equals(&summary)) {
                         in_summary = true;
                         continue;
                     }
                     if (!in_summary) { continue; }
-                    match (line.strip_prefix(&passed_row)) {
+                    match (line.strip_prefix(passed_row)) {
                         Option::Some(count) => { tests_ran = tests_ran + u64::parse_literal(count.trim().as_bytes(), 10).unwrap_or(0); }
                         Option::None => {}
                     }
-                    match (line.strip_prefix(&failed_row)) {
+                    match (line.strip_prefix(failed_row)) {
                         Option::Some(count) => { tests_ran = tests_ran + u64::parse_literal(count.trim().as_bytes(), 10).unwrap_or(0); }
                         Option::None => {}
                     }
@@ -3298,6 +4148,9 @@ type struct Executor {
         if (args.has_arg("target")) {
             config.target_triple_override = args.get_value("target");
         }
+        // The profile decides the overflow checks the program is interpreted
+        // under, as it decides a build's.
+        if (!Executor::apply_profile_flags(&config, &args)) { return 1; }
         mut step_limit: u64 = Interpreter::DEFAULT_STEP_LIMIT;
         if (args.has_arg("step-limit")) {
             match (u64::try_from(str::Str::new(args.get_value("step-limit")))) {
@@ -3315,7 +4168,7 @@ type struct Executor {
         }
         mut interpreter: Interpreter = Interpreter::new(build.ctx, step_limit);
         const ending: Result<i32, Stop> = interpreter.run();
-        fmt::print(interpreter.output.clone());
+        fmt::print(interpreter.output.as_str());
         return match (ending) {
             Result::Ok(code) => { code as int }
             Result::Err(stop) => {
@@ -3554,8 +4407,8 @@ type struct Executor {
         return 1;
     }
 
-    /// `cryo fetch`: resolve every dep against its remote, materialize
-    /// missing checkouts, and write `cryoconfig.lock`.  Reuses existing
+    /// `cryo fetch`: resolve every dep against its remote, extract the
+    /// files of each pinned commit, and write `cryoconfig.lock`.  Reuses existing
     /// lockfile entries when the cryoconfig spec is unchanged.
     static cmd_fetch(args: cli::ParsedArgs) -> int {
         return Executor::run_dep_resolve(args, dep_resolver::ResolveMode::Fetch);
@@ -3668,7 +4521,7 @@ type struct Executor {
                 return 1;
             }
         };
-        mut root: value::JsonValue = match (parser::parse(content.as_str())) {
+        mut root: value::Value = match (json::Json::parse(content.as_str())) {
             Result::Ok(v)      => { v }
             Result::Err(e)     => {
                 mem::drop(e);
@@ -3682,7 +4535,7 @@ type struct Executor {
             Option::None       => { String::new() }
         };
         const name: String = registry::VendorRegistry::text_field(&root, Str::new("name"),
-            Executor::derive_namespace(key.as_str()).as_str());
+            Executor::derive_namespace(key.as_str(), true).as_str());
 
         mut entry: registry::VendorEntry = registry::VendorEntry {
             key:            key.clone(),
@@ -3932,8 +4785,8 @@ type struct Executor {
         if (entry.cache.length() == 0) { return String::from_string("none cached"); }
         mut out: String = String::new();
         for (mut c: i64 = 0; c < entry.cache.length(); c++) {
-            if (c > 0) { out.push(", "); }
-            out.push(entry.cache[c].triple.as_str());
+            if (c > 0) { out.append(", "); }
+            out.append(entry.cache[c].triple.as_str());
         }
         return out;
     }
@@ -3979,7 +4832,7 @@ type struct Executor {
             mut title: String = entry.key.clone();
             if (gone) {
                 missing++;
-                title.push("  (source missing)");
+                title.append("  (source missing)");
             }
             Executor::vendor_box_rule(title.as_str());
             Executor::vendor_box_field("import as", f"vendor::{entry.name}".as_str());
@@ -4085,7 +4938,7 @@ type struct Executor {
         for (mut i: i64 = 0; i < reg.entries.length(); i++) {
             if (name != ""
                     && reg.entries[i].key.as_str() != str::Str::new(name)
-                    && !reg.entries[i].name.as_str().equals_case_insensitive(&str::Str::new(name))) {
+                    && !reg.entries[i].name.as_str().equals_case_insensitive(str::Str::new(name))) {
                 continue;
             }
             const src: Str = reg.entries[i].source_path.as_str();

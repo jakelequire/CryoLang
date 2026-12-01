@@ -14,7 +14,7 @@ import cryosmith::model::items::{
 };
 import cryosmith::model::omissions::{ Omission };
 import cryosmith::model::statements::{ StatementKind, StatementNode };
-import cryosmith::model::types::{ ValueType };
+import cryosmith::model::types::{ CompositeShape, CompositeType, ValueType };
 
 /// A whole generated program.
 public type struct Program {
@@ -68,11 +68,15 @@ public type struct Program {
     /// an expression is already gone from its body, an item is printed
     /// nowhere.
     public omissions: Array<Omission>;
+    /// Every fixed array, slice, dynamic array and map type, each kept
+    /// once.
+    public composites: Array<CompositeType>;
 
     /// A program holding only `observed`.
     public static new() -> Program {
         mut program: Program = Program {
             omissions:   Array::<Omission>::new(),
+            composites:  Array::<CompositeType>::new(),
             owned_structures: Array::<OwnedStructure>::new(),
             traits:      Array::<TraitDeclaration>::new(),
             trait_methods: Array::<TraitMethod>::new(),
@@ -150,6 +154,58 @@ public type struct Program {
     /// Parameter `position`'s type in `signature`.
     public signature_parameter(&this, signature: Signature, position: i64) -> ValueType {
         return this.signature_types.get(signature.first_parameter + position).unwrap();
+    }
+
+    /// The place of the composite type of `shape` holding `element`, keyed
+    /// by `key`, of `length` elements: the one kept before when there is
+    /// one, so equal composite types are the same type.
+    private composite(mut &this, shape: CompositeShape, element: ValueType, key: ValueType, length: i64) -> i64 {
+        mut index: i64 = 0;
+        while (index < this.composites.length()) {
+            if (this.composites.get(index).unwrap().is(shape, element, key, length)) { return index; }
+            index = index + 1;
+        }
+        this.composites.push(CompositeType { shape: shape, element: element, key: key, length: length });
+        return this.composites.length() - 1;
+    }
+
+    /// `[element; length]`.
+    public fixed_array(mut &this, element: ValueType, length: i64) -> ValueType {
+        return ValueType::FixedArray(this.composite(CompositeShape::Fixed, element, ValueType::Void, length));
+    }
+
+    /// `&Slice<element>`.
+    public slice_of(mut &this, element: ValueType) -> ValueType {
+        return ValueType::SliceReference(this.composite(CompositeShape::Slice, element, ValueType::Void, 0));
+    }
+
+    /// `[element]`.
+    public dynamic_array(mut &this, element: ValueType) -> ValueType {
+        return ValueType::DynamicArray(this.composite(CompositeShape::Dynamic, element, ValueType::Void, 0));
+    }
+
+    /// `HashMap<key, value>`.
+    public map(mut &this, key: ValueType, value: ValueType) -> ValueType {
+        return ValueType::Map(this.composite(CompositeShape::Keyed, value, key, 0));
+    }
+
+    /// The element type of a fixed array, a slice or a dynamic array, and
+    /// the value type of a map; `void` for any other type.
+    public element_type(&this, value_type: ValueType) -> ValueType {
+        if (value_type.composite() < 0) { return ValueType::Void; }
+        return this.composites.get(value_type.composite()).unwrap().element;
+    }
+
+    /// The key type of a map; `void` for any other type.
+    public key_type(&this, value_type: ValueType) -> ValueType {
+        if (value_type.composite() < 0) { return ValueType::Void; }
+        return this.composites.get(value_type.composite()).unwrap().key;
+    }
+
+    /// How many elements a fixed array holds; 0 for any other type.
+    public array_length(&this, value_type: ValueType) -> i64 {
+        if (value_type.composite() < 0) { return 0; }
+        return this.composites.get(value_type.composite()).unwrap().length;
     }
 
     /// Closure `index`.
@@ -326,8 +382,8 @@ public type struct Program {
     public omission_paths(&this) -> String {
         mut paths: String = String::new();
         for (taken in this.omissions.iterate_references()) {
-            if (!paths.is_empty()) { paths.push(Str::new(",")); }
-            paths.push(taken.path().as_str());
+            if (!paths.is_empty()) { paths.append(Str::new(",")); }
+            paths.append(taken.path().as_str());
         }
         return paths;
     }
@@ -443,6 +499,7 @@ public type struct Program {
             ExpressionKind::Match(_, _, _) => { true }
             ExpressionKind::Unary(_, operand) => { this.runs_code(operand) }
             ExpressionKind::Cast(operand) => { this.runs_code(operand) }
+            ExpressionKind::Checksum(value) => { this.runs_code(value) }
             ExpressionKind::Widen(operand) => { this.runs_code(operand) }
             ExpressionKind::Field(base, _) => { this.runs_code(base) }
             ExpressionKind::BorrowTemporary(value) => { this.runs_code(value) }
@@ -527,6 +584,27 @@ public type struct Program {
         return types;
     }
 
+    /// Whether a value of `value_type` has a `checksum` method, with
+    /// `checksums` on: a declared struct, a declared enum or an owned
+    /// struct.  A generic struct's or enum's instance has none, since
+    /// nothing converts its `T` to a `u64`.
+    public has_checksum(&this, value_type: ValueType) -> boolean {
+        return match (value_type) {
+            ValueType::Record(index)      => { !this.structure_at(index).is_instance() }
+            ValueType::Enumeration(index) => { !this.enumeration_at(index).is_instance() }
+            ValueType::Owned(_)           => { true }
+            _                             => { false }
+        };
+    }
+
+    /// How many enums are declared as written, `E<N>`: the first ones, an
+    /// instance of a generic enum being made after them.
+    public declared_enumeration_count(&this) -> i64 {
+        mut count: i64 = 0;
+        while (count < this.enumerations.length() && !this.enumeration_at(count).is_instance()) { count = count + 1; }
+        return count;
+    }
+
     /// The structure at `index`.
     public structure_at(&this, index: i64) -> Structure { return this.structures.get(index).unwrap(); }
 
@@ -593,21 +671,21 @@ public type struct Program {
             ValueType::Counted(index) => { f"Rc<D{this.owned_at(index).number}>" }
             ValueType::Optional(index) => { f"Option<D{this.owned_at(index).number}>" }
             ValueType::Fallible(index) => { f"Result<D{this.owned_at(index).number}, u32>" }
-            ValueType::FixedArray(_) => { f"[{this.type_name(value_type.element()).as_str()}; {value_type.array_length()}]" }
-            ValueType::SliceReference(_) => { f"&Slice<{this.type_name(value_type.element()).as_str()}>" }
+            ValueType::FixedArray(_) => { f"[{this.type_name(this.element_type(value_type)).as_str()}; {this.array_length(value_type)}]" }
+            ValueType::SliceReference(_) => { f"&Slice<{this.type_name(this.element_type(value_type)).as_str()}>" }
             ValueType::Text => { String::from_str(Str::new("String")) }
-            ValueType::DynamicArray(_) => { f"[{this.type_name(value_type.element()).as_str()}]" }
-            ValueType::Map(_) => { f"HashMap<{this.type_name(value_type.map_key()).as_str()}, {this.type_name(value_type.map_value()).as_str()}>" }
+            ValueType::DynamicArray(_) => { f"[{this.type_name(this.element_type(value_type)).as_str()}]" }
+            ValueType::Map(_) => { f"HashMap<{this.type_name(this.key_type(value_type)).as_str()}, {this.type_name(this.element_type(value_type)).as_str()}>" }
             ValueType::Function(index) => {
                 const signature: Signature = this.signatures.get(index).unwrap();
                 mut name: String = String::from_str(Str::new("("));
                 mut position: i64 = 0;
                 while (position < signature.parameter_count) {
-                    if (position > 0) { name.push(Str::new(", ")); }
-                    name.push(this.type_name(this.signature_parameter(signature, position)).as_str());
+                    if (position > 0) { name.append(Str::new(", ")); }
+                    name.append(this.type_name(this.signature_parameter(signature, position)).as_str());
                     position = position + 1;
                 }
-                name.push(f") -> {this.type_name(signature.returns).as_str()}".as_str());
+                name.append(f") -> {this.type_name(signature.returns).as_str()}".as_str());
                 name
             }
         };

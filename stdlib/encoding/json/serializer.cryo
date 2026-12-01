@@ -1,0 +1,190 @@
+///! JSON serializer.
+///!
+///! Two output shapes: compact (no whitespace) and pretty (2-space
+///! indent, newlines between elements), written into a caller-owned
+///! `String`. `Json::to_text`, `Json::to_pretty_text`, `Json::write_text`
+///! and `Json::write_pretty_text` are the entry points.
+
+namespace std::encoding::json::serializer;
+
+import std::core::option::{ Option };
+import std::core::result;
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::core::primitives;
+import std::fmt::float;
+import std::encoding::value::model::{ Number, Object, Value };
+import std::encoding::json::parser;
+
+// Serialization is bounded by the parser's nesting cap, `parser::MAX_DEPTH`.
+// A parsed tree can be at most that deep, so round-tripping is never
+// truncated; only a programmatically-built tree deeper than it is bounded
+// here, to prevent unbounded recursion (stack overflow) on adversarial input.
+
+/// Append `v`'s JSON text to `out`, for `Json`'s writers: compact, with no
+/// whitespace between tokens, or `pretty`, with a two-space indent and
+/// object members and array elements one per line (an empty object or
+/// array stays on one line).  `depth` is `v`'s nesting, 0 at the top.
+internal function write_value_inner(out: mut &String, v: &Value,
+                           pretty: boolean, depth: u64) -> void {
+    if (depth > parser::MAX_DEPTH) {
+        // Over-deep subtree: emit a valid `null` rather than recursing without
+        // bound. Unreachable for any value the bundled parser produced (it
+        // rejects nesting beyond parser::MAX_DEPTH), so legitimate round-trips are
+        // unaffected.
+        out.append("null");
+        return;
+    }
+    match (v) {
+        Value::Null      => { out.append("null"); }
+        Value::Bool(b)   => { out.append(b); }
+        Value::Number(n) => { write_number(out, &n); }
+        Value::String(s) => { write_string(out, s.as_str()); }
+        Value::Array(arr) => {
+            write_array(out, &arr, pretty, depth);
+        }
+        Value::Object(obj) => {
+            write_object(out, &obj, pretty, depth);
+        }
+    }
+}
+
+private function write_array(out: mut &String, arr: &Array<Value>,
+                     pretty: boolean, depth: u64) -> void {
+    if (arr.length() == 0) {
+        out.push_byte(91 as u8);   // [
+        out.push_byte(93 as u8);   // ]
+        return;
+    }
+    out.push_byte(91 as u8);
+    if (pretty) { out.push_byte(10 as u8); }
+    mut i: i64 = 0;
+    while (i < arr.length()) {
+        if (pretty) { out.push_repeated(' ', ((depth + 1) * 2) as i64); }
+        write_value_inner(out, &arr[i], pretty, depth + 1);
+        if (i + 1 < arr.length()) {
+            out.push_byte(44 as u8);   // ,
+        }
+        if (pretty) { out.push_byte(10 as u8); }
+        i++;
+    }
+    if (pretty) { out.push_repeated(' ', (depth * 2) as i64); }
+    out.push_byte(93 as u8);
+}
+
+private function write_object(out: mut &String, obj: &Object,
+                      pretty: boolean, depth: u64) -> void {
+    if (obj.length() == 0) {
+        out.push_byte(123 as u8);  // {
+        out.push_byte(125 as u8);  // }
+        return;
+    }
+    out.push_byte(123 as u8);
+    if (pretty) { out.push_byte(10 as u8); }
+    mut i: i64 = 0;
+    while (i < obj.length()) {
+        if (pretty) { out.push_repeated(' ', ((depth + 1) * 2) as i64); }
+        match (obj.key_at(i)) {
+            Option::Some(k) => { write_string(out, k); }
+            Option::None    => { write_string(out, Str::new("")); }
+        }
+        out.push_byte(58 as u8);   // :
+        if (pretty) { out.push_byte(32 as u8); }
+        match (obj.value_at(i)) {
+            Option::Some(vp) => {
+                write_value_inner(out, vp, pretty, depth + 1);
+            }
+            Option::None => { out.append("null"); }
+        }
+        if (i + 1 < obj.length()) {
+            out.push_byte(44 as u8);
+        }
+        if (pretty) { out.push_byte(10 as u8); }
+        i++;
+    }
+    if (pretty) { out.push_repeated(' ', (depth * 2) as i64); }
+    out.push_byte(125 as u8);
+}
+
+// Numbers
+
+private function write_number(out: mut &String, n: &Number) -> void {
+    match (n) {
+        Number::Int(v)  => { out.append(v); }
+        Number::UInt(v) => { out.append(v); }
+        Number::Float(v) => {
+            // JSON (RFC 8259 section 6) has no representation for NaN or
+            // infinity. The stdlib float writer formats those as the
+            // literal text "NaN" / "inf" / "-inf" (a legitimate choice
+            // for debug output) but emitting those bytes into a JSON
+            // stream produces a document that no compliant parser will
+            // accept. Map every non-finite value to JSON's `null` so
+            // round-tripping through external systems stays valid.
+            //
+            // The finite check is inline: for any finite `v`, `v - v`
+            // is `0.0`; for both NaN and +/-Inf, `v - v` is NaN, and
+            // `NaN == 0.0` is false. One arithmetic op, no imports.
+            const finite: boolean = (v - v) == 0.0;
+            if (!finite) {
+                out.append("null");
+            } else {
+                // Use the shortest representation that re-parses (via strtod)
+                // to the identical f64. The plain `to_buffer` form is fixed at 6
+                // decimals and SILENTLY TRUNCATES (`3.141592653589793` ->
+                // `3.141593`), which broke the round-trip this serializer
+                // promises. `to_buffer_roundtrip` preserves the exact value while
+                // staying compact for typical numbers.
+                mut buf: [u8; 32] = [0; 32];
+                const written: i64 = v.to_buffer_roundtrip(&buf).unwrap();
+                out.append(Str::from_raw(&buf[0], written));
+            }
+        }
+    }
+}
+
+// Strings
+
+private const QUOTE_BYTE: u8 = 34;
+private const BSLASH:     u8 = 92;
+
+/// Write a JSON-escaped string literal: leading quote, escaped
+/// content, trailing quote. UTF-8 bytes outside the ASCII control
+/// range are passed through; bytes < 0x20 are emitted as `\uXXXX`.
+private function write_string(out: mut &String, s: Str) -> void {
+    out.push_byte(QUOTE_BYTE);
+    const len: i64 = s.length();
+    const ptr: u8* = s.as_pointer();
+    mut i: i64 = 0;
+    while (i < len) {
+        const b: u8 = ptr[i];
+        if (b == QUOTE_BYTE) {
+            out.push_byte(BSLASH);
+            out.push_byte(QUOTE_BYTE);
+        } else if (b == BSLASH) {
+            out.push_byte(BSLASH);
+            out.push_byte(BSLASH);
+        } else if (b == 0x08) {
+            out.push_byte(BSLASH); out.push_byte(98 as u8);  // \b
+        } else if (b == 0x09) {
+            out.push_byte(BSLASH); out.push_byte(116 as u8); // \t
+        } else if (b == 0x0A) {
+            out.push_byte(BSLASH); out.push_byte(110 as u8); // \n
+        } else if (b == 0x0C) {
+            out.push_byte(BSLASH); out.push_byte(102 as u8); // \f
+        } else if (b == 0x0D) {
+            out.push_byte(BSLASH); out.push_byte(114 as u8); // \r
+        } else if (b < 0x20) {
+            // \u00XX for any other ASCII control character.  A `String`
+            // fails to take text only when out of memory, as `push_byte`.
+            match (out.write(f"\\u{b:04x}")) {
+                Result::Ok(_)  => { }
+                Result::Err(_) => { }
+            }
+        } else {
+            out.push_byte(b);
+        }
+        i++;
+    }
+    out.push_byte(QUOTE_BYTE);
+}

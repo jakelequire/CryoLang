@@ -33,7 +33,8 @@ import compiler::types::{ TypeKind };
 import compiler::types::compound::{ PointerType, ReferenceType };
 import compiler::types::type_base::{ Type };
 import std::core::option::{ Option };
-import std::collections::{ pair, hashmap };
+import std::collections::{ hashmap };
+import std::core::{ pair };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::const_table::{ ConstantTable };
 import compiler::ast::declaration::{
@@ -44,7 +45,7 @@ import compiler::types::arena::{ TypeArena };
 import compiler::decl_index::{ DeclarationIndex };
 import compiler::types::type_ref::{ TypeRef, TypeKey };
 import std::collections::hashmap::{ HashMap };
-import std::collections::pair::{ Pair };
+import std::core::pair::{ Pair };
 import compiler::module_graph::{ ModulePath };
 import std::core::hash::{ FnvHasher };
 import std::alloc::allocator::{ GlobalAllocator };
@@ -595,7 +596,7 @@ type struct GenericRegistry {
         if (node == null) { return null; }
         mut h: u64 = 1469598103934665603;
         for (mut i: i64 = 0; i < key.length(); i++) {
-            h = (h ^ key[i]) * 1099511628211;
+            h = (h ^ key[i]).wrapping_multiply(1099511628211);
         }
         mut at: i64 = match (this.coh_heads.get(&h)) {
             Option::Some(first) => { first }
@@ -685,7 +686,10 @@ type struct GenericRegistry {
         for (mut i: i64 = 0; i < args.length(); i++) {
             if (!args[i].is_valid()) { continue; }
             const ann: TypeAnnotation* = block.trait_slot_annotation(decl, i);
-            if (ann == null) { return false; }
+            if (ann == null) {
+                if (!this.defaulted_slot_binds(block, decl, i, args[i], bound_to, intern)) { return false; }
+                continue;
+            }
             const param: SymbolID = GenericRegistry::head_param_of(ann);
             if (param.is_valid() && param.equals(target)) {
                 if (!args[i].equals(bound_to)) { return false; }
@@ -781,9 +785,14 @@ type struct GenericRegistry {
                 out.push(heads[i]);
             }
         }
-        // A head for every type is for this one too, after its own.
+        // A head for every type is for this one too, after its own; a head
+        // for the references only for a reference of its mutability.
         const blanket: [DeclarationNode*] = this.blanket_heads_of(trait_id);
-        for (mut i: i64 = 0; i < blanket.length(); i++) { out.push(blanket[i]); }
+        for (mut i: i64 = 0; i < blanket.length(); i++) {
+            const head: ImplBlock* = DeclarationNode::impl_of(blanket[i]);
+            if (head == null || !head.target_parameter_binding(this.arena, subject).is_valid()) { continue; }
+            out.push(blanket[i]);
+        }
         return out;
     }
 
@@ -932,19 +941,32 @@ type struct GenericRegistry {
 
     /// Whether the trait arguments `block`'s head writes (`Conv<i32>` in
     /// `implement trait Conv<i32> for S`) unify, position by position, with
-    /// `args`.  A head writing a different number is not for them.
+    /// `args`, each position the head leaves to the trait's default by the
+    /// argument the default gave it (`defaulted_slot_binds`).  A head
+    /// writing more arguments than `args` is not for them.
     trait_args_unify(&this, block: ImplBlock*, args: &[TypeRef], intern: mut InternTable*) -> boolean {
         if (block == null || block.trait_annotation == null) { return false; }
+        const written: i64 = match (*block.trait_annotation) {
+            TypeAnnotation::Generic(g) => { g.args.length() }
+            _                          => { 0 }
+        };
+        if (written > args.length()) { return false; }
         match (*block.trait_annotation) {
             TypeAnnotation::Generic(g) => {
-                if (g.args.length() != args.length()) { return false; }
-                for (mut i: i64 = 0; i < args.length(); i++) {
+                for (mut i: i64 = 0; i < written; i++) {
                     if (!this.annotation_unifies(g.args[i], args[i], intern)) { return false; }
                 }
-                return true;
             }
-            _ => { return args.length() == 0; }
+            _ => { }
         }
+        if (written == args.length()) { return true; }
+        // The head leaves the trailing parameters to the trait's defaults.
+        const decl: TraitDecl* = this.get_trait_decl(TypeAnnotation::trait_def(block.trait_annotation));
+        if (decl == null) { return false; }
+        for (mut i: i64 = written; i < args.length(); i++) {
+            if (!this.defaulted_slot_binds(block, decl, i, args[i], TypeRef::invalid(), intern)) { return false; }
+        }
+        return true;
     }
 
     /// Whether the implementation `block` of `trait_def` binds the trait at
@@ -963,9 +985,34 @@ type struct GenericRegistry {
         for (mut i: i64 = 0; i < args.length(); i++) {
             if (!args[i].is_valid()) { continue; }
             const ann: TypeAnnotation* = block.trait_slot_annotation(decl, i);
-            if (ann == null || !this.annotation_unifies(ann, args[i], intern)) { return false; }
+            if (ann == null) {
+                if (!this.defaulted_slot_binds(block, decl, i, args[i], TypeRef::invalid(), intern)) { return false; }
+                continue;
+            }
+            if (!this.annotation_unifies(ann, args[i], intern)) { return false; }
         }
         return true;
+    }
+
+    /// Whether `block` binds the trait parameter at `slot`, which its head
+    /// leaves to the trait's default, at `arg`: the default as the head's
+    /// own arguments gave it (`ImplBlock::trait_arg_types`), compared as a
+    /// written type is.  Under a head for every type (`for T`, `bound_to`
+    /// what `T` stands for) a default that is the parameter itself must be
+    /// that type, as a written `T` must.  False for a slot past the trait's
+    /// parameters, and before the head's arguments are resolved.
+    defaulted_slot_binds(&this, block: ImplBlock*, decl: TraitDecl*, slot: i64, arg: TypeRef,
+                         bound_to: TypeRef, intern: mut InternTable*) -> boolean {
+        if (slot >= decl.generic_params.length() || slot >= block.trait_arg_types.length()) { return false; }
+        const given: TypeRef = block.trait_arg_types[slot];
+        if (bound_to.is_valid()) {
+            const t: Type* = this.arena.lookup(given);
+            if (t != null && t.kind == TypeKind::GenericParam
+                    && t.as_generic_param().param_sym.equals(block.target_param())) {
+                return arg.equals(bound_to);
+            }
+        }
+        return this.type_unifies(given, arg, intern);
     }
 
     /// One written argument of a head against one argument of the subject.
@@ -1842,23 +1889,24 @@ type struct GenericRegistry {
 
     /// Walk all registered trait decls looking for one that defines a
     /// method named `method_name`. Returns the trait's IDENTITY, or
-    /// `SymbolStr::empty()` when no trait declares the method.  A HINT, not
+    /// `DefId::invalid()` when no trait declares the method.  A HINT, not
     /// an answer: the first trait declaring the leaf, whatever its receiver
     /// or asyncness, for sema's "no method found" note (`note: method 'X'
-    /// is defined on trait 'Y'`).  Nothing that decides behaviour may read
-    /// it - a decision has the trait's identity in hand (`trait_decl_of`).
-    find_trait_defining_method(&this, method_name: SymbolStr) -> DeclName {
-        if (!method_name.is_valid()) { return DeclName::empty(); }
+    /// is defined on trait 'Y'`) and its help.  Nothing that decides
+    /// behaviour may read it - a decision has the trait's identity in hand
+    /// (`trait_decl_of`).
+    find_trait_defining_method(&this, method_name: SymbolStr) -> DefId {
+        if (!method_name.is_valid()) { return DefId::invalid(); }
         for (mut i: i64 = 0; i < this.trait_decl_nodes.length(); i++) {
             const td: TraitDecl* = this.trait_decl_nodes[i];
             if (td == null) { continue; }
+            // The registration key, not `td.name`: the node's own name
+            // is the written leaf, which this table no longer accepts.
             if (this.trait_item_slot(this.trait_decl_keys[i], method_name) >= 0) {
-                // The registration key, not `td.name`: the node's own name
-                // is the written leaf, which this table no longer accepts.
-                return this.arena.defs.path_of(this.trait_decl_keys[i]);
+                return this.trait_decl_keys[i];
             }
         }
-        return DeclName::empty();
+        return DefId::invalid();
     }
 
     /// Register a non-generic struct declaration as an "inherent

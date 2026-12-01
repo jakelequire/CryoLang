@@ -18,6 +18,7 @@ import std::fs::path::{ PathBuf };
 import cryosmith::configuration::{ Feature, FeatureSet, GENERATOR_VERSION, GenerationArguments, GenerationOptions };
 import cryosmith::emit::{ Printer };
 import cryosmith::generate::{ Generator };
+import cryosmith::measure::{ Constructs, Survey };
 import cryosmith::model::{ Omission, Program };
 import cryosmith::mutate::{ Mutation };
 import cryosmith::reduce::{ Omitter };
@@ -44,6 +45,7 @@ public type struct Cli {
         if (command == Str::new("generate")) { return Cli::generate(&rest); }
         if (command == Str::new("batch")) { return Cli::batch(&rest); }
         if (command == Str::new("omissions")) { return Cli::omissions(&rest); }
+        if (command == Str::new("measure")) { return Cli::measure(&rest); }
         if (command == Str::new("features")) { return Cli::features(); }
         if (command == Str::new("version")) { fmt::println(f"cryosmith {GENERATOR_VERSION}"); return 0; }
         if (command == Str::new("selftest")) { return Cli::selftest(&rest); }
@@ -55,7 +57,7 @@ public type struct Cli {
 
     /// Print every command and option on the error stream.
     private static usage() -> void {
-        fmt::eprintln(String::from_str(Str::new(
+        fmt::eprintln(Str::new(
             "usage: cryosmith <command> [options]\n\n"
             "  generate --seed N [generation options] [--out FILE]\n"
             "                      write one program, to FILE or standard output\n"
@@ -65,6 +67,10 @@ public type struct Cli {
             "  omissions --seed N [generation options] [--out FILE]\n"
             "                      every omission a reducer may take from the\n"
             "                      program now, a path per line\n"
+            "  measure --first-seed N --count K [generation options]\n"
+            "                      how varied K seeds' programs are: constructs\n"
+            "                      used, pairwise similarity of their construct\n"
+            "                      mix, match subjects written as a variant\n"
             "  features            every feature, its stage, and whether `default`\n"
             "                      holds it\n"
             "  version             the generator version\n"
@@ -76,10 +82,11 @@ public type struct Cli {
             "Checking the programs against a compiler is `cryogate corpus-check`.\n\n"
             "generation options: --features LIST (default `default`; `no-<name>`\n"
             "removes one), --functions N, --size N, --no-header, --plant NAME,\n"
+            "--probe-blocks (count the blocks entered, on the error stream),\n"
             "--omissions FILE (paths a reducer takes out, in order), --mutation M\n"
             "(mutation M of the program, a near-valid one for the crash fuzzer)\n\n"
             "exit codes: 0 done, 1 a file could not be written or the self-test failed,\n"
-            "2 a usage error")));
+            "2 a usage error"));
     }
 
     /// `selftest`: every check, or with `--part I/N` part I of N.
@@ -94,7 +101,7 @@ public type struct Cli {
             Option::Some(text) => { text }
             Option::None       => { return SelfTest::run(0, 1); }
         };
-        match (text.split_once(&Str::new("/"))) {
+        match (text.split_once("/")) {
             Option::Some(split) => {
                 match (i64::try_from(split.first)) {
                     Result::Ok(index) => {
@@ -137,12 +144,12 @@ public type struct Cli {
         };
         const seed: u64 = match (GenerationArguments::number(&parsed, Str::new("seed"))) {
             Result::Ok(Option::Some(seed)) => { seed }
-            Result::Ok(Option::None)       => { fmt::eprintln(String::from_str(Str::new("cryosmith generate: --seed is required"))); return 2; }
-            Result::Err(reason)            => { fmt::eprintln(reason); return 2; }
+            Result::Ok(Option::None)       => { fmt::eprintln("cryosmith generate: --seed is required"); return 2; }
+            Result::Err(reason)            => { fmt::eprintln(reason.as_str()); return 2; }
         };
         const options: GenerationOptions = match (GenerationArguments::read(&parsed, seed)) {
             Result::Ok(options) => { options }
-            Result::Err(reason) => { fmt::eprintln(reason); return 2; }
+            Result::Err(reason) => { fmt::eprintln(reason.as_str()); return 2; }
         };
         const program: Program = match (Cli::reduced(&parsed, options)) {
             Result::Ok(program) => { program }
@@ -159,7 +166,7 @@ public type struct Cli {
                     Result::Err(reason) => { fmt::eprintln(f"cryosmith: cannot write {path}: {reason}"); return 1; }
                 }
             }
-            Option::None => { fmt::print(text); return 0; }
+            Option::None => { fmt::print(text.as_str()); return 0; }
         }
     }
 
@@ -177,15 +184,15 @@ public type struct Cli {
         };
         const first: u64 = match (GenerationArguments::number(&parsed, Str::new("first-seed"))) {
             Result::Ok(value)   => { value.unwrap_or(1) }
-            Result::Err(reason) => { fmt::eprintln(reason); return 2; }
+            Result::Err(reason) => { fmt::eprintln(reason.as_str()); return 2; }
         };
         const count: u64 = match (GenerationArguments::number(&parsed, Str::new("count"))) {
             Result::Ok(value)   => { value.unwrap_or(1) }
-            Result::Err(reason) => { fmt::eprintln(reason); return 2; }
+            Result::Err(reason) => { fmt::eprintln(reason.as_str()); return 2; }
         };
         const directory: Str = match (parsed.value(Str::new("out-dir"))) {
             Option::Some(directory) => { directory }
-            Option::None            => { fmt::eprintln(String::from_str(Str::new("cryosmith batch: --out-dir is required"))); return 2; }
+            Option::None            => { fmt::eprintln("cryosmith batch: --out-dir is required"); return 2; }
         };
         match (Directory::create_all(PathBuf::from(directory).as_path())) {
             Result::Ok(_)       => { }
@@ -196,7 +203,7 @@ public type struct Cli {
             const seed: u64 = first.wrapping_add(offset);
             const options: GenerationOptions = match (GenerationArguments::read(&parsed, seed)) {
                 Result::Ok(options) => { options }
-                Result::Err(reason) => { fmt::eprintln(reason); return 2; }
+                Result::Err(reason) => { fmt::eprintln(reason.as_str()); return 2; }
             };
             mut path: PathBuf = PathBuf::from(directory);
             path.push(f"smith-{seed}.cryo".as_str());
@@ -247,12 +254,12 @@ public type struct Cli {
         };
         const seed: u64 = match (GenerationArguments::number(&parsed, Str::new("seed"))) {
             Result::Ok(Option::Some(seed)) => { seed }
-            Result::Ok(Option::None)       => { fmt::eprintln(String::from_str(Str::new("cryosmith omissions: --seed is required"))); return 2; }
-            Result::Err(reason)            => { fmt::eprintln(reason); return 2; }
+            Result::Ok(Option::None)       => { fmt::eprintln("cryosmith omissions: --seed is required"); return 2; }
+            Result::Err(reason)            => { fmt::eprintln(reason.as_str()); return 2; }
         };
         const options: GenerationOptions = match (GenerationArguments::read(&parsed, seed)) {
             Result::Ok(options) => { options }
-            Result::Err(reason) => { fmt::eprintln(reason); return 2; }
+            Result::Err(reason) => { fmt::eprintln(reason.as_str()); return 2; }
         };
         const program: Program = match (Cli::reduced(&parsed, options)) {
             Result::Ok(program) => { program }
@@ -261,8 +268,8 @@ public type struct Cli {
         mut text: String = String::new();
         const candidates: Array<Omission> = Omitter::candidates(&program);
         for (candidate in candidates.iterate_references()) {
-            text.push(candidate.path().as_str());
-            text.push(Str::new("\n"));
+            text.append(candidate.path().as_str());
+            text.append(Str::new("\n"));
         }
         match (parsed.value(Str::new("out"))) {
             Option::Some(path) => {
@@ -271,8 +278,44 @@ public type struct Cli {
                     Result::Err(reason) => { fmt::eprintln(f"cryosmith: cannot write {path}: {reason}"); return 1; }
                 }
             }
-            Option::None => { fmt::print(text); return 0; }
+            Option::None => { fmt::print(text.as_str()); return 0; }
         }
+    }
+
+    /// `measure`: the programs of `--count` seeds from `--first-seed`,
+    /// generated and measured together (`Survey`).
+    private static measure(arguments: &Array<String>) -> i32 {
+        mut parser: ArgumentParser = ArgumentParser::new(Str::new("cryosmith measure"));
+        GenerationArguments::declare(&parser);
+        parser.option(Str::new("first-seed"), Option::None, Str::new("N"), Str::new("the first seed"))
+            .option(Str::new("count"), Option::None, Str::new("K"), Str::new("how many programs"));
+        const parsed: ParsedArguments = match (Cli::parse(&parser, arguments)) {
+            Option::Some(parsed) => { parsed }
+            Option::None         => { return 2; }
+        };
+        const first: u64 = match (GenerationArguments::number(&parsed, Str::new("first-seed"))) {
+            Result::Ok(value)   => { value.unwrap_or(1) }
+            Result::Err(reason) => { fmt::eprintln(reason.as_str()); return 2; }
+        };
+        const count: u64 = match (GenerationArguments::number(&parsed, Str::new("count"))) {
+            Result::Ok(value)   => { value.unwrap_or(200) }
+            Result::Err(reason) => { fmt::eprintln(reason.as_str()); return 2; }
+        };
+        mut survey: Survey = Survey::new();
+        mut offset: u64 = 0;
+        while (offset < count) {
+            const seed: u64 = first.wrapping_add(offset);
+            const options: GenerationOptions = match (GenerationArguments::read(&parsed, seed)) {
+                Result::Ok(options) => { options }
+                Result::Err(reason) => { fmt::eprintln(reason.as_str()); return 2; }
+            };
+            const program: Program = Generator::generate(options);
+            const text: String = Printer::print(&program, &options);
+            survey.add(Constructs::of(&program), &text);
+            offset = offset + 1;
+        }
+        fmt::print(survey.report().as_str());
+        return 0;
     }
 
     /// The program `options` generate, with what `--omissions` lists taken
@@ -321,7 +364,7 @@ public type struct Cli {
             Result::Ok(parsed) => { return Option::Some(parsed); }
             Result::Err(error) => {
                 fmt::eprintln(f"{error}");
-                fmt::eprint(parser.help_text());
+                fmt::eprint(parser.help_text().as_str());
                 return Option::None;
             }
         }

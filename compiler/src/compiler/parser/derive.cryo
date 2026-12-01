@@ -8,7 +8,11 @@
 ///!
 ///! Which implementation is generated is chosen by the trait's spelling as
 ///! written in the clause; the head names the trait by that spelling in the
-///! type's scope, and the type check confirms the two agree.  Everything
+///! type's scope, and the type check confirms the two agree.  A text
+///! format's trait (`FromJson`) is implemented for every type of the
+///! data-model trait it reads through (`FromValue`), so its entry generates
+///! that trait's implementation, the head naming it by identity, and the
+///! entry is resolved on its own for the check.  Everything
 ///! else the generated code names - `Ordering`, `Formatter`, the traits'
 ///! methods - it names by identity: those spellings are placeholders the
 ///! parser turns into language-item references, so a module that declares
@@ -24,6 +28,7 @@ import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::diag::suggestion::{ Applicability, Suggestion, SuggestionPart };
 import std::collections::string::{ String };
+import std::collections::str::{ Str };
 import compiler::ast::{ ArrayAnnotation, NamedAnnotation, TraitBound, TraitRef, TypeAnnotation };
 import compiler::ast::declaration::{
     DeclarationNode, DeclKind, EnumVariant, FieldDecl, FunctionDecl, GenericParamDecl,
@@ -103,12 +108,12 @@ type struct DerivedNames {
             "compare"   => { Option::Some(LangItem::Ord) }
             "hash"      => { Option::Some(LangItem::Hash) }
             "clone"     => { Option::Some(LangItem::Clone) }
-            "ToJson"    => { Option::Some(LangItem::ToJson) }
-            "to_json"   => { Option::Some(LangItem::ToJson) }
-            "FromJson"  => { Option::Some(LangItem::FromJson) }
-            "JsonValue" => { Option::Some(LangItem::JsonValue) }
-            "JsonObject"      => { Option::Some(LangItem::JsonObject) }
-            "JsonDecodeError" => { Option::Some(LangItem::JsonDecodeError) }
+            "ToValue"   => { Option::Some(LangItem::ToValue) }
+            "to_value"  => { Option::Some(LangItem::ToValue) }
+            "FromValue" => { Option::Some(LangItem::FromValue) }
+            "Value"     => { Option::Some(LangItem::Value) }
+            "Object"    => { Option::Some(LangItem::Object) }
+            "ValueDecodeError" => { Option::Some(LangItem::ValueDecodeError) }
             "Str"       => { Option::Some(LangItem::Str) }
             _           => { Option::None }
         };
@@ -119,8 +124,10 @@ type struct DerivedNames {
     static placeholder_rest(spelling: string) -> string {
         const prefix_length: i64 = PLACEHOLDER_PREFIX.length() as i64;
         if (spelling.length() as i64 <= prefix_length) { return ""; }
-        if (spelling.substring(0, prefix_length) != PLACEHOLDER_PREFIX) { return ""; }
-        return spelling.substring(prefix_length, spelling.length() as i64 - prefix_length);
+        return match (Str::new(spelling).strip_prefix(Str::new(PLACEHOLDER_PREFIX))) {
+            Option::Some(rest) => { String::from_str(rest).into_raw() }
+            Option::None       => { "" }
+        };
     }
 
     /// Each type in the tree `annotation` spelled by a placeholder.
@@ -419,7 +426,11 @@ implement struct Parser {
             shape.parameters.push(this.ctx.resolve_str(DeclarationNode::generic_param_of(parameters[i]).name));
         }
 
+        // What each entry generated, the trait it asked for and its text:
+        // two entries derived as one trait would implement it twice.
         mut derived: [LangItem] = [];
+        mut asked_for: [LangItem] = [];
+        mut asked_text: [string] = [];
         for (mut i: i64 = 0; i < clause.entries.length(); i++) {
             const entry: DerivedTrait = clause.entries[i];
             mut item: Option<LangItem> = Option::None;
@@ -432,32 +443,42 @@ implement struct Parser {
             match (item) {
                 Option::None => {
                     this.refuse_derive(entry.span, f"`{entry.text}` cannot be derived",
-                        "a `with` clause generates implementations of `Eq`, `Ord`, `Hash`, `Clone`, `Debug`, `Default`, `ToJson` and `FromJson`, written by those names; implement any other trait by hand",
+                        "a `with` clause generates implementations of `Eq`, `Ord`, `Hash`, `Clone`, `Debug`, `Default`, `ToValue` and `FromValue`, and of the text formats' traits `FromJson`, `ToJson`, `FromYaml`, `ToYaml`, `FromToml` and `ToToml`, written by those names; implement any other trait by hand",
                         entry.removal, f"remove `{entry.text}` from the `with` clause, and implement it by hand");
                 }
-                Option::Some(trait_item) => {
-                    mut listed: boolean = false;
+                Option::Some(asked) => {
+                    const trait_item: LangItem = asked.derived_through();
+                    mut listed: i64 = -1;
                     for (mut k: i64 = 0; k < derived.length(); k++) {
-                        if (derived[k] == trait_item) { listed = true; }
+                        if (derived[k] == trait_item) { listed = k; }
                     }
-                    if (listed) {
+                    if (listed >= 0 && asked_for[listed] == asked) {
                         this.refuse_derive(entry.span, f"`{entry.text}` is listed twice in the `with` clause",
                             "list each trait once",
                             entry.removal, f"remove the second `{entry.text}`");
-                    } else if (shape.is_enum && trait_item == LangItem::Default) {
-                        derived.push(trait_item);
-                        this.refuse_derive(entry.span, "an enum cannot derive `Default`",
-                            "which variant is the default is the type's own choice; implement `Default` by hand",
-                            entry.removal, f"remove `{entry.text}` from the `with` clause, and implement `Default` by hand returning the default variant");
-                    } else if (shape.is_enum && (trait_item == LangItem::ToJson || trait_item == LangItem::FromJson)
-                            && shape.carries_values()) {
-                        derived.push(trait_item);
-                        this.refuse_derive(entry.span, f"`{entry.text}` cannot be derived for an enum whose variants carry values",
-                            "a derived JSON form writes an enum as its variant's name, which says nothing of the values a variant carries; implement it by hand",
-                            entry.removal, f"remove `{entry.text}` from the `with` clause, and implement it by hand");
+                    } else if (listed >= 0) {
+                        const first: string = asked_text[listed];
+                        const through: string = trait_item.derived_spelling();
+                        this.refuse_derive(entry.span,
+                            f"`{first}` and `{entry.text}` are both derived as `{through}`",
+                            f"every type with `{through}` has the methods of both `{first}` and `{entry.text}`; list one of them".into_raw(),
+                            entry.removal, f"remove `{entry.text}` from the `with` clause");
                     } else {
                         derived.push(trait_item);
-                        this.generate_implementation(decl, &shape, &entry, trait_item, i);
+                        asked_for.push(asked);
+                        asked_text.push(entry.text);
+                        if (shape.is_enum && trait_item == LangItem::Default) {
+                            this.refuse_derive(entry.span, "an enum cannot derive `Default`",
+                                "which variant is the default is the type's own choice; implement `Default` by hand",
+                                entry.removal, f"remove `{entry.text}` from the `with` clause, and implement `Default` by hand returning the default variant");
+                        } else if (shape.is_enum && (trait_item == LangItem::ToValue || trait_item == LangItem::FromValue)
+                                && shape.carries_values()) {
+                            this.refuse_derive(entry.span, f"`{entry.text}` cannot be derived for an enum whose variants carry values",
+                                "a derived JSON form writes an enum as its variant's name, which says nothing of the values a variant carries; implement it by hand",
+                                entry.removal, f"remove `{entry.text}` from the `with` clause, and implement it by hand");
+                        } else {
+                            this.generate_implementation(decl, &shape, &entry, asked, i);
+                        }
                     }
                 }
             }
@@ -480,17 +501,24 @@ implement struct Parser {
         this.error_count += 1;
     }
 
-    /// Write, parse and record the implementation of `item` for `shape`,
-    /// asked for by `entry`, the `index`-th entry of its clause.
+    /// Write, parse and record the implementation `asked` is derived as
+    /// (`LangItem::derived_through`) for `shape`, asked for by `entry`, the
+    /// `index`-th entry of its clause.  An entry asking for its own trait is
+    /// the head's spelling; one derived through another names that one by
+    /// identity, in the head and its bounds, and is kept to be resolved on
+    /// its own.
     generate_implementation(mut &this, decl: DeclarationNode*, shape: &DerivedShape, entry: &DerivedTrait,
-                            item: LangItem, index: i64) -> void {
-        mut head: string = "implement" + shape.parameter_list() + " trait " + entry.text
+                            asked: LangItem, index: i64) -> void {
+        const item: LangItem = asked.derived_through();
+        const through: boolean = item != asked;
+        const head_trait: string = if (through) { PLACEHOLDER_PREFIX + item.derived_spelling() } else { entry.text };
+        mut head: string = "implement" + shape.parameter_list() + " trait " + head_trait
             + " for " + shape.self_type();
         if (shape.parameters.length() > 0) {
             head = head + " where ";
             for (mut i: i64 = 0; i < shape.parameters.length(); i++) {
                 if (i > 0) { head = head + ", "; }
-                head = head + shape.parameters[i] + ": " + entry.text;
+                head = head + shape.parameters[i] + ": " + head_trait;
             }
         }
         const method: string = match (item) {
@@ -499,8 +527,8 @@ implement struct Parser {
             LangItem::Hash    => { this.derived_hash(shape) }
             LangItem::Clone   => { this.derived_clone(shape) }
             LangItem::Debug   => { this.derived_debug(shape) }
-            LangItem::ToJson   => { this.derived_to_json(shape) }
-            LangItem::FromJson => { this.derived_from_json(shape) }
+            LangItem::ToValue   => { this.derived_to_value(shape) }
+            LangItem::FromValue => { this.derived_from_value(shape) }
             _                 => { this.derived_default(shape) }
         };
         const text: string = head + " { " + method + " }";
@@ -514,15 +542,29 @@ implement struct Parser {
         const block: mut ImplBlock* = DeclarationNode::impl_of(generated);
         if (block == null) { return; }
 
-        // The head and the bounds name the trait as the entry writes it, so
-        // a reference to them is a reference to the entry.
-        Parser::respan_annotation(block.trait_annotation, entry.span);
         // The target is the type itself, not written at the entry; a report
         // about the head falls back to the block's span, the entry.
         block.target_type_span = SourceSpan::none();
-        for (mut b: i64 = 0; b < block.where_bounds.length(); b++) {
-            for (mut r: i64 = 0; r < block.where_bounds[b].trait_refs.length(); r++) {
-                block.where_bounds[b].trait_refs[r].span = entry.span;
+        if (through) {
+            // The head and each parameter's bound name the trait by
+            // identity, a trait the entry does not spell: they keep their
+            // generated places, so the entry, resolved on its own, is the
+            // only reference at its place.
+            for (mut b: i64 = 0; b < block.where_bounds.length(); b++) {
+                for (mut r: i64 = 0; r < block.where_bounds[b].trait_refs.length(); r++) {
+                    const parameter_ref: mut TraitRef* = &block.where_bounds[b].trait_refs[r];
+                    parameter_ref.path = [];
+                    this.ctx.note_lang_bound(parameter_ref, item);
+                }
+            }
+        } else {
+            // The head and the bounds name the trait as the entry writes it,
+            // so a reference to them is a reference to the entry.
+            Parser::respan_annotation(block.trait_annotation, entry.span);
+            for (mut b: i64 = 0; b < block.where_bounds.length(); b++) {
+                for (mut r: i64 = 0; r < block.where_bounds[b].trait_refs.length(); r++) {
+                    block.where_bounds[b].trait_refs[r].span = entry.span;
+                }
             }
         }
         // The type's own bounds hold of each implementation.
@@ -538,6 +580,10 @@ implement struct Parser {
         block.derived_trait = Option::Some(item);
         block.derived_for = decl;
         block.derived_removal = entry.removal;
+        if (through) {
+            block.derived_entry_trait = Option::Some(asked);
+            block.derived_entry = entry.annotation;
+        }
         generated.span = entry.span;
 
         mut names: DerivedNames = DerivedNames { ctx: this.ctx };
@@ -781,21 +827,21 @@ implement struct Parser {
     }
 
     /// A struct as an object holding each field not skipped under its key,
-    /// in declaration order, as the field's own `to_json()`; one marked
+    /// in declaration order, as the field's own `to_value()`; one marked
     /// `skip_none` is left out when it writes `null`.  An enum, whose
     /// variants carry nothing, as its variant's name.
-    derived_to_json(&this, shape: &DerivedShape) -> string {
+    derived_to_value(&this, shape: &DerivedShape) -> string {
         mut body: string = "";
         if (shape.is_enum) {
             if (shape.variants.length() == 0) {
-                body = "return __derived_JsonValue::Null; ";
+                body = "return __derived_Value::Null; ";
             } else {
                 body = "const name: __derived_Str = match (&this) { ";
                 for (mut v: i64 = 0; v < shape.variants.length(); v++) {
                     body = body + shape.variant_pattern(shape.variants[v], "", this.ctx) + " => { __derived_Str::new(\""
                         + this.ctx.resolve_str(shape.variants[v].name) + "\") } ";
                 }
-                body = body + "}; return name.__derived_to_json(); ";
+                body = body + "}; return name.__derived_to_value(); ";
             }
         } else {
             mut written: [string] = [];
@@ -806,32 +852,32 @@ implement struct Parser {
                 const key: string = "\"" + options.key + "\"";
                 if (options.skip_none) {
                     const local: string = "written_" + fmt::format("%lld", i).into_raw();
-                    written.push("const " + local + ": __derived_JsonValue = this." + name + ".__derived_to_json(); "
+                    written.push("const " + local + ": __derived_Value = this." + name + ".__derived_to_value(); "
                         + "if (!" + local + ".is_null()) { members.put(" + key + ", " + local + "); } ");
                 } else {
-                    written.push("members.put(" + key + ", this." + name + ".__derived_to_json()); ");
+                    written.push("members.put(" + key + ", this." + name + ".__derived_to_value()); ");
                 }
             }
-            body = "mut members: __derived_JsonObject = __derived_JsonObject::with_capacity("
+            body = "mut members: __derived_Object = __derived_Object::with_capacity("
                 + fmt::format("%lld", written.length()).into_raw() + "); ";
             for (mut i: i64 = 0; i < written.length(); i++) { body = body + written[i]; }
-            body = body + "return __derived_JsonValue::Object(members); ";
+            body = body + "return __derived_Value::Object(members); ";
         }
-        return "to_json(&this) -> __derived_JsonValue { " + body + "}";
+        return "to_value(&this) -> __derived_Value { " + body + "}";
     }
 
     /// A struct read from an object, each field from the member under its
-    /// key through its type's `from_json`, a refusal there named by the key;
+    /// key through its type's `from_value`, a refusal there named by the key;
     /// an absent member is the type's `default()` for a `default` field, and
     /// otherwise what the type reads `null` as, or a missing member when it
     /// reads none.  A `skip` field is never read and is its type's
     /// `default()`.  Members the struct does not name are ignored.  An enum
     /// from the string naming one of its variants.
-    derived_from_json(&this, shape: &DerivedShape) -> string {
-        const refused: string = "return __derived_Result::Err(__derived_JsonDecodeError::";
+    derived_from_value(&this, shape: &DerivedShape) -> string {
+        const refused: string = "return __derived_Result::Err(__derived_ValueDecodeError::";
         mut body: string = "";
         if (shape.is_enum) {
-            body = "match (value) { __derived_JsonValue::String(text) => { ";
+            body = "match (value) { __derived_Value::String(text) => { ";
             for (mut v: i64 = 0; v < shape.variants.length(); v++) {
                 const variant: string = this.ctx.resolve_str(shape.variants[v].name);
                 body = body + "if (text.as_str() == __derived_Str::new(\"" + variant + "\")) { return __derived_Result::Ok("
@@ -840,9 +886,9 @@ implement struct Parser {
             body = body + "} _ => { } } " + refused + "unexpected(__derived_Str::new(\"a " + shape.type_name
                 + "\"), value)); ";
         } else {
-            body = "match (value) { __derived_JsonValue::Object(_) => { } _ => { " + refused
+            body = "match (value) { __derived_Value::Object(_) => { } _ => { " + refused
                 + "unexpected(__derived_Str::new(\"an object\"), value)); } } "
-                + "const absent: __derived_JsonValue = __derived_JsonValue::Null; ";
+                + "const absent: __derived_Value = __derived_Value::Null; ";
             mut literal: string = shape.literal_type() + " { ";
             for (mut i: i64 = 0; i < shape.fields.length(); i++) {
                 const field: FieldDecl* = shape.fields[i];
@@ -852,20 +898,20 @@ implement struct Parser {
                 const local: string = "read_" + fmt::format("%lld", i).into_raw();
                 const key: string = "__derived_Str::new(\"" + options.key + "\")";
                 const by_default: string = "(__derived_Default for " + type_text + ")::default()";
-                const from_json: string = "(__derived_FromJson for " + type_text + ")::from_json";
+                const from_value: string = "(__derived_FromValue for " + type_text + ")::from_value";
                 if (options.skip) {
                     body = body + "const " + local + ": " + type_text + " = " + by_default + "; ";
                 } else {
                     const when_absent: string = if (options.defaulted) {
                         by_default
                     } else {
-                        "match (" + from_json + "(&absent)) { __derived_Result::Ok(read) => { read } "
+                        "match (" + from_value + "(&absent)) { __derived_Result::Ok(read) => { read } "
                             + "__derived_Result::Err(_) => { " + refused + "missing_field(" + key + ")); } }"
                     };
                     const member: string = "member_" + fmt::format("%lld", i).into_raw();
                     body = body + "const " + member + " = value.get(" + key + "); "
                         + "const " + local + ": " + type_text + " = if (" + member + ".is_some()) { "
-                        + "match (" + from_json + "(" + member + ".unwrap())) { "
+                        + "match (" + from_value + "(" + member + ".unwrap())) { "
                         + "__derived_Result::Ok(read) => { read } "
                         + "__derived_Result::Err(error) => { return __derived_Result::Err(error.at_field(" + key + ")); } } "
                         + "} else { " + when_absent + " }; ";
@@ -875,8 +921,8 @@ implement struct Parser {
             }
             body = body + "return __derived_Result::Ok(" + literal + " }); ";
         }
-        return "static from_json(value: &__derived_JsonValue) -> __derived_Result<" + shape.self_type()
-            + ", __derived_JsonDecodeError> { " + body + "}";
+        return "static from_value(value: &__derived_Value) -> __derived_Result<" + shape.self_type()
+            + ", __derived_ValueDecodeError> { " + body + "}";
     }
 
     /// A field's type as an impl-qualified path's target spells it: as

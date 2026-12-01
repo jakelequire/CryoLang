@@ -26,6 +26,9 @@ public type struct Compared {
     public problems: Array<String>;
     /// The number of objects that differ.
     public changed: i64;
+    /// The number of archive objects that differ, the declared modules'
+    /// included: what an `archive:` line's claim needs.
+    public archive_differing: i64;
 }
 
 /// verify's comparison of the baseline's objects with the tree's.
@@ -50,9 +53,16 @@ public type struct ObjectComparison {
     /// the run directory `run`.  An object only the baseline has is one the
     /// tree takes from the archive when the tree's programs linked one.
     /// The `archive:` declarations are judged by the archive's moves last.
+    /// `moves_judged` is false for a run that cannot show every move the
+    /// change declares: one whose two sides build against one stdlib, when
+    /// the change edits that stdlib.  A move the edit makes shows only when
+    /// the baseline builds against its own commit's, so the change declares
+    /// it for that run; this one leaves out the declared modules', projects'
+    /// and examples' objects without requiring them to have moved.
     public static against(revision: Str, changes: &DeclaredChanges, baseline: Array<HashMap<String, String>>,
-                          tree: Array<HashMap<String, String>>, limit: i64, run: Str) -> Compared {
-        mut compared: Compared = Compared { lines: Array::<String>::new(), problems: Array::<String>::new(), changed: 0 };
+                          tree: Array<HashMap<String, String>>, limit: i64, run: Str, moves_judged: boolean) -> Compared {
+        mut compared: Compared = Compared { lines: Array::<String>::new(), problems: Array::<String>::new(), changed: 0,
+                                            archive_differing: 0 };
         for (problem in changes.problems.iterate_references()) { compared.problems.push(problem.clone()); }
         compared.lines.push(f"verify: objects against {revision}");
         const populations: Array<ObjectPopulation> = ObjectPopulation::all();
@@ -60,16 +70,14 @@ public type struct ObjectComparison {
         for (mut i: i64 = 0; i < populations.length(); i++) {
             if (populations[i].is_stdlib() && !tree[i].is_empty()) { archive_linked = true; }
         }
-        mut archive_changed: i64 = 0;
         for (mut i: i64 = 0; i < populations.length(); i++) {
             const baseline_list: String = populations[i].baseline_list(run);
             const tree_list: String = populations[i].tree_list(run);
             const changed: i64 = ObjectComparison::population(&populations[i], baseline[i].clone(), tree[i].clone(), changes,
-                archive_linked, limit, baseline_list.as_str(), tree_list.as_str(), &compared);
+                archive_linked, moves_judged, limit, baseline_list.as_str(), tree_list.as_str(), &compared);
             compared.changed = compared.changed + changed;
-            if (populations[i].is_stdlib()) { archive_changed = changed; }
         }
-        for (problem in VerifyJudges::archive_moves(&changes.archive_files, archive_changed).iterate_references()) {
+        for (problem in VerifyJudges::archive_moves(&changes.archive_files, compared.archive_differing).iterate_references()) {
             compared.problems.push(problem.clone());
         }
         return compared;
@@ -83,9 +91,11 @@ public type struct ObjectComparison {
     /// `moved-archive:` modules in the stdlib; the declared projects' and
     /// examples' objects are left out; and in the stdlib, an archive only
     /// one run built came from a gate only that run ran, and is left out.
+    /// Unless `moves_judged`, the declared moves but the runtime's are left
+    /// out unjudged.
     private static population(population: &ObjectPopulation, baseline: HashMap<String, String>, tree: HashMap<String, String>,
-                      changes: &DeclaredChanges, archive_linked: boolean, limit: i64, baseline_list: Str, tree_list: Str,
-                      compared: mut &Compared) -> i64 {
+                      changes: &DeclaredChanges, archive_linked: boolean, moves_judged: boolean, limit: i64, baseline_list: Str,
+                      tree_list: Str, compared: mut &Compared) -> i64 {
         const tag: Str = population.name();
         mut a: HashMap<String, String> = baseline;
         mut b: HashMap<String, String> = tree;
@@ -117,20 +127,17 @@ public type struct ObjectComparison {
             for (problem in found.iterate_references()) { compared.problems.push(problem.clone()); }
         }
         if (tests && !changes.moved_instances.is_empty()) {
-            const found: Array<String> = VerifyJudges::instance_moves(&changes.moved_instances, &a, &b);
-            compared.lines.push(f"  {tag:<9} declared moved unit-suite module objects left out: {changes.moved_instances.length()}, {found.length()} problem(s)");
-            for (problem in found.iterate_references()) { compared.problems.push(problem.clone()); }
+            ObjectComparison::declared_moves(tag, Str::new("unit-suite module objects"), changes.moved_instances.length(),
+                VerifyJudges::instance_moves(&changes.moved_instances, &a, &b), moves_judged, compared);
         }
         if (tests && !changes.moved_projects.is_empty()) {
-            const found: Array<String> = VerifyJudges::project_moves(&changes.moved_projects, &a, &b);
-            compared.lines.push(f"  {tag:<9} declared moved projects left out: {changes.moved_projects.length()}, {found.length()} problem(s)");
-            for (problem in found.iterate_references()) { compared.problems.push(problem.clone()); }
+            ObjectComparison::declared_moves(tag, Str::new("projects"), changes.moved_projects.length(),
+                VerifyJudges::project_moves(&changes.moved_projects, &a, &b), moves_judged, compared);
         }
         const examples: boolean = match (population) { ObjectPopulation::Examples => { true } _ => { false } };
         if (examples && !changes.moved_examples.is_empty()) {
-            const found: Array<String> = VerifyJudges::project_moves(&changes.moved_examples, &a, &b);
-            compared.lines.push(f"  {tag:<9} declared moved examples left out: {changes.moved_examples.length()}, {found.length()} problem(s)");
-            for (problem in found.iterate_references()) { compared.problems.push(problem.clone()); }
+            ObjectComparison::declared_moves(tag, Str::new("examples"), changes.moved_examples.length(),
+                VerifyJudges::project_moves(&changes.moved_examples, &a, &b), moves_judged, compared);
         }
         mut prefixes: Array<String> = Array::<String>::new();
         for (name in changes.names.iterate_references()) {
@@ -143,8 +150,8 @@ public type struct ObjectComparison {
         if (!prefixes.is_empty()) {
             const dropped_a: Array<String> = ObjectComparison::paths_under(&a, &prefixes);
             const dropped_b: Array<String> = ObjectComparison::paths_under(&b, &prefixes);
-            for (path in dropped_a.iterate_references()) { a.remove(path); }
-            for (path in dropped_b.iterate_references()) { b.remove(path); }
+            for (path in dropped_a.iterate_references()) { a.remove(&*path); }
+            for (path in dropped_b.iterate_references()) { b.remove(&*path); }
             if (!dropped_a.is_empty() || !dropped_b.is_empty()) {
                 compared.lines.push(f"  {tag:<9} declared projects' objects left out: baseline {dropped_a.length()}, tree {dropped_b.length()}");
             }
@@ -174,10 +181,14 @@ public type struct ObjectComparison {
             if (unpaired > 0) {
                 compared.lines.push(f"  {tag:<9} archive objects of a stdlib root only one run used, left out: {unpaired}");
             }
+            compared.archive_differing = ObjectComparison::differing(&a, &b);
             if (!changes.moved_modules.is_empty()) {
-                const found: Array<String> = VerifyJudges::archive_module_moves(&changes.moved_modules, &a, &b);
-                compared.lines.push(f"  {tag:<9} declared moved modules left out: {changes.moved_modules.length()}, {found.length()} problem(s)");
-                for (problem in found.iterate_references()) { compared.problems.push(problem.clone()); }
+                ObjectComparison::declared_moves(tag, Str::new("modules"), changes.moved_modules.length(),
+                    VerifyJudges::archive_module_moves(&changes.moved_modules, &a, &b), moves_judged, compared);
+            }
+            if (!changes.deleted_modules.is_empty()) {
+                ObjectComparison::declared_moves(tag, Str::new("deleted modules"), changes.deleted_modules.length(),
+                    VerifyJudges::archive_module_deletions(&changes.deleted_modules, &a, &b), moves_judged, compared);
             }
         }
         mut moved: Array<String> = Array::<String>::new();
@@ -208,6 +219,18 @@ public type struct ObjectComparison {
         return moved_sorted.length() + only_a_sorted.length() + only_b_sorted.length();
     }
 
+    /// The line of the `count` declared moves of `what`, whose objects a
+    /// judge has left out, finding `found`; the problems are added only
+    /// when `judged`.
+    private static declared_moves(tag: Str, what: Str, count: i64, found: Array<String>, judged: boolean, compared: mut &Compared) -> void {
+        if (!judged) {
+            compared.lines.push(f"  {tag:<9} declared moved {what} left out, not judged: {count} (both sides build this tree's stdlib, which the change edits; --baseline-stdlib judges them)");
+            return;
+        }
+        compared.lines.push(f"  {tag:<9} declared moved {what} left out: {count}, {found.length()} problem(s)");
+        for (problem in found.iterate_references()) { compared.problems.push(problem.clone()); }
+    }
+
     /// The first `limit` of `paths` under `label`, then how many more
     /// there are and where the full lists are.
     private static list(label: Str, paths: &Array<String>, limit: i64, baseline_list: Str, tree_list: Str, compared: mut &Compared) -> void {
@@ -219,12 +242,28 @@ public type struct ObjectComparison {
         }
     }
 
+    /// How many paths of `a` and `b` differ: in both with another digest,
+    /// or in one only.
+    private static differing(a: &HashMap<String, String>, b: &HashMap<String, String>) -> i64 {
+        mut count: i64 = 0;
+        for (entry in a.entries()) {
+            match (b.get_reference(&*entry.first)) {
+                Option::Some(digest) => { if (digest.as_str() != entry.second.as_str()) { count++; } }
+                Option::None         => { count++; }
+            }
+        }
+        for (entry in b.entries()) {
+            if (!a.contains_key(&*entry.first)) { count++; }
+        }
+        return count;
+    }
+
     /// The paths of `hashes` that start with one of `prefixes`.
     private static paths_under(hashes: &HashMap<String, String>, prefixes: &Array<String>) -> Array<String> {
         mut paths: Array<String> = Array::<String>::new();
         for (entry in hashes.entries()) {
             for (prefix in prefixes.iterate_references()) {
-                if (entry.first.as_str().starts_with(&prefix.as_str())) { paths.push(entry.first.clone()); break; }
+                if (entry.first.as_str().starts_with(prefix.as_str())) { paths.push(entry.first.clone()); break; }
             }
         }
         return paths;
@@ -235,11 +274,11 @@ public type struct ObjectComparison {
     /// `stdlib-archive/<triple>/<options>/...`.
     public static archive_of(path: Str) -> String {
         mut parts: Array<Str> = Array::<Str>::new();
-        for (part in path.split(&Str::new("/"))) { parts.push(part); }
+        for (part in path.split("/")) { parts.push(part); }
         mut archive: String = String::new();
         for (mut i: i64 = 1; i < parts.length() && i < 3; i++) {
-            if (i > 1) { archive.push('/'); }
-            archive.push(parts[i]);
+            if (i > 1) { archive.append('/'); }
+            archive.append(parts[i]);
         }
         return archive;
     }
@@ -251,11 +290,11 @@ public type struct ObjectComparison {
     public static runtime_layouts(hashes: &HashMap<String, String>) -> String {
         mut layouts: Array<String> = Array::<String>::new();
         for (entry in hashes.entries()) {
-            const archive: Str = match (entry.first.as_str().split_once(&Str::new("/"))) {
+            const archive: Str = match (entry.first.as_str().split_once("/")) {
                 Option::Some(parts) => { parts.second }
                 Option::None        => { Str::new("") }
             };
-            layouts.push(String::from_str(if (archive.starts_with(&Str::new("libcryort"))) { Str::new("tiers") } else { Str::new("configurations") }));
+            layouts.push(String::from_str(if (archive.starts_with("libcryort")) { Str::new("tiers") } else { Str::new("configurations") }));
         }
         return Text::joined(&Text::sorted_distinct(layouts), Str::new("/"));
     }

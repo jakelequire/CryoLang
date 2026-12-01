@@ -1,0 +1,311 @@
+///! Checksums and identity checks, with `checksums` on.
+///!
+///! Every declared struct, declared enum and owned struct gets four methods:
+///! `checksum(&this) -> u64`, folding its fields - in an order and from a
+///! starting value of the type's own - or its variant's number and
+///! payload by `mix`, a nested struct or enum through its own `checksum`;
+///! `checksum_of`, taking a value by value and giving its checksum;
+///! `checksum_through`, the same through a reference; and `returned`,
+///! taking a value and returning it.  The order and starting value come
+///! from a hash of the type's kind and number, not from a random stream,
+///! so printing them draws nothing.
+///!
+///! An identity check takes a value's checksum, folds it into `observed`,
+///! carries the value by its route and takes the checksum again; a
+///! difference folds a marker and prints `cryosmith-identity <K>`, a line
+///! that is not the hash line, so every configuration reports the program
+///! whether or not they agree.
+
+namespace cryosmith::emit::checksums;
+
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+
+import cryosmith::emit::printer::{ Printer };
+import cryosmith::guarantees::{ Observation };
+import cryosmith::model::{
+    Enumeration, Field, IdentityRoute, Omission, OwnedStructure, Program, StatementKind, Structure, ValueType, VariantDeclaration
+};
+
+/// What a fixed array's fold starts from, less its length: far from the
+/// small numbers an enum's variant fold starts its arms from.
+const ARRAY_FOLD_START: u64 = 3000000;
+
+implement struct Printer {
+    /// The four checksum methods of a value of `value_type`, at `indent`.
+    internal checksum_methods(mut &this, program: &Program, value_type: ValueType, indent: i64) -> void {
+        const name: String = program.type_name(value_type);
+        this.text.append(Str::new("\n"));
+        this.indent(indent);
+        this.text.append(Str::new("checksum(&this) -> u64 {\n"));
+        this.indent(indent + 1);
+        this.text.append(Str::new("return "));
+        this.checksum_formula(program, value_type, Str::new("this"));
+        this.text.append(Str::new(";\n"));
+        this.indent(indent);
+        this.text.append(Str::new("}\n\n"));
+        this.indent(indent);
+        const changed: Str = if (this.plant.changes_by_value()) { Str::new(" ^ 1") } else { Str::new("") };
+        this.text.append(f"static checksum_of(p0: {name.as_str()}) -> u64 {{ return (p0.checksum(){changed}); }}\n\n");
+        // A reference to an owned struct is `references`' to write.
+        if (!value_type.is_owned() || this.owned_references) {
+            this.indent(indent);
+            this.text.append(f"static checksum_through(p0: &{name.as_str()}) -> u64 {{ return p0.checksum(); }}\n\n");
+        }
+        this.indent(indent);
+        this.text.append(f"static returned(p0: {name.as_str()}) -> {name.as_str()} {{ return p0; }}\n");
+    }
+
+    /// `implement enum E<N> { .. }` holding the checksum methods of the
+    /// declared enum at `index`.
+    internal enumeration_checksums(mut &this, program: &Program, index: i64) -> void {
+        const value_type: ValueType = ValueType::Enumeration(index);
+        this.text.append(f"\nimplement enum {program.type_name(value_type).as_str()} ");
+        this.text.append(Str::new("{"));
+        this.checksum_methods(program, value_type, 1);
+        this.text.append(Str::new("}\n"));
+    }
+
+    /// `function carry<T>(p0: T) -> T { return p0; }`, the generic function
+    /// an identity check carries a value through, where some check does.
+    internal carry_function(mut &this, program: &Program) -> void {
+        for (node in program.statements.iter()) {
+            const carries: boolean = match (node.kind) {
+                StatementKind::Identity(route, _, _) => {
+                    match (route) {
+                        IdentityRoute::Carried => { true }
+                        _                      => { false }
+                    }
+                }
+                _ => { false }
+            };
+            if (carries) {
+                this.text.append(Str::new("\nfunction carry<T>(p0: T) -> T {\n    return p0;\n}\n"));
+                return;
+            }
+        }
+    }
+
+    /// The checksum of the value `receiver` names, of `value_type`, written
+    /// out: a struct's fields folded in the type's order, an enum's variant
+    /// number and payload folded in a `match`.
+    internal checksum_formula(mut &this, program: &Program, value_type: ValueType, receiver: Str) -> void {
+        const salt: u64 = Printer::checksum_salt(value_type);
+        match (value_type) {
+            ValueType::Enumeration(index) => {
+                const declared: Enumeration = program.enumeration_at(index);
+                this.text.append(f"(match ({receiver}) ");
+                this.text.append(Str::new("{"));
+                mut variant: i64 = 0;
+                while (variant < declared.variant_count) {
+                    if (program.omits(Omission::Variant(declared.first_variant + variant))) {
+                        variant = variant + 1;
+                        continue;
+                    }
+                    const shape: VariantDeclaration = program.variants.get(declared.first_variant + variant).unwrap();
+                    this.text.append(f" {program.type_name(value_type).as_str()}::V{variant}");
+                    if (shape.payload_count > 0) {
+                        this.text.append(Str::new("("));
+                        mut position: i64 = 0;
+                        while (position < shape.payload_count) {
+                            if (position > 0) { this.text.append(Str::new(", ")); }
+                            this.text.append(f"a{position}");
+                            position = position + 1;
+                        }
+                        this.text.append(Str::new(")"));
+                    }
+                    this.text.append(Str::new(" => { "));
+                    mut position: i64 = shape.payload_count - 1;
+                    while (position >= 0) {
+                        this.text.append(Str::new("mix("));
+                        position = position - 1;
+                    }
+                    this.text.append(f"mix({salt}, {variant + 1})");
+                    position = 0;
+                    while (position < shape.payload_count) {
+                        this.text.append(Str::new(", "));
+                        this.checksum_input(program, program.payload_type(shape, position), f"a{position}".as_str());
+                        this.text.append(Str::new(")"));
+                        position = position + 1;
+                    }
+                    this.text.append(Str::new(" }"));
+                    variant = variant + 1;
+                }
+                this.text.append(Str::new(" })"));
+            }
+            _ => {
+                mut first_field: i64 = 0;
+                mut field_count: i64 = 0;
+                if (value_type.is_owned()) {
+                    const owned: OwnedStructure = program.owned_at(value_type.owned());
+                    first_field = owned.first_field;
+                    field_count = owned.field_count;
+                } else {
+                    const declared: Structure = program.structure_at(value_type.structure());
+                    first_field = declared.first_field;
+                    field_count = declared.field_count;
+                }
+                mut fields: i64 = 0;
+                mut step: i64 = 0;
+                while (step < field_count) {
+                    if (!program.omits(Omission::Field(first_field + step))) { fields = fields + 1; }
+                    step = step + 1;
+                }
+                step = 0;
+                while (step < fields) {
+                    this.text.append(Str::new("mix("));
+                    step = step + 1;
+                }
+                this.text.append(f"{salt}");
+                step = 0;
+                while (step < field_count) {
+                    const field: i64 = first_field + Printer::checksum_field_order(salt, field_count, step);
+                    step = step + 1;
+                    if (program.omits(Omission::Field(field))) { continue; }
+                    const named: Field = program.field_at(field);
+                    this.text.append(Str::new(", "));
+                    this.checksum_input(program, named.value_type, f"{receiver}.f{named.number}".as_str());
+                    this.text.append(Str::new(")"));
+                }
+            }
+        }
+    }
+
+    /// A value `access` names, of `value_type`, as a checksum folds it: an
+    /// integer converted, a boolean as 1 or 2, a fixed array's elements
+    /// folded in order from `ARRAY_FOLD_START` and its length, a struct or
+    /// enum through its own checksum.
+    private checksum_input(mut &this, program: &Program, value_type: ValueType, access: Str) -> void {
+        if (value_type.is_integer()) {
+            this.text.append(f"({access} as u64)");
+            return;
+        }
+        if (value_type.is_array()) {
+            const length: i64 = program.array_length(value_type);
+            mut position: i64 = 0;
+            while (position < length) {
+                this.text.append(Str::new("mix("));
+                position = position + 1;
+            }
+            this.text.append(f"{ARRAY_FOLD_START + length as u64}");
+            position = 0;
+            while (position < length) {
+                this.text.append(Str::new(", "));
+                this.checksum_input(program, program.element_type(value_type), f"{access}[{position}]".as_str());
+                this.text.append(Str::new(")"));
+                position = position + 1;
+            }
+            return;
+        }
+        if (value_type.same(ValueType::Boolean)) {
+            this.text.append(f"if ({access}) ");
+            this.text.append(Str::new("{ 1 } else { 2 }"));
+            return;
+        }
+        this.text.append(f"{access}.checksum()");
+    }
+
+    /// The place among a type's `count` fields of the field it folds
+    /// `step`-th: a rotation of the declared order, reversed for half the
+    /// types.
+    private static checksum_field_order(salt: u64, count: i64, step: i64) -> i64 {
+        const start: i64 = (salt % (count as u64)) as i64;
+        const turned: i64 = (start + step) % count;
+        return if (((salt >> 7) & 1) == 1) { count - 1 - turned } else { turned };
+    }
+
+    /// The value a type's checksum starts from: a hash of its kind and
+    /// number, below 2^62.
+    private static checksum_salt(value_type: ValueType) -> u64 {
+        const key: u64 = match (value_type) {
+            ValueType::Record(index)      => { 1000 + (index as u64) }
+            ValueType::Enumeration(index) => { 2000 + (index as u64) }
+            ValueType::Owned(index)       => { 3000 + (index as u64) }
+            _                             => { 0 }
+        };
+        mut mixed: u64 = key.wrapping_multiply(0x9E3779B97F4A7C15);
+        mixed = (mixed ^ (mixed >> 30)).wrapping_multiply(0xBF58476D1CE4E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_multiply(0x94D049BB133111EB);
+        return (mixed ^ (mixed >> 31)) & 0x3FFFFFFFFFFFFFFF;
+    }
+
+    /// An identity check of `subject` by `route`, its holder `holder` or
+    /// -1, at `indent`, the first line's indent already written.
+    internal identity(mut &this, program: &Program, route: IdentityRoute, subject: i64, holder: i64, indent: i64) -> void {
+        const check: i64 = this.identity_checks;
+        this.identity_checks = this.identity_checks + 1;
+        const value_type: ValueType = program.variable_at(subject).value_type;
+        const type_name: String = program.type_name(value_type);
+        const subject_name: String = Printer::variable_name(program, subject);
+        this.text.append(f"const c{check}: u64 = {subject_name.as_str()}.checksum();\n");
+        this.indent(indent);
+        this.text.append(f"observed = mix(observed, c{check});\n");
+        if (route.has_holder()) {
+            this.indent(indent);
+            this.text.append(Str::new("const "));
+            this.name(program, holder);
+            this.text.append(f": {type_name.as_str()} = ");
+            match (route) {
+                IdentityRoute::Returned => { this.text.append(f"{type_name.as_str()}::returned({subject_name.as_str()})"); }
+                IdentityRoute::Carried  => { this.text.append(f"carry::<{type_name.as_str()}>({subject_name.as_str()})"); }
+                _                       => { this.text.append(subject_name.as_str()); }
+            }
+            this.text.append(Str::new(";\n"));
+        }
+        const held: Str = subject_name.as_str();
+        const types: Str = type_name.as_str();
+        match (route) {
+            IdentityRoute::Captured => {
+                this.indent(indent);
+                this.text.append(f"const r{check} = () -> u64 ");
+                this.text.append(f"{{ return {held}.checksum(); }};\n");
+            }
+            IdentityRoute::Arrayed => {
+                this.indent(indent);
+                this.text.append(f"const w{check}: [{types}; 2] = [{held}, {held}];\n");
+            }
+            IdentityRoute::Pushed => {
+                this.indent(indent);
+                this.text.append(f"mut w{check}: [{types}] = Array::new();\n");
+                this.indent(indent);
+                this.text.append(f"w{check}.push({held});\n");
+            }
+            IdentityRoute::Mapped => {
+                this.indent(indent);
+                this.text.append(f"mut w{check}: HashMap<u64, {types}> = HashMap::new();\n");
+                this.indent(indent);
+                this.text.append(f"w{check}.insert(c{check}, {held});\n");
+            }
+            IdentityRoute::Boxed => {
+                this.indent(indent);
+                this.text.append(f"const w{check}: Box<{types}> = Box::new({held});\n");
+            }
+            IdentityRoute::Wrapped => {
+                this.indent(indent);
+                this.text.append(f"const w{check}: Option<{types}> = Option::Some({held});\n");
+            }
+            _ => { }
+        }
+        this.indent(indent);
+        this.text.append(Str::new("if (("));
+        match (route) {
+            IdentityRoute::ByValue     => { this.text.append(f"{type_name.as_str()}::checksum_of({subject_name.as_str()})"); }
+            IdentityRoute::ByReference => { this.text.append(f"{type_name.as_str()}::checksum_through(&{subject_name.as_str()})"); }
+            IdentityRoute::Captured    => { this.text.append(f"r{check}()"); }
+            IdentityRoute::Inline      => { this.checksum_formula(program, value_type, subject_name.as_str()); }
+            IdentityRoute::Arrayed     => { this.text.append(f"w{check}[{check % 2}].checksum()"); }
+            IdentityRoute::Pushed      => { this.text.append(f"w{check}[0].checksum()"); }
+            IdentityRoute::Mapped      => { this.text.append(f"w{check}.get(&c{check}).unwrap().checksum()"); }
+            IdentityRoute::Boxed       => { this.text.append(f"w{check}.checksum()"); }
+            IdentityRoute::Wrapped     => { this.text.append(f"w{check}.unwrap().checksum()"); }
+            _ => {
+                this.name(program, holder);
+                this.text.append(Str::new(".checksum()"));
+            }
+        }
+        this.text.append(f" != c{check})) ");
+        this.text.append(f"{{ observed = mix(observed, {Observation::identity_marker(check)}); fmt::println(\"");
+        this.text.append(Observation::identity_line_prefix());
+        this.text.append(f"{check}\"); }}\n");
+    }
+}

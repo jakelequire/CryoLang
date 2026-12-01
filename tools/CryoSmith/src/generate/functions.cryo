@@ -4,8 +4,8 @@
 ///! A function draws from its own stream, so the function count shapes
 ///! nothing before `main`.  Its body ends by observing its parameters (and
 ///! a method's receiver) and returning a value of its type; `main` ends by
-///! observing one call of each helper the cost model allows, then prints the
-///! hash.
+///! observing three to six calls of each helper, as many as the cost model
+///! allows, then prints the hash.
 
 namespace cryosmith::generate::functions;
 
@@ -13,11 +13,16 @@ import std::collections::array::{ Array };
 
 import cryosmith::configuration::{ Feature };
 import cryosmith::generate::generator::{ Generator };
+import cryosmith::generate::structs::{ MethodCandidate };
 import cryosmith::guarantees::{ CostBudget };
 import cryosmith::model::{
     ExpressionKind, Function, Genericity, Receiver, StatementKind, ValueType, Variable, VariableRole
 };
 import cryosmith::random::{ RandomStream };
+
+/// The fewest and most calls `main` observes of each helper it may call.
+const FEWEST_CALLS: i64 = 3;
+const MOST_CALLS: i64 = 6;
 
 implement struct Generator {
     /// Generate one function from its own random stream: free function
@@ -38,6 +43,7 @@ implement struct Generator {
         mut takes_owned: boolean = false;
         mut takes_reference: boolean = false;
         mut takes_slice: boolean = false;
+        mut takes_array: boolean = false;
         if (!is_main) {
             const parameter_count: i64 = if (free) { 1 + this.random.below(4) } else { this.random.below(4) };
             while (parameter_types.length() < parameter_count) { parameter_types.push(this.any_type()); }
@@ -46,11 +52,12 @@ implement struct Generator {
             if (free) { takes_owned = this.add_owned_parameter(&parameter_types); }
             if (free) { takes_reference = this.add_reference_parameter(&parameter_types); }
             if (free) { takes_slice = this.add_slice_parameter(&parameter_types); }
+            if (free) { takes_array = this.add_array_parameter(&parameter_types); }
         }
         const reference: ValueType = if (takes_reference) { this.reference_return_type(&parameter_types) } else { ValueType::Void };
         const returns: ValueType = if (reference.is_reference()) { reference } else { this.drawn_return_type(owner, receiver, is_main) };
         this.define_with(number, owner, receiver, &parameter_types, returns, -1);
-        if (!is_main && !takes_function && !takes_object && !takes_owned && !takes_reference && !takes_slice && this.options.features.has(Feature::Overloads)) {
+        if (!is_main && !takes_function && !takes_object && !takes_owned && !takes_reference && !takes_slice && !takes_array && this.options.features.has(Feature::Overloads)) {
             this.define_overloads(this.program.functions.length() - 1);
         }
     }
@@ -116,12 +123,19 @@ implement struct Generator {
             mut helper: i64 = 0;
             while (helper < this.program.functions.length()) {
                 const called: Function = this.program.function_at(helper);
-                this.environment.begin_statement();
-                if (called.is_unowned() && this.callees(called.returns).contains(&helper)) {
+                // Each call gives fresh arguments, so the helper's branches,
+                // loops and matches see several values.
+                const calls: i64 = FEWEST_CALLS + this.random.below(MOST_CALLS - FEWEST_CALLS + 1);
+                mut made: i64 = 0;
+                while (made < calls) {
+                    this.environment.begin_statement();
+                    if (!called.is_unowned() || !this.callees(called.returns).contains(&helper)) { break; }
                     this.observe_value(this.call(helper, 2), &statements);
+                    made = made + 1;
                 }
                 helper = helper + 1;
             }
+            this.observe_method_calls(&statements);
             this.observe_generic_calls(&statements);
             statements.push(this.program.statement(StatementKind::Finish));
         } else {
@@ -144,6 +158,68 @@ implement struct Generator {
             parameter_count: parameter_count, returns: this.returns, body: body, cost: this.budget.spent(),
             genericity: this.genericity, callable: ValueType::Void, implements: implements,
         });
+    }
+
+    /// `main`'s calls of the methods that take a receiver, after the
+    /// helpers': a writable local of each type a method is called on that
+    /// no variable in scope can receive, then three to six calls of each
+    /// method on each type it is called on, as many as the cost model
+    /// allows.  A call that returns a value is observed; one that returns
+    /// nothing is a statement, and the method's body observes its receiver.
+    private observe_method_calls(mut &this, statements: mut &Array<i64>) -> void {
+        this.declare_receivers(statements);
+        for (writes in [false, true]) {
+            for (chosen in this.receivable_methods(writes, true).iter()) {
+                const calls: i64 = FEWEST_CALLS + this.random.below(MOST_CALLS - FEWEST_CALLS + 1);
+                mut made: i64 = 0;
+                while (made < calls) {
+                    this.environment.begin_statement();
+                    if (!this.still_receivable(chosen, writes)) { break; }
+                    const call: i64 = this.method_call(chosen, 2);
+                    if (chosen.returns.same(ValueType::Void)) {
+                        statements.push(this.program.statement(StatementKind::Evaluate(call)));
+                    } else {
+                        this.observe_value(call, statements);
+                    }
+                    made = made + 1;
+                }
+            }
+        }
+    }
+
+    /// A writable local for each struct and enum type some method is
+    /// called on, written to receive it, that no variable in scope can
+    /// receive.  A generic struct at its own parameter is the type of
+    /// `this` in its methods and of no value, so it is never declared.
+    private declare_receivers(mut &this, statements: mut &Array<i64>) -> void {
+        mut declared: Array<ValueType> = Array::<ValueType>::new();
+        for (writes in [false, true]) {
+            for (chosen in this.receivable_methods(writes, false).iter()) {
+                const receiver_type: ValueType = chosen.receiver;
+                if (receiver_type.is_record() && this.program.structure_at(receiver_type.structure()).is_own_instance()) { continue; }
+                mut known: boolean = false;
+                for (earlier in declared.iter()) { if (earlier.same(receiver_type)) { known = true; } }
+                if (known || this.environment.receiver_roots(&this.program, receiver_type, true).length() > 0) { continue; }
+                declared.push(receiver_type);
+                this.environment.begin_statement();
+                const value: i64 = if (receiver_type.is_record()) {
+                    this.record_expression(receiver_type, this.depth())
+                } else {
+                    this.enumeration_expression(receiver_type, this.depth())
+                };
+                const variable: i64 = this.environment.declare_local(&this.program, receiver_type, true);
+                statements.push(this.program.statement(StatementKind::Declare(variable, value)));
+            }
+        }
+    }
+
+    /// Whether `chosen`'s method may still be called on its receiver type
+    /// here: the cost model still affords it and a receiver is in scope.
+    private still_receivable(&this, chosen: MethodCandidate, writes: boolean) -> boolean {
+        for (candidate in this.receivable_methods(writes, true).iter()) {
+            if (candidate.method == chosen.method && candidate.receiver.same(chosen.receiver)) { return true; }
+        }
+        return false;
     }
 
     /// A value for the function to return: a reference it returns borrows
@@ -179,6 +255,7 @@ implement struct Generator {
     internal instantiated_arguments(mut &this, called: Function, type_argument: ValueType, inferred: boolean, depth: i64) -> i64 {
         this.budget.charge(called.cost);
         const overloaded: boolean = this.program.overload_set(&called).length() > 1;
+        const enclosing_live: boolean = this.owned_argument_live;
         mut arguments: Array<i64> = Array::<i64>::new();
         mut index: i64 = 0;
         while (index < called.parameter_count) {
@@ -200,8 +277,12 @@ implement struct Generator {
             } else {
                 arguments.push(this.typed_place(wanted, if (depth < 0) { 0 } else { depth }));
             }
+            // An argument that moves leaves a temporary live while the
+            // rest are made (`closure_kept_off`).
+            if (wanted.moves()) { this.owned_argument_live = true; }
             index = index + 1;
         }
+        this.owned_argument_live = enclosing_live;
         const first: i64 = this.program.lists.length();
         for (argument in arguments.iter()) { this.program.lists.push(argument); }
         return first;
@@ -217,7 +298,7 @@ implement struct Generator {
             const candidate: Function = this.program.function_at(index);
             if (candidate.receiver.is_called_by_name() && !candidate.genericity.is_generic()
                     && candidate.returns.same(wanted) && this.budget.affordable(candidate.cost) && this.may_call(&candidate)
-                    && this.passes_objects(&candidate) && this.passes_references(&candidate)
+                    && !this.closure_kept_off(&candidate) && this.passes_objects(&candidate) && this.passes_references(&candidate)
                     && this.passes_slices(candidate.first_parameter, candidate.parameter_count)) {
                 found.push(index);
             }

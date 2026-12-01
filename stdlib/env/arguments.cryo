@@ -54,6 +54,7 @@ private type enum ArgumentShape with [Eq] {
     Option;
     Positional;
     OptionalPositional;
+    RepeatedPositional;
 }
 
 /// One declared argument: its name (an option's long name, without the
@@ -107,7 +108,8 @@ public type struct ParsedArguments {
         return Option::Some(found.values[found.values.length() - 1].as_str());
     }
 
-    /// Every value of the option `name`, in the order they were given.
+    /// Every value of the option or repeated positional argument `name`, in
+    /// the order they were given.
     ![caller_location]
     public values(&this, name: Str) -> &Slice<String> {
         return &this.find(name).values;
@@ -120,7 +122,7 @@ public type struct ParsedArguments {
                 return &this.arguments[i];
             }
         }
-        core::panic("ParsedArguments: no argument by that name was declared", intrinsics::location());
+        panic("ParsedArguments: no argument by that name was declared", intrinsics::location());
     }
 }
 
@@ -206,6 +208,13 @@ public type struct ArgumentParser {
         return this.declare(ArgumentShape::OptionalPositional, name, Option::None, Str::new(""), help);
     }
 
+    /// Any number of positional arguments, none included: every one left
+    /// after the required and the optional ones, read with `values`. Only
+    /// the first one declared receives any.
+    public repeated_positional(mut &this, name: Str, help: Str) -> mut &ArgumentParser {
+        return this.declare(ArgumentShape::RepeatedPositional, name, Option::None, Str::new(""), help);
+    }
+
     /// Read `arguments` - the command line after the program's own name -
     /// against the declarations. The first argument that does not fit them
     /// is the error.
@@ -225,7 +234,7 @@ public type struct ArgumentParser {
         while (index < arguments.length()) {
             const argument: Str = arguments[index].as_str();
             index += 1;
-            if (options_ended || argument.length() < 2 || !argument.starts_with(&Str::new("-"))) {
+            if (options_ended || argument.length() < 2 || !argument.starts_with("-")) {
                 positionals.push(String::from_str(argument));
                 continue;
             }
@@ -233,7 +242,7 @@ public type struct ArgumentParser {
                 options_ended = true;
                 continue;
             }
-            if (argument.starts_with(&Str::new("--"))) {
+            if (argument.starts_with("--")) {
                 const written: Str = argument.byte_substring(2, argument.length());
                 mut long: Str = written;
                 mut attached: Option<Str> = Option::None;
@@ -316,6 +325,15 @@ public type struct ArgumentParser {
             parsed.arguments[i].add_value(positionals[next].as_str());
             next += 1;
         }
+        for (mut i: i64 = 0; i < this.specifications.length(); i++) {
+            if (this.specifications[i].shape != ArgumentShape::RepeatedPositional) {
+                continue;
+            }
+            while (next < positionals.length()) {
+                parsed.arguments[i].add_value(positionals[next].as_str());
+                next += 1;
+            }
+        }
         if (next < positionals.length()) {
             return Result::Err(ArgumentError::new(ArgumentErrorKind::UnexpectedPositional, positionals[next].as_str()));
         }
@@ -327,8 +345,8 @@ public type struct ArgumentParser {
     /// were declared.
     public help_text(&this) -> String {
         mut text: String = String::new();
-        text.push(Str::new("usage: "));
-        text.push(this.program.as_str());
+        text.append(Str::new("usage: "));
+        text.append(this.program.as_str());
         mut has_options: boolean = false;
         for (mut i: i64 = 0; i < this.specifications.length(); i++) {
             const shape: ArgumentShape = this.specifications[i].shape;
@@ -337,16 +355,16 @@ public type struct ArgumentParser {
             }
         }
         if (has_options) {
-            text.push(Str::new(" [options]"));
+            text.append(Str::new(" [options]"));
         }
         for (mut i: i64 = 0; i < this.specifications.length(); i++) {
             const specification: &ArgumentSpecification = &this.specifications[i];
-            if (specification.shape == ArgumentShape::Positional || specification.shape == ArgumentShape::OptionalPositional) {
-                text.push(Str::new(" "));
-                text.push(this.label(i).as_str());
+            if (specification.shape != ArgumentShape::Flag && specification.shape != ArgumentShape::Option) {
+                text.append(Str::new(" "));
+                text.append(this.label(i).as_str());
             }
         }
-        text.push(Str::new("\n"));
+        text.append(Str::new("\n"));
         mut width: i64 = 0;
         for (mut i: i64 = 0; i < this.specifications.length(); i++) {
             const length: i64 = this.label(i).length();
@@ -357,16 +375,16 @@ public type struct ArgumentParser {
         mut heading_written: boolean = false;
         for (mut i: i64 = 0; i < this.specifications.length(); i++) {
             const shape: ArgumentShape = this.specifications[i].shape;
-            if (shape == ArgumentShape::Positional || shape == ArgumentShape::OptionalPositional) {
+            if (shape != ArgumentShape::Flag && shape != ArgumentShape::Option) {
                 if (!heading_written) {
-                    text.push(Str::new("\narguments:\n"));
+                    text.append(Str::new("\narguments:\n"));
                     heading_written = true;
                 }
                 this.write_help_line(&text, i, width);
             }
         }
         if (has_options) {
-            text.push(Str::new("\noptions:\n"));
+            text.append(Str::new("\noptions:\n"));
             for (mut i: i64 = 0; i < this.specifications.length(); i++) {
                 const shape: ArgumentShape = this.specifications[i].shape;
                 if (shape == ArgumentShape::Flag || shape == ArgumentShape::Option) {
@@ -415,49 +433,55 @@ public type struct ArgumentParser {
         return Option::None;
     }
 
-    /// How a declaration is shown: `<file>`, `[<file>]`, `-v, --verbose`
+    /// How a declaration is shown: `<file>`, `[<file>]`, `[<file>...]`, `-v, --verbose`
     /// or `-j, --jobs <count>`.
     private label(&this, index: i64) -> String {
         const specification: &ArgumentSpecification = &this.specifications[index];
         mut label: String = String::new();
         if (specification.shape == ArgumentShape::Positional) {
-            label.push(Str::new("<"));
-            label.push(specification.name.as_str());
-            label.push(Str::new(">"));
+            label.append(Str::new("<"));
+            label.append(specification.name.as_str());
+            label.append(Str::new(">"));
             return label;
         }
         if (specification.shape == ArgumentShape::OptionalPositional) {
-            label.push(Str::new("[<"));
-            label.push(specification.name.as_str());
-            label.push(Str::new(">]"));
+            label.append(Str::new("[<"));
+            label.append(specification.name.as_str());
+            label.append(Str::new(">]"));
+            return label;
+        }
+        if (specification.shape == ArgumentShape::RepeatedPositional) {
+            label.append(Str::new("[<"));
+            label.append(specification.name.as_str());
+            label.append(Str::new(">...]"));
             return label;
         }
         match (specification.short) {
             Option::Some(short) => {
-                label.push(Str::new("-"));
-                label.push_char(short);
-                label.push(Str::new(", "));
+                label.append(Str::new("-"));
+                label.push(short);
+                label.append(Str::new(", "));
             }
-            Option::None => { label.push(Str::new("    ")); }
+            Option::None => { label.append(Str::new("    ")); }
         }
-        label.push(Str::new("--"));
-        label.push(specification.name.as_str());
+        label.append(Str::new("--"));
+        label.append(specification.name.as_str());
         if (specification.shape == ArgumentShape::Option) {
-            label.push(Str::new(" <"));
-            label.push(specification.value_name.as_str());
-            label.push(Str::new(">"));
+            label.append(Str::new(" <"));
+            label.append(specification.value_name.as_str());
+            label.append(Str::new(">"));
         }
         return label;
     }
 
     private write_help_line(&this, text: mut &String, index: i64, width: i64) -> void {
         const label: String = this.label(index);
-        text.push(Str::new("  "));
-        text.push(label.as_str());
+        text.append(Str::new("  "));
+        text.append(label.as_str());
         for (mut pad: i64 = label.length(); pad < width + 2; pad++) {
-            text.push(Str::new(" "));
+            text.append(Str::new(" "));
         }
-        text.push(this.specifications[index].help.as_str());
-        text.push(Str::new("\n"));
+        text.append(this.specifications[index].help.as_str());
+        text.append(Str::new("\n"));
     }
 }

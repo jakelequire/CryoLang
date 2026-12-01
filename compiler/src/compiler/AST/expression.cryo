@@ -16,7 +16,9 @@ import compiler::types::{ TypeKind };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::type_base::{ Type };
 import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::res::{ DefId, FamilyOwner, Res, ResBase, ResSlot };
+import std::fmt;
 import compiler::decl_index::{ DeclarationIndex, OverloadId };
 import compiler::intrinsic_kind::{ IntrinsicKind };
 import compiler::resolver::symbol_id::{ SymbolID };
@@ -24,7 +26,7 @@ import compiler::ast::declaration::{ DeclarationNode, GenericParamDecl, ImplBloc
 import compiler::ast::pattern::{ MatchArmNode, StaticMatchArmNode };
 import compiler::ast::statement::{ Stmt };
 import compiler::ast::walk::{ Walk };
-import compiler::codegen::ast_arena::{ cryo_ast_arena_alloc };
+import compiler::ast::node_arena::{ cryo_ast_arena_alloc };
 
 /// What a call's callee is pinned to once sema or the monomorphizer has
 /// decided it, and by WHICH kind of answer - the two are different keys
@@ -407,6 +409,7 @@ type struct ExpressionNode {
             desugared_call:   null,
             desugar_by_bound: false,
             borrowed_as_pointer: false,
+            unwind_cleanup:   [],
         }), span);
     }
 
@@ -547,7 +550,7 @@ type struct ExpressionNode {
     }
 
     /// The conversion to a trait object `e` is, or null.
-    static object_conversion_of(e: ExpressionNode*) -> ObjectConversionExpr* {
+    static object_conversion_of(e: ExpressionNode*) -> mut ObjectConversionExpr* {
         if (e == null) { return null; }
         return match (e.kind) {
             ExprKind::ObjectConversion(c) => { c }
@@ -733,6 +736,40 @@ type struct ExpressionNode {
             ExprKind::ScopeResolution(s) => { s }
             _                            => { null }
         };
+    }
+
+    /// The source spelling of an expression the constant folder reads -
+    /// a literal, a name, a path, a cast, a prefix or a binary operator -
+    /// for a diagnostic that proposes a rewrite.  A binary operand is
+    /// parenthesized; a shape this does not spell reads as `..`.
+    static spell(e: ExpressionNode*, intern: InternTable*) -> string {
+        if (e == null) { return ".."; }
+        return match (e.kind) {
+            ExprKind::Literal(l)         => { l.value + l.suffix }
+            ExprKind::Identifier(i)      => { intern.resolve(i.name) }
+            ExprKind::ScopeResolution(s) => {
+                fmt::format("%s::%s", intern.resolve(s.scope_name), intern.resolve(s.member_name)).into_raw()
+            }
+            ExprKind::Cast(c) => {
+                fmt::format("(%s as %s)", ExpressionNode::spell_operand(c.expression, intern),
+                    TypeAnnotation::spell(c.target_annotation, intern)).into_raw()
+            }
+            ExprKind::Unary(u) => {
+                fmt::format("%s%s", u.op.kind.to_string(), ExpressionNode::spell_operand(u.operand, intern)).into_raw()
+            }
+            ExprKind::Binary(b) => {
+                fmt::format("%s %s %s", ExpressionNode::spell_operand(b.left, intern), b.op.kind.to_string(),
+                    ExpressionNode::spell_operand(b.right, intern)).into_raw()
+            }
+            _ => { ".." }
+        };
+    }
+
+    /// `spell`, parenthesized where `e` is a binary operator, so it reads
+    /// as one operand of another.
+    static spell_operand(e: ExpressionNode*, intern: InternTable*) -> string {
+        if (ExpressionNode::binary_of(e) == null) { return ExpressionNode::spell(e, intern); }
+        return fmt::format("(%s)", ExpressionNode::spell(e, intern)).into_raw();
     }
 
     /// The `?` expression `e` is, or null.
@@ -931,6 +968,12 @@ type struct BinaryExpr {
     /// set, codegen delegates to this expression instead of emitting a raw
     /// arithmetic / comparison instruction; for compound assignment the
     /// call's result is stored back into the left place.
+    ///
+    /// The desugar holds `left` and `right` themselves, not copies, so a
+    /// walk that reaches the desugar reaches the operands through it, and
+    /// walks the node through the desugar alone: walking the operands beside
+    /// it reaches every level of a nest of desugared nodes twice.  A copy of
+    /// the node keeps that sharing (`ASTCloner`).
     desugared_call: mut ExpressionNode*;
     /// The desugar was built in a generic body, on a left operand that is a
     /// type parameter whose bound gives it the operator's trait, or a
@@ -1000,7 +1043,8 @@ type struct UnaryExpr {
     /// user type or a `Neg`-bounded generic param, rewritten to `x.neg()`), or
     /// null for the ordinary numeric-negation / deref / addr-of / inc-dec path.
     /// Same discipline as `BinaryExpr.desugared_call`: type-directed, built
-    /// in sema after `check_unary_op` rejects, and delegated to by codegen.
+    /// in sema after `check_unary_op` rejects, and delegated to by codegen,
+    /// and holding `operand` itself.
     desugared_call: mut ExpressionNode*;
     /// The desugar was built in a generic body, on an operand that is a type
     /// parameter whose bound gives it the operator's trait.  Which operator a
@@ -1014,6 +1058,10 @@ type struct UnaryExpr {
     /// holds nothing yet, so the move check lets it name a local that is not
     /// initialised; a reference may not.
     borrowed_as_pointer: boolean;
+    /// `--panic=unwind` with overflow checks: the frame's local destructors
+    /// a checked `-`, `++` or `--` runs before its panic unwinds.  See
+    /// `CallExpr.unwind_cleanup`.
+    unwind_cleanup: [Stmt*];
 
     static walk_children<V>(n: UnaryExpr*, v: mut &V) -> void where V: Walk {
         v.walk_expr(n.operand);
@@ -1168,7 +1216,7 @@ type struct CallExpr {
 
     /// The receiver `template_method` was selected on, as sema typed it
     /// where the call is written: the unminted instantiation
-    /// (`String<A>` for `this.inner.push(s)` inside `PathBuf<A>`) or the
+    /// (`String<A>` for `this.inner.append(s)` inside `PathBuf<A>`) or the
     /// minted type, with references and pointers unwrapped.  A clone
     /// carries it and the substitution the clone is made under is applied
     /// to it, so in each copy of the body it is that copy's receiver, and
@@ -1181,9 +1229,9 @@ type struct CallExpr {
     template_recv: TypeRef;
 
     /// On a path call a bound directs to a generic trait's declared method
-    /// (`T::try_from(v)` under `where T: TryFrom<&JsonValue>`): that
+    /// (`T::try_from(v)` under `where T: TryFrom<&Value>`): that
     /// method's parameter types with the bound's arguments substituted in
-    /// (`[&JsonValue]`).  A type implementing the trait several times
+    /// (`[&Value]`).  A type implementing the trait several times
     /// (`u64` implements `TryFrom<i64>` too) is answered by the
     /// implementation whose method takes exactly these, which is the one the
     /// bound names.  A clone carries them under the copy's substitution.
@@ -1270,7 +1318,11 @@ type struct CallExpr {
     ///     by-value argument standing in a `&T` slot.  A `T*` parameter needs no
     ///     such fixup (the argument is already an address), which is why it must
     ///     not be used to answer the ownership question - doing so classified
-    ///     every pointer-parameter argument as a by-value transfer.
+    ///     every pointer-parameter argument as a by-value transfer.  An
+    ///     argument that is itself a reference or pointer is passed as it is,
+    ///     unless it is the `T` of the slot: a `&i64` handed to a `&&i64`
+    ///     parameter (a generic `&T` with `T` a reference) is borrowed like
+    ///     any other value, or the callee reads the `i64` as an address.
     ///
     /// Arguments past the declared parameters (a variadic tail) are left
     /// unclassified, which the move passes read as a transfer.
@@ -1297,7 +1349,8 @@ type struct CallExpr {
             }
             if (pt.kind == TypeKind::Reference) {
                 const at: Type* = arena.lookup(arg.resolved_type);
-                if (at == null || (at.kind != TypeKind::Reference && at.kind != TypeKind::Pointer)) {
+                if (at == null || (at.kind != TypeKind::Reference && at.kind != TypeKind::Pointer)
+                        || arg.resolved_type.equals(pt.as_reference().referent)) {
                     arg.autoref = true;
                 }
             }
@@ -1730,7 +1783,9 @@ type struct ArrayAccessExpr {
     /// type-directed, built after `check_index_access` rejects a user/bounded
     /// base.  Because `*ptr` is itself a place, the one desugar serves reads,
     /// writes, and compound assignment: codegen delegates to it and lets the
-    /// enclosing rvalue/lvalue caller decide load-vs-address.
+    /// enclosing rvalue/lvalue caller decide load-vs-address.  It holds
+    /// `array` and `index` themselves, as `BinaryExpr.desugared_call` holds
+    /// its operands.
     desugared_call: mut ExpressionNode*;
 
     /// `--panic=unwind` cleanup schedule for the synthesized array bounds check

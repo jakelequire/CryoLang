@@ -23,9 +23,9 @@ upward, and no two files of one layer import each other in a cycle.
 |---|---|---|
 | `core/` | child processes, the scheduler, the heavy-run lock, run logs, the command-line parser, host facts, git, WSL, directory listings, text helpers, the unit-suite judge | the stdlib |
 | `corpus/` | the test corpus as read from disk and from a runner's output: the roster golden, `![target]` gates, discovery and merging (`roster`); a census run's reading and what the golden pins on this host (`census`) | core |
-| `baseline/` | verify's baseline: what git lists, each program's record key, the baseline compiler's key, the clone it is built in, the bounded cache of homes | core |
-| `verify/` | verify's decisions: the declaration files, object populations and owners, the runtime archives' members, a program's baseline record, the judges, the object comparison | core, corpus |
-| `verify/run/` | a verify run itself: the children it starts, the baseline compiler, the baseline's per-program records, the declared projects' builds, the run from start to report | core, corpus, baseline, verify's decisions |
+| `baseline/` | verify's baseline: what git lists, a compiler's identity and the host's toolchain, each program's record key, the baseline compiler's key, the clone it is built in, the bounded cache of homes | core |
+| `verify/` | verify's decisions: the declaration files, object populations and owners, the runtime archives' members, a program's record and the sealed store both sides keep records in, the judges, the object comparison | core, corpus |
+| `verify/run/` | a verify run itself: the children it starts, the baseline compiler, the per-program records of the baseline and of the tree's census, the declared projects' builds, the tree's gates replayed from a passing run with the same inputs, the run from start to report | core, corpus, baseline, verify's decisions |
 | `selfhost/` | selfhost's decisions: each arm's stages and directories, the per-module tree comparison, the stage archives, the digest of the mirrored sources, the arms' verdict, the fixed point and archives judged | core |
 | `selfhost/run/` | a selfhost run itself: one arm's stages, comparisons and report; the Linux arm inside WSL from a Windows host | core, selfhost's decisions |
 | `incremental/` | the incremental-build matrix's decisions: the source edits and the text they make, a build's program and objects as digests, an incremental build judged against a clean one | core |
@@ -33,7 +33,7 @@ upward, and no two files of one layer import each other in a cycle.
 | `freestanding/` | the runtime's freestanding check: its programs and project files, and what each must exit with and print | core |
 | `freestanding/run/` | the freestanding run itself: the runtime built per arm, each program built, linked by hand and run, natively and under wine | core, the freestanding decisions |
 | `release/` | a release archive's smoke: its hello-world and its judge | the stdlib |
-| `smith/` | CryoSmith's programs as checked: the hash line each must print, the two builds' agreement, a failed build quoted, the configurations a program is built and run under, what each made of it and the program's verdict and signature, the pinned corpus verify checks, the known-compiler-bug list (CryoSmith generates; checking a corpus is cryogate's) | core |
+| `smith/` | CryoSmith's programs as checked: the hash line each must print, the two builds' agreement, a failed build quoted, the configurations a program is built and run under, what each made of it and the program's verdict and signature, the pinned corpus verify checks, the known-compiler-bug list, the coverage line a probed program writes and a run's totals (CryoSmith generates; checking a corpus is cryogate's) | core |
 | `smith/run/` | the programs built and run under each configuration, as corpus-check and smith-diff both do it | core, smith's decisions |
 | `negative/` | the compile-fail suite's `//~` annotations: the diagnostics a run anchors in a file, the lines that pin them, and the two-way check | core |
 | `abi/` | the runtime's ABI: the lang-item registry's rows and what each configuration must define, the symbols an archive's members define, the `__cryo_` names the sources spell | core |
@@ -52,8 +52,8 @@ compiler; `verify/run/` is where verify's children are started, so
 the same way: stages, trees, archives, digest, mirror, arms, judges, then
 its `run/` (arm, wsl); `incremental/` too: edits, snapshots, then its
 `run/` (matrix); `lsp/`: reading, wire, fixture, judges, build, then its
-`run/` (server, smoke); and `smith/`: corpus, difference, pinned, selftest,
-then its `run/` (programs).
+`run/` (server, smoke); and `smith/`: corpus, difference, pinned, known,
+reduction, selftest, crash, farm, coverage, then its `run/` (programs).
 
 The test files under `tests/` import whichever layer they test.
 
@@ -92,6 +92,13 @@ The test files under `tests/` import whichever layer they test.
    `main.cryo`.
 4. A gate that runs a heavy job takes the heavy-run lock itself
    (`core::lock`); a caller never writes the lock for it.
-5. Wire the Makefile target to `$(CRYOGATE_COMMAND) <name> ...`, and
+5. A child's log is written by cryogate alone, from a pipe, every write
+   checked: a refused write fails the job as `OutputLost` rather than
+   leave the log short.  Read a log only from the job's `Completion`, and
+   expect the job to end once its child has ended and the child's pipes
+   have, or `Running::DRAIN_MILLISECONDS` after the child ended, whichever
+   comes first: a process the child leaves running with the pipe is
+   reported, not waited for.
+6. Wire the Makefile target to `$(CRYOGATE_COMMAND) <name> ...`, and
    delete the script it replaces in the same commit, once the port's
    side-by-side proof (PLAN.md section 9) is done.

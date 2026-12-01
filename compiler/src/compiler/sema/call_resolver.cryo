@@ -98,7 +98,7 @@ import compiler::resolver::lang_item::{ LangItem };
 import compiler::types::inference::{ InferCtx };
 import compiler::types::ownership::{ OwnershipQuery };
 import compiler::types::resolver::{ ResolutionContext };
-import utils::log::{ Log, LogArea, LogLevel };
+import compiler::utils::log::{ Log, LogArea, LogLevel };
 import compiler::module_graph::{ ModuleInfo };
 import compiler::types::substitution::{ TypeSubstitution };
 import compiler::types::trait_checker::{ TraitChecker };
@@ -109,6 +109,7 @@ import compiler::types::user_defined::{
 };
 import std::core::slice::{ Slice };
 import std::collections::str::{ Str };
+import std::collections::string::{ String };
 
 // Format-argument categories for the `printf`/`eprintf` directive checker.
 // A `%` conversion expects one of these; each variadic argument's resolved
@@ -1072,11 +1073,67 @@ type struct CallResolver {
     }
 
     /// The call's type, once resolved; a call that names a `Drop`
-    /// implementation's `drop` is refused once it is known to (E0453).
+    /// implementation's `drop` is refused once it is known to (E0453), and
+    /// a variadic argument its callee cannot read back (E0306).
     resolve_call(mut &this, visitor: mut SemaVisitor*, call_e: ExpressionNode*, call: mut CallExpr*) -> TypeRef {
         const answer: TypeRef = this.resolve_call_as_written(visitor, call_e, call);
         this.refuse_destructor_call(call_e, call);
+        this.refuse_unreadable_variadic_arguments(call);
         return answer;
+    }
+
+    /// The function a call is bound to: the definition its callee names, or
+    /// the method it was selected or pinned to.  Null for a call of a
+    /// computed value, which names no declaration.
+    called_function(&this, call: CallExpr*) -> FunctionDecl* {
+        if (call.callee == null) { return null; }
+        const def: DefId = this.family_callee(call.callee);
+        if (def.is_valid()) {
+            const named_def: DeclarationNode* = this.ctx.decl_index.declaration_of(def);
+            return if (named_def != null) { DeclarationNode::fn_of(named_def) } else { null };
+        }
+        if (ExpressionNode::member_access_of(call.callee) == null) { return null; }
+        const named: DeclarationNode* = call.method_named(this.ctx.decl_index);
+        if (named == null) { return null; }
+        const method: MethodDecl* = DeclarationNode::method_of(named);
+        return if (method != null) { DeclarationNode::fn_of(method.func) } else { DeclarationNode::fn_of(named) };
+    }
+
+    /// Refuse each argument a variadic call passes past its callee's
+    /// declared parameters whose type is neither a `VariadicArgument` nor a
+    /// pointer.  The tail is passed by the C convention, which records no
+    /// types: the callee reads each argument back as a `VariadicArgument`
+    /// type or a pointer, so any other value - an aggregate such as `Str`, or
+    /// a scalar narrower than `i32` or `f64` - is read as different bytes
+    /// than were passed, and prints or computes something else.
+    refuse_unreadable_variadic_arguments(mut &this, call: CallExpr*) -> void {
+        const readable: DefId = this.ctx.get_generic_registry().wellknown(LangItem::VariadicArgument);
+        if (!readable.is_valid()) { return; }
+        const callee: FunctionDecl* = this.called_function(call);
+        if (callee == null || !callee.is_variadic) { return; }
+        for (mut i: i64 = callee.fixed_param_count() as i64; i < call.arguments.length(); i++) {
+            const arg: ExpressionNode* = call.arguments[i];
+            if (arg == null) { continue; }
+            const t: Type* = this.arena.lookup(arg.resolved_type);
+            if (t == null || t.kind == TypeKind::Error || t.kind == TypeKind::Pointer) { continue; }
+            const has: boolean = if (t.kind == TypeKind::GenericParam) {
+                this.binding.param_bounded_by(t.as_generic_param(), readable)
+            } else {
+                this.trait_checker().type_implements_trait(arg.resolved_type, readable, 0)
+            };
+            if (has) { continue; }
+            const shown: string = this.types.type_display_name(arg.resolved_type);
+            const trait_shown: string = this.intern.shown(this.ctx.defs.leaf_of(readable));
+            mut d: Diagnostic = Diagnostic::error(
+                ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
+                fmt::format("the trait bound `%s: %s` is not satisfied", shown, trait_shown));
+            d = d.at_with_label(arg.span, "passed as a variadic argument here");
+            d = d.with_note(fmt::format("a variadic argument is passed with no type, and is read back as a `%s` type or a pointer",
+                trait_shown));
+            d = d.help(fmt::format("convert the value to a type that implements `%s`, or format it with an f-string",
+                trait_shown));
+            this.ctx.emit_diagnostic(d);
+        }
     }
 
     resolve_call_as_written(mut &this, visitor: mut SemaVisitor*, call_e: ExpressionNode*, call: mut CallExpr*) -> TypeRef {
@@ -3241,6 +3298,8 @@ type struct CallResolver {
     /// callee would read a garbage length.  This pass closes that gap; it is a
     /// no-op for arguments that already match or only need a builtin coercion, so
     /// callers may invoke it unconditionally after choosing the overload.
+    /// An argument that bound by being read through `Deref` is read so here
+    /// too (`SemaVisitor::convert_through_deref`).
     apply_overload_converter_args(mut &this, visitor: mut SemaVisitor*, call: mut CallExpr*,
                                   param_types: &Slice<TypeRef>) -> void {
         const n: i64 = param_types.length() as i64;
@@ -3254,6 +3313,14 @@ type struct CallResolver {
             if (arg_ty.equals(param_ty)) { continue; }
             if (this.checker.can_implicit_convert(arg_ty, param_ty)) { continue; }
             if (this.literals.int_literal_fits_target(arg, param_ty)) { continue; }
+            if (this.binding.reads_through_deref(param_ty, arg_ty)) {
+                match (visitor.convert_through_deref(arg, arg_ty, param_ty)) {
+                    TraitConversionOutcome::Converted(c) => { call.arguments[i] = c; }
+                    TraitConversionOutcome::Refused      => { }
+                    TraitConversionOutcome::Mismatch     => { }
+                }
+                continue;
+            }
             if (!this.has_implicit_converter(arg_ty, param_ty)) { continue; }
             this.try_apply_implicit_conversion(visitor, &call.arguments, i, arg, arg_ty, param_ty);
         }
@@ -3321,9 +3388,10 @@ type struct CallResolver {
             // and nothing else: whatever an instantiation binds it to, it is
             // not the concrete type a parameter declares (`x: T` passed for
             // an `f64`).  A value passed for a pointer to its own type, or a
-            // pointer for its pointee, is judged whatever the type is: no
-            // instance gives the value an address or reads the pointer out.
-            if (!this.types.value_for_pointer(arg_ty, param_ty) && !this.types.pointer_for_value(arg_ty, param_ty)) {
+            // pointer or reference for its target, is judged whatever the type
+            // is: no instance gives the value an address or reads the
+            // indirection out.
+            if (!this.types.value_for_pointer(arg_ty, param_ty) && !this.types.indirection_for_target(arg_ty, param_ty)) {
                 if (!this.arg_side_judgeable(arg_ty))   { continue; }
                 if (!this.arg_side_judgeable(param_ty)) { continue; }
             }
@@ -3364,6 +3432,13 @@ type struct CallResolver {
                     ErrorCode::E0214_ARGUMENT_MISMATCH, arg.span, param_ty, arg_ty,
                     fmt::format("argument %lld would change value for some `%s`, which `%s` cannot hold", i + 1,
                         this.types.type_display_name(arg_ty), this.types.type_display_name(param_ty)).into_raw(),
+                    SourceSpan::none(), arg);
+            } else if (compat == TypeCompatibility::ExplicitCast
+                       && this.diag.kind_or_void(arg_ty) == TypeKind::Int
+                       && this.diag.kind_or_void(param_ty) == TypeKind::Char) {
+                this.diag.emit_type_mismatch_with_value(
+                    ErrorCode::E0214_ARGUMENT_MISMATCH, arg.span, param_ty, arg_ty,
+                    fmt::format("argument %lld doesn't match the parameter's declared type", i + 1).into_raw(),
                     SourceSpan::none(), arg);
             }
         }
@@ -4519,7 +4594,12 @@ type struct CallResolver {
         if (want_trait.is_valid() && tmpl == null && member.resolved_trait_slot >= 0) {
             const items: [DeclarationNode*] = this.trait_item_answers(member, base_ref);
             if (CallResolver::all_plain_methods(&items)) {
-                return this.bind_trait_item(visitor, call, &items, &arg_types);
+                // Recorded for the copies of a generic body as a selection
+                // by name is: a trait implemented at several arguments has
+                // an answer for each, and the copy names the one chosen here.
+                const bound: Selection = this.bind_trait_item(visitor, call, &items, &arg_types);
+                if (bound.chosen != null) { this.pin_minted_method(call, bound, base_ref); }
+                return bound;
             }
         }
         if (want_trait.is_valid() && this.select_in_set(visitor, call, member, base_ref, base_t,
@@ -5395,7 +5475,7 @@ type struct CallResolver {
         const owner_shown: string = this.arena.resolve_display_name_short(owner_inst);
         const subject_shown: string = this.arena.resolve_display_name_short(subject);
         mut view: TypeSubstitution = this.impl_view(block, owner_inst);
-        const bound_shown: string = this.trait_checker().trait_as_required(unmet, &view);
+        const bound_shown: string = this.trait_checker().trait_as_required(unmet, &view, subject);
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
             fmt::format("the trait `%s` is not implemented for `%s`", trait_shown, owner_shown));
         diag = diag.at_with_label(member.member_span, fmt::format("`%s` is delivered by an implementation of `%s` that requires `%s: %s`",
@@ -5459,6 +5539,9 @@ type struct CallResolver {
             if (this.arena.is_this_placeholder(param) || !this.symbolic.symbolic_param_in_scope(param.param_sym)) {
                 return true;
             }
+            // A head for every type with no where-clause gives the trait to
+            // every type, so to every copy of this body as well.
+            if (this.trait_checker().every_type_head_gives(subject, trait_def, args)) { return true; }
             if (args.length() == 0) { return this.binding.param_bounded_by(param, trait_def); }
             // A bound written without arguments leaves them to the
             // parameter's own implementation, which the clause's arguments
@@ -5469,7 +5552,7 @@ type struct CallResolver {
             const refs: [const TraitRef*] = this.binding.bounds_on(subject);
             for (mut i: i64 = 0; i < refs.length(); i++) {
                 mut written: [TypeRef] = [];
-                if (!this.binding.bound_gives(refs[i], trait_def, &written)) { continue; }
+                if (!this.binding.bound_gives(refs[i], trait_def, subject, &written)) { continue; }
                 if (written.length() == 0) { return true; }
                 if (written.length() != args.length()) { continue; }
                 mut same: boolean = true;
@@ -5837,6 +5920,7 @@ type struct CallResolver {
             }
         }
         if (tier >= 3 && this.has_implicit_converter(arg, param)) { return true; }
+        if (tier >= 3 && this.binding.reads_through_deref(param, arg)) { return true; }
         return false;
     }
 
@@ -6071,8 +6155,8 @@ type struct CallResolver {
             member.object = visitor.route_write(member.object);
         }
         if (this.symbolic.symbolic_is_generic_owner_receiver(obj_type)) {
-            // A nested generic-method call on the still-generic owner (`this.try_push(item)`
-            // inside `String<A>::push<T>`) must stash its method bindings now; the
+            // A nested generic-method call on the still-generic owner (`this.try_append(item)`
+            // inside `String<A>::append<T>`) must stash its method bindings now; the
             // substituter concretizes them when the enclosing method specializes, so
             // mono can specialize the nested call (else codegen E0636).
             this.binding.stash_owner_generic_method_bindings(obj_type, member, call, selected.chosen);
@@ -6186,8 +6270,14 @@ type struct CallResolver {
                 return TypeRef::invalid();
             }
             if (abs_ret.is_valid()) {
+                // A call already stamped with the trait's item (an operator's
+                // desugar, a derived body) is answered by the same bound, and
+                // takes the trait's arguments from it as any other call does:
+                // they choose the implementation in each copy.
                 if (dir.named().is_valid() && !member.resolved_trait.is_valid()) {
                     this.stamp_trait_item(member, dir.named());
+                }
+                if (dir.named().is_valid() && member.resolved_trait.equals(dir.named())) {
                     call.bound_trait_args = dir.bound_args();
                 }
                 // The type the bound answered on - the receiver behind its
@@ -6310,10 +6400,13 @@ type struct CallResolver {
                 return TypeRef::invalid();
             }
             // A field of the pointee's that holds a function, called: the
-            // coercion typed the call by the field.
+            // coercion typed the member by the field, and the call is what
+            // the field's signature returns.
             if (member.resolved_member.is_some()) {
                 member_e.set_resolved_type(coerced);
-                return coerced;
+                const signature: TypeRef = this.callable_signature(coerced);
+                if (!signature.is_valid()) { return TypeRef::invalid(); }
+                return this.arena.lookup(signature).as_function().return_type;
             }
             // The pointee's method returns what it returns on the pointee,
             // its owner's parameters bound by the pointee's arguments.
@@ -6346,16 +6439,29 @@ type struct CallResolver {
         const type_display: string = if (recv_t != null) { this.arena.format_display(recv_t) } else { this.intern.resolve(type_sym) };
         const primary_span: SourceSpan = if (member.member_span.has_location()) { member.member_span } else { member_e.span };
 
-        const failed_trait: DeclName = this.trait_checker().diagnose_method_bounds_failure(lookup_ref, member.member);
-        if (failed_trait.is_valid()) {
+        const checker: TraitChecker = this.trait_checker();
+        const refused: mut ImplBlock* = checker.diagnose_method_bounds_failure(lookup_ref, member.member);
+        if (refused != null) {
             // The identity, rendered by its leaf as the tie report does.
-            const trait_str: Str = QualifiedName::leaf_of(this.intern.shown(failed_trait));
+            const trait_str: Str = QualifiedName::leaf_of(this.intern.shown(this.ctx.defs.path_of(refused.trait_def)));
             mut diag: Diagnostic = Diagnostic::error(
                 ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
                 f"the trait `{trait_str}` is not implemented for `{type_display}`");
             diag = diag.at(primary_span);
-            diag = diag.with_note(
-                f"the impl of `{trait_str}` for this type has a where-clause that this specialization does not satisfy");
+            // The note names the bound of the implementation's where-clause
+            // the receiver does not meet, as its own type is spelled.
+            mut bindings: TypeSubstitution = TypeSubstitution::empty();
+            mut unmet_subject: TypeRef = TypeRef::invalid();
+            const unmet: const TraitRef* = checker.unmet_impl_bound(refused, lookup_ref, &bindings, &unmet_subject);
+            if (unmet != null) {
+                const subject_shown: string = this.arena.resolve_display_name_short(unmet_subject);
+                const bound_shown: string = checker.trait_as_required(unmet, &bindings, unmet_subject);
+                diag = diag.with_note(
+                    f"the implementation of `{trait_str}` for this type requires `{subject_shown}: {bound_shown}`, which is not satisfied");
+            } else {
+                diag = diag.with_note(
+                    f"the impl of `{trait_str}` for this type has a where-clause that this specialization does not satisfy");
+            }
             diag = diag.help(
                 f"method `{method_name}` belongs to trait `{trait_str}`; ensure the type arguments satisfy the impl's bounds");
             this.ctx.emit_diagnostic(diag);
@@ -6399,14 +6505,24 @@ type struct CallResolver {
                 instance_head = block.spell_head(this.intern);
             }
         }
-        const owning_trait: DeclName = this.binding.lookup_trait_defining_method(member.member);
+        const owning_trait: DefId = this.binding.lookup_trait_defining_method(member.member);
+        mut unmet_member: TypeRef = TypeRef::invalid();
+        mut unmet_associated: SymbolStr = SymbolStr::empty();
+        mut unmet_owner: DefId = DefId::invalid();
+        const unmet_bound: const TraitRef* = this.binding.projection_default_unmet(
+            obj_type, member.member, &unmet_member, &unmet_associated, &unmet_owner);
         if (instance_head != "") {
             diag = diag.with_note(fmt::format("the method `%s` is declared for `%s` only, and `%s` is not one of those instances",
                 method_name, instance_head, type_display));
+        } else if (unmet_bound != null) {
+            diag = this.explain_unmet_projection_bound(diag, method_name, type_display, unmet_bound,
+                unmet_member, unmet_associated, unmet_owner);
         } else if (owning_trait.is_valid()) {
-            const trait_str: string = this.intern.shown(owning_trait);
+            const trait_str: string = this.intern.shown(this.ctx.defs.path_of(owning_trait));
             diag = diag.with_note(fmt::format("the method `%s` is defined on trait `%s`", method_name, trait_str));
-            diag = diag.help(fmt::format("implement `%s` for `%s`, or change the receiver to a type that already does", trait_str, type_display));
+            diag = diag.help(this.trait_checker().bound_failure_help(lookup_ref, owning_trait, trait_str, type_display,
+                fmt::format("implement `%s` for `%s`, or change the receiver to a type that already does",
+                    trait_str, type_display).into_raw()));
         } else {
             const suggestion: SymbolStr = this.diag.suggest_similar_method(lookup_ref, member.member);
             if (suggestion.is_valid()) {
@@ -6456,6 +6572,50 @@ type struct CallResolver {
             unwrap_depth += 1;
         }
         return lookup_ref;
+    }
+
+    /// `diag`, a call's E0358 for a trait default that a bound on one of the
+    /// trait's associated types keeps off the receiver, with the bound and
+    /// the binding that fails it.  Its help shows the fix where one is
+    /// certain: an item of a type that is no reference needs the trait, and
+    /// so does the referent of a reference that an implementation for
+    /// references gives the trait where its referent has it (`Ord for &T
+    /// where T: Ord`); a reference to a built-in value type with the trait,
+    /// which no such implementation gives it, is compared through `map`,
+    /// which copies the values out.
+    explain_unmet_projection_bound(&this, diag: Diagnostic, method_name: string, type_display: string,
+                                   unmet: const TraitRef*, member: TypeRef, associated: SymbolStr,
+                                   owner: DefId) -> Diagnostic {
+        const owner_name: Str = QualifiedName::leaf_of(this.intern.shown(this.ctx.defs.path_of(owner)));
+        const bound_name: Str = QualifiedName::leaf_of(this.intern.shown(this.ctx.defs.path_of(unmet.definition())));
+        const associated_name: string = this.intern.resolve(associated);
+        const member_t: Type* = this.arena.lookup(member);
+        const member_display: string = if (member_t != null) { this.arena.format_display(member_t) } else { "" };
+        mut explained: Diagnostic = diag.with_note(
+            f"`{method_name}` is a method of `{owner_name}` only where `This::{associated_name}: {bound_name}`, and `{type_display}` binds `{associated_name}` to `{member_display}`, which does not implement `{bound_name}`");
+        if (member_t == null || member_t.kind != TypeKind::Reference) {
+            return explained.help(this.trait_checker().bound_failure_help(member, unmet.definition(),
+                f"{bound_name}".into_raw(), member_display, f"implement `{bound_name}` for `{member_display}`".into_raw()));
+        }
+        const referent: TypeRef = member_t.as_reference().referent;
+        const referent_t: Type* = this.arena.lookup(referent);
+        if (referent_t != null && this.trait_checker().reference_head_follows_referent(unmet.definition(), member)) {
+            const followed_display: string = this.arena.format_display(referent_t);
+            explained = explained.with_note(
+                f"a reference implements `{bound_name}` where the type it refers to does, and `{followed_display}` does not");
+            return explained.help(this.trait_checker().bound_failure_help(member, unmet.definition(),
+                f"{bound_name}".into_raw(), member_display, f"implement `{bound_name}` for `{followed_display}`".into_raw()));
+        }
+        const built_in: boolean = referent_t != null && (referent_t.kind == TypeKind::Int
+            || referent_t.kind == TypeKind::Float || referent_t.kind == TypeKind::Bool
+            || referent_t.kind == TypeKind::Char);
+        if (built_in && this.trait_checker().type_implements_trait(referent, unmet.definition(), 0)) {
+            const referent_display: string = this.arena.format_display(referent_t);
+            return explained.help(
+                f"a reference implements only what an implementation for references gives it, not what `{referent_display}` implements; call `{method_name}` on the values: `.map((value: {member_display}) -> {referent_display} {{ return *value; }}).{method_name}()`");
+        }
+        return explained.help(
+            f"a reference implements only what an implementation for references gives it, whatever it refers to");
     }
 
     /// What a call of the method `selected` chose returns on the receiver
@@ -6526,9 +6686,10 @@ type struct CallResolver {
         const owner_display: string = this.arena.resolve_display_name(owner);
         // A path writes an owner's type arguments after `::`.
         const owner_shown: string = this.arena.resolve_display_name_short(owner);
-        const arguments_at: i64 = owner_shown.find("<");
+        const arguments_at: i64 = Str::new(owner_shown).find("<").unwrap_or(-1);
+        const owner_text: Str = Str::new(owner_shown);
         const owner_path: string = if (arguments_at < 0) { owner_shown } else {
-            owner_shown.substring(0, arguments_at) + "::" + owner_shown.substring(arguments_at, owner_shown.length() - arguments_at)
+            f"{owner_text.byte_substring(0, arguments_at)}::{owner_text.byte_substring(arguments_at, owner_text.length())}".into_raw()
         };
         const path_form: string = fmt::format("%s::%s", owner_path, method_name).into_raw();
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
@@ -6603,6 +6764,10 @@ type struct CallResolver {
             d = d.help(fmt::format(
                 "`%s` owns resources, so it isn't `Copy`, and `%s` is only available when `%s` is",
                 conc_str, method_str, param_str));
+        } else {
+            const help: string = this.trait_checker().bound_failure_help(concrete, tref.definition(),
+                trait_str, conc_str, "");
+            if (help != "") { d = d.help(help); }
         }
         this.ctx.emit_diagnostic(d);
     }
@@ -6633,6 +6798,10 @@ type struct CallResolver {
         if (inst.has_resolved_type()) { return; }
         const tmpl: const TemplateEntry* = this.ctx.generic_registry.template_of_type(inst.generic_base);
         if (tmpl == null || tmpl.param_syms.length() != inst.type_args.length()) { return; }
+        mut owner: TypeSubstitution = TypeSubstitution::empty();
+        for (mut pi: i64 = 0; pi < tmpl.param_syms.length(); pi++) {
+            owner.add(this.arena.create_generic_param(tmpl.param_syms[pi], SymbolStr::empty(), pi as u64), inst.type_args[pi]);
+        }
         for (mut bi: i64 = 0; bi < func.trait_bounds.length(); bi++) {
             const bound: &TraitBound = &func.trait_bounds[bi];
             mut arg: TypeRef = TypeRef::invalid();
@@ -6651,8 +6820,20 @@ type struct CallResolver {
             for (mut ri: i64 = 0; ri < bound.trait_refs.length(); ri++) {
                 const tref: &TraitRef = &bound.trait_refs[ri];
                 if (tref.path.length() == 0) { continue; }
+                // A bound whose arguments name the method's own parameters
+                // (`T: Borrow<Q>` on `contains<Q>`) is judged where the call
+                // binds them, by `check_method_call_bounds`.
+                mut args: [TypeRef] = [];
+                mut names_method_param: boolean = false;
+                for (mut ai: i64 = 0; ai < tref.argument_types.length(); ai++) {
+                    const written: TypeRef = owner.apply(tref.argument_types[ai], this.arena);
+                    if (this.symbolic.names_param_out_of_scope(written)) { names_method_param = true; }
+                    args.push(written);
+                }
+                if (names_method_param) { continue; }
                 const holds: boolean = if (param != null) {
                     this.binding.param_bounded_by(param, tref.definition())
+                        || this.trait_checker().every_type_head_gives(arg, tref.definition(), &args)
                 } else {
                     this.trait_checker().type_implements_trait(arg, tref.definition(), 0)
                 };
@@ -6802,7 +6983,7 @@ type struct CallResolver {
             const owner_ty: TypeRef = this.scope_owner_type(call.callee, scope);
             const bound_ret: TypeRef = this.direct_bound_path(visitor, scope, owner_ty, call);
             if (bound_ret.is_valid()) { return bound_ret; }
-            const method_ret: TypeRef = this.try_resolve_static_method(scope, lookup_sym, owner_ty, call_e, call, claimed);
+            const method_ret: TypeRef = this.try_resolve_static_method(visitor, scope, lookup_sym, owner_ty, call_e, call, claimed);
             if (method_ret.is_valid() || *claimed) { return method_ret; }
             const type_ret: TypeRef = this.try_resolve_type_or_variant(scope, owner_ty, call);
             if (type_ret.is_valid()) { return type_ret; }
@@ -7018,11 +7199,14 @@ type struct CallResolver {
 
     /// Whether a method of `owner`'s takes `arg_types` as the path `scope`
     /// passes them: one it declares itself, and with `delivered` one a
-    /// trait's implementation delivers too.  An instantiation not minted
-    /// yet is asked through its template's methods, read at the
-    /// instantiation's arguments.
+    /// trait's implementation delivers too, by the rule selection binds
+    /// arguments by (`arg_binds_to_param`) at its widest tier, a converter
+    /// or a view read included, since the selection that follows takes the
+    /// method so.  An instantiation not minted yet is asked through its
+    /// template's methods, read at the instantiation's arguments.
     static_member_takes(mut &this, owner: TypeRef, scope: ScopeResolutionExpr*, call: CallExpr*,
                         arg_types: &[TypeRef], delivered: boolean) -> boolean {
+        const widest: i32 = if (this.state.in_implicit_conversion) { 2 } else { 3 };
         mut family: TypeRef = owner;
         const no_params: [TypeRef] = [];
         mut owner_params: &[TypeRef] = &no_params;
@@ -7050,7 +7234,7 @@ type struct CallResolver {
                 const param: TypeRef = if (owner_params.length() > 0) {
                     this.subst_params(owner_params, &owner_args, params[k])
                 } else { params[k] };
-                takes = this.overload_param_matches_arg(param, arg_types[k]);
+                takes = this.arg_binds_to_param(call, k, arg_types[k], param, widest);
             }
             if (takes) { return true; }
         }
@@ -7120,10 +7304,10 @@ type struct CallResolver {
     /// method entries of its own to find.  A call already pinned before it
     /// arrived is judged the same way.  A module-qualified free function
     /// pins no method and keeps its own door.
-    pin_scope_callee_combined(mut &this, call_e: ExpressionNode*, call: mut CallExpr*, scope: mut ScopeResolutionExpr*, scope_sym: SymbolStr,
+    pin_scope_callee_combined(mut &this, visitor: mut SemaVisitor*, call_e: ExpressionNode*, call: mut CallExpr*, scope: mut ScopeResolutionExpr*, scope_sym: SymbolStr,
                               owner: TypeRef, member_sym: SymbolStr) -> void {
         if (call == null) { return; }
-        this.pin_scope_callee(call_e, call, scope, scope_sym, owner, member_sym);
+        this.pin_scope_callee(visitor, call_e, call, scope, scope_sym, owner, member_sym);
         if (this.state.in_symbolic_check || !member_sym.is_valid() || !scope_sym.is_valid()) { return; }
         const entry: OverloadId = call.resolved_callee.decl_entry();
         const method: DeclarationNode* = if (entry.is_valid()) {
@@ -7134,14 +7318,14 @@ type struct CallResolver {
         this.member.enforce_method_visibility(method, call_e.span);
     }
 
-    pin_scope_callee(mut &this, call_e: ExpressionNode*, call: mut CallExpr*, scope: mut ScopeResolutionExpr*, scope_sym: SymbolStr,
+    pin_scope_callee(mut &this, visitor: mut SemaVisitor*, call_e: ExpressionNode*, call: mut CallExpr*, scope: mut ScopeResolutionExpr*, scope_sym: SymbolStr,
                      owner: TypeRef, member_sym: SymbolStr) -> void {
         if (call.resolved_callee.is_some()) { return; }
         if (!scope_sym.is_valid() || !member_sym.is_valid()) { return; }
         // A path through a trait's name selects by its receiver, a trait with
         // parameters as much as one without: a generic trait is a template,
         // and its declared method's return names the trait's parameters.
-        if (scope.impl_trait == null && this.pin_trait_qualified_call(call_e, call, scope, member_sym)) { return; }
+        if (scope.impl_trait == null && this.pin_trait_qualified_call(visitor, call_e, call, scope, member_sym)) { return; }
         if (this.scope_is_generic_template(owner, scope, call)) {
             this.record_template_static(call_e, call, scope, owner);
             return;
@@ -7276,7 +7460,7 @@ type struct CallResolver {
     /// or not an implementation was found: the path names a trait's method
     /// and no other selector applies to it.  A static trait method takes no
     /// receiver and selects nothing here.
-    pin_trait_qualified_call(mut &this, call_e: ExpressionNode*, call: mut CallExpr*, scope: mut ScopeResolutionExpr*,
+    pin_trait_qualified_call(mut &this, visitor: mut SemaVisitor*, call_e: ExpressionNode*, call: mut CallExpr*, scope: mut ScopeResolutionExpr*,
                              member_sym: SymbolStr) -> boolean {
         const qual: TypeRef = this.types.scope_qualifier_type(scope);
         if (!qual.is_valid()) { return false; }
@@ -7308,7 +7492,7 @@ type struct CallResolver {
         if (entries.length() == 0) {
             // No implementation written for the receiver delivers it: the
             // trait's head for every type may.
-            if (this.record_blanket_static_call(call, scope, owner_ty, trait_sym).is_valid()) { return true; }
+            if (this.record_blanket_static_call(visitor, call, scope, owner_ty, trait_sym).is_valid()) { return true; }
             this.report_impl_qualified_miss(scope, owner_sym, owner_ty, trait_sym, member_sym);
             return true;
         }
@@ -8418,10 +8602,10 @@ type struct CallResolver {
     /// method `selected_static_return` reads, with the owner's written
     /// arguments substituted; none when nothing was selected, which the
     /// selection reported.
-    type_static_call(mut &this, call_e: ExpressionNode*, call: mut CallExpr*, scope: mut ScopeResolutionExpr*,
+    type_static_call(mut &this, visitor: mut SemaVisitor*, call_e: ExpressionNode*, call: mut CallExpr*, scope: mut ScopeResolutionExpr*,
                      owner: TypeRef, owner_sym: SymbolStr) -> TypeRef {
         call.callee.set_resolved_type(TypeRef::invalid());
-        this.pin_scope_callee_combined(call_e, call, scope, owner_sym, owner, scope.member_name);
+        this.pin_scope_callee_combined(visitor, call_e, call, scope, owner_sym, owner, scope.member_name);
         const pinned: OverloadId = call.resolved_callee.decl_entry();
         if (pinned.is_valid()) {
             this.type_from_delivered_entry(call.callee, pinned);
@@ -8817,8 +9001,8 @@ type struct CallResolver {
         if (span.start_line != span.end_line || span.end_col <= span.start_col) { return ""; }
         if (!this.ctx.diag_renderer.load_source(span.file)) { return ""; }
         const line: string = this.ctx.diag_renderer.get_line(span.file, span.start_line);
-        if ((line.length() as u32) < span.end_col - 1) { return ""; }
-        return line.substring((span.start_col - 1) as i64, (span.end_col - span.start_col) as i64);
+        if ((line.length() as u32) < span.end_col - 1 || span.start_col == 0) { return ""; }
+        return String::from_str(Str::new(line).byte_substring((span.start_col - 1) as i64, (span.end_col - 1) as i64)).into_raw();
     }
 
     /// E0156: `member` is provided for `owner` by every trait in `traits`, at
@@ -9107,7 +9291,7 @@ type struct CallResolver {
     /// Sets `claimed` when the owner declares the member, whether or not a
     /// method was selected: a call the selection refused was reported there,
     /// and no other reading of the path applies to it.
-    try_resolve_static_method(mut &this, scope: mut ScopeResolutionExpr*, lookup_sym: SymbolStr,
+    try_resolve_static_method(mut &this, visitor: mut SemaVisitor*, scope: mut ScopeResolutionExpr*, lookup_sym: SymbolStr,
                               owner_ty: TypeRef, call_e: ExpressionNode*, call: mut CallExpr*, claimed: mut boolean*) -> TypeRef {
         // A GENERIC method on a GENERIC owner called through a path
         // (`Wrap<A>::make<T>`, `String<A>::from<T>`, `Wrap<A>::keep<T>(&w, t)`)
@@ -9153,10 +9337,10 @@ type struct CallResolver {
                 if (call.arguments[i] != null) { arg_types.push(call.arguments[i].resolved_type); }
             }
             if (!this.static_member_takes(owner_ref, scope, call, &arg_types, true)) {
-                const blanket_ret: TypeRef = this.record_blanket_static_call(call, scope, owner_ty, DefId::invalid());
+                const blanket_ret: TypeRef = this.record_blanket_static_call(visitor, call, scope, owner_ty, DefId::invalid());
                 if (blanket_ret.is_valid()) { return blanket_ret; }
             }
-            mut resolved: TypeRef = this.type_static_call(call_e, call, scope, owner_ref, owner_sym);
+            mut resolved: TypeRef = this.type_static_call(visitor, call_e, call, scope, owner_ref, owner_sym);
             if (!call.resolved_callee.decl_entry().is_valid() && this.types.contains_generic_param(resolved)) {
                 const inferred: TypeRef = this.resolve_static_method_return_via_template(scope, call_e, call);
                 if (this.symbolic.symbolic_type_concretizable(inferred)) {
@@ -9179,14 +9363,14 @@ type struct CallResolver {
         if (base_ty.is_valid() && !owner_ty.equals(base_ty)
                 && this.owner_declares_member(base_ty, scope.member_name)) {
             *claimed = true;
-            return this.type_static_call(call_e, call, scope, base_ty, owner_key);
+            return this.type_static_call(visitor, call_e, call, scope, base_ty, owner_key);
         }
         const tmpl_ret: TypeRef = this.resolve_static_method_return_via_template(scope, call_e, call);
         if (tmpl_ret.is_valid()) {
             call.callee.set_resolved_type(tmpl_ret);
             return tmpl_ret;
         }
-        const blanket_ret: TypeRef = this.record_blanket_static_call(call, scope, owner_ty, DefId::invalid());
+        const blanket_ret: TypeRef = this.record_blanket_static_call(visitor, call, scope, owner_ty, DefId::invalid());
         if (blanket_ret.is_valid()) { *claimed = true; }
         return blanket_ret;
     }
@@ -9195,9 +9379,13 @@ type struct CallResolver {
     /// through a head for every type (`i32::from(5)` with `implement<T>
     /// trait From<T> for T`, `i64::twice(&x)` with `implement<T> trait
     /// Twice for T`), with no method of its own of the name or none the
-    /// arguments select: the head whose trait declares the member and
-    /// whose method, with the head's parameter bound to the owner, takes the
-    /// arguments' types - its receiver first, when it has one.  A call
+    /// arguments select: the head whose trait declares the member, whose
+    /// where-clause the owner meets, and whose method, with the head's
+    /// parameter bound to the owner, takes the
+    /// arguments - its receiver first, when it has one - by the rule every
+    /// selection binds arguments by (`args_bind_to_params`), each tier
+    /// before the next, and an argument that binds only through an
+    /// `![implicit]` converter is converted, as a selected method's is.  A call
     /// through a trait's path (`Twice::twice(&x)`) asks only that trait's
     /// heads, `only_trait`; invalid asks every trait's.  The call records the trait's method, the owner and
     /// the types the method takes, as a path a bound directs does, and
@@ -9205,52 +9393,56 @@ type struct CallResolver {
     /// call to it.  Typed by the method's return with the parameter bound;
     /// invalid when no such head takes the arguments, or the owner is still
     /// a parameter, whose methods only a bound gives.
-    record_blanket_static_call(mut &this, call: mut CallExpr*, scope: mut ScopeResolutionExpr*, owner: TypeRef,
-                               only_trait: DefId) -> TypeRef {
+    record_blanket_static_call(mut &this, visitor: mut SemaVisitor*, call: mut CallExpr*,
+                               scope: mut ScopeResolutionExpr*, owner: TypeRef, only_trait: DefId) -> TypeRef {
         if (call == null || !owner.is_valid() || this.types.contains_generic_param(owner)) { return TypeRef::invalid(); }
-        for (mut h: i64 = 0; h < this.ctx.generic_registry.blanket_heads.length(); h++) {
-            const trait_def: DefId = this.ctx.generic_registry.blanket_heads[h].trait_id;
-            if (only_trait.is_valid() && !trait_def.equals(only_trait)) { continue; }
-            const head: mut ImplBlock* = DeclarationNode::impl_of(this.ctx.generic_registry.blanket_heads[h].block);
-            const item: DefId = this.trait_item_def(trait_def, scope);
-            if (head == null || !item.is_valid()) { continue; }
-            const slot: i64 = this.ctx.generic_registry.trait_item_position(item);
-            const m: MethodDecl* = DeclarationNode::method_of(this.ctx.generic_registry.trait_item_method(head, slot));
-            if (m == null || m.func == null) { continue; }
-            const f: FunctionDecl* = DeclarationNode::fn_of(m.func);
-            if (!head.target_parameter_binding(this.arena, owner).is_valid()) { continue; }
-            const subject: TypeSubstitution = head.parameter_substitution(this.arena, owner);
-            // A method with a receiver takes it as the path call's first
-            // argument (`i64::twice(&x)`), the parameters after it.
-            mut receiver_taken: TypeRef = TypeRef::invalid();
-            mut taken: [TypeRef] = [];
-            for (mut i: i64 = 0; i < f.parameters.length(); i++) {
-                const p: VarDecl* = DeclarationNode::var_of(f.parameters[i]);
-                if (p == null) { continue; }
-                if (p.is_receiver()) {
-                    receiver_taken = subject.apply(p.resolved_type, this.arena);
-                } else {
-                    taken.push(subject.apply(p.resolved_type, this.arena));
+        mut arg_types: [TypeRef] = [];
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) {
+            const arg: ExpressionNode* = call.arguments[i];
+            if (arg == null || !arg.resolved_type.is_valid()) { return TypeRef::invalid(); }
+            arg_types.push(arg.resolved_type);
+        }
+        for (mut tier: i32 = 0; tier <= 3; tier++) {
+            if (tier == 3 && this.state.in_implicit_conversion) { break; }
+            for (mut h: i64 = 0; h < this.ctx.generic_registry.blanket_heads.length(); h++) {
+                const trait_def: DefId = this.ctx.generic_registry.blanket_heads[h].trait_id;
+                if (only_trait.is_valid() && !trait_def.equals(only_trait)) { continue; }
+                const head: mut ImplBlock* = DeclarationNode::impl_of(this.ctx.generic_registry.blanket_heads[h].block);
+                const item: DefId = this.trait_item_def(trait_def, scope);
+                if (head == null || !item.is_valid()) { continue; }
+                const slot: i64 = this.ctx.generic_registry.trait_item_position(item);
+                const m: MethodDecl* = DeclarationNode::method_of(this.ctx.generic_registry.trait_item_method(head, slot));
+                if (m == null || m.func == null) { continue; }
+                const f: FunctionDecl* = DeclarationNode::fn_of(m.func);
+                // The head gives the owner its methods only where the owner
+                // meets its where-clause, as for a method call.
+                if (!this.trait_checker().impl_applies(head, owner, 0)) { continue; }
+                const subject: TypeSubstitution = head.parameter_substitution(this.arena, owner);
+                // A method with a receiver takes it as the path call's first
+                // argument (`i64::twice(&x)`), the parameters after it.
+                mut wanted: [TypeRef] = [];
+                mut taken: [TypeRef] = [];
+                for (mut i: i64 = 0; i < f.parameters.length(); i++) {
+                    const p: VarDecl* = DeclarationNode::var_of(f.parameters[i]);
+                    if (p == null) { continue; }
+                    if (p.is_receiver()) {
+                        wanted.insert(0, subject.apply(p.resolved_type, this.arena));
+                    } else {
+                        const parameter: TypeRef = subject.apply(p.resolved_type, this.arena);
+                        taken.push(parameter);
+                        wanted.push(parameter);
+                    }
                 }
+                if (!this.args_bind_to_params(call, &arg_types, wanted.as_slice(), false, tier)) { continue; }
+                if (tier == 3) { this.apply_overload_converter_args(visitor, call, wanted.as_slice()); }
+                call.template_method = item;
+                call.bound_params = taken;
+                scope.set_resolved_trait(trait_def);
+                scope.spec_owner = owner;
+                const ret: TypeRef = subject.apply(f.resolved_return_type, this.arena);
+                call.callee.set_resolved_type(ret);
+                return ret;
             }
-            const first: i64 = if (receiver_taken.is_valid()) { 1 } else { 0 };
-            if (taken.length() + first != call.arguments.length()) { continue; }
-            mut takes: boolean = true;
-            for (mut i: i64 = 0; i < call.arguments.length(); i++) {
-                const arg: ExpressionNode* = call.arguments[i];
-                const wanted: TypeRef = if (i < first) { receiver_taken } else { taken[i - first] };
-                if (arg == null || !arg.resolved_type.is_valid() || !this.checker.can_assign(arg.resolved_type, wanted)) {
-                    takes = false;
-                }
-            }
-            if (!takes) { continue; }
-            call.template_method = item;
-            call.bound_params = taken;
-            scope.set_resolved_trait(trait_def);
-            scope.spec_owner = owner;
-            const ret: TypeRef = subject.apply(f.resolved_return_type, this.arena);
-            call.callee.set_resolved_type(ret);
-            return ret;
         }
         return TypeRef::invalid();
     }
@@ -9573,7 +9765,7 @@ type struct CallResolver {
                 }
                 if (this.scope_gives(subject, tr.definition(), &args, 0)) { continue; }
                 *out_subject = subject;
-                *out_trait = checker.trait_as_required(tr, &subst);
+                *out_trait = checker.trait_as_required(tr, &subst, subject);
                 return tr;
             }
         }
@@ -9662,7 +9854,7 @@ type struct CallResolver {
             const unmet: const TraitRef* = checker.unmet_parameter_trait(bound, concrete, &subst, 0);
             if (unmet == null) { continue; }
             this.emit_free_call_bound_failure(at, m.func, unmet, concrete,
-                this.intern.intern(checker.trait_as_required(unmet, &subst)));
+                this.intern.intern(checker.trait_as_required(unmet, &subst, concrete)));
             return false;
         }
         return true;

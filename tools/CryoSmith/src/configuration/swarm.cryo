@@ -1,0 +1,156 @@
+///! Swarm generation: each seed draws its own feature subset, size, helper
+///! count and weight table, so one seed's program leans on loops and
+///! another's on closures, where without it every program draws from one
+///! fixed distribution and converges on the same mix.
+///!
+///! A seed's swarm is a function of the seed alone.  Its features, size and
+///! helper count come from a stream of their own, drawn in one order
+///! whatever the command line gives, so a list, size or count written out
+///! leaves the rest of the draw alone; its weights are a hash of the seed,
+///! the choice and the form, so they do not depend on which features are
+///! on.  A weight is scaled by a quarter, one or four and never to zero: a
+///! form the program could reach stays reachable, and a weight of zero -
+///! a feature off, or nothing it needs - stays zero and takes no draw.
+
+namespace cryosmith::configuration::swarm;
+
+import std::collections::array::{ Array };
+
+import cryosmith::configuration::features::{ Feature, FeatureSet };
+import cryosmith::random::{ RandomStream };
+
+/// Mixed into the seed before a swarm's weights are hashed from it.
+const WEIGHT_MIXER: u64 = 0x6A09E667F3BCC909;
+
+/// The weighted choices a swarm program gives weights of its own, each by
+/// the generator function that makes it.
+public type enum WeightSite {
+    /// A statement's form (`statement`).
+    Statement;
+    /// A compound store's operator (`store`).
+    Store;
+    /// An integer expression's form (`integer_expression`).
+    Integer;
+    /// A boolean expression's form (`boolean_expression`).
+    Boolean;
+    /// A struct value's form (`record_expression`).
+    Record;
+    /// An enum value's form (`enumeration_expression`), and (form 6)
+    /// whether a `match` subject reads a variable (`match_subject`).
+    Enumeration;
+    /// A generic body's `T` value (`type_parameter_expression`).
+    TypeParameter;
+    /// An owned value's form (`owned_expression`).
+    Owned;
+    /// A reference's form (`reference_expression`).
+    Reference;
+    /// The type a holder holds (`drawn_moving`).
+    Moving;
+    /// A holder's form (`holder_expression`).
+    Holder;
+    /// A propagated value's form (`propagated`).
+    Propagation;
+    /// A fixed array's form (`array_value`).
+    FixedArray;
+    /// A dynamic array's form (`dynamic_value`).
+    DynamicArray;
+    /// A `String`'s form (`text_value`).
+    Text;
+    /// What a `String` is grown by (`text_push`).
+    TextPush;
+    /// A value's type: an enum (form 0) or a struct (form 1) before a
+    /// scalar (`TypeChoice::any`).
+    TypeDraw;
+    /// The forms any expression may take before its type's own: a `match`
+    /// (0), a closure's call (1), a call through a function value (2), a
+    /// call through a bound (3), a call through an object (4); and where
+    /// the language converts, a `match` (5) or a narrower value widened
+    /// (6).
+    Expression;
+    /// The route an identity check carries its value by
+    /// (`identity_check`).
+    Identity;
+}
+
+implement enum WeightSite {
+    /// The site's number in a weight's hash.
+    public number(&this) -> u64 {
+        return match (&this) {
+            WeightSite::Statement     => { 0 }
+            WeightSite::Store         => { 1 }
+            WeightSite::Integer       => { 2 }
+            WeightSite::Boolean       => { 3 }
+            WeightSite::Record        => { 4 }
+            WeightSite::Enumeration   => { 5 }
+            WeightSite::TypeParameter => { 6 }
+            WeightSite::Owned         => { 7 }
+            WeightSite::Reference     => { 8 }
+            WeightSite::Moving        => { 9 }
+            WeightSite::Holder        => { 10 }
+            WeightSite::Propagation   => { 11 }
+            WeightSite::FixedArray    => { 12 }
+            WeightSite::DynamicArray  => { 13 }
+            WeightSite::Text          => { 14 }
+            WeightSite::TextPush      => { 15 }
+            WeightSite::TypeDraw      => { 16 }
+            WeightSite::Expression    => { 17 }
+            WeightSite::Identity      => { 18 }
+        };
+    }
+}
+
+/// What a swarm program of one seed draws for itself.
+public type struct Swarm {
+    /// How many quarters of its weight the program of `seed` gives form
+    /// `form` of `site`: 1, 4 or 16.
+    public static quarters(seed: u64, site: WeightSite, form: i64) -> i64 {
+        mut mixed: u64 = seed ^ WEIGHT_MIXER ^ ((site.number() * 64 + (form as u64)) + 1).wrapping_multiply(0x9E3779B97F4A7C15);
+        mixed = (mixed ^ (mixed >> 30)).wrapping_multiply(0xBF58476D1CE4E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_multiply(0x94D049BB133111EB);
+        mixed = mixed ^ (mixed >> 31);
+        return match (mixed % 3) {
+            0 => { 1 }
+            1 => { 4 }
+            _ => { 16 }
+        };
+    }
+
+    /// `weight` scaled by `quarters` quarters, never below 1 unless it was
+    /// 0.
+    public static scaled(weight: i64, quarters: i64) -> i64 {
+        if (weight <= 0) { return weight; }
+        const scaled: i64 = weight * quarters / 4;
+        return if (scaled < 1) { 1 } else { scaled };
+    }
+
+    /// The features, size and helper count the program of `seed` draws, in
+    /// that order: each feature but `calls` kept with a probability the
+    /// seed draws first (two in five to nine in ten), a size from 6 to 64
+    /// statements, and 1 to 10 helpers.
+    public static draw(seed: u64) -> SwarmDraw {
+        mut stream: RandomStream = RandomStream::for_swarm(seed);
+        const keeps: Array<i64> = [40, 60, 75, 90];
+        const keep: i64 = keeps.get(stream.below(4)).unwrap();
+        mut features: FeatureSet = FeatureSet::default_set();
+        // `calls` is kept whatever its draw: without it `main` calls no
+        // helper, and every helper would be compiled and never run.
+        for (feature in Feature::all().iter()) {
+            const kept: boolean = stream.chance(keep);
+            if (!kept && feature != Feature::Calls) { features = features.without(feature); }
+        }
+        const sizes: Array<i64> = [6, 10, 16, 24, 32, 48, 64];
+        const size: i64 = sizes.get(stream.below(7)).unwrap();
+        const functions: i64 = 1 + stream.below(10);
+        return SwarmDraw { features: features, size: size, functions: functions };
+    }
+}
+
+/// A swarm program's own features, size and helper count.
+public type struct SwarmDraw {
+    /// The features it keeps.
+    public features: FeatureSet;
+    /// The statement budget of one function.
+    public size: i64;
+    /// How many helper functions.
+    public functions: i64;
+}

@@ -14,14 +14,16 @@ import compiler::ast::declaration::{ DeclarationNode, ImplBlock, VarDecl };
 import compiler::ast::statement::{ BlockStmt, Stmt, StmtKind };
 import compiler::ast::pattern::{ StaticMatchArmNode };
 import compiler::diag::source_span::{ SourceSpan };
+import compiler::interpret::float::{ FloatOperation, FloatValue };
 import compiler::interpret::integer::{ IntegerFault, IntegerKind, IntegerOperation, IntegerResult, TrueValue };
 import compiler::interpret::interpreter::{ Flow, Interpreter, LiteralBytes, Operand };
 import compiler::interpret::memory::{ AccessFault, Address, AllocationKind, Element, Provenance, Scalar };
 import compiler::interpret::outcome::{ Stop };
 import compiler::lex::{ TokenType };
 import compiler::lex::lexer::{ Lexer };
+import compiler::sema::helpers::{ is_negative_numeric_literal_expr };
 import compiler::resolver::res::{ DefId, Res, ResSlot };
-import compiler::types::{ TypeKind };
+import compiler::types::{ FloatKind, TypeKind };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
 import std::collections::str::{ Str };
@@ -246,6 +248,8 @@ implement struct Interpreter {
             ExprKind::Unary(unary) => {
                 if (unary.desugared_call != null) { return this.place_of(unary.desugared_call); }
                 if (unary.op.kind == TokenType::Star) {
+                    if (Interpreter::reads_receiver(expression, unary)) { return this.place_of(unary.operand); }
+                    if (this.layout.is_slice_reference(unary.operand.resolved_type)) { return this.place_of(unary.operand); }
                     const target: Address = this.pointer_of(unary.operand)?;
                     return this.reach(target, expression.resolved_type, span);
                 }
@@ -401,14 +405,46 @@ implement struct Interpreter {
                             Option::None => { Result::Err(Interpreter::violation("an integer literal that does not read as a number", span)) }
                         }
                     }
-                    Option::None => { Result::Err(Interpreter::not_covered("an integer literal of no integer type", span)) }
+                    Option::None => {
+                        // A whole number where a float is wanted is that
+                        // float, rounded once.
+                        match (this.layout.float_kind(expression.resolved_type)) {
+                            Option::Some(width) => {
+                                match (Lexer::integer_literal_value(literal.value, literal.suffix)) {
+                                    Option::Some(value) => {
+                                        const number: Option<f64> = if ((value >> 64) == 0) {
+                                            FloatValue::from_integer(IntegerKind::new(64, false), value, width)
+                                        } else {
+                                            Option::None
+                                        };
+                                        match (number) {
+                                            Option::Some(rounded) => { Result::Ok(Operand::Value(Scalar::Float(rounded, width))) }
+                                            Option::None => { Result::Err(Interpreter::not_covered("a float written as a whole number wider than 64 bits", span)) }
+                                        }
+                                    }
+                                    Option::None => { Result::Err(Interpreter::violation("an integer literal that does not read as a number", span)) }
+                                }
+                            }
+                            Option::None => { Result::Err(Interpreter::not_covered("an integer literal of no integer type", span)) }
+                        }
+                    }
                 }
             }
             LiteralKind::Boolean => { Result::Ok(Operand::Value(Scalar::Boolean(Str::new(literal.value) == Str::new("true")))) }
             LiteralKind::Null    => { Result::Ok(Operand::Value(Scalar::Pointer(Address::null()))) }
             LiteralKind::String  => { Result::Ok(Operand::Value(Scalar::Pointer(this.literal_bytes(expression, literal)))) }
             LiteralKind::Char    => { Result::Err(Interpreter::not_covered("a character literal", span)) }
-            LiteralKind::Float   => { Result::Err(Interpreter::not_covered("a floating-point literal", span)) }
+            LiteralKind::Float   => {
+                match (this.layout.float_kind(expression.resolved_type)) {
+                    Option::Some(kind) => {
+                        match (Lexer::float_literal_value(literal.value)) {
+                            Option::Some(value) => { Result::Ok(Operand::Value(Scalar::Float(FloatValue::at(value, kind), kind))) }
+                            Option::None => { Result::Err(Interpreter::violation("a floating-point literal that does not read as a number", span)) }
+                        }
+                    }
+                    Option::None => { Result::Err(Interpreter::not_covered("a floating-point literal of no float type", span)) }
+                }
+            }
         };
     }
 
@@ -505,8 +541,33 @@ implement struct Interpreter {
                 }
             }
             Scalar::Pointer(p) => { return this.pointer_binary(op, p, left_type, b, span); }
+            Scalar::Float(x, kind) => {
+                match (b) {
+                    Scalar::Float(y, _) => { return Interpreter::float_binary(op, x, y, kind, span); }
+                    _ => { return Result::Err(Interpreter::violation("a float operator with a right operand that is no float", span)); }
+                }
+            }
             _ => { return Result::Err(Interpreter::not_covered("an operator on this kind of value", span)); }
         }
+    }
+
+    /// An operator on two floats of `kind`: a comparison by IEEE 754 order,
+    /// where no number equals anything, arithmetic rounded once at `kind`.
+    static float_binary(op: TokenType, x: f64, y: f64, kind: FloatKind, span: SourceSpan) -> Result<Scalar, Stop> {
+        const operation: FloatOperation = match (op) {
+            TokenType::EqualEqual   => { return Result::Ok(Scalar::Boolean(x == y)); }
+            TokenType::ExclaimEqual => { return Result::Ok(Scalar::Boolean(x != y)); }
+            TokenType::LAngle       => { return Result::Ok(Scalar::Boolean(x < y)); }
+            TokenType::LessEqual    => { return Result::Ok(Scalar::Boolean(x <= y)); }
+            TokenType::RAngle       => { return Result::Ok(Scalar::Boolean(x > y)); }
+            TokenType::GreaterEqual => { return Result::Ok(Scalar::Boolean(x >= y)); }
+            TokenType::Plus         => { FloatOperation::Add }
+            TokenType::Minus        => { FloatOperation::Subtract }
+            TokenType::Star         => { FloatOperation::Multiply }
+            TokenType::Slash        => { FloatOperation::Divide }
+            _ => { return Result::Err(Interpreter::not_covered("this operator on floats", span)); }
+        };
+        return Result::Ok(Scalar::Float(FloatValue::arithmetic(operation, x, y, kind), kind));
     }
 
     /// An operator on two integers.  A comparison compares true values
@@ -547,7 +608,19 @@ implement struct Interpreter {
         const b: u128 = if (shifting) { right_bits } else { this.widened(right_bits, right_kind, kind, span)? };
         const outcome: IntegerResult = operation.apply(kind, a, b, right_kind);
         if (!outcome.is_ok()) { return Result::Err(Interpreter::violation(outcome.fault.describe(), span)); }
+        if (this.checks_overflow(result) && kind.overflowed(operation, a, b, outcome.bits)) {
+            return Result::Err(Stop::panic(String::from_str(Str::new(operation.overflow_message(false))), span));
+        }
         return Result::Ok(Scalar::Integer(outcome.bits, kind));
+    }
+
+    /// Whether arithmetic of type `t` is checked for overflow: the build's
+    /// `overflow_checks`, on an integer type (not a `char`, a boolean or a
+    /// pointer).
+    checks_overflow(&this, t: TypeRef) -> boolean {
+        if (!this.ctx.options.overflow_checks) { return false; }
+        const ty: Type* = this.layout.type_of(t);
+        return ty != null && ty.kind == TypeKind::Int;
     }
 
     /// `bits` of `from` at `to`, which must hold its value.
@@ -841,6 +914,17 @@ implement struct Interpreter {
         };
     }
 
+    /// Whether `expression`, a `*` over `unary`'s operand, reads the
+    /// operand itself: `*this` on a by-reference receiver is typed as
+    /// `this`, the value the receiver names, and no dereference changes a
+    /// type to itself - code generation reads the receiver's own storage
+    /// there too.  When that value is a reference (a method an
+    /// implementation for references gives it), it is the reference that
+    /// is read, not what it points at.
+    static reads_receiver(expression: ExpressionNode*, unary: UnaryExpr*) -> boolean {
+        return expression.resolved_type.is_valid() && expression.resolved_type.equals(unary.operand.resolved_type);
+    }
+
     evaluate_unary(mut &this, expression: ExpressionNode*, unary: UnaryExpr*) -> Result<Operand, Stop> {
         const span: SourceSpan = expression.span;
         if (unary.desugared_call != null) { return this.evaluate(unary.desugared_call); }
@@ -853,6 +937,12 @@ implement struct Interpreter {
             return Result::Ok(Operand::Value(Scalar::Pointer(this.place_of(unary.operand)?)));
         }
         if (op == TokenType::Star) {
+            if (Interpreter::reads_receiver(expression, unary)) { return this.evaluate(unary.operand); }
+            // A slice reference is the slice's two words, where they lie:
+            // the slice it refers to is those words.
+            if (this.layout.is_slice_reference(unary.operand.resolved_type)) {
+                return Result::Ok(Operand::Place(this.place_of(unary.operand)?));
+            }
             const target: Address = this.reach(this.pointer_of(unary.operand)?, expression.resolved_type, span)?;
             return this.operand_at(target, expression.resolved_type, span);
         }
@@ -863,7 +953,11 @@ implement struct Interpreter {
             const step: TokenType = if (op == TokenType::PlusPlus) { TokenType::Plus } else { TokenType::Minus };
             const updated: Scalar = match (old) {
                 Scalar::Integer(bits, kind) => {
-                    const outcome: IntegerResult = (if (op == TokenType::PlusPlus) { IntegerOperation::Add } else { IntegerOperation::Subtract }).apply(kind, bits, 1, kind);
+                    const operation: IntegerOperation = if (op == TokenType::PlusPlus) { IntegerOperation::Add } else { IntegerOperation::Subtract };
+                    const outcome: IntegerResult = operation.apply(kind, bits, 1, kind);
+                    if (this.checks_overflow(unary.operand.resolved_type) && kind.overflowed(operation, bits, 1, outcome.bits)) {
+                        return Result::Err(Stop::panic(String::from_str(Str::new(operation.overflow_message(false))), span));
+                    }
                     Scalar::Integer(outcome.bits, kind)
                 }
                 Scalar::Pointer(_) => { this.binary_value(step, Operand::Value(old), unary.operand.resolved_type, Operand::Value(one), unary.operand.resolved_type, unary.operand.resolved_type, span)? }
@@ -881,8 +975,18 @@ implement struct Interpreter {
                     Option::None => { from }
                 };
                 const operand: u128 = this.widened(bits, from, kind, span)?;
+                // A negation is `0 - operand`, reduced to the width.  A negated
+                // literal (`-128` as an `i8`) is one literal, whose range sema
+                // checked whole: no negation in it overflows.
+                const subtract: IntegerOperation = IntegerOperation::Subtract;
+                const negated: IntegerResult = subtract.apply(kind, 0, operand, kind);
+                if (op == TokenType::Minus && this.checks_overflow(expression.resolved_type)
+                        && !is_negative_numeric_literal_expr(expression)
+                        && kind.overflowed(subtract, 0, operand, negated.bits)) {
+                    return Result::Err(Stop::panic(String::from_str(Str::new(subtract.overflow_message(true))), span));
+                }
                 return match (op) {
-                    TokenType::Minus   => { Result::Ok(Operand::Value(Scalar::Integer(kind.reduce(0 - operand), kind))) }
+                    TokenType::Minus   => { Result::Ok(Operand::Value(Scalar::Integer(negated.bits, kind))) }
                     TokenType::Tilde   => { Result::Ok(Operand::Value(Scalar::Integer(kind.reduce(~operand), kind))) }
                     TokenType::Exclaim => { Result::Ok(Operand::Value(Scalar::Integer(kind.reduce(~operand), kind))) }
                     _ => { Result::Err(Interpreter::not_covered("this prefix operator on an integer", span)) }
@@ -894,6 +998,10 @@ implement struct Interpreter {
             }
             Scalar::AddressInteger(_, _) => {
                 return Result::Err(Stop::not_covered(f"prefix `{op.to_string()}` on an integer made from an address", span));
+            }
+            Scalar::Float(number, width) => {
+                if (op == TokenType::Minus) { return Result::Ok(Operand::Value(Scalar::Float(-number, width))); }
+                return Result::Err(Interpreter::not_covered("this prefix operator on a float", span));
             }
             _ => { return Result::Err(Interpreter::not_covered("a prefix operator on this kind of value", span)); }
         }
@@ -931,6 +1039,15 @@ implement struct Interpreter {
                             Option::None => { }
                         }
                         if (this.layout.kind_of(to) == TypeKind::Bool) { return Result::Ok(Operand::Value(Scalar::Boolean(bits != 0))); }
+                        match (this.layout.float_kind(to)) {
+                            Option::Some(width) => {
+                                match (FloatValue::from_integer(kind, bits, width)) {
+                                    Option::Some(number) => { return Result::Ok(Operand::Value(Scalar::Float(number, width))); }
+                                    Option::None => { return Result::Err(Interpreter::not_covered("a cast to a float of an integer wider than 64 bits", span)); }
+                                }
+                            }
+                            Option::None => { }
+                        }
                         if (this.layout.is_address(to)) {
                             if (bits == 0) { return Result::Ok(Operand::Value(Scalar::Pointer(Address::null()))); }
                             return Result::Err(Interpreter::not_covered("a cast to an address of an integer not made from one", span));
@@ -945,6 +1062,21 @@ implement struct Interpreter {
                     }
                     Scalar::Pointer(_)           => { return Result::Ok(Operand::Value(this.address_integer_cast(value, from, to, span)?)); }
                     Scalar::AddressInteger(_, _) => { return Result::Ok(Operand::Value(this.address_integer_cast(value, from, to, span)?)); }
+                    Scalar::Float(number, _) => {
+                        match (target) {
+                            Option::Some(t) => {
+                                return match (FloatValue::to_integer(number, t)) {
+                                    Option::Some(converted) => { Result::Ok(Operand::Value(Scalar::Integer(converted, t))) }
+                                    Option::None => { Result::Err(Interpreter::not_covered("a cast to an integer of a float outside the integer's range", span)) }
+                                };
+                            }
+                            Option::None => { }
+                        }
+                        match (this.layout.float_kind(to)) {
+                            Option::Some(width) => { return Result::Ok(Operand::Value(Scalar::Float(FloatValue::at(number, width), width))); }
+                            Option::None => { return Result::Err(Interpreter::not_covered("a cast of a float to this type", span)); }
+                        }
+                    }
                     _ => { return Result::Ok(operand); }
                 }
             }
@@ -1132,6 +1264,7 @@ implement struct Interpreter {
         }
         mut value: Operand = Operand::Nothing;
         if (tail != null) {
+            const mark: i64 = this.temporaries.length();
             const operand: Operand = this.evaluate_as(tail, t)?;
             value = match (operand) {
                 Operand::Place(source) => {
@@ -1143,6 +1276,7 @@ implement struct Interpreter {
                 }
                 _ => { operand }
             };
+            this.release_arm_temporaries(mark, value, span)?;
         }
         this.pop_scope(span)?;
         return Result::Ok(value);

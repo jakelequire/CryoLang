@@ -1,23 +1,24 @@
 ///! The baseline, one program at a time: which programs have no record
 ///! under their key and so must run, the runs that record them, and the
-///! object lists and census verdict the records add up to.
+///! object lists and census verdict the records add up to; and the records
+///! the tree's census leaves for a later baseline built to the same
+///! compiler.
 
 namespace cryogate::verify::run::programs;
 
 import std::collections::array::{ Array };
 import std::collections::hashmap::{ HashMap };
-import std::collections::pair::{ Pair };
+import std::core::pair::{ Pair };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::option::{ Option };
 import std::core::result::{ Result };
 import std::fmt;
-import std::fs::directory::{ Directory };
 import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
 import std::time::clock::{ Instant };
 
-import cryogate::baseline::keys::{ Program, ProgramKeys, Programs };
+import cryogate::baseline::keys::{ HostToolchain, Program, ProgramKeys, Programs, ProgramStdlib };
 import cryogate::core::child::{ Completion, Job };
 import cryogate::core::git::{ Git };
 import cryogate::core::text::{ Text };
@@ -26,7 +27,7 @@ import cryogate::verify::gates::{ GateCommand };
 import cryogate::verify::hashing::{ ObjectHashes };
 import cryogate::verify::judges::{ BaselineCensus };
 import cryogate::verify::objects::{ ObjectOwner, ObjectPopulation };
-import cryogate::verify::record::{ BaselineRecord };
+import cryogate::verify::record::{ BaselineRecord, RecordStore };
 import cryogate::verify::run::children::{ GateRun, PopulationRun, VerifyChild };
 import cryogate::verify::run::compiler::{ BaselineCompiler };
 import cryogate::verify::runtime::{ RuntimeArchives };
@@ -36,8 +37,9 @@ import cryogate::verify::runtime::{ RuntimeArchives };
 public type struct BaselinePlan {
     /// How many records were found.
     public recorded: i64;
-    /// Every program and archive record to make, sorted, then the unit
-    /// suite when only the census's archives lack a record.
+    /// Every program and archive record to make, sorted: with the census's
+    /// archives, every census-side program; with the examples', every
+    /// example.
     public missing: Array<String>;
     /// The examples to run: the sweep runs every one.
     public examples: Array<String>;
@@ -50,29 +52,29 @@ public type struct BaselinePlan {
 
     /// The plan over the record names `keyed` (every program and the two
     /// archive records) of which `recorded` have a record.  The archives a
-    /// sweep links are built by the programs that link them, so a sweep
-    /// whose archives have no record runs again: every example, or the
-    /// unit suite when no census-side program runs otherwise.
+    /// sweep links are built by the programs that link them, each archive
+    /// variant (panic strategy, optimisation, debug information) only by
+    /// the programs built with those options, so a sweep whose archives
+    /// have no record runs every one of its programs again: a part of it
+    /// would record only the variants that part links, and the variants
+    /// left out would be compared against nothing.
     public static of(keyed: &Array<String>, recorded: &Array<String>) -> BaselinePlan {
         mut examples: Array<String> = Array::<String>::new();
         mut census_side: Array<String> = Array::<String>::new();
         mut missing: Array<String> = Array::<String>::new();
         for (name in keyed.iterate_references()) {
-            const archive: boolean = name.as_str().starts_with(&Str::new("archives/"));
-            if (name.as_str().starts_with(&Str::new("examples/"))) { examples.push(name.clone()); }
+            const archive: boolean = name.as_str().starts_with("archives/");
+            if (name.as_str().starts_with("examples/")) { examples.push(name.clone()); }
             else if (!archive) { census_side.push(name.clone()); }
             if (!recorded.contains(name)) { missing.push(name.clone()); }
         }
-        const example_archives: String = String::from_str(Programs::example_archives());
-        if (missing.contains(&example_archives)) {
+        if (missing.contains(&String::from_str(Programs::example_archives()))) {
             for (name in examples.iterate_references()) { missing.push(name.clone()); }
         }
-        missing = Text::sorted_distinct(missing);
-        mut census_missing: boolean = false;
-        for (name in census_side.iterate_references()) { if (missing.contains(name)) { census_missing = true; } }
-        if (missing.contains(&String::from_str(Programs::census_archives())) && !census_missing) {
-            missing.push(String::from_str(Programs::unit_suite()));
+        if (missing.contains(&String::from_str(Programs::census_archives()))) {
+            for (name in census_side.iterate_references()) { missing.push(name.clone()); }
         }
+        missing = Text::sorted_distinct(missing);
         mut run_examples: Array<String> = Array::<String>::new();
         mut run_census: Array<String> = Array::<String>::new();
         for (name in missing.iterate_references()) {
@@ -102,16 +104,19 @@ public type struct BaselinePlan {
         return f"verify: baseline programs: {this.recorded} recorded, {this.missing.length()} to run (unit suite {unit_suite}, {projects} project(s), {negatives} compile-fail file(s), {this.examples.length()} example(s))";
     }
 
-    /// The filter each census run is given: none, for one run over
-    /// everything; else one run per program - the unit suite's tests by
-    /// their namespace, which no project or compile-fail file name holds, a
-    /// compile-fail file by its file name, a project by its name.
-    public patterns(&this) -> Array<String> {
+    /// The patterns the plan's one census run is given, `several` telling
+    /// whether the compiler that runs it reads every pattern and not only
+    /// its first.  None - a run over every census-side program - when every
+    /// one of them is to run, or when the compiler reads only one; else one
+    /// per program, which the run selects by any of them: the unit suite's
+    /// tests by their namespace, which no project or compile-fail file name
+    /// holds, a compile-fail file by its file name, a project by its name.
+    public patterns(&this, several: boolean) -> Array<String> {
         mut patterns: Array<String> = Array::<String>::new();
-        if (this.everything) { patterns.push(String::new()); return patterns; }
+        if (this.everything || !several) { return patterns; }
         for (name in Text::sorted_distinct(this.census.clone()).iterate_references()) {
             if (name.as_str() == Programs::unit_suite()) { patterns.push(String::from_str(Str::new("CryoTests::"))); continue; }
-            match (name.as_str().strip_prefix(&Str::new("negative/"))) {
+            match (name.as_str().strip_prefix("negative/")) {
                 Option::Some(file) => { patterns.push(String::from_str(file)); }
                 Option::None       => { patterns.push(name.clone()); }
             }
@@ -125,10 +130,67 @@ public type struct BaselinePlan {
     public static example_verdict(line: Str) -> Option<Pair<String, boolean>> {
         mut words: Array<String> = Array::<String>::new();
         for (word in line.split_whitespace()) { words.push(String::from_str(word)); }
-        if (words.length() < 2 || !words[1].as_str().starts_with(&Str::new("examples/"))) { return Option::None; }
+        if (words.length() < 2 || !words[1].as_str().starts_with("examples/")) { return Option::None; }
         if (words[0].as_str() == Str::new("ok")) { return Option::Some(Pair::new(words[1].clone(), false)); }
         if (words[0].as_str() == Str::new("FAIL")) { return Option::Some(Pair::new(words[1].clone(), true)); }
         return Option::None;
+    }
+
+    /// The problem a baseline run that gave the programs `unanswered` no
+    /// verdict is reported as.  `lines` is its census's log, which lies at
+    /// `log`, and is empty when no census ran.  A census whose unit-test
+    /// build was refused stops there, before the projects and compile-fail
+    /// files, so the refusal is named with its first error.  When the
+    /// programs built against the baseline commit `commit`'s own stdlib
+    /// (`own_stdlib`), the tree's tests use API that stdlib lacks, and the
+    /// help shows the two runs that can judge the change; otherwise the
+    /// baseline compiler refuses a unit test, and the help shows where such
+    /// a test goes.
+    public static no_verdict(unanswered: &Array<String>, lines: &Array<String>, log: Str, own_stdlib: boolean, commit: Str) -> String {
+        mut shown: Array<String> = Array::<String>::new();
+        for (index in 0..unanswered.length()) { if (index < 10) { shown.push(unanswered[index].clone()); } }
+        const count: String = f"no verdict for {unanswered.length()} program(s): {Text::joined(&shown, Str::new(" ")).as_str()}";
+        mut refusal: Option<String> = Option::None;
+        mut first_error: Array<String> = Array::<String>::new();
+        for (index in 0..lines.length()) {
+            const line: Str = lines[index].as_str().trim();
+            if (refusal.is_none() && line.starts_with("Test build failed")) { refusal = Option::Some(String::from_str(line)); }
+            if (first_error.is_empty() && line.starts_with("error[")) {
+                first_error.push(String::from_str(line));
+                if (index + 1 < lines.length()) { first_error.push(String::from_str(lines[index + 1].as_str().trim())); }
+            }
+        }
+        const refused: String = match (refusal) {
+            Option::Some(line) => { line }
+            Option::None       => {
+                return if (lines.is_empty()) { f"the baseline run gave {count.as_str()}" } else { f"the baseline run gave {count.as_str()}; see its census log, {log}" };
+            }
+        };
+        mut text: String = f"the baseline's census could not build the tree's unit tests ({refused.as_str()}) and stopped there, so it gave {count.as_str()}; see {log}";
+        if (!first_error.is_empty()) { text.append(f"\n  first error: {Text::joined(&first_error, Str::new(" ")).as_str()}".as_str()); }
+        if (!own_stdlib) {
+            text.append(Str::new("\n  help: a unit test the baseline compiler cannot build goes in a test project whose test.json is {\"outcome\": \"collect\"}, declared in tests/started-passing with what the baseline refused:\n            <project> <what the baseline refused, and what the tree does>"));
+            return text;
+        }
+        text.append(Str::new("\n  why: --baseline-stdlib builds the tree's tests against the baseline commit's own stdlib, and the baseline's stdlib lacks API this tree's tests use"));
+        text.append(BaselinePlan::own_stdlib_help(commit).as_str());
+        return text;
+    }
+
+    /// The problem added when a baseline built against the commit `commit`'s
+    /// own stdlib fails programs nothing declares: each may be a test using
+    /// API that stdlib lacks, which the census log at `log` shows.
+    public static own_stdlib_failures(commit: Str, log: Str) -> String {
+        mut text: String = f"under --baseline-stdlib the baseline builds this tree's tests against its commit's own stdlib, so a test using API that stdlib lacks fails there; the census log of the run that ran them says which ({log})";
+        text.append(BaselinePlan::own_stdlib_help(commit).as_str());
+        return text;
+    }
+
+    /// The help for a change whose tests the baseline commit `commit`'s own
+    /// stdlib cannot build: the two runs that can judge it.
+    private static own_stdlib_help(commit: Str) -> String {
+        const short: Str = if (commit.length() > 12) { commit.byte_substring(0, 12) } else { commit };
+        return f"\n  help: judge the change in the default mode, where both compilers build against this tree's stdlib:\n            make verify ARGS=\"--baseline {short} --require-identical\"\n        or name a baseline commit whose stdlib has that API, such as the commit that added it:\n            make verify ARGS=\"--baseline <commit> --baseline-stdlib --require-identical\"";
     }
 }
 
@@ -158,7 +220,7 @@ public type struct BaselineTotals {
         mut unit_failed: Option<i64> = Option::None;
         for (record in records.iterate_references()) {
             const name: Str = record.name.as_str();
-            const into: i64 = if (name.starts_with(&Str::new("archives/"))) { 2 } else { if (name.starts_with(&Str::new("examples/"))) { 1 } else { 0 } };
+            const into: i64 = if (name.starts_with("archives/")) { 2 } else { if (name.starts_with("examples/")) { 1 } else { 0 } };
             for (row in record.rows.iterate_references()) {
                 const path: String = BaselineTotals::path_of(row.as_str());
                 const agrees: boolean = match (maps[into].get_reference(&path)) {
@@ -177,7 +239,7 @@ public type struct BaselineTotals {
                 continue;
             }
             if (is_failed) { failed.push(record.name.clone()); }
-            if (is_failed && name.starts_with(&Str::new("negative/"))) { negatives_failed++; }
+            if (is_failed && name.starts_with("negative/")) { negatives_failed++; }
         }
         const unit_failed_count: i64 = match (unit_failed) {
             Option::Some(count) => { count }
@@ -227,46 +289,44 @@ public type struct BaselineTotals {
 /// The baseline's programs, recorded and run.
 public type struct BaselinePrograms {
     /// The records of every program for `baseline` in the checkout
-    /// `repository`, the missing ones run first and stored; their object
-    /// lists are written to `directory` as `base.<population>.sha256`.
-    /// `unit_pinned` is the unit tests the roster pins on this host,
-    /// `cryogate` the gate runner the examples sweep runs under.
+    /// `repository`, read from `store` under the keys computed with the
+    /// host's `toolchain`, the missing ones run first and stored; their
+    /// object lists are written to `directory` as
+    /// `base.<population>.sha256`.  `unit_pinned` is the unit tests the
+    /// roster pins on this host, `cryogate` the gate runner the examples
+    /// sweep runs under.  A program run again although its record was
+    /// found must give the same record.
     public static record(repository: Path, git: &Git, baseline: &BaselineCompiler, directory: Path,
-                         unit_pinned: &Array<String>, cryogate: Str) -> Result<BaselineTotals, String> {
+                         unit_pinned: &Array<String>, cryogate: Str, toolchain: &HostToolchain,
+                         store: &RecordStore) -> Result<BaselineTotals, String> {
         const programs: Array<Program> = Programs::discover(repository, git)?;
         const keys: Array<Pair<String, String>> = ProgramKeys::of(repository, git, baseline.compiler.as_path(),
-            baseline.runtime_home.as_path(), &programs)?;
-        const store: PathBuf = baseline.home.join(Str::new("programs"));
-        match (Directory::create_all(store.as_path())) {
-            Result::Ok(_)      => { }
-            Result::Err(error) => { return Result::Err(f"cannot create {store.as_path().as_str()}: {error.describe()}"); }
-        }
+            baseline.runtime_home.as_path(), &baseline.stdlib, toolchain, &programs)?;
         mut held: Array<BaselineRecord> = Array::<BaselineRecord>::new();
         mut keyed: Array<String> = Array::<String>::new();
         mut recorded: Array<String> = Array::<String>::new();
         for (key in keys.iterate_references()) {
             keyed.push(key.first.clone());
-            match (File::read_text(store.join(key.second.as_str()).as_path())) {
-                Result::Ok(text) => {
-                    mut record: BaselineRecord = BaselineRecord::read(text.as_str());
-                    record.name = key.first.clone();
+            match (store.load(key.second.as_str(), key.first.as_str())) {
+                Option::Some(record) => {
                     held.push(record);
                     recorded.push(key.first.clone());
                 }
-                Result::Err(_) => { }
+                Option::None => { }
             }
         }
         const plan: BaselinePlan = BaselinePlan::of(&keyed, &recorded);
-        fmt::println(plan.line());
-        ObjectHashes::wipe(repository)?;
+        fmt::println(plan.line().as_str());
+        const stdlib: Path = baseline.stdlib.directory.as_path();
+        ObjectHashes::wipe(repository, stdlib)?;
         const runtime: Str = baseline.runtime_home.as_path().as_str();
         mut fresh: Array<BaselineRecord> = Array::<BaselineRecord>::new();
         if (!plan.examples.is_empty()) {
             mut sweep: Array<String> = Array::<String>::new();
             sweep.push(String::from_str(Str::new("examples")));
             const runs: Array<GateRun> = PopulationRun::gates(repository, &GateCommand::table(cryogate), &sweep,
-                baseline.compiler.as_path().as_str(), directory, runtime, true);
-            fmt::println(runs[0].report(repository));
+                baseline.compiler.as_path().as_str(), directory, runtime, &baseline.stdlib, true, true);
+            fmt::println(runs[0].report(repository).as_str());
             const log: String = match (File::read_text(Path::from(runs[0].log.as_str()))) {
                 Result::Ok(text) => { text }
                 Result::Err(_)   => { String::new() }
@@ -286,42 +346,51 @@ public type struct BaselinePrograms {
                 if (failed.contains(&program.name)) { fresh.push(BaselineRecord::new(program.name.as_str(), Str::new("FAILED"))); }
                 else if (built.contains(&program.name)) { fresh.push(BaselineRecord::new(program.name.as_str(), Str::new("ok"))); }
             }
-            BaselinePrograms::attach(&fresh, &ObjectHashes::rows(repository, &ObjectPopulation::Examples, Path::from(""))?);
+            BaselinePrograms::attach(&fresh, &ObjectHashes::rows(repository, &ObjectPopulation::Examples, Path::from(""), stdlib)?);
             mut archives: BaselineRecord = BaselineRecord::new(Programs::example_archives(), Str::new("ok"));
-            archives.rows = ObjectHashes::rows(repository, &ObjectPopulation::Stdlib, Path::from(""))?;
+            archives.rows = ObjectHashes::rows(repository, &ObjectPopulation::Stdlib, Path::from(""), stdlib)?;
             fresh.push(archives);
-            ObjectHashes::clear_archives(repository)?;
+            ObjectHashes::clear_archives(stdlib)?;
         }
         if (!plan.census.is_empty()) {
             const started: Instant = Instant::now();
-            const patterns: Array<String> = plan.patterns();
-            mut logs: Array<Array<String>> = Array::<Array<String>>::new();
-            for (index in 0..patterns.length()) {
-                mut job: Job = VerifyChild::job(baseline.compiler.as_path().as_str(), runtime);
-                job.argument(Str::new("test"));
-                job.argument(Str::new("--format=plain"));
-                job.argument(Str::new("-Werror=W0017"));
-                if (!patterns[index].is_empty()) { job.argument(patterns[index].as_str()); }
-                job.directory(repository.join(Str::new("tests")).as_path().as_str());
-                job.log_to(directory.join(f"census-{index:03}.log".as_str()).as_path().as_str());
-                // The runner's exit is not the verdict: its lines are.
-                const done: Completion = job.run();
-                logs.push(Text::lines(done.output().as_str()));
+            mut negatives: Array<String> = Array::<String>::new();
+            for (program in programs.iterate_references()) {
+                if (program.name.as_str().starts_with("negative/")) { negatives.push(program.name.clone()); }
             }
-            fmt::println(f"  census    {logs.length()} run(s) in {started.elapsed().as_seconds_f64():.1} s");
-            const rows: Array<String> = ObjectHashes::rows(repository, &ObjectPopulation::Tests, Path::from(""))?;
-            if (plan.everything) {
-                for (record in BaselineRecord::of_census(&logs[0], &plan.census, &rows, unit_pinned).iterate_references()) { fresh.push(record.clone()); }
-            } else {
-                const names: Array<String> = Text::sorted_distinct(plan.census.clone());
-                for (index in 0..names.length()) {
-                    mut one: Array<String> = Array::<String>::new();
-                    one.push(names[index].clone());
-                    for (record in BaselineRecord::of_census(&logs[index], &one, &rows, unit_pinned).iterate_references()) { fresh.push(record.clone()); }
-                }
+            const several: boolean = !plan.everything
+                && baseline.takes_several_patterns(repository, &negatives, directory.join(Str::new("patterns.log")).as_path());
+            const patterns: Array<String> = plan.patterns(several);
+            mut job: Job = VerifyChild::job(baseline.compiler.as_path().as_str(), runtime, baseline.stdlib.variable().as_str(), true);
+            job.argument(Str::new("test"));
+            job.argument(Str::new("--format=plain"));
+            job.argument(Str::new("-Werror=W0017"));
+            for (pattern in patterns.iterate_references()) { job.argument(pattern.as_str()); }
+            job.directory(repository.join(Str::new("tests")).as_path().as_str());
+            job.log_to(directory.join(Str::new("census.log")).as_path().as_str());
+            // `--records` reads the run's log again, and needs to know
+            // whether the run was filtered and which stdlib it built against.
+            mut patterns_text: String = String::new();
+            for (pattern in patterns.iterate_references()) { patterns_text.append(f"{pattern.as_str()}\n".as_str()); }
+            match (File::write_text(directory.join(Str::new("census.patterns")).as_path(), patterns_text.as_str())) {
+                Result::Ok(_)      => { }
+                Result::Err(error) => { return Result::Err(f"cannot write the census's patterns: {error.describe()}"); }
+            }
+            match (File::write_text(directory.join(Str::new("census.stdlib")).as_path(), f"{baseline.stdlib.spelling().as_str()}\n".as_str())) {
+                Result::Ok(_)      => { }
+                Result::Err(error) => { return Result::Err(f"cannot write the census's stdlib: {error.describe()}"); }
+            }
+            // The runner's exit is not the verdict: its lines are.
+            const done: Completion = job.run();
+            const shown: Str = if (patterns.is_empty()) { Str::new("every program") } else { Str::new("the programs named") };
+            fmt::println(f"  census    one run over {shown} ({patterns.length()} pattern(s)) in {started.elapsed().as_seconds_f64():.1} s");
+            const rows: Array<String> = ObjectHashes::rows(repository, &ObjectPopulation::Tests, Path::from(""), stdlib)?;
+            for (record in BaselineRecord::of_census(&Text::lines(done.output().as_str()), &plan.census, &rows, unit_pinned,
+                    baseline.stdlib.spelling().as_str()).iterate_references()) {
+                fresh.push(record.clone());
             }
             mut archives: BaselineRecord = BaselineRecord::new(Programs::census_archives(), Str::new("ok"));
-            archives.rows = ObjectHashes::rows(repository, &ObjectPopulation::Stdlib, Path::from(""))?;
+            archives.rows = ObjectHashes::rows(repository, &ObjectPopulation::Stdlib, Path::from(""), stdlib)?;
             fresh.push(archives);
         }
         mut unanswered: Array<String> = Array::<String>::new();
@@ -331,21 +400,31 @@ public type struct BaselinePrograms {
             if (!answered) { unanswered.push(name.clone()); }
         }
         if (!unanswered.is_empty()) {
-            mut shown: Array<String> = Array::<String>::new();
-            for (index in 0..unanswered.length()) { if (index < 10) { shown.push(unanswered[index].clone()); } }
-            return Result::Err(f"the baseline run gave no verdict for {unanswered.length()} program(s): {Text::joined(&shown, Str::new(" ")).as_str()}");
+            const census_log: PathBuf = directory.join(Str::new("census.log"));
+            const log_text: String = match (File::read_text(census_log.as_path())) {
+                Result::Ok(text) => { text }
+                Result::Err(_)   => { String::new() }
+            };
+            return Result::Err(BaselinePlan::no_verdict(&unanswered, &Text::lines(log_text.as_str()),
+                PopulationRun::relative(repository, census_log.as_path().as_str()).as_str(), baseline.stdlib.from_baseline, baseline.commit.as_str()));
         }
         for (index in 0..fresh.length()) {
             const name: Str = fresh[index].name.as_str();
-            if (!name.starts_with(&Str::new("archives/"))) { continue; }
             for (record in held.iterate_references()) {
-                if (record.name.as_str() == name) { fresh[index] = BaselineTotals::merged(&fresh[index], record)?; }
+                if (record.name.as_str() != name) { continue; }
+                if (name.starts_with("archives/")) { fresh[index] = BaselineTotals::merged(&fresh[index], record)?; continue; }
+                match (record.difference(&fresh[index])) {
+                    Option::Some(field) => {
+                        return Result::Err(f"the baseline ran {record.name.as_str()} again and its record differs from the one stored under its key ({field.as_str()}): the key misses an input, or the build is not deterministic");
+                    }
+                    Option::None => { }
+                }
             }
         }
         for (record in fresh.iterate_references()) {
             for (key in keys.iterate_references()) {
                 if (key.first.as_str() != record.name.as_str()) { continue; }
-                BaselinePrograms::store(store.join(key.second.as_str()).as_path(), record)?;
+                store.save(key.second.as_str(), record)?;
             }
         }
         mut every: Array<BaselineRecord> = Array::<BaselineRecord>::new();
@@ -365,6 +444,53 @@ public type struct BaselinePrograms {
         return Result::Ok(totals);
     }
 
+    /// The records of the census-side programs the tree's census gave a
+    /// verdict, made from the run directory `run`'s copy of the census
+    /// runner's log (`tree.census.log`) and its tests list as a baseline
+    /// census's are, and stored under the keys computed with the compiler
+    /// under test `cryo` and the checkout's runtime: a later baseline built
+    /// to the same compiler reads them instead of running its programs.  A
+    /// record already stored under a key must be the one the tree made;
+    /// the problems name each that is not.
+    public static record_tree(repository: Path, git: &Git, cryo: Path, run: Path, unit_pinned: &Array<String>,
+                              toolchain: &HostToolchain, store: &RecordStore) -> Result<Array<String>, String> {
+        mut problems: Array<String> = Array::<String>::new();
+        const log: String = match (File::read_text(run.join(Str::new("tree.census.log")).as_path())) {
+            Result::Ok(text) => { text }
+            Result::Err(_)   => { return Result::Ok(problems); }
+        };
+        const rows: String = match (File::read_text(run.join(Str::new("tree.tests.sha256")).as_path())) {
+            Result::Ok(text)   => { text }
+            Result::Err(error) => { return Result::Err(f"cannot read the tree's tests list: {error.describe()}"); }
+        };
+        const programs: Array<Program> = Programs::discover(repository, git)?;
+        const keys: Array<Pair<String, String>> = ProgramKeys::of(repository, git, cryo,
+            repository.join(Str::new("runtime")).as_path(), &ProgramStdlib::of_checkout(repository), toolchain, &programs)?;
+        mut names: Array<String> = Array::<String>::new();
+        for (program in programs.iterate_references()) {
+            if (!program.name.as_str().starts_with("examples/")) { names.push(program.name.clone()); }
+        }
+        const made: Array<BaselineRecord> = BaselineRecord::of_census(&Text::lines(log.as_str()), &names, &Text::lines(rows.as_str()), unit_pinned,
+            ProgramStdlib::of_checkout(repository).spelling().as_str());
+        for (record in made.iterate_references()) {
+            for (key in keys.iterate_references()) {
+                if (key.first.as_str() != record.name.as_str()) { continue; }
+                match (store.load(key.second.as_str(), key.first.as_str())) {
+                    Option::Some(stored) => {
+                        match (stored.difference(record)) {
+                            Option::Some(field) => {
+                                problems.push(f"the tree's record of {record.name.as_str()} differs from the one stored under its key ({field.as_str()}): the key misses an input, or the build is not deterministic");
+                            }
+                            Option::None => { }
+                        }
+                    }
+                    Option::None => { store.save(key.second.as_str(), record)?; }
+                }
+            }
+        }
+        return Result::Ok(problems);
+    }
+
     /// Each of `rows` added to the record in `records` of the program that
     /// owns its object, when there is one.
     private static attach(records: mut &Array<BaselineRecord>, rows: &Array<String>) -> void {
@@ -378,19 +504,5 @@ public type struct BaselinePrograms {
                 if (records[index].name.as_str() == owner.as_str()) { records[index].rows.push(row.clone()); }
             }
         }
-    }
-
-    /// `record` written to `path` through a temporary beside it, renamed
-    /// into place, so a record is never read half-written.
-    private static store(path: Path, record: &BaselineRecord) -> Result<(), String> {
-        const temporary: String = f"{path.as_str()}.tmp";
-        match (File::write_text(Path::from(temporary.as_str()), record.text().as_str())) {
-            Result::Ok(_)      => { }
-            Result::Err(error) => { return Result::Err(f"cannot write {temporary.as_str()}: {error.describe()}"); }
-        }
-        return match (Path::from(temporary.as_str()).rename_to(path)) {
-            Result::Ok(_)      => { Result::Ok(()) }
-            Result::Err(error) => { Result::Err(f"cannot replace {path.as_str()}: {error.describe()}") }
-        };
     }
 }

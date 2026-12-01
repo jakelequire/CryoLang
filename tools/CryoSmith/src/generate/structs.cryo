@@ -11,7 +11,7 @@ namespace cryosmith::generate::structs;
 
 import std::collections::array::{ Array };
 
-import cryosmith::configuration::{ Feature };
+import cryosmith::configuration::{ Feature, WeightSite };
 import cryosmith::generate::generator::{ Generator };
 import cryosmith::model::{ ExpressionKind, Field, Function, Receiver, Structure, TypeArgumentSpelling, ValueType };
 import cryosmith::random::{ RandomStream };
@@ -40,13 +40,21 @@ implement struct Generator {
             const field_count: i64 = 1 + this.random.below(MOST_FIELDS);
             mut number: i64 = 0;
             while (number < field_count) {
-                const value_type: ValueType = if (index > 0 && this.random.chance(30)) {
+                mut value_type: ValueType = if (index > 0 && this.random.chance(30)) {
                     ValueType::Record(this.random.below(index))
                 } else {
                     TypeChoice::scalar(&this.random, this.options.features)
                 };
+                // With `enum-fields`, a field holds a declared enum a
+                // quarter of the time; drawn only then, so the stream is
+                // the same without it.
+                const enumerations: i64 = this.program.declared_enumeration_count();
+                if (!value_type.is_record() && this.options.features.has(Feature::EnumFields) && enumerations > 0 && this.random.chance(25)) {
+                    value_type = ValueType::Enumeration(this.random.below(enumerations));
+                }
+                value_type = this.field_draw(value_type);
                 mut default_value: i64 = -1;
-                if (!value_type.is_record() && this.random.chance(30)) {
+                if (!value_type.is_record() && !value_type.is_enumeration() && !value_type.is_array() && this.random.chance(30)) {
                     default_value = match (value_type) {
                         ValueType::Boolean => { this.node(ExpressionKind::BooleanLiteral(this.random.chance(50)), ValueType::Boolean) }
                         _                  => { this.literal(value_type) }
@@ -98,7 +106,13 @@ implement struct Generator {
         weights.push(if (methods.length() > 0 && deeper) { 5 } else { 0 });
         weights.push(if (this.options.features.has(Feature::IfExpressions) && deeper) { 2 } else { 0 });
         weights.push(if (generic_callees.length() > 0 && deeper) { 4 } else { 0 });
-        const form: i64 = this.random.pick(&weights);
+        const elements: Array<i64> = this.element_sources(wanted);
+        weights.push(if (elements.length() > 0) { 6 } else { 0 });
+        const maps: Array<i64> = this.readable_maps(wanted);
+        weights.push(if (maps.length() > 0) { 4 } else { 0 });
+        const form: i64 = this.pick(WeightSite::Record, &weights);
+        if (form == 7) { return this.element_read(&elements, next); }
+        if (form == 8) { return this.map_lookup(&maps, next); }
         if (form == 0) { return this.record_literal(wanted, next); }
         if (form == 1) { return this.read(variables.get(this.random.below(variables.length())).unwrap()); }
         if (form == 2) { return this.place(roots.get(this.random.below(roots.length())).unwrap(), wanted); }
@@ -222,22 +236,34 @@ implement struct Generator {
     /// the trait and writing no method of its own for the default.
     internal method_calls(&this, wanted: ValueType, writes: boolean) -> Array<MethodCandidate> {
         mut found: Array<MethodCandidate> = Array::<MethodCandidate>::new();
+        for (candidate in this.receivable_methods(writes, true).iter()) {
+            if (candidate.returns.same(wanted)) { found.push(candidate); }
+        }
+        return found;
+    }
+
+    /// The earlier methods taking a receiver - `mut &this` when `writes`,
+    /// `&this` otherwise - that are affordable, each with each receiver
+    /// type it is called on, as `method_calls` describes them, and what it
+    /// returns there; only those with a receiver in scope when
+    /// `in_scope`.
+    internal receivable_methods(&this, writes: boolean, in_scope: boolean) -> Array<MethodCandidate> {
+        mut found: Array<MethodCandidate> = Array::<MethodCandidate>::new();
         if (!this.options.features.has(Feature::Calls)) { return found; }
         mut index: i64 = 0;
         while (index < this.program.functions.length()) {
             const candidate: Function = this.program.function_at(index);
             const matches: boolean = !candidate.receiver.is_called_by_name() && candidate.receiver.writes_receiver() == writes;
-            if (matches && candidate.is_default() && candidate.returns.same(wanted) && this.budget.affordable(candidate.cost)) {
+            if (matches && candidate.is_default() && this.budget.affordable(candidate.cost)) {
                 const implementors: Array<ValueType> = this.program.implementing_types();
                 for (implementor in implementors.iter()) {
-                    if (this.program.runs_default(implementor, candidate.implements)
-                        && this.environment.receiver_roots(&this.program, implementor, writes).length() > 0) {
-                        found.push(MethodCandidate { method: index, receiver: implementor });
+                    if (this.program.runs_default(implementor, candidate.implements) && this.receivable(implementor, writes, in_scope)) {
+                        found.push(MethodCandidate { method: index, receiver: implementor, returns: candidate.returns });
                     }
                 }
             } else if (matches && !candidate.is_default() && candidate.owner.is_enumeration() && this.budget.affordable(candidate.cost) && this.may_call(&candidate)) {
-                if (candidate.returns.same(wanted) && this.environment.receiver_roots(&this.program, candidate.owner, writes).length() > 0) {
-                    found.push(MethodCandidate { method: index, receiver: candidate.owner });
+                if (this.receivable(candidate.owner, writes, in_scope)) {
+                    found.push(MethodCandidate { method: index, receiver: candidate.owner, returns: candidate.returns });
                 }
             } else if (matches && !candidate.is_default() && this.budget.affordable(candidate.cost) && this.may_call(&candidate)) {
                 const owned_by: i64 = candidate.owner.structure();
@@ -248,9 +274,8 @@ implement struct Generator {
                     const instance: Structure = this.program.structure_at(receiver);
                     const receives: boolean = receiver == owned_by || (owner.is_own_instance() && instance.template == owner.template);
                     const returned: ValueType = if (candidate.returns.same(ValueType::TypeParameter)) { instance.argument } else { candidate.returns };
-                    if (receives && returned.same(wanted)
-                        && this.environment.receiver_roots(&this.program, ValueType::Record(receiver), writes).length() > 0) {
-                        found.push(MethodCandidate { method: index, receiver: ValueType::Record(receiver) });
+                    if (receives && this.receivable(ValueType::Record(receiver), writes, in_scope)) {
+                        found.push(MethodCandidate { method: index, receiver: ValueType::Record(receiver), returns: returned });
                     }
                     receiver = receiver + 1;
                 }
@@ -259,14 +284,22 @@ implement struct Generator {
         }
         return found;
     }
+
+    /// Whether a method may be called on a receiver of `receiver_type`:
+    /// one is in scope, writable when `writes`, or `in_scope` is not asked.
+    private receivable(&this, receiver_type: ValueType, writes: boolean, in_scope: boolean) -> boolean {
+        return !in_scope || this.environment.receiver_roots(&this.program, receiver_type, writes).length() > 0;
+    }
 }
 
-/// A method call the generator may write: the method, and the type of the
+/// A method call the generator may write: the method, the type of the
 /// place it is called on - its own struct, or for a generic struct's
-/// method, one of that struct's instances.
+/// method, one of that struct's instances - and what it returns there.
 internal type struct MethodCandidate {
     /// The method, by its place among the functions.
     internal method: i64;
     /// The receiver's type.
     internal receiver: ValueType;
+    /// What the call returns on that receiver.
+    internal returns: ValueType;
 }

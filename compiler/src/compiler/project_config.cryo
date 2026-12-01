@@ -5,7 +5,7 @@
 
 namespace compiler::project_config;
 
-import utils::log::{ Log, LogArea };
+import compiler::utils::log::{ Log, LogArea };
 import std::fmt;
 import std::fs::file::{ File };
 import std::fs::file;
@@ -15,7 +15,10 @@ import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::ffi::libc;
 import std::core::mem;
-import utils::keyword::{ Keyword };
+import compiler::utils::keyword::{ Keyword };
+import compiler::deps::git_url::{ GitUrl };
+import compiler::deps::semver::{ Requirement, Version };
+import compiler::diag::edit_distance::{ find_best_candidate };
 
 
 // Native-build cache bucket, stamped at compile time per the OS this compiler
@@ -100,9 +103,13 @@ implement enum PanicStrategy {
 type struct LibTarget {
     name:       string;     // library archive name (libcompiler.a -> "compiler")
     source_dir: string;     // root of the library's source tree
+    /// The library's version, the `version` key as written; empty when the
+    /// section has none.  The cryoconfig is refused when it is not a
+    /// version (`Version::parse`).
+    version:    string;
 
     static empty() -> LibTarget {
-        return LibTarget { name: "", source_dir: "" };
+        return LibTarget { name: "", source_dir: "", version: "" };
     }
 
     is_present(&this) -> boolean {
@@ -136,14 +143,12 @@ type enum DepKind with [Clone] {
     Invalid;
 }
 
-/// Which kind of ref selects a git dep's commit.  At most one of
-/// `version`, `tag`, `branch`, `rev` may appear in the inline table.
-/// `None` is only valid for non-git deps.
+/// Which ref selects a git dep's commit.  At most one of `tag`, `branch`,
+/// `rev` may appear in the inline table; with none, the commit is the head
+/// of the repository's default branch.
 type enum GitRefKind with [Clone] {
+    /// The head of the default branch (and, for a path dep, no ref at all).
     None;
-    /// `version = "0.1.0"` or `version = "^0.1.0"`.  Resolves to the
-    /// highest matching tag at fetch time.
-    Version;
     /// `tag = "v0.1.0"`: exact match against a remote ref.
     Tag;
     /// `branch = "main"`: resolves to the tip of the branch.
@@ -152,11 +157,25 @@ type enum GitRefKind with [Clone] {
     Rev;
 }
 
+implement enum GitRefKind {
+    /// The `[dependencies]` key that selects `kind` (`"tag"`, `"branch"`,
+    /// `"rev"`), and `""` for `None`.  The lock file records a git
+    /// dependency's selector by this name.
+    static key_name(kind: GitRefKind) -> Str {
+        return match (kind) {
+            GitRefKind::Tag     => { Str::new("tag") }
+            GitRefKind::Branch  => { Str::new("branch") }
+            GitRefKind::Rev     => { Str::new("rev") }
+            GitRefKind::None    => { Str::new("") }
+        };
+    }
+}
+
 /// One entry in `[dependencies]`.  Two forms are accepted:
 ///
-///   <name> = { path = "<rel>" [, alias = "<NS>"] }
-///   <name> = { git  = "<url>", (version | tag | branch | rev) = "<v>"
-///              [, subdir = "<sub>"] [, alias = "<NS>"] }
+///   <name> = { path = "<rel>" [, version = "<requirement>"] }
+///   <name> = { git  = "<url>" [, (tag | branch | rev) = "<ref>"]
+///              [, version = "<requirement>"] [, subdir = "<sub>"] }
 ///
 /// **Path deps** are resolved against the consumer's project root and
 /// must contain their own `cryoconfig`.
@@ -166,13 +185,14 @@ type enum GitRefKind with [Clone] {
 /// time.  The dep's `cryoconfig` is expected at the repo root unless
 /// `subdir` overrides.
 ///
-/// `alias` is the top-level namespace the consumer expects, currently
-/// informational; a future warning fires if the dep's source declares
-/// a different one.
+/// `version` never selects a commit: it is a requirement the library's own
+/// `[lib] version` must meet, checked on every fetch and build.
+///
+/// The name is local to the cryoconfig that writes it: an import names a
+/// dependency's modules by the namespaces its files declare.
 type struct Dependency with [Clone] {
     name:  String;
     kind:  DepKind;
-    alias: String;
 
     // ---- Path deps ----
     /// Filesystem path relative to the consumer's project root.
@@ -182,11 +202,15 @@ type struct Dependency with [Clone] {
     // ---- Git deps ----
     /// `https://...`, `git@...:...`, etc.  Empty for path deps.
     git_url:  String;
-    /// Which of `version`/`tag`/`branch`/`rev` was supplied.
-    /// `None` for path deps.
+    /// Which of `tag`/`branch`/`rev` was supplied; `None` for none of them
+    /// (the default branch) and for path deps.
     ref_kind: GitRefKind;
     /// The literal value of whichever ref-key was supplied.
     ref_val:  String;
+    /// The `version` requirement as written; empty when there is none.  The
+    /// cryoconfig is refused when it is not a requirement
+    /// (`Requirement::parse`).
+    version_requirement: String;
     /// Subpath into the repo where the dep's `cryoconfig` lives.
     /// Empty <=> repo root.
     subdir:   String;
@@ -195,11 +219,11 @@ type struct Dependency with [Clone] {
         return Dependency {
             name:     String::from_str(name),
             kind:     DepKind::Path,  // overwritten by parse_inline_table_into_dep
-            alias:    String::new(),
             path:     String::new(),
             git_url:  String::new(),
             ref_kind: GitRefKind::None,
             ref_val:  String::new(),
+            version_requirement: String::new(),
             subdir:   String::new(),
         };
     }
@@ -229,6 +253,19 @@ type struct VendorPin {
 
     static empty(name: string) -> VendorPin {
         return VendorPin { name: name, triple: "" };
+    }
+}
+
+/// A `[profile.<name>]` table: what the profile `name` sets in place of its
+/// built-in defaults.  Holds non-owning strings, so it is Copy.
+type struct ProfileTable {
+    name:            string;
+    /// `overflow_checks = true | false`; unset keeps the built-in default,
+    /// true for `debug` and false for every other profile.
+    overflow_checks: Option<boolean>;
+
+    static empty(name: string) -> ProfileTable {
+        return ProfileTable { name: name, overflow_checks: Option::None };
     }
 }
 
@@ -336,7 +373,14 @@ type struct ProjectConfig {
     link_system_windows:  [string];
     link_search_windows:  [string];
     link_static_windows:  [string];
-    source_paths: [string];    // extra source roots resolved relative to
+    /// `[link.release-static]`: what a `--release-static` link takes in
+    /// place of `[link.unix]`.  The unix overlay names the host's shared
+    /// libraries, which a fully static link cannot take; this section
+    /// names their static equivalents.  Same three roles as the others.
+    link_system_release_static: [string];
+    link_search_release_static: [string];
+    link_static_release_static: [string];
+    source_paths: [string];   // extra source roots resolved relative to
                                // project_root, e.g. ["../../compiler/src",
                                // "../../stdlib"] for tools that depend on
                                // the compiler library or stdlib sources.
@@ -367,6 +411,9 @@ type struct ProjectConfig {
     /// bindings on a cache miss.  Empty when the project pins no vendor libs.
     /// See `VendorPin`.
     vendor_pins: [VendorPin];
+
+    /// Every `[profile.<name>]` table, in the order written.
+    profile_tables: [ProfileTable];
 
     /// `[test] format = "..."` - preferred output format for the
     /// project's test runner. One of "plain" / "pretty" / "compact",
@@ -422,12 +469,16 @@ type struct ProjectConfig {
             link_system_windows:  [],
             link_search_windows:  [],
             link_static_windows:  [],
+            link_system_release_static: [],
+            link_search_release_static: [],
+            link_static_release_static: [],
             source_paths: [],
             lib:          LibTarget::empty(),
             bins:         [],
             libs:         [],
             dependencies: [],
             vendor_pins:  [],
+            profile_tables: [],
             test_format:  "",
             test_color:   "",
             error_count:  0,
@@ -528,7 +579,7 @@ type struct ProjectConfig {
         }
 
         // Extract project root from the config file path
-        const project_root: string = path.parent_directory();
+        const project_root: string = String::from_str(Path::from(path).parent().unwrap_or(Path::from(".")).as_str()).into_raw();
 
         mut config: ProjectConfig = ProjectConfig::default();
         config.project_root = project_root;
@@ -552,8 +603,12 @@ type struct ProjectConfig {
         // section, or -1 when not inside one.  Set when the section header is
         // seen (mirrors current_bin_idx for `[[bin]]`).
         mut current_vendor_idx: i64  = -1;
+        // Index into config.profile_tables for the current `[profile.<name>]`
+        // section, or -1 when not inside one.
+        mut current_profile_idx: i64 = -1;
         mut pos: i64 = 0;
         const len: i64 = content.length() as i64;
+        const content_text: Str = Str::new(content);
 
         while (pos < len) {
             // Extract one line
@@ -561,11 +616,11 @@ type struct ProjectConfig {
             while (pos < len && content[pos] != 10) {  // 10 = '\n'
                 pos += 1;
             }
-            const line: string = content.substring(line_start, pos - line_start);
+            const line: Str = content_text.byte_substring(line_start, pos);
             if (pos < len) { pos += 1; }  // skip '\n'
 
             // Skip empty lines and comments
-            const trimmed: string = line.trim();
+            const trimmed: string = String::from_str(line.trim()).into_raw();
             if (trimmed.length() == 0) { continue; }
             if (trimmed[0] == 35) { continue; }  // 35 = '#'
 
@@ -580,7 +635,7 @@ type struct ProjectConfig {
                     // [[bin]] -> section "bin", push a fresh BinTarget;
                     // [[lib]] -> section "lib", push a fresh LibTarget (the
                     // workspace form, distinct from the singular `[lib]`).
-                    current_section = trimmed.substring(2, t_len - 4);
+                    current_section = String::from_str(Str::new(trimmed).byte_substring(2, t_len - 2)).into_raw();
                     current_vendor_idx = -1;
                     if (current_section.eq("bin")) {
                         config.bins.push(BinTarget::empty());
@@ -595,18 +650,25 @@ type struct ProjectConfig {
                         current_lib_idx = -1;
                     }
                 } else {
-                    const close: i64 = trimmed.find_char(93 as i8);  // 93 = ']'
+                    const close: i64 = Str::new(trimmed).find_byte(93).unwrap_or(-1);  // 93 = ']'
                     if (close > 1) {
-                        current_section = trimmed.substring(1, close - 1);
+                        current_section = String::from_str(Str::new(trimmed).byte_substring(1, close)).into_raw();
                     }
                     current_bin_idx = -1;
                     current_lib_idx = -1;
                     current_vendor_idx = -1;
+                    current_profile_idx = -1;
+                    if (Str::new(current_section).starts_with("profile.")) {
+                        const pname: string = String::from_str(
+                            Str::new(current_section).byte_substring(8, current_section.length() as i64)).into_raw();
+                        config.profile_tables.push(ProfileTable::empty(pname));
+                        current_profile_idx = config.profile_tables.length() as i64 - 1;
+                    }
                     // `[vendor.<Name>]` -> push a fresh pin and track its index,
                     // so the dotted-section keys below land on the right pin.
-                    if (current_section.starts_with("vendor.")) {
-                        const vname: string = current_section.substring(
-                            7, current_section.length() as i64 - 7);
+                    if (Str::new(current_section).starts_with("vendor.")) {
+                        const vname: string = String::from_str(
+                            Str::new(current_section).byte_substring(7, current_section.length() as i64)).into_raw();
                         config.vendor_pins.push(VendorPin::empty(vname));
                         current_vendor_idx = config.vendor_pins.length() as i64 - 1;
                     }
@@ -615,17 +677,17 @@ type struct ProjectConfig {
             }
 
             // Parse key = value
-            const eq_pos: i64 = trimmed.find_char(61 as i8);  // 61 = '='
+            const eq_pos: i64 = Str::new(trimmed).find_byte(61).unwrap_or(-1);  // 61 = '='
             if (eq_pos < 0) { continue; }
 
-            const key_slice: string = trimmed.substring(0, eq_pos);
-            const key: string   = key_slice.trim();
-            const val_slice: string = trimmed.substring(eq_pos + 1, trimmed.length() as i64 - eq_pos - 1);
-            const raw_val: string = val_slice.trim();
+            const trimmed_text: Str = Str::new(trimmed);
+            const key: string   = String::from_str(trimmed_text.byte_substring(0, eq_pos).trim()).into_raw();
+            const raw_val: string = String::from_str(
+                trimmed_text.byte_substring(eq_pos + 1, trimmed_text.length()).trim()).into_raw();
             // A quoted value is the text between its quotes.
             const quoted: boolean = raw_val.length() >= 2
-                                 && raw_val.starts_with("\"") && raw_val.ends_with("\"");
-            const val: string = if (quoted) { raw_val.substring(1, raw_val.length() as i64 - 2) }
+                                 && Str::new(raw_val).starts_with("\"") && Str::new(raw_val).ends_with("\"");
+            const val: string = if (quoted) { String::from_str(Str::new(raw_val).byte_substring(1, raw_val.length() as i64 - 1)).into_raw() }
                                 else        { raw_val };
 
             // `[vendor.<Name>]` pins use a dynamic section name, so they can't
@@ -634,6 +696,16 @@ type struct ProjectConfig {
             if (current_vendor_idx >= 0) {
                 match (key) {
                     "triple" => { config.vendor_pins[current_vendor_idx].triple = val; }
+                    _ => { ProjectConfig::report_unknown_key(current_section, key); }
+                }
+                continue;
+            }
+            if (current_profile_idx >= 0) {
+                match (key) {
+                    "overflow_checks" => {
+                        config.profile_tables[current_profile_idx].overflow_checks =
+                            Option::Some(ProjectConfig::parse_bool(val));
+                    }
                     _ => { ProjectConfig::report_unknown_key(current_section, key); }
                 }
                 continue;
@@ -736,6 +808,14 @@ type struct ProjectConfig {
                         _ => { ProjectConfig::report_unknown_key("link.windows", key); }
                     }
                 }
+                "link.release-static" => {
+                    match (key) {
+                        "system" => { config.link_system_release_static = ProjectConfig::parse_string_array(raw_val); }
+                        "search" => { config.link_search_release_static = ProjectConfig::parse_string_array(raw_val); }
+                        "static" => { config.link_static_release_static = ProjectConfig::parse_string_array(raw_val); }
+                        _ => { ProjectConfig::report_unknown_key("link.release-static", key); }
+                    }
+                }
                 "lib" => {
                     // current_lib_idx >= 0 => inside a `[[lib]]` array member;
                     // otherwise the singular `[lib]` section.
@@ -749,6 +829,21 @@ type struct ProjectConfig {
                         match (key) {
                             "name"       => { config.lib.name = val; }
                             "source_dir" => { config.lib.source_dir = val; }
+                            "version"    => {
+                                config.lib.version = val;
+                                if (Version::parse(str::Str::from(val)).is_none()) {
+                                    fmt::eprintln(f"error: [lib] version \"{val}\" is not a version");
+                                    match (Version::nearest(str::Str::from(val))) {
+                                        Option::Some(meant) => {
+                                            fmt::eprintln(f"  help: write it as MAJOR.MINOR.PATCH: `version = \"{meant.text()}\"`");
+                                        }
+                                        Option::None => {
+                                            fmt::eprintln("  help: a version is MAJOR.MINOR.PATCH, optionally with a pre-release: `version = \"0.1.0\"`, `version = \"1.0.0-rc.1\"`");
+                                        }
+                                    }
+                                    config.error_count += 1;
+                                }
+                            }
                             _ => { ProjectConfig::report_unknown_key("lib", key); }
                         }
                     }
@@ -763,7 +858,7 @@ type struct ProjectConfig {
                     }
                 }
                 "dependencies" => {
-                    // KEY = { path = "...", alias = "..." }   (path dep)
+                    // KEY = { path = "..." }                  (path dep)
                     // KEY = { git = "...", version = "..." }  (git dep)
                     config.dependencies.push(Dependency::named(str::Str::from(key)));
                     const idx: i64 = config.dependencies.length() as i64 - 1;
@@ -773,9 +868,9 @@ type struct ProjectConfig {
                 "profile" => {
                     // `[profile] default = "debug"|"release"` selects the
                     // default build profile when the CLI doesn't pass one.
-                    // Per-profile knob tables (`[profile.debug]` etc.) are not
-                    // parsed yet; the built-in mapping (release => O2/no-debug,
-                    // debug => O0/+debug) is applied in the compiler instance.
+                    // The built-in mapping (release => O2/no-debug, debug =>
+                    // O0/+debug) is applied in the compiler instance; a
+                    // `[profile.<name>]` table is read above.
                     match (key) {
                         "default" => { config.profile = val; }
                         _ => { ProjectConfig::report_unknown_key("profile", key); }
@@ -1010,6 +1105,22 @@ type struct ProjectConfig {
         return name.eq("debug");
     }
 
+    /// Whether the profile `name` checks integer arithmetic for overflow:
+    /// its `[profile.<name>]` table's `overflow_checks` where the last such
+    /// table sets it, else true for `debug` and false for every other
+    /// profile.  The optimization level has no part in it.
+    overflow_checks_for(&this, name: string) -> boolean {
+        mut checks: boolean = name.eq("debug");
+        for (mut i: i64 = 0; i < this.profile_tables.length(); i++) {
+            if (!this.profile_tables[i].name.eq(name)) { continue; }
+            match (this.profile_tables[i].overflow_checks) {
+                Option::Some(set) => { checks = set; }
+                Option::None      => { }
+            }
+        }
+        return checks;
+    }
+
     /// Search for a cryoconfig file starting from `start_dir` and walking upward.
     /// Returns the path to the cryoconfig file, or "" if not found.
     static find_cryoconfig(start_dir_text: string) -> string {
@@ -1021,7 +1132,7 @@ type struct ProjectConfig {
         }
 
         // Walk upward by stripping the last path component
-        const parent: string = start_dir.parent_directory();
+        const parent: string = String::from_str(Path::from(start_dir).parent().unwrap_or(Path::from(".")).as_str()).into_raw();
         if (parent.length() == 0 || parent.eq(start_dir)) {
             return "";  // reached root, not found
         }
@@ -1065,8 +1176,8 @@ type struct ProjectConfig {
         if (s == "off" || s == "serial" || s == "false" || s == "no") { return 1; }
         match (u64::parse_radix_prefix(str::Str::from(s_text).as_bytes(), 10)) {
             Option::Some(run) => {
-                if (run.0 < 1) { return 1; }   // 0 => serial
-                return run.0 as i64;
+                if (run.first < 1) { return 1; }   // 0 => serial
+                return run.first as i64;
             }
             Option::None => { return -1; }
         }
@@ -1096,7 +1207,7 @@ type struct ProjectConfig {
                 const start: i64 = i;
                 while (i < len && raw[i] != quote) { i += 1; }
                 if (i > start) {
-                    result.push(raw.substring(start, i - start));
+                    result.push(String::from_str(Str::new(raw).byte_substring(start, i)).into_raw());
                 }
                 if (i < len) { i += 1; }  // skip closing quote
                 continue;
@@ -1110,7 +1221,7 @@ type struct ProjectConfig {
                 end -= 1;
             }
             if (end > t_start) {
-                result.push(raw.substring(t_start, end - t_start));
+                result.push(String::from_str(Str::new(raw).byte_substring(t_start, end)).into_raw());
             }
         }
         return result;
@@ -1138,9 +1249,9 @@ type struct ProjectConfig {
     ///
     /// Accepted shapes:
     ///
-    ///   { path = "<rel>" [, alias = "<NS>"] }
+    ///   { path = "<rel>" }
     ///   { git  = "<url>", (version | tag | branch | rev) = "<v>"
-    ///                     [, subdir = "<sub>"] [, alias = "<NS>"] }
+    ///                     [, subdir = "<sub>"] }
     ///
     /// Unknown keys are a hard error, as is mixing `path` with any
     /// git-only key, supplying multiple ref selectors, or omitting the
@@ -1180,7 +1291,7 @@ type struct ProjectConfig {
             while (i < len && raw[i] != '=' && raw[i] != ' ' && raw[i] != '\t') {
                 i += 1;
             }
-            const key: string = raw.substring(k_start, i - k_start);
+            const key: string = String::from_str(Str::new(raw).byte_substring(k_start, i)).into_raw();
 
             // Skip to '='.
             while (i < len && raw[i] != '=') { i += 1; }
@@ -1198,7 +1309,7 @@ type struct ProjectConfig {
                 i += 1;
                 const v_start: i64 = i;
                 while (i < len && raw[i] != quote) { i += 1; }
-                value = raw.substring(v_start, i - v_start);
+                value = String::from_str(Str::new(raw).byte_substring(v_start, i)).into_raw();
                 if (i < len) { i += 1; }  // past closing quote
             } else {
                 const v_start: i64 = i;
@@ -1207,7 +1318,7 @@ type struct ProjectConfig {
                 while (end > v_start && (raw[end - 1] == ' ' || raw[end - 1] == '\t')) {
                     end -= 1;
                 }
-                value = raw.substring(v_start, end - v_start);
+                value = String::from_str(Str::new(raw).byte_substring(v_start, end)).into_raw();
             }
 
             if (key.eq("path")) {
@@ -1217,8 +1328,7 @@ type struct ProjectConfig {
                 dep.git_url = String::from_string(value);
                 saw_git = true;
             } else if (key.eq("version")) {
-                dep.ref_kind = GitRefKind::Version;
-                dep.ref_val  = String::from_string(value);
+                dep.version_requirement = String::from_string(value);
                 saw_version  = true;
             } else if (key.eq("tag")) {
                 dep.ref_kind = GitRefKind::Tag;
@@ -1236,10 +1346,17 @@ type struct ProjectConfig {
                 dep.subdir = String::from_string(value);
                 saw_subdir = true;
             } else if (key.eq("alias")) {
-                dep.alias = String::from_string(value);
+                fmt::eprintln(f"error: dependency '{dep.name}' uses the key `alias`, which a dependency does not take");
+                fmt::eprintln(f"  help: an import names a dependency's modules by the namespace its files declare; remove `alias = \"{value}\"`");
+                errors += 1;
             } else {
                 fmt::eprintln(f"error: dependency '{dep.name}' uses unknown key '{key}'");
-                fmt::eprintf("  recognized keys: path, git, version, tag, branch, rev, subdir, alias\n");
+                const known: [Str] = [Str::new("path"), Str::new("git"), Str::new("version"), Str::new("tag"),
+                                      Str::new("branch"), Str::new("rev"), Str::new("subdir")];
+                match (find_best_candidate(Str::from(key), &known)) {
+                    Option::Some(at) => { fmt::eprintln(f"  help: write `{known[at]} = \"{value}\"`; the keys are path, git, version, tag, branch, rev and subdir"); }
+                    Option::None     => { fmt::eprintln("  help: the keys are path, git, version, tag, branch, rev and subdir"); }
+                }
                 errors += 1;
             }
         }
@@ -1265,28 +1382,58 @@ type struct ProjectConfig {
         }
 
         mut ref_count: i64 = 0;
-        if (saw_version) { ref_count += 1; }
         if (saw_tag)     { ref_count += 1; }
         if (saw_branch)  { ref_count += 1; }
         if (saw_rev)     { ref_count += 1; }
 
+        if (saw_version && Requirement::parse(dep.version_requirement.as_str()).is_none()) {
+            fmt::eprintln(f"error: dependency '{dep.name}' has the version requirement \"{dep.version_requirement}\", which is not one");
+            match (Version::nearest(dep.version_requirement.as_str())) {
+                Option::Some(meant) => {
+                    fmt::eprintln(f"  help: write `version = \"{meant.text()}\"`, which accepts {meant.text()} and the later versions that do not break it");
+                }
+                Option::None => {
+                    fmt::eprintln("  help: a requirement is a version, whole or in part, after an optional `^`, `~` or `=`: `version = \"0.1\"`, `version = \"^1.2.3\"`, `version = \"~1.2\"`");
+                }
+            }
+            errors += 1;
+        }
+
         if (saw_git) {
             dep.kind = DepKind::Git;
-            if (ref_count == 0) {
-                fmt::eprintln(f"error: git dependency '{dep.name}' must specify one of `version`, `tag`, `branch`, or `rev`");
-                errors += 1;
-            } else if (ref_count > 1) {
-                fmt::eprintln(f"error: git dependency '{dep.name}' specifies more than one of `version`, `tag`, `branch`, `rev`; pick one");
+            if (ref_count > 1) {
+                fmt::eprintln(f"error: git dependency '{dep.name}' names more than one of `tag`, `branch`, `rev`");
+                fmt::eprintln("  help: keep one of them; with none, the dependency is the head of the repository's default branch");
                 errors += 1;
             }
             if (dep.git_url.length() == 0) {
                 fmt::eprintln(f"error: git dependency '{dep.name}' has empty `git` URL");
                 errors += 1;
+            } else {
+                match (GitUrl::transport_of(dep.git_url.as_str())) {
+                    Result::Ok(_) => { }
+                    Result::Err(reason) => {
+                        fmt::eprintln(f"error: git dependency '{dep.name}' is refused: its URL `{dep.git_url}` {reason}");
+                        fmt::eprintln("  help: a git dependency's URL is `https://host/path`, `ssh://host/path`, `user@host:path`, or `file:///path` for a repository on this machine");
+                        errors += 1;
+                    }
+                }
+            }
+            if (saw_tag || saw_branch || saw_rev) {
+                match (GitUrl::ref_refusal(dep.ref_val.as_str())) {
+                    Option::Some(reason) => {
+                        const ref_key: str::Str = GitRefKind::key_name(dep.ref_kind);
+                        fmt::eprintln(f"error: git dependency '{dep.name}' is refused: its `{ref_key}` value `{dep.ref_val}` {reason}");
+                        errors += 1;
+                    }
+                    Option::None => { }
+                }
             }
         } else if (saw_path) {
             dep.kind = DepKind::Path;
             if (ref_count > 0 || saw_subdir) {
-                fmt::eprintln(f"error: path dependency '{dep.name}' may not use `version`/`tag`/`branch`/`rev`/`subdir` (those are git-only)");
+                fmt::eprintln(f"error: path dependency '{dep.name}' may not use `tag`/`branch`/`rev`/`subdir` (those are git-only)");
+                fmt::eprintln(f"  help: a path dependency is the directory it names: `{dep.name} = {{ path = \"{dep.path}\" }}`");
                 errors += 1;
             }
         } else {
@@ -1304,12 +1451,12 @@ type struct ProjectConfig {
     /// `path`?  Catches `https://`, `http://`, `git://`, `ssh://`, the
     /// `git@host:path` SCP-ish form, and bare `*.git` paths.
     static looks_like_url(s: str::Str) -> boolean {
-        if (s.starts_with(&str::Str::from("http://")))  { return true; }
-        if (s.starts_with(&str::Str::from("https://"))) { return true; }
-        if (s.starts_with(&str::Str::from("git://")))   { return true; }
-        if (s.starts_with(&str::Str::from("ssh://")))   { return true; }
-        if (s.starts_with(&str::Str::from("git@")))     { return true; }
-        return s.ends_with(&str::Str::from(".git"));
+        if (s.starts_with(str::Str::from("http://")))  { return true; }
+        if (s.starts_with(str::Str::from("https://"))) { return true; }
+        if (s.starts_with(str::Str::from("git://")))   { return true; }
+        if (s.starts_with(str::Str::from("ssh://")))   { return true; }
+        if (s.starts_with(str::Str::from("git@")))     { return true; }
+        return s.ends_with(str::Str::from(".git"));
     }
 }
 
@@ -1331,6 +1478,9 @@ implement trait Clone for struct ProjectConfig {
         mut link_system_windows_c: [string] = [];
         mut link_search_windows_c: [string] = [];
         mut link_static_windows_c: [string] = [];
+        mut link_system_release_static_c: [string] = [];
+        mut link_search_release_static_c: [string] = [];
+        mut link_static_release_static_c: [string] = [];
         mut source_paths_c:  [string]      = [];
         mut bins_c:          [BinTarget]   = [];
         mut libs_c:          [LibTarget]   = [];
@@ -1345,11 +1495,16 @@ implement trait Clone for struct ProjectConfig {
         for (mut i: i64 = 0; i < this.link_system_windows.length(); i++) { link_system_windows_c.push(this.link_system_windows[i]); }
         for (mut i: i64 = 0; i < this.link_search_windows.length(); i++) { link_search_windows_c.push(this.link_search_windows[i]); }
         for (mut i: i64 = 0; i < this.link_static_windows.length(); i++) { link_static_windows_c.push(this.link_static_windows[i]); }
+        for (mut i: i64 = 0; i < this.link_system_release_static.length(); i++) { link_system_release_static_c.push(this.link_system_release_static[i]); }
+        for (mut i: i64 = 0; i < this.link_search_release_static.length(); i++) { link_search_release_static_c.push(this.link_search_release_static[i]); }
+        for (mut i: i64 = 0; i < this.link_static_release_static.length(); i++) { link_static_release_static_c.push(this.link_static_release_static[i]); }
         for (mut i: i64 = 0; i < this.source_paths.length(); i++)  { source_paths_c.push(this.source_paths[i]); }
         for (mut i: i64 = 0; i < this.bins.length(); i++)          { bins_c.push(this.bins[i]); }
         for (mut i: i64 = 0; i < this.libs.length(); i++)          { libs_c.push(this.libs[i]); }
         for (mut i: i64 = 0; i < this.dependencies.length(); i++)  { deps_c.push(this.dependencies[i].clone()); }
         for (mut i: i64 = 0; i < this.vendor_pins.length(); i++)   { vendor_pins_c.push(this.vendor_pins[i]); }
+        mut profile_tables_c: [ProfileTable] = [];
+        for (mut i: i64 = 0; i < this.profile_tables.length(); i++) { profile_tables_c.push(this.profile_tables[i]); }
         return ProjectConfig {
             project_name:  this.project_name,
             output_dir:    this.output_dir,
@@ -1380,12 +1535,16 @@ implement trait Clone for struct ProjectConfig {
             link_system_windows:  link_system_windows_c,
             link_search_windows:  link_search_windows_c,
             link_static_windows:  link_static_windows_c,
+            link_system_release_static: link_system_release_static_c,
+            link_search_release_static: link_search_release_static_c,
+            link_static_release_static: link_static_release_static_c,
             source_paths:  source_paths_c,
             lib:           this.lib,
             bins:          bins_c,
             libs:          libs_c,
             dependencies:  deps_c,
             vendor_pins:   vendor_pins_c,
+            profile_tables: profile_tables_c,
             test_format:   this.test_format,
             test_color:    this.test_color,
             error_count:   this.error_count,

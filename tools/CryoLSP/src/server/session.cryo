@@ -13,8 +13,15 @@
 ///! its diagnostics and is then released, leaving the previous answers in
 ///! place - a half-typed line does not take every answer away.
 ///!
+///! A project lives while it answers for an open document: when a close
+///! leaves it answering none, it is released with its analyses, and a
+///! change on disk to a file of a project that does not exist makes none.
+///! An analysis is a whole program and the standard library, so a project
+///! kept past its last document grows the server by one analysis for every
+///! project ever opened or touched on disk.
+///!
 ///! An analysis runs when a project's first file is opened, when one of its
-///! files is saved, and when a `.cryo` file changes on disk.  Edits between
+///! files is saved, and when a `.cryo` file of it changes on disk.  Edits between
 ///! saves change only the buffers; positions are carried between a buffer
 ///! and the text its analysis read by `docs::Document`.  Every analysis
 ///! reads every open buffer in place of its file.  While one runs, the
@@ -48,7 +55,7 @@ import compiler::project_config::{ ProjectConfig };
 import compiler::diag::diagnostic;
 import compiler::diag::severity::{ Severity };
 import compiler::instance;
-import compiler::codegen::ast_arena;
+import compiler::ast::node_arena;
 
 import lsp::protocol::conv;
 import lsp::server::docs;
@@ -84,7 +91,7 @@ type struct Analysis {
     /// Make this analysis's arena the published one before its context is
     /// read: frees and reallocations route by the published arena.
     publish_arena(&this) -> void {
-        if (this.arena != null) { ast_arena::cryo_ast_arena_set_current(this.arena); }
+        if (this.arena != null) { node_arena::cryo_ast_arena_set_current(this.arena); }
     }
 
     /// Reclaim the context in bulk, then the buffers it pointed into.
@@ -93,7 +100,7 @@ type struct Analysis {
             // Retract first: the allocator dereferences the published arena
             // on every free, so releasing it while published makes the next
             // free anywhere a wild read.
-            ast_arena::cryo_ast_arena_retract(this.arena);
+            node_arena::cryo_ast_arena_retract(this.arena);
             this.arena.release();
             libc::free(this.arena as mut void*);
             this.arena = null;
@@ -193,8 +200,8 @@ type struct Project {
         a.arena = box_arena.into_raw();
         this.building = a.arena;
         this.instance.yield_hook = hook;
-        ast_arena::cryo_ast_arena_set_current(a.arena);
-        ast_arena::cryo_alloc_arena_set_active(true);
+        node_arena::cryo_ast_arena_set_current(a.arena);
+        node_arena::cryo_alloc_arena_set_active(true);
         mut overlays: [SourceOverride] = [];
         for (mut i: i64 = 0; i < overlay_paths.length(); i++) {
             overlays.push(SourceOverride {
@@ -204,7 +211,7 @@ type struct Project {
         }
         const build: instance::ProjectBuild = this.instance.compile_for_lsp_project(
             this.config.as_pointer() as string, focus_s, overlays);
-        ast_arena::cryo_alloc_arena_set_active(false);
+        node_arena::cryo_alloc_arena_set_active(false);
         this.building = null;
         a.ctx = build.ctx;
         mem::drop(overlay_paths);
@@ -257,15 +264,31 @@ type struct Project {
     /// cryoconfig and its key is this project's.
     owns(&this, path: str::Str) -> boolean {
         mut cfg: String = PathFinder::discover_project_cryoconfig(path);
-        mut key: String = if (cfg.length() == 0 || cfg.as_str().equals(&this.config.as_str())) {
-            Projects::key_for(cfg.as_str(), &this.layout, path)
+        const yes: boolean = this.owns_under(cfg.as_str(), path);
+        mem::drop(cfg);
+        return yes;
+    }
+
+    /// Whether file `path`, whose nearest cryoconfig is `cfg` (empty for
+    /// none), belongs to this project.
+    owns_under(&this, cfg: str::Str, path: str::Str) -> boolean {
+        mut key: String = if (cfg.length() == 0 || cfg.equals(&this.config.as_str())) {
+            Projects::key_for(cfg, &this.layout, path)
         } else {
             String::new()
         };
         const yes: boolean = key.as_str().equals(&this.key.as_str());
         mem::drop(key);
-        mem::drop(cfg);
         return yes;
+    }
+
+    /// Whether an open document is answered from this project: one of its
+    /// own files, or a library file its analysis holds.
+    answers_open(&this, docs: &docs::Docs) -> boolean {
+        for (d in docs.by_uri.value_references()) {
+            if (this.owns(d.path.as_str()) || this.holds_library(d.path.as_str())) { return true; }
+        }
+        return false;
     }
 
     /// The analysis whose diagnostics are owed: the last one, adopted or not.
@@ -309,12 +332,12 @@ type struct Project {
             };
             if (!is_error || (found && d.span.has_location())) { continue; }
             listed = listed + 1;
-            text.push("; ");
+            text.append("; ");
             if (d.span.has_location()) {
-                text.push(str::Str::new(d.span.file));
-                text.push(f":{d.span.start_line}: ");
+                text.append(str::Str::new(d.span.file));
+                text.append(f":{d.span.start_line}: ");
             }
-            text.push(d.message.as_str());
+            text.append(d.message.as_str());
         }
         if (found && listed == 0) {
             mem::drop(text);
@@ -328,7 +351,7 @@ type struct Project {
             const bytes: &Slice<u8> = text.as_bytes();
             while (cut > 0 && (bytes[cut] & 192) == 128) { cut = cut - 1; }
             text.truncate(cut);
-            text.push(" ...");
+            text.append(" ...");
         }
         return Option::Some(text);
     }
@@ -355,10 +378,13 @@ type struct Projects {
     analysing: boolean;
     /// How many analyses have run in this process.
     analyses: u64;
+    /// A document was closed: a project may now answer no open document,
+    /// and is owed its release (`release_unanswering`).
+    release_owed: boolean;
 
     static new() -> Projects {
         return Projects { by_key: HashMap::<String, Project>::new(), yield_hook: null,
-                          analysing: false, analyses: 0 };
+                          analysing: false, analyses: 0, release_owed: false };
     }
 
     /// Run project `p`'s owed analysis, unless one is already running.
@@ -392,11 +418,11 @@ type struct Projects {
         const member: i64 = layout.library_member_holding(c.as_pointer() as string);
         mem::drop(c);
         if (binary >= 0) {
-            key.push("#bin:");
-            key.push(str::Str::new(layout.bins[binary].name));
+            key.append("#bin:");
+            key.append(str::Str::new(layout.bins[binary].name));
         } else if (member >= 0) {
-            key.push("#lib:");
-            key.push(str::Str::new(layout.libs[member].name));
+            key.append("#lib:");
+            key.append(str::Str::new(layout.libs[member].name));
         }
         return key;
     }
@@ -425,14 +451,28 @@ type struct Projects {
         return best;
     }
 
-    /// The project whose analysis answers for file `path`: an analysed
-    /// project holding it as a library module, or else the project its own
-    /// directory names.  A library file never becomes a project of its own
-    /// while an analysis holds it, so jumping into the standard library
-    /// starts no analysis of the library.
-    project_for(mut &this, path: str::Str) -> mut Project* {
+    /// The project already made whose analysis answers for file `path`: an
+    /// analysed project holding it as a library module, or else the
+    /// project its own directory names; null when there is none.
+    existing_project_for(mut &this, path: str::Str) -> mut Project* {
         const held: mut Project* = this.library_holder(path);
         if (held != null) { return held; }
+        mut cfg: String = PathFinder::discover_project_cryoconfig(path);
+        mut found: mut Project* = null;
+        for (p in this.by_key.values_mutable()) {
+            if (p.owns_under(cfg.as_str(), path)) { found = p; break; }
+        }
+        mem::drop(cfg);
+        return found;
+    }
+
+    /// The project whose analysis answers for file `path`
+    /// (`existing_project_for`), made when there is none.  A library file
+    /// never becomes a project of its own while an analysis holds it, so
+    /// jumping into the standard library starts no analysis of the library.
+    project_for(mut &this, path: str::Str) -> mut Project* {
+        const existing: mut Project* = this.existing_project_for(path);
+        if (existing != null) { return existing; }
         mut cfg: String = PathFinder::discover_project_cryoconfig(path);
         const layout: ProjectConfig = if (cfg.length() > 0) {
             this.layout_of(cfg.as_str())
@@ -440,10 +480,6 @@ type struct Projects {
             ProjectConfig::default()
         };
         mut key: String = Projects::key_for(cfg.as_str(), &layout, path);
-        match (this.by_key.get_mutable(&key)) {
-            Option::Some(p) => { mem::drop(key); mem::drop(cfg); return p; }
-            Option::None    => { }
-        }
         const p: Project = Project::new(key.as_str(), cfg.as_str(), layout);
         mem::drop(cfg);
         this.by_key.insert(String::from_str(key.as_str()), p);
@@ -468,9 +504,13 @@ type struct Projects {
 
     /// A file was saved, or changed on disk: its project is analysed again.
     /// A library file saved is analysed again as part of the project that
-    /// holds it, whose focus (its entry, or its target view) stays put.
+    /// holds it, whose focus (its entry, or its target view) stays put.  A
+    /// file no project answers for is no reason to make one: an analysis
+    /// answers only for open documents, and a change on disk to a project
+    /// with none open (a build's output, a rewrite across many projects)
+    /// would otherwise keep a whole analysis per project touched.
     note_saved(mut &this, path: str::Str) -> void {
-        const p: mut Project* = this.project_for(path);
+        const p: mut Project* = this.existing_project_for(path);
         if (p == null) { return; }
         if (p.holds_library(path)) {
             p.owed = true;
@@ -484,7 +524,31 @@ type struct Projects {
         p.set_focus(path);
     }
 
+    /// A document was closed: release, at the next flush, every project it
+    /// leaves answering no open document.
+    note_closed(mut &this) -> void { this.release_owed = true; }
+
+    /// Release every project that answers no open document
+    /// (`Project::answers_open`), with its analyses: one is made again when
+    /// a file of it is next opened.  Never while an analysis runs, since
+    /// the analysis and the requests answered between its modules hold
+    /// pointers to projects; it stays owed until the next flush.
+    release_unanswering(mut &this, docs: &docs::Docs) -> void {
+        if (!this.release_owed || this.analysing) { return; }
+        this.release_owed = false;
+        mut unanswering: Array<String> = Array::<String>::new();
+        for (p in this.by_key.value_references()) {
+            if (!p.answers_open(docs)) { unanswering.push(String::from_str(p.key.as_str())); }
+        }
+        for (key in unanswering.iterate_references()) {
+            mut released: Option<Project> = this.by_key.remove(&*key);
+            mem::drop(released);
+        }
+        mem::drop(unanswering);
+    }
+
     has_owed(&this) -> boolean {
+        if (this.release_owed) { return true; }
         for (p in this.by_key.value_references()) {
             if (p.owed || p.unpublished) { return true; }
         }
@@ -552,8 +616,8 @@ static discover_stdlib_root(fs_path: str::Str) -> String {
         if (dir.length() == 0) { mem::drop(dir); return String::new(); }
 
         mut probe: String = String::with_capacity(dir.length() + 16);
-        probe.push(dir.as_str());
-        probe.push("/stdlib/lib.cryo");
+        probe.append(dir.as_str());
+        probe.append("/stdlib/lib.cryo");
         probe.push_byte(0 as u8);
         const probe_len: i64 = probe.length() - 1;
         probe.truncate(probe_len);
@@ -562,8 +626,8 @@ static discover_stdlib_root(fs_path: str::Str) -> String {
         if (libc::access(p_cstr, 0 as i32) == 0 as i32) {
             // Found <dir>/stdlib/lib.cryo - return <dir>/stdlib.
             mut out: String = String::with_capacity(dir.length() + 8);
-            out.push(dir.as_str());
-            out.push("/stdlib");
+            out.append(dir.as_str());
+            out.append("/stdlib");
             out.push_byte(0 as u8);
             const out_len: i64 = out.length() - 1;
             out.truncate(out_len);
@@ -596,8 +660,8 @@ static discover_project_cryoconfig(fs_path: str::Str) -> String {
         if (dir.length() == 0) { mem::drop(dir); return String::new(); }
 
         mut candidate: String = String::with_capacity(dir.length() + 12);
-        candidate.push(dir.as_str());
-        candidate.push("/cryoconfig");
+        candidate.append(dir.as_str());
+        candidate.append("/cryoconfig");
         candidate.push_byte(0 as u8);
         const cand_len: i64 = candidate.length() - 1;
         candidate.truncate(cand_len);
@@ -649,7 +713,7 @@ static lsp_parent_dir(path: str::Str) -> String {
 /// the last logical byte.
 static build_cstring_buffer(s: str::Str) -> String {
     mut out: String = String::with_capacity(s.length() + 1);
-    out.push(s);
+    out.append(s);
     out.push_byte(0 as u8);
     out.truncate(s.length());                       // hide the NUL from length()
     return out;

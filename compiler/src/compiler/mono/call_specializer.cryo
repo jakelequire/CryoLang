@@ -35,6 +35,9 @@ import compiler::ast::cloner::{ ASTCloner };
 import compiler::ast::substituter::{ ASTTypeSubstituter };
 import compiler::ast::walk::{ Walk };
 import std::fmt;
+import std::fs::path::{ Path };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
 import compiler::ast::declaration::{
     DeclarationNode, DeclKind, DestructureDecl, FunctionDecl, GenericParamDecl,
     ImplBlock, MethodDecl, StructDecl, TraitDecl, UnionDecl, VarDecl
@@ -451,39 +454,43 @@ type struct MonoCallSpecializer {
                 this.walk_expr(oc.operand, res_ctx, subst);
                 this.settle_object_conversion(expr, oc, subst);
             }
+            // An operator's or an index's desugar (`*(a.index(i))`,
+            // `a.add(&b)`) is a method call that may need specialization
+            // (`Vec<i32>::index`).  It holds the node's operands themselves,
+            // so a node with one is walked through it alone: walking the
+            // operands beside it would reach every level of a nest of
+            // desugared nodes twice.  A desugar a bound licensed is dropped
+            // first where this copy's operand takes the primitive operator,
+            // and the operands are walked instead.
             ExprKind::ArrayAccess(aa) => {
-                this.walk_expr(aa.array, res_ctx, subst);
-                this.walk_expr(aa.index, res_ctx, subst);
-                // An index-operator-overload desugar (`*(a.index(i))`)
-                // is a method call that may need specialization (e.g.
-                // `Vec<i32>::index`); walk it so nested/generic
-                // instantiations are discovered.
                 if (aa.desugared_call != null) {
                     this.walk_expr(aa.desugared_call, res_ctx, subst);
+                } else {
+                    this.walk_expr(aa.array, res_ctx, subst);
+                    this.walk_expr(aa.index, res_ctx, subst);
                 }
             }
             ExprKind::Binary(be) => {
-                this.walk_expr(be.left, res_ctx, subst);
-                this.walk_expr(be.right, res_ctx, subst);
                 if (be.desugar_by_bound && be.desugared_call != null
                         && this.operand_takes_primitive_operator(be.left, subst, true)) {
                     be.desugared_call = null;
                 }
-                // An operator-overload desugar (`a.add(&b)`) is a method
-                // call that may need specialization (e.g. `Vec<i32>::add`);
-                // walk it so nested/generic instantiations are discovered.
                 if (be.desugared_call != null) {
                     this.walk_expr(be.desugared_call, res_ctx, subst);
+                } else {
+                    this.walk_expr(be.left, res_ctx, subst);
+                    this.walk_expr(be.right, res_ctx, subst);
                 }
             }
             ExprKind::Unary(ue) => {
-                this.walk_expr(ue.operand, res_ctx, subst);
                 if (ue.desugar_by_bound && ue.desugared_call != null
                         && this.operand_takes_primitive_operator(ue.operand, subst, false)) {
                     ue.desugared_call = null;
                 }
                 if (ue.desugared_call != null) {
                     this.walk_expr(ue.desugared_call, res_ctx, subst);
+                } else {
+                    this.walk_expr(ue.operand, res_ctx, subst);
                 }
             }
             ExprKind::Match(me) => {
@@ -598,14 +605,45 @@ type struct MonoCallSpecializer {
         const view: mut ExpressionNode* = this.binder.slice_view(ma.object);
         if (view == null) { return; }
         ma.object = view;
-        const method: DeclarationNode* = this.generic_registry.get_trait_decl(ma.resolved_trait).methods[ma.resolved_trait_slot];
+        const trait_decl: TraitDecl* = this.generic_registry.get_trait_decl(ma.resolved_trait);
+        const method: DeclarationNode* = trait_decl.methods[ma.resolved_trait_slot];
         const func: FunctionDecl* = DeclarationNode::fn_of(method);
+        // The trait's arguments in this copy: one that is the array itself
+        // (`Eq<[u8; 4]>`, what `Rhs = This` gives it) stands for the array
+        // as `This` does, and becomes the slice with it.
+        const array_type: TypeRef = this.receiver_owner(recv);
+        mut given: [TypeRef] = [];
+        for (mut k: i64 = 0; k < call.bound_trait_args.length(); k++) {
+            given.push(if (subst != null) { subst.apply(call.bound_trait_args[k], this.arena) } else { call.bound_trait_args[k] });
+        }
         for (mut i: i64 = 1; i < func.parameters.length() && i - 1 < call.arguments.length(); i++) {
-            if (!this.refers_to_this(DeclarationNode::var_of(func.parameters[i]).resolved_type)) { continue; }
+            const parameter: TypeRef = DeclarationNode::var_of(func.parameters[i]).resolved_type;
+            if (!this.refers_to_this(parameter)
+                    && !this.refers_to_argument(parameter, trait_decl, &given, array_type)) { continue; }
             const argument_view: mut ExpressionNode* = this.binder.slice_view(call.arguments[i - 1]);
             if (argument_view != null) { call.arguments[i - 1] = argument_view; }
         }
+        const slice_type: TypeRef = this.receiver_owner(view.resolved_type);
+        for (mut k: i64 = 0; k < given.length(); k++) {
+            if (given[k].equals(array_type)) { call.bound_trait_args[k] = slice_type; }
+        }
         call.template_recv = view.resolved_type;
+    }
+
+    /// Whether `ty`, a trait method's parameter type, is `&P` for a type
+    /// parameter `P` of `trait_decl` that `given`, the call's arguments to
+    /// the trait, binds to `array_type`.
+    refers_to_argument(&this, ty: TypeRef, trait_decl: TraitDecl*, given: &[TypeRef], array_type: TypeRef) -> boolean {
+        const t: Type* = this.arena.lookup(ty);
+        if (t == null || t.kind != TypeKind::Reference) { return false; }
+        const referent: Type* = this.arena.lookup(t.as_reference().referent);
+        if (referent == null || referent.kind != TypeKind::GenericParam) { return false; }
+        const param: GenericParamType* = referent.as_generic_param();
+        for (mut k: i64 = 0; k < trait_decl.generic_params.length() && k < given.length(); k++) {
+            const gp: GenericParamDecl* = DeclarationNode::generic_param_of(trait_decl.generic_params[k]);
+            if (gp != null && gp.sym_id.equals(param.param_sym)) { return given[k].equals(array_type); }
+        }
+        return false;
     }
 
     /// Whether `ty`, a trait method's parameter type, is `&This`.
@@ -976,10 +1014,10 @@ type struct MonoCallSpecializer {
         }
         // A bare generic-template struct used directly as a receiver (`this` in
         // `implement FormatWrite for struct String`, or `mut s: String` with all params
-        // defaulted) is NOT a materialized spec, so a generic method on it (`try_push<T>`)
+        // defaulted) is NOT a materialized spec, so a generic method on it (`try_append<T>`)
         // resolves to nothing in the lookup ladder and the call is left unpinned - 
         // codegen's name+arity fallback then picks an arbitrary sibling spec once more
-        // than one exists (e.g. try_push<Str> -> try_push<i32>, corrupting all
+        // than one exists (e.g. try_append<Str> -> try_append<i32>, corrupting all
         // formatting).  Canonicalize to the DEFAULT instantiation's emitted spec
         // (String<GlobalAllocator>) so the call pins a symbol that is actually emitted.
         if (t.kind == TypeKind::Struct) {
@@ -1125,7 +1163,7 @@ type struct MonoCallSpecializer {
         // told apart by its parameter-shaped mangle, and its owner-spec name is
         // the SAME across instantiations (the owner is one concrete type), so
         // two specs collapse onto the first emitted symbol.  Concretely
-        // `JsonExtract::as<T>() -> Option<T> where T: TryFrom<&JsonValue>`
+        // `Extract::as<T>() -> Option<T> where T: TryFrom<&Value>`
         // mangled to `...as...Option<boolean>` for EVERY `T`, and every
         // `as<i64>` / `as<Str>` call linked to the `as<boolean>` body.  Stamp
         // the `$MG...` method-spec args in that case too.  Iterator combinators
@@ -1709,6 +1747,40 @@ type struct MonoCallSpecializer {
         return null;
     }
 
+    /// The type a path through a type parameter (`T::compare`, taken as a
+    /// value or called) names its method on: the type the copy binds to the
+    /// parameter, an instantiation as the specialization minted for it.  A
+    /// reference is not looked through, as a receiver is: with `T` bound to
+    /// `&i64`, `T::compare` is the method an implementation for references
+    /// gives `&i64`, which takes the `& &i64` the path is handed, and never
+    /// `i64`'s, which would read the reference as the value.
+    path_owner(&this, named: TypeRef) -> TypeRef {
+        const t: Type* = this.arena.lookup(named);
+        if (t != null && t.kind == TypeKind::InstantiatedType && t.as_instantiated().has_resolved_type()) {
+            return t.as_instantiated().resolved_type;
+        }
+        return named;
+    }
+
+    /// Place on `owner` the copy of each head for every type or for the
+    /// references (`for T`, `for &T`) of the trait whose item `d` is, that
+    /// applies to `owner` and declares the item: what a path through a type
+    /// parameter taken as a value names when such a head is the owner's
+    /// implementation.  A written implementation and a head for every type
+    /// never both apply (E0308), and a reference has no written one
+    /// (E0104), so a head placed here is the owner's implementation.
+    place_value_blanket_implementations(mut &this, d: DefId, owner: TypeRef) -> void {
+        const slot: i64 = this.generic_registry.trait_item_position(d);
+        if (slot < 0 || this.arena.contains_generic_param(owner)) { return; }
+        const blanket: [DeclarationNode*] = this.generic_registry.blanket_heads_of(this.decl_index.defs.parent_of(d));
+        for (mut h: i64 = 0; h < blanket.length(); h++) {
+            const head: mut ImplBlock* = DeclarationNode::impl_of(blanket[h]);
+            if (this.generic_registry.trait_item_method(head, slot) == null) { continue; }
+            if (!this.trait_spec.trait_checker.impl_applies(head, owner, 0)) { continue; }
+            this.blanket_implementation(blanket[h], owner);
+        }
+    }
+
     /// The type a receiver's methods are read from: `recv` behind any
     /// pointer or reference, an instantiation as the specialization minted
     /// for it.  An instantiation not minted yet is answered as itself.
@@ -1784,7 +1856,7 @@ type struct MonoCallSpecializer {
                 scope.spec_owner = concrete;
             }
         }
-        const owner: TypeRef = this.receiver_owner(scope.spec_owner);
+        const owner: TypeRef = this.path_owner(scope.spec_owner);
         const ot: Type* = this.arena.lookup(owner);
         if (ot == null) { return; }
         // An owner instance not minted yet is queued for the drain, which
@@ -1794,6 +1866,7 @@ type struct MonoCallSpecializer {
             this.queued_path_values.push(scope_e);
             return;
         }
+        this.place_value_blanket_implementations(scope.template_method, owner);
         const m_decl: DeclarationNode* = this.recorded_method_on(scope.template_method, owner);
         const m: MethodDecl* = DeclarationNode::method_of(m_decl);
         if (m == null || m.func == null) { return; }
@@ -1856,35 +1929,56 @@ type struct MonoCallSpecializer {
         if (heads.length() == 1) {
             return this.generic_registry.trait_item_method(DeclarationNode::impl_of(heads[0]), slot);
         }
-        // Several implementations of one generic trait (`TryFrom<&JsonValue>`
+        // Several implementations of one generic trait (`TryFrom<&Value>`
         // beside `TryFrom<i64>` for `u64`): the one the bound directing the
         // call names, whose method takes the parameters the bound gives it.
         mut found: DeclarationNode* = null;
         for (mut h: i64 = 0; h < heads.length(); h++) {
-            const m_decl: DeclarationNode* = this.generic_registry.trait_item_method(DeclarationNode::impl_of(heads[h]), slot);
+            const head: mut ImplBlock* = DeclarationNode::impl_of(heads[h]);
+            const m_decl: DeclarationNode* = this.generic_registry.trait_item_method(head, slot);
             const m: MethodDecl* = DeclarationNode::method_of(m_decl);
-            if (m == null || !this.takes_bound_params(m_decl, call)) { continue; }
+            if (m == null || !this.takes_bound_params(head, m_decl, call, owner)) { continue; }
             if (found != null) { return null; }
             found = m_decl;
         }
         return found;
     }
 
-    /// Whether `m`'s parameters after its receiver are exactly the call's
-    /// `bound_params`, in order.  A call no bound directs takes nothing.
-    takes_bound_params(&this, m_decl: DeclarationNode*, call: CallExpr*) -> boolean {
+    /// Whether `m`, `head`'s method, takes the call's `bound_params` after
+    /// its receiver, in order.  A parameter written in a type the
+    /// implementation lends its methods (`E` in `implement<E> trait From<E>
+    /// for ErrorReport where E: Error`) takes what it unifies with, and the
+    /// head is then the bound's only when it applies at the trait arguments
+    /// those bindings give it, its where-clause included; any other
+    /// parameter takes exactly its own type.  A call no bound directs takes
+    /// nothing.
+    takes_bound_params(&this, head: mut ImplBlock*, m_decl: DeclarationNode*, call: CallExpr*, owner: TypeRef) -> boolean {
         const m: MethodDecl* = DeclarationNode::method_of(m_decl);
         if (m.func == null || call.bound_params.length() == 0) { return false; }
-        mut k: i64 = 0;
+        mut formals: [TypeRef] = [];
         for (mut i: i64 = 0; i < DeclarationNode::fn_of(m.func).parameters.length(); i++) {
-            const p_decl: DeclarationNode* = DeclarationNode::fn_of(m.func).parameters[i];
-            const p: VarDecl* = DeclarationNode::var_of(p_decl);
+            const p: VarDecl* = DeclarationNode::var_of(DeclarationNode::fn_of(m.func).parameters[i]);
             if (p == null) { return false; }
-            if (p.is_receiver()) { continue; }
-            if (k >= call.bound_params.length() || !p.resolved_type.equals(call.bound_params[k])) { return false; }
-            k += 1;
+            if (!p.is_receiver()) { formals.push(p.resolved_type); }
         }
-        return k == call.bound_params.length();
+        if (formals.length() != call.bound_params.length()) { return false; }
+        mut lent: [TypeRef] = [];
+        for (mut i: i64 = 0; i < formals.length(); i++) { this.arena.generic_params_in(formals[i], &lent); }
+        mut infer: InferCtx = InferCtx::for_template(this.arena, lent);
+        for (mut i: i64 = 0; i < formals.length(); i++) {
+            if (!this.arena.contains_generic_param(formals[i])) {
+                if (!formals[i].equals(call.bound_params[i])) { return false; }
+            } else if (!infer.unify(formals[i], call.bound_params[i])) {
+                return false;
+            }
+        }
+        if (infer.params.length() == 0) { return true; }
+        const bindings: TypeSubstitution = TypeSubstitution::from_params(&infer.params, &infer.bindings);
+        mut trait_args: [TypeRef] = [];
+        for (mut i: i64 = 0; i < head.trait_arg_types.length(); i++) {
+            trait_args.push(bindings.apply(head.trait_arg_types[i], this.arena));
+        }
+        return this.trait_spec.trait_checker.impl_applies_at(head, head.trait_def, &trait_args, owner, 0);
     }
 
     /// The method of `owner` the definition `d` a path recorded names: a
@@ -2188,7 +2282,15 @@ type struct MonoCallSpecializer {
         for (mut i: i64 = 0; i < this.queued_binds.length(); i++) {
             const call: mut CallExpr* = this.queued_binds[i];
             if (call.resolved_callee.is_some()) { continue; }
-            const owner: TypeRef = this.receiver_owner(call.template_recv);
+            // A path names its method on the type itself; a receiver's
+            // call steps through it.
+            const path_call: boolean = ExpressionNode::scope_resolution_of(call.callee) != null
+                && !call.named_method.is_valid();
+            const owner: TypeRef = if (path_call) {
+                this.path_owner(call.template_recv)
+            } else {
+                this.receiver_owner(call.template_recv)
+            };
             const ot: Type* = this.arena.lookup(owner);
             if (ot == null) { continue; }
             if (ot.kind == TypeKind::InstantiatedType) {
@@ -2276,10 +2378,10 @@ type struct MonoCallSpecializer {
             const v_e: ExpressionNode* = this.queued_path_values[i];
             const v: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(v_e);
             if (v.resolved_callee.is_some()) { continue; }
-            const vfile: string = v_e.span.file;
+            const vfile: string = String::from_str(Path::from(v_e.span.file).file_name().unwrap_or(Str::new(""))).into_raw();
             mut d: Diagnostic = Diagnostic::error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
                 fmt::format("internal: the method `%s` taken as a value reached codegen with no instance (written at %s:%u)",
-                    this.intern_table.resolve(v.member_name), vfile.basename(), v_e.span.start_line));
+                    this.intern_table.resolve(v.member_name), vfile, v_e.span.start_line));
             d = d.at(v_e.span);
             this.diagnostics.emit(d);
         }
@@ -2370,10 +2472,10 @@ type struct MonoCallSpecializer {
             what = "method";
         }
         const where_fn: string = if (func != null) { this.intern_table.resolve(func.name) } else { "<no function>" };
-        const file: string = e.span.file;
+        const file: string = String::from_str(Path::from(e.span.file).file_name().unwrap_or(Str::new(""))).into_raw();
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
             fmt::format("internal: call to `%s` in `%s` reached codegen with no resolved %s (written at %s:%u)",
-                leaf, where_fn, what, file.basename(), e.span.start_line));
+                leaf, where_fn, what, file, e.span.start_line));
         d = d.at(e.span);
         this.diagnostics.emit(d);
     }

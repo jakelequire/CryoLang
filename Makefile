@@ -195,9 +195,9 @@ EXT_ID        := cryolang.cryo-analyzer
 EXT_VSIX      := $(EXT_DIR)/cryo-analyzer.vsix
 
 .DEFAULT_GOAL := help
-.PHONY: help cryo cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check check-fast lsp-check cross-check vendor-check api-index api-index-check doc-coverage-check doc-coverage-update examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
+.PHONY: help cryo cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check check-fast lsp-check cross-check vendor-check deps-flow api-index api-index-check doc-coverage-check doc-coverage-update examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
         pin-impl pin-linux-impl pin-windows-impl _pin-windows-do verify-pin verify-pin-clean incremental-check \
-        install uninstall clean lsp install-lsp cryogate cryosmith cryosmith-selftest smith-corpus-pin release release-linux release-windows
+        install uninstall clean lsp install-lsp cryogate cryosmith cryosmith-selftest smith-corpus-pin smith-coverage release release-linux release-windows install-check
 
 # The help text is printed by make itself (`$(info)`), not by a shell, so it
 # reads the same under cmd and sh.  A target added to this Makefile is added
@@ -239,12 +239,20 @@ Tests and gates
                          (ARGS=--merge after adding, --update after removing).
   make verify            Build once; census, examples, lsp-check, cross-check,
                          incremental-instance-check, incremental-runtime-check,
-                         runtime-abi-check, CryoSmith's pinned corpus
-                         (tests/smith-corpus, built in .verify/smith-corpus)
-                         and check-fast run
+                         runtime-abi-check, CryoSmith's pinned corpora
+                         (tests/smith-corpus and tests/smith-corpus-swarm,
+                         built in .verify/smith-corpus and
+                         .verify/smith-corpus-swarm), deps-flow and
+                         check-fast run
                          concurrently and their objects are hashed
                          (ARGS="--baseline HEAD --require-identical";
-                         --sequential runs them one at a time).
+                         --baseline-stdlib builds the baseline against
+                         HEAD's own stdlib, a home of its own in
+                         .verify/baseline; --sequential runs them one at
+                         a time).  A run
+                         whose every input matches a passing run's is
+                         replayed from .verify/tree-runs; program records
+                         are kept in .verify/programs.
   make check-fast        verify-selftest, verify-pin and cryosmith-selftest;
                          builds only cryogate, its unit tests and cryosmith,
                          with the pin.
@@ -253,12 +261,22 @@ Tests and gates
                          program; the feature switches; the static audit of
                          guarded division and shifts, and its plant; split
                          into parts run at once (`cryogate smith-selftest`,
-                         CRYOGATE_JOBS of them, default the logical CPUs).
-  make smith-corpus-pin  Re-pin tests/smith-corpus (verify's `smith` gate)
-                         after a CryoSmith generator version change: seeds 1
-                         to 24 built at -O0 and -O2 by the compiler under
-                         test, each one's hash written beside it.  Writes in
-                         .verify/smith-corpus.
+                         CRYOGATE_JOBS of them, default the logical CPUs,
+                         fewer when the host's free commit holds fewer).
+  make smith-corpus-pin  Re-pin tests/smith-corpus (verify's `smith` gate) and
+                         tests/smith-corpus-swarm (no verify gate: swarm is
+                         the nightly farm's; the pin is its only check) after
+                         a CryoSmith generator version change: seeds 1 to 24,
+                         default and `--swarm`, built at -O0 and -O2 by the
+                         compiler under test, each one's hash written beside
+                         it.  Writes in .verify/smith-corpus and
+                         .verify/smith-corpus-swarm.
+  make smith-coverage    How much of CryoSmith's programs runs: seeds 1 to
+                         12 generated with a probe in every block, built at
+                         -O0 by the compiler under test and run; the blocks,
+                         inner blocks and functions entered (`cryogate
+                         smith-coverage`; ARGS adds its options, `-- <generation
+                         options>` last).  Writes in .verify/smith-coverage.
   make verify-selftest   cryogate's checks (verify's, selfhost's and
                          verify-pin's among them), driven through
                          fixtures they must accept and refuse.
@@ -292,6 +310,10 @@ Tests and gates
                          is rebuilt with nothing else changed; writes
                          .verify/incremental-runtime.
   make vendor-check      Every constant shape survives `cryo vendor`.
+  make deps-flow         A library and a program made by `cryo init`, then
+                         fetch, run, test, a kept pin, update and an offline
+                         build against a git repository on this machine;
+                         the package cache is a scratch directory, removed.
   make verify-freestanding  The runtime's freestanding acceptance check
                          (from a Windows host, run inside WSL).
   make runtime-abi-check The lang-item registry (runtime/abi/lang_items.def)
@@ -322,7 +344,16 @@ Pins and release
   make verify-pin-clean  The same, and the pins were built from a clean tree.
   make release           Alias of release-linux.
   make release-linux     dist/ tarball with a static, stamped cryo (POSIX).
-  make release-windows   dist/ zip (POSIX host, cross-built).
+  make release-windows   dist/ zip (cross-built on a POSIX host; Git Bash
+                         builds it natively on Windows).
+  make install-check ARCHIVE=<file>
+                         The host OS's installer over a release archive, in a
+                         scratch home: install, build and run a two-module
+                         program, the install's files the archive's byte for
+                         byte after the installer, after builds (one needing
+                         archives it does not ship) and after an upgrade, a
+                         build with no C toolchain refused with E0705,
+                         uninstall (`cryogate install-check`).
   make install           Symlink bin/cryo and the stdlib into a prefix (POSIX).
   make uninstall         Remove those symlinks.
   make clean             Remove every build output in the tree: compiler,
@@ -656,16 +687,27 @@ endif
 cryosmith-selftest: $(CRYOSMITH) $(CRYOGATE)
 	@$(CRYOGATE_COMMAND) smith-selftest --smith "$(CRYOSMITH)"
 
-# Re-pin tests/smith-corpus, the corpus verify's `smith` gate checks, after
-# the generator version changes: seeds 1 to 24 at the default features, each
-# built at -O0 and -O2 and interpreted by the compiler under test, and each
-# hash written beside its seed once every program passes, the interpreter
-# agreeing on all of them.  `cryogate corpus-check --pin --interpret`.  The
-# known-compiler-bug list, tests/smith-known-bugs, is at the generator
-# version too, and is written at the new one by hand: each entry's seed is
-# run again and kept only where it still meets its bug.
+# Re-pin tests/smith-corpus, the corpus verify's `smith` gate checks, and
+# tests/smith-corpus-swarm, which no verify gate checks (swarm programs are
+# the nightly farm's; pinning them here is their check), after the generator
+# version changes: seeds 1 to 24 at the default features, and seeds 1 to 24 with
+# `--swarm`, each built at -O0 and -O2 and interpreted by the compiler under
+# test, and each hash written beside its seed once every program passes, the
+# interpreter agreeing on all of them.  `cryogate corpus-check --pin
+# --interpret`.  The known-compiler-bug list, tests/smith-known-bugs, is at
+# the generator version too, and is written at the new one by hand: each
+# entry's seed is run again and kept only where it still meets its bug.
 smith-corpus-pin: cryo $(CRYOGATE) $(CRYOSMITH)
 	@$(CRYOGATE_HEAVY) $(CRYOGATE_COMMAND) corpus-check --cryo "$(STAGE2_FILE)" --stdlib "$(ROOT)/stdlib" --work .verify/smith-corpus --pin tests/smith-corpus --first-seed 1 --count 24 --interpret
+	@$(CRYOGATE_HEAVY) $(CRYOGATE_COMMAND) corpus-check --cryo "$(STAGE2_FILE)" --stdlib "$(ROOT)/stdlib" --work .verify/smith-corpus-swarm --pin tests/smith-corpus-swarm --first-seed 1 --count 24 --interpret -- --swarm
+
+# How much of CryoSmith's programs runs: every statement-level block of
+# seeds 1 to 12 sets a probe when entered, each program built at -O0 by the
+# compiler under test and run, the counts summed.  `cryogate
+# smith-coverage`; ARGS adds options (`--floor P`, `--count K`, `--
+# --swarm`).
+smith-coverage: cryo $(CRYOGATE) $(CRYOSMITH)
+	@$(CRYOGATE_HEAVY) $(CRYOGATE_COMMAND) smith-coverage --cryo "$(STAGE2_FILE)" --stdlib "$(ROOT)/stdlib" --work .verify/smith-coverage --first-seed 1 --count 12 $(ARGS)
 
 # ---- CryoAnalyzer VS Code extension -----------------------------------
 # Builds and installs the server from the current tree (`lsp`), runs its
@@ -829,10 +871,16 @@ endif
 vendor-check: $(STAGE2_FILE) $(CRYOGATE)
 	@$(CRYOGATE_COMMAND) vendor --cryo "$(STAGE2_FILE)"
 
+# The dependency flow from `cryo init` to an offline build, against a git
+# repository on this machine and a scratch package cache (`cryogate
+# deps-flow`).  Needs `git` on PATH.
+deps-flow: $(STAGE2_FILE) $(CRYOGATE)
+	@$(CRYOGATE_COMMAND) deps-flow --cryo "$(STAGE2_FILE)" --stdlib "$(ROOT)/stdlib"
+
 # ---- one verification run ----------------------------------------------
 # Build once, then run census, examples, lsp-check, cross-check,
 # incremental-instance-check, incremental-runtime-check, runtime-abi-check,
-# CryoSmith's pinned corpus (tests/smith-corpus) and check-fast at the same
+# CryoSmith's pinned corpus (tests/smith-corpus), deps-flow and check-fast at the same
 # time, and hash the objects the census and examples compiled.
 # ARGS="--baseline HEAD" also compares those objects against a compiler built
 # from HEAD's compiler/src (in a clone under .verify/, cached), which is the
@@ -1091,10 +1139,24 @@ release-linux:
 release-windows:
 	@./scripts/build-release.sh windows
 
+# A release archive of this host's OS put in place by this checkout's
+# installer and used, upgraded and removed in a scratch home (`cryogate
+# install-check`).  ARCHIVE names it: scripts/build-release.sh builds one
+# (`linux --dynamic` on a host without the static LLVM libraries; Git Bash
+# runs it on Windows).  Run by hand; it installs nothing outside the scratch
+# home, and a host with no C toolchain fails it at the install.
+install-check: $(CRYOGATE)
+ifeq ($(ARCHIVE),)
+	@echo "usage: make install-check ARCHIVE=dist/cryo-<version>-<os>-x86_64.<zip|tar.gz>"
+	@exit 2
+else
+	@$(CRYOGATE_COMMAND) install-check --archive "$(ARCHIVE)" $(ARGS)
+endif
+
 # ---- dev install via symlink (the repo-local toolchain) ----------------
 # `make install` is the DEV install: symlink the committed bin/cryo +
 # stdlib into a prefix.  End users instead run the production downloader:
-#   curl -fsSL https://cryo-lang.org/install.sh | bash
+#   curl -fsSL https://cryolang.org/install.sh | bash
 install:
 	@./install.sh --dev
 

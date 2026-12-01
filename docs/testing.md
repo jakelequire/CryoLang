@@ -227,17 +227,27 @@ as a timeout rather than letting the whole run stall.
 ## 4. Running tests
 
 ```
-cryo test [PATTERN] [FLAGS]
+cryo test [PATTERN...] [FLAGS]
 ```
 
-`PATTERN` is an optional substring filter on the test's fully-qualified name.
+Each `PATTERN` is a substring filter, and every suite reads the same ones: a
+unit test runs when its fully-qualified name contains any of them, a
+compile-fail file when its file name does, a project when its directory's
+name does. With none, everything runs. `cryo test Parser E0301 json_config`
+runs the parser's unit tests, the compile-fail files for E0301 and the
+`json_config` project in one run, with one build of the unit suite.
+Patterns that select nothing in any suite the run reads fail it, so a
+misspelt one is not a green run of nothing: `cryo test Parsr` prints
+``error: no unit test, compile-fail file or project matches `Parsr` `` and
+exits 1. A unit test's name is its namespace path and function name
+(`TextConversions::...`), not its file's name.
 
 | Flag | Effect |
 | --- | --- |
 | `--suite=unit\|compile-fail\|projects` | Run one suite alone; without it all three run, in that order |
 | `--list` | List matching unit tests without running them (refused beside `--suite=compile-fail` or `--suite=projects`) |
 | `--ignored` | Run only the `![ignore]`-marked tests |
-| `--exact` | Treat `PATTERN` as an exact name, not a substring |
+| `--exact` | A unit test's name must be one `PATTERN`, whole, not contain one |
 | `-q`, `--quiet` | Terse output |
 | `--timeout=N` | Per-test wall-clock limit in seconds (default 60; `0` disables) |
 | `--format=plain\|pretty\|compact` | Output layout |
@@ -251,7 +261,10 @@ Environment overrides (useful in CI): `CRYO_TEST_TIMEOUT`, `CRYO_TEST_FORMAT`,
 
 A built test binary takes the same flags, and `-j N` for `--jobs`. A flag it
 does not know is an error: it prints the flag and its usage to stderr and exits
-with code 2 before running anything.
+with code 2 before running anything. Given patterns that no test's name
+matches, it exits with code 3 (`std::test::runner::NO_TEST_MATCHES_EXIT_CODE`),
+which `cryo test` reads as a unit suite that selected nothing rather than one
+that failed.
 
 `cryo test` hands every option the compiler declares no flag for to the test
 binary as written - `cryo test --no-capture` reaches the runner's
@@ -372,9 +385,35 @@ for any package: `[link]`, `[dependencies]`, target type), and `test.json` is
 
 | `test.json` field | Meaning |
 | --- | --- |
-| `"outcome"` | `"collect"` (default) / `"build"` / `"compile_fail"` / `"run"` / `"interpret"` |
+| `"outcome"` | `"collect"` (default) / `"build"` / `"compile_fail"` / `"run"` / `"interpret"` / `"command"` |
+| `"command"` | the compiler command a `"command"` project runs, verb first (below) |
 | `"ignore"` | `true` skips the project (reported as ignored) |
 | `"expect"` | per-outcome assertions (below) |
+| `"steps"` | commands of the compiler, and files the runner writes, before the outcome's own command (below) |
+| `"time_limit"` | the seconds each command the project runs (a step, the outcome's own command) may take; default 1200 |
+
+A command past its project's time limit is stopped with every process it
+started, and the project fails, whatever it expects:
+
+```
+test (project) p ... FAILED (stopped after 30 s, its time limit)
+```
+
+A build or a program that never ends would otherwise hold the whole run
+open with no verdict.
+
+A key written with a value of the wrong shape - `stdout_contains` as a list,
+`output_contains` as one string, `exit_code` as text, an `outcome` that
+names none of the six - makes the `test.json` malformed, and so does any other
+case below that says so. A malformed project fails, and its line names the
+key and the form it takes:
+
+```
+test (project) p ... FAILED (malformed test.json: "output_contains" is a list of strings, as in "output_contains": ["text"])
+```
+
+Read as absent, such a key would drop the assertion it spells and pass the
+project whatever it does.
 
 `make test-census` runs the suite with `-Werror=W0017`, which `cryo test`
 hands to every project's build too: a unit test or a project that discards a
@@ -441,6 +480,24 @@ row, printed whatever the count.
   { "outcome": "interpret", "arguments": ["main.cryo"], "expect": { "exit_code": 70 } }
   ```
 
+- **`command`** - run the compiler command `command` names (a list of
+  arguments, its verb first, as a step is written) and judge it by `expect`
+  as a build is judged: its exit, its streams and the file it writes. It gets
+  the suite's `--stdlib` and none of the build's flags. For a test of a
+  command other than `build`, `run` and `test`, above all one that must
+  refuse: a step must exit 0, so only the judged command can be expected to
+  fail. `command` is written exactly when the outcome is `command`; anything
+  else makes the file malformed.
+
+  ```json
+  {
+    "outcome": "command",
+    "steps": [["init", "build/twice", "--name=first", "--type=library"]],
+    "command": ["init", "build/twice", "--name=second", "--type=library"],
+    "expect": { "fails": true, "stderr_contains": ["already exists"] }
+  }
+  ```
+
 A project whose report carries a machine-applicable suggestion proves the
 fix with `applied`: besides its own outcome, a copy of the project (outside
 the tree, without its `build/`) is run with `cryo run --apply-fixes`, which
@@ -505,6 +562,69 @@ kept apart, so `expect` can say which stream a line belongs on:
   relative to the project; it is removed before the command runs and after
   it is read, so what is checked is always this run's.
 
+`steps` runs other commands of the same compiler first, in order, in the
+project's directory: each is a list of arguments, its verb first, and each
+gets the suite's `--stdlib`. A step runs only once the one before it
+succeeded, and the project's own command only once every step has; a failing step
+fails the project and its output is shown. A project with steps starts from
+no `build/` folder, so a step that writes there (`cryo init build/lib ...`)
+leaves only this run's files for the build and the `file` assertions to
+read:
+
+```json
+{
+  "outcome": "run",
+  "steps": [["init", "build/tally", "--name=tally-lib", "--type=library"]],
+  "expect": { "exit_code": 0 }
+}
+```
+
+`git_fixtures` gives a project git repositories with no network. Each
+fixture names a repository, a directory of the project (`from`) and its
+commits in order; each commit holds exactly the files of one directory below
+`from` (`tree`) and carries a tag, and the commits follow one another on the
+branch `main`, the repository's default. The project then runs in a copy of
+itself outside the tree: the runner builds each repository there with a
+fixed author and date and no user or system git configuration, so a
+commit's id is the same on every host and a test may write it in a `rev`,
+writes its
+`file://` URL wherever a cryoconfig of the copy says `{fixture:<name>}` (a
+fixture's own commits included, so one fixture package can depend on
+another), and sets `CRYO_HOME` to a cache of the copy's own. A step then
+fetches (`["fetch"]`) before the outcome builds. Such a project
+`requires: ["git"]`, which holds when `git` is on `PATH`:
+
+```json
+{
+  "outcome": "run",
+  "requires": ["git"],
+  "git_fixtures": [
+    { "name": "greeter", "from": "fixtures/greeter",
+      "commits": [ { "tree": "v1.0.0", "tag": "v1.0.0" },
+                   { "tree": "v1.1.0", "tag": "v1.1.0" } ] }
+  ],
+  "steps": [["fetch"]],
+  "expect": { "exit_code": 0 }
+}
+```
+
+A step can also be a file the runner writes itself, between two commands:
+`{"write": <path>, "text": <text>}`, the path relative to the project
+unless absolute, its missing parent directories made first. With
+`"fails": true` the write must be refused instead, and the step fails if it
+is not. In a project with git fixtures, `{cache:<fixture>@<tag>}` in a
+step's arguments or in a write's path stands for the directory the copy's
+package cache extracts that commit of that fixture to, so a project can
+change the cache between a fetch and a build:
+
+```json
+"steps": [
+  ["fetch"],
+  { "write": "{cache:greeter@v1}/src/lib.cryo", "text": "...", "fails": true },
+  { "write": "{cache:greeter@v1}/src/extra.cryo", "text": "namespace Greeting;\n" }
+]
+```
+
 A `.cryo` file named in `arguments` makes a `build` project a single-file
 build of that file (the directory then needs no `cryoconfig`), so the flags
 a single-file build takes are tested the same way:
@@ -528,7 +648,7 @@ individual tests (section 3). The `PATTERN` argument to `cryo test` filters proj
 directory name just as it filters tests by name.
 
 > Why JSON rather than the INI `cryoconfig` format? `test.json` is read by the
-> standard library's own `std::json` parser, and keeping test metadata in a
+> standard library's own `std::encoding::json` parser, and keeping test metadata in a
 > separate file leaves `cryoconfig` to mean exactly what it means for every
 > other package - the build.
 
@@ -583,10 +703,10 @@ the comparison reads:
   module's object in every archive both runs built is left out of the
   archive comparison, and at least one of them must have moved; a declared
   module whose archive objects are all unchanged fails, and so does a name
-  that is no module of the standard library.  A change to the library's
-  SOURCE never needs it: verify builds this tree's stdlib with both
-  compilers, so a source edit moves nothing there by construction - prove one
-  by building the library before and after at one path.
+  that is no module of the standard library.  An edit of the library's
+  SOURCE moves nothing there in the default run, which builds this tree's
+  stdlib with both compilers; a run against the baseline's own stdlib (below)
+  shows what it moves.
 - `moved-instances:<module>` in `tests/started-passing` - a standard-library
   module, by its full name, whose object in the unit suite's own build the
   change moves on purpose.  That object holds the generic instances of the
@@ -613,6 +733,30 @@ the comparison reads:
   one declares its member once per configuration whose archive it moved in.
   Against a baseline whose runtime is laid out as one archive per tier, the
   runtime population is reported as not compared: no member pairs with one.
+
+`ARGS="--baseline REV --baseline-stdlib --require-identical"` builds the
+baseline compiler and its programs against REV's own stdlib instead, in a
+home of its own in `.verify/baseline/`, so each object an edit of the stdlib
+moves shows, in the archives and in the programs, and is declared as above.
+Such a change declares those moves once, for that run.  The default run
+cannot show them, its two sides building one stdlib, so while the tree's
+stdlib differs from REV's it leaves the declared modules', projects' and
+examples' objects out without requiring them to have moved (`declared moved
+... left out, not judged`); a run against REV's own stdlib judges every
+declaration.  A stdlib change therefore passes both runs with
+`--require-identical`, and an undeclared move fails either.  The programs
+are this tree's tests, so one using API that REV's stdlib lacks fails the
+baseline - a unit test stops the whole unit build - and the run fails naming
+the refusal and the census log, and showing the two runs that can judge such
+a change: the default one, or `--baseline-stdlib` against a commit whose
+stdlib has that API.
+
+A baseline compiler lives in its home with the libraries it loads (on
+Windows `LLVM-C.dll` and `libclang.dll`, linked from `bin/`), and everything
+it runs is given a PATH holding no directory with either, so it loads its
+own and no other build's.  verify starts it once (`cryo version`) before its
+programs run; a home missing a library fails the run, naming the library
+and showing the command that has the next run build the home again.
 
 A line stays once committed: against a later baseline it is inert.
 Rewriting a line into another form with its reason kept declares nothing
@@ -696,7 +840,9 @@ can sit.
     {"name": "...", "method": "rename" | "prepareRename", "at": "...",
      "new_name": "...", "refused": "part of the reason"},
     {"name": "...", "method": "codeAction", "at": "...", "code": "W0001",
-     "old": "x", "new_text": "_x", "fix_at": "...", "fix_old": ""}
+     "old": "x", "new_text": "_x", "fix_at": "...", "fix_old": ""},
+    {"name": "...", "method": "formatting", "file": "src/main.cryo",
+     "expect": "the whole laid-out text" | null}
   ]
 }
 ```
@@ -719,6 +865,8 @@ can sit.
   `at`, asks for its actions, and passes when one quickfix replaces exactly
   `old`'s width there with `new_text`; a fix that edits elsewhere names that
   place with `fix_at` and the text it replaces there with `fix_old`.
+- A formatting check passes on one edit replacing the whole of the file's
+  text with `expect`, or with `null` on no edit at all.
 - A completion check may carry `"details": {"label": "text"}` (the item's
   detail holds the text) and `"trigger": ":"` (sent as the editor sends one
   the typed character triggered).

@@ -11,7 +11,7 @@
 namespace cryogate::lsp::run::server;
 
 import std::collections::array::{ Array };
-import std::collections::pair::{ Pair };
+import std::core::pair::{ Pair };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::mem;
@@ -24,9 +24,8 @@ import std::io::error::{ IoError };
 import std::io::file_descriptor;
 import std::io::file_descriptor::{ BorrowedFileDescriptor };
 import std::io::traits::{ Read, Write };
-import std::json::parser;
-import std::json::serializer;
-import std::json::value::{ JsonValue };
+import std::encoding::json;
+import std::encoding::value::{ Value };
 import std::process::child::{ Child, ChildStdin, ExitStatus };
 import std::process::command::{ Command, Stdio };
 import std::sync::channel;
@@ -68,7 +67,7 @@ private type struct OutputReader {
         mut frames: FrameBuffer = FrameBuffer::new();
         mut chunk: [u8; 65536] = [0; 65536];
         loop {
-            const count: i64 = match (pipe.read(&chunk[0], 65536)) {
+            const count: i64 = match (pipe.read(&chunk)) {
                 Result::Ok(count) => { count }
                 Result::Err(_)    => { 0 }
             };
@@ -105,12 +104,12 @@ private type struct ErrorReader {
         mut pending: String = String::new();
         mut chunk: [u8; 4096] = [0; 4096];
         loop {
-            const count: i64 = match (pipe.read(&chunk[0], 4096)) {
+            const count: i64 = match (pipe.read(&chunk)) {
                 Result::Ok(count) => { count }
                 Result::Err(_)    => { 0 }
             };
             if (count == 0) { break; }
-            pending.push(Str::from_raw(&chunk[0], count));
+            pending.append(Str::from_raw(&chunk[0], count));
             loop {
                 const text: Str = pending.as_str();
                 const end: i64 = match (text.find_byte('\n' as u8)) {
@@ -134,13 +133,15 @@ public type struct Server {
     private input: Option<ChildStdin>;
     private arrivals: Receiver<Arrival>;
     private readers: Array<JoinHandle<i32>>;
-    private responses: Array<Pair<String, JsonValue>>;
+    private responses: Array<Pair<String, Value>>;
     private output_ended: boolean;
     private next_id: i64;
+    /// How the server ended, once a wait has seen it end.
+    private exited: Option<ExitStatus>;
     /// The ids of the responses received so far, in arrival order.
     public arrived: Array<String>;
     /// Every notification received so far, in order.
-    public notifications: Array<JsonValue>;
+    public notifications: Array<Value>;
     /// Every line the server wrote to its error stream.
     public errors: Array<String>;
 
@@ -179,11 +180,12 @@ public type struct Server {
             input:         input,
             arrivals:      receiver,
             readers:       readers,
-            responses:     Array::<Pair<String, JsonValue>>::new(),
+            responses:     Array::<Pair<String, Value>>::new(),
             output_ended:  false,
             next_id:       0,
+            exited:        Option::None,
             arrived:       Array::<String>::new(),
-            notifications: Array::<JsonValue>::new(),
+            notifications: Array::<Value>::new(),
             errors:        Array::<String>::new(),
         });
     }
@@ -204,8 +206,8 @@ public type struct Server {
         });
         mut joined: String = String::new();
         for (mut index: i64 = 0; index < parts.length(); index++) {
-            if (index > 0) { joined.push(separator); }
-            joined.push(parts.get_reference(index).unwrap().as_str());
+            if (index > 0) { joined.append(separator); }
+            joined.append(parts.get_reference(index).unwrap().as_str());
         }
         return joined;
     }
@@ -231,7 +233,7 @@ public type struct Server {
     }
 
     /// Send a request and wait up to `seconds` for its response.
-    public request(mut &this, method: Str, params: Str, seconds: i64) -> Option<JsonValue> {
+    public request(mut &this, method: Str, params: Str, seconds: i64) -> Option<Value> {
         const id: i64 = this.send_request(method, params)?;
         return this.wait_response(f"{id}".as_str(), seconds);
     }
@@ -244,7 +246,7 @@ public type struct Server {
     /// The response filed under `id` (its JSON text), waiting up to
     /// `seconds` for it; `None` when none arrives in time or the server's
     /// output ends first.
-    public wait_response(mut &this, id: Str, seconds: i64) -> Option<JsonValue> {
+    public wait_response(mut &this, id: Str, seconds: i64) -> Option<Value> {
         const started: Instant = Instant::now();
         loop {
             mut index: i64 = 0;
@@ -252,9 +254,9 @@ public type struct Server {
                 if (this.responses.get_reference(index).unwrap().first.as_str() == id) {
                     // The pair runs its destructor whole, so the response is
                     // swapped out of it rather than moved.
-                    mut taken: Pair<String, JsonValue> = this.responses.remove(index);
-                    mut response: JsonValue = JsonValue::Null;
-                    mem::swap::<JsonValue>(&response, &taken.second);
+                    mut taken: Pair<String, Value> = this.responses.remove(index);
+                    mut response: Value = Value::Null;
+                    mem::swap::<Value>(&response, &taken.second);
                     return Option::Some(response);
                 }
                 index++;
@@ -289,7 +291,7 @@ public type struct Server {
     private file(mut &this, arrival: Arrival) -> void {
         match (arrival) {
             Arrival::Message(body) => {
-                const message: JsonValue = match (parser::parse(body.as_str())) {
+                const message: Value = match (json::Json::parse(body.as_str())) {
                     Result::Ok(value) => { value }
                     Result::Err(_)    => { return; }
                 };
@@ -297,7 +299,7 @@ public type struct Server {
                 match (Reading::at(&message, Str::new("id"))) {
                     Option::Some(id) => {
                         if (!has_method) {
-                            const key: String = serializer::stringify(id);
+                            const key: String = json::Json::to_text(id);
                             this.arrived.push(key.clone());
                             this.responses.push(Pair::new(key, message));
                             return;
@@ -327,17 +329,30 @@ public type struct Server {
     /// The server's exit code once it exits within `seconds`; `None` when
     /// it is still running then (it is left running) or ended otherwise.
     public exit_within(mut &this, seconds: i64) -> Option<Option<i32>> {
+        if (this.exited.is_some()) { return Option::Some(this.exited.unwrap().exit_code()); }
         return match (this.child.wait_timeout(Duration::from_seconds(seconds as u64))) {
-            Result::Ok(Option::Some(status)) => { Option::Some(status.exit_code()) }
+            Result::Ok(Option::Some(status)) => { this.exited = Option::Some(status); Option::Some(status.exit_code()) }
             _                                => { Option::None }
         };
     }
 
     /// The server's exit code, when it has exited.
     public exit_code(mut &this) -> Option<i32> {
+        if (this.exited.is_some()) { return this.exited.unwrap().exit_code(); }
         return match (this.child.try_wait()) {
-            Result::Ok(Option::Some(status)) => { status.exit_code() }
+            Result::Ok(Option::Some(status)) => { this.exited = Option::Some(status); status.exit_code() }
             _                                => { Option::None }
+        };
+    }
+
+    /// The most memory the server held while it ran, once a wait has seen
+    /// it end (`ExitStatus::peak_memory_bytes`): its peak working set on
+    /// Windows, its peak resident set on POSIX.  `None` while it runs, or
+    /// when the system did not report it.
+    public peak_memory_bytes(&this) -> Option<u64> {
+        return match (this.exited) {
+            Option::Some(status) => { status.peak_memory_bytes() }
+            Option::None         => { Option::None }
         };
     }
 

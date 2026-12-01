@@ -25,19 +25,32 @@ make cryo                # build the self-hosted compiler (compiler/build/cryo)
 make test                # unit + compile-fail + project suites
 make test-census         # the same run, with the suite COUNTS and unit/project NAMES asserted
 make verify              # build once; census, examples, lsp, cross, incr, relink, abi, smith
-                         # (CryoSmith's pinned corpus, tests/smith-corpus), check-fast
+                         # (CryoSmith's pinned corpus, tests/smith-corpus; the swarm
+                         # corpus is the nightly farm's, checked only when pinned), deps (the
+                         # dependency flow against a local git repository), check-fast
                          # CONCURRENTLY (ARGS="--sequential": one at a time, for a host short
                          # of memory), objects hashed (tests, examples, stdlib archives,
                          # runtime archive members); ARGS="--baseline HEAD --require-identical"
                          # proves a change moved no compiled output (baseline = REV's
                          # compiler/src AND runtime/, the rest from the tree; built in .verify/, cached;
-                         # its results recorded per program, so a new test re-runs only itself);
+                         # its results recorded per program in .verify/programs, so a new test
+                         # re-runs only itself - the programs missing a record run in ONE census,
+                         # a pattern each; the tree's census records there too, under the
+                         # tree compiler's identity, so a later baseline built to the same
+                         # compiler runs none of its census); the tree's gates are replayed from
+                         # .verify/tree-runs only when EVERY input matches a passing run's: the
+                         # compiler's bytes, every file git lists, bin/ and tests/helpers/,
+                         # .toolchains, the C drivers, PATH, the gates and the target;
                          # a change that makes a refused program compile DECLARES its project in
                          # tests/started-compiling (refused before, builds now); one that corrects
                          # a program the baseline built, in tests/started-passing; with a
                          # baseline it also FAILS on a unit-suite build warning the baseline's
-                         # build did not print (code, file, line, compared as sets)
-make smith-corpus-pin    # re-pin tests/smith-corpus (verify's `smith` gate: seeds 1-24, each
+                         # build did not print (code, file, line, compared as sets);
+                         # ARGS="--baseline REV --baseline-stdlib": the baseline compiler and
+                         # its programs built against REV's OWN stdlib, so a stdlib change's
+                         # moved objects show (below, "stdlib-only change")
+make smith-corpus-pin    # re-pin tests/smith-corpus and tests/smith-corpus-swarm (verify's
+                         # `smith` gate checks the first; seeds 1-24, each
                          # with the hash its program prints built at both levels and
                          # interpreted; a seed `cryo interpret` does not cover fails
                          # the gate and the pin) after a CryoSmith generator
@@ -58,6 +71,9 @@ make cross-check         # runtime/stdlib/compiler/LSP/cryogate/cryosmith for th
                          # from WINDOWS only - a Linux host links the windows-gnu
                          # build and fails without mingw + the LLVM-C import lib
 make vendor-check        # every constant shape survives `cryo vendor`
+make deps-flow           # init a library and a program, fetch, run, test, update and build
+                         # offline against a local git repository, scratch cache (needs git);
+                         # a verify gate (`deps`)
 make api-index-check     # docs/stdlib-api.txt is not stale
 make doc-coverage-check  # the stdlib's undocumented public declarations are EXACTLY
                          # docs/doc-coverage.txt: a new undocumented one fails, and so
@@ -223,6 +239,24 @@ not done. The remaining limits are here so nobody rediscovers them:
 
   The baseline's cache key is its trees, so a synthetic commit rebuilt
   later from the same files reuses the compiler already built.
+- **A stdlib-only change moves nothing verify compares by default** - both
+  sides build against the tree's stdlib.  `make verify ARGS="--baseline REV
+  --baseline-stdlib --require-identical"` builds the baseline compiler AND
+  its programs against REV's own stdlib (a home of its own in
+  `.verify/baseline/`, the stdlib copied into it), so each object the change
+  moves shows, in the archives and in the programs, and is declared as any
+  other (`moved-archive:<module>`, `moved:<project>`,
+  `moved-instances:<module>`).  This replaces building the stdlib before
+  and after at one path and hashing the objects by hand.  The moves are
+  declared for that run: the default run cannot show them, and while the
+  tree's stdlib differs from REV's it leaves the declared moves out
+  unjudged, so one stdlib change passes both runs with
+  `--require-identical`.  The cost: a tree test that uses stdlib API REV
+  lacks fails the baseline (a unit test stops the whole unit build), and the
+  run fails saying so - run the default mode, or the option against a REV
+  that has the API (the commit that added it).  A record made against REV's stdlib is keyed by that
+  stdlib's origin and text and is never read by a default run, nor the
+  reverse.
 
 Read the log's **own summary line**, not a chained exit code — `make test;
 echo $?; tail log` reports `tail`'s status.

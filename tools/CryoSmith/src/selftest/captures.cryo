@@ -162,12 +162,60 @@ internal type struct CaptureAudit {
 
     /// Whether the block from `first` observes a value read from
     /// `variable`.
+    /// The first call of `program` with a closure written in an argument
+    /// after one whose value moves, or -1: kept off, since the compiled
+    /// program refuses one whose body makes a call while that argument's
+    /// temporary is live.  An argument's nodes are made before the next
+    /// argument's and the call's own, so a later argument's closure is a
+    /// node between the moving argument and the call.
+    internal static closure_after_moved_argument(program: &Program) -> i64 {
+        mut call: i64 = 0;
+        while (call < program.expressions.length()) {
+            const arguments: [i64; 2] = match (program.expression_at(call).kind) {
+                ExpressionKind::Call(_, first, count)                => { [first, count] }
+                ExpressionKind::GenericCall(_, _, _, first, count)   => { [first, count] }
+                ExpressionKind::MethodCall(_, _, first, count)       => { [first, count] }
+                _                                                    => { [0, 0] }
+            };
+            mut position: i64 = 0;
+            mut moved_at: i64 = -1;
+            while (position < arguments[1] && moved_at < 0) {
+                const argument: i64 = program.list_at(arguments[0] + position);
+                if (program.expression_at(argument).value_type.moves()) { moved_at = argument; }
+                position = position + 1;
+            }
+            if (moved_at >= 0 && position < arguments[1]) {
+                mut inside: i64 = moved_at + 1;
+                while (inside < call) {
+                    match (program.expression_at(inside).kind) {
+                        ExpressionKind::Closure(_) => { return call; }
+                        _                          => { }
+                    }
+                    inside = inside + 1;
+                }
+            }
+            call = call + 1;
+        }
+        return -1;
+    }
+
     private static observes(program: &Program, first: i64, variable: i64) -> boolean {
         mut current: i64 = first;
         while (current >= 0) {
             match (program.statement_at(current).kind) {
                 StatementKind::Observe(value) => {
                     if (CaptureAudit::root(program, value) == variable) { return true; }
+                }
+                // A fixed array field is copied to a local and observed by
+                // a `for` over the copy, the next statement.
+                StatementKind::Declare(copy, value) => {
+                    const next: i64 = program.statement_at(current).next;
+                    if (CaptureAudit::root(program, value) == variable && next >= 0) {
+                        match (program.statement_at(next).kind) {
+                            StatementKind::Each(walked, _, _) => { if (walked == copy) { return true; } }
+                            _                                 => { }
+                        }
+                    }
                 }
                 _ => { }
             }
@@ -211,6 +259,8 @@ implement struct SelfTest {
                 Result::Ok(count)   => { observed = observed + count; }
                 Result::Err(reason) => { this.expect(false, f"seed {seed}: {reason.as_str()}"); }
             }
+            const kept_off: i64 = CaptureAudit::closure_after_moved_argument(this.default_model(seed));
+            if (kept_off >= 0) { this.expect(false, f"seed {seed}: call {kept_off} writes a closure after an argument that moves"); }
             seed = seed + 1;
         }
         this.expect(observed > 0, String::from_str(Str::new("the capture audit found no closure that captures")));

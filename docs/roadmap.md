@@ -100,7 +100,7 @@ sweep.  Counted (`grep -E '^\s*implement(<[^>]*>)? (struct|union) '`):
   and `parser.cryo` are the split-type exception and stay; the one in
   `cursor.cryo`, the struct's own file, goes inline.  The others are
   `AsmPiece`, `InlineBodies`, `DirectiveRegistry`, and `StampSlot`,
-  `BuildStamp`, `VersionReport` in `utils/build_stamp.cryo`.
+  `BuildStamp`, `VersionReport` in `compiler/utils/build_stamp.cryo`.
 - standard library: 4.  Three are `BufferedStream<S>` extended from the
   HTTP/1.1, HTTP/2 and WebSocket modules, the split-type exception; one is
   `Array<T, A>`'s second block in its own file, to fold inline (its bound
@@ -326,7 +326,7 @@ normalised before the comparison.
   `cryo version` prints, with the matching change in the VS Code extension
   (ruling 343).
 - **`cryo version --verbose` shows the binary's sha256.**  The standard
-  library computes one (`std::encoding::sha256`); the report does not use
+  library computes one (`std::hash::Sha256`); the report does not use
   it yet.
 - **`make verify ARGS="--baseline REV"` works for a revision from before
   the version stamp,** `main` included (ruling 298: fixed after the merge).
@@ -649,6 +649,214 @@ language's features; each is a branch of its own after the merge.
   opcodes, HTTP/2's frame types) carries its own `op_from_u8`.  The
   conversion answers `Option` (or `TryFrom`) for a value no variant holds.
 
+## Text and values: decided for after v1.0
+
+Jake decided each of these during the standard library's v1 freeze: a v1.0
+form, and the designed path after v1.0.  The second and third v1.0 forms
+are the language as it is, and the others are built.
+
+- **Mixed text `==`.**  Built for v1.0: a trait's type parameter may have a
+  default, `Eq` is `Eq<Rhs = This>`, and `==` finds its implementation by
+  the pair of operand types the way text `+` does, with the text pairs
+  written as implementations and no conversion of an operand: a `Str` and a
+  `String` each compare with a `string`, a `Str` and a `String`.  After
+  v1.0: a `string` on the left (`"abc" == view`), whose `==` is a
+  primitive's today, and a `Str` against a `String` of an allocator other
+  than the default: an implementation with a parameter its target does not
+  carry (`implement<A> trait Eq<String<A>> for Str`) makes every call of
+  the type's other implementations of that method refused (E0307) until
+  overload selection finds such a candidate not viable.
+- **Methods on a bare string literal.**  For v1.0 a literal's methods are
+  reached through `Str::new("a,b").contains(",")` or a typed binding.  After
+  v1.0, as part of option C: a literal whose type nothing declares is a
+  `Str`, so `"a,b".contains(",")` finds `Str`'s methods with no change to
+  member lookup.
+- **Two values together.**  `Pair` (`std::core::pair`) is the one
+  convention for a public two-value result, in `core` so `core`'s own
+  results name it: `overflowing_*`, `u64::parse_radix_prefix`,
+  `Futures::join` and `try_join`, `UdpSocket.receive_from`.  A result
+  internal to the library may stay a tuple.  After
+  v1.0: tuples gain `Eq`, `Clone`, `Debug` and `Display` structurally, as
+  they have `Copy`, `Send` and `Sync`, and a method call on a tuple.
+- **A loop over a collection.**  For v1.0, `for (x in xs)` consumes what it
+  loops over through the `iterable` language item, `Iterable::iterate(this)`
+  (docs/cryo.md section 6.3): an `Array` of any element, a `Slice` of `Copy`
+  elements, and the maps and sets only where their entries are `Copy` (no
+  owning drain).  The compiler reads a `&Slice<T>` through to its slice, as
+  it views a fixed array; any other reference to an iterable, `&[T]`
+  included, is refused with help naming `iterate_references()`.  A loop
+  borrows by `xs.iter()` or `xs.iterate_references()`.  After v1.0: an
+  iterator that yields `&T`, so a borrowing loop binds a reference instead
+  of a pointer, and with it a loop over `&[T]` and the other references to
+  an iterable; and a loop in a generic body over a parameter bounded by
+  `Iterable`.  For v1.0 such a body is refused once, where it is written
+  (E0306, help: bound the parameter by `Iterator` and pass it the
+  collection's `iterate()`), a bound on `C::Iteration` included.  Making it
+  work needs the template to know `C::Iteration` as an iterator, through
+  its declared or written bound, and each copy to answer the loop's `next`
+  on the type the projection names there: the loop and a method call on a
+  projection (`walker.next()` on a `C::Walker`, refused today though the
+  projection's bound gives `Iterator`) ask that one question, and should
+  ask it through one door.
+
+## Retire `string`'s text methods
+
+Decided: a literal's text methods are `Str`'s.  `string`'s own methods
+(`implement string` in `stdlib/core/primitives.cryo`: `length`,
+`substring`, `append`, `split`, `find`, `eq`, ...) stay public only
+because the compiler still calls them.  The work moves the compiler's text
+handling onto `Str` and `String`, then makes those methods internal (or
+deletes the ones nothing uses) in the same change.
+
+Measured by marking them internal in a scratch standard library and
+building `compiler/` against it, so that every call site is an `E0353`
+naming its method (the compiler stops at 500 reports, so the methods were
+counted in batches): 609 call sites over 20 methods - `length` 301, `eq`
+139, `substring` 52, `contains` 32, `starts_with` 23, `append` 13,
+`parent_directory` 9, `split_nonempty` and `find` 5 each, `trim`,
+`strip_prefix`, `replace` and `basename` 4 each, `is_empty` 3,
+`to_ascii_lower`, `stem`, `find_last`, `find_char` and `ends_with` 2 each,
+`split` 1.  Seven have no call site in the compiler: `parse_int`, `join`,
+`split_char`, `to_ascii_upper`, `extension`, `common_prefix_length` and
+`find_last_char`.  The tools and the tests call some of them too and were
+not counted.  It moves compiler objects throughout, and each batch is
+proved by a byte-identical self-host and a verify whose moved objects are
+each explained.
+
+Done: the searches, `contains`, `starts_with`, `ends_with`, `is_empty`,
+`find`, `find_last`, `find_char` and `find_last_char` (69 sites), are
+internal; the compiler asks them of `Str::new(text)`.  So are the copying
+ones - `substring`, `append`, `trim`, `strip_prefix`, `replace`,
+`to_ascii_lower`, `split`, `split_nonempty`, `parent_directory`,
+`basename` and `stem` (100 sites) - answered through `Str`, a `String` and
+`Path`.  `Str`'s answers are borrowed views, not NUL-terminated copies, so
+each site takes the form its consumer wants: a view where the text is
+interned or written to a sink, `String::from_str(view).into_raw()` where a
+`string` is stored.  `byte_substring` takes an end and panics outside the
+text where `substring` took a length and clamped, so each slice's bounds
+were read at its site; the lexer slices its source with `Str::from_raw`,
+which reads only the token's bytes.  `Path` differs from the old path
+methods only at a root (the parent of `/x` is `/`, not `.`).
+
+That is where this item ends: every `string` method that copies text is
+internal, and the internal ones nothing calls are deleted - all but
+`append`, which `a + b` on two `string`s calls.  The six public ones the
+compiler never called - `parse_int`, `join`, `split_char`,
+`to_ascii_upper`, `extension` and `common_prefix_length` - are deleted
+too: a number is read by `Str.parse::<T>()`, a path taken apart by
+`Path`, and text folded or compared by `Str`'s own methods.
+`length` (301 compiler sites) and `eq` (139) are not retired by
+wrapping each receiver in `Str::new`, which a later change would rewrite
+again; they go with the next item, which changes what the compiler's text
+is.
+
+## The compiler's text is `Str` and `String`
+
+The compiler holds most of its text as `string`, a thin pointer whose
+length is a `strlen`, and that is why it still calls `string.length` and
+`string.eq`.  Its producers are few: the interner hands out every name
+(`intern.resolve`, 505 calls; 237 `string` locals are initialised from
+one), the lexer copies every lexeme, and type display, spans and the
+project configuration hold the rest.  Change each producer's type, let
+the compiler find every consumer, and fix each at its site; the
+`length`/`eq` sites then call `Str`'s own methods or `==`, and the two
+methods are retired.
+
+Done on the branch that made the copying methods internal, as this
+item's prerequisites:
+
+- **C0.**  A variadic call refuses an argument that is neither a
+  `VariadicArgument` nor a pointer (E0306), so a name that becomes a `Str`
+  and still feeds one of the compiler's 872 `fmt::format("...%s...")`
+  calls is reported rather than printed wrong.  `Str::new` of a null
+  `string` is the empty view, as `string.length` reads null as 0, so no
+  receiver's origin needs auditing.
+
+The units, in order, each its own measured change *(sizes are estimates)*:
+
+- **C1: the interner hands out `Str` (2-3 sessions).**  Its strings become
+  `Str` views into its arena, keeping the trailing NUL; `resolve` and
+  `shown` return `Str`, with one accessor for the C pointer the FFI needs.
+  The largest wave of consumers.  A resolved name stays valid until the
+  table is freed, as today.  The prediction to write down first: compiler
+  objects move, the standard library, runtime and tests move 0, and the
+  `length`/`eq` count falls by the share of interner-fed receivers.
+- **C2: tokens and the source text (1 session).**  A token's lexeme is a
+  `Str` view into the module's source, removing a heap copy per token.
+- **C3: display and diagnostics (1-2 sessions).**  Type display returns a
+  `String`; a span's file is a `Str` from the interner (or a file identity,
+  which is a design question to rule first).
+- **C4: configuration, paths, the command line (1-2 sessions).**  The
+  project configuration's fields become `String` or `PathBuf`, and its
+  `.eq("key")` sites become `==` on `Str`.
+- **C5: code generation and the FFI (1-2 sessions).**  Names reach LLVM
+  through the interner's C accessor or a `String`'s NUL-terminated copy;
+  the LLVM calls stay `string`-typed, since a NUL pointer is what they
+  want.
+- **C6: retire `string.length` and `eq` (half a session).**  Once marking
+  them internal in a scratch standard library reports no site, make them
+  internal and delete them, with the hidden methods nothing calls.
+
+C1 to C5 change compiler source only, so each is verified against its
+real parent; C6 changes the standard library and needs a synthetic
+baseline.  In all, 8 to 14 sessions, C1 the uncertain one.
+
+## The network codecs' visibility
+
+The operation futures of the sockets and of TLS are internal, and so are
+HTTP/2's `Frame`, `Settings` and `BufferedStream.read_http2_frame` and
+WebSocket's `frame` and `handshake` modules; HTTP's chunked encoder, which
+nothing called, is deleted.  `HeaderCodec` and `Http2Connection` stay
+public, since an HTTP/2 connection takes a caller's own header codec
+(`new_client_with_codec`).  `HpackCodec`, `HeaderField` and
+`RequestOnStream`, approved to become internal with them, are still
+public: each is named by a public signature of those two
+(`Http2Connection`'s default codec, `HeaderCodec`'s methods,
+`read_request`), so hiding them needs those signatures to change first.
+
+## Compound assignment through traits of its own
+
+`a += b` evaluates `a.add(&b)` and stores the result in `a`, so on a
+`String` every `+=` builds a new string and copies `a` into it: a loop
+that adds piece by piece is quadratic, and `String`'s documentation sends
+loops to `push`.  A trait per compound operator, which a type implements
+to change itself in place, would let `+=` on text append.  It is deferred
+language work; its trait names and how it relates to `Add` are still to be
+decided.
+
+## Two major versions of one library in a build
+
+For v1.0 a build holds one version of each library, and entries asking for
+two major versions are refused (`docs/cryo.md`, "One version of each
+library").  After v1.0, each package may take the major version it asks
+for, so a program whose dependencies need `gauge` 1 and `gauge` 2 builds
+both:
+
+- **Resolution per package, through the existing doors.**  A module path
+  written in a package already resolves against that package's own
+  `[dependencies]` (E0508's rule).  Two majors of one library become two
+  packages with one top-level namespace each, and the package-declaration
+  table, not the spelling, says which of them a package's `import gauge;`
+  names.  No lookup gains a second strategy; the doors take the declaring
+  package, which they already know.
+- **Versioned symbols.**  The mangled name of every symbol of a dependency
+  carries its package's major version, so `gauge::value` from 1.x and from
+  2.x link side by side (`docs/cryo-mangling-spec.md` gains the component).
+- **A rename key.**  An entry may name the library's namespace for its own
+  package, `gauge2 = { git = "...", version = "2", namespace = "gauge2" }`,
+  so one package can import both majors.  Without it, a package names the
+  one major its own cryoconfig asks for.
+
+The one-version rule then holds per package rather than per build: within
+one series, entries still unify to one version.
+
+## A package registry
+
+After v1.0: a registry that names a library and a version requirement
+without a URL (`json5 = "1.2"`), resolved to a repository and a commit the
+lock pins as it pins a git dependency today.  The `[lib] version` key stays
+the version's only source.
+
 ## Paths through generic type aliases
 
 `type Stack<T> = Array<T>; Stack::<i32>::new()` names `Array::<i32>::new()`,
@@ -697,35 +905,46 @@ unwind.
 ## One definition of the runtime's check handlers
 
 `runtime/panic/abort.cryo` and `runtime/panic/unwind.cryo` each define the
-four check handlers (`__cryo_panic_bounds_check`, `_overflow`, `_div_zero`,
-`_no_match`), and the two copies are the same: each formats its operands and
+check handlers (`__cryo_panic_bounds_check`, `_overflow`, `_div_zero`,
+`_div_overflow`, `_shift`, `_no_match`), and the two copies are the same: each formats its operands and
 diverges through the strategy's `__cryo_panic`. They belong once, ungated,
 beside the report they write (`runtime/sys.cryo`), leaving each strategy file
 only what differs between the strategies. Decided for after the merge of the
 runtime work.
 
-## The installer requires the runtime
-
-A program cannot link without the runtime's sources (`E0900` names
-`CRYO_RUNTIME`), but `install.sh` checks an extracted release for `bin/cryo`
-and `stdlib/lib.cryo` only, and its `--dev` mode links no runtime directory
-(the compiler finds `<bindir>/../runtime` through the symlinked binary). Once
-a release that ships `runtime/` is out, the installer refuses an archive
-without `runtime/lib.cryo`, as it does one without the stdlib; before that it
-cannot, since every earlier archive lacks it.
-
 ## Moving a value out from behind a reference
 
 A field that owns a resource, moved by value out of a place reached through
-a reference or a pointer, is refused (`E0453`) in every body, each copy of
-a generic body included, and in a closure's or an `async` function's;
-inside an `unsafe` block it is the programmer's.  The legitimate takes are
-written with `mem::swap` or `Option::take`, and a store through a reference
-releases the value it displaces.
+a reference or a pointer, is refused (`E0453`) in every body, each generic
+body once against its own parameters, and in a closure's or an `async`
+function's, inside an `unsafe` block as outside it.  The legitimate takes
+are written with `mem::swap`, `Option::take` or `std::core::pointer::read`
+(a write that releases nothing is `std::core::pointer::write`), and a store
+through a reference releases the value it displaces.  Built.
 
-Open: whether a raw-pointer root should stay refused outside `unsafe` (the
-compiler's own AST cloner moves array fields through node pointers), and the
-spelling of a take for an owning type that is no `Option` (below).
+## Memory safety after v1.0
+
+Version 1.0 enforces phase 1 of `docs/cryo.md`'s memory-safety rollout and
+nothing after it (the spec's "What version 1.0 checks").  Designed, not
+built, and decided for after v1.0:
+
+- phase 2, the unsafe boundary: the operations that need `unsafe`, refused
+  outside it;
+- phase 3, views: a reference kept only where it cannot outlive its owner,
+  and the collections handing out `&T` instead of `T*`;
+- phase 4, loans: a place not moved, released or assigned while a reference
+  to it is used, and shared-or-writable at every loan.
+
+Each arrives in a 1.x release as a warning (`W0019` to `W0022`), so programs
+can move to it, and becomes an error (`E0462`, `E0461`, `E0450`, `E0451`)
+at 2.0.  Phases 5 (threads, with the thread-marker type) and 6 (the
+collections' change counters) are later still.  The phase-2 design and its
+open questions are kept with the memory-safety work's records, outside the
+tree.
+
+Also owed from phase 1: `W0018`, the report of a `Copy` local read before
+it holds a value, becomes `E0219` once the main line has carried it with
+none reported.
 
 ## `mem::replace` and `Option::take`
 
@@ -746,38 +965,48 @@ value through a raw pointer.
 
 ## Typed JSON through the derive list
 
-Built.  `std::json::convert` has `ToJson` and `FromJson`, implemented for
+Built.  `std::encoding::value` has `ToValue` and `FromValue`, implemented for
 the primitives, `String`, `Str` (writing only), `Array<T>`, `Option<T>`,
 and a `HashMap` or `BTreeMap` keyed by `String`; the derive list writes
 both for a struct or a field-less enum, as follows.
 
-- **Spelling.**  `type struct Server with [ToJson, FromJson] { ... }`, the
+- **Spelling.**  `type struct Server with [ToValue, FromValue] { ... }`, the
   derive list that exists.  A field's options are a field directive:
   `![json(rename = "port_number")]` reads and writes the member under that
   key, `![json(skip)]` leaves the field out of both, `![json(default)]`
   reads a missing member as the field type's `default()`, and
   `![json(skip_none)]` leaves an `Option` field that holds `None` out of
   the written object.
-- **Writing.**  The generated `to_json` makes a `JsonObject` sized for the
+- **Writing.**  The generated `to_value` makes an `Object` sized for the
   fields not skipped and puts each one, in declaration order, under its
-  key (its rename, or the field's name) as the field's own `to_json()`,
-  then answers `JsonValue::Object`.  An `Option` field holding `None` is
+  key (its rename, or the field's name) as the field's own `to_value()`,
+  then answers `Value::Object`.  An `Option` field holding `None` is
   written as `null` unless the field says `skip_none`.  Every field's type
-  must implement `ToJson`, and a refusal names the field.
-- **Reading.**  The generated `from_json` refuses a value that is not an
-  object with `JsonDecodeError::unexpected(Str::new("an object"), value)`.
+  must implement `ToValue`, and a refusal names the field.
+- **Reading.**  The generated `from_value` refuses a value that is not an
+  object with `ValueDecodeError::unexpected(Str::new("an object"), value)`.
   Each field reads the member under its key: a member present is read with
-  the field type's `from_json`, and a refusal there is wrapped with
+  the field type's `from_value`, and a refusal there is wrapped with
   `at_field(<key>)` so the error names the path; a member absent is the
   type's `default()` for a `default` or `skip` field (which needs
   `Default`), `None` for an `Option` field, and otherwise
-  `JsonDecodeError::missing_field(<key>)`.  The struct is then built in one
+  `ValueDecodeError::missing_field(<key>)`.  The struct is then built in one
   literal.  A member the struct does not name is ignored.
 - **Enums.**  An enum whose variants carry nothing is written as its
   variant's name, `"Red"`, and read back from that string; another string
   is refused with `unexpected(Str::new("a Color"), value)`.  An enum whose
   variants carry values is out of scope for the first version, and a
   derive on one is refused (E0318).
+- **Format names.**  Each format names the two steps together beside its
+  own type: `FromJson`/`ToJson`, `FromYaml`/`ToYaml` and
+  `FromToml`/`ToToml`, implemented for every type with `FromValue` (or
+  `ToValue`), so `Server::from_json(text)` and `server.to_json()` need
+  nothing more than the derive above.  A refused read is a
+  `FromTextError<E>`, `Parse(E)` or `Decode(ValueDecodeError)`.  The
+  error type's name and shape, `to_pretty_json`/`to_pretty_yaml`, and
+  whether the traits stay out of the prelude are provisional.  A format's
+  trait in the derive list (`with [FromJson]`) derives the data-model
+  trait it goes through.
 
 ## libc bindings spelled as their C headers
 
@@ -819,7 +1048,7 @@ it names, built or not.
 | 23 | `Str` stays a `Copy` read-only view value; `as_bytes()` returns `&Slice<u8>`. |
 | 24 | `Scope::spawn` accepts borrowing closures, under a rule tied to the scope. |
 | 25 | HTTPS connects by trying every resolved address in turn, IPv4 first. |
-| 26 | `SocketAddr::parse` accepts `a.b.c.d:port` and `[v6]:port`, beside `parse_v4`. |
+| 26 | `SocketAddress::parse` accepts `a.b.c.d:port` and `[v6]:port`, and is the one parser: `parse_v4` is deleted. |
 | 27 | An opaque `implement Trait` value is `Copy` only when the return type says `+ Copy`; the concrete type's `Copy` does not show through. |
 | 28 | Any trait method, not only a default, may return `implement Trait`, and an implementation may write its own body with its own concrete type, as a hidden associated type per implementation.  Such a method is not callable through `virtual &Trait`, and the refusal says so. |
 | 29 | One trait over every iterator yielding `T*`, implemented once for every such iterator, carries `copied` and `cloned`. |
@@ -864,15 +1093,12 @@ Jake's answers to the test-infrastructure plan.
    curated seed set in `tools/CryoFuzz/seeds/`.
 5. **The fixed-seed fuzz smoke blocks verify; the farm never does.**  At
    most 5 automatically filed bugs a night.
-6. **Integer overflow: decided as trapping in debug builds and wrapping in
-   release, NOT built.**  The compiler wraps in every profile, and
-   `docs/cryo.md` (Arithmetic Operators, "Overflow") states that rule; that
-   is the rule in force.  The decided rule would replace it, with
-   `overflow_checks` a profile key (true in `debug`, false in `release`,
-   settable in a custom profile, unchanged by `--opt-level`), and division
-   by zero and `MIN / -1` panicking in both profiles instead of faulting;
-   shifts by the width or more are decided separately.  Building it is a
-   language change that comes with its spec change.
+6. **Integer overflow traps in debug builds and wraps in release.**
+   `overflow_checks` is a profile key (true in `debug`, false in
+   `release`, settable in a `[profile.<name>]` table, unchanged by
+   `--opt-level`); division by zero and `MIN / -1` panic in both profiles;
+   shifts by the width or more are decided separately.  `docs/cryo.md`
+   (Arithmetic Operators, "Overflow") states the rule.
 7. **"The last release" means the pin until 1.0, then the tags.**
 8. **The edit-fuzz gate is written in Cryo**, as the first `cryofuzz`
    subcommand in `tools/CryoFuzz`.
@@ -894,18 +1120,34 @@ Jake's answers to the test-infrastructure plan.
     `tools/CryoFuzz` project, sharing its library.
 16. **`legacy/` is frozen:** not ported, not deleted, not edited.
 17. **The wrapping arithmetic names** are `wrapping_add`,
-    `wrapping_subtract`, `wrapping_multiply` and `wrapping_negate`.
+    `wrapping_subtract`, `wrapping_multiply`, `wrapping_negate` and
+    `wrapping_power`.  `power` overflows as `*` does and a signed `abs` as
+    unary `-`; a compound assignment's overflow is judged at its target's
+    type.
 
 ## Open questions
 
+- **One rule for reading a value as another type.**  Four mechanisms do
+  it today: dereferencing (`Deref`) gives a member access the target's
+  place; an `![implicit]` converter turns a value into the type declared
+  where it stands - an argument, a typed binding's initializer, a returned
+  or assigned value, a struct field - by value; `AsSlice` gives a
+  container's reference as a slice reference; and a fixed array answers a
+  trait's methods through its slice.  One case is settled: where a type
+  is declared, an owner whose `Deref` target is that type and is `Copy`
+  is read as it (a `String` where a `Str` is declared), asked at the same
+  step as the other traits, before converters, and never chained with a
+  converter.  A by-value view of a receiver (a `string` read as a `Str`
+  for a method call) would be a fifth mechanism.  Whether one rule should
+  cover all of them - which places it applies at, whether a receiver is
+  one, and which mechanism wins where two could - is open, and none is
+  added until it is answered.
 - **How wide a `char` is**, and so what a character literal holds above
   255 (`'\u{e9}'` fits either way; `'\u{1F600}'` does not fit a byte).
   Undecided.
 - **A module cycle's report.**  E0501 names the modules in a cycle; whether
   it prints the cycle as a path, in order, is open, and so is whether a
   cycle that crosses packages is E0501 too or an error of its own.
-- **`std::Range`.**  Nothing re-exports `Range` at the root of `std`, so the
-  path is refused today.  Whether `stdlib/lib.cryo` exports it there is open.
 - **Overlap of implementations bounded on a type.**  Two `implement` blocks
   whose heads overlap are refused when their bounds are on their own
   parameters; a block with a bound written on another type (`where

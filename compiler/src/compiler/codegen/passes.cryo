@@ -29,8 +29,8 @@ import compiler::ast::node::{ ProgramNode };
 import compiler::passes::pass_id::{ PassResult };
 import compiler::resolver::{ intern_table, symbol_str };
 import std::fmt;
-import utils::log::{ Log, LogArea, LogLevel };
-import utils::time_trace::{ TimeTrace };
+import compiler::utils::log::{ Log, LogArea, LogLevel };
+import compiler::utils::time_trace::{ TimeTrace };
 import std::ffi::libc;
 import compiler::codegen::context::{ CodegenContext };
 import compiler::codegen::ops::declaration_emitter::{ DebugInfoState };
@@ -91,15 +91,14 @@ type struct LinkerConfig {
     exe_suffix:          string;
     extra_system_libs:   string;
     supported:           boolean;
+    /// Whether the target is the host's own, linked by the host's C
+    /// compiler: the one an install's dependency step puts in place.
+    host:                boolean;
 
     /// Pick the right toolchain for `triple`.  `triple` is the post-
     /// `resolve_effective_triple` value (empty falls back to host).  Today:
     ///
-    ///   - SysV-amd64 host (linux/macos): `cc -lm -lstdc++`, no suffix.
-    ///     `-lstdc++` drags in LLVM-20's C++ runtime, which
-    ///     the cryo compiler itself needs (libLLVM-20 is C++); ordinary
-    ///     cryo programs don't reference it but the symbol set is a no-op
-    ///     so keeping it on the host line costs nothing.
+    ///   - SysV-amd64 host (linux/macos): `cc -lm`, no suffix.
     ///   - x86_64 windows-gnu: the driver `windows_gnu_link_driver` names
     ///     (clang + lld on a POSIX host), `-lm`, `.exe` suffix.
     ///     mingw-w64 ships its own libc/libm equivalents; no C++ runtime to
@@ -121,9 +120,9 @@ type struct LinkerConfig {
         // x86_64 windows-gnu (mingw-w64).  Substring-match the OS field so
         // every reasonable spelling (`x86_64-pc-windows-gnu`,
         // `x86_64-w64-windows-gnu`, `x86_64-windows-gnu`) routes here.
-        if (triple.contains("windows")
-                && triple.contains("gnu")
-                && triple.contains("x86_64")) {
+        if (Str::new(triple).contains("windows")
+                && Str::new(triple).contains("gnu")
+                && Str::new(triple).contains("x86_64")) {
             return LinkerConfig {
                 default_driver:     LinkerConfig::windows_gnu_link_driver(),
                 // `-lws2_32` for std::net (Winsock), `-lntdll` for the
@@ -137,6 +136,7 @@ type struct LinkerConfig {
                 exe_suffix:         ".exe",
                 extra_system_libs:  "-lm -lws2_32 -lntdll -lcrypt32",
                 supported:          true,
+                host:               false,
             };
         }
         // Unknown triple - keep the existing object-files-only behaviour.
@@ -145,6 +145,7 @@ type struct LinkerConfig {
             exe_suffix:         "",
             extra_system_libs:  "",
             supported:          false,
+            host:               false,
         };
     }
 
@@ -206,7 +207,7 @@ type struct LinkerConfig {
                 CodegenPasses::remove_tool_file(log_path);
                 const answer: string = out;
                 const facts: DriverFacts = DriverFacts {
-                    unwinds_with_libgcc: rc == 0 && (answer.contains("/") || answer.contains("\\")),
+                    unwinds_with_libgcc: rc == 0 && (Str::new(answer).contains("/") || Str::new(answer).contains("\\")),
                 };
                 if (rc == 0) { facts.write(facts_directory, driver); }
                 g_toolchain_probe.unwinds_with_libgcc = facts.unwinds_with_libgcc;
@@ -233,7 +234,7 @@ type struct LinkerConfig {
     static first_launchable_driver(default_driver_text: string) -> string {
         const default_driver: string = default_driver_text;
         if (ExecutablePath::of_command(default_driver_text).length() > 0) { return default_driver; }
-        if (!default_driver.contains("mingw")) {
+        if (!Str::new(default_driver).contains("mingw")) {
             if (ExecutablePath::find("gcc").length() > 0)   { return "gcc"; }
             if (ExecutablePath::find("clang").length() > 0) { return "clang"; }
             if (ExecutablePath::find("cc").length() > 0)    { return "cc"; }
@@ -248,25 +249,24 @@ type struct LinkerConfig {
     ///
     ///   - exe suffix: empty on POSIX, `.exe` on Windows so the hoisted
     ///     binary opens correctly under cmd / Explorer.
-    ///   - extra system libs: `-lstdc++` on POSIX (the self-hosted compiler
-    ///     links libLLVM-20, which is C++; user programs never reference
-    ///     C++ symbols so the flag is inert for them).  On Windows we need
-    ///     `-lws2_32` + `-lntdll` instead: mingw auto-links neither the way
-    ///     it auto-links kernel32/advapi32, so any program using `std::net`
-    ///     (Winsock) or the async reactor (whose Windows readiness backend
-    ///     reaches `\Device\Afd` through the NT layer) would otherwise fail
-    ///     to link.  `-lstdc++` is omitted on Windows
-    ///     because the compiler binary itself isn't relinked here (the
-    ///     committed `cryo.exe` is already linked) and ordinary cryo
-    ///     programs don't need it.
+    ///   - extra system libs: only `-lm` on POSIX.  No C++ runtime: a host
+    ///     with a C compiler and no C++ one has no `libstdc++.so` to link,
+    ///     a shared libLLVM names its own, and the one link that needs it,
+    ///     static LLVM, names it beside LLVM (`run_linking`).  On Windows we
+    ///     need `-lws2_32` + `-lntdll` as well: mingw auto-links neither the
+    ///     way it auto-links kernel32/advapi32, so any program using
+    ///     `std::net` (Winsock) or the async reactor (whose Windows readiness
+    ///     backend reaches `\Device\Afd` through the NT layer) would
+    ///     otherwise fail to link.
     ///   - the rest (`cc` driver, supported) is identical.
     ![target(unix)]
     static host_linker_config() -> LinkerConfig {
         return LinkerConfig {
             default_driver:     "cc",
             exe_suffix:         "",
-            extra_system_libs:  "-lm -lstdc++",
+            extra_system_libs:  "-lm",
             supported:          true,
+            host:               true,
         };
     }
 
@@ -294,6 +294,7 @@ type struct LinkerConfig {
             exe_suffix:         ".exe",
             extra_system_libs:  "-lm -lws2_32 -lntdll -lcrypt32",
             supported:          true,
+            host:               true,
         };
     }
 }
@@ -353,9 +354,9 @@ type struct CodegenPasses {
     /// is left in place and nothing is printed: the caller decides both.
     static capture_tool(cmd: Str, log_path: Path, out: mut string*) -> i32 {
         mut line: String = String::from_str(cmd);
-        line.push(Str::new(" > "));
-        line.push(CodegenPasses::link_quote(log_path.as_str()));
-        line.push(Str::new(" 2>&1"));
+        line.append(Str::new(" > "));
+        line.append(CodegenPasses::link_quote(log_path.as_str()));
+        line.append(Str::new(" 2>&1"));
         const rc: i32 = Command::shell(line.as_str());
         mut text: string = "";
         match (File::read_text(log_path)) {
@@ -380,6 +381,51 @@ type struct CodegenPasses {
         return d;
     }
 
+    /// The refusal of a build whose C toolchain lacks a program: `command`
+    /// is the one the build would run, `variable` the environment variable
+    /// that names another (`CRYO_CC`, `CRYO_AR`), and `searched` what was
+    /// looked for when it names none.  An install's dependency step installs
+    /// the host's whole C toolchain, so for a `host` tool with no variable
+    /// naming another it is the fix shown, run from the install the compiler
+    /// was started from; a compiler outside an install names the programs
+    /// to install instead.
+    static missing_toolchain(message: string, command: string, variable: string,
+                             searched: Str, host: boolean) -> Diagnostic {
+        mut missing: Diagnostic = Diagnostic::error(ErrorCode::E0705_NO_C_TOOLCHAIN, message);
+        const named: boolean = match (env::var(Str::new(variable))) {
+            Option::Some(value) => { value.length() > 0 }
+            Option::None        => { false }
+        };
+        if (named) {
+            return missing.with_note(f"{variable} names `{command}`, which is not on PATH")
+                .help(f"set {variable} to a program on PATH, or unset it to use the one found there");
+        }
+        missing = missing.with_note(searched);
+        if (!host) {
+            return missing.help(f"install the toolchain that provides `{ExecutablePath::program_word(command)}`, or set {variable} to the program to use");
+        }
+        const install_root: Option<Path> = match (Path::from(env::current_executable().unwrap_or(String::new()).as_str()).parent()) {
+            Option::Some(bin_directory) => { bin_directory.parent() }
+            Option::None                => { Option::None }
+        };
+        match (install_root) {
+            Option::Some(root) => {
+                const powershell_step: PathBuf = root.join("install-dependencies.ps1");
+                if (powershell_step.as_path().is_file()) {
+                    return missing.help_with_example("this install's dependency step installs a C toolchain; run:",
+                        f"powershell -ExecutionPolicy Bypass -File \"{powershell_step.as_str()}\"");
+                }
+                const shell_step: PathBuf = root.join("install-dependencies.sh");
+                if (shell_step.as_path().is_file()) {
+                    return missing.help_with_example("this install's dependency step installs a C toolchain; run:",
+                        f"\"{shell_step.as_str()}\"");
+                }
+            }
+            Option::None => { }
+        }
+        return missing.help(f"install a C toolchain (gcc or clang, and an archiver), or set {variable} to the program to use");
+    }
+
     /// Quote one path/argument for the active build host's shell.  POSIX:
     /// `shell_quote`'s secure single-quote form.  Windows: a plain double-quote
     /// wrap - `cmd` honours only double quotes, and build paths never contain
@@ -393,7 +439,7 @@ type struct CodegenPasses {
     static link_quote(text: Str) -> String {
         mut quoted: String = String::new();
         quoted.push_byte(34 as u8);
-        quoted.push(text);
+        quoted.append(text);
         quoted.push_byte(34 as u8);
         return quoted;
     }
@@ -404,8 +450,8 @@ type struct CodegenPasses {
     /// quoted.
     private static append_link_values(cmd: mut &String, flag: string, values: &[string]) -> void {
         for (mut i: i64 = 0; i < values.length(); i++) {
-            cmd.push(Str::new(flag));
-            cmd.push(CodegenPasses::link_quote(Str::new(values[i])));
+            cmd.append(Str::new(flag));
+            cmd.append(CodegenPasses::link_quote(Str::new(values[i])));
         }
     }
 
@@ -458,8 +504,8 @@ type struct CodegenPasses {
         const triple: string = triple_text;
         const archives: [PathBuf] = CodegenPasses::runtime_archives(ctx);
         for (mut i: i64 = 0; i < archives.length(); i++) {
-            cmd.push(Str::new(" "));
-            cmd.push(CodegenPasses::link_quote(archives[i].as_path().as_str()));
+            cmd.append(Str::new(" "));
+            cmd.append(CodegenPasses::link_quote(archives[i].as_path().as_str()));
         }
         // A windows toolchain built on LLVM's runtimes (llvm-mingw) resolves the
         // `_Unwind_*` ABI through libunwind, and its clang driver links that
@@ -484,13 +530,13 @@ type struct CodegenPasses {
         // a clang driving the same gcc sysroot, resolves `_Unwind_*` from
         // `libgcc_eh`, ships no libunwind to link, and a gcc driver rejects
         // `--unwindlib` outright ("unrecognized command line option").
-        if (triple.contains("windows")
+        if (Str::new(triple).contains("windows")
                 && !link_cfg.unwinds_with_libgcc(
                     DriverFacts::directory_for(ctx.options.stdlib_root, triple), probe_log)) {
-            cmd.push(Str::new(" --unwindlib=none -Wl,-Bstatic -lunwind -Wl,-Bdynamic"));
+            cmd.append(Str::new(" --unwindlib=none -Wl,-Bstatic -lunwind -Wl,-Bdynamic"));
         }
-        if (triple.contains("windows") && !ctx.options.static_link) {
-            cmd.push(Str::new(" -Wl,-e,__cryo_entry"));
+        if (Str::new(triple).contains("windows") && !ctx.options.static_link) {
+            cmd.append(Str::new(" -Wl,-e,__cryo_entry"));
         }
     }
 
@@ -505,11 +551,11 @@ type struct CodegenPasses {
         const triple: string = triple_text;
         const archives: [PathBuf] = CodegenPasses::runtime_archives(ctx);
         for (mut i: i64 = 0; i < archives.length(); i++) {
-            cmd.push(Str::new(" "));
-            cmd.push(CodegenPasses::link_quote(archives[i].as_path().as_str()));
+            cmd.append(Str::new(" "));
+            cmd.append(CodegenPasses::link_quote(archives[i].as_path().as_str()));
         }
-        if (triple.contains("windows")) {
-            cmd.push(Str::new(" -lkernel32 -lntdll"));
+        if (Str::new(triple).contains("windows")) {
+            cmd.append(Str::new(" -lkernel32 -lntdll"));
         }
     }
 
@@ -545,7 +591,7 @@ type struct CodegenPasses {
         mut text: String = String::new();
         for (mut i: i64 = 0; i < objects.length(); i++) {
             text.push_byte(34 as u8);           // "
-            text.push(Str::new(objects[i]));
+            text.append(Str::new(objects[i]));
             text.push_byte(34 as u8);           // "
             text.push_byte(10 as u8);           // \n
         }
@@ -566,9 +612,9 @@ type struct CodegenPasses {
     ![target(unix)]
     static emit_linked_ir_dump(profile_dir: Path, ll_path: Str) -> void {
         mut ll_cmd: String = String::from_str(Str::new("llvm-link-20 -S "));
-        ll_cmd.push(CodegenPasses::shell_quote(profile_dir.as_str()));
-        ll_cmd.push(Str::new("/*/ir/*.ll -o "));
-        ll_cmd.push(CodegenPasses::shell_quote(ll_path));
+        ll_cmd.append(CodegenPasses::shell_quote(profile_dir.as_str()));
+        ll_cmd.append(Str::new("/*/ir/*.ll -o "));
+        ll_cmd.append(CodegenPasses::shell_quote(ll_path));
         const ll_rc: i32 = Command::shell(ll_cmd.as_str());
         if (ll_rc == 0) {
             Log::debug(LogArea::Codegen, f"linked ir dump {ll_path}");
@@ -595,7 +641,7 @@ type struct CodegenPasses {
     static audit_layout(ctx: CompilationContext*, cg: CodegenContext*, module_name: string) -> void {
         mut audit_all: boolean = false;
         match (env::var(Str::new("CRYO_LAYOUT_AUDIT"))) {
-            Option::Some(v) => { if (v.starts_with(&Str::new("all"))) { audit_all = true; } }
+            Option::Some(v) => { if (v.starts_with("all")) { audit_all = true; } }
             Option::None    => { return; }
         }
         const arena: TypeArena* = ctx.type_arena;
@@ -1001,7 +1047,7 @@ type struct CodegenPasses {
     }
 
     /// E0647: LLVM has no target for `triple`, for LLVM's `reason`.
-    static report_missing_target(ctx: mut CompilationContext*, triple: string, mut reason: String) -> void {
+    static report_missing_target(ctx: mut CompilationContext*, triple: string, reason: String) -> void {
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0647_LLVM_BACKEND_FAILED,
             fmt::format("LLVM has no target for the triple `%s`: %s", triple, reason.as_c_string() as string));
         d = d.help("name a triple this compiler's LLVM supports, with `--target` or cryoconfig's `target_triple`; `cryo version --triple` prints the host's");
@@ -1017,7 +1063,7 @@ type struct CodegenPasses {
 
     /// E0647: LLVM could not write the object or assembly file at `path`,
     /// for LLVM's `reason`, which may be empty.
-    static report_emit_failure(ctx: mut CompilationContext*, path: string, mut reason: String) -> void {
+    static report_emit_failure(ctx: mut CompilationContext*, path: string, reason: String) -> void {
         if (reason.is_empty()) {
             ctx.emit_error(ErrorCode::E0647_LLVM_BACKEND_FAILED,
                 fmt::format("LLVM could not emit `%s`", path));
@@ -1165,7 +1211,7 @@ type struct CodegenPasses {
         // `deps/` and any `--build-dir=...` prefix; a bare `mkdir` of the deep
         // path would fail and object emission would error "No such file or
         // directory".
-        ProjectConfig::mkdir_p(Path::from(obj_path.parent_directory()));
+        ProjectConfig::mkdir_p(Path::from(obj_path).parent().unwrap_or(Path::from(".")));
         return obj_path;
     }
 
@@ -1221,7 +1267,7 @@ type struct CodegenPasses {
 
         // Resolve the toolchain for the effective triple.  For host
         // builds (empty triple, or triple == host) this picks `cc` plus
-        // the `-lm -lstdc++` line.  For x86_64 windows-gnu it picks the
+        // the `-lm` line.  For x86_64 windows-gnu it picks the
         // mingw-w64 driver.  For triples we don't
         // know how to drive end-to-end (aarch64, riscv, windows-msvc,
         // ...) `supported` is false and we keep the historic
@@ -1235,6 +1281,17 @@ type struct CodegenPasses {
             fmt::println(f"  (host linker skipped; link with a {ctx.options.target_triple}-aware toolchain, e.g.:");
             fmt::println(f"     clang --target={ctx.options.target_triple} {obj_only_dir.as_str()}/*/deps/*.o -o <output>)");
             return PassResult::ok();
+        }
+
+        // Every link is driven by a C compiler; one that is not on PATH is
+        // refused before the link is attempted.
+        const link_driver: string = link_cfg.link_driver();
+        if (ExecutablePath::of_command(link_driver).length() == 0) {
+            const searched: String = if (link_cfg.host) { String::from("none of `cc`, `gcc` and `clang` is on PATH") }
+                                     else { f"`{ExecutablePath::program_word(link_driver)}` is not on PATH" };
+            ctx.emit_diagnostic(CodegenPasses::missing_toolchain("no C compiler to link the program with",
+                link_driver, "CRYO_CC", searched.as_str(), link_cfg.host));
+            return PassResult::failure(1);
         }
 
         // The executable is linked under the per-profile cache
@@ -1277,13 +1334,12 @@ type struct CodegenPasses {
             return PassResult::failure(1);
         }
 
-        const link_driver: string = link_cfg.link_driver();
         mut cmd: String = String::from_string(link_driver);
-        cmd.push(Str::new(" -o "));
-        cmd.push(CodegenPasses::link_quote(exe_path.as_str()));
-        cmd.push(Str::new(" @\""));
-        cmd.push(link_rsp_path.as_str());
-        cmd.push(Str::new("\""));
+        cmd.append(Str::new(" -o "));
+        cmd.append(CodegenPasses::link_quote(exe_path.as_str()));
+        cmd.append(Str::new(" @\""));
+        cmd.append(link_rsp_path.as_str());
+        cmd.append(Str::new("\""));
         // The prebuilt stdlib archive (`prebuilt_stdlib`) supplies what the
         // program's stdlib modules' objects no longer define.  It comes right
         // after the objects, ahead of the libraries the project names: its
@@ -1306,11 +1362,11 @@ type struct CodegenPasses {
                 if (at < 0 || !ctx.prebuilt_stdlib.modules[at].startup) { continue; }
                 ctx.artifacts.record_startup(namespace_name,
                     PrebuiltStdlib::startup_priority(true, ctx.prebuilt_stdlib.modules[at].rank as i64));
-                cmd.push(Str::new(" "));
-                cmd.push(CodegenPasses::link_quote(Str::new(ctx.prebuilt_stdlib.modules[at].object)));
+                cmd.append(Str::new(" "));
+                cmd.append(CodegenPasses::link_quote(Str::new(ctx.prebuilt_stdlib.modules[at].object)));
             }
-            cmd.push(Str::new(" "));
-            cmd.push(CodegenPasses::link_quote(Str::new(ctx.prebuilt_stdlib.archive())));
+            cmd.append(Str::new(" "));
+            cmd.append(CodegenPasses::link_quote(Str::new(ctx.prebuilt_stdlib.archive())));
         }
         // `no_runtime`: freestanding link.  `-nostartfiles` drops crt0 (the
         // runtime provides its own `_start`), `-nostdlib` drops the default
@@ -1329,10 +1385,10 @@ type struct CodegenPasses {
         //     here would put them ahead of those references, which ld would
         //     not resolve.
         if (cfg.no_runtime) {
-            if (effective_triple.contains("windows")) {
-                cmd.push(Str::new(" -nostartfiles -nostdlib -Wl,-e,_start"));
+            if (Str::new(effective_triple).contains("windows")) {
+                cmd.append(Str::new(" -nostartfiles -nostdlib -Wl,-e,_start"));
             } else {
-                cmd.push(Str::new(" -nostartfiles -nostdlib -static"));
+                cmd.append(Str::new(" -nostartfiles -nostdlib -static"));
             }
         }
         // Project-configured linking ([link] in cryoconfig).  -L and -l are
@@ -1352,22 +1408,21 @@ type struct CodegenPasses {
         // line and every other supported triple today).  Same flag shapes
         // as the common loops above: search -> -L, system -> -l, static
         // -> verbatim path.
-        if (effective_triple.contains("windows")) {
+        if (Str::new(effective_triple).contains("windows")) {
             CodegenPasses::append_link_values(&cmd, " -L", &cfg.link_search_windows);
             CodegenPasses::append_link_values(&cmd, " -l", &cfg.link_system_windows);
             CodegenPasses::append_link_values(&cmd, " ", &cfg.link_static_windows);
+        } else if (ctx.options.static_link) {
+            // `[link.unix]` names the host's shared libraries, which a fully
+            // static link refuses; `[link.release-static]` names their static
+            // equivalents, and llvm-config's component set (spliced in below)
+            // stands for the shared libLLVM.
+            CodegenPasses::append_link_values(&cmd, " -L", &cfg.link_search_release_static);
+            CodegenPasses::append_link_values(&cmd, " -l", &cfg.link_system_release_static);
+            CodegenPasses::append_link_values(&cmd, " ", &cfg.link_static_release_static);
         } else {
-            // The `[link.unix]` overlay carries the host libLLVM (`-lLLVM-20`
-            // + its `-L/usr/lib/llvm-20/lib` search dir).  On a
-            // `--release-static` build we replace that dynamic LLVM with the
-            // static `.a` component set from llvm-config (spliced in below),
-            // so skip the overlay's search/system entries here.  `[link.unix]`
-            // is LLVM-only today; if it ever grows non-LLVM libs, switch this
-            // to value-filtering "LLVM-20" rather than skipping the overlay.
-            if (!ctx.options.static_link) {
-                CodegenPasses::append_link_values(&cmd, " -L", &cfg.link_search_unix);
-                CodegenPasses::append_link_values(&cmd, " -l", &cfg.link_system_unix);
-            }
+            CodegenPasses::append_link_values(&cmd, " -L", &cfg.link_search_unix);
+            CodegenPasses::append_link_values(&cmd, " -l", &cfg.link_system_unix);
             CodegenPasses::append_link_values(&cmd, " ", &cfg.link_static_unix);
         }
         // `--release-static`: splice the static libLLVM component set
@@ -1375,7 +1430,9 @@ type struct CodegenPasses {
         // llvm-config in place of the dynamic `-lLLVM-20` skipped above.
         // Placed after the objects and the stdlib archive and before the
         // system libs, so the single-pass static link order is objects ->
-        // libcryo.a -> LLVM -> libm/libstdc++.
+        // libcryo.a -> LLVM -> libstdc++ -> libm.  Static LLVM is C++, so its
+        // C++ runtime is named here and on no other link line: a shared
+        // libLLVM names its own, and a program that links no LLVM needs none.
         if (ctx.options.static_link) {
             const llvm_static: string = CodegenPasses::static_llvm_link_flags(CodegenPasses::pick_llvm_config());
             if (llvm_static.length() == 0) {
@@ -1383,8 +1440,9 @@ type struct CodegenPasses {
                     "could not obtain static LLVM link flags from llvm-config (is it installed? set CRYO_LLVM_CONFIG)");
                 return PassResult::failure(1);
             }
-            cmd.push(Str::new(" "));
-            cmd.push(Str::new(llvm_static));
+            cmd.append(Str::new(" "));
+            cmd.append(Str::new(llvm_static));
+            cmd.append(Str::new(" -lstdc++"));
         }
         // A freestanding link has no libc to satisfy the panic/alloc/backtrace
         // lang items, so the runtime archive supplies them all.  A hosted
@@ -1405,18 +1463,18 @@ type struct CodegenPasses {
         // there is no libc/libm to pull in (they were dropped by
         // `-nostdlib` above), so the system-lib line is suppressed.
         if (!cfg.no_runtime) {
-            cmd.push(Str::new(" "));
-            cmd.push(Str::new(link_cfg.extra_system_libs));
+            cmd.append(Str::new(" "));
+            cmd.append(Str::new(link_cfg.extra_system_libs));
         }
 
         // `--release-static`: statically link libc (`-static`) and the C++
         // runtime (`-static-libstdc++ -static-libgcc`) so the produced binary
         // has no `libLLVM-20.so`/`libstdc++.so` runtime dependency.  These are
         // position-independent driver flags, so trailing placement is safe;
-        // `-static-libstdc++` makes the earlier `-lstdc++` resolve to the
+        // `-static-libstdc++` makes the `-lstdc++` after LLVM resolve to the
         // archive.  Linux host only (this branch is the unix link path).
         if (ctx.options.static_link) {
-            cmd.push(Str::new(" -static -static-libstdc++ -static-libgcc"));
+            cmd.append(Str::new(" -static -static-libstdc++ -static-libgcc"));
         }
 
         Log::debug(LogArea::Link, f"linking {ctx.artifacts.object_files.length()} objects into {exe_path.as_str()}");
@@ -1507,10 +1565,10 @@ type struct CodegenPasses {
         // The stdlib's archive carries its manifest, keyed as a program's
         // build with the same options asks for it.
         const key: string = PrebuiltStdlib::key_of(cfg.project_root, ctx.options.target_triple,
-            ctx.options.opt_level, ctx.options.debug_info, ctx.options.unwinds());
+            ctx.options.opt_level, ctx.options.debug_info, ctx.options.unwinds(), ctx.options.overflow_checks);
         const failure: String = PrebuiltStdlib::write_manifest(cfg.output_dir, key,
             ctx.options.target_triple, ctx.options.opt_level, ctx.options.debug_info,
-            ctx.options.unwinds(), &ctx.artifacts.archived);
+            ctx.options.unwinds(), ctx.options.overflow_checks, &ctx.artifacts.archived);
         if (failure.length() > 0) {
             ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR, failure);
             return PassResult::failure(1);
@@ -1553,6 +1611,11 @@ type struct CodegenPasses {
         // `c_header_import` leaves `cc`) so a quoted-path first token can't
         // trip cmd's outer-quote-stripping rule.
         const ar: string = CodegenPasses::pick_archiver();
+        if (ExecutablePath::of_command(ar).length() == 0) {
+            ctx.emit_diagnostic(CodegenPasses::missing_toolchain("no archiver to bundle the library with",
+                ar, "CRYO_AR", Str::new("none of `ar`, `llvm-ar` and `llvm-ar-20` is on PATH"), true));
+            return PassResult::failure(1);
+        }
         const rsp_path: PathBuf = PathBuf::from(f"{archive_path.as_str()}.rsp".as_str());
         if (!CodegenPasses::write_rsp_file(rsp_path.as_path(), objs)) {
             ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
@@ -1886,7 +1949,7 @@ type struct CodegenPasses {
     /// Windows) appended, unless it already ends with it.
     private static with_exe_suffix(path: PathBuf, ctx: CompilationContext*) -> PathBuf {
         const lc: LinkerConfig = LinkerConfig::linker_config_for_triple(ctx.options.target_triple);
-        if (path.as_str().ends_with(&Str::new(lc.exe_suffix))) { return path; }
+        if (path.as_str().ends_with(Str::new(lc.exe_suffix))) { return path; }
         return PathBuf::from(f"{path.as_str()}{lc.exe_suffix}".as_str());
     }
 

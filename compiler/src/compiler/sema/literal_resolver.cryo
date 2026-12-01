@@ -20,7 +20,7 @@ import compiler::lex;
 import compiler::lex::{ Token, TokenType };
 import compiler::lex::lexer::{ Lexer };
 import compiler::ast::{ LiteralKind, ObjectForm };
-import compiler::ast::expression::{ ExpressionNode, LiteralExpr };
+import compiler::ast::expression::{ BinaryExpr, ExpressionNode, LiteralExpr, UnaryExpr };
 import compiler::const_table::{ ConstEval };
 import compiler::diag::{ ErrorCode };
 import compiler::compilation_context::{ CompilationContext };
@@ -34,7 +34,7 @@ import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::diag::suggestion::{ Suggestion };
 import compiler::types::{ FloatKind, IntegerKind, TypeKind };
-import utils::keyword::{ Keyword };
+import compiler::utils::keyword::{ Keyword };
 
 type struct LiteralResolver {
     arena: mut TypeArena*;
@@ -182,26 +182,6 @@ type struct LiteralResolver {
                 }
                 return this.state.expected_type;
             }
-            // `char` is a 32-bit unsigned Unicode scalar, so an integer literal
-            // in a `char` position adopts `char` the same way one in a `u8`
-            // position adopts `u8`.  This is what keeps `buf[n] = 0` (writing a
-            // NUL terminator into a `[char]`) cast-free.  Without it the literal
-            // falls back to the `i32` default and then has to cross the
-            // Char/Int width lattice in `check_compatibility`, which correctly
-            // refuses a signed 32-bit value narrowing into an unsigned 32-bit
-            // one - turning every NUL terminator into an error.
-            // A `char` holds a Unicode scalar value, so its bound is
-            // `char::MAX`, not the 32-bit width's.
-            if (exp != null && exp.kind == TypeKind::Char) {
-                if (int_literal_exceeds(lit, char::MAX as u64)) {
-                    this.ctx.emit_error_at(
-                        ErrorCode::E0010_NUMBER_TOO_LARGE,
-                        fmt::format("integer literal `%s` is out of range for type `char`, whose largest value is U+10FFFF",
-                            lit.value),
-                        e.span);
-                }
-                return this.state.expected_type;
-            }
             // A float holds an integer literal exactly up to its significand's
             // reach, 2^24 for `f32` and 2^53 for `f64`; one in that range is
             // that float, as `2` in `x + 2` with `x: f32`.  One beyond it keeps
@@ -305,7 +285,7 @@ type struct LiteralResolver {
         }
         if (this.state.expected_type.is_valid()) {
             const exp: Type* = this.arena.lookup(this.state.expected_type);
-            if (exp != null && (exp.kind == TypeKind::Int || exp.kind == TypeKind::Char)) {
+            if (exp != null && exp.kind == TypeKind::Int) {
                 return this.state.expected_type;
             }
         }
@@ -366,7 +346,7 @@ type struct LiteralResolver {
         match (ConstEval::literals_only().fold(expr)) {
             Option::Some(value) => {
                 const magnitude: mut ExpressionNode* = ExpressionNode::literal(
-                    value.magnitude().to_decimal_string(), LiteralKind::Integer, expr.span);
+                    value.magnitude().to_string().into_raw(), LiteralKind::Integer, expr.span);
                 if (!value.negative) { return magnitude; }
                 const minus: Token = Token::new(TokenType::Minus, "-",
                     expr.span.start_line as int, expr.span.start_col as int);
@@ -427,7 +407,7 @@ type struct LiteralResolver {
         this.ctx.emit_error_at(
             ErrorCode::E0010_NUMBER_TOO_LARGE,
             fmt::format("this value is %s, which `%s` does not hold: it narrows the value and would silently truncate; add an explicit `as` cast",
-                v.to_decimal_string(), it.to_string()),
+                v.to_string().into_raw(), it.to_string()),
             expr.span);
         return true;
     }
@@ -464,11 +444,13 @@ type struct LiteralResolver {
     /// type and the operation widens `peer` or is refused, where adopting
     /// `peer` would compute another number (`-129` beside an `i8` is 127).
     /// None when `operand` is not made only of integer literals or `peer` is
-    /// not an integer type, and when the value is negative and `peer`
-    /// unsigned: a complement of a literal there (`x & ~0xFF` with `x: u32`)
-    /// is a bit pattern of `peer`'s width rather than a negative number, and
-    /// is typed as any other constant operand is.  None as well when a
-    /// literal in `operand` carries a type suffix: the suffix types it.
+    /// not an integer type.  A bit pattern (`is_bit_pattern`) beside an
+    /// unsigned `peer` is `peer`'s bits, not a negative number, and takes
+    /// `peer` where its width holds the pattern: with `x: u32`, `x & ~0xFF`
+    /// clears the low eight bits of `x`.  A negative value made by arithmetic
+    /// (`-1`, `0 - 1`) is a number no unsigned type holds, so it keeps its
+    /// default type.  None as well when a literal in `operand` carries a type
+    /// suffix: the suffix types it.
     operand_type_of_literal_value(&this, operand: ExpressionNode*, peer: TypeRef) -> Option<TypeRef> {
         if (!is_constant_numeric_expr(operand) || sema_expr_has_numeric_suffix(operand)) { return Option::None; }
         const folded: Option<i128> = try_fold_const_integer(operand);
@@ -477,9 +459,30 @@ type struct LiteralResolver {
         if (t == null || t.kind != TypeKind::Int) { return Option::None; }
         const it: IntegerKind = t.int_kind();
         const value: i128 = folded.unwrap();
-        if (value < 0 && !it.is_signed()) { return Option::None; }
-        const held: boolean = sema_int_unsigned_bound(it.narrowest_bit_width()) == 0
-            || LiteralResolver::holds_value(it, value);
+        const bound: u64 = sema_int_unsigned_bound(it.narrowest_bit_width());
+        if (value < 0 && !it.is_signed()) {
+            if (!LiteralResolver::is_bit_pattern(operand)) { return Option::Some(TypeRef::invalid()); }
+            const pattern_held: boolean = bound == 0 || value >= -((bound / 2) as i128) - 1;
+            return Option::Some(if (pattern_held) { peer } else { TypeRef::invalid() });
+        }
+        const held: boolean = bound == 0 || LiteralResolver::holds_value(it, value);
         return Option::Some(if (held) { peer } else { TypeRef::invalid() });
+    }
+
+    /// Whether `operand`, made only of integer literals, is a bit pattern
+    /// rather than a number: its value is negative and made by a complement
+    /// or a bitwise operation, not by a negation or arithmetic.  Beside an
+    /// operand of an integer type it is computed at that type's width, so it
+    /// is not written as the literal of its value (`literal_of_value`).
+    static is_bit_pattern(operand: ExpressionNode*) -> boolean {
+        const folded: Option<i128> = try_fold_const_integer(operand);
+        if (folded.is_none() || folded.unwrap() >= 0) { return false; }
+        const negation: UnaryExpr* = ExpressionNode::unary_of(operand);
+        const operation: BinaryExpr* = ExpressionNode::binary_of(operand);
+        const arithmetic: boolean = (negation != null && negation.op.kind == TokenType::Minus)
+            || (operation != null && (operation.op.kind == TokenType::Plus || operation.op.kind == TokenType::Minus
+                || operation.op.kind == TokenType::Star || operation.op.kind == TokenType::Slash
+                || operation.op.kind == TokenType::Percent));
+        return !arithmetic;
     }
 }

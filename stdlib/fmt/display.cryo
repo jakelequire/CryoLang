@@ -24,8 +24,15 @@ import std::collections::string::{ String };
 import std::collections::array::{ Array };
 import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
-import std::collections::pair::{ Pair };
+import std::core::pair::{ Pair };
+import std::collections::deque::{ Deque };
+import std::collections::btree_map::{ BTreeMap };
+import std::collections::btree_set::{ BTreeSet };
+import std::core::ops::{ Range, RangeFrom, RangeFull, RangeInclusive, RangeTo };
 import std::alloc::allocator::{ AllocationError, Allocator, GlobalAllocator };
+import std::alloc::box::{ Box };
+import std::alloc::rc::{ Rc };
+import std::alloc::arc::{ Arc };
 import std::core::primitives;
 import std::core::convert::{ ConversionError };
 import std::core::error::{ Error };
@@ -34,8 +41,8 @@ import std::fmt::float;
 import std::fmt::error::{ FormatError };
 import std::fmt::write::{ FormatWrite };
 import std::fmt::interpolation::{ Arguments };
-import std::json::error::{ JsonError };
-import std::json::convert::{ JsonDecodeError };
+import std::encoding::json::error::{ JsonError };
+import std::encoding::value::convert::{ FromTextError, ValueDecodeError };
 import std::random::error::{ RandomError };
 
 // Formatter
@@ -242,6 +249,17 @@ public type trait Display {
     /// Write this value's text to `f`, passing on the first error the
     /// sink reports.
     fmt(&this, f: mut &Formatter) -> Result<(), FormatError>;
+
+    /// This value's text as an owned `String`: what `{x}` writes.  Panics
+    /// on allocation failure.
+    to_string(&this) -> String {
+        match (format_to_string(this)) {
+            Result::Ok(text) => { return text; }
+            Result::Err(_) => {
+                panic("Display::to_string: allocation failed", intrinsics::location());
+            }
+        }
+    }
 }
 
 /// How a value reads to a programmer: what `{x:?}` writes, and `{x:#?}`
@@ -280,11 +298,19 @@ private function write_i128(f: mut &Formatter,value: i128) -> Result<(), FormatE
 }
 
 
-/// Display-side wrapper for the float printer.
-private function write_float64(f: mut &Formatter,value: f64) -> Result<(), FormatError> {
+/// An f64 as its shortest round-trip text (`f64.to_display_buffer`).
+private function write_float64(f: mut &Formatter, value: f64) -> Result<(), FormatError> {
     mut buffer: [u8; 32] = [0; 32];
-    const digits: i64 = value.to_buffer(&buffer).unwrap();
-    return f.write_str(Str::from_raw(&buffer[0], digits));
+    const written: i64 = value.to_display_buffer(&buffer).unwrap();
+    return f.write_str(Str::from_raw(&buffer[0], written));
+}
+
+/// An f32 as its shortest round-trip text at its own width
+/// (`f32.to_display_buffer`), not the longer one of its value widened.
+private function write_float32(f: mut &Formatter, value: f32) -> Result<(), FormatError> {
+    mut buffer: [u8; 32] = [0; 32];
+    const written: i64 = value.to_display_buffer(&buffer).unwrap();
+    return f.write_str(Str::from_raw(&buffer[0], written));
 }
 
 // Primitive Display impls
@@ -353,7 +379,7 @@ implement trait Display for isize {
 
 implement trait Display for f32 {
     fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
-        return write_float64(f, this as f64);
+        return write_float32(f, this);
     }
 }
 
@@ -405,6 +431,14 @@ where A: Allocator {
 /// A reference prints as the value it refers to.
 implement<T> trait Display for &T
 where T: Display {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return (*this).fmt(f);
+    }
+}
+
+/// A reference debugs as the value it refers to.
+implement<T> trait Debug for &T
+where T: Debug {
     fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
         return (*this).fmt(f);
     }
@@ -475,7 +509,7 @@ implement trait Debug for isize {
 }
 implement trait Debug for f32 {
     fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
-        return write_float64(f, this as f64);
+        return write_float32(f, this);
     }
 }
 implement trait Debug for f64 {
@@ -542,6 +576,14 @@ implement trait Debug for struct Str {
             f.write_str(Str::from_raw(base + run_start, len - run_start))?;
         }
         return f.write_char(0x22 as char);
+    }
+}
+
+/// Quoted and escaped, as `Str` is.
+implement trait Debug for string {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const view: Str = Str::new(this);
+        return (Debug for Str)::fmt(&view, f);
     }
 }
 
@@ -838,6 +880,271 @@ where A: Debug, B: Debug {
     }
 }
 
+// Slice and Deque render as `[a, b, c]`, as Array does; BTreeSet as
+// `{a, b, c}` and BTreeMap as `{k: v, k2: v2}`, in key order. Elements are
+// borrowed in place, so these work for owning element types.
+
+implement<T> trait Display for struct Slice<T>
+where T: Display {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(Str::new("["))?;
+        for (mut i: i64 = 0; i < this.length(); i++) {
+            if (i > 0) { f.write_str(Str::new(", "))?; }
+            match (this.get_reference(i)) {
+                Option::Some(element) => { element.fmt(f)?; }
+                Option::None => { }
+            }
+        }
+        return f.write_str(Str::new("]"));
+    }
+}
+
+implement<T> trait Debug for struct Slice<T>
+where T: Debug {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(Str::new("["))?;
+        for (mut i: i64 = 0; i < this.length(); i++) {
+            if (i > 0) { f.write_str(Str::new(", "))?; }
+            match (this.get_reference(i)) {
+                Option::Some(element) => { element.fmt(f)?; }
+                Option::None => { }
+            }
+        }
+        return f.write_str(Str::new("]"));
+    }
+}
+
+implement<T, A> trait Display for struct Deque<T, A>
+where T: Display, A: Allocator {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(Str::new("["))?;
+        for (mut i: i64 = 0; i < this.length(); i++) {
+            if (i > 0) { f.write_str(Str::new(", "))?; }
+            match (this.get_reference(i)) {
+                Option::Some(element) => { element.fmt(f)?; }
+                Option::None => { }
+            }
+        }
+        return f.write_str(Str::new("]"));
+    }
+}
+
+implement<T, A> trait Debug for struct Deque<T, A>
+where T: Debug, A: Allocator {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(Str::new("["))?;
+        for (mut i: i64 = 0; i < this.length(); i++) {
+            if (i > 0) { f.write_str(Str::new(", "))?; }
+            match (this.get_reference(i)) {
+                Option::Some(element) => { element.fmt(f)?; }
+                Option::None => { }
+            }
+        }
+        return f.write_str(Str::new("]"));
+    }
+}
+
+implement<T, A> trait Display for struct BTreeSet<T, A>
+where T: Display, A: Allocator {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(Str::new("{"))?;
+        mut first: boolean = true;
+        for (element in this.iterate_references()) {
+            if (!first) { f.write_str(Str::new(", "))?; }
+            first = false;
+            element.fmt(f)?;
+        }
+        return f.write_str(Str::new("}"));
+    }
+}
+
+implement<T, A> trait Debug for struct BTreeSet<T, A>
+where T: Debug, A: Allocator {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(Str::new("{"))?;
+        mut first: boolean = true;
+        for (element in this.iterate_references()) {
+            if (!first) { f.write_str(Str::new(", "))?; }
+            first = false;
+            element.fmt(f)?;
+        }
+        return f.write_str(Str::new("}"));
+    }
+}
+
+implement<K, V, A> trait Display for struct BTreeMap<K, V, A>
+where K: Display, V: Display, A: Allocator {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(Str::new("{"))?;
+        mut first: boolean = true;
+        for (entry in this.entries()) {
+            if (!first) { f.write_str(Str::new(", "))?; }
+            first = false;
+            entry.first.fmt(f)?;
+            f.write_str(Str::new(": "))?;
+            entry.second.fmt(f)?;
+        }
+        return f.write_str(Str::new("}"));
+    }
+}
+
+implement<K, V, A> trait Debug for struct BTreeMap<K, V, A>
+where K: Debug, V: Debug, A: Allocator {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(Str::new("{"))?;
+        mut first: boolean = true;
+        for (entry in this.entries()) {
+            if (!first) { f.write_str(Str::new(", "))?; }
+            first = false;
+            entry.first.fmt(f)?;
+            f.write_str(Str::new(": "))?;
+            entry.second.fmt(f)?;
+        }
+        return f.write_str(Str::new("}"));
+    }
+}
+
+// The ranges render as they are written: `1..5`, `1..=5`, `1..`, `..5`, `..`.
+// The bounds are formatted through pointers: a generic value field's `.fmt`
+// is ambiguous between `Display` and `Debug`, a pointer's is not.
+
+implement<T> trait Display for struct Range<T>
+where T: Display {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const start: const T* = &this.start;
+        start.fmt(f)?;
+        f.write_str(Str::new(".."))?;
+        const end: const T* = &this.end;
+        return end.fmt(f);
+    }
+}
+
+implement<T> trait Debug for struct Range<T>
+where T: Debug {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const start: const T* = &this.start;
+        start.fmt(f)?;
+        f.write_str(Str::new(".."))?;
+        const end: const T* = &this.end;
+        return end.fmt(f);
+    }
+}
+
+implement<T> trait Display for struct RangeInclusive<T>
+where T: Display {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const start: const T* = &this.start;
+        start.fmt(f)?;
+        f.write_str(Str::new("..="))?;
+        const end: const T* = &this.end;
+        return end.fmt(f);
+    }
+}
+
+implement<T> trait Debug for struct RangeInclusive<T>
+where T: Debug {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const start: const T* = &this.start;
+        start.fmt(f)?;
+        f.write_str(Str::new("..="))?;
+        const end: const T* = &this.end;
+        return end.fmt(f);
+    }
+}
+
+implement<T> trait Display for struct RangeFrom<T>
+where T: Display {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const start: const T* = &this.start;
+        start.fmt(f)?;
+        return f.write_str(Str::new(".."));
+    }
+}
+
+implement<T> trait Debug for struct RangeFrom<T>
+where T: Debug {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const start: const T* = &this.start;
+        start.fmt(f)?;
+        return f.write_str(Str::new(".."));
+    }
+}
+
+implement<T> trait Display for struct RangeTo<T>
+where T: Display {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(Str::new(".."))?;
+        const end: const T* = &this.end;
+        return end.fmt(f);
+    }
+}
+
+implement<T> trait Debug for struct RangeTo<T>
+where T: Debug {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(Str::new(".."))?;
+        const end: const T* = &this.end;
+        return end.fmt(f);
+    }
+}
+
+implement trait Display for struct RangeFull {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write_str(Str::new(".."));
+    }
+}
+
+implement trait Debug for struct RangeFull {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write_str(Str::new(".."));
+    }
+}
+
+// Box, Rc and Arc print as the value they own: the pointer is how the
+// value is held, not part of what it is.
+
+implement<T, A> trait Display for struct Box<T, A>
+where T: Display, A: Allocator {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return this.get_reference().fmt(f);
+    }
+}
+
+implement<T, A> trait Debug for struct Box<T, A>
+where T: Debug, A: Allocator {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return this.get_reference().fmt(f);
+    }
+}
+
+implement<T, A> trait Display for struct Rc<T, A>
+where T: Display, A: Allocator {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return this.get_reference().fmt(f);
+    }
+}
+
+implement<T, A> trait Debug for struct Rc<T, A>
+where T: Debug, A: Allocator {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return this.get_reference().fmt(f);
+    }
+}
+
+implement<T, A> trait Display for struct Arc<T, A>
+where T: Display, A: Allocator {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return this.get_reference().fmt(f);
+    }
+}
+
+implement<T, A> trait Debug for struct Arc<T, A>
+where T: Debug, A: Allocator {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return this.get_reference().fmt(f);
+    }
+}
+
 // format_to_string: format any Display into an owned String
 
 /// Format `value` into a fresh heap-backed `String`. Caller owns the
@@ -946,7 +1253,7 @@ implement trait Debug for struct JsonError {
 
 /// `at .servers[2].port: expected a u16, found a string`; without the
 /// `at` part for the value read itself.
-implement trait Display for struct JsonDecodeError {
+implement trait Display for struct ValueDecodeError {
     fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
         if (this.path().length() > 0) {
             f.write_str(Str::new("at "))?;
@@ -959,9 +1266,29 @@ implement trait Display for struct JsonDecodeError {
         return f.write_str(this.found());
     }
 }
-implement trait Debug for struct JsonDecodeError {
+implement trait Debug for struct ValueDecodeError {
     fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
         return Display::fmt(this, f);
+    }
+}
+
+/// The error it holds, as that error prints.
+implement<E> trait Display for enum FromTextError<E> where E: Display {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        match (&this) {
+            FromTextError::Parse(error)  => { return error.fmt(f); }
+            FromTextError::Decode(error) => { return (Display for ValueDecodeError)::fmt(error, f); }
+        }
+    }
+}
+/// The variant, and the error it holds through its `Debug`:
+/// `Decode(at .age: expected an i64, found a string)`.
+implement<E> trait Debug for enum FromTextError<E> where E: Debug {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        match (&this) {
+            FromTextError::Parse(error)  => { return f.debug_tuple("Parse").field(error).finish(); }
+            FromTextError::Decode(error) => { return f.debug_tuple("Decode").field(error).finish(); }
+        }
     }
 }
 
@@ -1012,7 +1339,8 @@ implement trait Debug for enum FormatError {
 implement trait Error for struct IoError { }
 implement trait Error for struct Utf8Error { }
 implement trait Error for struct JsonError { }
-implement trait Error for struct JsonDecodeError { }
+implement trait Error for struct ValueDecodeError { }
+implement<E> trait Error for enum FromTextError<E> where E: Error { }
 implement trait Error for enum RandomError { }
 implement trait Error for struct AllocationError { }
 implement trait Error for struct ConversionError { }

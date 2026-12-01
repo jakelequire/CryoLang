@@ -7,23 +7,24 @@
 ///! Numeric operations that span types, such as `gcd` and the
 ///! floating-point functions, live in `std::math`.
 ///!
-///! ## Integer overflow contract (frozen for 1.0)
+///! ## Integer overflow
 ///!
-///! The arithmetic operators on every integer width are silent
-///! two's-complement **wrapping** on overflow - there is no trap and no
-///! diagnostic. Code that must detect overflow asks each width's
+///! Where the build checks for overflow (the `debug` profile's
+///! `overflow_checks`), an arithmetic operator whose true result leaves its
+///! type's range panics; elsewhere it wraps, two's complement. Code that
+///! means the wrap says so with `wrapping_add`, `wrapping_subtract`,
+///! `wrapping_multiply`, `wrapping_negate` and `wrapping_power`, which wrap
+///! in every build; `power` overflows as `*` does. Code that must detect
+///! overflow asks each width's
 ///! `checked_add`, `checked_subtract`, `checked_multiply` and
-///! `checked_power`, which answer `None` where the operator would wrap,
-///! or `overflowing_add`, `overflowing_subtract` and
+///! `checked_power`, which answer `None` where the true result does not
+///! fit, or `overflowing_add`, `overflowing_subtract` and
 ///! `overflowing_multiply`, which answer the wrapped result with a flag
 ///! that it wrapped; it clamps with `saturating_add`,
 ///! `saturating_subtract` and `saturating_multiply`, which answer the
-///! bound the true result lies past. `wrapping_add`, `wrapping_subtract`,
-///! `wrapping_multiply` and `power` give what the operators give, for
-///! code that means the wrap. The wrapping `abs` methods below are one
-///! visible consequence of the operators (see each `abs`); the signed
-///! widths' `checked_abs` answers `None` for the one value `abs` wraps
-///! on.
+///! bound the true result lies past. The signed widths' `abs` negates as
+///! `-` does, so `MIN.abs()` overflows; `checked_abs` answers `None`
+///! there.
 ///!
 ///! Every width also counts its bits (`count_ones`, `count_zeros`,
 ///! `leading_zeros`, `trailing_zeros`) and rotates them (`rotate_left`,
@@ -53,8 +54,14 @@ namespace std::core::primitives;
 import std::core::intrinsics;
 import std::core::option::{ Option };
 import std::core::cmp::{ Ordering };
+import std::core::convert::{ ConversionError, TryFrom };
+import std::core::marker::{ Integer };
 import std::core::mem;
+import std::core::pair::{ Pair };
+import std::core::result::{ Result };
 import std::core::slice::{ Slice };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
 import std::alloc::allocator;
 import std::ffi::libc;
 import std::math::{ FpCategory };
@@ -151,9 +158,9 @@ implement char {
 }
 
 // Range bounds, width, abs, checked_abs and clamp for the signed integer
-// widths.  `abs` wraps at the type's `MIN` (two's complement has no positive
-// counterpart for the most-negative value): `i8::MIN.abs()` is `-128`, not
-// `128`; `checked_abs` answers `None` there instead.  Narrower widths
+// widths.  `abs` overflows at the type's `MIN` (two's complement has no
+// positive counterpart for the most-negative value), as `-` does;
+// `checked_abs` answers `None` there instead.  Narrower widths
 // delegate to `i64` for the decimal-write digit loop so the implementation
 // lives in one place (down in the `implement i64` block).
 implement i8 {
@@ -167,22 +174,19 @@ implement i8 {
     /// `to_decimal_buffer` needs.
     public const MAX_DECIMAL_DIGITS: i64 = 4;     // "-128"
 
-    /// The magnitude of this value. Wraps at `i8::MIN`, which has no
-    /// positive counterpart: `i8::MIN.abs()` is itself.
+    /// The magnitude of this value. `i8::MIN` has no positive counterpart,
+    /// so its negation overflows as `-` does: a panic where the build checks
+    /// for overflow, `i8::MIN` itself where it wraps.
     public abs(&this) -> i8 {
         if (this < 0) { return -this as i8; }
         return this;
     }
 
     /// `Some(|this|)`, or `None` for `MIN`, whose magnitude is not
-    /// representable: only it negates to a value still negative.
+    /// representable.
     public checked_abs(&this) -> Option<i8> {
-        if (this < 0) {
-            const neg: i8 = -this as i8;
-            if (neg < 0) { return Option::None; }
-            return Option::Some(neg);
-        }
-        return Option::Some(this);
+        if (this == i8::MIN) { return Option::None; }
+        return Option::Some(this.abs());
     }
 
     /// `this` confined to `[lo, hi]`.
@@ -228,46 +232,69 @@ implement i8 {
         return ((this as i64) * (other as i64)).clamp(i8::MIN as i64, i8::MAX as i64) as i8;
     }
 
-    /// `this + other` wrapped into `i8`'s range, two's complement: what
-    /// the `+` operator gives, named for code that means to wrap.
+    /// `this + other` wrapped into `i8`'s range, two's complement, whether
+    /// or not the build checks the `+` operator for overflow.
     public wrapping_add(&this, other: i8) -> i8 {
-        return this + other;
+        return intrinsics::wrapping_add8(this as u8, other as u8) as i8;
     }
 
-    /// `this - other` wrapped into `i8`'s range: what the `-` operator
-    /// gives.
+    /// `this - other` wrapped into `i8`'s range.
     public wrapping_subtract(&this, other: i8) -> i8 {
-        return this - other;
+        return intrinsics::wrapping_subtract8(this as u8, other as u8) as i8;
     }
 
-    /// `this * other` wrapped into `i8`'s range: what the `*` operator
-    /// gives.
+    /// `this * other` wrapped into `i8`'s range.
     public wrapping_multiply(&this, other: i8) -> i8 {
-        return this * other;
+        return intrinsics::wrapping_multiply8(this as u8, other as u8) as i8;
+    }
+
+    /// `-this` wrapped into `i8`'s range: `i8::MIN`, which has no positive
+    /// counterpart, negates to itself.
+    public wrapping_negate(&this) -> i8 {
+        return intrinsics::wrapping_subtract8(0, this as u8) as i8;
     }
 
     /// The wrapped sum, and true where it wrapped: where `checked_add`
     /// answers `None`.
-    public overflowing_add(&this, other: i8) -> (i8, boolean) {
-        return (this.wrapping_add(other), this.checked_add(other).is_none());
+    public overflowing_add(&this, other: i8) -> Pair<i8, boolean> {
+        return Pair::new(this.wrapping_add(other), this.checked_add(other).is_none());
     }
 
     /// The wrapped difference, and true where it wrapped: where
     /// `checked_subtract` answers `None`.
-    public overflowing_subtract(&this, other: i8) -> (i8, boolean) {
-        return (this.wrapping_subtract(other), this.checked_subtract(other).is_none());
+    public overflowing_subtract(&this, other: i8) -> Pair<i8, boolean> {
+        return Pair::new(this.wrapping_subtract(other), this.checked_subtract(other).is_none());
     }
 
     /// The wrapped product, and true where it wrapped: where
     /// `checked_multiply` answers `None`.
-    public overflowing_multiply(&this, other: i8) -> (i8, boolean) {
-        return (this.wrapping_multiply(other), this.checked_multiply(other).is_none());
+    public overflowing_multiply(&this, other: i8) -> Pair<i8, boolean> {
+        return Pair::new(this.wrapping_multiply(other), this.checked_multiply(other).is_none());
     }
 
-    /// `this` raised to `exponent`, wrapped into `i8`'s range as the
-    /// operators wrap.  Every value to the power 0 is 1, 0 included.
+    /// `this` raised to `exponent`, which overflows as `*` does: a panic
+    /// where the build checks for overflow, the result wrapped into `i8`'s
+    /// range where it wraps.  Every value to the power 0 is 1, 0 included.
+    /// Squares the base once per bit of `exponent`.
     public power(&this, exponent: u32) -> i8 {
-        return (this as i64).power(exponent) as i8;
+        mut result: i8 = 1;
+        mut base: i8 = this;
+        mut remaining: u32 = exponent;
+        while (remaining > 0) {
+            if ((remaining & 1) == 1) { result = result * base; }
+            remaining = remaining >> 1;
+            // The base is squared only while a bit is left to use it, so a
+            // square that overflows is one the result overflows by too.
+            if (remaining > 0) { base = base * base; }
+        }
+        return result;
+    }
+
+    /// `this` raised to `exponent`, wrapped into `i8`'s range, whatever
+    /// the build's overflow checks.  Every value to the power 0 is 1, 0
+    /// included.
+    public wrapping_power(&this, exponent: u32) -> i8 {
+        return (this as i64).wrapping_power(exponent) as i8;
     }
 
     /// `this` raised to `exponent`, or `None` where the result leaves
@@ -333,22 +360,19 @@ implement i16 {
     /// size `to_decimal_buffer` needs.
     public const MAX_DECIMAL_DIGITS: i64 = 6;     // "-32768"
 
-    /// The magnitude of this value. Wraps at `i16::MIN`, which has no
-    /// positive counterpart: `i16::MIN.abs()` is itself.
+    /// The magnitude of this value. `i16::MIN` has no positive counterpart,
+    /// so its negation overflows as `-` does: a panic where the build checks
+    /// for overflow, `i16::MIN` itself where it wraps.
     public abs(&this) -> i16 {
         if (this < 0) { return -this as i16; }
         return this;
     }
 
     /// `Some(|this|)`, or `None` for `MIN`, whose magnitude is not
-    /// representable: only it negates to a value still negative.
+    /// representable.
     public checked_abs(&this) -> Option<i16> {
-        if (this < 0) {
-            const neg: i16 = -this as i16;
-            if (neg < 0) { return Option::None; }
-            return Option::Some(neg);
-        }
-        return Option::Some(this);
+        if (this == i16::MIN) { return Option::None; }
+        return Option::Some(this.abs());
     }
 
     /// `this` confined to `[lo, hi]`.
@@ -394,46 +418,69 @@ implement i16 {
         return ((this as i64) * (other as i64)).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
     }
 
-    /// `this + other` wrapped into `i16`'s range, two's complement: what
-    /// the `+` operator gives, named for code that means to wrap.
+    /// `this + other` wrapped into `i16`'s range, two's complement, whether
+    /// or not the build checks the `+` operator for overflow.
     public wrapping_add(&this, other: i16) -> i16 {
-        return this + other;
+        return intrinsics::wrapping_add16(this as u16, other as u16) as i16;
     }
 
-    /// `this - other` wrapped into `i16`'s range: what the `-` operator
-    /// gives.
+    /// `this - other` wrapped into `i16`'s range.
     public wrapping_subtract(&this, other: i16) -> i16 {
-        return this - other;
+        return intrinsics::wrapping_subtract16(this as u16, other as u16) as i16;
     }
 
-    /// `this * other` wrapped into `i16`'s range: what the `*` operator
-    /// gives.
+    /// `this * other` wrapped into `i16`'s range.
     public wrapping_multiply(&this, other: i16) -> i16 {
-        return this * other;
+        return intrinsics::wrapping_multiply16(this as u16, other as u16) as i16;
+    }
+
+    /// `-this` wrapped into `i16`'s range: `i16::MIN`, which has no
+    /// positive counterpart, negates to itself.
+    public wrapping_negate(&this) -> i16 {
+        return intrinsics::wrapping_subtract16(0, this as u16) as i16;
     }
 
     /// The wrapped sum, and true where it wrapped: where `checked_add`
     /// answers `None`.
-    public overflowing_add(&this, other: i16) -> (i16, boolean) {
-        return (this.wrapping_add(other), this.checked_add(other).is_none());
+    public overflowing_add(&this, other: i16) -> Pair<i16, boolean> {
+        return Pair::new(this.wrapping_add(other), this.checked_add(other).is_none());
     }
 
     /// The wrapped difference, and true where it wrapped: where
     /// `checked_subtract` answers `None`.
-    public overflowing_subtract(&this, other: i16) -> (i16, boolean) {
-        return (this.wrapping_subtract(other), this.checked_subtract(other).is_none());
+    public overflowing_subtract(&this, other: i16) -> Pair<i16, boolean> {
+        return Pair::new(this.wrapping_subtract(other), this.checked_subtract(other).is_none());
     }
 
     /// The wrapped product, and true where it wrapped: where
     /// `checked_multiply` answers `None`.
-    public overflowing_multiply(&this, other: i16) -> (i16, boolean) {
-        return (this.wrapping_multiply(other), this.checked_multiply(other).is_none());
+    public overflowing_multiply(&this, other: i16) -> Pair<i16, boolean> {
+        return Pair::new(this.wrapping_multiply(other), this.checked_multiply(other).is_none());
     }
 
-    /// `this` raised to `exponent`, wrapped into `i16`'s range as the
-    /// operators wrap.  Every value to the power 0 is 1, 0 included.
+    /// `this` raised to `exponent`, which overflows as `*` does: a panic
+    /// where the build checks for overflow, the result wrapped into `i16`'s
+    /// range where it wraps.  Every value to the power 0 is 1, 0 included.
+    /// Squares the base once per bit of `exponent`.
     public power(&this, exponent: u32) -> i16 {
-        return (this as i64).power(exponent) as i16;
+        mut result: i16 = 1;
+        mut base: i16 = this;
+        mut remaining: u32 = exponent;
+        while (remaining > 0) {
+            if ((remaining & 1) == 1) { result = result * base; }
+            remaining = remaining >> 1;
+            // The base is squared only while a bit is left to use it, so a
+            // square that overflows is one the result overflows by too.
+            if (remaining > 0) { base = base * base; }
+        }
+        return result;
+    }
+
+    /// `this` raised to `exponent`, wrapped into `i16`'s range, whatever
+    /// the build's overflow checks.  Every value to the power 0 is 1, 0
+    /// included.
+    public wrapping_power(&this, exponent: u32) -> i16 {
+        return (this as i64).wrapping_power(exponent) as i16;
     }
 
     /// `this` raised to `exponent`, or `None` where the result leaves
@@ -500,23 +547,20 @@ implement i32 {
     /// size `to_decimal_buffer` needs.
     public const MAX_DECIMAL_DIGITS: i64 = 11;    // "-2147483648"
 
-    /// Wraps at `i32::MIN`: the most-negative value has no
-    /// positive counterpart in two's complement, so `i32::MIN.abs()`
-    /// is itself; `checked_abs` answers `None` there.
+    /// `i32::MIN` has no positive counterpart in two's complement, so its
+    /// negation overflows as `-` does: a panic where the build checks for
+    /// overflow, `i32::MIN` itself where it wraps; `checked_abs` answers
+    /// `None` there.
     public abs(&this) -> i32 {
         if (this < 0) { return -this; }
         return this;
     }
 
     /// `Some(|this|)`, or `None` for `MIN`, whose magnitude is not
-    /// representable: only it negates to a value still negative.
+    /// representable.
     public checked_abs(&this) -> Option<i32> {
-        if (this < 0) {
-            const neg: i32 = -this;
-            if (neg < 0) { return Option::None; }
-            return Option::Some(neg);
-        }
-        return Option::Some(this);
+        if (this == i32::MIN) { return Option::None; }
+        return Option::Some(this.abs());
     }
 
     /// `this` confined to `[lo, hi]`.
@@ -562,46 +606,69 @@ implement i32 {
         return ((this as i64) * (other as i64)).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     }
 
-    /// `this + other` wrapped into `i32`'s range, two's complement: what
-    /// the `+` operator gives, named for code that means to wrap.
+    /// `this + other` wrapped into `i32`'s range, two's complement, whether
+    /// or not the build checks the `+` operator for overflow.
     public wrapping_add(&this, other: i32) -> i32 {
-        return this + other;
+        return intrinsics::wrapping_add32(this as u32, other as u32) as i32;
     }
 
-    /// `this - other` wrapped into `i32`'s range: what the `-` operator
-    /// gives.
+    /// `this - other` wrapped into `i32`'s range.
     public wrapping_subtract(&this, other: i32) -> i32 {
-        return this - other;
+        return intrinsics::wrapping_subtract32(this as u32, other as u32) as i32;
     }
 
-    /// `this * other` wrapped into `i32`'s range: what the `*` operator
-    /// gives.
+    /// `this * other` wrapped into `i32`'s range.
     public wrapping_multiply(&this, other: i32) -> i32 {
-        return this * other;
+        return intrinsics::wrapping_multiply32(this as u32, other as u32) as i32;
+    }
+
+    /// `-this` wrapped into `i32`'s range: `i32::MIN`, which has no
+    /// positive counterpart, negates to itself.
+    public wrapping_negate(&this) -> i32 {
+        return intrinsics::wrapping_subtract32(0, this as u32) as i32;
     }
 
     /// The wrapped sum, and true where it wrapped: where `checked_add`
     /// answers `None`.
-    public overflowing_add(&this, other: i32) -> (i32, boolean) {
-        return (this.wrapping_add(other), this.checked_add(other).is_none());
+    public overflowing_add(&this, other: i32) -> Pair<i32, boolean> {
+        return Pair::new(this.wrapping_add(other), this.checked_add(other).is_none());
     }
 
     /// The wrapped difference, and true where it wrapped: where
     /// `checked_subtract` answers `None`.
-    public overflowing_subtract(&this, other: i32) -> (i32, boolean) {
-        return (this.wrapping_subtract(other), this.checked_subtract(other).is_none());
+    public overflowing_subtract(&this, other: i32) -> Pair<i32, boolean> {
+        return Pair::new(this.wrapping_subtract(other), this.checked_subtract(other).is_none());
     }
 
     /// The wrapped product, and true where it wrapped: where
     /// `checked_multiply` answers `None`.
-    public overflowing_multiply(&this, other: i32) -> (i32, boolean) {
-        return (this.wrapping_multiply(other), this.checked_multiply(other).is_none());
+    public overflowing_multiply(&this, other: i32) -> Pair<i32, boolean> {
+        return Pair::new(this.wrapping_multiply(other), this.checked_multiply(other).is_none());
     }
 
-    /// `this` raised to `exponent`, wrapped into `i32`'s range as the
-    /// operators wrap.  Every value to the power 0 is 1, 0 included.
+    /// `this` raised to `exponent`, which overflows as `*` does: a panic
+    /// where the build checks for overflow, the result wrapped into `i32`'s
+    /// range where it wraps.  Every value to the power 0 is 1, 0 included.
+    /// Squares the base once per bit of `exponent`.
     public power(&this, exponent: u32) -> i32 {
-        return (this as i64).power(exponent) as i32;
+        mut result: i32 = 1;
+        mut base: i32 = this;
+        mut remaining: u32 = exponent;
+        while (remaining > 0) {
+            if ((remaining & 1) == 1) { result = result * base; }
+            remaining = remaining >> 1;
+            // The base is squared only while a bit is left to use it, so a
+            // square that overflows is one the result overflows by too.
+            if (remaining > 0) { base = base * base; }
+        }
+        return result;
+    }
+
+    /// `this` raised to `exponent`, wrapped into `i32`'s range, whatever
+    /// the build's overflow checks.  Every value to the power 0 is 1, 0
+    /// included.
+    public wrapping_power(&this, exponent: u32) -> i32 {
+        return (this as i64).wrapping_power(exponent) as i32;
     }
 
     /// `this` raised to `exponent`, or `None` where the result leaves
@@ -668,22 +735,19 @@ implement i64 {
     /// size `to_decimal_buffer` needs.
     public const MAX_DECIMAL_DIGITS: i64 = 20;    // "-9223372036854775808"
 
-    /// The magnitude of this value. Wraps at `i64::MIN`, which has no
-    /// positive counterpart: `i64::MIN.abs()` is itself.
+    /// The magnitude of this value. `i64::MIN` has no
+    /// positive counterpart, so its negation overflows as `-` does: a panic
+    /// where the build checks for overflow, `i64::MIN` itself where it wraps.
     public abs(&this) -> i64 {
         if (this < 0) { return -this; }
         return this;
     }
 
     /// `Some(|this|)`, or `None` for `MIN`, whose magnitude is not
-    /// representable: only it negates to a value still negative.
+    /// representable.
     public checked_abs(&this) -> Option<i64> {
-        if (this < 0) {
-            const neg: i64 = -this;
-            if (neg < 0) { return Option::None; }
-            return Option::Some(neg);
-        }
-        return Option::Some(this);
+        if (this == i64::MIN) { return Option::None; }
+        return Option::Some(this.abs());
     }
 
     /// `this` confined to `[lo, hi]`.
@@ -716,7 +780,7 @@ implement i64 {
         if ((this == -1 && other == i64::MIN) || (other == -1 && this == i64::MIN)) {
             return Option::None;
         }
-        const product: i64 = this * other;
+        const product: i64 = this.wrapping_multiply(other);
         if (product / other != this) { return Option::None; }
         return Option::Some(product);
     }
@@ -738,44 +802,49 @@ implement i64 {
             if ((this < 0) == (other < 0)) { i64::MAX } else { i64::MIN });
     }
 
-    /// `this + other` wrapped into `i64`'s range, two's complement: what
-    /// the `+` operator gives, named for code that means to wrap.
+    /// `this + other` wrapped into `i64`'s range, two's complement, whether
+    /// or not the build checks the `+` operator for overflow.
     public wrapping_add(&this, other: i64) -> i64 {
-        return this + other;
+        return intrinsics::wrapping_add64(this as u64, other as u64) as i64;
     }
 
-    /// `this - other` wrapped into `i64`'s range: what the `-` operator
-    /// gives.
+    /// `this - other` wrapped into `i64`'s range.
     public wrapping_subtract(&this, other: i64) -> i64 {
-        return this - other;
+        return intrinsics::wrapping_subtract64(this as u64, other as u64) as i64;
     }
 
-    /// `this * other` wrapped into `i64`'s range: what the `*` operator
-    /// gives.
+    /// `this * other` wrapped into `i64`'s range.
     public wrapping_multiply(&this, other: i64) -> i64 {
-        return this * other;
+        return intrinsics::wrapping_multiply64(this as u64, other as u64) as i64;
+    }
+
+    /// `-this` wrapped into `i64`'s range: `i64::MIN`, which has no
+    /// positive counterpart, negates to itself.
+    public wrapping_negate(&this) -> i64 {
+        return intrinsics::wrapping_subtract64(0, this as u64) as i64;
     }
 
     /// The wrapped sum, and true where it wrapped: where `checked_add`
     /// answers `None`.
-    public overflowing_add(&this, other: i64) -> (i64, boolean) {
-        return (this.wrapping_add(other), this.checked_add(other).is_none());
+    public overflowing_add(&this, other: i64) -> Pair<i64, boolean> {
+        return Pair::new(this.wrapping_add(other), this.checked_add(other).is_none());
     }
 
     /// The wrapped difference, and true where it wrapped: where
     /// `checked_subtract` answers `None`.
-    public overflowing_subtract(&this, other: i64) -> (i64, boolean) {
-        return (this.wrapping_subtract(other), this.checked_subtract(other).is_none());
+    public overflowing_subtract(&this, other: i64) -> Pair<i64, boolean> {
+        return Pair::new(this.wrapping_subtract(other), this.checked_subtract(other).is_none());
     }
 
     /// The wrapped product, and true where it wrapped: where
     /// `checked_multiply` answers `None`.
-    public overflowing_multiply(&this, other: i64) -> (i64, boolean) {
-        return (this.wrapping_multiply(other), this.checked_multiply(other).is_none());
+    public overflowing_multiply(&this, other: i64) -> Pair<i64, boolean> {
+        return Pair::new(this.wrapping_multiply(other), this.checked_multiply(other).is_none());
     }
 
-    /// `this` raised to `exponent`, wrapped into `i64`'s range as the
-    /// operators wrap.  Every value to the power 0 is 1, 0 included.
+    /// `this` raised to `exponent`, which overflows as `*` does: a panic
+    /// where the build checks for overflow, the result wrapped into `i64`'s
+    /// range where it wraps.  Every value to the power 0 is 1, 0 included.
     /// Squares the base once per bit of `exponent`.
     public power(&this, exponent: u32) -> i64 {
         mut result: i64 = 1;
@@ -783,7 +852,24 @@ implement i64 {
         mut remaining: u32 = exponent;
         while (remaining > 0) {
             if ((remaining & 1) == 1) { result = result * base; }
-            base = base * base;
+            remaining = remaining >> 1;
+            // The base is squared only while a bit is left to use it, so a
+            // square that overflows is one the result overflows by too.
+            if (remaining > 0) { base = base * base; }
+        }
+        return result;
+    }
+
+    /// `this` raised to `exponent`, wrapped into `i64`'s range, whatever
+    /// the build's overflow checks.  Every value to the power 0 is 1, 0
+    /// included.  Squares the base once per bit of `exponent`.
+    public wrapping_power(&this, exponent: u32) -> i64 {
+        mut result: i64 = 1;
+        mut base: i64 = this;
+        mut remaining: u32 = exponent;
+        while (remaining > 0) {
+            if ((remaining & 1) == 1) { result = result.wrapping_multiply(base); }
+            base = base.wrapping_multiply(base);
             remaining = remaining >> 1;
         }
         return result;
@@ -938,44 +1024,67 @@ implement u8 {
         return ((this as u64) * (other as u64)).clamp(0, u8::MAX as u64) as u8;
     }
 
-    /// `this + other` modulo 2^8: what the `+` operator gives, named for
-    /// code that means to wrap.
+    /// `this + other` modulo 2^8, whether or not the build checks the `+`
+    /// operator for overflow.
     public wrapping_add(&this, other: u8) -> u8 {
-        return this + other;
+        return intrinsics::wrapping_add8(this, other);
     }
 
-    /// `this - other` modulo 2^8: what the `-` operator gives.
+    /// `this - other` modulo 2^8.
     public wrapping_subtract(&this, other: u8) -> u8 {
-        return this - other;
+        return intrinsics::wrapping_subtract8(this, other);
     }
 
-    /// `this * other` modulo 2^8: what the `*` operator gives.
+    /// `this * other` modulo 2^8.
     public wrapping_multiply(&this, other: u8) -> u8 {
-        return this * other;
+        return intrinsics::wrapping_multiply8(this, other);
+    }
+
+    /// `0 - this` modulo 2^8.
+    public wrapping_negate(&this) -> u8 {
+        return intrinsics::wrapping_subtract8(0, this);
     }
 
     /// The wrapped sum, and true where it wrapped: where `checked_add`
     /// answers `None`.
-    public overflowing_add(&this, other: u8) -> (u8, boolean) {
-        return (this.wrapping_add(other), this.checked_add(other).is_none());
+    public overflowing_add(&this, other: u8) -> Pair<u8, boolean> {
+        return Pair::new(this.wrapping_add(other), this.checked_add(other).is_none());
     }
 
     /// The wrapped difference, and true where it wrapped: where
     /// `checked_subtract` answers `None`.
-    public overflowing_subtract(&this, other: u8) -> (u8, boolean) {
-        return (this.wrapping_subtract(other), this.checked_subtract(other).is_none());
+    public overflowing_subtract(&this, other: u8) -> Pair<u8, boolean> {
+        return Pair::new(this.wrapping_subtract(other), this.checked_subtract(other).is_none());
     }
 
     /// The wrapped product, and true where it wrapped: where
     /// `checked_multiply` answers `None`.
-    public overflowing_multiply(&this, other: u8) -> (u8, boolean) {
-        return (this.wrapping_multiply(other), this.checked_multiply(other).is_none());
+    public overflowing_multiply(&this, other: u8) -> Pair<u8, boolean> {
+        return Pair::new(this.wrapping_multiply(other), this.checked_multiply(other).is_none());
     }
 
-    /// `this` raised to `exponent`, modulo 2^8 as the operators wrap.
-    /// Every value to the power 0 is 1, 0 included.
+    /// `this` raised to `exponent`, which overflows as `*` does: a panic
+    /// where the build checks for overflow, the result modulo 2^8 where it
+    /// wraps.  Every value to the power 0 is 1, 0 included.  Squares the
+    /// base once per bit of `exponent`.
     public power(&this, exponent: u32) -> u8 {
-        return (this as u64).power(exponent) as u8;
+        mut result: u8 = 1;
+        mut base: u8 = this;
+        mut remaining: u32 = exponent;
+        while (remaining > 0) {
+            if ((remaining & 1) == 1) { result = result * base; }
+            remaining = remaining >> 1;
+            // The base is squared only while a bit is left to use it, so a
+            // square that overflows is one the result overflows by too.
+            if (remaining > 0) { base = base * base; }
+        }
+        return result;
+    }
+
+    /// `this` raised to `exponent`, modulo 2^8, whatever the build's
+    /// overflow checks.  Every value to the power 0 is 1, 0 included.
+    public wrapping_power(&this, exponent: u32) -> u8 {
+        return (this as u64).wrapping_power(exponent) as u8;
     }
 
     /// `this` raised to `exponent`, or `None` where the result passes
@@ -1184,44 +1293,67 @@ implement u16 {
         return ((this as u64) * (other as u64)).clamp(0, u16::MAX as u64) as u16;
     }
 
-    /// `this + other` modulo 2^16: what the `+` operator gives, named for
-    /// code that means to wrap.
+    /// `this + other` modulo 2^16, whether or not the build checks the `+`
+    /// operator for overflow.
     public wrapping_add(&this, other: u16) -> u16 {
-        return this + other;
+        return intrinsics::wrapping_add16(this, other);
     }
 
-    /// `this - other` modulo 2^16: what the `-` operator gives.
+    /// `this - other` modulo 2^16.
     public wrapping_subtract(&this, other: u16) -> u16 {
-        return this - other;
+        return intrinsics::wrapping_subtract16(this, other);
     }
 
-    /// `this * other` modulo 2^16: what the `*` operator gives.
+    /// `this * other` modulo 2^16.
     public wrapping_multiply(&this, other: u16) -> u16 {
-        return this * other;
+        return intrinsics::wrapping_multiply16(this, other);
+    }
+
+    /// `0 - this` modulo 2^16.
+    public wrapping_negate(&this) -> u16 {
+        return intrinsics::wrapping_subtract16(0, this);
     }
 
     /// The wrapped sum, and true where it wrapped: where `checked_add`
     /// answers `None`.
-    public overflowing_add(&this, other: u16) -> (u16, boolean) {
-        return (this.wrapping_add(other), this.checked_add(other).is_none());
+    public overflowing_add(&this, other: u16) -> Pair<u16, boolean> {
+        return Pair::new(this.wrapping_add(other), this.checked_add(other).is_none());
     }
 
     /// The wrapped difference, and true where it wrapped: where
     /// `checked_subtract` answers `None`.
-    public overflowing_subtract(&this, other: u16) -> (u16, boolean) {
-        return (this.wrapping_subtract(other), this.checked_subtract(other).is_none());
+    public overflowing_subtract(&this, other: u16) -> Pair<u16, boolean> {
+        return Pair::new(this.wrapping_subtract(other), this.checked_subtract(other).is_none());
     }
 
     /// The wrapped product, and true where it wrapped: where
     /// `checked_multiply` answers `None`.
-    public overflowing_multiply(&this, other: u16) -> (u16, boolean) {
-        return (this.wrapping_multiply(other), this.checked_multiply(other).is_none());
+    public overflowing_multiply(&this, other: u16) -> Pair<u16, boolean> {
+        return Pair::new(this.wrapping_multiply(other), this.checked_multiply(other).is_none());
     }
 
-    /// `this` raised to `exponent`, modulo 2^16 as the operators wrap.
-    /// Every value to the power 0 is 1, 0 included.
+    /// `this` raised to `exponent`, which overflows as `*` does: a panic
+    /// where the build checks for overflow, the result modulo 2^16 where it
+    /// wraps.  Every value to the power 0 is 1, 0 included.  Squares the
+    /// base once per bit of `exponent`.
     public power(&this, exponent: u32) -> u16 {
-        return (this as u64).power(exponent) as u16;
+        mut result: u16 = 1;
+        mut base: u16 = this;
+        mut remaining: u32 = exponent;
+        while (remaining > 0) {
+            if ((remaining & 1) == 1) { result = result * base; }
+            remaining = remaining >> 1;
+            // The base is squared only while a bit is left to use it, so a
+            // square that overflows is one the result overflows by too.
+            if (remaining > 0) { base = base * base; }
+        }
+        return result;
+    }
+
+    /// `this` raised to `exponent`, modulo 2^16, whatever the build's
+    /// overflow checks.  Every value to the power 0 is 1, 0 included.
+    public wrapping_power(&this, exponent: u32) -> u16 {
+        return (this as u64).wrapping_power(exponent) as u16;
     }
 
     /// `this` raised to `exponent`, or `None` where the result passes
@@ -1381,44 +1513,67 @@ implement u32 {
         return ((this as u64) * (other as u64)).clamp(0, u32::MAX as u64) as u32;
     }
 
-    /// `this + other` modulo 2^32: what the `+` operator gives, named for
-    /// code that means to wrap.
+    /// `this + other` modulo 2^32, whether or not the build checks the `+`
+    /// operator for overflow.
     public wrapping_add(&this, other: u32) -> u32 {
-        return this + other;
+        return intrinsics::wrapping_add32(this, other);
     }
 
-    /// `this - other` modulo 2^32: what the `-` operator gives.
+    /// `this - other` modulo 2^32.
     public wrapping_subtract(&this, other: u32) -> u32 {
-        return this - other;
+        return intrinsics::wrapping_subtract32(this, other);
     }
 
-    /// `this * other` modulo 2^32: what the `*` operator gives.
+    /// `this * other` modulo 2^32.
     public wrapping_multiply(&this, other: u32) -> u32 {
-        return this * other;
+        return intrinsics::wrapping_multiply32(this, other);
+    }
+
+    /// `0 - this` modulo 2^32.
+    public wrapping_negate(&this) -> u32 {
+        return intrinsics::wrapping_subtract32(0, this);
     }
 
     /// The wrapped sum, and true where it wrapped: where `checked_add`
     /// answers `None`.
-    public overflowing_add(&this, other: u32) -> (u32, boolean) {
-        return (this.wrapping_add(other), this.checked_add(other).is_none());
+    public overflowing_add(&this, other: u32) -> Pair<u32, boolean> {
+        return Pair::new(this.wrapping_add(other), this.checked_add(other).is_none());
     }
 
     /// The wrapped difference, and true where it wrapped: where
     /// `checked_subtract` answers `None`.
-    public overflowing_subtract(&this, other: u32) -> (u32, boolean) {
-        return (this.wrapping_subtract(other), this.checked_subtract(other).is_none());
+    public overflowing_subtract(&this, other: u32) -> Pair<u32, boolean> {
+        return Pair::new(this.wrapping_subtract(other), this.checked_subtract(other).is_none());
     }
 
     /// The wrapped product, and true where it wrapped: where
     /// `checked_multiply` answers `None`.
-    public overflowing_multiply(&this, other: u32) -> (u32, boolean) {
-        return (this.wrapping_multiply(other), this.checked_multiply(other).is_none());
+    public overflowing_multiply(&this, other: u32) -> Pair<u32, boolean> {
+        return Pair::new(this.wrapping_multiply(other), this.checked_multiply(other).is_none());
     }
 
-    /// `this` raised to `exponent`, modulo 2^32 as the operators wrap.
-    /// Every value to the power 0 is 1, 0 included.
+    /// `this` raised to `exponent`, which overflows as `*` does: a panic
+    /// where the build checks for overflow, the result modulo 2^32 where it
+    /// wraps.  Every value to the power 0 is 1, 0 included.  Squares the
+    /// base once per bit of `exponent`.
     public power(&this, exponent: u32) -> u32 {
-        return (this as u64).power(exponent) as u32;
+        mut result: u32 = 1;
+        mut base: u32 = this;
+        mut remaining: u32 = exponent;
+        while (remaining > 0) {
+            if ((remaining & 1) == 1) { result = result * base; }
+            remaining = remaining >> 1;
+            // The base is squared only while a bit is left to use it, so a
+            // square that overflows is one the result overflows by too.
+            if (remaining > 0) { base = base * base; }
+        }
+        return result;
+    }
+
+    /// `this` raised to `exponent`, modulo 2^32, whatever the build's
+    /// overflow checks.  Every value to the power 0 is 1, 0 included.
+    public wrapping_power(&this, exponent: u32) -> u32 {
+        return (this as u64).wrapping_power(exponent) as u32;
     }
 
     /// `this` raised to `exponent`, or `None` where the result passes
@@ -1536,7 +1691,7 @@ implement u64 {
     /// `this + other`, or `None` where the sum passes `u64::MAX`: a
     /// wrapped sum is smaller than either operand.
     public checked_add(&this, other: u64) -> Option<u64> {
-        const sum: u64 = this + other;
+        const sum: u64 = this.wrapping_add(other);
         if (sum < this) { return Option::None; }
         return Option::Some(sum);
     }
@@ -1569,50 +1724,73 @@ implement u64 {
         return this.checked_multiply(other).unwrap_or(u64::MAX);
     }
 
-    /// `this + other` modulo 2^64: what the `+` operator gives, named for
-    /// code that means to wrap.
+    /// `this + other` modulo 2^64, whether or not the build checks the `+`
+    /// operator for overflow.
     public wrapping_add(&this, other: u64) -> u64 {
-        return this + other;
+        return intrinsics::wrapping_add64(this, other);
     }
 
-    /// `this - other` modulo 2^64: what the `-` operator gives.
+    /// `this - other` modulo 2^64.
     public wrapping_subtract(&this, other: u64) -> u64 {
-        return this - other;
+        return intrinsics::wrapping_subtract64(this, other);
     }
 
-    /// `this * other` modulo 2^64: what the `*` operator gives.
+    /// `this * other` modulo 2^64.
     public wrapping_multiply(&this, other: u64) -> u64 {
-        return this * other;
+        return intrinsics::wrapping_multiply64(this, other);
+    }
+
+    /// `0 - this` modulo 2^64.
+    public wrapping_negate(&this) -> u64 {
+        return intrinsics::wrapping_subtract64(0, this);
     }
 
     /// The wrapped sum, and true where it wrapped: where `checked_add`
     /// answers `None`.
-    public overflowing_add(&this, other: u64) -> (u64, boolean) {
-        return (this.wrapping_add(other), this.checked_add(other).is_none());
+    public overflowing_add(&this, other: u64) -> Pair<u64, boolean> {
+        return Pair::new(this.wrapping_add(other), this.checked_add(other).is_none());
     }
 
     /// The wrapped difference, and true where it wrapped: where
     /// `checked_subtract` answers `None`.
-    public overflowing_subtract(&this, other: u64) -> (u64, boolean) {
-        return (this.wrapping_subtract(other), this.checked_subtract(other).is_none());
+    public overflowing_subtract(&this, other: u64) -> Pair<u64, boolean> {
+        return Pair::new(this.wrapping_subtract(other), this.checked_subtract(other).is_none());
     }
 
     /// The wrapped product, and true where it wrapped: where
     /// `checked_multiply` answers `None`.
-    public overflowing_multiply(&this, other: u64) -> (u64, boolean) {
-        return (this.wrapping_multiply(other), this.checked_multiply(other).is_none());
+    public overflowing_multiply(&this, other: u64) -> Pair<u64, boolean> {
+        return Pair::new(this.wrapping_multiply(other), this.checked_multiply(other).is_none());
     }
 
-    /// `this` raised to `exponent`, modulo 2^64 as the operators wrap.
-    /// Every value to the power 0 is 1, 0 included.  Squares the base once
-    /// per bit of `exponent`.
+    /// `this` raised to `exponent`, which overflows as `*` does: a panic
+    /// where the build checks for overflow, the result modulo 2^64 where it
+    /// wraps.  Every value to the power 0 is 1, 0 included.  Squares the
+    /// base once per bit of `exponent`.
     public power(&this, exponent: u32) -> u64 {
         mut result: u64 = 1;
         mut base: u64 = this;
         mut remaining: u32 = exponent;
         while (remaining > 0) {
             if ((remaining & 1) == 1) { result = result * base; }
-            base = base * base;
+            remaining = remaining >> 1;
+            // The base is squared only while a bit is left to use it, so a
+            // square that overflows is one the result overflows by too.
+            if (remaining > 0) { base = base * base; }
+        }
+        return result;
+    }
+
+    /// `this` raised to `exponent`, modulo 2^64, whatever the build's
+    /// overflow checks.  Every value to the power 0 is 1, 0 included.
+    /// Squares the base once per bit of `exponent`.
+    public wrapping_power(&this, exponent: u32) -> u64 {
+        mut result: u64 = 1;
+        mut base: u64 = this;
+        mut remaining: u32 = exponent;
+        while (remaining > 0) {
+            if ((remaining & 1) == 1) { result = result.wrapping_multiply(base); }
+            base = base.wrapping_multiply(base);
             remaining = remaining >> 1;
         }
         return result;
@@ -1674,7 +1852,7 @@ implement u64 {
     public static parse_radix(digits: &Slice<u8>, radix: u32) -> Option<u64> {
         match (u64::parse_radix_prefix(digits, radix)) {
             Option::Some(parsed) => {
-                if (parsed.1 == digits.length()) { return Option::Some(parsed.0); }
+                if (parsed.second == digits.length()) { return Option::Some(parsed.first); }
             }
             Option::None => { }
         }
@@ -1687,7 +1865,7 @@ implement u64 {
     /// `u64::MAX` - so a run that ends on a digit ended on overflow.
     /// `None` when `text` starts with no digit or `radix` is outside 2 to
     /// 36.
-    public static parse_radix_prefix(text: &Slice<u8>, radix: u32) -> Option<(u64, i64)> {
+    public static parse_radix_prefix(text: &Slice<u8>, radix: u32) -> Option<Pair<u64, i64>> {
         if (radix < 2 || radix > 36) { return Option::None; }
         const base: u64 = radix as u64;
         mut value: u64 = 0;
@@ -1707,7 +1885,7 @@ implement u64 {
             length += 1;
         }
         if (length == 0) { return Option::None; }
-        return Option::Some((value, length));
+        return Option::Some(Pair::new(value, length));
     }
 
     /// The value `text` writes in `radix` as the digits of an integer
@@ -1767,19 +1945,6 @@ implement u64 {
         return digits;
     }
 
-    /// Decimal text on a fresh heap buffer (caller owns), mirroring C's
-    /// `"%llu"`.  For a no-alloc path, write into your own buffer with
-    /// `to_decimal_buffer`.
-    public to_decimal_string(&this) -> string {
-        mut buf: string = allocator::allocate(24, 1) as string;
-        if ((buf as void*) == null) {
-            core::panic("u64::to_decimal_string: allocation failed", intrinsics::location());
-        }
-        const n: i64 = this.to_decimal_buffer(buf);
-        buf[n] = 0;
-        return buf;
-    }
-
     /// Lowercase hex. Returns bytes written.
     /// `buffer` must hold at least `u64::MAX_HEX_DIGITS` bytes.
     public to_hex_buffer(&this, buffer: mut u8*) -> i64 {
@@ -1829,13 +1994,13 @@ implement u64 {
     /// less renders the empty string.
     public to_hex_padded_string(&this, width: i64) -> string {
         const size: i64 = if (width > 0) { width } else { 0 };
-        mut buf: string = allocator::allocate((size + 1) as u64, 1) as string;
+        const buf: mut u8* = allocator::allocate((size + 1) as u64, 1) as mut u8*;
         if ((buf as void*) == null) {
-            core::panic("u64::to_hex_padded_string: allocation failed", intrinsics::location());
+            panic("u64::to_hex_padded_string: allocation failed", intrinsics::location());
         }
         const n: i64 = this.to_hex_padded_buffer(buf, size);
         buf[n] = 0;
-        return buf;
+        return buf as string;
     }
 
     /// As `to_hex_padded_buffer`, with uppercase digits.
@@ -1925,26 +2090,13 @@ implement i64 {
     public to_decimal_buffer(&this, buffer: mut u8*) -> i64 {
         if (this < 0) {
             buffer[0] = 0x2D; // '-'
-            // `-i64::MIN` overflows in i64 but wraps to the correct u64
-            // magnitude.
-            const magnitude: u64 = (0 - this) as u64;
+            // `-i64::MIN` has no `i64`, but its wrapped negation's bits are
+            // the right `u64` magnitude.
+            const magnitude: u64 = this.wrapping_negate() as u64;
             return 1 + magnitude.to_decimal_buffer(buffer + 1);
         }
         const v: u64 = this as u64;
         return v.to_decimal_buffer(buffer);
-    }
-
-    /// Decimal text on a fresh heap buffer (caller owns), mirroring C's
-    /// `"%lld"`.  For a no-alloc path, write into your own buffer with
-    /// `to_decimal_buffer`.
-    public to_decimal_string(&this) -> string {
-        mut buf: string = allocator::allocate(24, 1) as string;
-        if ((buf as void*) == null) {
-            core::panic("i64::to_decimal_string: allocation failed", intrinsics::location());
-        }
-        const n: i64 = this.to_decimal_buffer(buf);
-        buf[n] = 0;
-        return buf;
     }
 }
 
@@ -1984,7 +2136,7 @@ implement u128 {
     /// `this + other`, or `None` where the sum passes `u128::MAX`: a
     /// wrapped sum is smaller than either operand.
     public checked_add(&this, other: u128) -> Option<u128> {
-        const sum: u128 = this + other;
+        const sum: u128 = this.wrapping_add(other);
         if (sum < this) { return Option::None; }
         return Option::Some(sum);
     }
@@ -2017,50 +2169,73 @@ implement u128 {
         return this.checked_multiply(other).unwrap_or(u128::MAX);
     }
 
-    /// `this + other` modulo 2^128: what the `+` operator gives, named for
-    /// code that means to wrap.
+    /// `this + other` modulo 2^128, whether or not the build checks the
+    /// `+` operator for overflow.
     public wrapping_add(&this, other: u128) -> u128 {
-        return this + other;
+        return intrinsics::wrapping_add128(this, other);
     }
 
-    /// `this - other` modulo 2^128: what the `-` operator gives.
+    /// `this - other` modulo 2^128.
     public wrapping_subtract(&this, other: u128) -> u128 {
-        return this - other;
+        return intrinsics::wrapping_subtract128(this, other);
     }
 
-    /// `this * other` modulo 2^128: what the `*` operator gives.
+    /// `this * other` modulo 2^128.
     public wrapping_multiply(&this, other: u128) -> u128 {
-        return this * other;
+        return intrinsics::wrapping_multiply128(this, other);
+    }
+
+    /// `0 - this` modulo 2^128.
+    public wrapping_negate(&this) -> u128 {
+        return intrinsics::wrapping_subtract128(0, this);
     }
 
     /// The wrapped sum, and true where it wrapped: where `checked_add`
     /// answers `None`.
-    public overflowing_add(&this, other: u128) -> (u128, boolean) {
-        return (this.wrapping_add(other), this.checked_add(other).is_none());
+    public overflowing_add(&this, other: u128) -> Pair<u128, boolean> {
+        return Pair::new(this.wrapping_add(other), this.checked_add(other).is_none());
     }
 
     /// The wrapped difference, and true where it wrapped: where
     /// `checked_subtract` answers `None`.
-    public overflowing_subtract(&this, other: u128) -> (u128, boolean) {
-        return (this.wrapping_subtract(other), this.checked_subtract(other).is_none());
+    public overflowing_subtract(&this, other: u128) -> Pair<u128, boolean> {
+        return Pair::new(this.wrapping_subtract(other), this.checked_subtract(other).is_none());
     }
 
     /// The wrapped product, and true where it wrapped: where
     /// `checked_multiply` answers `None`.
-    public overflowing_multiply(&this, other: u128) -> (u128, boolean) {
-        return (this.wrapping_multiply(other), this.checked_multiply(other).is_none());
+    public overflowing_multiply(&this, other: u128) -> Pair<u128, boolean> {
+        return Pair::new(this.wrapping_multiply(other), this.checked_multiply(other).is_none());
     }
 
-    /// `this` raised to `exponent`, modulo 2^128 as the operators wrap.
-    /// Every value to the power 0 is 1, 0 included.  Squares the base once
-    /// per bit of `exponent`.
+    /// `this` raised to `exponent`, which overflows as `*` does: a panic
+    /// where the build checks for overflow, the result modulo 2^128 where it
+    /// wraps.  Every value to the power 0 is 1, 0 included.  Squares the
+    /// base once per bit of `exponent`.
     public power(&this, exponent: u32) -> u128 {
         mut result: u128 = 1;
         mut base: u128 = this;
         mut remaining: u32 = exponent;
         while (remaining > 0) {
             if ((remaining & 1) == 1) { result = result * base; }
-            base = base * base;
+            remaining = remaining >> 1;
+            // The base is squared only while a bit is left to use it, so a
+            // square that overflows is one the result overflows by too.
+            if (remaining > 0) { base = base * base; }
+        }
+        return result;
+    }
+
+    /// `this` raised to `exponent`, modulo 2^128, whatever the build's
+    /// overflow checks.  Every value to the power 0 is 1, 0 included.
+    /// Squares the base once per bit of `exponent`.
+    public wrapping_power(&this, exponent: u32) -> u128 {
+        mut result: u128 = 1;
+        mut base: u128 = this;
+        mut remaining: u32 = exponent;
+        while (remaining > 0) {
+            if ((remaining & 1) == 1) { result = result.wrapping_multiply(base); }
+            base = base.wrapping_multiply(base);
             remaining = remaining >> 1;
         }
         return result;
@@ -2159,14 +2334,14 @@ implement u128 {
             match (u64::parse_radix_prefix(text.subslice(at, text.length()), radix)) {
                 Option::Some(run) => {
                     mut scale: u128 = 1;
-                    for (mut k: i64 = 0; k < run.1; k++) { scale = scale * radix as u128; }
+                    for (mut k: i64 = 0; k < run.second; k++) { scale = scale * radix as u128; }
                     const shifted: Option<u128> = value.checked_multiply(scale);
                     if (shifted.is_none()) { return Option::None; }
-                    const sum: Option<u128> = shifted.unwrap().checked_add(run.0 as u128);
+                    const sum: Option<u128> = shifted.unwrap().checked_add(run.first as u128);
                     if (sum.is_none()) { return Option::None; }
                     value = sum.unwrap();
                     saw_digit = true;
-                    at += run.1;
+                    at += run.second;
                 }
                 Option::None => { return Option::None; }
             }
@@ -2199,17 +2374,6 @@ implement u128 {
         return digits;
     }
 
-    /// Decimal text on a fresh heap buffer (caller owns).  For a no-alloc
-    /// path, write into your own buffer with `to_decimal_buffer`.
-    public to_decimal_string(&this) -> string {
-        mut buf: string = allocator::allocate(40, 1) as string;   // 39 digits + NUL
-        if ((buf as void*) == null) {
-            core::panic("u128::to_decimal_string: allocation failed", intrinsics::location());
-        }
-        const n: i64 = this.to_decimal_buffer(buf);
-        buf[n] = 0;
-        return buf;
-    }
 
     /// Lowercase hex. `buffer` must hold at least `u128::MAX_HEX_DIGITS` bytes.
     public to_hex_buffer(&this, buffer: mut u8*) -> i64 {
@@ -2301,23 +2465,20 @@ implement i128 {
     /// size `to_decimal_buffer` needs.
     public const MAX_DECIMAL_DIGITS: i64 = 40;    // "-170141183460469231731687303715884105728"
 
-    /// Wraps at `i128::MIN`: the most-negative value has no positive
-    /// counterpart in two's complement, so `i128::MIN.abs()` is
-    /// itself; `checked_abs` answers `None` there.
+    /// `i128::MIN` has no positive counterpart in two's complement, so its
+    /// negation overflows as `-` does: a panic where the build checks for
+    /// overflow, `i128::MIN` itself where it wraps; `checked_abs` answers
+    /// `None` there.
     public abs(&this) -> i128 {
         if (this < 0) { return -this; }
         return this;
     }
 
     /// `Some(|this|)`, or `None` for `MIN`, whose magnitude is not
-    /// representable: only it negates to a value still negative.
+    /// representable.
     public checked_abs(&this) -> Option<i128> {
-        if (this < 0) {
-            const neg: i128 = -this;
-            if (neg < 0) { return Option::None; }
-            return Option::Some(neg);
-        }
-        return Option::Some(this);
+        if (this == i128::MIN) { return Option::None; }
+        return Option::Some(this.abs());
     }
 
     /// `this` confined to `[lo, hi]`.
@@ -2350,7 +2511,7 @@ implement i128 {
         if ((this == -1 && other == i128::MIN) || (other == -1 && this == i128::MIN)) {
             return Option::None;
         }
-        const product: i128 = this * other;
+        const product: i128 = this.wrapping_multiply(other);
         if (product / other != this) { return Option::None; }
         return Option::Some(product);
     }
@@ -2372,52 +2533,74 @@ implement i128 {
             if ((this < 0) == (other < 0)) { i128::MAX } else { i128::MIN });
     }
 
-    /// `this + other` wrapped into `i128`'s range, two's complement: what
-    /// the `+` operator gives, named for code that means to wrap.
+    /// `this + other` wrapped into `i128`'s range, two's complement,
+    /// whether or not the build checks the `+` operator for overflow.
     public wrapping_add(&this, other: i128) -> i128 {
-        return this + other;
+        return intrinsics::wrapping_add128(this as u128, other as u128) as i128;
     }
 
-    /// `this - other` wrapped into `i128`'s range: what the `-` operator
-    /// gives.
+    /// `this - other` wrapped into `i128`'s range.
     public wrapping_subtract(&this, other: i128) -> i128 {
-        return this - other;
+        return intrinsics::wrapping_subtract128(this as u128, other as u128) as i128;
     }
 
-    /// `this * other` wrapped into `i128`'s range: what the `*` operator
-    /// gives.
+    /// `this * other` wrapped into `i128`'s range.
     public wrapping_multiply(&this, other: i128) -> i128 {
-        return this * other;
+        return intrinsics::wrapping_multiply128(this as u128, other as u128) as i128;
+    }
+
+    /// `-this` wrapped into `i128`'s range: `i128::MIN`, which has no
+    /// positive counterpart, negates to itself.
+    public wrapping_negate(&this) -> i128 {
+        return intrinsics::wrapping_subtract128(0, this as u128) as i128;
     }
 
     /// The wrapped sum, and true where it wrapped: where `checked_add`
     /// answers `None`.
-    public overflowing_add(&this, other: i128) -> (i128, boolean) {
-        return (this.wrapping_add(other), this.checked_add(other).is_none());
+    public overflowing_add(&this, other: i128) -> Pair<i128, boolean> {
+        return Pair::new(this.wrapping_add(other), this.checked_add(other).is_none());
     }
 
     /// The wrapped difference, and true where it wrapped: where
     /// `checked_subtract` answers `None`.
-    public overflowing_subtract(&this, other: i128) -> (i128, boolean) {
-        return (this.wrapping_subtract(other), this.checked_subtract(other).is_none());
+    public overflowing_subtract(&this, other: i128) -> Pair<i128, boolean> {
+        return Pair::new(this.wrapping_subtract(other), this.checked_subtract(other).is_none());
     }
 
     /// The wrapped product, and true where it wrapped: where
     /// `checked_multiply` answers `None`.
-    public overflowing_multiply(&this, other: i128) -> (i128, boolean) {
-        return (this.wrapping_multiply(other), this.checked_multiply(other).is_none());
+    public overflowing_multiply(&this, other: i128) -> Pair<i128, boolean> {
+        return Pair::new(this.wrapping_multiply(other), this.checked_multiply(other).is_none());
     }
 
-    /// `this` raised to `exponent`, wrapped into `i128`'s range as the
-    /// operators wrap.  Every value to the power 0 is 1, 0 included.
-    /// Squares the base once per bit of `exponent`.
+    /// `this` raised to `exponent`, which overflows as `*` does: a panic
+    /// where the build checks for overflow, the result wrapped into
+    /// `i128`'s range where it wraps.  Every value to the power 0 is 1, 0
+    /// included.  Squares the base once per bit of `exponent`.
     public power(&this, exponent: u32) -> i128 {
         mut result: i128 = 1;
         mut base: i128 = this;
         mut remaining: u32 = exponent;
         while (remaining > 0) {
             if ((remaining & 1) == 1) { result = result * base; }
-            base = base * base;
+            remaining = remaining >> 1;
+            // The base is squared only while a bit is left to use it, so a
+            // square that overflows is one the result overflows by too.
+            if (remaining > 0) { base = base * base; }
+        }
+        return result;
+    }
+
+    /// `this` raised to `exponent`, wrapped into `i128`'s range, whatever
+    /// the build's overflow checks.  Every value to the power 0 is 1, 0
+    /// included.  Squares the base once per bit of `exponent`.
+    public wrapping_power(&this, exponent: u32) -> i128 {
+        mut result: i128 = 1;
+        mut base: i128 = this;
+        mut remaining: u32 = exponent;
+        while (remaining > 0) {
+            if ((remaining & 1) == 1) { result = result.wrapping_multiply(base); }
+            base = base.wrapping_multiply(base);
             remaining = remaining >> 1;
         }
         return result;
@@ -2491,24 +2674,13 @@ implement i128 {
     public to_decimal_buffer(&this, buffer: mut u8*) -> i64 {
         if (this < 0) {
             buffer[0] = 0x2D; // '-'
-            // `-i128::MIN` overflows in i128 but wraps to the correct u128
-            // magnitude.
-            const magnitude: u128 = (0 - this) as u128;
+            // `-i128::MIN` has no `i128`, but its wrapped negation's bits
+            // are the right `u128` magnitude.
+            const magnitude: u128 = this.wrapping_negate() as u128;
             return 1 + magnitude.to_decimal_buffer(buffer + 1);
         }
         const v: u128 = this as u128;
         return v.to_decimal_buffer(buffer);
-    }
-
-    /// Decimal text on a fresh heap buffer (caller owns).
-    public to_decimal_string(&this) -> string {
-        mut buf: string = allocator::allocate(41, 1) as string;   // sign + 39 digits + NUL
-        if ((buf as void*) == null) {
-            core::panic("i128::to_decimal_string: allocation failed", intrinsics::location());
-        }
-        const n: i64 = this.to_decimal_buffer(buf);
-        buf[n] = 0;
-        return buf;
     }
 }
 
@@ -2570,46 +2742,58 @@ implement usize {
         return (this as u64).saturating_multiply(other as u64) as usize;
     }
 
-    /// `this + other` modulo 2 to the `usize::BITS`: what the `+` operator
-    /// gives, named for code that means to wrap.
+    /// `this + other` modulo 2 to the `usize::BITS`, whether or not the
+    /// build checks the `+` operator for overflow.
     public wrapping_add(&this, other: usize) -> usize {
-        return this + other;
+        return (this as u64).wrapping_add(other as u64) as usize;
     }
 
-    /// `this - other` modulo 2 to the `usize::BITS`: what the `-` operator
-    /// gives.
+    /// `this - other` modulo 2 to the `usize::BITS`.
     public wrapping_subtract(&this, other: usize) -> usize {
-        return this - other;
+        return (this as u64).wrapping_subtract(other as u64) as usize;
     }
 
-    /// `this * other` modulo 2 to the `usize::BITS`: what the `*` operator
-    /// gives.
+    /// `this * other` modulo 2 to the `usize::BITS`.
     public wrapping_multiply(&this, other: usize) -> usize {
-        return this * other;
+        return (this as u64).wrapping_multiply(other as u64) as usize;
+    }
+
+    /// `0 - this` modulo 2 to the `usize::BITS`.
+    public wrapping_negate(&this) -> usize {
+        return (this as u64).wrapping_negate() as usize;
     }
 
     /// The wrapped sum, and true where it wrapped: where `checked_add`
     /// answers `None`.
-    public overflowing_add(&this, other: usize) -> (usize, boolean) {
-        return (this.wrapping_add(other), this.checked_add(other).is_none());
+    public overflowing_add(&this, other: usize) -> Pair<usize, boolean> {
+        return Pair::new(this.wrapping_add(other), this.checked_add(other).is_none());
     }
 
     /// The wrapped difference, and true where it wrapped: where
     /// `checked_subtract` answers `None`.
-    public overflowing_subtract(&this, other: usize) -> (usize, boolean) {
-        return (this.wrapping_subtract(other), this.checked_subtract(other).is_none());
+    public overflowing_subtract(&this, other: usize) -> Pair<usize, boolean> {
+        return Pair::new(this.wrapping_subtract(other), this.checked_subtract(other).is_none());
     }
 
     /// The wrapped product, and true where it wrapped: where
     /// `checked_multiply` answers `None`.
-    public overflowing_multiply(&this, other: usize) -> (usize, boolean) {
-        return (this.wrapping_multiply(other), this.checked_multiply(other).is_none());
+    public overflowing_multiply(&this, other: usize) -> Pair<usize, boolean> {
+        return Pair::new(this.wrapping_multiply(other), this.checked_multiply(other).is_none());
     }
 
-    /// `this` raised to `exponent`, modulo 2 to the `usize::BITS` as the
-    /// operators wrap.  Every value to the power 0 is 1, 0 included.
+    /// `this` raised to `exponent`, which overflows as `*` does: a panic
+    /// where the build checks for overflow, the result modulo 2 to the
+    /// `usize::BITS` where it wraps.  Every value to the power 0 is 1, 0
+    /// included.
     public power(&this, exponent: u32) -> usize {
         return (this as u64).power(exponent) as usize;
+    }
+
+    /// `this` raised to `exponent`, modulo 2 to the `usize::BITS`, whatever
+    /// the build's overflow checks.  Every value to the power 0 is 1, 0
+    /// included.
+    public wrapping_power(&this, exponent: u32) -> usize {
+        return (this as u64).wrapping_power(exponent) as usize;
     }
 
     /// `this` raised to `exponent`, or `None` where the result passes
@@ -2661,14 +2845,6 @@ implement usize {
         const v: u64 = this as u64;
         return v.to_decimal_buffer(buffer);
     }
-
-    /// This value's decimal text on a fresh heap buffer, NUL-terminated,
-    /// that the caller owns. `to_decimal_buffer` writes into a buffer of the
-    /// caller's instead.
-    public to_decimal_string(&this) -> string {
-        const v: u64 = this as u64;
-        return v.to_decimal_string();
-    }
 }
 
 implement isize {
@@ -2679,22 +2855,19 @@ implement isize {
     /// The width of an `isize` in bits: the target's pointer width.
     public const BITS: u32 = 64;
 
-    /// The magnitude of this value. Wraps at `isize::MIN`, which has no
-    /// positive counterpart: `isize::MIN.abs()` is itself.
+    /// The magnitude of this value. `isize::MIN` has no positive
+    /// counterpart, so its negation overflows as `-` does: a panic where
+    /// the build checks for overflow, `isize::MIN` itself where it wraps.
     public abs(&this) -> isize {
         if (this < 0) { return -this; }
         return this;
     }
 
     /// `Some(|this|)`, or `None` for `MIN`, whose magnitude is not
-    /// representable: only it negates to a value still negative.
+    /// representable.
     public checked_abs(&this) -> Option<isize> {
-        if (this < 0) {
-            const neg: isize = -this;
-            if (neg < 0) { return Option::None; }
-            return Option::Some(neg);
-        }
-        return Option::Some(this);
+        if (this == isize::MIN) { return Option::None; }
+        return Option::Some(this.abs());
     }
 
     /// `this` confined to `[lo, hi]`.
@@ -2743,46 +2916,59 @@ implement isize {
         return (this as i64).saturating_multiply(other as i64) as isize;
     }
 
-    /// `this + other` wrapped into `isize`'s range, two's complement: what
-    /// the `+` operator gives, named for code that means to wrap.
+    /// `this + other` wrapped into `isize`'s range, two's complement,
+    /// whether or not the build checks the `+` operator for overflow.
     public wrapping_add(&this, other: isize) -> isize {
-        return this + other;
+        return (this as i64).wrapping_add(other as i64) as isize;
     }
 
-    /// `this - other` wrapped into `isize`'s range: what the `-` operator
-    /// gives.
+    /// `this - other` wrapped into `isize`'s range.
     public wrapping_subtract(&this, other: isize) -> isize {
-        return this - other;
+        return (this as i64).wrapping_subtract(other as i64) as isize;
     }
 
-    /// `this * other` wrapped into `isize`'s range: what the `*` operator
-    /// gives.
+    /// `this * other` wrapped into `isize`'s range.
     public wrapping_multiply(&this, other: isize) -> isize {
-        return this * other;
+        return (this as i64).wrapping_multiply(other as i64) as isize;
+    }
+
+    /// `-this` wrapped into `isize`'s range: `isize::MIN`, which has no
+    /// positive counterpart, negates to itself.
+    public wrapping_negate(&this) -> isize {
+        return (this as i64).wrapping_negate() as isize;
     }
 
     /// The wrapped sum, and true where it wrapped: where `checked_add`
     /// answers `None`.
-    public overflowing_add(&this, other: isize) -> (isize, boolean) {
-        return (this.wrapping_add(other), this.checked_add(other).is_none());
+    public overflowing_add(&this, other: isize) -> Pair<isize, boolean> {
+        return Pair::new(this.wrapping_add(other), this.checked_add(other).is_none());
     }
 
     /// The wrapped difference, and true where it wrapped: where
     /// `checked_subtract` answers `None`.
-    public overflowing_subtract(&this, other: isize) -> (isize, boolean) {
-        return (this.wrapping_subtract(other), this.checked_subtract(other).is_none());
+    public overflowing_subtract(&this, other: isize) -> Pair<isize, boolean> {
+        return Pair::new(this.wrapping_subtract(other), this.checked_subtract(other).is_none());
     }
 
     /// The wrapped product, and true where it wrapped: where
     /// `checked_multiply` answers `None`.
-    public overflowing_multiply(&this, other: isize) -> (isize, boolean) {
-        return (this.wrapping_multiply(other), this.checked_multiply(other).is_none());
+    public overflowing_multiply(&this, other: isize) -> Pair<isize, boolean> {
+        return Pair::new(this.wrapping_multiply(other), this.checked_multiply(other).is_none());
     }
 
-    /// `this` raised to `exponent`, wrapped into `isize`'s range as the
-    /// operators wrap.  Every value to the power 0 is 1, 0 included.
+    /// `this` raised to `exponent`, which overflows as `*` does: a panic
+    /// where the build checks for overflow, the result wrapped into
+    /// `isize`'s range where it wraps.  Every value to the power 0 is 1, 0
+    /// included.
     public power(&this, exponent: u32) -> isize {
         return (this as i64).power(exponent) as isize;
+    }
+
+    /// `this` raised to `exponent`, wrapped into `isize`'s range, whatever
+    /// the build's overflow checks.  Every value to the power 0 is 1, 0
+    /// included.
+    public wrapping_power(&this, exponent: u32) -> isize {
+        return (this as i64).wrapping_power(exponent) as isize;
     }
 
     /// `this` raised to `exponent`, or `None` where the result leaves
@@ -2833,14 +3019,6 @@ implement isize {
     public to_decimal_buffer(&this, buffer: mut u8*) -> i64 {
         const v: i64 = this as i64;
         return v.to_decimal_buffer(buffer);
-    }
-
-    /// This value's decimal text, with a `-` when negative, on a fresh
-    /// heap buffer, NUL-terminated, that the caller owns.
-    /// `to_decimal_buffer` writes into a buffer of the caller's instead.
-    public to_decimal_string(&this) -> string {
-        const v: i64 = this as i64;
-        return v.to_decimal_string();
     }
 }
 
@@ -3066,12 +3244,10 @@ implement f64 {
     }
 }
 
-// Bridge methods on the raw `string` C-string view.
-//
-// New-stdlib code prefers `Str` and `String<A>` from `collections::str` /
-// `collections::string`.  The methods below exist to keep the legacy-shaped
-// self-hosted compiler building on the new stdlib without a parallel
-// rewrite of every `text.length()` / `text.substring(...)` call site.
+// The raw `string` C-string view keeps two text methods of its own, the
+// door for a NUL-terminated string from C: `length` and `eq`.  Every other
+// question of its text is asked through `Str::new(text)`.  These two may be
+// removed after 1.0, once the compiler's own text is `Str` and `String`.
 
 implement string {
     /// The number of bytes before the NUL terminator; 0 for a null
@@ -3082,168 +3258,21 @@ implement string {
         return libc::strlen(this) as i64;
     }
 
-    /// True when the string has no bytes before its terminator, or is
-    /// null.
-    public is_empty(&this) -> boolean {
-        return this.length() == 0;
-    }
-
-    /// The `len` bytes starting at `start`, as a freshly allocated
-    /// NUL-terminated string.  A non-positive `len` (or an
-    /// out-of-range `start`) yields ""; an over-long `len` is clamped to the
-    /// remaining bytes, so callers never need to bounds-check first.  It
-    /// reads no further than `start + len`: a tokenizer slicing a token off
-    /// the rest of a file pays for the token, not for the rest of the file.
-    public substring(&this, start: i64, len: i64) -> string {
-        if (len <= 0 || start < 0) { return ""; }
-        const total: i64 = libc::strnlen(this, (start + len) as u64) as i64;
-        if (start >= total) { return ""; }
-        mut take: i64 = len;
-        if (start + take > total) { take = total - start; }
-        mut buf: string = allocator::allocate((take + 1) as u64, 1) as string;
-        if ((buf as void*) == null) {
-            core::panic("string::substring: allocation failed", intrinsics::location());
-        }
-        libc::memcpy(buf, (this + start) as void*, take as u64);
-        buf[take] = 0;
-        return buf;
-    }
-
     /// Concatenate `other` onto a fresh heap-allocated copy of `this`,
     /// returning the new NUL-terminated string. Caller owns the result.
-    public append(&this, other: string) -> string {
+    /// A `+` whose left operand is a `string` is a call of this.
+    internal append(&this, other: string) -> string {
         const len1: u64 = libc::strlen(this);
         const len2: u64 = libc::strlen(other);
         const total: u64 = len1 + len2 + 1;
-        mut buf: string = allocator::allocate(total, 1) as string;
+        const buf: mut u8* = allocator::allocate(total, 1) as mut u8*;
         if ((buf as void*) == null) {
-            core::panic("string::append: allocation failed", intrinsics::location());
+            panic("string::append: allocation failed", intrinsics::location());
         }
         libc::memcpy(buf, this as void*, len1);
         libc::memcpy(buf + len1, other as void*, len2);
         buf[len1 + len2] = 0;
-        return buf;
-    }
-
-    /// Trim leading and trailing ASCII whitespace (space, tab, LF, VT, FF,
-    /// CR), returning a freshly allocated string ("" when all whitespace).
-    public trim(&this) -> string {
-        const len: i64 = this.length() as i64;
-        if (len == 0) { return ""; }
-        mut start: i64 = 0;
-        while (start < len && (this[start] as u8).is_whitespace()) { start += 1; }
-        mut end: i64 = len - 1;
-        while (end >= start && (this[end] as u8).is_whitespace()) { end -= 1; }
-        if (start > end) { return ""; }
-        return this.substring(start, end - start + 1);
-    }
-
-    /// If `this` begins with `prefix`, return the remainder as a fresh
-    /// string; otherwise return `this` unchanged (same buffer).
-    public strip_prefix(&this, prefix: string) -> string {
-        const plen: u64 = libc::strlen(prefix);
-        const slen: u64 = libc::strlen(this);
-        if (slen < plen) { return this; }
-        if (libc::strncmp(this, prefix, plen) == 0) {
-            return this.substring(plen as i64, (slen - plen) as i64);
-        }
-        return this;
-    }
-
-    /// True when `this` ends with `suffix` (byte-wise). An empty suffix always
-    /// matches; a suffix longer than `this` never does.
-    public ends_with(&this, suffix: string) -> boolean {
-        const sl: i64 = libc::strlen(this) as i64;
-        const fl: i64 = libc::strlen(suffix) as i64;
-        if (fl > sl) { return false; }
-        mut i: i64 = 0;
-        while (i < fl) {
-            if (this[sl - fl + i] != suffix[i]) { return false; }
-            i += 1;
-        }
-        return true;
-    }
-
-    /// Length, in bytes, of the longest common leading prefix of `this` and
-    /// `other`. Useful for ranking candidates by shared-path overlap.
-    public common_prefix_length(&this, other: string) -> i64 {
-        if (this == null || other == null) { return 0; }
-        mut i: i64 = 0;
-        while (this[i] != 0 && other[i] != 0 && this[i] == other[i]) { i += 1; }
-        return i;
-    }
-
-    /// True when `needle` occurs anywhere in `this` (substring search).
-    /// An empty needle always matches, mirroring C `strstr`.
-    public contains(&this, needle: string) -> boolean {
-        return libc::strstr(this, needle) != null;
-    }
-
-    /// Byte index of the first occurrence of `ch`, or -1 if absent.
-    public find_char(&this, ch: i8) -> i64 {
-        const len: i64 = this.length() as i64;
-        for (mut i: i64 = 0; i < len; i++) {
-            if (this[i] == ch) { return i; }
-        }
-        return -1;
-    }
-
-    /// Byte index of the last occurrence of `ch`, or -1 if absent.
-    public find_last_char(&this, ch: i8) -> i64 {
-        mut i: i64 = this.length() as i64 - 1;
-        while (i >= 0) {
-            if (this[i] == ch) { return i; }
-            i -= 1;
-        }
-        return -1;
-    }
-
-    /// Parse `this` into an integer of the caller-chosen type `T`. Recognises
-    /// an optional leading sign (signed `T` only), a `0x`/`0o`/`0b` radix
-    /// prefix, and `_` digit separators; parsing stops at the first character
-    /// invalid for the detected base. `T` is dispatched at compile time via
-    /// `static match`, so each instantiation is exactly the right-width parser:
-    /// `lexeme.parse_int<u64>()`, `version.parse_int<i64>()`.
-    ///
-    /// INFALLIBLE / DEFENSIVE: malformed input yields 0 and overflow wraps.
-    /// When you need to *detect* bad input, use `T::try_from(Str)` (Result).
-    /// Float parsing is deliberately not here - string->float needs libc and
-    /// `core` stays libc-free (see module header).
-    ///
-    /// `T` is dispatched at compile time via `static match (T)`: each call keeps
-    /// only the arm for the concrete `T` (the rest are pruned before
-    /// type-checking), so the body is exactly the right-width parser and nothing
-    /// else. Unsigned widths read the magnitude directly; signed widths go
-    /// through `string_parse_radix_i64` (which sign-negates + wraps). The absence
-    /// of a matching arm IS the type bound: `"1".parse_int<f32>()` is a compile
-    /// error (E0645), no trait constraint needed.
-    public parse_int<T>(&this) -> T {
-        return static match (T) {
-            u8    => { string_parse_radix_u64(this) as u8 }
-            u16   => { string_parse_radix_u64(this) as u16 }
-            u32   => { string_parse_radix_u64(this) as u32 }
-            u64   => { string_parse_radix_u64(this) }
-            usize => { string_parse_radix_u64(this) as usize }
-            i8    => { string_parse_radix_i64(this) as i8 }
-            i16   => { string_parse_radix_i64(this) as i16 }
-            i32   => { string_parse_radix_i64(this) as i32 }
-            i64   => { string_parse_radix_i64(this) }
-            isize => { string_parse_radix_i64(this) as isize }
-        };
-    }
-
-    /// The directory portion of a path: everything before the last `/` or
-    /// `\` separator, or "." when there is no leading directory component.
-    public parent_directory(&this) -> string {
-        const len: i64 = this.length() as i64;
-        mut last_sep: i64 = -1;
-        for (mut i: i64 = 0; i < len; i++) {
-            if (this[i] == 47 || this[i] == 92) {     // '/' or '\'
-                last_sep = i;
-            }
-        }
-        if (last_sep <= 0) { return "."; }
-        return this.substring(0, last_sep);
+        return buf as string;
     }
 
     /// Byte-wise content equality, taking `other` BY VALUE so it accepts
@@ -3258,261 +3287,4 @@ implement string {
         if (la != libc::strlen(other)) { return false; }
         return libc::strncmp(this, other, la) == 0;
     }
-
-    /// True when `this` begins with `prefix` (byte-wise). An empty prefix
-    /// always matches; a prefix longer than `this` never does.
-    public starts_with(&this, prefix: string) -> boolean {
-        if (this == null || prefix == null) { return false; }
-        const plen: u64 = libc::strlen(prefix);
-        if (plen == 0) { return true; }
-        if (libc::strlen(this) < plen) { return false; }
-        return libc::strncmp(this, prefix, plen) == 0;
-    }
-
-    /// Byte index of the first occurrence of `needle`, or -1 when absent.
-    /// An empty needle matches at 0.
-    public find(&this, needle: string) -> i64 {
-        if (this == null || needle == null) { return -1; }
-        const hit: i8* = libc::strstr(this, needle) as i8*;
-        if (hit == null) { return -1; }
-        return intrinsics::ptr_diff(hit as void*, this as void*);
-    }
-
-    /// Byte index of the last occurrence of `needle`, or -1 when absent.
-    /// An empty needle matches at the end (the string's length).
-    public find_last(&this, needle: string) -> i64 {
-        if (this == null || needle == null) { return -1; }
-        const nlen: i64 = libc::strlen(needle) as i64;
-        const hlen: i64 = libc::strlen(this) as i64;
-        if (nlen == 0) { return hlen; }
-        if (nlen > hlen) { return -1; }
-        mut i: i64 = hlen - nlen;
-        while (i >= 0) {
-            if (libc::strncmp(this + i, needle, nlen as u64) == 0) {
-                return i;
-            }
-            i -= 1;
-        }
-        return -1;
-    }
-
-    /// Split on a single byte separator, returning each piece as a freshly
-    /// allocated string. Adjacent separators yield empty pieces; the result
-    /// always has (separator-count + 1) entries.
-    public split_char(&this, sep: i8) -> [string] {
-        mut parts: [string] = [];
-        if (this == null) { return parts; }
-        const len: i64 = this.length() as i64;
-        mut start: i64 = 0;
-        for (mut i: i64 = 0; i < len; i++) {
-            if (this[i] == sep) {
-                parts.push(this.substring(start, i - start));
-                start = i + 1;
-            }
-        }
-        parts.push(this.substring(start, len - start));
-        return parts;
-    }
-
-    /// Split on a multi-byte separator string. An empty separator yields the
-    /// whole string as a single piece. Covers `::`-style segmentation.
-    public split(&this, sep: string) -> [string] {
-        mut parts: [string] = [];
-        if (this == null) { return parts; }
-        const total: i64 = this.length() as i64;
-        const slen: i64 = libc::strlen(sep) as i64;
-        if (slen == 0) { parts.push(this.substring(0, total)); return parts; }
-        mut i: i64 = 0;
-        mut seg_start: i64 = 0;
-        while (i <= total - slen) {
-            if (libc::strncmp(this + i, sep, slen as u64) == 0) {
-                parts.push(this.substring(seg_start, i - seg_start));
-                i += slen;
-                seg_start = i;
-            } else {
-                i += 1;
-            }
-        }
-        parts.push(this.substring(seg_start, total - seg_start));
-        return parts;
-    }
-
-    /// Like `split`, but drops empty pieces: leading, trailing, and
-    /// consecutive separators produce no entry, and empty input yields an
-    /// empty array. Useful for `::`-delimited names and `/`-delimited paths
-    /// where blank segments are meaningless.
-    public split_nonempty(&this, sep: string) -> [string] {
-        mut out: [string] = [];
-        if (this == null) { return out; }
-        const total: i64 = this.length() as i64;
-        const slen: i64 = libc::strlen(sep) as i64;
-        if (slen == 0) {
-            if (total > 0) { out.push(this.substring(0, total)); }
-            return out;
-        }
-        mut i: i64 = 0;
-        mut start: i64 = 0;
-        while (i <= total - slen) {
-            if (libc::strncmp(this + i, sep, slen as u64) == 0) {
-                if (i > start) { out.push(this.substring(start, i - start)); }
-                i += slen;
-                start = i;
-            } else {
-                i += 1;
-            }
-        }
-        if (start < total) { out.push(this.substring(start, total - start)); }
-        return out;
-    }
-
-    /// Replace every non-overlapping occurrence of `from` with `to`, returning
-    /// a freshly allocated string. An empty `from` returns `this` unchanged.
-    public replace(&this, from: string, to: string) -> string {
-        if (this == null) { return ""; }
-        const flen: i64 = libc::strlen(from) as i64;
-        const total: i64 = this.length() as i64;
-        if (flen == 0) { return this.substring(0, total); }
-        mut result: string = "";
-        mut i: i64 = 0;
-        mut seg_start: i64 = 0;
-        while (i <= total - flen) {
-            if (libc::strncmp(this + i, from, flen as u64) == 0) {
-                result = result.append(this.substring(seg_start, i - seg_start));
-                result = result.append(to);
-                i += flen;
-                seg_start = i;
-            } else {
-                i += 1;
-            }
-        }
-        return result.append(this.substring(seg_start, total - seg_start));
-    }
-
-    /// ASCII-fold to lowercase, returning a freshly allocated string.
-    public to_ascii_lower(&this) -> string {
-        if (this == null) { return ""; }
-        const len: i64 = this.length() as i64;
-        mut buf: string = allocator::allocate((len + 1) as u64, 1) as string;
-        if ((buf as void*) == null) {
-            core::panic("string::to_ascii_lower: allocation failed", intrinsics::location());
-        }
-        for (mut i: i64 = 0; i < len; i++) {
-            const c: char = this[i];
-            buf[i] = c.to_ascii_lowercase();
-        }
-        buf[len] = 0;
-        return buf;
-    }
-
-    /// ASCII-fold to uppercase, returning a freshly allocated string.
-    public to_ascii_upper(&this) -> string {
-        if (this == null) { return ""; }
-        const len: i64 = this.length() as i64;
-        mut buf: string = allocator::allocate((len + 1) as u64, 1) as string;
-        if ((buf as void*) == null) {
-            core::panic("string::to_ascii_upper: allocation failed", intrinsics::location());
-        }
-        for (mut i: i64 = 0; i < len; i++) {
-            const c: char = this[i];
-            buf[i] = c.to_ascii_uppercase();
-        }
-        buf[len] = 0;
-        return buf;
-    }
-
-    /// The final path component: everything after the last `/` or `\`.
-    public basename(&this) -> string {
-        const len: i64 = this.length() as i64;
-        mut last_sep: i64 = -1;
-        for (mut i: i64 = 0; i < len; i++) {
-            if (this[i] == 47 || this[i] == 92) { last_sep = i; }   // '/' or '\'
-        }
-        return this.substring(last_sep + 1, len - (last_sep + 1));
-    }
-
-    /// The file stem: `basename` with its final `.ext` removed. A leading-dot
-    /// name (e.g. `.gitignore`) is treated as having no extension.
-    public stem(&this) -> string {
-        const base: string = this.basename();
-        const blen: i64 = base.length() as i64;
-        mut dot: i64 = -1;
-        for (mut i: i64 = 0; i < blen; i++) {
-            if (base[i] == 46) { dot = i; }     // '.'
-        }
-        if (dot <= 0) { return base; }
-        return base.substring(0, dot);
-    }
-
-    /// The file extension without the dot, or "" when there is none. A
-    /// leading-dot name (e.g. `.gitignore`) has no extension.
-    public extension(&this) -> string {
-        const base: string = this.basename();
-        const blen: i64 = base.length() as i64;
-        mut dot: i64 = -1;
-        for (mut i: i64 = 0; i < blen; i++) {
-            if (base[i] == 46) { dot = i; }     // '.'
-        }
-        if (dot <= 0) { return ""; }
-        return base.substring(dot + 1, blen - (dot + 1));
-    }
-
-    /// Join `seg` onto `this` with a single `/` separator. An empty `this`
-    /// returns `seg`; an empty `seg` returns `this`; an absolute `seg`
-    /// (leading separator) replaces `this` entirely.
-    public join(&this, seg: string) -> string {
-        if (this == null || this.is_empty()) { return seg; }
-        if (seg == null || seg.length() == 0) { return this; }
-        if (seg[0] == 47 || seg[0] == 92) { return seg; }       // absolute
-        const len: i64 = this.length() as i64;
-        const last: char = this[len - 1];
-        if (last == 47 || last == 92) { return this.append(seg); }
-        return this.append("/").append(seg);
-    }
-}
-
-/// Radix-aware parse core backing `string::parse_int<T>`. Accepts an
-/// optional leading sign, detects a `0x`/`0o`/`0b` prefix,
-/// skips `_` separators, and accumulates until the first character invalid for
-/// the detected base. A `-` negates and WRAPS into the unsigned result (so an
-/// `i*` width recovers the right two's-complement value, and a `u*` width
-/// recovers the wrapped magnitude - matching the historical literal parser).
-/// Overflow wraps; "" or garbage yields 0.
-///
-/// The digits are read a run at a time by `u64::parse_radix_prefix`; a run
-/// ends at a `_` or before a digit that would overflow, and the next run
-/// starts there.  Each run is folded in as `value * base^length + run`,
-/// which wraps to exactly what folding its digits one at a time would.
-private function string_parse_radix_u64(s: string) -> u64 {
-    if (s == null) { return 0; }
-    mut i: i64 = 0;
-    mut negate: boolean = false;
-    if (s[i] == 45) { negate = true; i += 1; }              // '-'
-    else if (s[i] == 43) { i += 1; }                        // '+'
-
-    mut base: u64 = 10;
-    if (s[i] == 48 && (s[i+1] == 120 || s[i+1] == 88))      { base = 16; i += 2; }  // 0x/0X
-    else if (s[i] == 48 && (s[i+1] == 98 || s[i+1] == 66))  { base = 2;  i += 2; }  // 0b/0B
-    else if (s[i] == 48 && (s[i+1] == 111 || s[i+1] == 79)) { base = 8;  i += 2; }  // 0o/0O
-
-    const length: i64 = s.length() as i64;
-    mut acc: u64 = 0;
-    while (i < length) {
-        if (s[i] == 95) { i += 1; continue; }               // '_'
-        match (u64::parse_radix_prefix(Slice::from_raw((s as u8*) + i, length - i), base as u32)) {
-            Option::Some(run) => {
-                mut scale: u64 = 1;
-                for (mut k: i64 = 0; k < run.1; k++) { scale = scale * base; }
-                acc = acc * scale + run.0;
-                i += run.1;
-            }
-            Option::None => { break; }
-        }
-    }
-    if (negate) { return (0 - acc as i64) as u64; }
-    return acc;
-}
-
-/// Signed view of the parse core: parse as wrapped-unsigned, reinterpret.
-private function string_parse_radix_i64(s: string) -> i64 {
-    return string_parse_radix_u64(s) as i64;
 }
