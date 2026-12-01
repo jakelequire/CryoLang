@@ -6081,6 +6081,7 @@ Accepted by `build` / `run` / `test` / `check` as noted; run `cryo help flags` o
 | `--dev`               | Build with the `debug` profile (O0 + DWARF).                                                                                            |
 | `--profile=NAME`      | Build with a named profile (cache under `build/target/NAME/`).                                                                          |
 | `--no-incremental`    | Force a full build: skip the up-to-date short-circuit and the manifest/fingerprint write.                                               |
+| `--no-link`           | `cryo build` only: compile every module to its object and stop before the link, for any target. A library's archive is still made.     |
 | `--locked`            | Verify the `cryoconfig.lock` vendor pins instead of re-resolving them; error if the lock is missing or out of date.                     |
 | `-Werror`             | Report every warning as an error and fail the build on it; a stdlib archive the build has to make is built with it too.                 |
 | `-Werror=W0017,...`   | Report the warnings named as errors and fail the build on them, in the build's own reports only (not a stdlib archive's build). A name that is not a warning code is refused. `cryo test` passes it to every test project's build; plain `-Werror` it does not, since a project may assert the warnings it reports. |
