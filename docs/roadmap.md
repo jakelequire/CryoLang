@@ -982,10 +982,6 @@ collections' change counters) are later still.  The phase-2 design and its
 open questions are kept with the memory-safety work's records, outside the
 tree.
 
-Also owed from phase 1: `W0018`, the report of a `Copy` local read before
-it holds a value, becomes `E0219` once the main line has carried it with
-none reported.
-
 ## `mem::replace` and `Option::take`
 
 The take that full move checking needs, as one call instead of a
