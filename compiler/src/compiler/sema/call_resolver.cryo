@@ -6380,6 +6380,51 @@ type struct CallResolver {
                 if (member.resolved_trait.is_valid() && member.resolved_trait_slot >= 0) {
                     call.template_recv = visitor.receiver_subject(obj_type);
                 }
+                // The call is checked here against the method the trait
+                // declares, seen through the bound - the bound's trait
+                // arguments put in and `This` the receiver - as a call on a
+                // concrete receiver is against the method it names: no copy
+                // of the body is checked again.  Its arguments' types are
+                // judged where the method has no type parameters of its own
+                // and the trait's are all known.  `This` in a trait's default
+                // is not checked here: each implementation's copy of the
+                // default is checked against the method it implements.
+                const bound_subject: TypeRef = this.binding.peel_all_indirection(obj_type);
+                const subject_t: Type* = this.arena.lookup(bound_subject);
+                const on_this: boolean = subject_t != null && subject_t.kind == TypeKind::GenericParam
+                    && this.arena.is_this_placeholder(subject_t.as_generic_param());
+                if (!on_this && dir.named().is_valid() && member.resolved_trait.equals(dir.named())
+                        && member.resolved_trait_slot >= 0) {
+                    const tdecl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(member.resolved_trait);
+                    const declared: FunctionDecl* = if (tdecl != null && member.resolved_trait_slot < tdecl.methods.length()) {
+                        DeclarationNode::fn_of(tdecl.methods[member.resolved_trait_slot])
+                    } else { null };
+                    if (declared != null && !declared.is_variadic) {
+                        const trait_args: [TypeRef] = dir.bound_args();
+                        mut params: [TypeRef] = [];
+                        for (mut pi: i64 = 0; pi < declared.parameters.length(); pi++) {
+                            const pp: VarDecl* = DeclarationNode::var_of(declared.parameters[pi]);
+                            if (pp == null || pp.is_receiver()) { continue; }
+                            mut param_ty: TypeRef = pp.resolved_type;
+                            if (trait_args.length() > 0) {
+                                param_ty = this.ctx.type_resolver.substitute_trait_arguments(
+                                    param_ty, member.resolved_trait, &trait_args);
+                            }
+                            params.push(this.binding.subst_this_in_trait_return(param_ty, bound_subject));
+                        }
+                        if (call.arguments.length() != params.length()) {
+                            this.diag.emit_method_arity_error(call_e, member.member, "method", params.length(),
+                                call.arguments.length(), false, &params);
+                            return TypeRef::invalid();
+                        }
+                        if (declared.generic_params.length() == 0
+                                && (tdecl.generic_params.length() == 0 || trait_args.length() > 0)) {
+                            const bound_snap: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+                            this.check_args_against_params(visitor, &call.arguments, params.as_slice());
+                            if (this.ctx.diagnostics.errors_since(bound_snap) > 0) { return TypeRef::invalid(); }
+                        }
+                    }
+                }
                 const typed_ret: TypeRef = this.bound_return_at_call_args(member, call, abs_ret);
                 member_e.set_resolved_type(typed_ret);
                 return typed_ret;
