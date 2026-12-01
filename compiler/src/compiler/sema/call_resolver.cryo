@@ -173,8 +173,8 @@ type struct ArgCandidates {
     count:      i64;
     variadic:   boolean;
     params:     [TypeRef];
-    /// The function of each candidate with the call's arity, in the order
-    /// `params` holds their parameters.
+    /// The method declaration of each candidate with the call's arity, in
+    /// the order `params` holds their parameters.
     declarations: [DeclarationNode*];
 
     static new(argc: i64) -> ArgCandidates {
@@ -3573,7 +3573,7 @@ type struct CallResolver {
                     // (`Array<T>`) or one written with its parameters, whose
                     // copies are checked where they are minted.
                     const own: boolean = this.symbolic.symbolic_params_settle(base_ref);
-                    if (own || !this.types.contains_generic_param(base_ref)) {
+                    if (own ||!this.types.contains_generic_param(base_ref)) {
                         this.check_args_on_template(visitor, call_e, call, member, base_ref,
                             own && chosen_method == null, chosen_method != null && !own);
                     }
@@ -3803,12 +3803,34 @@ type struct CallResolver {
     /// them, unless the selection `bound` the call to one of them.
     /// `unbound_in_body` is a call on a generic body's own instantiation
     /// (`Array<T>`) the selection bound to nothing, which nothing after this
-    /// refuses.
+    /// refuses.  Two traits providing the name at the call's arity is the
+    /// tie a minted receiver reports (E0156), whether each impl is written
+    /// for the template or for this instantiation.
     check_args_on_template(mut &this, visitor: mut SemaVisitor*, call_e: ExpressionNode*, call: mut CallExpr*,
                            member: MemberAccessExpr*, owner_inst: TypeRef, unbound_in_body: boolean,
                            bound: boolean) -> void {
         mut found: ArgCandidates = ArgCandidates::new(call.arguments.length());
         if (!this.collect_on_template(visitor, call, member, owner_inst, &found)) { return; }
+        if (!member.resolved_trait.is_valid()) {
+            mut tie_traits: [DefId] = [];
+            mut tie_spans: [SourceSpan] = [];
+            for (mut di: i64 = 0; di < found.declarations.length(); di++) {
+                const cand_decl: DeclarationNode* = DeclarationNode::method_of(found.declarations[di]).func;
+                const cand: FunctionDecl* = DeclarationNode::fn_of(cand_decl);
+                if (cand == null || !cand.origin_trait.is_valid()) { continue; }
+                mut seen_trait: boolean = false;
+                for (mut ti: i64 = 0; ti < tie_traits.length(); ti++) {
+                    if (tie_traits[ti].equals(cand.origin_trait)) { seen_trait = true; break; }
+                }
+                if (seen_trait) { continue; }
+                tie_traits.push(cand.origin_trait);
+                tie_spans.push(if (cand_decl.has_name_span()) { cand_decl.name_span } else { cand_decl.span });
+            }
+            if (tie_traits.length() > 1) {
+                this.report_method_call_tie(call, member, owner_inst, &tie_traits, &tie_spans);
+                return;
+            }
+        }
         if (found.count == 1) {
             const snap: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
             this.check_args_against_params(visitor, &call.arguments, found.params.as_slice());
@@ -5062,14 +5084,17 @@ type struct CallResolver {
     }
 
     /// A method call's arguments as the impl-qualified form writes them:
-    /// the receiver first - by reference when it is not one already, as
+    /// the receiver first - by reference when it is neither a reference
+    /// nor a pointer already, as
     /// the method form's auto-ref made it - and the call's own arguments
     /// after it, quoted from the source.
     receiver_call_args_text(mut &this, call: CallExpr*, member: MemberAccessExpr*) -> string {
         mut args_text: string = this.source_text(member.object.span);
         if (args_text.length() == 0) { args_text = "receiver"; }
         const recv_t: Type* = this.arena.lookup(member.object.resolved_type);
-        if (recv_t == null || recv_t.kind != TypeKind::Reference) { args_text = "&" + args_text; }
+        if (recv_t == null || (recv_t.kind != TypeKind::Reference && recv_t.kind != TypeKind::Pointer)) {
+            args_text = "&" + args_text;
+        }
         if (call.arguments.length() > 0) {
             const first: ExpressionNode* = call.arguments[0];
             const last: ExpressionNode* = call.arguments[call.arguments.length() - 1];
