@@ -1,0 +1,159 @@
+///! The instruments: a probed program is the unprobed one with a probe
+///! opening every statement-level block the model holds, each probe set
+///! once and declared once, and nothing else changed; and a program's
+///! construct counts add up to its model's nodes.
+
+namespace cryosmith::selftest::instruments;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+
+import cryosmith::configuration::{ GenerationOptions };
+import cryosmith::measure::{ Constructs };
+import cryosmith::model::{ Omission, Program, StatementKind, StatementNode };
+import cryosmith::selftest::runner::{ SelfTest };
+
+implement struct SelfTest {
+    /// Seeds 1 to 40: the probed program sets `entered<N>` once for each
+    /// statement-level block of its model - counted here from the model,
+    /// apart from the printer - declares each once, reports the count, and
+    /// with its probe lines taken out is the unprobed program's text.
+    internal probe_audit(mut &this) -> void {
+        mut seed: u64 = 1;
+        while (seed <= 40) {
+            mut probed: GenerationOptions = GenerationOptions::new(seed);
+            probed.probe_blocks = true;
+            const text: String = SelfTest::program(probed);
+            const blocks: i64 = SelfTest::statement_blocks(this.default_model(seed));
+            mut sets: i64 = 0;
+            mut declared: i64 = 0;
+            mut kept: String = String::new();
+            mut first: boolean = true;
+            for (line in text.as_str().split("\n")) {
+                const trimmed: Str = line.trim();
+                if (first) {
+                    first = false;
+                    kept.append(line.strip_suffix(" probe-blocks").unwrap_or(line));
+                    kept.append(Str::new("\n"));
+                    continue;
+                }
+                if (trimmed == f"entered{sets} = true;".as_str()) {
+                    sets = sets + 1;
+                    continue;
+                }
+                if (trimmed == f"mut entered{declared}: boolean = false;".as_str()) {
+                    declared = declared + 1;
+                    continue;
+                }
+                if (SelfTest::is_probe_report(trimmed)) { continue; }
+                kept.append(line);
+                kept.append(Str::new("\n"));
+            }
+            this.expect(sets == blocks, f"seed {seed}: {sets} probes set in order, for {blocks} statement-level blocks");
+            this.expect(declared == blocks, f"seed {seed}: {declared} probes declared in order, for {blocks} blocks");
+            this.expect(text.as_str().contains(f"cryosmith-coverage {{blocks_entered}} {blocks} ".as_str()), f"seed {seed}: the report does not count {blocks} blocks");
+            // The split leaves one line after the text's last line end, and
+            // the declarations' block opens with a blank line of its own.
+            const unprobed: String = this.default_text(seed);
+            this.expect(SelfTest::without_blank_lines(kept.as_str()) == SelfTest::without_blank_lines(unprobed.as_str()), f"seed {seed}: the probed program is not the unprobed one with probes added");
+            seed = seed + 1;
+        }
+    }
+
+    /// Seeds 1 to 40: a program's construct counts hold each of its
+    /// expressions and statements once; a program's mix is its own exactly
+    /// and another seed's not quite.
+    internal construct_audit(mut &this) -> void {
+        mut seed: u64 = 1;
+        while (seed <= 40) {
+            const program: &Program = this.default_model(seed);
+            const constructs: Constructs = Constructs::of(program);
+            mut expressions: i64 = 0;
+            mut index: i64 = 0;
+            while (index < 54) {
+                expressions = expressions + constructs.counts[index];
+                index = index + 1;
+            }
+            mut statements: i64 = 0;
+            while (index < 71) {
+                statements = statements + constructs.counts[index];
+                index = index + 1;
+            }
+            this.expect(expressions == program.expressions.length(), f"seed {seed}: {expressions} expressions counted of {program.expressions.length()}");
+            this.expect(statements == program.statements.length(), f"seed {seed}: {statements} statements counted of {program.statements.length()}");
+            this.expect(constructs.written_subjects <= constructs.subjects, f"seed {seed}: more written subjects than subjects");
+            this.expect(Constructs::similarity(&constructs, &constructs, false) >= 999999, f"seed {seed}: a program's mix is not its own");
+            const next: Constructs = Constructs::of(this.default_model(seed + 1));
+            this.expect(Constructs::similarity(&constructs, &next, false) < 1000000, f"seeds {seed} and {seed + 1} have the very same mix");
+            seed = seed + 1;
+        }
+    }
+
+    /// The statement-level blocks `program` prints: every function's body
+    /// and every owned struct's `drop` body, and inside them each `if` and
+    /// `else` block, loop body, `match` statement arm and `for` body.
+    private static statement_blocks(program: &Program) -> i64 {
+        mut found: i64 = 0;
+        mut index: i64 = 0;
+        while (index < program.functions.length()) {
+            if (!program.omits_function(index)) { found = found + SelfTest::blocks_from(program, program.function_at(index).body); }
+            index = index + 1;
+        }
+        index = 0;
+        while (index < program.owned_structures.length()) {
+            if (!program.omits(Omission::Owned(index))) { found = found + SelfTest::blocks_from(program, program.owned_at(index).drop_body); }
+            index = index + 1;
+        }
+        return found;
+    }
+
+    /// The block starting at `first` and the blocks nested in it.
+    private static blocks_from(program: &Program, first: i64) -> i64 {
+        mut found: i64 = 1;
+        mut current: i64 = first;
+        while (current >= 0) {
+            const node: StatementNode = program.statement_at(current);
+            match (node.kind) {
+                StatementKind::Branch(_, then_block, else_block) => {
+                    found = found + SelfTest::blocks_from(program, then_block);
+                    if (else_block >= 0) { found = found + SelfTest::blocks_from(program, else_block); }
+                }
+                StatementKind::Loop(_, _, _, body) => { found = found + SelfTest::blocks_from(program, body); }
+                StatementKind::Each(_, _, body) => { found = found + SelfTest::blocks_from(program, body); }
+                StatementKind::Match(subject, first_arm, count) => {
+                    mut arm: i64 = first_arm;
+                    while (arm < first_arm + count) {
+                        if (!program.omits_arm(program.expression_at(subject).value_type, program.arm_at(arm))) {
+                            found = found + SelfTest::blocks_from(program, program.arm_at(arm).body);
+                        }
+                        arm = arm + 1;
+                    }
+                }
+                _ => { }
+            }
+            current = node.next;
+        }
+        return found;
+    }
+
+    /// Whether `line` is one of the lines `main` counts its probes with.
+    private static is_probe_report(line: Str) -> boolean {
+        if (line == Str::new("mut blocks_entered: i64 = 0;") || line == Str::new("mut functions_entered: i64 = 0;")) { return true; }
+        if (line.starts_with("fmt::eprintln(f\"cryosmith-coverage ")) { return true; }
+        if (!line.starts_with("if (entered")) { return false; }
+        return line.ends_with("{ blocks_entered = blocks_entered + 1; }") || line.ends_with("{ functions_entered = functions_entered + 1; }");
+    }
+
+    /// `text` with its empty lines taken out.
+    private static without_blank_lines(text: Str) -> String {
+        mut kept: String = String::new();
+        for (line in text.split("\n")) {
+            if (line.is_empty()) { continue; }
+            kept.append(line);
+            kept.append(Str::new("\n"));
+        }
+        return kept;
+    }
+}

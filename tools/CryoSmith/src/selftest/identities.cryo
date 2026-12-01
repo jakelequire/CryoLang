@@ -1,0 +1,139 @@
+///! An audit of the model's identity checks: each checks a variable of a
+///! type with a checksum, by a route its value allows - a copy or a capture
+///! of a `Copy` value, a move of an owned one - and a route with a holder
+///! declares a local of the value's type; every route is taken somewhere
+///! over the programs read.  The printed text holds one `cryosmith-identity`
+///! line per check printed and a `checksum` per type that has one.  The
+///! move audit holds the variables a route moves out of to the rules of
+///! every move.
+
+namespace cryosmith::selftest::identities;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+
+import cryosmith::model::{ IdentityRoute, Program, StatementKind, ValueType };
+import cryosmith::selftest::runner::{ SelfTest };
+
+/// How many programs the identity audit reads.
+const IDENTITY_AUDITED_PROGRAMS: u64 = 200;
+
+/// How many of them it also prints and reads the text of.
+const IDENTITY_PRINTED_PROGRAMS: u64 = 20;
+
+/// The audit of one program's identity checks.
+internal type struct IdentityAudit {
+    /// Count one program's checks by route into `routes`, each within the
+    /// rules; or the first that breaks one.
+    internal static check(program: &Program, routes: mut &Array<i64>) -> Result<i64, String> {
+        mut checks: i64 = 0;
+        for (statement in program.statements.iter()) {
+            match (statement.kind) {
+                StatementKind::Identity(route, subject, holder) => {
+                    const value_type: ValueType = program.variable_at(subject).value_type;
+                    if (!program.has_checksum(value_type)) { return Result::Err(f"variable {subject} is checked but its type has no checksum"); }
+                    if (route.has_holder() != (holder >= 0)) { return Result::Err(f"a check of variable {subject} has a holder its route does not call for, or lacks one"); }
+                    if (holder >= 0 && !program.variable_at(holder).value_type.same(value_type)) { return Result::Err(f"a check of variable {subject} holds the value in a local of another type"); }
+                    const owned: boolean = value_type.is_owned();
+                    const place: i64 = IdentityAudit::route_place(route);
+                    const allowed: boolean = match (route) {
+                        IdentityRoute::Moved => { owned }
+                        _                    => { !owned || !route.copies_only() }
+                    };
+                    if (!allowed) { return Result::Err(f"variable {subject} is checked by route {place}, which its value does not allow"); }
+                    routes.set(place, routes.get(place).unwrap() + 1);
+                    checks = checks + 1;
+                }
+                _ => { }
+            }
+        }
+        return Result::Ok(checks);
+    }
+
+    /// A route's place among the counts.
+    internal static route_place(route: IdentityRoute) -> i64 {
+        return match (route) {
+            IdentityRoute::Copied      => { 0 }
+            IdentityRoute::Moved       => { 1 }
+            IdentityRoute::Returned    => { 2 }
+            IdentityRoute::Carried     => { 3 }
+            IdentityRoute::ByValue     => { 4 }
+            IdentityRoute::ByReference => { 5 }
+            IdentityRoute::Captured    => { 6 }
+            IdentityRoute::Inline      => { 7 }
+            IdentityRoute::Arrayed     => { 8 }
+            IdentityRoute::Pushed      => { 9 }
+            IdentityRoute::Mapped      => { 10 }
+            IdentityRoute::Boxed       => { 11 }
+            IdentityRoute::Wrapped     => { 12 }
+        };
+    }
+
+    /// How many times `needle` occurs in `text`.
+    internal static occurrences(text: Str, needle: Str) -> i64 {
+        mut count: i64 = 0;
+        mut rest: Str = text;
+        while (true) {
+            match (rest.find(needle)) {
+                Option::Some(at) => {
+                    count = count + 1;
+                    rest = rest.byte_substring(at + needle.length(), rest.length());
+                }
+                Option::None => { return count; }
+            }
+        }
+        return count;
+    }
+}
+
+implement struct SelfTest {
+    /// Every identity check keeps the rules, every route is taken, and a
+    /// printed program prints a line per check and a checksum per type.
+    internal identity_audit(mut &this) -> void {
+        mut routes: Array<i64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        mut seed: u64 = 1;
+        while (seed <= IDENTITY_AUDITED_PROGRAMS) {
+            match (IdentityAudit::check(this.default_model(seed), &routes)) {
+                Result::Ok(checks) => {
+                    if (seed <= IDENTITY_PRINTED_PROGRAMS) {
+                        const text: String = this.default_text(seed);
+                        this.expect(IdentityAudit::occurrences(text.as_str(), Str::new("fmt::println(\"cryosmith-identity ")) == checks,
+                            f"seed {seed}: {checks} identity checks, printed lines differ");
+                        const types: i64 = IdentityAudit::checksummed_types(this.default_model(seed));
+                        this.expect(IdentityAudit::occurrences(text.as_str(), Str::new("checksum(&this) -> u64 {")) == types,
+                            f"seed {seed}: {types} types with a checksum, printed methods differ");
+                    }
+                }
+                Result::Err(reason) => { this.expect(false, f"seed {seed}: {reason.as_str()}"); }
+            }
+            seed = seed + 1;
+        }
+        mut place: i64 = 0;
+        while (place < routes.length()) {
+            this.expect(routes.get(place).unwrap() > 0, f"the identity audit found no check by route {place}");
+            place = place + 1;
+        }
+    }
+}
+
+implement struct IdentityAudit {
+    /// How many types of `program` have a checksum: its declared structs,
+    /// declared enums and owned structs.
+    internal static checksummed_types(program: &Program) -> i64 {
+        mut count: i64 = program.owned_structures.length();
+        mut index: i64 = 0;
+        while (index < program.structures.length()) {
+            if (program.has_checksum(ValueType::Record(index))) { count = count + 1; }
+            index = index + 1;
+        }
+        index = 0;
+        while (index < program.enumerations.length()) {
+            if (program.has_checksum(ValueType::Enumeration(index))) { count = count + 1; }
+            index = index + 1;
+        }
+        return count;
+    }
+}

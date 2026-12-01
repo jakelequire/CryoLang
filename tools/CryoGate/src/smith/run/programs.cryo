@@ -1,7 +1,9 @@
 ///! CryoSmith's programs built and run under several configurations
 ///! (`smith/difference.cryo`), as corpus-check and smith-diff both do it.
 ///!
-///! Every build runs `jobs` at once, each in a build directory of its own,
+///! A formatted configuration's copy of each program is laid out by its
+///! `cryo fmt` first (`format_programs`).  Every build then runs `jobs` at
+///! once, each in a build directory of its own,
 ///! then every run of what was built and every interpretation; completions
 ///! come back in the order the jobs were added, so what is returned is in
 ///! seed order whatever the job count.  A build that succeeded has its
@@ -19,6 +21,7 @@ import std::fs::directory::{ Directory };
 import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
 import std::io::error::{ IoError };
+import std::time::clock;
 import std::time::duration::{ Duration };
 
 import cryogate::core::child::{ Completion, Job };
@@ -27,6 +30,7 @@ import cryogate::core::schedule::{ Cost, Scheduler };
 import cryogate::core::wsl::{ Wsl, WslMapping };
 import cryogate::smith::corpus::{ CorpusJudge, CorpusLayout };
 import cryogate::smith::difference::{ Configuration, Observation };
+import cryogate::smith::layout::{ DisturbedLayout };
 
 /// How far one configuration got with one program.
 public type enum Stage {
@@ -78,10 +82,25 @@ public type struct SmithRun {
     public build_limit: Option<Duration>;
     /// How long a built program may run; none: no limit.
     public run_limit: Option<Duration>;
-    /// How many children run at once; 0 leaves the scheduler's own count.
+    /// The most memory a host build, run or interpretation may hold, in
+    /// bytes; none: no cap.  Inside WSL the child is `wsl.exe`, whose own
+    /// memory is not the compiler's, so a Linux configuration is not capped.
+    public memory_cap: Option<u64>;
+    /// How many children run at once; 0 leaves the scheduler's own count,
+    /// as many as the host's free commit holds (`job_megabytes`).
     public jobs: i64;
     /// What the names of this run's logs start with.
     public log_prefix: String;
+
+    /// The memory one build, run or interpretation is sized at against the
+    /// host's free commit: its cap, the most it may hold, or with no cap a
+    /// compiler's own estimate.
+    public job_megabytes(&this) -> i64 {
+        return match (this.memory_cap) {
+            Option::Some(bytes) => { (bytes / 1048576) as i64 }
+            Option::None        => { SmithRun::UNCAPPED_JOB_MEBIBYTES }
+        };
+    }
 
     /// Have the CryoSmith at `smith` write the programs of `count` seeds
     /// from `first_seed` into the work directory, from the generation
@@ -118,16 +137,24 @@ public type struct SmithRun {
     /// `first_seed`: one array per seed, in seed order, holding one attempt
     /// per configuration, in the configurations' order.
     public attempts(&this, first_seed: u64, count: u64, logs: &RunLogs) -> Array<Array<Attempt>> {
+        // Each formatted configuration's program laid out first; one the
+        // formatter failed on is not built (`UNFORMATTED`).
+        mut unformatted: Array<Option<Attempt>> = this.format_programs(first_seed, count, logs);
         mut builds: Scheduler = Scheduler::new();
         builds.set_slots(this.jobs);
+        builds.fit_free_commit(this.job_megabytes());
         mut built_at: Array<i64> = Array::<i64>::new();
         mut offset: u64 = 0;
         while (offset < count) {
             const seed: u64 = first_seed.wrapping_add(offset);
             for (configuration in this.configurations.iterate_references()) {
+                if (unformatted[built_at.length()].is_some()) {
+                    built_at.push(SmithRun::UNFORMATTED);
+                    continue;
+                }
                 match (&configuration.level) {
                     Option::Some(level) => { built_at.push(builds.add(this.build(seed, configuration, level.as_str(), logs), Cost::Compile)); }
-                    Option::None        => { built_at.push(-1); }
+                    Option::None        => { built_at.push(SmithRun::INTERPRETED); }
                 }
             }
             offset = offset + 1;
@@ -137,6 +164,7 @@ public type struct SmithRun {
         // and every interpretation.
         mut runs: Scheduler = Scheduler::new();
         runs.set_slots(this.jobs);
+        runs.fit_free_commit(this.job_megabytes());
         mut problems: Array<Option<String>> = Array::<Option<String>>::new();
         mut ran_at: Array<i64> = Array::<i64>::new();
         mut at: i64 = 0;
@@ -145,7 +173,10 @@ public type struct SmithRun {
             const seed: u64 = first_seed.wrapping_add(offset);
             for (configuration in this.configurations.iterate_references()) {
                 const index: i64 = built_at[at];
-                if (index < 0) {
+                if (index == SmithRun::UNFORMATTED) {
+                    problems.push(Option::None);
+                    ran_at.push(-1);
+                } else if (index == SmithRun::INTERPRETED) {
                     problems.push(Option::None);
                     ran_at.push(runs.add(this.interpret(seed, configuration, logs), Cost::Compile));
                 } else if (built[index].outcome.succeeded()) {
@@ -169,7 +200,9 @@ public type struct SmithRun {
             mut attempts: Array<Attempt> = Array::<Attempt>::new();
             for (configuration in this.configurations.iterate_references()) {
                 const index: i64 = built_at[at];
-                if (index < 0) {
+                if (index == SmithRun::UNFORMATTED) {
+                    attempts.push(unformatted[at].take().unwrap());
+                } else if (index == SmithRun::INTERPRETED) {
                     attempts.push(this.interpretation(seed, configuration, &ran[ran_at[at]], logs));
                 } else if (ran_at[at] >= 0) {
                     attempts.push(this.program_run(seed, configuration, &ran[ran_at[at]]));
@@ -196,6 +229,13 @@ public type struct SmithRun {
         return observations;
     }
 
+    /// What the run (or the interpretation) of `seed` in `configuration`
+    /// wrote on its error stream; empty when it wrote nothing or did not
+    /// run.
+    public run_errors(&this, seed: u64, configuration: &Configuration, logs: &RunLogs) -> String {
+        return SmithRun::read(this.log(seed, configuration, Str::new("-run-errors"), logs).as_str());
+    }
+
     /// Remove the executables every compiled configuration built of
     /// `seed`, in the configurations' order; why one cannot be removed.
     public remove_executables(&this, seed: u64) -> Result<(), String> {
@@ -215,15 +255,16 @@ public type struct SmithRun {
     /// compiler that writes a single file's build beside the file and not
     /// in `--build-dir` (an older one) then still shares it with no other
     /// build.  A directory or a copy that cannot be made leaves the build
-    /// with no program to read, which its attempt reports.
+    /// with no program to read, which its attempt reports.  A formatted
+    /// configuration builds the copy `format_programs` laid out there.
     private build(&this, seed: u64, configuration: &Configuration, level: Str, logs: &RunLogs) -> Job {
         const directory: PathBuf = this.layout.build_directory(seed, configuration.key.as_str());
         const program: PathBuf = this.layout.build_source(seed, configuration.key.as_str());
-        if (Directory::create_all(directory.as_path()).is_ok()) {
+        if (!configuration.formatted && Directory::create_all(directory.as_path()).is_ok()) {
             // A copy that fails is reported by the build finding no program.
             const _: Result<i64, IoError> = File::copy(this.layout.source(seed).as_path(), program.as_path());
         }
-        mut job: Job = SmithRun::started(configuration, configuration.compiler.as_str(), this.build_limit);
+        mut job: Job = this.started(configuration, configuration.compiler.as_str(), this.build_limit);
         job.argument(Str::new("build"));
         job.argument(SmithRun::named(configuration, program.as_path()).as_str());
         job.argument(f"--opt-level={level}".as_str());
@@ -241,10 +282,165 @@ public type struct SmithRun {
         return job;
     }
 
+    /// For each of `count` seeds from `first_seed` and each configuration,
+    /// in `attempts`' order: for a formatted configuration whose program
+    /// the formatter failed on, the attempt that says how; `None` for any
+    /// other.  Each formatted configuration's copy of a program is written
+    /// with its layout disturbed (`DisturbedLayout`) to the place its build
+    /// reads, then laid out by its compiler's `cryo fmt`, which must exit
+    /// 0 and give back CryoSmith's lines; then `cryo fmt --check` must find
+    /// nothing to change in what it laid out.  Each pass runs `jobs` at
+    /// once.
+    private format_programs(&this, first_seed: u64, count: u64, logs: &RunLogs) -> Array<Option<Attempt>> {
+        mut failed: Array<Option<Attempt>> = Array::<Option<Attempt>>::new();
+        mut first: Scheduler = Scheduler::new();
+        first.set_slots(this.jobs);
+        mut first_at: Array<i64> = Array::<i64>::new();
+        mut offset: u64 = 0;
+        while (offset < count) {
+            const seed: u64 = first_seed.wrapping_add(offset);
+            for (configuration in this.configurations.iterate_references()) {
+                failed.push(Option::None);
+                if (!configuration.formatted) { first_at.push(-1); continue; }
+                match (this.disturb(seed, configuration)) {
+                    Result::Ok(_) => { first_at.push(first.add(this.format(seed, configuration, false, logs), Cost::Light)); }
+                    Result::Err(problem) => {
+                        first_at.push(-1);
+                        failed[failed.length() - 1] = Option::Some(Attempt { observation: Observation::CompileCrash(problem.clone()), stage: Stage::Build, reason: problem });
+                    }
+                }
+            }
+            offset = offset + 1;
+        }
+        const laid: Array<Completion> = first.run();
+        mut again: Scheduler = Scheduler::new();
+        again.set_slots(this.jobs);
+        mut again_at: Array<i64> = Array::<i64>::new();
+        mut at: i64 = 0;
+        offset = 0;
+        while (offset < count) {
+            const seed: u64 = first_seed.wrapping_add(offset);
+            for (configuration in this.configurations.iterate_references()) {
+                again_at.push(-1);
+                if (first_at[at] >= 0) {
+                    match (this.laid_out(seed, configuration, &laid[first_at[at]], logs)) {
+                        Option::Some(attempt) => { failed[at] = Option::Some(attempt); }
+                        Option::None          => { again_at[at] = again.add(this.format(seed, configuration, true, logs), Cost::Light); }
+                    }
+                }
+                at++;
+            }
+            offset = offset + 1;
+        }
+        const checked: Array<Completion> = again.run();
+        at = 0;
+        while (at < again_at.length()) {
+            if (again_at[at] >= 0) {
+                const done: &Completion = &checked[again_at[at]];
+                match (done.outcome.exit_code()) {
+                    Option::Some(code) => {
+                        if (code == 1) {
+                            failed[at] = Option::Some(SmithRun::unformatted(Str::new("a second cryo fmt changes its layout"), done));
+                        } else if (code != 0) {
+                            failed[at] = Option::Some(SmithRun::unformatted(f"cryo fmt --check failed: {done.outcome.describe().as_str()}".as_str(), done));
+                        }
+                    }
+                    Option::None => { failed[at] = Option::Some(SmithRun::unformatted(f"cryo fmt --check failed: {done.outcome.describe().as_str()}".as_str(), done)); }
+                }
+            }
+            at++;
+        }
+        return failed;
+    }
+
+    /// Write `seed`'s program with its layout disturbed to where
+    /// `configuration`'s build reads it, its build directory made first;
+    /// why it could not be.
+    private disturb(&this, seed: u64, configuration: &Configuration) -> Result<(), String> {
+        const directory: PathBuf = this.layout.build_directory(seed, configuration.key.as_str());
+        const program: PathBuf = this.layout.build_source(seed, configuration.key.as_str());
+        match (Directory::create_all(directory.as_path())) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { return Result::Err(f"cannot create {directory.as_path().as_str()}: {error.describe()}"); }
+        }
+        const written: String = match (File::read_text(this.layout.source(seed).as_path())) {
+            Result::Ok(text)   => { text }
+            Result::Err(error) => { return Result::Err(f"cannot read {this.layout.source(seed).as_path().as_str()}: {error.describe()}"); }
+        };
+        return match (File::write_text(program.as_path(), DisturbedLayout::of(written.as_str(), seed).as_str())) {
+            Result::Ok(_)      => { Result::Ok(()) }
+            Result::Err(error) => { Result::Err(f"cannot write {program.as_path().as_str()}: {error.describe()}") }
+        };
+    }
+
+    /// `configuration`'s `cryo fmt` of the copy of `seed`'s program its
+    /// build reads, with `--check` when `check`, under the build limit and
+    /// the memory cap.
+    private format(&this, seed: u64, configuration: &Configuration, check: boolean, logs: &RunLogs) -> Job {
+        mut job: Job = Job::new(configuration.compiler.as_str());
+        job.argument(Str::new("fmt"));
+        if (check) { job.argument(Str::new("--check")); }
+        job.argument(this.layout.build_source(seed, configuration.key.as_str()).as_path().as_str());
+        job.directory(this.work.as_path().as_str());
+        match (this.build_limit) {
+            Option::Some(limit) => { job.limit(limit); }
+            Option::None        => { }
+        }
+        match (this.memory_cap) {
+            Option::Some(cap) => { job.cap(cap); }
+            Option::None      => { }
+        }
+        const suffix: Str = if (check) { Str::new("-format-check") } else { Str::new("-format") };
+        job.log_to(this.log(seed, configuration, suffix, logs).as_str());
+        return job;
+    }
+
+    /// The attempt of a formatted configuration whose first `cryo fmt` of
+    /// `seed`'s program ended `done`, when the formatter failed on it: it
+    /// did not exit 0, or it did not give back CryoSmith's lines - where
+    /// first, written to the log ending `-format-layout`, since a line
+    /// differs with every program and the observation is a signature's.
+    private laid_out(&this, seed: u64, configuration: &Configuration, done: &Completion, logs: &RunLogs) -> Option<Attempt> {
+        if (!done.outcome.succeeded()) {
+            return Option::Some(SmithRun::unformatted(f"cryo fmt failed: {done.outcome.describe().as_str()}".as_str(), done));
+        }
+        const written: String = SmithRun::read(this.layout.source(seed).as_path().as_str());
+        const formatted: String = SmithRun::read(this.layout.build_source(seed, configuration.key.as_str()).as_path().as_str());
+        return match (DisturbedLayout::restored(written.as_str(), formatted.as_str())) {
+            Option::None        => { Option::None }
+            Option::Some(difference) => {
+                const log: String = this.log(seed, configuration, Str::new("-format-layout"), logs);
+                // The log is evidence for a person; the finding stands without it.
+                const _: Result<(), IoError> = File::write_text(Path::from(log.as_str()), f"{difference.as_str()}\n".as_str());
+                Option::Some(Attempt {
+                    observation: Observation::Unformatted(String::from_str(Str::new("laid out other than CryoSmith wrote it"))),
+                    stage:       Stage::Build,
+                    reason:      f"cryo fmt laid the program out other than CryoSmith wrote it: {difference.as_str()}",
+                })
+            }
+        };
+    }
+
+    /// The attempt of a formatted configuration the formatter failed on as
+    /// `how` says, `done` the `cryo fmt` that showed it.
+    private static unformatted(how: Str, done: &Completion) -> Attempt {
+        return Attempt {
+            observation: Observation::Unformatted(String::from_str(how)),
+            stage:       Stage::Build,
+            reason:      f"{how}; see {done.log.as_str()}",
+        };
+    }
+
+    /// `built_at`'s marks for a configuration nothing was built for: the
+    /// interpreter, which runs the program itself, and a formatted
+    /// configuration whose formatter failed.
+    const INTERPRETED: i64 = -1;
+    const UNFORMATTED: i64 = -2;
+
     /// The run of `seed`'s build in `configuration`.
     private execute(&this, seed: u64, configuration: &Configuration, logs: &RunLogs) -> Job {
         const program: PathBuf = this.layout.executable(seed, configuration.key.as_str());
-        mut job: Job = SmithRun::started(configuration, SmithRun::named(configuration, program.as_path()).as_str(), this.run_limit);
+        mut job: Job = this.started(configuration, SmithRun::named(configuration, program.as_path()).as_str(), this.run_limit);
         job.directory(this.work.as_path().as_str());
         job.log_to(this.log(seed, configuration, Str::new("-run"), logs).as_str());
         job.errors_to(this.log(seed, configuration, Str::new("-run-errors"), logs).as_str());
@@ -264,22 +460,30 @@ public type struct SmithRun {
             Option::Some(limit) => { job.limit(limit); }
             Option::None        => { }
         }
+        match (this.memory_cap) {
+            Option::Some(cap) => { job.cap(cap); }
+            Option::None      => { }
+        }
         job.log_to(this.log(seed, configuration, Str::new("-run"), logs).as_str());
         job.errors_to(this.log(seed, configuration, Str::new("-run-errors"), logs).as_str());
         return job;
     }
 
     /// The job that starts `program` for `configuration` under `limit`: the
-    /// program itself on the host; inside WSL, `wsl.exe` running it under
-    /// `timeout` with the same limit, the job's own a little longer, since
-    /// stopping `wsl.exe` does not stop what it started there.  The
-    /// program's arguments follow.
-    private static started(configuration: &Configuration, program: Str, limit: Option<Duration>) -> Job {
+    /// program itself on the host, under the run's memory cap; inside WSL,
+    /// `wsl.exe` running it under `timeout` with the same limit, the job's
+    /// own a little longer, since stopping `wsl.exe` does not stop what it
+    /// started there.  The program's arguments follow.
+    private started(&this, configuration: &Configuration, program: Str, limit: Option<Duration>) -> Job {
         if (configuration.wsl.is_none()) {
             mut job: Job = Job::new(program);
             match (limit) {
                 Option::Some(limit) => { job.limit(limit); }
                 Option::None        => { }
+            }
+            match (this.memory_cap) {
+                Option::Some(cap) => { job.cap(cap); }
+                Option::None      => { }
             }
             return job;
         }
@@ -327,6 +531,23 @@ public type struct SmithRun {
     /// after the limit.
     const WSL_GRACE: u64 = 15;
 
+    /// The memory cap, in MiB, a command gives its runs unless
+    /// `--memory-cap` names another: far above what a generated program's
+    /// build needs, and far below what a runaway build takes from the host
+    /// before it fails.
+    public const MEMORY_CAP_MEBIBYTES: u64 = 4096;
+
+    /// How many times, and how many milliseconds apart, a refused removal
+    /// of a build directory is tried again to see how long its holder
+    /// keeps it (`refusal`).
+    const REMOVAL_RETRIES: i64 = 40;
+    const REMOVAL_RETRY_MILLISECONDS: u64 = 250;
+
+    /// What an uncapped build, run or interpretation is sized at against
+    /// the host's free commit, in MiB: the cap's own figure, since nothing
+    /// bounds it lower.
+    public const UNCAPPED_JOB_MEBIBYTES: i64 = 4096;
+
     /// `path` as `configuration`'s children name it: as it is on the host,
     /// its path inside WSL there.
     private static named(configuration: &Configuration, path: Path) -> String {
@@ -344,12 +565,60 @@ public type struct SmithRun {
     }
 
     /// Why the build directory of a successful build of `seed` cannot be
-    /// removed.
+    /// removed, with what the refusal met (`refusal`).
     private clear(&this, seed: u64, configuration: &Configuration) -> Option<String> {
         const directory: PathBuf = this.layout.build_directory(seed, configuration.key.as_str());
         return match (Directory::remove_all(directory.as_path())) {
             Result::Ok(_)      => { Option::None }
-            Result::Err(error) => { Option::Some(f"cannot remove {directory.as_path().as_str()}: {error.describe()}") }
+            Result::Err(error) => {
+                const met: String = SmithRun::refusal(directory.as_path());
+                Option::Some(f"cannot remove {directory.as_path().as_str()}: {error.describe()} ({met.as_str()})")
+            }
+        };
+    }
+
+    /// What a refused removal of `directory` met: the first entry, depth
+    /// first, whose own removal is refused, and how long the rest then
+    /// took to go, tried again every `REMOVAL_RETRY_MILLISECONDS` up to
+    /// `REMOVAL_RETRIES` times.  The removal stays a failure whatever this
+    /// finds: it is the evidence of who holds the directory, not a cure.
+    private static refusal(directory: Path) -> String {
+        const refused: String = SmithRun::first_refused(directory);
+        const held: String = if (refused.length() == 0) { String::from_str("no entry refused on a second look") } else { refused };
+        mut attempts: i64 = 0;
+        while (attempts < SmithRun::REMOVAL_RETRIES) {
+            clock::sleep(Duration::from_milliseconds(SmithRun::REMOVAL_RETRY_MILLISECONDS));
+            attempts = attempts + 1;
+            if (Directory::remove_all(directory).is_ok()) {
+                return f"{held.as_str()}; removed {attempts * (SmithRun::REMOVAL_RETRY_MILLISECONDS as i64)} ms later";
+            }
+        }
+        return f"{held.as_str()}; still refused {attempts * (SmithRun::REMOVAL_RETRY_MILLISECONDS as i64)} ms later";
+    }
+
+    /// The first entry under `directory`, depth first, whose removal is
+    /// refused, as `refused <path>: <error>`, each file before it removed;
+    /// empty when everything, the directory too, could be removed.
+    private static first_refused(directory: Path) -> String {
+        match (Directory::entries(directory)) {
+            Result::Ok(entries) => {
+                for (entry in entries) {
+                    if (entry.is_directory()) {
+                        const inner: String = SmithRun::first_refused(entry.path());
+                        if (inner.length() > 0) { return inner; }
+                    } else {
+                        match (File::remove(entry.path())) {
+                            Result::Ok(_)      => { }
+                            Result::Err(error) => { return f"refused {entry.path().as_str()}: {error.describe()}"; }
+                        }
+                    }
+                }
+            }
+            Result::Err(error) => { return f"refused listing {directory.as_str()}: {error.describe()}"; }
+        }
+        return match (Directory::remove(directory)) {
+            Result::Ok(_)      => { String::new() }
+            Result::Err(error) => { f"refused {directory.as_str()} itself, its entries gone: {error.describe()}" }
         };
     }
 

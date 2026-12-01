@@ -97,6 +97,14 @@ A value is one of:
   that produced it, never later;
 - **an integer made from an address** - its allocation, its byte offset
   there and its type, in place of bits (section 4.1);
+- **a float** - an `f32` or `f64` value by IEEE 754, each literal, cast and
+  `+ - * /` rounded once, to nearest with ties to even, at its own type (an
+  `f32` held widened to `f64`, which holds it exactly, and narrowed back to
+  compute); comparisons by IEEE order, where no number equals anything; a
+  cast to an integer truncates toward zero, and one whose truncated value
+  lies outside the integer type, or of no number, is not covered, as is a
+  float's `%`, a cast to a float of an integer wider than 64 bits, and a
+  float read through its bytes;
 - **a boolean**;
 - **unit**;
 - **an aggregate** - a struct's, tuple's or fixed array's members, in
@@ -436,6 +444,7 @@ seeds generated with only the features covered so far.
 | I5 | 6 | traits, bounded calls, trait objects, default methods, supertraits, enum implementations |
 | I6 | 7 | owned values, moves, references, `mem::drop`, discarded results, `Box`, `Rc`, `Option`, `Result`, `?` |
 | I7 | 8 | strings, arrays, collections |
+| - | 9 | checksums and identity checks: an enum's own methods matching `this`, `&` of a local given to a static method, a closure capturing a struct or an enum, a generic function at an owned struct; they ran with no change to the interpreter |
 
 Generics are interpreted as the monomorphiser instantiated them: each call
 runs the copy its pin names. The interpreter checks the language's rules on

@@ -2,7 +2,9 @@
 ///
 /// Deep-clones AST subtrees.  Each category's copy dispatches on the node's
 /// kind to a method that allocates a new node, copies scalar fields, and
-/// recursively clones children.
+/// recursively clones children.  An expression one copy reaches through two
+/// parents (a desugar holding its node's operands) is copied once, so the copy
+/// keeps the original's sharing.
 /// Resolved type fields are left as TypeRef::invalid() on clones (the constructor
 /// default); the type substituter fills them during generic specialization.
 ///
@@ -12,6 +14,10 @@
 namespace compiler::ast::cloner;
 
 import compiler::diag;
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashmap::{ HashMap };
+import std::core::hash::{ FnvHasher };
+import std::core::option::{ Option };
 import compiler::ast::{
     declaration, expression, node, pattern, PatternBinding, PatternElement,
     PatternSub, statement, TypeAnnotation
@@ -72,12 +78,26 @@ type struct ASTCloner {
     /// keeping the original's type would refuse.
     carries_analysis: boolean;
 
+    /// Each expression copied so far by the outermost expression copy under
+    /// way, by its original's address.  An operator's or an index's desugar
+    /// holds the node's own operands, so one expression is reached through
+    /// two parents; the copy reaches its one copy through both, as the
+    /// original does.  Copied twice, every level of a nest of such nodes
+    /// would double the copy.
+    copies: HashMap<u64, mut void*, GlobalAllocator, FnvHasher>;
+
+    /// How many expression copies are under way; the outermost one's end
+    /// forgets `copies`, so a later copy of the same original is a new one.
+    copying: i64;
+
     static new() -> ASTCloner {
         return ASTCloner {
             spec_name:     SymbolStr::empty(),
             skip_generics: false,
             carries_types: false,
             carries_analysis: true,
+            copies:        HashMap::<u64, mut void*, GlobalAllocator, FnvHasher>::new(),
+            copying:       0,
         };
     }
 
@@ -135,7 +155,7 @@ type struct ASTCloner {
         if (n.is_null()) { return n; }
         match (n) {
             Node::Expr(e) => {
-                const c: mut ExpressionNode* = this.copy_expr_shape(e);
+                const c: mut ExpressionNode* = this.copy_expr_recorded(e);
                 c.generated = e.generated;
                 return Node::Expr(c);
             }
@@ -172,12 +192,31 @@ type struct ASTCloner {
     /// Clone an expression node, marked generated when `node` is.
     clone_expr(mut &this, node: ExpressionNode*) -> mut ExpressionNode* {
         if (node == null) { return null; }
-        const e: mut ExpressionNode* = this.copy_expr_shape(node);
+        const key: u64 = node as u64;
+        match (this.copies.get(&key)) {
+            Option::Some(made) => { return made as mut ExpressionNode*; }
+            Option::None => {}
+        }
+        const e: mut ExpressionNode* = this.copy_expr_recorded(node);
         e.generated = node.generated;
         if (this.carries_types && !e.resolved_type.is_valid()) {
             e.set_resolved_type(node.resolved_type);
         }
         return e;
+    }
+
+    /// The copy of `node`'s payload, recorded as `node`'s copy for the rest
+    /// of the outermost expression copy, which forgets every record.
+    copy_expr_recorded(mut &this, node: ExpressionNode*) -> mut ExpressionNode* {
+        this.copying += 1;
+        const c: mut ExpressionNode* = this.copy_expr_shape(node);
+        this.copying -= 1;
+        if (this.copying == 0) {
+            this.copies.clear();
+        } else {
+            this.copies.insert(node as u64, c as mut void*);
+        }
+        return c;
     }
 
     /// Clone a statement node, marked generated when `node` is.
@@ -563,24 +602,10 @@ type struct ASTCloner {
                 // `desugared` is normally null at clone time (monomorphization
                 // runs before sema lowers `?`), but clone it defensively if
                 // present so a post-sema clone stays self-consistent.
+                // The desugared `match` takes the operand node itself as its
+                // subject, so its copy's subject is the operand's copy.
                 if (n.desugared != null) {
                     ct.desugared = this.clone_expr(n.desugared);
-                    // The desugared `match` takes the operand node ITSELF as
-                    // its subject. Cloning the two independently splits that
-                    // sharing, and the halves are read by different consumers:
-                    // call specialization and dispatch annotation walk
-                    // `operand`, while codegen emits `desugared`. A split clone
-                    // therefore emits a call that nothing specialized. Re-point
-                    // the copy so the invariant survives the clone.
-                    //
-                    // The async lowering deliberately breaks the sharing (it
-                    // hoists an `await` out of the subject into a temp), so
-                    // this only re-points when the original still holds it.
-                    const om: MatchExpr* = ExpressionNode::match_of(n.desugared);
-                    if (om != null && om.subject == n.operand) {
-                        mut cm: mut MatchExpr* = ExpressionNode::match_of(ct.desugared);
-                        cm.subject = ct.operand;
-                    }
                 }
             }
             ExprKind::Call(n) => { c = this.copy_call(node, n); }

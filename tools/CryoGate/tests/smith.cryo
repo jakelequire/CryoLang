@@ -16,10 +16,12 @@ import std::test::assert::{ expect };
 
 import cryogate::core::child::{ Outcome };
 import cryogate::smith::corpus::{ CorpusJudge, CorpusLayout };
+import cryogate::smith::layout::{ DisturbedLayout };
 import cryogate::core::text::{ Text };
 import cryogate::smith::difference::{ Configuration, FindingClass, Interpretation, Observation, SmithDecision, SmithFinding, SmithVerdict };
 import cryogate::smith::reduction::{ BugDraft, ProgramHeader };
 import cryogate::smith::known::{ KnownBugMatch, KnownBugs };
+import cryogate::smith::coverage::{ CoverageLine, CoverageTotal };
 import cryogate::smith::pinned::{ PinnedCorpus };
 import cryogate::smith::selftest::{ PartReport, SelfTestParts };
 
@@ -313,10 +315,13 @@ private function of_rank(rank: i64) -> Observation {
     return match (rank) {
         0 => { Observation::CompileCrash(String::from_str(Str::new("signal 11"))) }
         1 => { Observation::CompileHang }
-        2 => { Observation::InternalError(String::from_str(Str::new("E0900"))) }
-        3 => { Observation::Refused(String::from_str(Str::new("E0201"))) }
-        4 => { Observation::RunCrash(String::from_str(Str::new("exit 3"))) }
-        _ => { Observation::RunHang }
+        2 => { Observation::CompileCapped }
+        3 => { Observation::InternalError(String::from_str(Str::new("E0900"))) }
+        4 => { Observation::Refused(String::from_str(Str::new("E0201"))) }
+        5 => { Observation::RunCrash(String::from_str(Str::new("exit 3"))) }
+        6 => { Observation::RunHang }
+        7 => { Observation::RunCapped }
+        _ => { Observation::Unformatted(String::from_str(Str::new("a second cryo fmt changes its layout"))) }
     };
 }
 
@@ -362,8 +367,21 @@ function an_internal_error_is_told_apart_by_its_headline_names_left_out() -> Res
 function a_run_is_observed_as_its_line_a_crash_or_a_hang() -> Result<(), TestError> {
     expect(Observation::of_run(&Outcome::Exited(0), Str::new("cryosmith-hash 9\n")).detail() == String::from_str(Str::new("cryosmith-hash 9")), Str::new("the line"))?;
     expect(Observation::of_run(&Outcome::Exited(0), Str::new("hello\n")).detail() == String::from_str(Str::new("printed no hash line")), Str::new("another line"))?;
+    const identity: Observation = Observation::of_run(&Outcome::Exited(0), Str::new("cryosmith-identity 4\ncryosmith-hash 9\n"));
+    expect(identity.detail() == String::from_str(Str::new("identity check failed")), Str::new("a failed identity check"))?;
+    expect(identity.kind().unwrap().rank() == FindingClass::RunCrash.rank(), Str::new("a failed identity check's class"))?;
+    expect(Observation::of_run(&Outcome::Exited(0), Str::new("x\ncryosmith-identity 0\n")).detail() == String::from_str(Str::new("identity check failed")), Str::new("an identity line after another"))?;
     expect(Observation::of_run(&Outcome::Exited(5), Str::new("cryosmith-hash 9\n")).detail() == String::from_str(Str::new("exit 5")), Str::new("a non-zero exit"))?;
     return expect(Observation::of_run(&Outcome::TimedOut, Str::new("")).kind().unwrap().rank() == FindingClass::RunHang.rank(), Str::new("past the run limit"));
+}
+
+![test]
+function a_child_over_its_memory_cap_is_a_finding_of_its_own() -> Result<(), TestError> {
+    const built: Option<Observation> = Observation::of_build(&Outcome::Capped(1048576), Str::new(""));
+    expect(built.is_some() && built.unwrap().kind().unwrap().rank() == FindingClass::CompileCapped.rank(), Str::new("a build over the cap"))?;
+    expect(Observation::of_run(&Outcome::Capped(1048576), Str::new("")).kind().unwrap().rank() == FindingClass::RunCapped.rank(), Str::new("a run over the cap"))?;
+    expect(FindingClass::CompileCapped.rank() < FindingClass::InternalError.rank(), Str::new("a capped build outranks what a finished build reports"))?;
+    return expect(FindingClass::CompileCapped.name() == Str::new("compile memory") && FindingClass::RunCapped.name() == Str::new("run memory"), Str::new("the classes' names"));
 }
 
 ![test]
@@ -417,7 +435,7 @@ function a_mismatch_names_the_groups_that_agree_and_no_hash_in_its_signature() -
 
 ![test]
 function each_finding_class_outranks_every_class_after_it() -> Result<(), TestError> {
-    const classes: i64 = 6;
+    const classes: i64 = 9;
     mut start: i64 = 0;
     while (start <= classes) {
         // The classes from `start` on, last first, then two lines that differ.
@@ -450,6 +468,78 @@ function a_finding_names_every_configuration_of_its_class_and_the_first_detail()
     return expect(run_hang.signature.as_str() == Str::new("run hang [c1 -O0]"), run_hang.signature.as_str());
 }
 
+![test]
+function the_formatted_configuration_builds_at_o0_after_the_trees_and_its_failure_is_a_formatting_finding() -> Result<(), TestError> {
+    const references: Array<String> = [String::from_str(Str::new("pin"))];
+    const configurations: Array<Configuration> = Configuration::of_compilers(Str::new("cryo"), &references, false, true);
+    expect(configurations.length() == 5, Str::new("the tree's two, the formatted one, the reference's two"))?;
+    const formatted: &Configuration = &configurations[2];
+    expect(formatted.formatted && formatted.name.as_str() == Str::new("tree formatted -O0"), formatted.name.as_str())?;
+    expect(formatted.key.as_str() == Str::new("formatted-O0") && formatted.level.is_some(), formatted.key.as_str())?;
+    expect(!configurations[0].formatted && !configurations[3].formatted, Str::new("only the formatted configuration formats"))?;
+    expect(Configuration::of_compilers(Str::new("cryo"), &references, false, false).length() == 4, Str::new("no formatted configuration unless asked"))?;
+    mut observations: Array<Observation> = Array::<Observation>::new();
+    observations.push(Observation::Printed(String::from_str(Str::new("cryosmith-hash 1"))));
+    observations.push(Observation::Printed(String::from_str(Str::new("cryosmith-hash 1"))));
+    observations.push(Observation::Unformatted(String::from_str(Str::new("laid out other than CryoSmith wrote it"))));
+    observations.push(Observation::Printed(String::from_str(Str::new("cryosmith-hash 1"))));
+    observations.push(Observation::Printed(String::from_str(Str::new("cryosmith-hash 1"))));
+    const finding: SmithFinding = found(SmithDecision::decide(&configurations, &observations))?;
+    expect(finding.kind.rank() == FindingClass::Formatting.rank(), finding.signature.as_str())?;
+    return expect(finding.signature.as_str() == Str::new("formatting [tree formatted -O0] laid out other than CryoSmith wrote it"), finding.signature.as_str());
+}
+
+/// A program as CryoSmith prints it: the formatter's layout, a blank line
+/// between functions, a continuation line kept at its offset.
+private function laid_out_program() -> Str {
+    return Str::new("// cryosmith 55 seed 4\nfunction h0(p0: u64) -> u64 {\n    return p0\n        + 1;\n}\n\nfunction main() -> i32 {\n    const v0: u64 = h0(2);\n    if (v0 > 1) {\n        return 0;\n    }\n    return 1;\n}\n");
+}
+
+![test]
+function a_disturbed_layout_moves_only_where_lines_start_trailing_space_and_blank_lines() -> Result<(), TestError> {
+    const written: Str = laid_out_program();
+    const disturbed: String = DisturbedLayout::of(written, 4);
+    expect(disturbed.as_str() != written, Str::new("the layout moved"))?;
+    expect(DisturbedLayout::of(written, 4).as_str() == disturbed.as_str(), Str::new("the same program and seed give the same text"))?;
+    expect(DisturbedLayout::of(written, 5).as_str() != disturbed.as_str(), Str::new("another seed moves it otherwise"))?;
+    mut filled: Array<String> = Array::<String>::new();
+    for (line in Text::lines(disturbed.as_str()).iterate_references()) {
+        if (!line.as_str().trim().is_empty()) { filled.push(String::from_str(line.as_str().trim())); }
+    }
+    mut expected: Array<String> = Array::<String>::new();
+    for (line in Text::lines(written).iterate_references()) {
+        if (!line.as_str().trim().is_empty()) { expected.push(String::from_str(line.as_str().trim())); }
+    }
+    expect(filled.length() == expected.length(), disturbed.as_str())?;
+    mut index: i64 = 0;
+    while (index < filled.length()) {
+        expect(filled[index].as_str() == expected[index].as_str(), filled[index].as_str())?;
+        index++;
+    }
+    expect(disturbed.as_str().contains(" \t\n"), Str::new("some line ends in whitespace"))?;
+    expect(disturbed.as_str().contains("\n\n\n\n"), Str::new("more blank lines in a row than the formatter keeps"))?;
+    return expect(DisturbedLayout::restored(written, disturbed.as_str()).is_some(), Str::new("the disturbed program is not CryoSmith's layout"));
+}
+
+![test]
+function the_formatters_layout_must_give_back_cryosmiths_lines_blank_lines_aside() -> Result<(), TestError> {
+    const written: Str = laid_out_program();
+    expect(DisturbedLayout::restored(written, written).is_none(), Str::new("the program itself"))?;
+    const spaced: String = written.replace("{\n    const", "{\n\n\n    const");
+    expect(DisturbedLayout::restored(written, spaced.as_str()).is_none(), spaced.as_str())?;
+    const indented: String = written.replace("        return 0;", "            return 0;");
+    match (DisturbedLayout::restored(written, indented.as_str())) {
+        Option::Some(reason) => { expect(reason.as_str() == Str::new("line 10 is `            return 0;` where CryoSmith wrote `        return 0;`"), reason.as_str())?; }
+        Option::None         => { return expect(false, Str::new("a line indented otherwise")); }
+    }
+    const trailing: String = written.replace("return 1;", "return 1; ");
+    expect(DisturbedLayout::restored(written, trailing.as_str()).is_some(), Str::new("trailing whitespace the formatter left"))?;
+    const continued: String = written.replace("        + 1;", "    + 1;");
+    expect(DisturbedLayout::restored(written, continued.as_str()).is_some(), Str::new("a continuation line moved"))?;
+    const cut: String = written.replace("    return 1;\n}\n", "");
+    return expect(DisturbedLayout::restored(written, cut.as_str()).is_some(), Str::new("a program cut short"));
+}
+
 /// A known-compiler-bug list at generator version 40: seed 9 meets bug 0001
 /// with the builds printing 5 and the interpreter 6, at the default options.
 private function known_list() -> KnownBugs {
@@ -464,7 +554,7 @@ private function printing(references: i64, hashes: Str) -> KnownBugMatch {
     mut compilers: Array<String> = Array::<String>::new();
     mut added: i64 = 0;
     while (added < references) { compilers.push(String::from_str(Str::new("ref"))); added++; }
-    const configurations: Array<Configuration> = Configuration::of_compilers(Str::new("tree"), &compilers, true);
+    const configurations: Array<Configuration> = Configuration::of_compilers(Str::new("tree"), &compilers, true, false);
     mut observations: Array<Observation> = Array::<Observation>::new();
     for (hash in hashes.split_whitespace()) { observations.push(Observation::Printed(f"cryosmith-hash {hash}")); }
     return known_list().of(9, &Array::<String>::new(), &configurations, &observations);
@@ -516,7 +606,7 @@ function a_listed_seed_is_its_bug_only_when_every_configuration_prints_its_recor
     expect(names_bug(printing(1, Str::new("5 5 6 6 6")), Str::new("0001"), true), Str::new("a reference printing the right line"))?;
     expect(names_bug(printing(1, Str::new("5 5 5 8 6")), Str::new("0001"), false), Str::new("a reference printing another line"))?;
     const list: KnownBugs = known_list();
-    const configurations: Array<Configuration> = Configuration::of_compilers(Str::new("tree"), &Array::<String>::new(), true);
+    const configurations: Array<Configuration> = Configuration::of_compilers(Str::new("tree"), &Array::<String>::new(), true, false);
     mut uncovered: Array<Observation> = Array::<Observation>::new();
     uncovered.push(Observation::Printed(String::from_str(Str::new("cryosmith-hash 5"))));
     uncovered.push(Observation::Printed(String::from_str(Str::new("cryosmith-hash 5"))));
@@ -538,4 +628,29 @@ function a_listed_seed_is_its_bug_only_when_every_configuration_prints_its_recor
         _                       => { false }
     };
     return expect(unlisted, Str::new("another seed"));
+}
+
+![test]
+function a_coverage_line_is_read_once_from_the_error_stream() -> Result<(), TestError> {
+    const read: Result<CoverageLine, String> = CoverageLine::parse(Str::new("note: something\ncryosmith-coverage 94 243 20 28\n"));
+    expect(read.is_ok(), Str::new("the line among others"))?;
+    const line: CoverageLine = read.unwrap();
+    expect(line.blocks_entered == 94 && line.blocks == 243 && line.functions_entered == 20 && line.functions == 28, Str::new("its four counts"))?;
+    expect(line.inner_entered() == 74 && line.inner() == 215, Str::new("the inner blocks are the blocks but the bodies"))?;
+    expect(CoverageLine::parse(Str::new("")).is_err(), Str::new("no line"))?;
+    expect(CoverageLine::parse(Str::new("cryosmith-coverage 1 2 1 1\ncryosmith-coverage 1 2 1 1\n")).is_err(), Str::new("two lines"))?;
+    expect(CoverageLine::parse(Str::new("cryosmith-coverage 3 2 1 1\n")).is_err(), Str::new("more entered than there are"))?;
+    expect(CoverageLine::parse(Str::new("cryosmith-coverage 2 2 1 3\n")).is_err(), Str::new("more functions than blocks"))?;
+    return expect(CoverageLine::parse(Str::new("cryosmith-coverage 1 2 1\n")).is_err(), Str::new("three counts"));
+}
+
+![test]
+function coverage_totals_sum_programs_and_hold_the_inner_floor() -> Result<(), TestError> {
+    mut total: CoverageTotal = CoverageTotal::new();
+    total.add(&CoverageLine::parse(Str::new("cryosmith-coverage 94 243 20 28")).unwrap());
+    total.add(&CoverageLine::parse(Str::new("cryosmith-coverage 10 20 2 4")).unwrap());
+    expect(total.programs == 2 && total.total.blocks == 263 && total.total.inner_entered() == 82, Str::new("the counts summed"))?;
+    expect(total.inner_tenths() == 354, Str::new("82 of 231 inner blocks is 35.4%, rounded down"))?;
+    expect(total.meets(35) && !total.meets(36), Str::new("the floor compares the inner share"))?;
+    return expect(total.summary() == String::from_str(Str::new("blocks entered 104 of 263 (39.5%), inner blocks 82 of 231 (35.4%), functions 22 of 32 (68.7%)")), Str::new("the summary"));
 }

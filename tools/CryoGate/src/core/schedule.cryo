@@ -14,6 +14,7 @@ import std::collections::string::{ String };
 import std::core::option::{ Option };
 import std::core::result::{ Result };
 import std::env;
+import std::process::memory::{ SystemMemory };
 import std::thread;
 import std::time::clock;
 import std::time::duration::{ Duration };
@@ -42,22 +43,31 @@ implement enum Cost {
     }
 }
 
+/// The host commit, in megabytes, a scheduler sized from free commit
+/// leaves to everything else on the machine.
+public const HOST_RESERVE_MEGABYTES: i64 = 4096;
+
 /// The jobs of one run and the limits they share.
 public type struct Scheduler {
     jobs: Array<Job>;
     costs: Array<Cost>;
     slots: i64;
     memory: Option<i64>;
+    /// Whether `slots` was asked for - `CRYOGATE_JOBS` or a gate's own
+    /// option - rather than taken from the CPU count.
+    chosen: boolean;
 
     /// A scheduler with `CRYOGATE_JOBS` slots (default: the logical CPU
     /// count) and a budget of `CRYOGATE_MEMORY_MB` megabytes (default: no
     /// memory limit).
     public static new() -> Scheduler {
+        const asked: Option<i64> = Scheduler::slots_from_environment();
         return Scheduler {
             jobs:   Array::<Job>::new(),
             costs:  Array::<Cost>::new(),
-            slots:  Scheduler::slots_from_environment(),
+            slots:  asked.unwrap_or(thread::available_parallelism() as i64),
             memory: Scheduler::megabytes_from_environment(),
+            chosen: asked.is_some(),
         };
     }
 
@@ -65,7 +75,39 @@ public type struct Scheduler {
     /// says, when a gate's own option asks for it; 1 runs them one at a
     /// time.  A count below 1 is ignored.
     public set_slots(mut &this, slots: i64) -> void {
-        if (slots > 0) { this.slots = slots; }
+        if (slots > 0) {
+            this.slots = slots;
+            this.chosen = true;
+        }
+    }
+
+    /// Where no count was asked for, run no more jobs at once than the
+    /// host's free commit holds at `job_megabytes` each, after
+    /// `HOST_RESERVE_MEGABYTES`: a job's memory is what runs out under
+    /// load, not its CPU, and what else the machine holds changes from
+    /// one run to the next.  A host whose commit cannot be read keeps the
+    /// CPU count.
+    public fit_free_commit(mut &this, job_megabytes: i64) -> void {
+        if (this.chosen) { return; }
+        match (SystemMemory::query()) {
+            Result::Ok(memory) => {
+                const limit: u64 = memory.commit_limit_bytes();
+                const committed: u64 = memory.committed_bytes();
+                const free: u64 = if (limit > committed) { limit - committed } else { 0 };
+                this.slots = Scheduler::fitted_slots(this.slots, (free / 1048576) as i64, job_megabytes);
+            }
+            Result::Err(_) => { }
+        }
+    }
+
+    /// The jobs `free_megabytes` of commit holds at `job_megabytes` each
+    /// after `HOST_RESERVE_MEGABYTES`, at most `slots` and at least 1, so a
+    /// host short of memory still runs its jobs, one at a time.
+    public static fitted_slots(slots: i64, free_megabytes: i64, job_megabytes: i64) -> i64 {
+        if (job_megabytes <= 0) { return slots; }
+        const room: i64 = (free_megabytes - HOST_RESERVE_MEGABYTES) / job_megabytes;
+        if (room < 1) { return 1; }
+        return if (room < slots) { room } else { slots };
     }
 
     /// How many jobs run at once.
@@ -138,17 +180,18 @@ public type struct Scheduler {
         };
     }
 
-    private static slots_from_environment() -> i64 {
+    /// The count `CRYOGATE_JOBS` asks for, when it names a positive one.
+    private static slots_from_environment() -> Option<i64> {
         match (env::var(Str::new("CRYOGATE_JOBS"))) {
             Option::Some(text) => {
                 match (i64::try_from(text.as_str())) {
-                    Result::Ok(slots) => { if (slots > 0) { return slots; } }
+                    Result::Ok(slots) => { if (slots > 0) { return Option::Some(slots); } }
                     Result::Err(_)    => { }
                 }
             }
             Option::None => { }
         }
-        return thread::available_parallelism() as i64;
+        return Option::None;
     }
 
     private static megabytes_from_environment() -> Option<i64> {

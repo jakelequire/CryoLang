@@ -25,7 +25,8 @@ make cryo                # build the self-hosted compiler (compiler/build/cryo)
 make test                # unit + compile-fail + project suites
 make test-census         # the same run, with the suite COUNTS and unit/project NAMES asserted
 make verify              # build once; census, examples, lsp, cross, incr, relink, abi, smith
-                         # (CryoSmith's pinned corpus, tests/smith-corpus), deps (the
+                         # (CryoSmith's pinned corpus, tests/smith-corpus; the swarm
+                         # corpus is the nightly farm's, checked only when pinned), deps (the
                          # dependency flow against a local git repository), check-fast
                          # CONCURRENTLY (ARGS="--sequential": one at a time, for a host short
                          # of memory), objects hashed (tests, examples, stdlib archives,
@@ -48,7 +49,8 @@ make verify              # build once; census, examples, lsp, cross, incr, relin
                          # ARGS="--baseline REV --baseline-stdlib": the baseline compiler and
                          # its programs built against REV's OWN stdlib, so a stdlib change's
                          # moved objects show (below, "stdlib-only change")
-make smith-corpus-pin    # re-pin tests/smith-corpus (verify's `smith` gate: seeds 1-24, each
+make smith-corpus-pin    # re-pin tests/smith-corpus and tests/smith-corpus-swarm (verify's
+                         # `smith` gate checks the first; seeds 1-24, each
                          # with the hash its program prints built at both levels and
                          # interpreted; a seed `cryo interpret` does not cover fails
                          # the gate and the pin) after a CryoSmith generator

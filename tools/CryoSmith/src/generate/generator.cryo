@@ -13,7 +13,7 @@ namespace cryosmith::generate::generator;
 
 import std::collections::array::{ Array };
 
-import cryosmith::configuration::{ Feature, GenerationOptions };
+import cryosmith::configuration::{ Feature, GenerationOptions, WeightSite };
 import cryosmith::guarantees::{ CostBudget };
 import cryosmith::model::{ ExpressionKind, Genericity, Program, Receiver, ValueType };
 import cryosmith::random::{ RandomStream };
@@ -54,6 +54,13 @@ public type struct Generator {
     /// which borrows no temporary: the compiled program releases one at
     /// the arm's end rather than its statement's (DESIGN.md, "Kept off").
     internal making_arm_value: boolean;
+    /// How many element reads and map lookups the operand being made
+    /// stands inside (`MOST_NESTED_READS`).
+    internal nested_reads: i64;
+    /// Whether the value being made is an argument of a call an earlier
+    /// argument of which moves, so a temporary of it is live: no call that
+    /// writes a closure is made there (DESIGN.md, "Kept off").
+    internal owned_argument_live: boolean;
 
     /// The program `options` describe.
     public static generate(options: GenerationOptions) -> Program {
@@ -61,7 +68,7 @@ public type struct Generator {
             program: Program::new(), options: options, random: RandomStream::for_program(options.seed),
             environment: Environment::new(), budget: CostBudget::for_function(false), loop_depth: 0, block_depth: 0,
             statements_left: 0, in_main: false, returns: ValueType::I32, genericity: Genericity::Concrete,
-            joining_set: -1, returning_reference: false, making_arm_value: false,
+            joining_set: -1, returning_reference: false, making_arm_value: false, nested_reads: 0, owned_argument_live: false,
         };
         if (options.features.has(Feature::Enums)) { generator.declare_enumerations(); }
         if (options.features.has(Feature::Structs)) { generator.declare_structures(); }
@@ -89,26 +96,26 @@ public type struct Generator {
     /// or enum value is sometimes a `match` expression, whose arms read a
     /// name, so it may stand as an operand, a receiver, an arm or a subject.
     internal expression(mut &this, wanted: ValueType, depth: i64, reads_name: boolean) -> i64 {
-        if (this.matches_enumerations() && wanted.is_matchable() && depth > 0 && this.random.chance(8)) {
+        if (this.matches_enumerations() && wanted.is_matchable() && depth > 0 && this.chance(WeightSite::Expression, 0, 8)) {
             return this.match_expression(wanted, depth - 1);
         }
         if (this.options.features.has(Feature::Closures) && depth > 0) {
             const calls: Array<i64> = this.closure_calls(wanted);
-            if (calls.length() > 0 && this.random.chance(15)) {
+            if (calls.length() > 0 && this.chance(WeightSite::Expression, 1, 15)) {
                 return this.closure_call(calls.get(this.random.below(calls.length())).unwrap(), depth - 1);
             }
         }
         if (depth > 0) {
             const invocables: Array<i64> = this.invocable_values(wanted);
-            if (invocables.length() > 0 && this.random.chance(15)) {
+            if (invocables.length() > 0 && this.chance(WeightSite::Expression, 2, 15)) {
                 return this.invocation(invocables.get(this.random.below(invocables.length())).unwrap(), depth - 1);
             }
             const bound: Array<i64> = this.bound_calls(wanted);
-            if (bound.length() > 0 && this.random.chance(25)) {
+            if (bound.length() > 0 && this.chance(WeightSite::Expression, 3, 25)) {
                 return this.bound_call(bound.get(this.random.below(bound.length())).unwrap(), depth - 1);
             }
             const objects: Array<i64> = this.object_calls(wanted);
-            if (objects.length() > 0 && this.random.chance(25)) { return this.object_call(&objects, depth - 1); }
+            if (objects.length() > 0 && this.chance(WeightSite::Expression, 4, 25)) { return this.object_call(&objects, depth - 1); }
         }
         match (wanted) {
             ValueType::Function(_) => { return this.function_value(wanted, false); }
@@ -133,10 +140,10 @@ public type struct Generator {
     /// an initializer, an assignment, an argument, a return value or a
     /// struct literal's field.  It may be a narrower value, widened.
     internal typed_place(mut &this, wanted: ValueType, depth: i64) -> i64 {
-        if (this.matches_enumerations() && wanted.is_matchable() && depth > 0 && this.random.chance(12)) {
+        if (this.matches_enumerations() && wanted.is_matchable() && depth > 0 && this.chance(WeightSite::Expression, 5, 12)) {
             return this.match_expression(wanted, depth - 1);
         }
-        if (this.options.features.has(Feature::Widening) && wanted.is_integer() && this.random.chance(15)) {
+        if (this.options.features.has(Feature::Widening) && wanted.is_integer() && this.chance(WeightSite::Expression, 6, 15)) {
             const narrower: Array<ValueType> = TypeChoice::narrower(wanted);
             if (narrower.length() > 0) {
                 const source: ValueType = narrower.get(this.random.below(narrower.length())).unwrap();
@@ -169,12 +176,25 @@ public type struct Generator {
         return this.node(ExpressionKind::IntegerLiteral(value, false), value_type);
     }
 
+    /// An index into `weights`, the forms of the choice at `site`, chosen
+    /// in proportion to the weights the program gives them.
+    internal pick(mut &this, site: WeightSite, weights: &Array<i64>) -> i64 {
+        const weighed: Array<i64> = this.options.weighed(site, weights);
+        return this.random.pick(&weighed);
+    }
+
+    /// True `percent` times in a hundred for form `form` at `site`, as the
+    /// program weighs it.
+    internal chance(mut &this, site: WeightSite, form: i64, percent: i64) -> boolean {
+        return this.random.chance(this.options.chance_of(site, form, percent));
+    }
+
     /// An expression depth for a statement: 1 to 4.
     internal depth(mut &this) -> i64 { return 1 + this.random.below(4); }
 
     /// A type for a value: a scalar, or sometimes a declared struct or an
     /// instance, never an own instance.
     internal any_type(mut &this) -> ValueType {
-        return TypeChoice::any(&this.random, this.options.features, this.program.value_structure_count(), this.program.enumerations.length());
+        return TypeChoice::any(&this.random, &this.options, this.program.value_structure_count(), this.program.enumerations.length());
     }
 }

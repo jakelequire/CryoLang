@@ -390,6 +390,17 @@ for any package: `[link]`, `[dependencies]`, target type), and `test.json` is
 | `"ignore"` | `true` skips the project (reported as ignored) |
 | `"expect"` | per-outcome assertions (below) |
 | `"steps"` | commands of the compiler, and files the runner writes, before the outcome's own command (below) |
+| `"time_limit"` | the seconds each command the project runs (a step, the outcome's own command) may take; default 1200 |
+
+A command past its project's time limit is stopped with every process it
+started, and the project fails, whatever it expects:
+
+```
+test (project) p ... FAILED (stopped after 30 s, its time limit)
+```
+
+A build or a program that never ends would otherwise hold the whole run
+open with no verdict.
 
 A key written with a value of the wrong shape - `stdout_contains` as a list,
 `output_contains` as one string, `exit_code` as text, an `outcome` that
