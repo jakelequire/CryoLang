@@ -38,6 +38,7 @@ import std::test::runner::{ NO_TEST_MATCHES_EXIT_CODE };
 import cli;
 import std::ffi::libc;
 import compiler::codegen::llvm_types;
+import compiler::codegen::passes::{ CodegenPasses };
 import compiler::compilation_context;
 import compiler::instance;
 import compiler::project_config;
@@ -460,14 +461,16 @@ function host_os_name() -> string {
 // The platform shell's spelling of "run `cmd` with `dir` as its working
 // directory".  A suite job sets its directory inside its own shell because
 // the process working directory is one value shared by every thread here.
+// The directory is quoted by the shell's own rules, so no character of its
+// name is read as shell syntax.
 ![target(windows)]
 function shell_in_dir(dir: Str, cmd: Str) -> String {
-    return f"cd /d \"{dir}\" && {cmd}";
+    return f"cd /d {CodegenPasses::link_quote(dir)} && {cmd}";
 }
 
 ![target(unix)]
 function shell_in_dir(dir: Str, cmd: Str) -> String {
-    return f"cd \"{dir}\" && {cmd}";
+    return f"cd {CodegenPasses::link_quote(dir)} && {cmd}";
 }
 
 // The platform shell's spelling of "set `NAME=value` for the commands after
@@ -3234,7 +3237,7 @@ type struct Executor {
         // this order, whatever order the children finish in.  A missing or
         // empty `projects_dir`, or patterns no project matches, print no
         // section at all.
-        //   verdict_of[i]: 0 run job_of[i], 1 malformed test.json, 2 ignored,
+        //   verdict_of[i]: 0 run job_of[i], 1 missing or malformed test.json, 2 ignored,
         //                  3 unknown requirement, 4 unmet requirement,
         //                  5 project directory missing, 6 an earlier run's
         //                  `expect.file` that could not be removed, 7 a
@@ -3261,19 +3264,22 @@ type struct Executor {
             const name: str::Str = entry.name();
             if (!Executor::selected(name, patterns)) { continue; }
             const proj_dir: path::PathBuf = projects_dir.join(name);
+            if (!entry.is_directory()) { continue; }
             const marker: path::PathBuf = proj_dir.as_path().join("test.json");
-            if (!marker.as_path().exists()) { continue; }
-
-            const content: String = Executor::read_file_or_empty(marker.as_path());
             mut spec: ProjSpec = ProjSpec::empty();
             mut verdict: i32 = 0;
             mut reason: String = String::new();
-            match (Executor::parse_test_json(content.as_str())) {
-                Result::Ok(s)     => { spec = s; }
-                Result::Err(why)  => { verdict = 1; reason = why; }
+            if (!marker.as_path().exists()) {
+                verdict = 1;
+                reason = String::from_str(Str::new("no test.json says how the project is checked"));
+            } else {
+                match (Executor::parse_test_json(Executor::read_file_or_empty(marker.as_path()).as_str())) {
+                    Result::Ok(s)     => { spec = s; }
+                    Result::Err(why)  => { verdict = 1; reason = f"malformed test.json: {why}"; }
+                }
             }
             if (verdict == 1) {
-                // Malformed: reported with its reason, nothing run.
+                // Missing or malformed: reported with its reason, nothing run.
             } else if (spec.ignore) {
                 verdict = 2;
             } else {
@@ -3427,8 +3433,7 @@ type struct Executor {
                 const verdict: i32 = verdict_of[i];
                 const reason: str::Str = reason_of[i].as_str();
                 if (verdict == 1) {
-                    const malformed: String = f"malformed test.json: {reason}";
-                    Executor::proj_report(is_pretty, is_compact, color_on, false, malformed.as_str());
+                    Executor::proj_report(is_pretty, is_compact, color_on, false, reason);
                     failures += 1; ran += 1; continue;
                 }
                 if (verdict == 2) {
