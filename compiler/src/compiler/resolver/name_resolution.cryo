@@ -1238,14 +1238,15 @@ type struct NameResolver {
     /// names, less the name a type alias is DEFINING.  That name cannot be
     /// the fix for a name inside its own definition - accepting it yields
     /// `type Foo = Foo;`, and the suggestion is machine-applicable - so it is
-    /// dropped and a genuine second-best name is still offered.
-    type_name_candidates(&this) -> [string] {
-        mut cands: [string] = [];
-        const visible: [string] = this.visible_type_names();
+    /// dropped and a genuine second-best name is still offered.  Each name
+    /// comes with what its declaration is called (`type_noun`).
+    type_name_candidates(&this) -> [Pair<string, string>] {
+        mut cands: [Pair<string, string>] = [];
+        const visible: [Pair<string, string>] = this.visible_type_names();
         if (!this.defining_type.is_valid()) { return visible; }
         const defining: string = this.resolver.intern_table.resolve(this.defining_type);
         for (mut i: i64 = 0; i < visible.length(); i++) {
-            if (visible[i].eq(defining)) { continue; }
+            if (visible[i].first.eq(defining)) { continue; }
             cands.push(visible[i]);
         }
         return cands;
@@ -1253,22 +1254,27 @@ type struct NameResolver {
 
     /// The type names the writer can see by a bare spelling: the primitives,
     /// every type the rib chain binds - declared, or imported and followed
-    /// to a type - and the prelude's.  The did-you-mean pool for a type
-    /// name nothing binds; a name outside it is not a typo of anything the
-    /// writer could have written bare.
-    visible_type_names(&this) -> [string] {
-        mut out: [string] = [
+    /// to a type - and the prelude's, each with what its declaration is
+    /// called.  The did-you-mean pool for a type name nothing binds; a name
+    /// outside it is not a typo of anything the writer could have written
+    /// bare.
+    visible_type_names(&this) -> [Pair<string, string>] {
+        const primitives: [string] = [
             "boolean", "char", "string", "void", "va_list",
             "i8", "i16", "i32", "i64", "i128",
             "u8", "u16", "u32", "u64", "u128",
             "isize", "usize",
             "f32", "f64",
         ];
+        mut out: [Pair<string, string>] = [];
+        for (mut i: i64 = 0; i < primitives.length(); i++) {
+            out.push(Pair::new(primitives[i], "type"));
+        }
         const seen: [SymbolID] = this.resolver.visible_bindings(this.resolver.current_scope);
         for (mut i: i64 = 0; i < seen.length(); i++) {
             const s: Symbol = this.resolver.get_symbol(seen[i]);
             if (this.symbol_names_type(&s)) {
-                out.push(this.resolver.intern_table.resolve(s.name));
+                out.push(Pair::new(this.resolver.intern_table.resolve(s.name), this.type_noun(&s)));
             }
         }
         for (mut p: i64 = 0; p < this.resolver.prelude_modules.length(); p++) {
@@ -1276,11 +1282,24 @@ type struct NameResolver {
             for (mut i: i64 = 0; i < ex.length(); i++) {
                 const s: Symbol = this.resolver.get_symbol(ex[i]);
                 if (s.kind == SymbolKind::Type || s.kind == SymbolKind::TypeAlias) {
-                    out.push(this.resolver.intern_table.resolve(s.name));
+                    out.push(Pair::new(this.resolver.intern_table.resolve(s.name), this.type_noun(&s)));
                 }
             }
         }
         return out;
+    }
+
+    /// What the declaration a type-namespace symbol `s` names is called in
+    /// a report: "trait" for a trait, "type" for any other.  An import is
+    /// followed to the declaration it binds.
+    type_noun(&this, s: &Symbol) -> string {
+        mut def: DefId = s.def;
+        if (s.kind != SymbolKind::Type && s.kind != SymbolKind::TypeAlias) {
+            const target: SymbolID = this.resolver.import_target(s, Namespace::Type);
+            if (target.is_valid()) { def = this.resolver.get_symbol(target).def; }
+        }
+        if (def.is_valid() && this.ctx.generic_registry.get_trait_decl(def) != null) { return "trait"; }
+        return "type";
     }
 
     /// Byte order over two equal-length paths, so the tie-break between two
@@ -1489,9 +1508,16 @@ type struct NameResolver {
         mut d: Diagnostic = Diagnostic::error(this.not_found_code(),
             fmt::format("cannot find %s `%s` in this scope", this.noun(), written));
         d = d.at_with_label(span, "not found in this scope");
-        // The pool holds traits and types alike, and a trait written where a
-        // type stands (or a type where a trait does) is refused, so no edit.
-        d = d.did_you_mean(written, this.type_name_candidates(), this.noun(), span, false);
+        // The pool holds traits and types alike, each named for what it is,
+        // and a trait written where a type stands (or a type where a trait
+        // does) is refused, so no edit.
+        const candidates: [Pair<string, string>] = this.type_name_candidates();
+        mut names: [Str] = [];
+        for (mut i: i64 = 0; i < candidates.length(); i++) { names.push(candidates[i].first); }
+        match (find_best_candidate(written, &names)) {
+            Option::Some(best) => { d = d.similar_name(candidates[best].first, candidates[best].second, span, false); }
+            Option::None       => { }
+        }
         this.ctx.emit_diagnostic(d);
         return true;
     }

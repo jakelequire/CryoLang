@@ -17,6 +17,7 @@ import compiler::lex::{ Token, TokenType };
 import compiler::lex::lexer::{ Lexer };
 import compiler::project_config::{ ProjectConfig, VendorPin };
 import compiler::vendor::registry::{ VendorRegistry };
+import compiler::vendor::auto_vendor::{ AutoVendor };
 import compiler::deps::lockfile::{ LockedVendor };
 import compiler::utils::log::{ Log, LogArea, LogLevel };
 import compiler::utils::time_trace::{ TimeTrace };
@@ -231,8 +232,9 @@ public:
     options: mut BuildOptions*;
 
     /// Vendor library resolution.  `import vendor::Name` consults this
-    /// registry (loaded once via `set_vendor_context`) and resolves to the
-    /// generated bindings cached for `vendor_triple`.  `used_vendor_keys`
+    /// registry (loaded via `set_vendor_context`, reloaded when an import
+    /// refreshes a library) and resolves to the generated bindings cached
+    /// for `vendor_triple`.  `used_vendor_keys`
     /// records which vendor libs an import-walk actually touched, so their
     /// native link metadata can be merged into the project link command
     /// afterwards (`merge_vendor_links`).  Empty/disabled in builds that
@@ -247,11 +249,11 @@ public:
     vendor_pins:      [VendorPin];
     /// Project build-folder umbrella for vendored libraries
     /// (`<profile_dir>/vendor`, from `ProjectConfig::vendor_dir`).  When
-    /// non-empty, a resolved `vendor::Name` import is copied out of the global
-    /// cache into `<vendor_build_root>/<Name>/<Name>.cryo` and THAT path is
-    /// compiled, so the bindings (and their `deps/*.o`, `ir/*.ll`) are visible
-    /// in the project's build tree.  Empty with no project configuration,
-    /// where resolution answers the cache path.
+    /// non-empty, a run that generates code copies a resolved `vendor::Name`
+    /// import out of the global cache into `<vendor_build_root>/<Name>/<Name>.cryo`
+    /// and compiles THAT path, so the bindings (and their `deps/*.o`,
+    /// `ir/*.ll`) are visible in the project's build tree.  Empty with no
+    /// project configuration, where resolution answers the cache path.
     vendor_build_root: PathBuf;
     /// The roots that tell which package a file is in.  A module path
     /// written in a file names only a file of a package the writer's may
@@ -308,9 +310,9 @@ public:
     /// Enable `vendor::` import resolution.  Loads the global vendor registry
     /// into this loader and records the effective target triple used to pick a
     /// library's cached bindings, plus any cryoconfig `[vendor.<Name>]` pins
-    /// that override that triple per library.  Called once, before
-    /// `discover_project`, on the project-build path - after the AutoVendor
-    /// hook has generated any pinned bindings, so the load sees them.
+    /// that override that triple per library; a pin naming no registered
+    /// library is warned about and ignored.  Called once, before
+    /// `discover_project`.
     set_vendor_context(mut &this, triple: string, pins: &[VendorPin],
                        build_root: PathBuf) -> void {
         this.vendor_triple     = triple;
@@ -318,6 +320,9 @@ public:
         this.vendor_build_root = build_root;
         this.vendor_pins       = [];
         for (mut i: i64 = 0; i < pins.length(); i++) {
+            if (this.vendor_registry.find_index(Str::new(pins[i].name)) < 0) {
+                fmt::eprint(f"warning: [vendor.{pins[i].name}] pins a library that is not registered;\n         register it with `cryo vendor <path>` (the pin is ignored).\n");
+            }
             this.vendor_pins.push(pins[i]);
         }
     }
@@ -797,11 +802,18 @@ public:
         // standard E0500 "cannot find module" diagnostic still fires.
         if (ModuleLoader::is_vendor_path(import_path)) {
             const lib: string = import_path + 8;   // strip "vendor::"
-            const idx: i64 = this.vendor_registry.find_index(lib);
-            if (idx < 0) { return ""; }
+            const registered: i64 = this.vendor_registry.find_index(lib);
+            if (registered < 0) { return ""; }
             // A `[vendor.<lib>]` pin overrides the build triple for this lib.
             const triple: Str =
                 VendorRegistry::normalize_triple(this.triple_for_lib(lib));
+            // The first import of a library in this build brings its bindings
+            // up to date.
+            if (!this.imported_vendor_library(this.vendor_registry.entries[registered].key.as_str())) {
+                AutoVendor::refresh(&this.vendor_registry, Str::new(lib), triple);
+            }
+            const idx: i64 = this.vendor_registry.find_index(lib);
+            if (idx < 0) { return ""; }
             const cached: Str = this.vendor_registry.entries[idx].cache_file_for(triple);
             if (cached.length() > 0 && Path::from(cached).exists()) {
                 // Surface the binding in the project build tree: copy the
@@ -812,8 +824,13 @@ public:
                 // resolved copy for this build.  Copy every resolve so a cache
                 // regeneration this build is reflected; falls back to the
                 // cache path if there's no build folder or the copy fails.
+                // A run that generates no code (`cryo check`, the language
+                // server) writes no build output and reads the cache file:
+                // the editor watches the copy, and a copy written by every
+                // analysis would owe the next one.
                 mut chosen: PathBuf = PathBuf::from(cached);
-                if (!this.vendor_build_root.is_empty()) {
+                if (!this.vendor_build_root.is_empty()
+                        && this.options != null && this.options.mode.codegen_enabled()) {
                     const name: Str = this.vendor_registry.entries[idx].name.as_str();
                     const dest: PathBuf = this.vendor_build_root.join(name)
                         .join(f"{name}.cryo".as_str());
@@ -906,10 +923,17 @@ public:
         this.vendor_modules.insert(ModuleGraph::module_key(resolved),
             f"vendor::{this.vendor_registry.entries[idx].name}");
         const key: Str = this.vendor_registry.entries[idx].key.as_str();
-        for (mut i: i64 = 0; i < this.used_vendor_keys.length(); i++) {
-            if (this.used_vendor_keys[i].as_str() == key) { return; }
-        }
+        if (this.imported_vendor_library(key)) { return; }
         this.used_vendor_keys.push(String::from_str(key));
+    }
+
+    /// Whether an import of this build already reached the vendor library
+    /// whose registry key is `key`.
+    imported_vendor_library(&this, key: Str) -> boolean {
+        for (mut i: i64 = 0; i < this.used_vendor_keys.length(); i++) {
+            if (this.used_vendor_keys[i].as_str() == key) { return true; }
+        }
+        return false;
     }
 
     /// Merge every used vendor library's link metadata into `cfg`'s link
@@ -1501,6 +1525,23 @@ public:
                         Option::None     => { }
                     }
                 }
+            } else {
+                // A `module` line declares a file of its own package, and
+                // one naming no such file declares nothing.
+                const written: string = intern.resolve(sub_sym);
+                const leaf_path: string = Str::new(written).replace("::", "/").into_raw();
+                mut diag: Diagnostic = Diagnostic::error(
+                    ErrorCode::E0500_MODULE_NOT_FOUND,
+                    fmt::format("cannot find module `%s`", written));
+                if (s < scan.submodule_spans.length()) {
+                    const raw: SourceSpan = scan.submodule_spans[s];
+                    diag = diag.at_with_label(
+                        SourceSpan::new(file_path, raw.start_line, raw.start_col, raw.end_line, raw.end_col),
+                        "no file of this package declares this module");
+                }
+                diag = diag.help(f"a `module` line declares a file of its own package: write `{leaf_path}.cryo` or `{leaf_path}/_module.cryo` beside this file, or remove the line");
+                sink.emit(diag);
+                success = false;
             }
         }
 

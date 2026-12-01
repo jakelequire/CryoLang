@@ -66,6 +66,10 @@ public type struct Attempt {
     /// Why it stopped short of printing its line, as a corpus check reports
     /// it; empty when it printed it.
     public reason: String;
+    /// Why its build directory could not be removed once it was built:
+    /// a cleanup problem reported beside the program's result, never as
+    /// it.
+    public leftover: Option<String>;
 }
 
 /// A run of the programs of a work directory under some configurations.
@@ -165,7 +169,7 @@ public type struct SmithRun {
         mut runs: Scheduler = Scheduler::new();
         runs.set_slots(this.jobs);
         runs.fit_free_commit(this.job_megabytes());
-        mut problems: Array<Option<String>> = Array::<Option<String>>::new();
+        mut leftovers: Array<Option<String>> = Array::<Option<String>>::new();
         mut ran_at: Array<i64> = Array::<i64>::new();
         mut at: i64 = 0;
         offset = 0;
@@ -174,17 +178,16 @@ public type struct SmithRun {
             for (configuration in this.configurations.iterate_references()) {
                 const index: i64 = built_at[at];
                 if (index == SmithRun::UNFORMATTED) {
-                    problems.push(Option::None);
+                    leftovers.push(Option::None);
                     ran_at.push(-1);
                 } else if (index == SmithRun::INTERPRETED) {
-                    problems.push(Option::None);
+                    leftovers.push(Option::None);
                     ran_at.push(runs.add(this.interpret(seed, configuration, logs), Cost::Compile));
                 } else if (built[index].outcome.succeeded()) {
-                    const problem: Option<String> = this.clear(seed, configuration);
-                    if (problem.is_none()) { ran_at.push(runs.add(this.execute(seed, configuration, logs), Cost::Light)); } else { ran_at.push(-1); }
-                    problems.push(problem);
+                    leftovers.push(this.clear(seed, configuration));
+                    ran_at.push(runs.add(this.execute(seed, configuration, logs), Cost::Light));
                 } else {
-                    problems.push(Option::None);
+                    leftovers.push(Option::None);
                     ran_at.push(-1);
                 }
                 at++;
@@ -205,14 +208,9 @@ public type struct SmithRun {
                 } else if (index == SmithRun::INTERPRETED) {
                     attempts.push(this.interpretation(seed, configuration, &ran[ran_at[at]], logs));
                 } else if (ran_at[at] >= 0) {
-                    attempts.push(this.program_run(seed, configuration, &ran[ran_at[at]]));
+                    attempts.push(this.program_run(seed, configuration, &ran[ran_at[at]], leftovers[at].clone()));
                 } else {
-                    match (&problems[at]) {
-                        Option::Some(problem) => {
-                            attempts.push(Attempt { observation: Observation::CompileCrash(problem.clone()), stage: Stage::Build, reason: problem.clone() });
-                        }
-                        Option::None => { attempts.push(this.failed_build(seed, configuration, &built[index], logs)); }
-                    }
+                    attempts.push(this.failed_build(seed, configuration, &built[index], logs));
                 }
                 at++;
             }
@@ -306,7 +304,7 @@ public type struct SmithRun {
                     Result::Ok(_) => { first_at.push(first.add(this.format(seed, configuration, false, logs), Cost::Light)); }
                     Result::Err(problem) => {
                         first_at.push(-1);
-                        failed[failed.length() - 1] = Option::Some(Attempt { observation: Observation::CompileCrash(problem.clone()), stage: Stage::Build, reason: problem });
+                        failed[failed.length() - 1] = Option::Some(Attempt { observation: Observation::CompileCrash(problem.clone()), stage: Stage::Build, reason: problem, leftover: Option::None });
                     }
                 }
             }
@@ -416,6 +414,7 @@ public type struct SmithRun {
                     observation: Observation::Unformatted(String::from_str(Str::new("laid out other than CryoSmith wrote it"))),
                     stage:       Stage::Build,
                     reason:      f"cryo fmt laid the program out other than CryoSmith wrote it: {difference.as_str()}",
+                    leftover:    Option::None,
                 })
             }
         };
@@ -428,6 +427,7 @@ public type struct SmithRun {
             observation: Observation::Unformatted(String::from_str(how)),
             stage:       Stage::Build,
             reason:      f"{how}; see {done.log.as_str()}",
+            leftover:    Option::None,
         };
     }
 
@@ -580,7 +580,7 @@ public type struct SmithRun {
     /// What a refused removal of `directory` met: the first entry, depth
     /// first, whose own removal is refused, and how long the rest then
     /// took to go, tried again every `REMOVAL_RETRY_MILLISECONDS` up to
-    /// `REMOVAL_RETRIES` times.  The removal stays a failure whatever this
+    /// `REMOVAL_RETRIES` times.  The removal stays refused whatever this
     /// finds: it is the evidence of who holds the directory, not a cure.
     private static refusal(directory: Path) -> String {
         const refused: String = SmithRun::first_refused(directory);
@@ -633,20 +633,22 @@ public type struct SmithRun {
             observation: Observation::of_build(&configuration.outcome_of(&done.outcome), both.as_str()).unwrap(),
             stage:       Stage::Build,
             reason:      f"--opt-level={level} build failed ({done.outcome.describe().as_str()}): {quoted.as_str()}",
+            leftover:    Option::None,
         };
     }
 
-    /// The attempt of the run `done` of `seed`'s build.
-    private program_run(&this, seed: u64, configuration: &Configuration, done: &Completion) -> Attempt {
+    /// The attempt of the run `done` of `seed`'s build, whose build
+    /// directory was left as `leftover` says.
+    private program_run(&this, seed: u64, configuration: &Configuration, done: &Completion, leftover: Option<String>) -> Attempt {
         const program: PathBuf = this.layout.executable(seed, configuration.key.as_str());
         const output: String = done.output();
         const observation: Observation = Observation::of_run(&configuration.outcome_of(&done.outcome), output.as_str());
         if (!done.outcome.succeeded()) {
-            return Attempt { observation: observation, stage: Stage::Run, reason: f"{program.as_path().as_str()} ended with {done.outcome.describe().as_str()}" };
+            return Attempt { observation: observation, stage: Stage::Run, reason: f"{program.as_path().as_str()} ended with {done.outcome.describe().as_str()}", leftover: leftover };
         }
         return match (CorpusJudge::hash_line(program.as_path().as_str(), output.as_str())) {
-            Result::Ok(_)       => { Attempt { observation: observation, stage: Stage::Printed, reason: String::new() } }
-            Result::Err(reason) => { Attempt { observation: observation, stage: Stage::Output, reason: reason } }
+            Result::Ok(_)       => { Attempt { observation: observation, stage: Stage::Printed, reason: String::new(), leftover: leftover } }
+            Result::Err(reason) => { Attempt { observation: observation, stage: Stage::Output, reason: reason, leftover: leftover } }
         };
     }
 
@@ -656,14 +658,14 @@ public type struct SmithRun {
         const output: String = done.output();
         const observation: Observation = Observation::of_interpretation(&done.outcome, errors.as_str(), output.as_str());
         return match (&observation) {
-            Observation::Printed(_) => { Attempt { observation: observation, stage: Stage::Printed, reason: String::new() } }
+            Observation::Printed(_) => { Attempt { observation: observation, stage: Stage::Printed, reason: String::new(), leftover: Option::None } }
             Observation::NotCovered(construct) => {
                 const reason: String = f"the interpreter does not cover {construct.as_str()}";
-                Attempt { observation: observation, stage: Stage::Output, reason: reason }
+                Attempt { observation: observation, stage: Stage::Output, reason: reason, leftover: Option::None }
             }
             _ => {
                 const reason: String = f"the interpreter ended with {done.outcome.describe().as_str()}:{CorpusJudge::first_lines(errors.as_str(), output.as_str()).as_str()}";
-                Attempt { observation: observation, stage: Stage::Run, reason: reason }
+                Attempt { observation: observation, stage: Stage::Run, reason: reason, leftover: Option::None }
             }
         };
     }
