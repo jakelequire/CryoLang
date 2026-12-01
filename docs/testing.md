@@ -740,8 +740,8 @@ home of its own in `.verify/baseline/`, so each object an edit of the stdlib
 moves shows, in the archives and in the programs, and is declared as above.
 Such a change declares those moves once, for that run.  The default run
 cannot show them, its two sides building one stdlib, so while the tree's
-stdlib differs from REV's it leaves the declared modules', projects' and
-examples' objects out without requiring them to have moved (`declared moved
+stdlib differs from REV's it leaves the declared unit-test files', modules',
+projects' and examples' objects out without requiring them to have moved (`declared moved
 ... left out, not judged`); a run against REV's own stdlib judges every
 declaration.  A stdlib change therefore passes both runs with
 `--require-identical`, and an undeclared move fails either.  The programs

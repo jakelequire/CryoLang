@@ -114,10 +114,19 @@ public type struct BaselineRecord {
     /// built against, spelled `stdlib`, names the file `stdlib/<path>`, so
     /// a record reads the same wherever that stdlib lies.  Each row goes to
     /// the record of the program that owns its object.
+    ///
+    /// A failure the host may have caused is no record: a program whose
+    /// verdict is `FAILED` and whose output shows the host out of memory
+    /// (`BaselineRecord::host_exhausted`), and the unit suite when a test
+    /// of it failed that way.  A record is replayed by every later run
+    /// against the same compiler, so such a verdict would be reported as
+    /// the program's until removed by hand; with none, the program runs
+    /// again.
     public static of_census(lines: &Array<String>, names: &Array<String>, rows: &Array<String>,
                             unit_pinned: &Array<String>, stdlib: Str) -> Array<BaselineRecord> {
         mut reading: CensusReading = CensusReading::of(lines);
         reading.name_stdlib_files(stdlib);
+        const exhausted: Array<String> = BaselineRecord::exhausted_programs(lines, reading.first_summary);
         mut verdicts: HashMap<String, String> = HashMap::<String, String>::new();
         for (line in lines.iterate_references()) {
             match (BaselineRecord::verdict_line(line.as_str(), Str::new("project"))) {
@@ -154,6 +163,7 @@ public type struct BaselineRecord {
                     }
                 }
                 const failed_sorted: Array<String> = Text::sorted_distinct(failed);
+                if (!failed_sorted.is_empty() && exhausted.contains(name)) { continue; }
                 mut record: BaselineRecord = BaselineRecord::new(unit_suite.as_str(),
                     if (failed_sorted.is_empty()) { Str::new("ok") } else { Str::new("FAILED") });
                 record.unit_failed = failed_sorted;
@@ -171,6 +181,7 @@ public type struct BaselineRecord {
                 Option::Some(verdict) => { BaselineRecord::new(name.as_str(), verdict.as_str()) }
                 Option::None          => { continue; }
             };
+            if (record.verdict.as_str() == Str::new("FAILED") && exhausted.contains(name)) { continue; }
             if (reading.project_warnings_listed && !name.as_str().starts_with("negative/")) {
                 record.warnings_listed = true;
                 mut warnings: Array<String> = Array::<String>::new();
@@ -211,6 +222,42 @@ public type struct BaselineRecord {
             return Option::Some(f"rows {rows.length()}, derived {other_rows.length()}");
         }
         return Option::None;
+    }
+
+    /// The programs of a census's output `lines` whose output shows the
+    /// host out of memory (`BaselineRecord::host_exhausted`): a project or
+    /// compile-fail file by the output below its verdict line, up to the
+    /// next one; the unit suite, `unit suite`, by the lines before the
+    /// first summary (`first_summary`).
+    public static exhausted_programs(lines: &Array<String>, first_summary: i64) -> Array<String> {
+        mut found: Array<String> = Array::<String>::new();
+        mut current: String = String::new();
+        for (mut i: i64 = 0; i < lines.length(); i++) {
+            const line: Str = lines[i].as_str();
+            match (BaselineRecord::verdict_line(line, Str::new("project"))) {
+                Option::Some(seen) => { current = String::from_str(seen.first); }
+                Option::None       => { }
+            }
+            match (BaselineRecord::verdict_line(line, Str::new("negative"))) {
+                Option::Some(seen) => { current = f"negative/{seen.first}"; }
+                Option::None       => { }
+            }
+            if (!BaselineRecord::host_exhausted(line)) { continue; }
+            if (i < first_summary) { found.push(String::from_str(Str::new("unit suite"))); }
+            if (!current.is_empty()) { found.push(current.clone()); }
+        }
+        return Text::sorted_distinct(found);
+    }
+
+    /// Whether a line of a program's output shows the host out of memory:
+    /// the standard library's panic when an allocation fails
+    /// (`<operation>: allocation failed`), or a process ended by an access
+    /// violation (Windows' `STATUS_ACCESS_VIOLATION`, `exit -1073741819`),
+    /// which is how a process ends that uses an allocation the host refused
+    /// without checking it.  A program that crashes so on its own is only
+    /// run again, never misjudged.
+    public static host_exhausted(line: Str) -> boolean {
+        return line.contains(Str::new(": allocation failed")) || line.contains(Str::new("exit -1073741819"));
     }
 
     /// A census verdict line of `suite` (`project` or `negative`),
