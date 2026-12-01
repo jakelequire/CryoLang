@@ -1659,6 +1659,25 @@ type struct CallResolver {
             return mret;
         }
         if (ExpressionNode::scope_resolution_of(callee_node) != null) {
+            // A trait's path whose receiver is a trait object, `Debug::fmt(obj,
+            // f)`, is the method form of the call with the trait it names
+            // stamped on it: an object has no implementation written for it,
+            // and its method is the one that trait's place in the object's
+            // table holds (`resolve_object_call`).
+            const trait_path: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(callee_node);
+            if (trait_path.impl_trait == null && call.arguments.length() > 0 && call.arguments[0] != null
+                    && this.arena.object_behind_receiver(call.arguments[0].resolved_type) != null) {
+                const qualifier: TypeRef = this.types.scope_qualifier_type(trait_path);
+                const qualifier_t: Type* = this.arena.lookup(qualifier);
+                if (qualifier_t != null && qualifier_t.kind == TypeKind::Trait) {
+                    const named_trait: DefId = this.ctx.decl_index.def_of(qualifier, this.ctx.type_arena);
+                    const receiver: mut ExpressionNode* = call.arguments.remove(0);
+                    call.callee = ExpressionNode::member_access_expr(receiver, trait_path.member_name,
+                        trait_path.member_span, call.callee.span);
+                    this.stamp_trait_item(ExpressionNode::member_access_of(call.callee), named_trait);
+                    return this.resolve_call(visitor, call_e, call);
+                }
+            }
             // A call whose owner declares the member is checked against its
             // candidates even when none was selected, which is what reports
             // the arguments that selected none.
@@ -6176,8 +6195,28 @@ type struct CallResolver {
             this.ctx.emit_diagnostic(d);
             return TypeRef::invalid();
         }
-        const declaring: DefId = members[0].trait_def;
-        const slot: i64 = members[0].slot;
+        // The trait the call names - its path's, `Debug::fmt(obj, f)` - is
+        // the one whose method it calls.  A call naming none calls the
+        // nearest declaration of the leaf.
+        mut chosen: i64 = 0;
+        if (member.resolved_trait.is_valid()) {
+            chosen = -1;
+            for (mut k: i64 = 0; k < members.length(); k++) {
+                if (members[k].trait_def.equals(member.resolved_trait)) { chosen = k; }
+            }
+            if (chosen < 0) {
+                const named_leaf: string = this.intern.shown(this.ctx.defs.leaf_of(member.resolved_trait));
+                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
+                    fmt::format("`%s` does not implement `%s`", this.arena.format_display(receiver_t), named_leaf));
+                d = d.at_with_label(at, fmt::format("`%s` is not `%s` or a trait it inherits from",
+                    named_leaf, this.intern.shown(this.ctx.defs.leaf_of(object.trait_def))));
+                d = d.help("an object has the methods of its own trait and of the traits that trait inherits from; name one of those");
+                this.ctx.emit_diagnostic(d);
+                return TypeRef::invalid();
+            }
+        }
+        const declaring: DefId = members[chosen].trait_def;
+        const slot: i64 = members[chosen].slot;
         const method: DeclarationNode* = registry.get_trait_decl(declaring).methods[slot];
         const reason: string = registry.method_object_unavailable(method);
         if (reason.length() > 0) {
