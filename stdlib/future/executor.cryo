@@ -426,6 +426,61 @@ private type struct ExecInner {
             task_decref(t);
         }
     }
+
+    /// Box `fut` + its shared control block, wrap them in an `ErasedTask` with
+    /// the monomorphized vtable, and enqueue it. The vtable's entries are this
+    /// instantiation's thunks (`task_poll_thunk<F,O>` etc.), each taking the
+    /// boxed future or the shared block as an untyped pointer, so the queue
+    /// holds tasks of every future type alike.
+    private spawn<F, O>(mut &this, fut: F) -> JoinHandle<O>
+    where F: Future<O> {
+        const inner: mut ExecInner* = &this;
+        mut alloc: GlobalAllocator = GlobalAllocator::new();
+
+        mut sh: mut TaskShared<O>* = null;
+        match (alloc.allocate(Layout::of::<TaskShared<O>>())) {
+            Result::Ok(raw) => { sh = raw.cast::<TaskShared<O>>().as_pointer(); }
+            Result::Err(_)  => { panic("Executor::spawn: shared allocation failed", intrinsics::location()); }
+        }
+        sh.ctl.outcome = Atomic::<u8>::new(OUTCOME_PENDING);
+        sh.ctl.hs      = Atomic::<u8>::new(HS_LIVE);
+        sh.ctl.cancel  = Atomic::<u8>::new(0);
+        sh.ctl.panic   = PanicInfo { msg: "", file: "", line: 0 };
+        sh.ctl.joiner  = Waker::noop();
+
+        mut fbox: mut F* = null;
+        match (alloc.allocate(Layout::of::<F>())) {
+            Result::Ok(raw) => { fbox = raw.cast::<F>().as_pointer(); }
+            Result::Err(_)  => {
+                alloc.deallocate(NonNull::new(sh as mut u8*), Layout::of::<TaskShared<O>>());
+                panic("Executor::spawn: future allocation failed", intrinsics::location());
+            }
+        }
+        *fbox = fut;
+
+        // Box the task inside an `Arc<ErasedTask>`: the strong count is the
+        // box's lifetime. `Arc::new`'s initial count of 1 IS the scheduling
+        // reference, handed to the ready queue by `into_raw` (which suppresses
+        // the handle's own drop). The `ErasedTask*` it yields is what
+        // `task_incref`/`task_decref` take.
+        mut arc_res: Result<Arc<ErasedTask, GlobalAllocator>, AllocationError> =
+            Arc::try_new(ErasedTask::new(task_poll_thunk::<F, O>, task_drop_thunk::<F>,
+                                   dispose_shared_thunk::<O>, fbox as mut u8*, sh as mut u8*, inner));
+        match (arc_res) {
+            Result::Ok(arc) => {
+                this.enqueue(arc.into_raw());
+            }
+            Result::Err(_)  => {
+                // `try_new` dropped the ErasedTask value; its `Drop` finished it
+                // CANCELLED and dropped the boxed future, so only the shared
+                // block remains.
+                alloc.deallocate(NonNull::new(sh as mut u8*), Layout::of::<TaskShared<O>>());
+                panic("Executor::spawn: task allocation failed", intrinsics::location());
+            }
+        }
+
+        return JoinHandle::<O> { shared: sh, exec: inner };
+    }
 }
 
 
@@ -599,59 +654,6 @@ private function dispose_shared_thunk<O>(shared_raw: mut u8*, drop_result: u8) -
     }
     mut alloc: GlobalAllocator = GlobalAllocator::new();
     alloc.deallocate(NonNull::new(shared_raw), Layout::of::<TaskShared<O>>());
-}
-
-
-/// Box `fut` + its shared control block, wrap them in an `ErasedTask` with the
-/// monomorphized vtable, and enqueue it. The vtable's entries are this
-/// instantiation's thunks (`task_poll_thunk<F,O>` etc.), each taking the boxed
-/// future or the shared block as an untyped pointer, so the queue holds tasks
-/// of every future type alike.
-private function spawn_on<F, O>(inner: mut ExecInner*, fut: F) -> JoinHandle<O>
-where F: Future<O> {
-    mut alloc: GlobalAllocator = GlobalAllocator::new();
-
-    mut sh: mut TaskShared<O>* = null;
-    match (alloc.allocate(Layout::of::<TaskShared<O>>())) {
-        Result::Ok(raw) => { sh = raw.cast::<TaskShared<O>>().as_pointer(); }
-        Result::Err(_)  => { panic("Executor::spawn: shared allocation failed", intrinsics::location()); }
-    }
-    sh.ctl.outcome = Atomic::<u8>::new(OUTCOME_PENDING);
-    sh.ctl.hs      = Atomic::<u8>::new(HS_LIVE);
-    sh.ctl.cancel  = Atomic::<u8>::new(0);
-    sh.ctl.panic   = PanicInfo { msg: "", file: "", line: 0 };
-    sh.ctl.joiner  = Waker::noop();
-
-    mut fbox: mut F* = null;
-    match (alloc.allocate(Layout::of::<F>())) {
-        Result::Ok(raw) => { fbox = raw.cast::<F>().as_pointer(); }
-        Result::Err(_)  => {
-            alloc.deallocate(NonNull::new(sh as mut u8*), Layout::of::<TaskShared<O>>());
-            panic("Executor::spawn: future allocation failed", intrinsics::location());
-        }
-    }
-    *fbox = fut;
-
-    // Box the task inside an `Arc<ErasedTask>`: the strong count is the box's
-    // lifetime. `Arc::new`'s initial count of 1 IS the scheduling reference,
-    // handed to the ready queue by `into_raw` (which suppresses the handle's own
-    // drop). The `ErasedTask*` it yields is what `task_incref`/`task_decref` take.
-    mut arc_res: Result<Arc<ErasedTask, GlobalAllocator>, AllocationError> =
-        Arc::try_new(ErasedTask::new(task_poll_thunk::<F, O>, task_drop_thunk::<F>,
-                               dispose_shared_thunk::<O>, fbox as mut u8*, sh as mut u8*, inner));
-    match (arc_res) {
-        Result::Ok(arc) => {
-            inner.enqueue(arc.into_raw());
-        }
-        Result::Err(_)  => {
-            // `try_new` dropped the ErasedTask value; its `Drop` finished it CANCELLED
-            // and dropped the boxed future, so only the shared block remains.
-            alloc.deallocate(NonNull::new(sh as mut u8*), Layout::of::<TaskShared<O>>());
-            panic("Executor::spawn: task allocation failed", intrinsics::location());
-        }
-    }
-
-    return JoinHandle::<O> { shared: sh, exec: inner };
 }
 
 
@@ -848,7 +850,7 @@ public type struct Task {
         if (inner == null) {
             panic("Task::spawn called outside a task: no executor is polling this thread; spawn from inside an async function an Executor drives, or call Executor.spawn", intrinsics::location());
         }
-        return spawn_on::<F, O>(inner, future);
+        return inner.spawn::<F, O>(future);
     }
 
     /// Run `work` on the executor's blocking pool, a thread no task is polled
@@ -868,7 +870,7 @@ public type struct Task {
             panic("Task::spawn_blocking called outside a task: no executor is polling this thread; spawn from inside an async function an Executor drives", intrinsics::location());
         }
         const offloaded: BlockingCallFuture<F, O> = BlockingCallFuture::<F, O> { work: Option::Some(work), call: null };
-        return spawn_on::<BlockingCallFuture<F, O>, O>(inner, offloaded);
+        return inner.spawn::<BlockingCallFuture<F, O>, O>(offloaded);
     }
 }
 
@@ -885,6 +887,28 @@ private type struct BlockingCall<F, O> {
     private started:  boolean;
     private produced: boolean;
     private taken:    boolean;
+
+    /// Allocate a block holding `work`, its job header prepared with the
+    /// block's vtable and its one reference held by the caller. The vtable's
+    /// entries are this instantiation's `blocking_call_run::<F, O>` and
+    /// `blocking_call_free::<F, O>`, which a pool thread calls through the
+    /// job header without knowing `F` or `O`.
+    private static allocate(work: F) -> mut BlockingCall<F, O>*
+    where F: () -> O {
+        mut alloc: GlobalAllocator = GlobalAllocator::new();
+        mut call: mut BlockingCall<F, O>* = null;
+        match (alloc.allocate(Layout::of::<BlockingCall<F, O>>())) {
+            Result::Ok(raw) => { call = raw.cast::<BlockingCall<F, O>>().as_pointer(); }
+            Result::Err(_)  => { panic("Task::spawn_blocking: allocation failed", intrinsics::location()); }
+        }
+        BlockingJob::initialize(&call.job, blocking_call_run::<F, O>, blocking_call_free::<F, O>);
+        const work_slot: mut F* = &call.work;
+        *work_slot = work;
+        call.started  = false;
+        call.produced = false;
+        call.taken    = false;
+        return call;
+    }
 }
 
 /// `run_fn` for a `BlockingCall`: move the work out of the block, run it,
@@ -923,28 +947,6 @@ private function blocking_call_free<F, O>(raw: mut u8*) -> void {
     alloc.deallocate(NonNull::new(raw), Layout::of::<BlockingCall<F, O>>());
 }
 
-/// Allocate a `BlockingCall` holding `work`, its job header prepared with the
-/// block's vtable and its one reference held by the caller. The vtable's
-/// entries are this instantiation's `blocking_call_run::<F, O>` and
-/// `blocking_call_free::<F, O>`, which a pool thread calls through the job
-/// header without knowing `F` or `O`.
-private function new_blocking_call<F, O>(work: F) -> mut BlockingCall<F, O>*
-where F: () -> O {
-    mut alloc: GlobalAllocator = GlobalAllocator::new();
-    mut call: mut BlockingCall<F, O>* = null;
-    match (alloc.allocate(Layout::of::<BlockingCall<F, O>>())) {
-        Result::Ok(raw) => { call = raw.cast::<BlockingCall<F, O>>().as_pointer(); }
-        Result::Err(_)  => { panic("Task::spawn_blocking: allocation failed", intrinsics::location()); }
-    }
-    BlockingJob::initialize(&call.job, blocking_call_run::<F, O>, blocking_call_free::<F, O>);
-    const work_slot: mut F* = &call.work;
-    *work_slot = work;
-    call.started  = false;
-    call.produced = false;
-    call.taken    = false;
-    return call;
-}
-
 /// The task `Task::spawn_blocking` spawns: its first poll hands the work to
 /// the blocking pool, and it completes with the work's result once a pool
 /// thread has run it. Holding the work until that first poll means a task
@@ -975,7 +977,7 @@ implement<F, O> trait Future<O> for struct BlockingCallFuture<F, O> where F: () 
             if (this.work.is_none()) {
                 panic("Task::spawn_blocking's task polled after it completed", intrinsics::location());
             }
-            const call: mut BlockingCall<F, O>* = new_blocking_call::<F, O>(this.work.take().unwrap());
+            const call: mut BlockingCall<F, O>* = BlockingCall::<F, O>::allocate(this.work.take().unwrap());
             this.call = call;
             // Every worker publishes its executor's pool, and this future runs
             // only on a worker. A pool that is shutting down, or could not
@@ -1070,14 +1072,14 @@ public type struct Executor {
     /// immediately.
     public spawn<F, O>(mut &this, fut: F) -> JoinHandle<O>
     where F: Future<O> {
-        return spawn_on::<F, O>(this.inner, fut);
+        return this.inner.spawn::<F, O>(fut);
     }
 
     /// Spawn `fut` as fire-and-forget: it runs to completion and its result is
     /// discarded. Sugar for `spawn(fut).detach()`.
     public spawn_detached<F, O>(mut &this, fut: F) -> void
     where F: Future<O> {
-        mut h: JoinHandle<O> = spawn_on::<F, O>(this.inner, fut);
+        mut h: JoinHandle<O> = this.inner.spawn::<F, O>(fut);
         h.detach();
     }
 
@@ -1086,7 +1088,7 @@ public type struct Executor {
     /// could not complete; use `spawn(root).join()` for the `Result`.
     public block_on<F, O>(mut &this, root: F) -> O
     where F: Future<O> {
-        mut h: JoinHandle<O> = spawn_on::<F, O>(this.inner, root);
+        mut h: JoinHandle<O> = this.inner.spawn::<F, O>(root);
         match (h.join()) {
             Result::Ok(v)  => { return v; }
             Result::Err(_) => { panic("Executor::block_on: root future did not complete", intrinsics::location()); }
