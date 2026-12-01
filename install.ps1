@@ -69,7 +69,11 @@ function Warn($m) { Write-Host "[warn]  $m" -ForegroundColor Yellow }
 function Die($m)  { Write-Host "[error] $m" -ForegroundColor Red; exit 1 }
 
 # --- target / arch -----------------------------------------------------------
+# The machine's architecture: a 32-bit PowerShell on 64-bit Windows (one a
+# 32-bit `make` starts) reports x86 for itself, and the machine's in
+# PROCESSOR_ARCHITEW6432.
 $arch = $env:PROCESSOR_ARCHITECTURE
+if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
 if ($arch -ne "AMD64") {
     Die "unsupported architecture '$arch'. v1 ships Windows x86_64 only."
 }

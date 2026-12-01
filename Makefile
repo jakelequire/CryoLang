@@ -351,8 +351,9 @@ Pins and release
                          same commit, and the Windows pin has no 32-bit base
                          relocation (`cryogate verify-pin`; builds cryogate).
   make verify-pin-clean  The same, and the pins were built from a clean tree.
-  make release           Alias of release-linux.
-  make release-linux     dist/ tarball with a static, stamped cryo (POSIX).
+  make release           The host's release: release-linux, or on Windows
+                         release-windows.
+  make release-linux     dist/ tarball with a static, stamped cryo (Linux host).
   make release-windows   dist/ zip (cross-built on a POSIX host; Git Bash
                          builds it natively on Windows).
   make install-check ARCHIVE=<file>
@@ -363,8 +364,10 @@ Pins and release
                          archives it does not ship) and after an upgrade, a
                          build with no C toolchain refused with E0705,
                          uninstall (`cryogate install-check`).
-  make install           Symlink bin/cryo and the stdlib into a prefix (POSIX).
-  make uninstall         Remove those symlinks.
+  make install           Symlink bin/cryo and the stdlib into a prefix (POSIX);
+                         on Windows, install.ps1 installs ARCHIVE=<zip>.
+  make uninstall         Remove those symlinks; on Windows, install.ps1
+                         -Uninstall.
   make clean             Remove every build output in the tree: compiler,
                          stdlib, runtime archives, LSP, test helpers, test and
                          example builds, .verify/, .cross-check/,
@@ -394,7 +397,8 @@ Side effects beyond the named output
                   clone and baseline compilers under .verify/ until
                   `make clean`; clears stdlib/.bin/*/prebuilt/ before each
                   population run.
-  install         writes symlinks outside the repository (may need sudo).
+  install         writes symlinks outside the repository (may need sudo); on
+                  Windows, the install under -Prefix and its User PATH entry.
   verify, test-census, selfhost-check, pin, examples-golden, valgrind-check
                   hold the heavy-run lock, cryo-heavy-run.lock in the
                   directory holding the MAIN checkout, the one file for every
@@ -1137,9 +1141,21 @@ endif
 
 # ---- release packaging -------------------------------------------------
 # Build distributable archives under dist/.  `release` does the host
-# platform (linux here); `release-windows` cross-builds the windows zip.
+# platform; on Linux `release-windows` cross-builds the windows zip.
 # Linux ships a static `cryo` (--release-static); see scripts/build-release.sh
-# for the static-link env knobs (musl under Alpine).
+# for the static-link env knobs (musl under Alpine).  The recipe shell on
+# Windows is cmd, so the script is handed to Git's `sh`; the Linux release
+# is built on a Linux host.
+ifeq ($(HOST_OS),windows)
+release: release-windows
+
+release-linux:
+	@echo make release-linux: the Linux release is built on a Linux host, or in WSL; on Windows, `make release` builds the windows zip.
+	@exit 2
+
+release-windows:
+	@sh ./scripts/build-release.sh windows
+else
 release: release-linux
 
 release-linux:
@@ -1147,6 +1163,7 @@ release-linux:
 
 release-windows:
 	@./scripts/build-release.sh windows
+endif
 
 # A release archive of this host's OS put in place by this checkout's
 # installer and used, upgraded and removed in a scratch home (`cryogate
@@ -1166,11 +1183,27 @@ endif
 # `make install` is the DEV install: symlink the committed bin/cryo +
 # stdlib into a prefix.  End users instead run the production downloader:
 #   curl -fsSL https://cryolang.org/install.sh | bash
+# Windows has no symlinked dev install: install.ps1 puts a release zip in
+# place (ARCHIVE, from `make release`) and removes it; ARGS reaches the
+# script (`-Prefix DIR`, `-NoModifyPath`).
+ifeq ($(HOST_OS),windows)
+install:
+ifeq ($(ARCHIVE),)
+	@echo usage: make install ARCHIVE=dist/cryo-^<version^>-windows-x86_64.zip [ARGS="-Prefix DIR -NoModifyPath"]; build the zip with `make release`.
+	@exit 2
+else
+	@powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Archive "$(ARCHIVE)" $(ARGS)
+endif
+
+uninstall:
+	@powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Uninstall $(ARGS)
+else
 install:
 	@./install.sh --dev
 
 uninstall:
 	@./install.sh --dev --uninstall
+endif
 
 # ---- clean ------------------------------------------------------------
 # Every output the targets above write inside the tree, for every triple:
