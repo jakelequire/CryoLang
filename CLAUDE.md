@@ -132,7 +132,8 @@ proved on its own, then committed **locally**:
 - `make check-fast`, and a `-Werror` build of `compiler/` by the compiler
   under test;
 - the objects it moves declared in **its own commit**, each with the
-  reason: `moved:`, `moved-instances:`, `moved-archive:`, `moved-runtime:`.
+  reason: `moved:`, `moved-instances:`, `moved-synthesized:`, `moved-archive:`,
+  `moved-runtime:`.
 
 Then **one** `make verify ARGS="--baseline <last pushed tip>
 --require-identical"` at the end of the session covers every local

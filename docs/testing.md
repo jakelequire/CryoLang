@@ -716,6 +716,15 @@ the comparison reads:
   comparison and must have moved; a declared module the unit suite built no
   object of, or whose object is unchanged, fails.  A project's object of the
   same module is the project's, declared with `moved:<project>`.
+- `moved-synthesized:<file>.o` in `tests/started-passing` - an object the
+  compiler synthesizes into every test build, written by its file name
+  (`moved-synthesized:__cryo_test_main.o`), that the change moves in all of
+  them: a change to the test `main` `cryo test` generates moves the unit
+  suite's and every project's at once.  Every object of that file name in the
+  tests is left out of their comparison, and each must be in both runs and
+  must have moved; one that is unchanged, or in one run only, fails.  The
+  synthesized objects are judged before a `moved:<project>` line, so such a
+  line needs another of its project's objects to have moved.
 - `moved-runtime:<configuration>/<member>` in `tests/started-passing` - a
   member of the runtime archive of one configuration (`freestanding`,
   `hosted-abort` or `hosted-unwind`), written by the configuration and the
