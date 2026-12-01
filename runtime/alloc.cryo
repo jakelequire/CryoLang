@@ -1,23 +1,27 @@
-///! runtime/alloc — the freestanding global allocator.
+///! runtime/alloc — the runtime's global allocator.
 ///!
 ///! Defines the weak, user-overridable allocator lang items (see
 ///! `abi/lang_items.def`): `__cryo_alloc(size, align)` and
 ///! `__cryo_dealloc(ptr, size, align)`. `![weak]` linkage lets a user object
 ///! supply its own strong definition to replace this one wholesale.
 ///!
-///! Freestanding: no libc, no stdlib (a `no_std` build cannot import the
-///! stdlib allocator). Memory comes straight from the OS — one mapping per
-///! allocation: Linux `mmap`/`munmap` syscalls, Windows kernel32
-///! `VirtualAlloc`/`VirtualFree`. This is the correct, dual-OS baseline
-///! allocator; a segment/free-list allocator (the perf upgrade, e.g.
-///! relocating the stdlib mmap heap down here) can override it later without
-///! touching callers.
+///! A `new` or `delete` in a build where no declaration claims the `alloc` or
+///! `dealloc` language item - a build without the standard library - comes
+///! here, so every configuration defines both. Only where a region comes
+///! from differs:
+///!
+///!   - freestanding: no libc, so straight from the OS, one mapping per
+///!     allocation: Linux `mmap`/`munmap` syscalls, Windows kernel32
+///!     `VirtualAlloc`/`VirtualFree`;
+///!   - hosted: libc's `malloc` and `free`, which the hosted runtime is
+///!     linked beside.
 ///!
 ///! Each allocation stores a 16-byte header immediately below the returned
-///! pointer — `[map_base @-16][map_total @-8]` — so `__cryo_dealloc` can
-///! unmap the exact region regardless of the requested alignment (the OS
-///! mapping is page-aligned, but the returned pointer is bumped up to satisfy
-///! `align`, so the base is not recoverable from the user pointer alone).
+///! pointer — `[region_base @-16][region_total @-8]` — so `__cryo_dealloc` can
+///! release the exact region regardless of the requested alignment (the
+///! region's base is aligned only as its source aligns it, and the returned
+///! pointer is bumped up to satisfy `align`, so the base is not recoverable
+///! from the user pointer alone).
 
 namespace CryoRt::Alloc;
 
@@ -107,7 +111,32 @@ function os_unmap(addr: i64, len: u64) -> void {
     VirtualFree(addr, 0, MEM_RELEASE);
 }
 
-// --- OS-agnostic allocator --------------------------------------------------
+// --- Hosted primitives (libc malloc/free) -----------------------------------
+
+![config(not(no_runtime))]
+extern "C" {
+    function malloc(size: u64) -> mut void*;
+    function free(ptr: mut void*) -> void;
+}
+
+/// Take `len` bytes from libc's heap. Returns the base address, or -1 when
+/// libc has no memory to give. A hosted program is linked beside libc, whose
+/// heap is shared with every other allocation in the process, so a region per
+/// allocation costs one `malloc`, not one OS mapping.
+![config(not(no_runtime))]
+function os_map(len: u64) -> i64 {
+    const base: mut void* = malloc(len);
+    if (base == null) { return -1; }
+    return base as i64;
+}
+
+/// Return a region taken by `os_map` to libc's heap.
+![config(not(no_runtime))]
+function os_unmap(addr: i64, len: u64) -> void {
+    free(addr as mut void*);
+}
+
+// --- Configuration-agnostic allocator ---------------------------------------
 
 /// Round `x` up to a multiple of `a` (a power of two, >= 1).
 function align_up(x: u64, a: u64) -> u64 {
@@ -126,8 +155,9 @@ const HEADER_SIZE: u64 = 16;
 /// `align` is not a power of two (rounding up to it would not align the
 /// pointer, and could put the header outside the mapping), when `size` plus
 /// the header and slack does not fit in a `u64` (the sum would wrap and map
-/// a region smaller than asked for), and when the OS has no memory to give.
-![weak] ![no_mangle] ![config(no_runtime)]
+/// a region smaller than asked for), and when the region's source has no
+/// memory to give.
+![weak] ![no_mangle]
 function __cryo_alloc(size: u64, align: u64) -> mut u8* {
     mut a: u64 = align;
     if (a < 1) { a = 1; }
@@ -149,7 +179,7 @@ function __cryo_alloc(size: u64, align: u64) -> mut u8* {
 /// Free a pointer returned by `__cryo_alloc`. `size`/`align` are ignored — the
 /// header is authoritative — but kept in the signature to match the lang-item
 /// ABI (and a future sized-free allocator). A null pointer is a no-op.
-![weak] ![no_mangle] ![config(no_runtime)]
+![weak] ![no_mangle]
 function __cryo_dealloc(ptr: u8*, size: u64, align: u64) -> void {
     if (ptr == null) { return; }
     const u: u64 = ptr as u64;

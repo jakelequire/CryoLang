@@ -5727,6 +5727,15 @@ captures the arguments, runs `main` and exits with its result.  The optimizer ne
 turns a freestanding program's code into a call to a C library function it
 did not write (a byte loop into `memset`), since nothing would answer it.
 
+`new` and `delete` allocate through the functions claiming the `alloc` and
+`dealloc` language items, which the standard library declares (a type with
+its own `Allocate` uses that instead).  A `no_std` build has no such
+declaration, and allocates through the runtime's `__cryo_alloc` and
+`__cryo_dealloc`, which every runtime configuration defines: from libc's
+heap in a hosted build, from the operating system's mappings in a
+freestanding one.  Both are weak, so a program that defines either itself
+replaces the runtime's.
+
 `![config(no_runtime)]` / `![config(not(no_runtime))]` gate a declaration on the
 freestanding build flag, exactly like the OS atoms (`![config(linux)]`, …), and
 `![config(panic_unwind)]` / `![config(not(panic_unwind))]` on the unwind panic
