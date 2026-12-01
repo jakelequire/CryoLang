@@ -2731,34 +2731,23 @@ type struct MoveChecker {
         if (b.op.kind == TokenType::Equal) {
             // `lhs = rhs` moves the RHS into the LHS place, regardless of
             // whether the LHS is a bare binding or a field / index target:
-            // the RHS is a storage-duplicating move.  A field-move-out on the
-            // RHS double-frees, so check for it explicitly.  So does a
-            // move-out through a pointer, and for the same reason: the walk
-            // below passes `real=false`, which skips both checks.
-            if (b.right != null) { this.check_field_move_out(b.right, FieldReadSite::Value); }
-            if (b.right != null) { this.check_deref_move_out(b.right); }
-            if (b.right != null) { this.check_array_field_move_out(b.right); }
+            // the RHS is a storage-duplicating move (`real`), with every
+            // move-out check a declaration's initializer gets, and a move a
+            // loop makes again on its next pass.
             const left_id: IdentifierExpr* = ExpressionNode::identifier_of(b.left);
             if (left_id != null) {
                 // Plain assignment to a bare identifier is a pure write: it
                 // reinitializes the binding rather than reading it.  MOVE the
-                // RHS (real=false: mark a bare-ident non-Copy RHS moved so a
-                // later use surfaces as E0452, WITHOUT applying the element
-                // move-out check, which would refuse the swap-remove idiom
-                // `a[i] = a[last]`; an array field read through a pointer is
-                // checked above).  This
-                // aligns move_check's move set with drop_insertion, which also
-                // moves the RHS of every `=` and suppresses its scope-exit
-                // drop; walking the RHS in read context here instead would
-                // leave it Live for move_check while drop_insertion suppressed
-                // its drop, so `x = y; f(y);` (non-Copy `y`) would compile and
-                // then double-free `y`.  Then clear the LHS's moved state so a
-                // moved-then-reassigned local is Live again (keeps the loop-
-                // carried check from flagging `consume(x); x = make();` and
-                // leaves `x = f(x)` with `x` Live).  Do NOT walk the LHS
-                // (reading it would spuriously flag reassigning a moved-out
-                // binding).
-                if (b.right != null) { this.walk_expr_move(b.right, false); }
+                // RHS, as drop_insertion does when it suppresses the moved
+                // value's scope-exit drop: walking it in read context would
+                // leave it Live here, so `x = y; f(y);` (non-Copy `y`) would
+                // compile and double-free `y`.  Then clear the LHS's moved
+                // state so a moved-then-reassigned local is Live again (keeps
+                // the loop-carried check from flagging `consume(x); x =
+                // make();` and leaves `x = f(x)` with `x` Live).  Do NOT walk
+                // the LHS (reading it would spuriously flag reassigning a
+                // moved-out binding).
+                if (b.right != null) { this.walk_expr_move(b.right, true); }
                 this.unmark_moved(left_id.res.local_sym());
                 if (this.is_reference(this.lookup_type(left_id.res.local_sym()))) {
                     this.reference_roots.assign(left_id.res.local_sym().key(), &this.roots_of(b.right));
@@ -2767,12 +2756,11 @@ type struct MoveChecker {
                 return;
             }
             // Field / index LHS: read the LHS place (its address is computed)
-            // and move the RHS into it (same real=false rationale as above).
-            // A member of a binding declared without a value is written, not
-            // read (`initialise_member`).
+            // and move the RHS into it.  A member of a binding declared
+            // without a value is written, not read (`initialise_member`).
             const fills_member: boolean = this.fills_unset_member(b.left);
             if (b.left != null && !fills_member) { this.walk_store_place(b.left); }
-            if (b.right != null) { this.walk_expr_move(b.right, false); }
+            if (b.right != null) { this.walk_expr_move(b.right, true); }
             if (fills_member) { this.initialise_member(b.left); }
             this.reinitialise_moved_field(b.left);
             this.refuse_place_borrow_of_released_temporary(b.left, b.right);
@@ -3581,9 +3569,11 @@ type struct MoveChecker {
     /// same element, so the buffer is freed twice at scope exit.  Cryo has
     /// no partial-move tracking for arrays, so this is a hard error (E0453);
     /// borrow the element instead (`const x: &T = &arr[i];`) or, when an
-    /// owned copy is genuinely needed, clone it.  Indexing a raw pointer
-    /// (`ptr[i]`, where `ptr: T*`) is borrowed/heap storage the caller
-    /// manages and is deliberately allowed - mirrors `is_owned_value_place`.
+    /// owned copy is genuinely needed, clone it.  The same holds through a
+    /// reference (`values[i]` with `values: &[T; N]`, `pair[0]` with
+    /// `pair: &(T, U)`): the storage it refers to still drops the element.
+    /// Indexing a raw pointer (`ptr[i]`, where `ptr: T*`) is storage the
+    /// program manages itself and is allowed.
     check_array_move_out(mut &this, expr: ExpressionNode*) -> void {
         const aa: ArrayAccessExpr* = ExpressionNode::array_access_of(expr);
         if (aa == null || aa.array == null) { return; }
@@ -3591,19 +3581,34 @@ type struct MoveChecker {
         // are bitwise-independent of the array and safe to duplicate.
         const elem_ty: TypeRef = expr.resolved_type;
         if (!elem_ty.is_valid() || !this.type_needs_drop(elem_ty)) { return; }
-        // The indexed operand must be an owning array value (`[T]`/`Array<T>`),
-        // not a raw-pointer deref the caller is responsible for.
         const arr_ty: TypeRef = aa.array.resolved_type;
-        if (!arr_ty.is_valid() || this.is_ptr_or_ref(arr_ty)) { return; }
+        if (!arr_ty.is_valid()) { return; }
+        if (aa.desugared_call != null) {
+            // An overloaded index is the expression it desugars to: an
+            // element read through the pointer `index` returns,
+            // `*(a.index(i))`, or a view `index_view` makes, which is the
+            // call's own value.
+            const through: UnaryExpr* = ExpressionNode::unary_of(aa.desugared_call);
+            if (through == null || through.op.kind != TokenType::Star) { return; }
+        } else {
+            const indexed: Type* = this.arena.lookup(arr_ty);
+            if (indexed != null && indexed.kind == TypeKind::Pointer) { return; }
+        }
         this.emit_array_move_out_error(expr);
     }
 
     emit_array_move_out_error(mut &this, expr: ExpressionNode*) -> void {
+        mut indexed: Type* = this.arena.lookup(ExpressionNode::array_access_of(expr).array.resolved_type);
+        if (indexed != null && indexed.kind == TypeKind::Reference) {
+            indexed = this.arena.lookup(indexed.as_reference().referent);
+        }
+        const tuple: boolean = indexed != null && indexed.kind == TypeKind::Tuple;
         mut diag: Diagnostic = Diagnostic::error(
             ErrorCode::E0453_DOUBLE_FREE,
-            "cannot move an element out of an array that owns a destructor");
+            if (tuple) { "cannot move a position out of a tuple that owns a destructor" }
+            else { "cannot move an element out of an array that owns a destructor" });
         diag = diag.at_with_label(expr.span,
-            "copying this element out leaves the array to drop it again at scope exit (double free)");
+            "copying this element out leaves the storage it is in to drop it again (double free)");
         diag = diag.help(
             "borrow the element instead, and type what holds it `&T`; or clone it when an owned copy is required");
         this.ctx.emit_diagnostic(this.with_clone_hint(diag, expr.resolved_type, expr.span, expr));
