@@ -21,7 +21,7 @@
 /// that mono consumes AND (via substitution into the abstract return) the return type
 /// in `resolve_static_method_return_via_template`; the return path no longer re-derives.
 /// The literal-default site is HARDENED: an unannotated literal-only owner binding is
-/// E0307 (`emit_static_owner_literal_default`), not a silent i32 guess; range-literal
+/// E0307 (`emit_static_owner_cannot_infer`), not a silent i32 guess; range-literal
 /// sugar is exempt (`owner_is_range_family`).  `scope_is_generic_template` +
 /// `try_pin_overload_mangled_callee`'s no-op-on-template remain the "decline to pin"
 /// seams (sema must not pin the un-specialized template form mono will pin).
@@ -1636,7 +1636,7 @@ type struct CallResolver {
             this.check_method_call_arg_types(visitor, call_e, call, callee_member, selected.chosen);
             this.check_symbolic_method_bounds(callee, callee_member, selected.chosen);
             const args_refused: boolean = this.ctx.diagnostics.errors_since(arg_snap) > 0;
-            const mret: TypeRef = this.resolve_method_call(visitor, callee_member, call,
+            const mret: TypeRef = this.resolve_method_call(visitor, call_e, callee_member, call,
                                                            selected, args_refused);
             // A pinned non-generic method's return type overrides `mret` for a
             // genuine overload, but NOT when `mret` is a generic method's per-call
@@ -6142,7 +6142,7 @@ type struct CallResolver {
     /// The type of a method call.  Which method it names was answered by
     /// the selection (`bind_method_on_receiver`), whose answer is `selected`;
     /// `args_refused` is whether the argument check reported this call.
-    resolve_method_call(mut &this, visitor: mut SemaVisitor*, member: mut MemberAccessExpr*,
+    resolve_method_call(mut &this, visitor: mut SemaVisitor*, call_e: ExpressionNode*, member: mut MemberAccessExpr*,
                         call: mut CallExpr*, selected: Selection, args_refused: boolean) -> TypeRef {
         const member_e: mut ExpressionNode* = call.callee;
         const obj_type: TypeRef = visitor.resolve_receiver(member.object);
@@ -6386,6 +6386,12 @@ type struct CallResolver {
                 this.refuse_static_through_value(member_e, member, target);
                 return TypeRef::invalid();
             }
+            // The arguments are checked against the target's methods as a
+            // call written on the target is: one the selection could not
+            // bind them to is refused at its argument.
+            const target_snap: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+            this.check_method_call_arg_types(visitor, call_e, call, member, on_target.chosen);
+            if (this.ctx.diagnostics.errors_since(target_snap) > 0) { return TypeRef::invalid(); }
             if (this.writes_receiver(on_target.chosen)) {
                 visitor.refuse_read_only_call(visitor.access_within(member.object),
                     member.member_span);
@@ -9322,7 +9328,10 @@ type struct CallResolver {
         // (E0636).  Run it here, while `expected_type` is still live, so the
         // expected-type-unify source can recover an owner param the args don't
         // determine.  Idempotent (no-op once `resolved_type_args` is set).
-        this.stash_static_owner_bindings_for(scope, call_e, call);
+        if (this.stash_static_owner_bindings_for(scope, call_e, call)) {
+            *claimed = true;
+            return TypeRef::invalid();
+        }
         // `owner_ty` is the type the segment denotes - the owner the method
         // was registered on - and `lookup_sym` its registered name, which
         // the pin carries.
@@ -10286,21 +10295,29 @@ type struct CallResolver {
     /// (`Box2::<i32>::get(&b)`).  Run on every `Scope::member` call so the
     /// stash is produced whichever return-type branch wins; it no-ops unless
     /// `scope` names a generic struct, union or enum.
+    ///
+    /// True when the call is refused: no source binds the owner's arguments
+    /// - none written, none the arguments, the expected type or a default
+    /// give - so the call names no instance and has no type.  Nothing after
+    /// the call's own walk binds them.
     stash_static_owner_bindings_for(mut &this, scope: ScopeResolutionExpr*,
-                                    call_e: ExpressionNode*, call: mut CallExpr*) -> void {
-        if (call == null || scope == null) { return; }
-        if (call.resolved_type_args.length() > 0) { return; }
+                                    call_e: ExpressionNode*, call: mut CallExpr*) -> boolean {
+        if (call == null || scope == null) { return false; }
+        if (call.resolved_type_args.length() > 0) { return false; }
         mut tmpl: const TemplateEntry* =
             this.resolve_scope_owner_template(scope);
-        if (tmpl == null || tmpl.ast_node == null) { return; }
-        if (tmpl.param_types.length() == 0) { return; }
+        if (tmpl == null || tmpl.ast_node == null) { return false; }
+        if (tmpl.param_types.length() == 0) { return false; }
         if (tmpl.kind != TemplateKind::Struct && tmpl.kind != TemplateKind::Union
-                && tmpl.kind != TemplateKind::Enum) { return; }
+                && tmpl.kind != TemplateKind::Enum) { return false; }
         this.record_template_static(call_e, call, scope, this.scope_owner_type(call.callee, scope));
         const func_decl: DeclarationNode* = this.ctx.decl_index.method_func_of(call.template_method);
         const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
-        if (func == null || func.generic_params.length() > 0) { return; }
+        if (func == null || func.generic_params.length() > 0) { return false; }
         this.stash_static_owner_bindings(scope, call_e, call, tmpl, func_decl);
+        if (call.resolved_type_args.length() > 0) { return false; }
+        this.emit_static_owner_cannot_infer(scope, call_e, tmpl, false);
+        return true;
     }
 
     /// GATED (R1): resolve a static method's return off a generic owner TEMPLATE
@@ -10726,7 +10743,7 @@ type struct CallResolver {
             // unannotated `for (i in 0..N)`.  Keep the silent i32 default for the range
             // family; only USER generic owners (`Atomic::new(0)`) get E0307.
             if (!this.owner_is_range_family(tmpl)) {
-                this.emit_static_owner_literal_default(scope, call_e, tmpl);
+                this.emit_static_owner_cannot_infer(scope, call_e, tmpl, true);
             }
             return lb;
         }
@@ -10763,17 +10780,19 @@ type struct CallResolver {
             || tmpl.def.equals(reg.wellknown(LangItem::RangeTo));
     }
 
-    /// E0307 for a generic-owner static call whose owner type argument could only be
-    /// bound from a polymorphic literal's default (`Wrap::new(0)` in a context with no
-    /// turbofish, no concrete argument, and no expected type).  Pre-mono-after-sema
-    /// this was a silent i32 guess (the `Atomic<u64>::new(0)` trap); it is now an
-    /// error.  Emitted at most once per call (see `compute_static_owner_bindings`
-    /// step 3).  `scope.scope_name` is the owner, `scope.member_name` the method,
-    /// `tmpl` the owner's template.  The fix writes the owner's arguments as its
-    /// own parameter names, for the author to replace: nothing at the call says
-    /// which type is meant.
-    emit_static_owner_literal_default(mut &this, scope: ScopeResolutionExpr*,
-                                      call_e: ExpressionNode*, tmpl: const TemplateEntry*) -> void {
+    /// E0307 for a generic-owner static call whose owner type arguments nothing
+    /// at the call binds: no turbofish, no concrete argument, no expected type
+    /// and no default.  With `from_literal`, a polymorphic literal's default
+    /// could bind them (`Wrap::new(0)`), which is refused rather than guessed
+    /// (the `Atomic<u64>::new(0)` trap); emitted at most once per call (see
+    /// `compute_static_owner_bindings` step 3).  Without it nothing binds
+    /// them at all (`Array::new()`).  `scope.scope_name` is the owner,
+    /// `scope.member_name` the method, `tmpl` the owner's template.  The fix
+    /// writes the owner's arguments as its own parameter names, for the
+    /// author to replace: nothing at the call says which type is meant.
+    emit_static_owner_cannot_infer(mut &this, scope: ScopeResolutionExpr*,
+                                   call_e: ExpressionNode*, tmpl: const TemplateEntry*,
+                                   from_literal: boolean) -> void {
         const owner_str:  string = this.intern.resolve(scope.scope_name);
         const method_str: string = this.intern.resolve(scope.member_name);
         // The parameters with no default: a written list may stop before the
@@ -10790,12 +10809,21 @@ type struct CallResolver {
             if (i > 0) { parameters = parameters + ", "; }
             parameters = parameters + this.intern.resolve(tmpl.param_names[i]);
         }
-        mut d: Diagnostic = Diagnostic::error(
-            ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
-            fmt::format("cannot infer the owner type argument for `%s::%s` from a polymorphic literal",
-                owner_str, method_str));
+        mut d: Diagnostic = if (from_literal) {
+            Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
+                fmt::format("cannot infer the owner type argument for `%s::%s` from a polymorphic literal",
+                    owner_str, method_str))
+        } else {
+            Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
+                fmt::format("cannot infer the owner type arguments for `%s::%s`", owner_str, method_str))
+        };
         d = d.at(call_e.span);
-        d = d.with_note("the owner type argument would default to `i32` from an unsuffixed literal; a bare literal is no longer accepted as the only source for a generic owner's type argument");
+        d = if (from_literal) {
+            d.with_note("the owner type argument would default to `i32` from an unsuffixed literal; a bare literal is no longer accepted as the only source for a generic owner's type argument")
+        } else {
+            d.with_note(fmt::format("nothing at the call binds `%s`: no argument names it, and the call has no expected type",
+                parameters))
+        };
         d = d.help(fmt::format("write the owner's type arguments, `%s::<%s>::%s(...)` with each parameter replaced by the type meant, or give the call an expected type",
             owner_str, parameters, method_str));
         if (scope.scope_span.has_location() && parameters != "") {
@@ -10852,6 +10880,9 @@ type struct CallResolver {
         const base: TypeRef = this.types.view_generic_base(type_ref);
         const enum_t: Type* = this.arena.lookup(if (base.is_valid()) { base } else { type_ref });
         if (enum_t == null || enum_t.kind != TypeKind::Enum) { return TypeRef::invalid(); }
+        // A member the enum declares no variant of is no constructor; the
+        // caller refuses the path as naming nothing.
+        if (enum_t.as_enum().variant_index(scope.member_name) < 0) { return TypeRef::invalid(); }
         if (base.is_valid()) {
             scope_e.set_resolved_type(type_ref);
             return type_ref;
