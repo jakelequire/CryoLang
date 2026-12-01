@@ -2351,6 +2351,8 @@ type enum Access : u32 {
 
 A discriminant's names mean what they mean where the enum is declared, as a constant's initializer's do, so the enum's own variants are written `Access::Read` there as everywhere outside the enum's body; a bare `Read` names a constant called `Read` if the module has one. A discriminant may name a later variant (`X = E::Y + 10; Y = 3;`). `sizeof` and `alignof` are not constants here: a tag is fixed before any layout is computed.
 
+An enum value is not an integer, and an integer is not an enum value: one passed for the other's parameter is refused (E0214). `as` converts a variant to its discriminant (`Access::Read as u32`).
+
 Refused at the variant:
 
 - a discriminant that is not a compile-time integer - a float literal, a call, two that name each other (E0065);
