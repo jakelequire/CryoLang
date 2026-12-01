@@ -733,6 +733,11 @@ the comparison reads:
   one declares its member once per configuration whose archive it moved in.
   Against a baseline whose runtime is laid out as one archive per tier, the
   runtime population is reported as not compared: no member pairs with one.
+  The baseline's members are recorded as its stdlib archives are, under a
+  key of the baseline compiler and the runtime sources, so a baseline whose
+  every program is replayed from its record compares the runtime those
+  programs linked without building it; a run that builds programs lists
+  the runtime again and merges it into the record.
 
 `ARGS="--baseline REV --baseline-stdlib --require-identical"` builds the
 baseline compiler and its programs against REV's own stdlib instead, in a
