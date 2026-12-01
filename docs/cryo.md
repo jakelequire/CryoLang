@@ -1198,17 +1198,16 @@ See [section 17](#17-foreign-function-interface) for full FFI semantics, includi
 
 ### 4.5 Intrinsic Functions
 
-`intrinsic function` declares a function that the compiler lowers directly to LLVM IR rather than emitting a real call. The standard library uses intrinsics for primitives such as heap allocation, bit operations, atomics, float operations, and the panic mechanism.
+`intrinsic function` declares a function that the compiler lowers directly to LLVM IR rather than emitting a real call. The standard library uses intrinsics for primitives such as pointer reads and writes, bit operations, atomics, float operations, and the panic mechanism. An intrinsic is claimed by the name it is declared under, from a table the compiler fixes; a name the table does not hold is refused where it is declared (`E0367`), since a function defined in C is declared in an `extern "C"` block.
 
 ```cryo
-intrinsic function malloc(size: u64) -> mut void*;
-intrinsic function free(ptr: mut void*) -> void;
+intrinsic function ptr_diff(a: void*, b: void*) -> i64;
 intrinsic function popcount64(value: u64) -> u32;
 intrinsic function sqrt64(value: f64) -> f64;
 intrinsic function panic(message: string, loc: Location) -> never;
 ```
 
-`printf`, `print`, `println`, `eprint` and `eprintln` are *not* intrinsics - they are ordinary functions in `std::fmt`. C library functions such as `memcpy` and `strlen` are `extern "C"` declarations in `std::ffi::libc`.
+`printf`, `print`, `println`, `eprint` and `eprintln` are *not* intrinsics - they are ordinary functions in `std::fmt`. C library functions such as `memcpy` and `strlen` are `extern "C"` declarations in `std::ffi::libc`; `std::core::intrinsics` also declares C's `malloc`, `realloc` and `free` that way.
 
 The intrinsics module, `std::core::intrinsics`, is not in the prelude. Reach an intrinsic by path after importing the module (`import std::core::intrinsics;`, then `intrinsics::malloc(64)`), or import it by name (`import std::core::intrinsics::{ malloc, free };`). The complete list is the file [`stdlib/core/intrinsics.cryo`](../stdlib/core/intrinsics.cryo). User code does not typically declare its own intrinsics; they are a contract between the standard library and the compiler.
 
