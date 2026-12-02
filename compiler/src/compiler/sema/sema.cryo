@@ -3369,6 +3369,48 @@ type struct SemaVisitor {
         return true;
     }
 
+    /// `operand`, a numeric constant (`is_constant_numeric_expr`) beside a
+    /// peer of type `peer` that is not one - the other operand of an
+    /// operation, or a sibling of a branch that produces a value - typed,
+    /// and returned as the expression it is typed as.  A bare literal takes
+    /// `peer`.  Any other constant is, when `by_value`, the literal of its
+    /// exact value typed as `operand_type_of_literal_value` says: `peer`
+    /// where `peer` holds the value, its default type otherwise.  Failing
+    /// that it takes `peer` only where `peer` is a narrow float (the
+    /// constant would otherwise settle on `f64`, and a mixed pair fails
+    /// module verification), a wide integer (it would otherwise compute at
+    /// `i32` and then widen, a conversion the source never asked for), or a
+    /// signed integer beside a negated literal; any other peer is left out,
+    /// so that `-1` cannot take an unsigned type and turn huge.
+    resolve_constant_beside(mut &this, operand: mut ExpressionNode*, peer: TypeRef, by_value: boolean) -> mut ExpressionNode* {
+        const saved_expected: TypeRef = this.state.expected_type;
+        mut typed: mut ExpressionNode* = operand;
+        if (is_numeric_literal_expr(operand)) {
+            if (peer.is_valid()) { this.state.expected_type = peer; }
+        } else {
+            const literal_type: Option<TypeRef> = if (by_value) {
+                this.literals.operand_type_of_literal_value(operand, peer)
+            } else { Option::None };
+            match (literal_type) {
+                Option::Some(operand_type) => {
+                    if (!LiteralResolver::is_bit_pattern(operand)) {
+                        typed = this.literals.literal_of_value(operand);
+                    }
+                    this.state.expected_type = operand_type;
+                }
+                Option::None => {
+                    if (is_narrow_float_type(this.arena, peer) || is_wide_int_type(this.arena, peer)
+                        || (is_negative_numeric_literal_expr(operand) && this.literals.is_signed_int_type(peer))) {
+                        this.state.expected_type = peer;
+                    }
+                }
+            }
+        }
+        this.resolve_expr(typed);
+        this.state.expected_type = saved_expected;
+        return typed;
+    }
+
     resolve_binary(mut &this, e: ExpressionNode*, bin: mut BinaryExpr*) -> TypeRef {
         // Idempotent: if a previous resolution already rewrote this operator
         // into a trait-method call, return its type without re-running
@@ -3545,90 +3587,28 @@ type struct SemaVisitor {
             lhs = this.resolve_expr(bin.left);
             rhs = this.resolve_expr(bin.right);
             this.state.expected_type = saved_fw;
-        } else if (right_is_lit && !left_is_lit) {
+        // A numeric constant beside an operand that is not one is typed by
+        // the operand rule (`resolve_constant_beside`).  A shift's amount
+        // says nothing of the value shifted, so neither side of a shift is
+        // typed by the other's value.
+        } else if ((right_is_lit && !left_is_lit) || (right_is_const_num && !left_is_const_num)) {
             lhs = this.resolve_expr(bin.left);
-            if (lhs.is_valid()) {
-                const saved_exp: TypeRef = this.state.expected_type;
-                this.state.expected_type = lhs;
-                rhs = this.resolve_expr(bin.right);
-                this.state.expected_type = saved_exp;
-            } else {
-                rhs = this.resolve_expr(bin.right);
-            }
-        } else if (left_is_lit && !right_is_lit) {
+            bin.right = this.resolve_constant_beside(bin.right, lhs, !is_shift);
+            rhs = bin.right.resolved_type;
+        } else if ((left_is_lit && !right_is_lit) || (left_is_const_num && !right_is_const_num)) {
             rhs = this.resolve_expr(bin.right);
-            if (rhs.is_valid() && !shift_keeps_expected) {
-                const saved_exp: TypeRef = this.state.expected_type;
-                this.state.expected_type = rhs;
+            // A shifted literal takes the amount's type and must be held by
+            // it, as a literal stored at a type is: adopting the type of an
+            // `i8` amount would shift `-129` as 127.  One shifted where an
+            // integer is expected keeps that type.
+            if (is_shift && (shift_keeps_expected
+                    || (is_negative_numeric_literal_expr(bin.left) && this.literals.is_signed_int_type(rhs)
+                        && this.literals.refuse_narrowing_constant(bin.left, rhs)))) {
                 lhs = this.resolve_expr(bin.left);
-                this.state.expected_type = saved_exp;
             } else {
-                lhs = this.resolve_expr(bin.left);
+                bin.left = this.resolve_constant_beside(bin.left, rhs, !is_shift);
+                lhs = bin.left.resolved_type;
             }
-        // An operand made only of integer literals beside an integer operand
-        // that is not - outside a shift, whose operands' types are
-        // independent - is the literal of its exact value, typed as
-        // `operand_type_of_literal_value` says: the peer's type where it
-        // holds the value, its default type otherwise.  Any other constant
-        // numeric operand adopts its peer's type on exactly the slots the
-        // call path pushes a parameter type onto, and for the same reasons.
-        // A narrow FLOAT: the constant otherwise settles on the f64 default
-        // and the pair reaches codegen as `fadd double, float`, which fails
-        // module verification with no source location.  A WIDE int: a
-        // constant otherwise computes at the i32 default and then widens,
-        // which is a conversion the source never asked for.  A SIGNED peer of
-        // a negated literal: a shifted literal takes the amount's type.  Other
-        // peers are left out on purpose, so that `-1` cannot adopt an
-        // unsigned one and turn huge.
-        } else if (right_is_const_num && !left_is_const_num) {
-            lhs = this.resolve_expr(bin.left);
-            const saved_exp: TypeRef = this.state.expected_type;
-            const right_literal_type: Option<TypeRef> = if (is_shift) { Option::None }
-                else { this.literals.operand_type_of_literal_value(bin.right, lhs) };
-            match (right_literal_type) {
-                Option::Some(operand_type) => {
-                    if (!LiteralResolver::is_bit_pattern(bin.right)) {
-                        bin.right = this.literals.literal_of_value(bin.right);
-                    }
-                    this.state.expected_type = operand_type;
-                }
-                Option::None => {
-                    if (is_narrow_float_type(this.arena, lhs) || is_wide_int_type(this.arena, lhs)
-                        || (is_negative_numeric_literal_expr(bin.right) && this.literals.is_signed_int_type(lhs))) {
-                        this.state.expected_type = lhs;
-                    }
-                }
-            }
-            rhs = this.resolve_expr(bin.right);
-            this.state.expected_type = saved_exp;
-        } else if (left_is_const_num && !right_is_const_num) {
-            rhs = this.resolve_expr(bin.right);
-            const saved_exp: TypeRef = this.state.expected_type;
-            const left_literal_type: Option<TypeRef> = if (is_shift) { Option::None }
-                else { this.literals.operand_type_of_literal_value(bin.left, rhs) };
-            match (left_literal_type) {
-                Option::Some(operand_type) => {
-                    if (!LiteralResolver::is_bit_pattern(bin.left)) {
-                        bin.left = this.literals.literal_of_value(bin.left);
-                    }
-                    this.state.expected_type = operand_type;
-                }
-                Option::None => {
-                    // A shifted literal takes the amount's type and must be
-                    // held by it, as a literal stored at a type is: adopting
-                    // the type of an `i8` amount would shift `-129` as 127.
-                    const refused: boolean = is_shift && !shift_keeps_expected
-                        && is_negative_numeric_literal_expr(bin.left) && this.literals.is_signed_int_type(rhs)
-                        && this.literals.refuse_narrowing_constant(bin.left, rhs);
-                    if (!refused && !shift_keeps_expected
-                        && (is_narrow_float_type(this.arena, rhs) || is_wide_int_type(this.arena, rhs)
-                            || (is_negative_numeric_literal_expr(bin.left) && this.literals.is_signed_int_type(rhs)))) {
-                        this.state.expected_type = rhs;
-                    }
-                }
-            }
-            lhs = this.resolve_expr(bin.left);
-            this.state.expected_type = saved_exp;
         // `==` and `!=` compare two values of ONE type (`Eq.equals` takes
         // `&This`), so the left operand's type is the right operand's
         // expected type, as a declared type is an initializer's:
@@ -5525,10 +5505,25 @@ type struct SemaVisitor {
             second_expr.span, first, second, context_msg, first_span, second_expr);
     }
 
-    resolve_if_expr(mut &this, if_expr: IfExpr*) -> TypeRef {
+    resolve_if_expr(mut &this, if_expr: mut IfExpr*) -> TypeRef {
         this.resolve_condition(if_expr.condition);
-        const then_resolved: TypeRef = this.resolve_expr(if_expr.then_expr);
-        const else_resolved: TypeRef = this.resolve_expr(if_expr.else_expr);
+        // A numeric constant branch beside one that is not is typed after
+        // it, by the operand rule, as `1` in `a + 1` is.
+        const then_waits: boolean = is_constant_numeric_expr(if_expr.then_expr)
+            && if_expr.else_expr != null && !is_constant_numeric_expr(if_expr.else_expr);
+        const else_waits: boolean = is_constant_numeric_expr(if_expr.else_expr)
+            && if_expr.then_expr != null && !is_constant_numeric_expr(if_expr.then_expr);
+        mut then_resolved: TypeRef = TypeRef::invalid();
+        mut else_resolved: TypeRef = TypeRef::invalid();
+        if (!then_waits) { then_resolved = this.resolve_expr(if_expr.then_expr); }
+        if (else_waits) {
+            if_expr.else_expr = this.resolve_constant_beside(if_expr.else_expr, then_resolved, true);
+            else_resolved = if_expr.else_expr.resolved_type;
+        } else { else_resolved = this.resolve_expr(if_expr.else_expr); }
+        if (then_waits) {
+            if_expr.then_expr = this.resolve_constant_beside(if_expr.then_expr, else_resolved, true);
+            then_resolved = if_expr.then_expr.resolved_type;
+        }
         const then_type: TypeRef = this.settle_variant_by_sibling(if_expr.then_expr, then_resolved, else_resolved);
         const else_type: TypeRef = this.settle_variant_by_sibling(if_expr.else_expr, else_resolved, then_type);
         this.check_branch_agreement(then_type, if_expr.then_expr.span,
@@ -5539,10 +5534,10 @@ type struct SemaVisitor {
 
     /// The type a two-branch expression produces: the wider of its branches'
     /// - the second's when the first converts to it implicitly and it does
-    /// not convert back - and otherwise the first's.  A literal branch takes
-    /// the type expected where the expression stands, so a wider branch
-    /// beside it types the expression, which then converts where it stands
-    /// as any value does.  A first branch that is `null` converts to every
+    /// not convert back - and otherwise the first's.  A numeric constant
+    /// branch beside one that is not was typed as its sibling, so the
+    /// sibling types the expression, which then converts where it stands as
+    /// any value does.  A first branch that is `null` converts to every
     /// pointer and so says nothing about the value; the other branch's type
     /// then does.  Typed as the `null`, the value read as `void*` and
     /// assigned to a pointer of any type, whatever the other branch held.
@@ -5570,10 +5565,24 @@ type struct SemaVisitor {
         return value.resolved_type;
     }
 
-    resolve_ternary(mut &this, ternary: TernaryExpr*) -> TypeRef {
+    resolve_ternary(mut &this, ternary: mut TernaryExpr*) -> TypeRef {
         this.resolve_condition(ternary.condition);
-        const true_resolved: TypeRef = this.resolve_expr(ternary.true_expr);
-        const false_resolved: TypeRef = this.resolve_expr(ternary.false_expr);
+        // Typed as an `if` expression's branches are.
+        const true_waits: boolean = is_constant_numeric_expr(ternary.true_expr)
+            && ternary.false_expr != null && !is_constant_numeric_expr(ternary.false_expr);
+        const false_waits: boolean = is_constant_numeric_expr(ternary.false_expr)
+            && ternary.true_expr != null && !is_constant_numeric_expr(ternary.true_expr);
+        mut true_resolved: TypeRef = TypeRef::invalid();
+        mut false_resolved: TypeRef = TypeRef::invalid();
+        if (!true_waits) { true_resolved = this.resolve_expr(ternary.true_expr); }
+        if (false_waits) {
+            ternary.false_expr = this.resolve_constant_beside(ternary.false_expr, true_resolved, true);
+            false_resolved = ternary.false_expr.resolved_type;
+        } else { false_resolved = this.resolve_expr(ternary.false_expr); }
+        if (true_waits) {
+            ternary.true_expr = this.resolve_constant_beside(ternary.true_expr, false_resolved, true);
+            true_resolved = ternary.true_expr.resolved_type;
+        }
         const true_type: TypeRef = this.settle_variant_by_sibling(ternary.true_expr, true_resolved, false_resolved);
         const false_type: TypeRef = this.settle_variant_by_sibling(ternary.false_expr, false_resolved, true_type);
         this.check_branch_agreement(true_type, ternary.true_expr.span,
@@ -5658,9 +5667,9 @@ type struct SemaVisitor {
 
     /// A `match` expression's type is its arms', unified as an `if`
     /// expression's branches are.  The type expected where it stands reaches
-    /// each arm's value, as it reaches an `if` expression's branches, so a
-    /// literal arm takes it; it never types the match itself, and the subject
-    /// is matched as the value it is, with nothing expected of it.
+    /// each arm's value, as it reaches an `if` expression's branches; it
+    /// never types the match itself, and the subject is matched as the value
+    /// it is, with nothing expected of it.
     resolve_match_expr(mut &this, e: ExpressionNode*, match_expr: MatchExpr*) -> TypeRef {
         const outer_expected: TypeRef = this.state.expected_type;
         this.state.expected_type = TypeRef::invalid();
@@ -5673,39 +5682,76 @@ type struct SemaVisitor {
         mut result_value: mut ExpressionNode* = null;
         mut result_span: SourceSpan = e.span;
         mut values: [mut ExpressionNode*] = [];
+        // An arm whose value is a numeric constant, beside arms whose values
+        // are not, is typed after them by the operand rule, as `1` in `a + 1`
+        // is: beside the type their values agree on.
+        mut waits: [boolean] = [];
+        mut any_typed: boolean = false;
         for (mut i: i64 = 0; i < match_expr.arms.length(); i++) {
+            mut constant: boolean = false;
             const arm: MatchArmNode* = match_expr.arms[i];
-            if (arm == null || arm.body == null) { continue; }
-            const save: i64 = this.scopes.save_scope();
-            this.resolve_constant_paths_in_arm(arm);
-            this.patterns.bind_arm_patterns(arm, subject_type, caller_backed, writable);
-            if (arm.guard != null) { this.resolve_condition(arm.guard); }
-            match (arm.body.kind) {
-                StmtKind::Block(block) => {
-                    const value: mut ExpressionNode* = this.resolve_value_block(block, outer_expected);
-                    if (value != null && value.has_resolved_type()) {
-                        values.push(value);
-                        const arm_type: TypeRef = value.resolved_type;
-                        if (!result_type.is_valid()) {
-                            result_type = arm_type;
-                            result_value = value;
-                            result_span = value.span;
-                        } else {
-                            this.check_branch_agreement(result_type, result_span,
-                                arm_type, value,
-                                "every arm of a `match` expression must produce the same type");
-                            const unified: TypeRef = this.branch_result_type(result_value, result_type, arm_type);
-                            if (!unified.equals(result_type)) {
-                                result_type = unified;
-                                result_value = value;
-                                result_span = value.span;
+            if (arm != null && arm.body != null) {
+                match (arm.body.kind) {
+                    StmtKind::Block(block) => {
+                        const last: i64 = block.statements.length() - 1;
+                        if (last >= 0) {
+                            match (block.statements[last].kind) {
+                                StmtKind::Expr(statement) => {
+                                    constant = is_constant_numeric_expr(statement.expression);
+                                    if (!constant) { any_typed = true; }
+                                }
+                                _ => { }
                             }
                         }
                     }
+                    _ => { }
                 }
-                _ => { this.dispatch_stmt(arm.body); }
             }
-            this.scopes.restore_scope(save);
+            waits.push(constant);
+        }
+        // The arms that wait are typed in a second pass, beside the type
+        // the first pass's arms agree on.
+        mut sibling: TypeRef = TypeRef::invalid();
+        for (mut pass: i32 = 0; pass < 2; pass++) {
+            if (pass == 1) {
+                if (!any_typed) { break; }
+                sibling = result_type;
+            }
+            for (mut i: i64 = 0; i < match_expr.arms.length(); i++) {
+                const arm: MatchArmNode* = match_expr.arms[i];
+                if (arm == null || arm.body == null) { continue; }
+                if ((pass == 1) != (any_typed && waits[i])) { continue; }
+                const save: i64 = this.scopes.save_scope();
+                this.resolve_constant_paths_in_arm(arm);
+                this.patterns.bind_arm_patterns(arm, subject_type, caller_backed, writable);
+                if (arm.guard != null) { this.resolve_condition(arm.guard); }
+                match (arm.body.kind) {
+                    StmtKind::Block(block) => {
+                        const value: mut ExpressionNode* = this.resolve_value_block(block, outer_expected, sibling);
+                        if (value != null && value.has_resolved_type()) {
+                            values.push(value);
+                            const arm_type: TypeRef = value.resolved_type;
+                            if (!result_type.is_valid()) {
+                                result_type = arm_type;
+                                result_value = value;
+                                result_span = value.span;
+                            } else {
+                                this.check_branch_agreement(result_type, result_span,
+                                    arm_type, value,
+                                    "every arm of a `match` expression must produce the same type");
+                                const unified: TypeRef = this.branch_result_type(result_value, result_type, arm_type);
+                                if (!unified.equals(result_type)) {
+                                    result_type = unified;
+                                    result_value = value;
+                                    result_span = value.span;
+                                }
+                            }
+                        }
+                    }
+                    _ => { this.dispatch_stmt(arm.body); }
+                }
+                this.scopes.restore_scope(save);
+            }
         }
         // An arm constructing a variant with no instance named takes the
         // instance the first arm that has one does, whichever arm that is.
@@ -5730,8 +5776,10 @@ type struct SemaVisitor {
     /// statement when it is an expression, typed against `expected`.  That
     /// expression is read by whatever holds the block, so it is typed as a
     /// value rather than visited as a statement, which would report it
-    /// discarded.
-    resolve_value_block(mut &this, block: BlockStmt*, expected: TypeRef) -> mut ExpressionNode* {
+    /// discarded.  A value that is a numeric constant is typed beside
+    /// `sibling`, the type the other arms agree on, by the operand rule
+    /// (`resolve_constant_beside`), when `sibling` is valid.
+    resolve_value_block(mut &this, block: BlockStmt*, expected: TypeRef, sibling: TypeRef) -> mut ExpressionNode* {
         const last_index: i64 = block.statements.length() - 1;
         for (mut j: i64 = 0; j < last_index; j++) {
             this.dispatch_stmt(block.statements[j]);
@@ -5742,8 +5790,12 @@ type struct SemaVisitor {
         mut value: mut ExpressionNode* = null;
         match (last.kind) {
             StmtKind::Expr(statement) => {
+                if (sibling.is_valid() && is_constant_numeric_expr(statement.expression)) {
+                    statement.expression = this.resolve_constant_beside(statement.expression, sibling, true);
+                } else {
+                    this.resolve_expr(statement.expression);
+                }
                 value = statement.expression;
-                this.resolve_expr(statement.expression);
             }
             _ => { this.dispatch_stmt(last); }
         }
@@ -5872,7 +5924,7 @@ type struct SemaVisitor {
             null
         };
         if (value_block != null) {
-            const value: ExpressionNode* = this.resolve_value_block(value_block, outer_expected);
+            const value: ExpressionNode* = this.resolve_value_block(value_block, outer_expected, TypeRef::invalid());
             if (value != null && value.has_resolved_type()) { arm_result = value.resolved_type; }
         } else {
             this.dispatch_stmt(body);
