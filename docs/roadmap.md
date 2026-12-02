@@ -640,6 +640,22 @@ below the passes, which imports nothing above it; the compilation context
 that ties the passes to code generation sits above that layer.  Then a test
 of the syntax tree links that layer alone.
 
+## The prelude as a dependency edge (after v1.0)
+
+Every module reaches the standard library's prelude without an import, and
+`ModuleGraph` records no edge for it, so `depends_on` answers false between
+a program's module and the prelude module it uses.  A question that asks
+which of two modules imports the other must therefore add a second clause
+for the prelude: E0308 puts its primary label on the declaration whose
+module imports the other's, by `depends_on`, or by the checked module being
+in the standard library while the other is not.
+
+The direction: the graph records the prelude as an edge from every module
+that receives it, so `depends_on` alone answers and the second clause is
+deleted.  Every walk over the graph's edges (the topological order, the
+reach table, incremental invalidation) then sees the edge, which is why it
+waits for its own branch.
+
 ## Compile-time execution
 
 Code runs at compile time by interpreting MIR, so it needs the pipeline

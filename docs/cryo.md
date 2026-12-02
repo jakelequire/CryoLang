@@ -2052,7 +2052,7 @@ const d: Cents = Cents::of(5);         // fine
 
 Visibility may also be declared per-field with a leading `private` / `public`. Within a struct, only `public:` and `private:` blocks are valid; `protected:` is refused (`E0117`).
 
-A method is declared in the module its declaration is written in: a `private` method in an `implement` block is private to the block's module, not to the module of the type it extends.
+A method is declared in the module its declaration is written in: a `private` method in an `implement` block is private to the block's module, not to the module of the type it extends. A private method, static or not, is refused outside its module whether it is called or its path is named as a value: `Cents::round(5)` and `const f: (i64) -> i64 = Cents::round;` are both `E0353` in `app::report` when `static round(n: i64) -> i64` is private.
 
 A destructure (`const { n: x }: Cents = c;`) binds every field of the type, so like a literal it may be written only where every field it binds is visible.
 
