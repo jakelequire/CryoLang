@@ -160,9 +160,10 @@ not done. The remaining limits are here so nobody rediscovers them:
   Use `make test-census` wherever the run is being taken as evidence; it
   reconciles what ran against the roster golden. `make test` stays for the
   working loop, where a pattern filter is the point.
-- **`cryo test --list` enumerates the UNIT suite only** - it returns before
-  the compile-fail and project suites. `roster-check` therefore enumerates
-  those two from the filesystem itself. Adding a project or a negative file
+- **`cryo test --list` names, it does not pin** - it lists the unit tests,
+  the compile-fail files and the projects a run would take, but not what
+  each checks, so `roster-check` reads the compile-fail files and projects
+  from the filesystem itself. Adding a project or a negative file
   means re-pinning the golden (`--merge` when ADDING; `--update` only when
   deliberately REMOVING). `--update` no longer deletes the other host's
   OS-gated entries - it keeps a golden entry whose test is still

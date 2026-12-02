@@ -90,7 +90,7 @@ or reads the store by identity.  Locked so far:
 | door | function | file | kind |
 |---|---|---|---|
 | `scope-value` | `Resolver::lookup_value` | `compiler/src/compiler/resolver/resolver.cryo` | bare identifier to its binding, value namespace |
-| `scope-type` | `Resolver::type_binding` | `compiler/src/compiler/resolver/resolver.cryo` | written type name, or a type path's first segment, to its binding in the writer's ribs; the name layer's `NameResolver::type_spelling_res` asks it and reads the binding's kind |
+| `scope-type` | `Resolver::type_binding` | `compiler/src/compiler/resolver/resolver.cryo` | written type name, or a type path's first segment, to its binding in the writer's ribs; the name layer's `NameResolver::type_spelling_res` asks it and reads the binding's kind, as do the name layer's other type questions (a generic parameter's shadowing, a path head's alias, an impl's target, a `new`, a struct literal's and an enum pattern's type, a value name that binds a type) |
 | `scope-type` | `Resolver::type_res_in_scope` | `compiler/src/compiler/resolver/resolver.cryo` | written type name's leaf, type namespace, walking outward from an explicit scope: a module's own scope |
 | `member-function` | `DeclarationIndex::lookup_family_entries` | `compiler/src/compiler/decl_index.cryo` | member: a function or method family, by owner and leaf; a generic type's own methods under the template itself (`FamilyOwner::Template`) |
 | `member-export` | `Resolver::exports_named` | `compiler/src/compiler/resolver/resolver.cryo` | member: a module's public declarations, by the module and leaf, read off its export list |
@@ -122,9 +122,8 @@ or reads the store by identity.  Locked so far:
 
 What this table does not say: that the tree obeys rule three. Other
 functions in `compiler/src` still look a spelling up - duplicates of a
-door (the rib walk `Resolver::lookup` beside `type_binding` and
-`lookup_value`, the four
-family readers beside `lookup_family_entries`) and lookups outside every
+door (the four family readers beside `lookup_family_entries`) and
+lookups outside every
 door. Those are conversions still to make: each becomes a door's body, a
 caller of a door, or an identity lookup.
 

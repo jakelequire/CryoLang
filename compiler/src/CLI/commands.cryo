@@ -710,7 +710,7 @@ implement enum CommandKind {
                 fmt::printf("  --suite=NAME       Run one suite alone: unit, compile-fail or\n");
                 fmt::printf("                     projects (default: all three, in that order)\n");
                 fmt::printf("  --ignored          Run only tests marked ignored\n");
-                fmt::printf("  --list             List matching unit tests without running them\n");
+                fmt::printf("  --list             List matching unit tests, compile-fail files and projects without running them\n");
                 fmt::printf("  --exact            A unit test's name must be one [pattern], whole\n");
                 fmt::printf("  -q, --quiet        Reduce test-runner output\n");
                 fmt::printf("  --jobs=N           Worker threads (0/auto = CPU count; 1 = sequential)\n");
@@ -2035,20 +2035,16 @@ type struct Executor {
 
         // `--suite=` runs one of the three suites alone, so a caller can run
         // them side by side; with none, all three run in order.  `--list`
-        // enumerates the unit suite only, so beside another suite it would
-        // run nothing at all, and is refused.
+        // names what each suite the run reads would run, and runs nothing.
         const suite: string = if (args.has_arg("suite")) { args.get_value("suite") } else { "" };
         if (!(suite == "" || suite == "unit" || suite == "compile-fail" || suite == "projects")) {
             fmt::eprintf("Error: --suite=%s names no suite; the suites are unit, compile-fail and projects.\n", suite);
             return 1;
         }
+        const listing: boolean = args.has_flag("list");
         const runs_unit: boolean = suite == "" || suite == "unit";
-        if (!runs_unit && args.has_flag("list")) {
-            fmt::eprintf("Error: --list enumerates the unit suite, which --suite=%s does not run.\n", suite);
-            return 1;
-        }
-        const runs_negative: boolean = !args.has_flag("list") && (suite == "" || suite == "compile-fail");
-        const runs_projects: boolean = !args.has_flag("list") && (suite == "" || suite == "projects");
+        const runs_negative: boolean = suite == "" || suite == "compile-fail";
+        const runs_projects: boolean = suite == "" || suite == "projects";
 
         mut config: instance::CompilerConfig = instance::CompilerConfig::default();
         if (args.has_arg("build-dir")) {
@@ -2183,6 +2179,26 @@ type struct Executor {
         // Compile-fail suite: run each tests/negative/*.cryo file through
         // `cryo check` and assert it fails with its declared error code.
         const proj_root: string = Executor::dir_of(config_path);
+        // `--list`: the unit runner named its tests; each other suite the
+        // run reads names what it would run, by the rule it runs by.
+        if (listing) {
+            libc::fflush(null);
+            if (runs_negative) {
+                const files: [String] = Executor::negative_files(
+                    path::Path::from(proj_root).join("tests/negative").as_path(), &patterns);
+                for (mut i: i64 = 0; i < files.length(); i++) {
+                    fmt::println(f"{files[i].as_str()}: compile-fail");
+                }
+            }
+            if (runs_projects) {
+                const projects: [String] = Executor::project_directories(
+                    path::Path::from(proj_root).join("tests/projects").as_path(), &patterns);
+                for (mut i: i64 = 0; i < projects.length(); i++) {
+                    fmt::println(f"{projects[i].as_str()}: project");
+                }
+            }
+            return exit_code;
+        }
         mut jobs_value: string = "";
         if (args.has_arg("jobs")) { jobs_value = args.get_value("jobs"); }
         const jobs: u32 = Executor::suite_jobs(jobs_value);
@@ -2226,7 +2242,7 @@ type struct Executor {
 
         // Patterns that select nothing in any suite the run reads fail it:
         // a misspelt pattern would otherwise run nothing and pass.
-        const selected_nothing: boolean = patterns.length() > 0 && !args.has_flag("list")
+        const selected_nothing: boolean = patterns.length() > 0
             && (!runs_unit || unit_matched_nothing) && neg_ran == 0 && proj_ran == 0;
         if (selected_nothing) {
             mut suites: [String] = [];
@@ -2253,37 +2269,34 @@ type struct Executor {
         // suite the run selected, sitting beneath the per-suite summary
         // blocks the suites already printed.  A suite is quoted when it
         // ran anything, and always when `--suite` named it, so a run of one
-        // suite that found nothing says so.  Skipped under --list (no real
-        // run happened).
-        if (!args.has_flag("list")) {
-            const overall_pass: boolean =
-                unit_ok && (neg_failures == 0) && (proj_failures == 0) && !selected_nothing;
-            const overall_active: boolean = Executor::neg_color_active(col_choice);
-            fmt::printf("\n%s\n", TEST_RULE_HEAVY);
-            if (overall_active && overall_pass) {
-                fmt::printf("  OVERALL  %sPASS%s", NEG_ANSI_GREEN, NEG_ANSI_RESET);
-            } else if (overall_active) {
-                fmt::printf("  OVERALL  %sFAIL%s", NEG_ANSI_RED, NEG_ANSI_RESET);
-            } else {
-                fmt::printf("  OVERALL  %s", if (overall_pass) { "PASS" } else { "FAIL" });
-            }
-            mut quoted: String = String::new();
-            if (runs_unit) {
-                const unit_label: string = if (unit_matched_nothing) { "none matched" } else { if (unit_ok) { "ok" } else { "failed" } };
-                quoted.append(fmt::format("; unit: %s", unit_label).as_str());
-            }
-            if (neg_ran > 0 || suite == "compile-fail") {
-                quoted.append(fmt::format("; compile-fail: %d passed", neg_ran - neg_failures).as_str());
-                if (neg_failures > 0) { quoted.append(fmt::format(", %d failed", neg_failures).as_str()); }
-            }
-            if (proj_ran > 0 || suite == "projects") {
-                quoted.append(fmt::format("; projects: %d passed", proj_ran - proj_failures).as_str());
-                if (proj_failures > 0) { quoted.append(fmt::format(", %d failed", proj_failures).as_str()); }
-            }
-            const listed: Str = quoted.as_str().strip_prefix("; ").unwrap_or(quoted.as_str());
-            fmt::printf("  (%.*s)\n", listed.length() as i32, listed.as_pointer());
-            fmt::printf("%s\n", TEST_RULE_HEAVY);
+        // suite that found nothing says so.
+        const overall_pass: boolean =
+            unit_ok && (neg_failures == 0) && (proj_failures == 0) && !selected_nothing;
+        const overall_active: boolean = Executor::neg_color_active(col_choice);
+        fmt::printf("\n%s\n", TEST_RULE_HEAVY);
+        if (overall_active && overall_pass) {
+            fmt::printf("  OVERALL  %sPASS%s", NEG_ANSI_GREEN, NEG_ANSI_RESET);
+        } else if (overall_active) {
+            fmt::printf("  OVERALL  %sFAIL%s", NEG_ANSI_RED, NEG_ANSI_RESET);
+        } else {
+            fmt::printf("  OVERALL  %s", if (overall_pass) { "PASS" } else { "FAIL" });
         }
+        mut quoted: String = String::new();
+        if (runs_unit) {
+            const unit_label: string = if (unit_matched_nothing) { "none matched" } else { if (unit_ok) { "ok" } else { "failed" } };
+            quoted.append(fmt::format("; unit: %s", unit_label).as_str());
+        }
+        if (neg_ran > 0 || suite == "compile-fail") {
+            quoted.append(fmt::format("; compile-fail: %d passed", neg_ran - neg_failures).as_str());
+            if (neg_failures > 0) { quoted.append(fmt::format(", %d failed", neg_failures).as_str()); }
+        }
+        if (proj_ran > 0 || suite == "projects") {
+            quoted.append(fmt::format("; projects: %d passed", proj_ran - proj_failures).as_str());
+            if (proj_failures > 0) { quoted.append(fmt::format(", %d failed", proj_failures).as_str()); }
+        }
+        const listed: Str = quoted.as_str().strip_prefix("; ").unwrap_or(quoted.as_str());
+        fmt::printf("  (%.*s)\n", listed.length() as i32, listed.as_pointer());
+        fmt::printf("%s\n", TEST_RULE_HEAVY);
         return exit_code;
     }
 
@@ -2571,6 +2584,43 @@ type struct Executor {
         return false;
     }
 
+    /// The compile-fail files under `neg_dir` that `patterns` select, in
+    /// directory order: each `.cryo` file there.  Empty when the directory
+    /// is missing.  What the suite runs, and what `--list` names.
+    static negative_files(neg_dir: path::Path, patterns: &[String]) -> [String] {
+        const cryo_extension: str::Str = str::Str::new(".cryo");
+        mut names: [String] = [];
+        match (Directory::entries(neg_dir)) {
+            Result::Ok(entries) => {
+                for (entry in entries) {
+                    const name: str::Str = entry.name();
+                    if (name.length() <= 5 || !name.ends_with(cryo_extension)) { continue; }
+                    if (Executor::selected(name, patterns)) { names.push(String::from_str(name)); }
+                }
+            }
+            Result::Err(_) => { }
+        }
+        return names;
+    }
+
+    /// The project directories under `projects_dir` that `patterns`
+    /// select, in directory order.  Empty when the directory is missing.
+    /// What the suite runs, and what `--list` names.
+    static project_directories(projects_dir: path::Path, patterns: &[String]) -> [String] {
+        mut names: [String] = [];
+        match (Directory::entries(projects_dir)) {
+            Result::Ok(entries) => {
+                for (entry in entries) {
+                    if (entry.is_directory() && Executor::selected(entry.name(), patterns)) {
+                        names.push(String::from_str(entry.name()));
+                    }
+                }
+            }
+            Result::Err(_) => { }
+        }
+        return names;
+    }
+
     /// Worker count for the compile-fail and project suites, resolved the way
     /// the unit runner resolves its own: `--jobs=N` (`cli_value`, "" when the
     /// flag is absent), else `CRYO_TEST_JOBS`; 0, neither, or a value that is
@@ -2641,37 +2691,27 @@ type struct Executor {
         // missing tests/negative, or patterns that match nothing here, print
         // no compile-fail section at all.
         const tmp: path::PathBuf = neg_tmp_path();
-        const cryo_extension: str::Str = str::Str::new(".cryo");
-        mut names:   [String] = [];
+        const names: [String] = Executor::negative_files(neg_dir, patterns);
         mut contents: [String] = [];
         mut expects:  [String] = [];
         mut job_of:   [i64]    = [];
         mut cmds:     [[SuiteAction]] = [];
-        match (Directory::entries(neg_dir)) {
-            Result::Ok(entries) => {
-                for (entry in entries) {
-                    const name: str::Str = entry.name();
-                    if (name.length() <= 5 || !name.ends_with(cryo_extension)) { continue; }
-                    if (!Executor::selected(name, patterns)) { continue; }
-                    const full: path::PathBuf = neg_dir.join(name);
-                    const content: String = Executor::read_file_or_empty(full.as_path());
-                    const expected: String = Executor::neg_code_from(content.as_str());
-                    if (expected.length() == 0) {
-                        job_of.push(-1);
-                    } else {
-                        const out_path: String = Executor::job_tmp_path(tmp.as_path(), cmds.length() as u64);
-                        job_of.push(cmds.length() as i64);
-                        mut command: String = f"{self_exe} check {full.as_path().as_str()}";
-                        if (stdlib_abs.length() > 0) { command.append(f" --stdlib={stdlib_abs}"); }
-                        command.append(f" > {out_path} 2>&1");
-                        cmds.push([SuiteAction::Shell(ShellRun { command: command, seconds: 0 })]);
-                    }
-                    names.push(String::from_str(name));
-                    contents.push(content);
-                    expects.push(expected);
-                }
+        for (mut ni: i64 = 0; ni < names.length(); ni++) {
+            const full: path::PathBuf = neg_dir.join(names[ni].as_str());
+            const content: String = Executor::read_file_or_empty(full.as_path());
+            const expected: String = Executor::neg_code_from(content.as_str());
+            if (expected.length() == 0) {
+                job_of.push(-1);
+            } else {
+                const out_path: String = Executor::job_tmp_path(tmp.as_path(), cmds.length() as u64);
+                job_of.push(cmds.length() as i64);
+                mut command: String = f"{self_exe} check {full.as_path().as_str()}";
+                if (stdlib_abs.length() > 0) { command.append(f" --stdlib={stdlib_abs}"); }
+                command.append(f" > {out_path} 2>&1");
+                cmds.push([SuiteAction::Shell(ShellRun { command: command, seconds: 0 })]);
             }
-            Result::Err(_) => { }
+            contents.push(content);
+            expects.push(expected);
         }
         if (names.length() == 0) {
             return NegSuiteResult { ran: 0, failures: 0, warnings: 0 };
@@ -3256,15 +3296,10 @@ type struct Executor {
         mut copy_of:    [String]   = [];
         mut specs:      [ProjSpec] = [];
         mut cmds:       [[SuiteAction]] = [];
-        const entries: DirectoryEntries = match (Directory::entries(projects_dir)) {
-            Result::Ok(listing) => { listing }
-            Result::Err(_)      => { return NegSuiteResult { ran: 0, failures: 0, warnings: 0 }; }
-        };
-        for (entry in entries) {
-            const name: str::Str = entry.name();
-            if (!Executor::selected(name, patterns)) { continue; }
+        const selected_names: [String] = Executor::project_directories(projects_dir, patterns);
+        for (mut si: i64 = 0; si < selected_names.length(); si++) {
+            const name: str::Str = selected_names[si].as_str();
             const proj_dir: path::PathBuf = projects_dir.join(name);
-            if (!entry.is_directory()) { continue; }
             const marker: path::PathBuf = proj_dir.as_path().join("test.json");
             mut spec: ProjSpec = ProjSpec::empty();
             mut verdict: i32 = 0;
