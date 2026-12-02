@@ -688,6 +688,13 @@ the comparison reads:
   `negative/<file>.cryo`, an example as `examples/<name>`, a unit-test file by
   its path under `tests/tests` (its object must move), or `archive:<path>` for
   a unit-test file the baseline fails through the stdlib archive.
+- `stdlib:<project>` in `tests/started-passing` - a project a standard-library
+  change alone makes pass.  The default run builds both compilers' programs
+  against this tree's stdlib, so both pass it there and its verdict is not
+  judged; a run against the baseline's own stdlib (below) requires the
+  baseline's census to fail it.  Its objects are left out of the comparison
+  in both runs, as a declared project's are.  It cannot be declared in
+  `tests/started-compiling`.
 - `moved:<project>` in `tests/started-passing` - a project both compilers
   build and pass whose objects the change moves on purpose (a codegen
   correction no assertion of the project observes).  The baseline's census

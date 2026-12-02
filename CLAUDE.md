@@ -255,7 +255,10 @@ not done. The remaining limits are here so nobody rediscovers them:
   `--require-identical`.  The cost: a tree test that uses stdlib API REV
   lacks fails the baseline (a unit test stops the whole unit build), and the
   run fails saying so - run the default mode, or the option against a REV
-  that has the API (the commit that added it).  A record made against REV's stdlib is keyed by that
+  that has the API (the commit that added it).  A project that the stdlib
+  change alone makes pass is declared `stdlib:<project>` in
+  tests/started-passing: only this run judges it, requiring the baseline to
+  fail it.  A record made against REV's stdlib is keyed by that
   stdlib's origin and text and is never read by a default run, nor the
   reverse.
 

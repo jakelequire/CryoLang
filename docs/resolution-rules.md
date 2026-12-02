@@ -133,6 +133,19 @@ Decisions Jake made in plain text on questions the rules above leave open.
 Each is stated as the behaviour it requires; whether the compiler has it
 yet is recorded with the change that builds it, not here.
 
+### 2026-12-02
+
+741. **A plain method may not name a parameter of its implementation.**
+     A method of an implementation whose parameters are lent to its
+     methods, when it takes no lent parameter itself, is its target's
+     plain method, so a parameter of the implementation its body names is
+     bound by nothing: no call of it says which
+     one it means.  It is refused where it first names one (E0322), and so
+     is any method naming a parameter the head names in neither its target
+     nor its trait's arguments and its where-clause does not derive.  A
+     call bound through a bound (`R: Convert<i64>`) that used to run such
+     a body is refused with it.  (Jake, the v1 freeze)
+
 ### 2026-11-29
 
 739. **A language item is known before any name is resolved.**  An item
