@@ -88,6 +88,13 @@ mut held_message: [u8; 1024] = [0; 1024];
 ![thread_local] ![config(panic_unwind)]
 mut g_panic_loc: Sys::Location = Sys::Location { file: null, line: 0, column: 0, function: null };
 
+/// Whether a panic raised on this thread is unwinding: set when it is raised,
+/// cleared when a catch takes it (`__cryo_panic_caught`). A panic raised
+/// while it is set - by a destructor its unwind runs - is a panic while
+/// panicking.
+![thread_local] ![config(panic_unwind)]
+mut unwinding: boolean = false;
+
 /// The thread ending the process after an uncaught panic, or 0 while none is
 /// (`Sys::end_panicking_process`). One record for the whole process, so not
 /// thread-local.
@@ -194,8 +201,18 @@ function read_uleb128(base: u8*, off: mut u64*) -> u64 {
 ///
 /// One implementation for both OSes: the raise side goes through the same
 /// Level-1 ABI either way.
+///
+/// A panic raised while this thread's panic unwinds is not raised: the panic
+/// being unwound is reported, then this one as raised again while unwinding,
+/// and the process ends at once, as under the abort strategy.
 ![no_mangle] ![config(panic_unwind)]
 function __cryo_panic(msg: string, loc: Sys::Location*) -> never {
+    if (unwinding) {
+        Sys::write_panic_report(Sys::PANIC_REPORT_OPENING, held_message_text(), &g_panic_loc);
+        Sys::write_panic_report(Sys::NESTED_PANIC_REPORT_OPENING, msg, loc);
+        Sys::end_panicking_process(&terminating_thread);
+    }
+    unwinding = true;
     // Stash the payload BEFORE raising: the raise transfers control to a
     // landing pad and never returns here, so a root `catch_unwind` reads these
     // back through the accessors to build its `Err(PanicInfo)`.
@@ -206,7 +223,7 @@ function __cryo_panic(msg: string, loc: Sys::Location*) -> never {
     mut i: u64 = 0;
     while (i < 6) { g_exn.private_[i] = 0; i = i + 1; }
     _Unwind_RaiseException(&g_exn as i64);
-    Sys::write_panic_report(held_message_text(), &g_panic_loc);
+    Sys::write_panic_report(Sys::PANIC_REPORT_OPENING, held_message_text(), &g_panic_loc);
     Sys::end_panicking_process(&terminating_thread);
 }
 
@@ -231,8 +248,13 @@ function __cryo_panic_taken_line() -> u32 { return g_panic_loc.line; }
 /// payload.
 ![no_mangle] ![config(panic_unwind)]
 function __cryo_panic_write_report() -> void {
-    Sys::write_panic_report(held_message_text(), &g_panic_loc);
+    Sys::write_panic_report(Sys::PANIC_REPORT_OPENING, held_message_text(), &g_panic_loc);
 }
+
+/// Called by a `catch_unwind` catch pad once the catch has taken the panic:
+/// its unwind is over, so a panic raised from here on is raised anew.
+![no_mangle] ![config(panic_unwind)]
+function __cryo_panic_caught() -> void { unwinding = false; }
 
 /// Called by the compiler-synthesized root-catch `main` wrapper when a panic
 /// unwinds all the way out (uncaught by any `catch_unwind`). The raising funnel
@@ -242,7 +264,7 @@ function __cryo_panic_write_report() -> void {
 /// 2), so all pending destructors executed before this point.
 ![no_mangle] ![config(panic_unwind)]
 function __cryo_panic_finish() -> never {
-    Sys::write_panic_report(held_message_text(), &g_panic_loc);
+    Sys::write_panic_report(Sys::PANIC_REPORT_OPENING, held_message_text(), &g_panic_loc);
     Sys::end_panicking_process(&terminating_thread);
 }
 

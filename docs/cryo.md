@@ -5836,9 +5836,15 @@ Under `unwind`:
   every `catch_unwind` and the catch around `main` without entering them (the
   frame that called `catch_unwind` drops nothing of its own on the way), and
   reaches the code that forced it.
-- A destructor that panics while an unwind is running it starts a new panic,
-  which replaces the first: the first panic's message is not reported, and the
-  unwind continues from the destructor's frame with the new one.
+- A panic raised while a panic on the same thread is unwinding - by a
+  destructor the unwind runs - is not unwound. The panic being unwound is
+  reported first, `panicked at <file>:<line>:<column> in <function>:
+  <message>`, then the new one as raised again while unwinding, `panicked
+  again while unwinding, at <file>:<line>:<column> in <function>: <message>`,
+  and the process ends at once with exit code 101, as under `abort`: no
+  further destructor runs, and no `catch_unwind` takes either panic. A panic
+  a `catch_unwind` has taken is no longer unwinding, so a panic raised after
+  the catch is reported and unwound as any other.
 
 **Build profiles.** A build runs under a named *profile* that supplies a
 default optimization level and debug-info setting and names the per-profile
