@@ -419,7 +419,7 @@ public:
         const libraries_whole: boolean = this.report_namespaces_outside_libraries(sink);
         if (!libraries_named || !libraries_whole) { return false; }
         if (!this.report_namespace_clashes(sink)) { return false; }
-        if (!this.report_module_lines_naming_no_file(intern, sink)) { return false; }
+        if (!this.report_module_lines(intern, sink)) { return false; }
 
         return this.discover_module(intern, graph, sink, entry_path);
     }
@@ -733,16 +733,36 @@ public:
         }
     }
 
-    /// Report every `module` line the pre-scan read that names no file
-    /// (E0500), and whether there was none.  A `module` line declares a file
-    /// of its own package, and every pre-scanned file's lines are read, so
-    /// whether a line is refused does not depend on which modules this
-    /// build imports.
-    report_module_lines_naming_no_file(mut &this, intern: InternTable*, sink: mut DiagnosticSink*) -> boolean {
+    /// Report every `module` line the pre-scan read that is written outside
+    /// an aggregator (E0511) or names no file (E0500), and whether there was
+    /// none.  A `module` line declares a file of its own package, written
+    /// only in its directory's `_module.cryo` or in its package's root file
+    /// (`PackageRoots::is_root_file`).  Every pre-scanned file's lines are
+    /// read, so whether a line is refused does not depend on which modules
+    /// this build imports.
+    report_module_lines(mut &this, intern: InternTable*, sink: mut DiagnosticSink*) -> boolean {
         this.resolve_module_lines(intern);
         mut all_found: boolean = true;
         for (mut k: i64 = 0; k < this.module_lines.length(); k++) {
             const line: &ModuleLine = &this.module_lines[k];
+            const writer: Path = Path::from(line.writer);
+            const aggregator: boolean = match (writer.file_name()) {
+                Option::Some(name) => { ModuleGraph::module_key(name) == ModuleGraph::module_key(Str::new("_module.cryo")) }
+                Option::None       => { false }
+            };
+            if (!aggregator && !this.package_roots.is_root_file(Str::new(line.writer))) {
+                all_found = false;
+                const directory_aggregator: PathBuf =
+                    writer.parent().unwrap_or(Path::from(".")).join(Str::new("_module.cryo"));
+                mut diag: Diagnostic = Diagnostic::error(
+                    ErrorCode::E0511_MODULE_LINE_OUTSIDE_AGGREGATOR,
+                    "a `module` line is written outside an aggregator");
+                diag = diag.at_with_label(line.at, "this file is neither its directory's `_module.cryo` nor its package's root file");
+                diag = diag.with_note("modules are declared only by an aggregator, `_module.cryo`, and by a package's root file: the program's entry point or a library's `lib.cryo`");
+                diag = diag.help(f"move this line into {directory_aggregator.as_path().as_str()}, the aggregator of this file's directory");
+                sink.emit(diag);
+                continue;
+            }
             if (line.target.length() > 0) { continue; }
             all_found = false;
             const written: string = intern.resolve(line.written);
@@ -1527,8 +1547,9 @@ public:
         // children, but this isn't a real data dependency; the parent doesn't
         // need its children compiled first.  Treating these as dependencies
         // creates false cycles (e.g., AST -> Specializer -> Types -> AST).
-        // A line naming no file was refused when the pre-scan read it
-        // (`report_module_lines_naming_no_file`), so it is passed over here.
+        // A line written outside an aggregator or naming no file was refused
+        // when the pre-scan read it (`report_module_lines`), so a line naming
+        // no file is passed over here.
         for (mut s: i64 = 0; s < scan.submodule_count; s++) {
             const sub_sym: SymbolStr = scan.submodule_paths[s];
             const sub_resolved: string = this.resolve_import_path(intern, sub_sym, file_path, PathLine::Declares);
