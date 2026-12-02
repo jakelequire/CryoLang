@@ -5104,15 +5104,16 @@ type struct CallResolver {
     }
 
     /// A method call's arguments as the impl-qualified form writes them:
-    /// the receiver first - by reference when it is neither a reference
-    /// nor a pointer already, as
+    /// the receiver first - by reference when it is neither a reference,
+    /// a pointer nor a trait object already, as
     /// the method form's auto-ref made it - and the call's own arguments
     /// after it, quoted from the source.
     receiver_call_args_text(mut &this, call: CallExpr*, member: MemberAccessExpr*) -> string {
         mut args_text: string = this.source_text(member.object.span);
         if (args_text.length() == 0) { args_text = "receiver"; }
         const recv_t: Type* = this.arena.lookup(member.object.resolved_type);
-        if (recv_t == null || (recv_t.kind != TypeKind::Reference && recv_t.kind != TypeKind::Pointer)) {
+        if (recv_t == null || (recv_t.kind != TypeKind::Reference && recv_t.kind != TypeKind::Pointer
+                && recv_t.kind != TypeKind::Object)) {
             args_text = "&" + args_text;
         }
         if (call.arguments.length() > 0) {
@@ -6181,7 +6182,9 @@ type struct CallResolver {
     /// (`TypeResolver::object_method_type`), and the arguments are checked
     /// against those parameters.  A method no such trait declares is E0358,
     /// one unavailable on an object E0314 with the reason, as is one whose
-    /// signature names an associated type the object leaves unbound.
+    /// signature names an associated type the object leaves unbound.  A
+    /// call naming no trait whose leaf two traits declare, neither
+    /// inheriting the other's, is E0156: the path form names the one meant.
     resolve_object_call(mut &this, visitor: mut SemaVisitor*, call_e: ExpressionNode*, call: mut CallExpr*,
                         member: mut MemberAccessExpr*, receiver_t: Type*) -> TypeRef {
         const object: ObjectType* = receiver_t.as_object();
@@ -6198,8 +6201,61 @@ type struct CallResolver {
         }
         // The trait the call names - its path's, `Debug::fmt(obj, f)` - is
         // the one whose method it calls.  A call naming none calls the
-        // nearest declaration of the leaf.
-        mut chosen: i64 = 0;
+        // nearest declaration of the leaf: one in a trait shadows those of
+        // the traits it inherits from.  Two declarations neither shadows -
+        // two supertraits' - are a tie only the path form chooses between,
+        // since an object's concrete type, whose implementations might, is
+        // not known.
+        // `inherits[j][k]`: member j's trait inherits member k's, so j's
+        // declaration shadows k's - unless k's inherits j's too, a cycle in
+        // which neither is nearer.
+        mut inherits: [[boolean]] = [];
+        for (mut j: i64 = 0; j < members.length(); j++) {
+            const chain: [DefId] = registry.trait_and_supertraits(members[j].trait_def);
+            mut row: [boolean] = [];
+            for (mut k: i64 = 0; k < members.length(); k++) {
+                mut reaches: boolean = false;
+                for (mut i: i64 = 1; i < chain.length(); i++) {
+                    if (chain[i].equals(members[k].trait_def)) { reaches = true; }
+                }
+                row.push(reaches);
+            }
+            inherits.push(row);
+        }
+        mut nearest: [i64] = [];
+        for (mut k: i64 = 0; k < members.length(); k++) {
+            mut shadowed: boolean = false;
+            for (mut j: i64 = 0; j < members.length(); j++) {
+                if (inherits[j][k] && !inherits[k][j]) { shadowed = true; }
+            }
+            if (!shadowed) { nearest.push(k); }
+        }
+        mut chosen: i64 = nearest[0];
+        if (!member.resolved_trait.is_valid() && nearest.length() > 1) {
+            const leaf: string = this.intern.resolve(member.member);
+            const args_text: string = this.receiver_call_args_text(call, member);
+            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0156_AMBIGUOUS_TRAIT_METHOD,
+                fmt::format("`%s` is declared by more than one trait `%s` has", leaf, this.arena.format_display(receiver_t)));
+            d = d.at_with_label(call.callee.span, fmt::format("which `%s` is meant here is ambiguous", leaf));
+            mut choices: string = "";
+            mut forms: string = "";
+            for (mut n: i64 = 0; n < nearest.length(); n++) {
+                const k: i64 = nearest[n];
+                const trait_leaf: string = this.intern.shown(this.ctx.defs.leaf_of(members[k].trait_def));
+                const declared: DeclarationNode* = registry.get_trait_decl(members[k].trait_def).methods[members[k].slot];
+                const note: string = fmt::format("candidate #%d: `%s::%s`", (n as i32) + 1, trait_leaf, leaf).into_raw();
+                d = if (declared.has_name_span()) { d.with_note_at(note, declared.name_span) } else { d.with_note(note) };
+                choices = if (n == 0) { trait_leaf } else { choices + " or " + trait_leaf };
+                const form: string = fmt::format("`%s::%s(%s)`", trait_leaf, leaf, args_text).into_raw();
+                forms = if (n == 0) { form } else { forms + " or " + form };
+            }
+            d = d.help(fmt::format("name the trait the call is meant through: %s", forms));
+            d = d.suggest(Suggestion::single(call_e.span,
+                fmt::format("<%s>::%s(%s)", choices, leaf, args_text).into_raw(),
+                "call it through the path of the trait meant", Applicability::HasPlaceholders));
+            this.ctx.emit_diagnostic(d);
+            return TypeRef::invalid();
+        }
         if (member.resolved_trait.is_valid()) {
             chosen = -1;
             for (mut k: i64 = 0; k < members.length(); k++) {
