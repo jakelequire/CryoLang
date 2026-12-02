@@ -133,7 +133,7 @@ manual dispatch.  As it stands:
 | census (`test-census`) | yes | yes, both hosts |
 | examples build | yes | yes, both hosts |
 | `lsp-check` | yes | yes, both hosts |
-| `cross-check` | yes | windows native only, though the gate's `--no-link` builds now run on a Linux host too (below) |
+| `cross-check` | yes | yes, both hosts |
 | `incremental-instance-check` | yes | yes, both hosts |
 | `incremental-runtime-check` | yes | yes, both hosts |
 | `check-fast` (the two self-tests) | yes | yes, both hosts |
@@ -164,9 +164,6 @@ itself cannot be checked object-for-object against `main`; compare against
 `naming-impl`'s tip instead.
 
 **Known red or unexercised.**
-- `make cross-check`, and with it `make verify`, cannot pass on a Linux
-  host: the compiler links the windows-gnu build there rather than stopping
-  at objects.  Run verify from Windows, or pass `--only` to leave cross out.
 - The release smoke runs the STAGED tree, not the archive, and the Windows
   tree under wine with llvm-mingw's `clang.exe` driving the link; nothing
   runs the zip on a Windows host with the mingw `gcc` an installed
@@ -335,9 +332,6 @@ normalised before the comparison.
 - **`scripts/` is restructured** into `gates/`, `pin/`, `release/`,
   `toolchain/` and `dev/` (ruling 273: the restructure happens after the
   merge).  Renames only, with every caller updated in the same commit.
-- **CI's Linux job runs cross-check.**  `cryo build --no-link` stops at
-  objects from either host, so the gate no longer needs mingw or the LLVM-C
-  import lib on Linux; CI still runs it from the Windows job only.
 - **The Windows release zip is tested on a real Windows host before the
   first tagged release** (ruling 323): unpacked, and a hello-world built and
   run with the mingw `gcc` an installed `cryo.exe` finds there.  Until then
