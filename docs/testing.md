@@ -694,7 +694,10 @@ the comparison reads:
   judged; a run against the baseline's own stdlib (below) requires the
   baseline's census to fail it.  Its objects are left out of the comparison
   in both runs, as a declared project's are.  It cannot be declared in
-  `tests/started-compiling`.
+  `tests/started-compiling`.  The line names no host and is judged on every
+  host the run is made on, so a project whose stdlib fix is gated to one OS
+  fails that run on the others, where the baseline's stdlib already passed
+  it.
 - `moved:<project>` in `tests/started-passing` - a project both compilers
   build and pass whose objects the change moves on purpose (a codegen
   correction no assertion of the project observes).  The baseline's census
