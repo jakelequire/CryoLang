@@ -691,9 +691,9 @@ with no diff to check it against.
   that never ran also prints nothing. The two are indistinguishable except by
   `projects: N passed` moving. After adding a project, check N went up.
 - **A test project needs a `test.json`** (`{"outcome": "collect"}`) beside its
-  `cryoconfig`, or `cryo test` skips the whole directory without a word. A
-  freshly added project with no marker reports the same green, same N, as
-  before it existed.
+  `cryoconfig`: every directory under `tests/projects/` is a project, and one
+  with no marker fails the run (`no test.json says how the project is
+  checked`).
 - cryoconfig keys are `project_name` / `entry_point` / `source_dir`.
 
 ## Enforcement (maintainer setup — not yet wired)

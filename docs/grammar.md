@@ -26,7 +26,15 @@ Statement          ::= VarDecl | FunctionDecl
                      | "unsafe" Block | AsmBlock | Block | Expr ";"
 
 Block              ::= "{" Statement* "}"
+ValueBlock         ::= "{" Statement* Expr? "}"
+                       (* the body of a match arm, a static match arm and a
+                          closure: every expression statement ends with `;`
+                          but the final one, the one before `}`, which may go
+                          without it and is the body's value.  Two
+                          expressions side by side are refused (E0100). *)
 Return             ::= "return" Expr? ";"
+                       (* the `;` is required before a `}` too (E0100, with a
+                          fix that inserts it) *)
 
 (*  Inline assembly.  The block body is raw target assembly (no string
     quoting); a mandatory `![arch(<arch>, <dialect>)]` directive above it
@@ -415,7 +423,7 @@ ImplQualPath       ::= "(" Type "for" Type ")" "::" MemberName TurbofishArgs?
                           group's own depth, which no expression carries. *)
 
 Lambda             ::= "move"? "(" (LambdaParam ("," LambdaParam)*)? ")" "->" Type
-                       Block                     (* function literal; captures
+                       ValueBlock                (* function literal; captures
                                                     its environment by value-copy
                                                     for Copy types and by move
                                                     otherwise.  `move` makes the
@@ -461,13 +469,13 @@ For                ::= "for" "("? ForInit Expr ";" Expr ")"? Block   (* C-style 
 ForInit            ::= VarDecl | Ident ":" Type ("=" Expr)? ";"
 
 Match              ::= "match" Cond "{" MatchArm* "}"
-MatchArm           ::= Pattern ("|" Pattern)* Guard? "=>" (Block | Expr ","?)
+MatchArm           ::= Pattern ("|" Pattern)* Guard? "=>" (ValueBlock | Expr ","?)
 Guard              ::= "if" Cond   (* checked after the pattern matches *)
 
 StaticMatch        ::= "static" "match" "(" Type ")" "{" StaticMatchArm* "}"
                        (* compile-time type dispatch; usable in statement or
                           expression position inside a generic body *)
-StaticMatchArm     ::= (Type ("|" Type)* | "_") "=>" (Block | Expr)
+StaticMatchArm     ::= (Type ("|" Type)* | "_") "=>" (ValueBlock | Expr)
                        (* one or more `|`-separated types share the arm's body;
                           `_` is the wildcard default *)
 

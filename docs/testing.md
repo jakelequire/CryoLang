@@ -132,8 +132,11 @@ type trait Fixture {
 Cryo runs drop glue on **every** scope exit - the success path and the
 early-return paths that `?` and `return Err(...)` take - so a fixture bound as a
 local is torn down on success *and* on assertion failure, with no per-test
-cleanup code. (A hard process abort/panic is the one path `Drop` cannot cover;
-there the OS reclaims everything.)
+cleanup code. A panic is covered too under `--panic=unwind`, the hosted
+default: it unwinds the test's frames, running each local's `Drop`, before the
+test is reported failed. An abort - a panic under `--panic=abort`, a crash, a
+test killed for its time limit - is the one path `Drop` cannot cover; there the
+OS reclaims everything.
 
 ```cryo
 type struct TmpDir { path: String; }
@@ -216,8 +219,11 @@ give each its own `![test]` function, or use a separate multi-module project
 
 Each test runs in **its own child process** - `fork` on POSIX, a
 `CreateProcessA` re-exec on Windows. A panic, abort, or crash in one test
-cannot corrupt or take down any other. Cryo has no in-process panic catch
-(`setjmp`/`longjmp`), so process isolation is the simplest correct option.
+cannot corrupt or take down any other. The runner catches no panic in its own
+process - `catch_unwind` does not compile under `--panic=abort` - so a test is
+isolated by its process under either strategy. A panicking test reports
+`panicked at ...` and exits 101, which fails it, on Windows as elsewhere; under
+`--panic=unwind` its destructors run first.
 
 A per-test wall-clock watchdog (default 60 s) kills a hung test and reports it
 as a timeout rather than letting the whole run stall.
@@ -245,7 +251,7 @@ exits 1. A unit test's name is its namespace path and function name
 | Flag | Effect |
 | --- | --- |
 | `--suite=unit\|compile-fail\|projects` | Run one suite alone; without it all three run, in that order |
-| `--list` | List matching unit tests without running them (refused beside `--suite=compile-fail` or `--suite=projects`) |
+| `--list` | List what the run would take without running it: matching unit tests (`<name>: test`), compile-fail files (`<file>: compile-fail`) and projects (`<directory>: project`), of the suites `--suite` selects |
 | `--ignored` | Run only the `![ignore]`-marked tests |
 | `--exact` | A unit test's name must be one `PATTERN`, whole, not contain one |
 | `-q`, `--quiet` | Terse output |
@@ -373,8 +379,10 @@ tests/projects/
         +-- lib.cryo
 ```
 
-A directory is recognized as a project by the presence of **`test.json`**.
-`cryo test` discovers each such project and drives this very compiler as a
+Every directory under `tests/projects/` is a project, and its **`test.json`**
+says how it is checked: a directory without one fails the run (`no test.json
+says how the project is checked`), so a project that forgot its marker never
+passes as a run of nothing. `cryo test` discovers each project and drives this very compiler as a
 subprocess to check it against its declared **outcome**. Projects report under a
 `projects` section in the normal `cryo test` output, and a project failure fails
 the overall run (non-zero exit).
