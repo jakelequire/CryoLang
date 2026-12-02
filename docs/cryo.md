@@ -5908,7 +5908,8 @@ stdlib modules they reach.
 `extern "C"` block's `#include` read - the named header and every non-system
 file it includes - the resolved knobs, the compiler binary, or the linked
 stdlib) and the artifact still exists, the build is skipped (`<name> is up to
-date`). Pass `--no-incremental` to force a full rebuild and refresh the
+date`). Under `emit_llvm` each module's `.ll` is an artifact too, so one that is
+missing makes the build run again. Pass `--no-incremental` to force a full rebuild and refresh the
 manifest.
 
 ### 23.3 `[link]`

@@ -640,6 +640,12 @@ below the passes, which imports nothing above it; the compilation context
 that ties the passes to code generation sits above that layer.  Then a test
 of the syntax tree links that layer alone.
 
+The test waiting on it, the measured split that was not enough, and the
+report of the defect are kept outside the repository, in
+`cryo-handoff-archive/pre-bugfix-final/`: `0439-ast-copy-keeps-desugar-sharing.repro.cryo`
+(the test, meant to land as `tests/tests/projects/ast_copy_keeps_desugar_sharing`),
+`names-package-split.patch` and `0439-compiler-library-ast-links-code-generation-and-llvm.md`.
+
 ## The prelude as a dependency edge (after v1.0)
 
 Every module reaches the standard library's prelude without an import, and
