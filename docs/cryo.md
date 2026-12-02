@@ -2121,7 +2121,7 @@ Every method that is not `static` writes its receiver: a method in a type body, 
 
 The receiver is the type the method is declared on, `This`. In a generic type's body that is the type over its own parameters, and in an `implement` block the type its head names, so a method of `type struct String<A = GlobalAllocator>` is a method of `String<NativeHeap>` as much as of `String<GlobalAllocator>`, and a method of `implement<A> trait Eq for String<A>` is one of every `String<A>`. A parameter's default never narrows it: the defaults fill a parameter a *use* of the type leaves out, and the receiver is not a use.
 
-In a method on `string`, `this` is the `string` itself whatever the receiver is written as, so `this.length()` and `const text: string = this;` read it, and `*this` is refused (`E0230`), with the edit to `this`.
+In a method on `string`, as on any type, `this` reads the receiver whatever it is written as, so `this.length()`, `const text: string = this;` and `*this` all read the `string`, as does `*this` in a generic body instantiated at `string`. `*s` on any other `string` is its first byte, a `char`.
 
 A method is reached only by calling it.  `r.area` with no call, where `area` is a method and no field has that name, names no value and is refused (E0204), with help saying to call it.
 
