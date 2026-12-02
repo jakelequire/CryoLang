@@ -20,7 +20,9 @@ import std::core::option::{ Option };
 import std::core::result::{ Result };
 import std::env;
 import std::fmt;
+import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
+import std::io::file_descriptor;
 import std::time::duration::{ Duration };
 
 import cryogate::core::child::{ Completion, Job, Outcome };
@@ -238,6 +240,42 @@ public type struct SelfTest {
         this.expect_outcome(Str::new("a child holding more memory than its cap is killed and reported capped"), runaway_done, Str::new("over its memory cap of 64 MiB"));
         this.expect(Str::new("the cap's kill happens once the child passes it"), runaway_done.seconds < 8.0, f"took {runaway_done.seconds} s");
         this.expect_outcome(Str::new("a child below its cap is left to finish"), &done[under_cap], Str::new("exit 0"));
+
+        // A run of many jobs leaves no descriptor of cryogate's open: the
+        // runtime hands out the lowest free one, so it is no higher after
+        // jobs that each opened a log and a pipe.  It may be lower: the
+        // process left running above may close its pipe meanwhile.
+        const before: i32 = SelfTest::lowest_free_descriptor(probe.as_str());
+        mut batch: Scheduler = Scheduler::new();
+        for (index in 0..SelfTest::DESCRIPTOR_JOBS) {
+            mut job: Job = SelfTest::probe_job(probe.as_str(), logs, f"descriptors-{index}".as_str());
+            job.argument(Str::new("print"));
+            job.argument(Str::new("to-standard-output"));
+            const _: i64 = batch.add(job, Cost::Light);
+        }
+        const batch_done: Array<Completion> = batch.run();
+        mut batch_failed: i64 = 0;
+        for (job in batch_done.iterate_references()) { if (!job.outcome.succeeded()) { batch_failed++; } }
+        const after: i32 = SelfTest::lowest_free_descriptor(probe.as_str());
+        this.expect(Str::new("a run of jobs leaves no descriptor open"), batch_failed == 0 && before >= 0 && after <= before,
+                    f"the lowest free descriptor was {before} before {SelfTest::DESCRIPTOR_JOBS} jobs and {after} after; {batch_failed} job(s) failed");
+    }
+
+    /// How many jobs the descriptor case runs: more than the descriptors
+    /// a job could leave below the runtime's table size would hide.
+    private const DESCRIPTOR_JOBS: i64 = 64;
+
+    /// The lowest descriptor the C runtime has free, read by opening the
+    /// file `path` and closing it again; -1 when it cannot be opened.
+    private static lowest_free_descriptor(path: Str) -> i32 {
+        return match (File::open(Path::from(path))) {
+            Result::Ok(mut file) => {
+                const descriptor: i32 = file.into_descriptor();
+                file_descriptor::close_file_descriptor(descriptor);
+                descriptor
+            }
+            Result::Err(_) => { -1 }
+        };
     }
 
     private heavy_lock(mut &this, logs: &RunLogs) -> void {
