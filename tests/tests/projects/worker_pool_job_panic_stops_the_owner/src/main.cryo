@@ -1,0 +1,67 @@
+/// The compiler's worker pool, driven as the threaded codegen drives it: the
+/// owner publishes jobs and waits on their `done` flags, asking the pool
+/// while it waits whether a worker stopped.  A job that panics ends its
+/// worker and is never done, so the owner must be stopped by a panic rather
+/// than wait for it forever.
+namespace main;
+
+import std::fmt;
+import std::core::intrinsics;
+import std::sync::atomic::{ Atomic, MemoryOrder };
+import std::thread;
+import std::time::duration::{ Duration };
+import compiler::utils::worker_pool::{ WorkerPool };
+
+type struct Job {
+    value: i32;
+
+    /// The pool's jobs: `values`, each with a `done` flag.
+    static table(values: [i32], jobs: mut [Job]*, done: mut [Atomic<u32>]*) -> void {
+        for (mut i: i64 = 0; i < values.length(); i++) {
+            (*jobs).push(Job { value: values[i] });
+            (*done).push(Atomic::<u32>::new(0));
+        }
+    }
+
+    /// Whether every flag in `done` is set.
+    static all_done(done: &[Atomic<u32>]) -> boolean {
+        for (mut i: i64 = 0; i < done.length(); i++) {
+            if (done[i].load(MemoryOrder::Acquire) == 0) { return false; }
+        }
+        return true;
+    }
+}
+
+function main() -> i32 {
+    const run = (job: mut Job*, worker: u32) -> void {
+        if ((*job).value == 2) { panic("job 2 panics", intrinsics::location()); }
+        (*job).value = (*job).value * 10;
+    };
+
+    mut jobs: [Job] = [];
+    mut done: [Atomic<u32>] = [];
+    Job::table([1, 3, 5], &jobs, &done);
+    mut pool: WorkerPool<Job> = WorkerPool::<Job>::new(0);
+    pool.start(jobs.as_mutable_pointer(), done.as_pointer(), 2, run);
+    pool.publish(3);
+    while (!Job::all_done(&done)) {
+        pool.close_on_a_stopped_worker();
+        thread::sleep(Duration::from_milliseconds(1));
+    }
+    pool.close();
+    fmt::printf("every job done: %d %d %d\n", jobs[0].value, jobs[1].value, jobs[2].value);
+
+    mut failing_jobs: [Job] = [];
+    mut failing_done: [Atomic<u32>] = [];
+    Job::table([1, 2, 3, 4], &failing_jobs, &failing_done);
+    mut failing_pool: WorkerPool<Job> = WorkerPool::<Job>::new(0);
+    failing_pool.start(failing_jobs.as_mutable_pointer(), failing_done.as_pointer(), 2, run);
+    failing_pool.publish(4);
+    fmt::printf("waiting on a pool whose job panics\n");
+    for (mut waited: i32 = 0; waited < 10000; waited++) {
+        failing_pool.close_on_a_stopped_worker();
+        thread::sleep(Duration::from_milliseconds(1));
+    }
+    fmt::printf("FAIL the owner still waits on a job that panicked\n");
+    return 1;
+}
