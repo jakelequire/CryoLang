@@ -700,6 +700,12 @@ language's features; each is a branch of its own after the merge.
   hand-written `match`, so every wire format with an enum (WebSocket's
   opcodes, HTTP/2's frame types) carries its own `op_from_u8`.  The
   conversion answers `Option` (or `TryFrom`) for a value no variant holds.
+- **A panic in a destructor during unwinding reports both panics** (after
+  v1.0).  The spec says the destructor's panic replaces the one being
+  unwound, whose message is never reported, so the panic that started it
+  all is lost.  The spec changes so that both are reported, the first
+  before the second: the panic in progress is reported before a panic
+  while panicking ends the process.
 
 ## Text and values: decided for after v1.0
 
