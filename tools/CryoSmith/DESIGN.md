@@ -1646,7 +1646,8 @@ generator never reads through an `Rc`.
    - **Each configuration's observation** of a seed is exactly one of:
      *printed* a line (exit 0, one hash line); *refused* (the compiler
      exited 1 with error diagnostics; their codes kept); *internal
-     error* (a refusal holding an `E09xx` code); *compile crash* (the
+     error* (a refusal holding an `E09xx` code, or `E0158`, a call
+     analysis accepted and bound to nothing); *compile crash* (the
      compiler died by a signal or an exit other than 0 and 1); *compile
      hang* (past `--build-limit`, default 300 s); *run crash* (the
      program exited non-zero, died by a signal, or printed something
@@ -1901,7 +1902,7 @@ generator never reads through an `Rc`.
      build limit. Its observation is smith-diff's (item 7), judged
      differently: a refusal with an error code and an acceptance are
      both fine; a compile crash, a compile hang, an internal error
-     (`E09xx`), a refusal printing no error code, and an acceptance of a
+     (`E09xx`, or `E0158`), a refusal printing no error code, and an acceptance of a
      marked edit (`acceptance [<operator>]`) are findings. The
      signature is the class, the operator and the first code or how the
      compiler ended, so one defect reached through many seeds is one

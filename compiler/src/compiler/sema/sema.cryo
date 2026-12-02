@@ -781,7 +781,8 @@ type struct SemaVisitor {
         this.enter_function(node_decl, TypeRef::invalid());
         this.visit_block(node.body);
         this.state.body_count += 1;
-        this.check_function_returns(node_decl);
+        this.check_body_returns(node.body, node.resolved_return_type,
+            f"function `{this.intern.resolve(node.name)}`", node_decl.span);
         this.check_opaque_return_item(node_decl);
         // Lower an `async function` into a Future state machine AFTER its body is
         // typed against the declared Output type. The generic case returned above.
@@ -969,7 +970,9 @@ type struct SemaVisitor {
         this.enter_function(method.func, method_this);
         this.visit_block(DeclarationNode::fn_of(method.func).body);
         this.state.body_count += 1;
-        this.check_function_returns(method.func);
+        const checked: FunctionDecl* = DeclarationNode::fn_of(method.func);
+        this.check_body_returns(checked.body, checked.resolved_return_type,
+            f"function `{this.intern.resolve(checked.name)}`", method.func.span);
         this.async_lower.end_body_check(method.func, displaced);
         // Lower AFTER the body is typed against the declared Output type,
         // exactly as `visit(FunctionDecl*)` does for a free function.
@@ -4607,7 +4610,20 @@ type struct SemaVisitor {
         }
         if (unary.op.kind == TokenType::Star) {
             const id: IdentifierExpr* = ExpressionNode::identifier_of(unary.operand);
-            if (id != null && this.names_receiver(id)) { return operand_type; }
+            if (id != null && this.names_receiver(id)) {
+                // A `string` receiver is passed as the `string` itself, so
+                // `*this` would read through its first byte.
+                const receiver: Type* = this.arena.lookup(operand_type);
+                if (receiver != null && receiver.kind == TypeKind::String && !unary.is_synthetic) {
+                    mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0230_INVALID_UNARY_OP,
+                        "cannot dereference `this` in a method on `string`");
+                    diag = diag.at_with_label(e.span, "`this` is the `string` itself, not a reference to it");
+                    diag = diag.suggest(Suggestion::machine_applicable(e.span, "this",
+                        "use `this`: it is the `string` value"));
+                    this.ctx.emit_diagnostic(diag);
+                }
+                return operand_type;
+            }
         }
         const result: TypeCheckResult = this.checker.check_unary_op(unary.op.kind, operand_type);
         if (!result.success) {
@@ -5510,13 +5526,22 @@ type struct SemaVisitor {
         return this.branch_result_type(if_expr.then_expr, then_type, else_type);
     }
 
-    /// The type a two-branch expression produces: its first branch's, unless
-    /// that branch is `null`, which converts to every pointer and so says
-    /// nothing about the value; the other branch's type then does.  Typed as
-    /// the `null`, the value read as `void*` and assigned to a pointer of any
-    /// type, whatever the other branch held.
+    /// The type a two-branch expression produces: the wider of its branches'
+    /// - the second's when the first converts to it implicitly and it does
+    /// not convert back - and otherwise the first's.  A literal branch takes
+    /// the type expected where the expression stands, so a wider branch
+    /// beside it types the expression, which then converts where it stands
+    /// as any value does.  A first branch that is `null` converts to every
+    /// pointer and so says nothing about the value; the other branch's type
+    /// then does.  Typed as the `null`, the value read as `void*` and
+    /// assigned to a pointer of any type, whatever the other branch held.
     branch_result_type(&this, first_expr: ExpressionNode*, first: TypeRef, second: TypeRef) -> TypeRef {
-        if (second.is_valid() && (!first.is_valid() || this.calls.sema_arg_is_null_literal(first_expr))) { return second; }
+        if (!second.is_valid()) { return first; }
+        if (!first.is_valid() || this.calls.sema_arg_is_null_literal(first_expr)) { return second; }
+        if (this.checker.check_compatibility(first, second) == TypeCompatibility::ImplicitConvert
+                && this.checker.check_compatibility(second, first) == TypeCompatibility::ExplicitCast) {
+            return second;
+        }
         return first;
     }
 
@@ -6217,9 +6242,12 @@ type struct SemaVisitor {
         if (!residual.is_valid()) { return TypeRef::invalid(); }
         // Inside a lowered `poll`, the async function's Output is what `?`
         // propagates out of; everywhere else it is the function's own return.
-        const fn_ret: TypeRef = if (this.state.async_poll_output.is_valid()) {
+        // Inside a `static match` arm it reads as the arm narrowed it, as
+        // the arm's `return` does: in a `u8` arm a declared `Result<T, E>`
+        // is `Result<u8, E>`.
+        const fn_ret: TypeRef = this.symbolic.symbolic_narrowed(if (this.state.async_poll_output.is_valid()) {
             this.state.async_poll_output
-        } else { this.state.return_type };
+        } else { this.state.return_type });
         // The function's return type must implement `FromResidual` of what
         // the operand returns early with.
         const head: mut ImplBlock* = this.from_residual_head(fn_ret, residual);
@@ -7365,23 +7393,24 @@ type struct SemaVisitor {
 
     // -- Control-flow / all-paths-return analysis --
 
-    check_function_returns(mut &this, func_decl: DeclarationNode*) -> void {
-        const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
-        if (func == null || func.body == null) { return; }
-        if (!this.return_type_requires_return(func.resolved_return_type)) { return; }
-        if (this.stmt_always_returns(func.body)) { return; }
-        const fn_name: string = this.intern.resolve(func.name);
+    /// Refuse (E0403) a body declared to return `ret` that can reach its end
+    /// without returning.  `subject` names what the body belongs to in the
+    /// message (a function, a method, a closure); `at` is where it is written.
+    check_body_returns(mut &this, body_stmt: Stmt*, ret: TypeRef, subject: String, at: SourceSpan) -> void {
+        if (body_stmt == null) { return; }
+        if (!this.return_type_requires_return(ret)) { return; }
+        if (this.stmt_always_returns(body_stmt)) { return; }
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0403_MISSING_RETURN,
-            fmt::format("function `%s` is declared to return a value but reaches the end of its body without returning", fn_name));
-        diag = diag.at(func_decl.span);
+            f"{subject} is declared to return a value but reaches the end of its body without returning");
+        diag = diag.at(at);
         diag = diag.with_note("every control-flow path through the body must end in `return <expr>`, a divergent call (e.g. `panic(...)`), or an infinite `loop { ... }` with no `break`");
         diag = diag.with_note("if a missing path is unreachable, end it with `return <default>` or `panic(\"unreachable\")`");
-        const body: BlockStmt* = func.body.as_block();
+        const body: BlockStmt* = body_stmt.as_block();
         if (body.statements.length() > 0) {
             const last: Stmt* = body.statements[body.statements.length() - 1];
             if (last != null && last.span.has_location()) {
                 const anchor: SourceSpan = SourceSpan::new(last.span.file, last.span.end_line, last.span.end_col, last.span.end_line, last.span.end_col);
-                const placeholder: string = this.default_return_expr_for(func.resolved_return_type);
+                const placeholder: string = this.default_return_expr_for(ret);
                 diag = diag.suggest(Suggestion::single(anchor, fmt::format("\nreturn %s;", placeholder).into_raw(),
                     "add a `return` at the end of the body", Applicability::HasPlaceholders));
             }

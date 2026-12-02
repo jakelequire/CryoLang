@@ -21,7 +21,7 @@
 /// that mono consumes AND (via substitution into the abstract return) the return type
 /// in `resolve_static_method_return_via_template`; the return path no longer re-derives.
 /// The literal-default site is HARDENED: an unannotated literal-only owner binding is
-/// E0307 (`emit_static_owner_literal_default`), not a silent i32 guess; range-literal
+/// E0307 (`emit_static_owner_cannot_infer`), not a silent i32 guess; range-literal
 /// sugar is exempt (`owner_is_range_family`).  `scope_is_generic_template` +
 /// `try_pin_overload_mangled_callee`'s no-op-on-template remain the "decline to pin"
 /// seams (sema must not pin the un-specialized template form mono will pin).
@@ -173,8 +173,8 @@ type struct ArgCandidates {
     count:      i64;
     variadic:   boolean;
     params:     [TypeRef];
-    /// The function of each candidate with the call's arity, in the order
-    /// `params` holds their parameters.
+    /// The method declaration of each candidate with the call's arity, in
+    /// the order `params` holds their parameters.
     declarations: [DeclarationNode*];
 
     static new(argc: i64) -> ArgCandidates {
@@ -1636,7 +1636,7 @@ type struct CallResolver {
             this.check_method_call_arg_types(visitor, call_e, call, callee_member, selected.chosen);
             this.check_symbolic_method_bounds(callee, callee_member, selected.chosen);
             const args_refused: boolean = this.ctx.diagnostics.errors_since(arg_snap) > 0;
-            const mret: TypeRef = this.resolve_method_call(visitor, callee_member, call,
+            const mret: TypeRef = this.resolve_method_call(visitor, call_e, callee_member, call,
                                                            selected, args_refused);
             // A pinned non-generic method's return type overrides `mret` for a
             // genuine overload, but NOT when `mret` is a generic method's per-call
@@ -1659,6 +1659,25 @@ type struct CallResolver {
             return mret;
         }
         if (ExpressionNode::scope_resolution_of(callee_node) != null) {
+            // A trait's path whose receiver is a trait object, `Debug::fmt(obj,
+            // f)`, is the method form of the call with the trait it names
+            // stamped on it: an object has no implementation written for it,
+            // and its method is the one that trait's place in the object's
+            // table holds (`resolve_object_call`).
+            const trait_path: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(callee_node);
+            if (trait_path.impl_trait == null && call.arguments.length() > 0 && call.arguments[0] != null
+                    && this.arena.object_behind_receiver(call.arguments[0].resolved_type) != null) {
+                const qualifier: TypeRef = this.types.scope_qualifier_type(trait_path);
+                const qualifier_t: Type* = this.arena.lookup(qualifier);
+                if (qualifier_t != null && qualifier_t.kind == TypeKind::Trait) {
+                    const named_trait: DefId = this.ctx.decl_index.def_of(qualifier, this.ctx.type_arena);
+                    const receiver: mut ExpressionNode* = call.arguments.remove(0);
+                    call.callee = ExpressionNode::member_access_expr(receiver, trait_path.member_name,
+                        trait_path.member_span, call.callee.span);
+                    this.stamp_trait_item(ExpressionNode::member_access_of(call.callee), named_trait);
+                    return this.resolve_call(visitor, call_e, call);
+                }
+            }
             // A call whose owner declares the member is checked against its
             // candidates even when none was selected, which is what reports
             // the arguments that selected none.
@@ -2040,11 +2059,14 @@ type struct CallResolver {
     /// mismatched count and the arity diagnostic would never run.  The only
     /// candidate is the call's whatever its arguments are, so a generic
     /// one's mismatches are reported against it.  Among several, a type
-    /// argument written on the call or on its path names the one generic
-    /// candidate; otherwise the arguments choose, typed: none when a
-    /// non-generic candidate accepts them, since that one is the call's
-    /// (and a generic that fits too ties with it), else the one generic
-    /// whose type parameters bind to them and whose where-clause they meet.
+    /// argument written on the call or on its path names a generic
+    /// candidate, the only one when there is one, and otherwise the one
+    /// generic that the written arguments and the call's fit; without one
+    /// the arguments choose, typed: none when a non-generic candidate
+    /// accepts them, since that one is the call's (and a generic that fits
+    /// too ties with it), else the one generic whose type parameters bind
+    /// to them and whose where-clause they meet.  Two generics that fit
+    /// call none: the call ties (`report_free_generic_tie`).
     /// A bare call and a module-qualified one ask this alike, so every path
     /// to a family agrees on which generic a call is.
     family_template_for_call(mut &this, callee: DefId, call: CallExpr*) -> const TemplateEntry* {
@@ -2065,23 +2087,20 @@ type struct CallResolver {
         mut written: boolean = call.generic_args.length() > 0;
         const path: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(call.callee);
         if (path != null && path.generic_args.length() > 0) { written = true; }
-        if (written) {
-            if (generic.length() == 1) { return generic[0]; }
-            return null;
-        }
+        if (written && generic.length() == 1) { return generic[0]; }
         mut arg_types: [TypeRef] = [];
         for (mut ai: i64 = 0; ai < call.arguments.length(); ai++) {
             const arg: ExpressionNode* = call.arguments[ai];
             if (arg == null || !arg.resolved_type.is_valid()) { return null; }
             arg_types.push(arg.resolved_type);
         }
-        for (mut pi: i64 = 0; pi < plain.length(); pi++) {
+        for (mut pi: i64 = 0; pi < plain.length() && !written; pi++) {
             if (this.signature_accepts(this.ctx.decl_index.entry_signature(plain[pi]), &arg_types)) { return null; }
         }
         mut chosen: const TemplateEntry* = null;
         for (mut gi: i64 = 0; gi < generic.length(); gi++) {
-            if (!this.template_fits(generic[gi], call, null, &arg_types)) { continue; }
-            if (this.where_bound_refuses(call, null, generic[gi])) { continue; }
+            if (!this.template_fits(generic[gi], call, path, &arg_types)) { continue; }
+            if (this.where_bound_refuses(call, path, generic[gi])) { continue; }
             if (chosen != null) { return null; }
             chosen = generic[gi];
         }
@@ -2238,7 +2257,24 @@ type struct CallResolver {
     check_generic_free_call(mut &this, call_e: ExpressionNode*, call: mut CallExpr*, ident: IdentifierExpr*,
                             refused: mut &boolean) -> TypeRef {
         const entry: const TemplateEntry* = this.find_fn_template_for_call(ident, call);
-        if (entry == null) { return TypeRef::invalid(); }
+        if (entry == null) {
+            // Written type arguments name a generic function of the family;
+            // when they and the arguments fit two, the call is a tie and
+            // calls neither.
+            if (call.generic_args.length() > 0) {
+                mut arg_types: [TypeRef] = [];
+                for (mut ai: i64 = 0; ai < call.arguments.length(); ai++) {
+                    const arg: ExpressionNode* = call.arguments[ai];
+                    if (arg == null || !arg.resolved_type.is_valid()) { return TypeRef::invalid(); }
+                    arg_types.push(arg.resolved_type);
+                }
+                if (this.report_free_generic_tie(call_e, call, ident.res.require("call_resolver:free-call tie").def_id(),
+                        null, &arg_types)) {
+                    *refused = true;
+                }
+            }
+            return TypeRef::invalid();
+        }
         const tmpl_decl: DeclarationNode* = entry.ast_node;
         const tmpl: FunctionDecl* = DeclarationNode::fn_of(tmpl_decl);
         if (tmpl == null) { return TypeRef::invalid(); }
@@ -2282,9 +2318,11 @@ type struct CallResolver {
                 }
                 return TypeRef::invalid();
             }
-            if (this.failed_inference_reported(call_e, call, entry, &inference) || !inference.all_bound()) {
+            if (this.failed_inference_reported(call_e, call, entry, &inference)) {
+                *refused = true;
                 return TypeRef::invalid();
             }
+            if (!inference.all_bound()) { return TypeRef::invalid(); }
             for (mut i: i64 = 0; i < bindings.length(); i++) { bindings[i] = inference.bindings[i]; }
         }
 
@@ -2762,9 +2800,15 @@ type struct CallResolver {
             }
             if (!fits && !ictx.conflict_from.is_valid()) {
                 // A generic type's bare template (`Option` for an `Option::None`
-                // nothing instantiates) is no type an argument has.
+                // nothing instantiates) is no type an argument has.  Any
+                // other type a mismatch can be judged against - one holding
+                // no type parameter, an instance not yet laid out included,
+                // or in the generic body under check one over that body's
+                // own parameters - is a misfit for a parameter it does not
+                // fit (`Wrap<T>` for `mut Wrap<U>*`).
                 const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(actual);
-                if (!this.free_infer_type_concrete(actual) || (template != null && template.base_type.equals(actual))) {
+                const judged: boolean = this.free_infer_type_concrete(actual) || this.symbolic.symbolic_names_one_type(actual);
+                if (!judged || (template != null && template.base_type.equals(actual))) {
                     inference.unjudged = true;
                 } else if (inference.misfit < 0) {
                     inference.misfit = i;
@@ -3131,7 +3175,6 @@ type struct CallResolver {
             const compat: TypeCompatibility = this.checker.check_compatibility(arg_ty, param_ty);
             if (compat == TypeCompatibility::Incompatible || this.pointer_needs_cast(arg_ty, param_ty, compat)) {
                 if (this.types.indirection_compatible(arg_ty, param_ty)) { continue; }
-                if (this.types.enum_int_compatible(arg_ty, param_ty)) { continue; }
                 return false;
             }
         }
@@ -3278,7 +3321,6 @@ type struct CallResolver {
             if (!this.types.arg_type_is_concrete(param_ty)) { continue; }
             if (this.checker.check_compatibility(arg_ty, param_ty) != TypeCompatibility::Incompatible) { continue; }
             if (this.types.indirection_compatible(arg_ty, param_ty)) { continue; }
-            if (this.types.enum_int_compatible(arg_ty, param_ty)) { continue; }
             this.try_apply_implicit_conversion(visitor, &call.arguments, i, arg, arg_ty, param_ty);
         }
     }
@@ -3405,7 +3447,6 @@ type struct CallResolver {
                     TraitConversionOutcome::Mismatch => { }
                 }
                 if (this.types.indirection_compatible(arg_ty, param_ty)) { continue; }
-                if (this.types.enum_int_compatible(arg_ty, param_ty)) { continue; }
                 if (this.try_apply_implicit_conversion(visitor, args, i, arg, arg_ty, param_ty)) { continue; }
                 this.diag.emit_type_mismatch_with_value(
                     ErrorCode::E0214_ARGUMENT_MISMATCH, arg.span, param_ty, arg_ty,
@@ -3551,7 +3592,7 @@ type struct CallResolver {
                     // (`Array<T>`) or one written with its parameters, whose
                     // copies are checked where they are minted.
                     const own: boolean = this.symbolic.symbolic_params_settle(base_ref);
-                    if (own || !this.types.contains_generic_param(base_ref)) {
+                    if (own ||!this.types.contains_generic_param(base_ref)) {
                         this.check_args_on_template(visitor, call_e, call, member, base_ref,
                             own && chosen_method == null, chosen_method != null && !own);
                     }
@@ -3781,12 +3822,34 @@ type struct CallResolver {
     /// them, unless the selection `bound` the call to one of them.
     /// `unbound_in_body` is a call on a generic body's own instantiation
     /// (`Array<T>`) the selection bound to nothing, which nothing after this
-    /// refuses.
+    /// refuses.  Two traits providing the name at the call's arity is the
+    /// tie a minted receiver reports (E0156), whether each impl is written
+    /// for the template or for this instantiation.
     check_args_on_template(mut &this, visitor: mut SemaVisitor*, call_e: ExpressionNode*, call: mut CallExpr*,
                            member: MemberAccessExpr*, owner_inst: TypeRef, unbound_in_body: boolean,
                            bound: boolean) -> void {
         mut found: ArgCandidates = ArgCandidates::new(call.arguments.length());
         if (!this.collect_on_template(visitor, call, member, owner_inst, &found)) { return; }
+        if (!member.resolved_trait.is_valid()) {
+            mut tie_traits: [DefId] = [];
+            mut tie_spans: [SourceSpan] = [];
+            for (mut di: i64 = 0; di < found.declarations.length(); di++) {
+                const cand_decl: DeclarationNode* = DeclarationNode::method_of(found.declarations[di]).func;
+                const cand: FunctionDecl* = DeclarationNode::fn_of(cand_decl);
+                if (cand == null || !cand.origin_trait.is_valid()) { continue; }
+                mut seen_trait: boolean = false;
+                for (mut ti: i64 = 0; ti < tie_traits.length(); ti++) {
+                    if (tie_traits[ti].equals(cand.origin_trait)) { seen_trait = true; break; }
+                }
+                if (seen_trait) { continue; }
+                tie_traits.push(cand.origin_trait);
+                tie_spans.push(if (cand_decl.has_name_span()) { cand_decl.name_span } else { cand_decl.span });
+            }
+            if (tie_traits.length() > 1) {
+                this.report_method_call_tie(call, member, owner_inst, &tie_traits, &tie_spans);
+                return;
+            }
+        }
         if (found.count == 1) {
             const snap: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
             this.check_args_against_params(visitor, &call.arguments, found.params.as_slice());
@@ -3991,11 +4054,12 @@ type struct CallResolver {
     /// module-qualified one alike, whichever declaration the name layer
     /// stamped; the caller keeps whatever it pinned, so the tie is the one
     /// error the call reports.  A type argument, on the call or on the path
-    /// `scope` (null for a bare call), names the generic function, so no tie.
+    /// `scope` (null for a bare call), names a generic function, so no
+    /// non-generic one ties; two generic functions that the written type
+    /// arguments and the call's arguments both fit still do.
     report_free_generic_tie(mut &this, call_e: ExpressionNode*, call: CallExpr*, callee: DefId,
                             scope: ScopeResolutionExpr*, arg_types: &[TypeRef]) -> boolean {
-        if (call.generic_args.length() > 0) { return false; }
-        if (scope != null && scope.generic_args.length() > 0) { return false; }
+        const written: boolean = call.generic_args.length() > 0 || (scope != null && scope.generic_args.length() > 0);
         const entries: [OverloadId] = this.family_entries(callee);
         if (entries.length() < 2) { return false; }
         mut plain: OverloadId = OverloadId::invalid();
@@ -4006,7 +4070,7 @@ type struct CallResolver {
             const f_decl: DeclarationNode* = d;
             const f: FunctionDecl* = DeclarationNode::fn_of(f_decl);
             if (f.generic_params.length() == 0) {
-                if (!plain.is_valid()
+                if (!written && !plain.is_valid()
                         && this.signature_accepts(this.ctx.decl_index.entry_signature(entries[i]), arg_types)) {
                     plain = entries[i];
                 }
@@ -4014,8 +4078,8 @@ type struct CallResolver {
             }
             const t: const TemplateEntry* = this.ctx.generic_registry.template_of(f.def);
             if (t == null || t.kind != TemplateKind::Function) { continue; }
-            if (!this.template_fits(t, call, null, arg_types)) { continue; }
-            if (this.where_bound_refuses(call, null, t)) { continue; }
+            if (!this.template_fits(t, call, scope, arg_types)) { continue; }
+            if (this.where_bound_refuses(call, scope, t)) { continue; }
             generics.push(entries[i]);
         }
         if (generics.length() == 0 || (!plain.is_valid() && generics.length() < 2)) { return false; }
@@ -4028,7 +4092,9 @@ type struct CallResolver {
                 tie = tie.with_note_at(fmt::format("candidate #%d: `%s`, generic", (i + 1) as i32, leaf),
                     this.ctx.decl_index.entry_span(generics[i]));
             }
-            tie = tie.help("no generic function is preferred over another; rename one of them");
+            tie = tie.help(if (written) {
+                "the type arguments written fit more than one of them, and no generic function is preferred over another; rename one of them"
+            } else { "no generic function is preferred over another; rename one of them" });
             this.ctx.emit_diagnostic(tie);
             return true;
         }
@@ -4379,7 +4445,8 @@ type struct CallResolver {
     /// Pin a method call to the method's own registered entry.  The node is
     /// the declaration sema bound the call to; its entry carries the symbol
     /// registration computed for it - a `![symbol]` link name, a generic
-    /// specialization's `$MG` disambiguator, a trait impl's trait - so
+    /// specialization's type arguments on its member segment, a trait
+    /// impl's trait - so
     /// nothing is mangled here.  A method the index never registered (a
     /// deferred combinator template) is left unpinned.
     pin_method_callee(mut &this, call: mut CallExpr*, mn_decl: DeclarationNode*, is_static: boolean) -> void {
@@ -4458,7 +4525,7 @@ type struct CallResolver {
         if (through_field) { return Selection::none(); }
         // A call that is already bound stays bound.  Mono binds a generic
         // method call to the specialization it minted - a clone with no
-        // generic parameters left, under the `$MG` symbol - and selecting
+        // generic parameters left, under its instance symbol - and selecting
         // again here can only find the TEMPLATE, which a parameterless method
         // (`v.as<Str>()`) matches exactly.
         const bound: OverloadId = call.resolved_callee.decl_entry();
@@ -4603,6 +4670,11 @@ type struct CallResolver {
         }
         if (want_trait.is_valid() && this.select_in_set(visitor, call, member, base_ref, base_t,
                 methods_ref, &arg_types, tmpl, want_trait, true, &sel)) {
+            if (tmpl == null && this.report_implementation_tie(call, member, base_ref, methods_ref, &arg_types, sel)) {
+                mut tied: Selection = Selection::none();
+                tied.reported = true;
+                return tied;
+            }
             if (tmpl == null) { this.check_trait_item_table(call, member, base_ref, sel.chosen); }
             this.pin_minted_method(call, sel, base_ref);
             return this.commit_selection(visitor, call, sel);
@@ -4620,6 +4692,11 @@ type struct CallResolver {
         }
         if (this.select_in_set(visitor, call, member, base_ref, base_t, methods_ref,
                 &arg_types, tmpl, DefId::invalid(), true, &sel)) {
+            if (tmpl == null && this.report_implementation_tie(call, member, base_ref, methods_ref, &arg_types, sel)) {
+                mut tied: Selection = Selection::none();
+                tied.reported = true;
+                return tied;
+            }
             if (tmpl == null || !this.types.contains_generic_param(owner_inst)) {
                 this.report_generic_tie(visitor, call, member, base_ref, base_t,
                     methods_ref, &arg_types, tmpl, owner_inst, true, sel.chosen);
@@ -4972,15 +5049,72 @@ type struct CallResolver {
             traits, decl_spans, args_text, true);
     }
 
+    /// E0156 for a method call `recv.member(args)` that a trait implemented
+    /// for `owner` at several argument lists answers in more than one of
+    /// those implementations: the arguments bind the method `sel` chose and
+    /// another implementation's method of the trait at the same tier, so
+    /// they choose neither (`Tag<i64>` and `Tag<i32>` both delivering
+    /// `twice(&this)`).  Never a pick by the order the implementations are
+    /// written; the impl-qualified path's head names one.  Arguments that
+    /// bind one implementation's method better than the other's choose it.
+    /// True when reported.  Silent over a receiver that still holds a
+    /// generic body's parameters: each copy of the body is asked.
+    report_implementation_tie(mut &this, call: CallExpr*, member: MemberAccessExpr*, owner: TypeRef,
+                              methods_ref: &Slice<MethodInfo>, arg_types: &[TypeRef], sel: Selection) -> boolean {
+        if (sel.chosen == null || this.types.contains_generic_param(owner)) { return false; }
+        const named: [DeclarationNode*] = this.ctx.decl_index.methods_named(FamilyOwner::Type(owner), member.member);
+        mut chosen_at: i64 = -1;
+        for (mut mi: i64 = 0; mi < methods_ref.length() && chosen_at < 0; mi++) {
+            const node: DeclarationNode* = methods_ref.get_reference(mi).unwrap().ast_node;
+            if (node == sel.chosen) { chosen_at = mi; }
+        }
+        if (chosen_at < 0) { return false; }
+        const origin: DefId = this.method_origin_trait(methods_ref.get_reference(chosen_at).unwrap());
+        if (!origin.is_valid()) { return false; }
+        const heads: [DeclarationNode*] = this.ctx.generic_registry.heads_for(origin, owner, this.intern);
+        if (heads.length() < 2) { return false; }
+        mut tied: boolean = false;
+        for (mut mi: i64 = 0; mi < methods_ref.length() && !tied; mi++) {
+            const m: MethodInfo* = methods_ref.get_reference(mi).unwrap();
+            if (mi == chosen_at || m.is_static || !DeclarationIndex::holds_method(&named, m.ast_node)) { continue; }
+            if (!this.method_origin_trait(m).equals(origin)) { continue; }
+            const m_decl: DeclarationNode* = m.ast_node;
+            const mfn_decl: DeclarationNode* = DeclarationNode::method_of(m_decl).func;
+            tied = this.method_args_bind(call, arg_types, m.param_types.as_slice(),
+                this.method_type_is_variadic(m.function_type), sel.tier, mfn_decl, null);
+        }
+        if (!tied) { return false; }
+        const trait_leaf: string = this.intern.shown(this.ctx.defs.leaf_of(origin));
+        const owner_shown: string = this.arena.resolve_display_name_short(owner);
+        const leaf: string = this.intern.resolve(member.member);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0156_AMBIGUOUS_TRAIT_METHOD,
+            f"`{trait_leaf}` is implemented for `{owner_shown}` more than once, and more than one implementation's `{leaf}` accepts these arguments");
+        d = d.at_with_label(call.callee.span, "which implementation is meant here is ambiguous");
+        const args_text: string = this.receiver_call_args_text(call, member);
+        mut help: string = "";
+        for (mut h: i64 = 0; h < heads.length(); h++) {
+            const head_str: string = TypeAnnotation::spell(DeclarationNode::impl_of(heads[h]).trait_annotation, this.intern);
+            d = d.with_note_at(f"candidate #{h + 1}: `implement trait {head_str} for {owner_shown}`", heads[h].span);
+            const form: string = f"`({head_str} for {owner_shown})::{leaf}({args_text})`".into_raw();
+            help = if (help.length() == 0) { form } else { help + " or " + form };
+        }
+        d = d.help(f"name the implementation with the impl-qualified path: {help}");
+        this.ctx.emit_diagnostic(d);
+        return true;
+    }
+
     /// A method call's arguments as the impl-qualified form writes them:
-    /// the receiver first - by reference when it is not one already, as
+    /// the receiver first - by reference when it is neither a reference
+    /// nor a pointer already, as
     /// the method form's auto-ref made it - and the call's own arguments
     /// after it, quoted from the source.
     receiver_call_args_text(mut &this, call: CallExpr*, member: MemberAccessExpr*) -> string {
         mut args_text: string = this.source_text(member.object.span);
         if (args_text.length() == 0) { args_text = "receiver"; }
         const recv_t: Type* = this.arena.lookup(member.object.resolved_type);
-        if (recv_t == null || recv_t.kind != TypeKind::Reference) { args_text = "&" + args_text; }
+        if (recv_t == null || (recv_t.kind != TypeKind::Reference && recv_t.kind != TypeKind::Pointer)) {
+            args_text = "&" + args_text;
+        }
         if (call.arguments.length() > 0) {
             const first: ExpressionNode* = call.arguments[0];
             const last: ExpressionNode* = call.arguments[call.arguments.length() - 1];
@@ -6062,8 +6196,28 @@ type struct CallResolver {
             this.ctx.emit_diagnostic(d);
             return TypeRef::invalid();
         }
-        const declaring: DefId = members[0].trait_def;
-        const slot: i64 = members[0].slot;
+        // The trait the call names - its path's, `Debug::fmt(obj, f)` - is
+        // the one whose method it calls.  A call naming none calls the
+        // nearest declaration of the leaf.
+        mut chosen: i64 = 0;
+        if (member.resolved_trait.is_valid()) {
+            chosen = -1;
+            for (mut k: i64 = 0; k < members.length(); k++) {
+                if (members[k].trait_def.equals(member.resolved_trait)) { chosen = k; }
+            }
+            if (chosen < 0) {
+                const named_leaf: string = this.intern.shown(this.ctx.defs.leaf_of(member.resolved_trait));
+                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
+                    fmt::format("`%s` does not implement `%s`", this.arena.format_display(receiver_t), named_leaf));
+                d = d.at_with_label(at, fmt::format("`%s` is not `%s` or a trait it inherits from",
+                    named_leaf, this.intern.shown(this.ctx.defs.leaf_of(object.trait_def))));
+                d = d.help("an object has the methods of its own trait and of the traits that trait inherits from; name one of those");
+                this.ctx.emit_diagnostic(d);
+                return TypeRef::invalid();
+            }
+        }
+        const declaring: DefId = members[chosen].trait_def;
+        const slot: i64 = members[chosen].slot;
         const method: DeclarationNode* = registry.get_trait_decl(declaring).methods[slot];
         const reason: string = registry.method_object_unavailable(method);
         if (reason.length() > 0) {
@@ -6141,7 +6295,7 @@ type struct CallResolver {
     /// The type of a method call.  Which method it names was answered by
     /// the selection (`bind_method_on_receiver`), whose answer is `selected`;
     /// `args_refused` is whether the argument check reported this call.
-    resolve_method_call(mut &this, visitor: mut SemaVisitor*, member: mut MemberAccessExpr*,
+    resolve_method_call(mut &this, visitor: mut SemaVisitor*, call_e: ExpressionNode*, member: mut MemberAccessExpr*,
                         call: mut CallExpr*, selected: Selection, args_refused: boolean) -> TypeRef {
         const member_e: mut ExpressionNode* = call.callee;
         const obj_type: TypeRef = visitor.resolve_receiver(member.object);
@@ -6288,6 +6442,51 @@ type struct CallResolver {
                 if (member.resolved_trait.is_valid() && member.resolved_trait_slot >= 0) {
                     call.template_recv = visitor.receiver_subject(obj_type);
                 }
+                // The call is checked here against the method the trait
+                // declares, seen through the bound - the bound's trait
+                // arguments put in and `This` the receiver - as a call on a
+                // concrete receiver is against the method it names: no copy
+                // of the body is checked again.  Its arguments' types are
+                // judged where the method has no type parameters of its own
+                // and the trait's are all known.  `This` in a trait's default
+                // is not checked here: each implementation's copy of the
+                // default is checked against the method it implements.
+                const bound_subject: TypeRef = this.binding.peel_all_indirection(obj_type);
+                const subject_t: Type* = this.arena.lookup(bound_subject);
+                const on_this: boolean = subject_t != null && subject_t.kind == TypeKind::GenericParam
+                    && this.arena.is_this_placeholder(subject_t.as_generic_param());
+                if (!on_this && dir.named().is_valid() && member.resolved_trait.equals(dir.named())
+                        && member.resolved_trait_slot >= 0) {
+                    const tdecl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(member.resolved_trait);
+                    const declared: FunctionDecl* = if (tdecl != null && member.resolved_trait_slot < tdecl.methods.length()) {
+                        DeclarationNode::fn_of(tdecl.methods[member.resolved_trait_slot])
+                    } else { null };
+                    if (declared != null && !declared.is_variadic) {
+                        const trait_args: [TypeRef] = dir.bound_args();
+                        mut params: [TypeRef] = [];
+                        for (mut pi: i64 = 0; pi < declared.parameters.length(); pi++) {
+                            const pp: VarDecl* = DeclarationNode::var_of(declared.parameters[pi]);
+                            if (pp == null || pp.is_receiver()) { continue; }
+                            mut param_ty: TypeRef = pp.resolved_type;
+                            if (trait_args.length() > 0) {
+                                param_ty = this.ctx.type_resolver.substitute_trait_arguments(
+                                    param_ty, member.resolved_trait, &trait_args);
+                            }
+                            params.push(this.binding.subst_this_in_trait_return(param_ty, bound_subject));
+                        }
+                        if (call.arguments.length() != params.length()) {
+                            this.diag.emit_method_arity_error(call_e, member.member, "method", params.length(),
+                                call.arguments.length(), false, &params);
+                            return TypeRef::invalid();
+                        }
+                        if (declared.generic_params.length() == 0
+                                && (tdecl.generic_params.length() == 0 || trait_args.length() > 0)) {
+                            const bound_snap: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+                            this.check_args_against_params(visitor, &call.arguments, params.as_slice());
+                            if (this.ctx.diagnostics.errors_since(bound_snap) > 0) { return TypeRef::invalid(); }
+                        }
+                    }
+                }
                 const typed_ret: TypeRef = this.bound_return_at_call_args(member, call, abs_ret);
                 member_e.set_resolved_type(typed_ret);
                 return typed_ret;
@@ -6385,6 +6584,12 @@ type struct CallResolver {
                 this.refuse_static_through_value(member_e, member, target);
                 return TypeRef::invalid();
             }
+            // The arguments are checked against the target's methods as a
+            // call written on the target is: one the selection could not
+            // bind them to is refused at its argument.
+            const target_snap: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+            this.check_method_call_arg_types(visitor, call_e, call, member, on_target.chosen);
+            if (this.ctx.diagnostics.errors_since(target_snap) > 0) { return TypeRef::invalid(); }
             if (this.writes_receiver(on_target.chosen)) {
                 visitor.refuse_read_only_call(visitor.access_within(member.object),
                     member.member_span);
@@ -7342,7 +7547,7 @@ type struct CallResolver {
         // trait that delivers nothing leaves the path to the bare reading.
         if (scope.resolved_trait.is_valid()) {
             const directed: [OverloadId] = this.trait_delivered_entries(FamilyOwner::Type(owner), scope.resolved_trait, member_sym);
-            if (directed.length() > 0 && this.pin_trait_delivered_call(call, scope, &directed, owner)) { return; }
+            if (directed.length() > 0 && this.pin_trait_delivered_call(call, scope, &directed, owner) == 1) { return; }
         }
         if (this.try_pin_static_method_overload(call_e, call, scope, owner, member_sym)) { return; }
         // Single-entry static method: pin the entry, consistent with
@@ -8481,26 +8686,26 @@ type struct CallResolver {
     /// Pin `call` to the one of `entries` its arguments select, with the two
     /// passes every static pin uses, and type the path from that entry:
     /// the implementation's signature, not the trait declaration's, which
-    /// may spell it in terms the impl decides.  Answers whether one was
-    /// pinned.  An argument with no type yet, or a fit count other than one,
-    /// pins nothing; a wrong count or a wrong type is reported by the
-    /// argument checks, and the one mismatch those accept - a shared
-    /// reference where the parameter is exclusive - is reported here.
+    /// may spell it in terms the impl decides.  Answers how many entries the
+    /// arguments fit, the call pinned when that is one.  An argument with no
+    /// type yet pins nothing and fits none; a wrong count or a wrong type is
+    /// reported by the argument checks, and the one mismatch those accept - a
+    /// shared reference where the parameter is exclusive - is reported here.
     pin_trait_delivered_call(mut &this, call: mut CallExpr*, scope: ScopeResolutionExpr*,
-                             entries: &[OverloadId], owner: TypeRef) -> boolean {
+                             entries: &[OverloadId], owner: TypeRef) -> i64 {
         mut arg_types: [TypeRef] = [];
         for (mut ai: i64 = 0; ai < call.arguments.length(); ai++) {
             const arg: ExpressionNode* = call.arguments[ai];
-            if (arg == null || !arg.resolved_type.is_valid()) { return false; }
+            if (arg == null || !arg.resolved_type.is_valid()) { return 0; }
             arg_types.push(arg.resolved_type);
         }
         mut fits: [OverloadId] = this.select_static_overload(entries, &arg_types, false, call, scope);
         if (fits.length() == 0) { fits = this.select_static_overload(entries, &arg_types, true, call, scope); }
         if (fits.length() == 0) { this.report_shared_for_exclusive(call, scope, entries, &arg_types); }
-        if (fits.length() != 1) { return false; }
+        if (fits.length() != 1) { return fits.length(); }
         this.type_from_delivered_entry(call.callee, fits[0]);
         this.pin_static_entry(call, scope, fits[0], owner);
-        return true;
+        return 1;
     }
 
     /// A call through a trait's path has the selected implementation's
@@ -8727,12 +8932,75 @@ type struct CallResolver {
                             owner_sym: SymbolStr, owner: TypeRef, member_sym: SymbolStr) -> void {
         const trait_sym: DefId = this.impl_qualified_trait(scope);
         if (!trait_sym.is_valid()) { return; }
-        const entries: [OverloadId] = this.trait_delivered_entries(FamilyOwner::Type(owner), trait_sym, member_sym);
-        if (entries.length() > 0) {
-            this.pin_trait_delivered_call(call, scope, &entries, owner);
+        const entries: [OverloadId] = this.head_delivered_entries(FamilyOwner::Type(owner), scope, trait_sym);
+        if (entries.length() == 0) {
+            this.report_impl_qualified_miss(scope, owner_sym, owner, trait_sym, member_sym);
             return;
         }
-        this.report_impl_qualified_miss(scope, owner_sym, owner, trait_sym, member_sym);
+        // The arguments fit the member of more than one implementation the
+        // head leaves open: a tie, never a pick by registration order.
+        if (this.pin_trait_delivered_call(call, scope, &entries, owner) <= 1) { return; }
+        const heads: [DeclarationNode*] = this.ctx.generic_registry.heads_for(trait_sym, owner, this.intern);
+        if (heads.length() < 2) { return; }
+        if (this.state.in_symbolic_check && this.types.contains_generic_param(owner)) { return; }
+        const trait_leaf: string = this.intern.shown(this.ctx.defs.leaf_of(trait_sym));
+        const owner_shown: string = this.arena.resolve_display_name_short(owner);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0156_AMBIGUOUS_TRAIT_METHOD,
+            f"`{trait_leaf}` is implemented for `{owner_shown}` more than once, and `({TypeAnnotation::spell(scope.impl_trait, this.intern)} for {owner_shown})` names no one implementation");
+        d = d.at_with_label(scope.scope_span, "which implementation is meant here is ambiguous");
+        mut help: string = "";
+        for (mut h: i64 = 0; h < heads.length(); h++) {
+            const head_str: string = TypeAnnotation::spell(DeclarationNode::impl_of(heads[h]).trait_annotation, this.intern);
+            d = d.with_note_at(f"candidate #{h + 1}: `implement trait {head_str} for {owner_shown}`", heads[h].span);
+            const form: string = f"`({head_str} for {owner_shown})::{this.intern.resolve(member_sym)}`".into_raw();
+            help = if (help.length() == 0) { form } else { help + " or " + form };
+        }
+        d = d.help(f"write the trait's arguments in the head: {help}");
+        this.ctx.emit_diagnostic(d);
+    }
+
+    /// The entries of `owner`'s family `scope.member_name` that an
+    /// impl-qualified head `(Trait for Type)` names.  A trait implemented for
+    /// the type at several argument lists (`Tag<i64>` and `Tag<i32>`) is
+    /// implemented as many times; arguments the head writes, each a type,
+    /// name the implementation whose head they unify with, and only its
+    /// entries are candidates.  A head writing no arguments, or arguments
+    /// naming the body's own parameters, leaves every implementation's
+    /// entries to the call's arguments, as does a head no implementation or
+    /// several unify with - the trait-bound check reports a head the type
+    /// does not implement.
+    head_delivered_entries(mut &this, owner: FamilyOwner, scope: ScopeResolutionExpr*, trait_sym: DefId) -> [OverloadId] {
+        const delivered: [OverloadId] = this.trait_delivered_entries(owner, trait_sym, scope.member_name);
+        const owner_ty: TypeRef = match (owner) {
+            FamilyOwner::Type(t)     => { t }
+            FamilyOwner::Def(_)      => { TypeRef::invalid() }
+            FamilyOwner::Template(_) => { TypeRef::invalid() }
+        };
+        const heads: [DeclarationNode*] = this.ctx.generic_registry.heads_for(trait_sym, owner_ty, this.intern);
+        if (heads.length() < 2) { return delivered; }
+        mut written: [TypeRef] = [];
+        match (*scope.impl_trait) {
+            TypeAnnotation::Generic(g) => { written = this.resolve_turbofish(&g.args); }
+            _                          => { }
+        }
+        if (written.length() == 0) { return delivered; }
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            if (!written[i].is_valid() || this.types.contains_generic_param(written[i])) { return delivered; }
+        }
+        mut named: [DeclarationNode*] = [];
+        for (mut h: i64 = 0; h < heads.length(); h++) {
+            if (this.ctx.generic_registry.trait_args_unify(DeclarationNode::impl_of(heads[h]), &written, this.intern)) {
+                named.push(heads[h]);
+            }
+        }
+        if (named.length() != 1) { return delivered; }
+        mut entries: [OverloadId] = [];
+        for (mut i: i64 = 0; i < delivered.length(); i++) {
+            if (MethodDecl::is_method_of(this.ctx.decl_index.entry_method(delivered[i]), named[0])) {
+                entries.push(delivered[i]);
+            }
+        }
+        return entries;
     }
 
     /// `(Trait for Type)::member` where `Trait`'s implementation for `Type`
@@ -9309,8 +9577,8 @@ type struct CallResolver {
         // template exactly as a free-function call.  Handled before the owner's
         // method path below, which would type the call with the still-abstract
         // method return type (`R`) and trip E0200.
-        const smt_ret: TypeRef = this.try_resolve_static_method_template(scope, call_e, call);
-        if (smt_ret.is_valid()) { return smt_ret; }
+        const smt_ret: TypeRef = this.try_resolve_static_method_template(scope, call_e, call, claimed);
+        if (smt_ret.is_valid() || *claimed) { return smt_ret; }
         // Stash the owner's concrete type args for mono BEFORE the return-type
         // resolution below.  The stash must be produced on EVERY path: a call
         // typed from the method it selects (`type_static_call`) never calls
@@ -9321,7 +9589,10 @@ type struct CallResolver {
         // (E0636).  Run it here, while `expected_type` is still live, so the
         // expected-type-unify source can recover an owner param the args don't
         // determine.  Idempotent (no-op once `resolved_type_args` is set).
-        this.stash_static_owner_bindings_for(scope, call_e, call);
+        if (this.stash_static_owner_bindings_for(scope, call_e, call)) {
+            *claimed = true;
+            return TypeRef::invalid();
+        }
         // `owner_ty` is the type the segment denotes - the owner the method
         // was registered on - and `lookup_sym` its registered name, which
         // the pin carries.
@@ -9610,8 +9881,10 @@ type struct CallResolver {
     /// pinned `resolved_template`) and materializes the spec.  Returns invalid -
     /// falling through to the owner-only static paths - unless the scope names a
     /// registered generic static-method template whose args fully infer.
+    /// Sets `claimed` when the call is refused for its type arguments -
+    /// their count, or arguments that disagree on one - and so has no type.
     try_resolve_static_method_template(mut &this, scope: ScopeResolutionExpr*,
-                                       call_e: ExpressionNode*, call: mut CallExpr*) -> TypeRef {
+                                       call_e: ExpressionNode*, call: mut CallExpr*, claimed: mut boolean*) -> TypeRef {
         if (call == null || scope == null) { return TypeRef::invalid(); }
         // Fire ONLY when the scope names a TYPE (a static method).  A GENERIC
         // FREE function called module-qualified (`future::block_on(fut)`) is ALSO
@@ -9640,13 +9913,17 @@ type struct CallResolver {
         if (this.type_argument_count_refused(targs, &tmpl.generic_params,
                 fmt::format("%s::%s", this.intern.resolve(scope.scope_name), this.intern.resolve(scope.member_name)).into_raw(),
                 call_e.span)) {
+            *claimed = true;
             return TypeRef::invalid();
         }
         if (!TypeAnnotation::names_every_argument(targs)) {
             if (tmpl.parameters.length() != call.arguments.length()) { return TypeRef::invalid(); }
             const written: [TypeRef] = this.resolve_turbofish(targs);
             const inference: CallInference = this.infer_call_bindings(call, entry, tmpl_decl, &written);
-            if (this.failed_inference_reported(call_e, call, entry, &inference)) { return TypeRef::invalid(); }
+            if (this.failed_inference_reported(call_e, call, entry, &inference)) {
+                *claimed = true;
+                return TypeRef::invalid();
+            }
             for (mut i: i64 = 0; i < inference.bindings.length(); i++) { binds.push(inference.bindings[i]); }
         } else {
             binds = this.template_call_bindings(call, scope, entry, tmpl_decl);
@@ -10047,7 +10324,7 @@ type struct CallResolver {
     /// return type by substituting the owner's args (turbofish or defaults) AND the
     /// method's `<T>` into the method's abstract return.  The callee is deliberately
     /// LEFT UNPINNED - the monomorphizer materializes the owner spec, specializes
-    /// the method, and pins the `$MG`-disambiguated symbol
+    /// the method, and pins the instance's symbol
     /// (specialize_static_method_on_generic_owner).  Returns invalid (falls through
     /// to the non-generic static paths) unless `scope` is a registered generic owner
     /// and the method the path records has type parameters that fully infer.
@@ -10123,7 +10400,7 @@ type struct CallResolver {
             if (inst.is_valid()) { ret = inst; }
         }
         call.callee.set_resolved_type(ret);
-        // Deliberately DO NOT pin resolved_callee: mono pins the `$MG` spec
+        // Deliberately DO NOT pin resolved_callee: mono pins the instance
         // symbol of the method recorded here, which it reads by identity.
         return ret;
     }
@@ -10285,21 +10562,29 @@ type struct CallResolver {
     /// (`Box2::<i32>::get(&b)`).  Run on every `Scope::member` call so the
     /// stash is produced whichever return-type branch wins; it no-ops unless
     /// `scope` names a generic struct, union or enum.
+    ///
+    /// True when the call is refused: no source binds the owner's arguments
+    /// - none written, none the arguments, the expected type or a default
+    /// give - so the call names no instance and has no type.  Nothing after
+    /// the call's own walk binds them.
     stash_static_owner_bindings_for(mut &this, scope: ScopeResolutionExpr*,
-                                    call_e: ExpressionNode*, call: mut CallExpr*) -> void {
-        if (call == null || scope == null) { return; }
-        if (call.resolved_type_args.length() > 0) { return; }
+                                    call_e: ExpressionNode*, call: mut CallExpr*) -> boolean {
+        if (call == null || scope == null) { return false; }
+        if (call.resolved_type_args.length() > 0) { return false; }
         mut tmpl: const TemplateEntry* =
             this.resolve_scope_owner_template(scope);
-        if (tmpl == null || tmpl.ast_node == null) { return; }
-        if (tmpl.param_types.length() == 0) { return; }
+        if (tmpl == null || tmpl.ast_node == null) { return false; }
+        if (tmpl.param_types.length() == 0) { return false; }
         if (tmpl.kind != TemplateKind::Struct && tmpl.kind != TemplateKind::Union
-                && tmpl.kind != TemplateKind::Enum) { return; }
+                && tmpl.kind != TemplateKind::Enum) { return false; }
         this.record_template_static(call_e, call, scope, this.scope_owner_type(call.callee, scope));
         const func_decl: DeclarationNode* = this.ctx.decl_index.method_func_of(call.template_method);
         const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
-        if (func == null || func.generic_params.length() > 0) { return; }
+        if (func == null || func.generic_params.length() > 0) { return false; }
         this.stash_static_owner_bindings(scope, call_e, call, tmpl, func_decl);
+        if (call.resolved_type_args.length() > 0) { return false; }
+        this.emit_static_owner_cannot_infer(scope, call_e, tmpl, false);
+        return true;
     }
 
     /// GATED (R1): resolve a static method's return off a generic owner TEMPLATE
@@ -10725,7 +11010,7 @@ type struct CallResolver {
             // unannotated `for (i in 0..N)`.  Keep the silent i32 default for the range
             // family; only USER generic owners (`Atomic::new(0)`) get E0307.
             if (!this.owner_is_range_family(tmpl)) {
-                this.emit_static_owner_literal_default(scope, call_e, tmpl);
+                this.emit_static_owner_cannot_infer(scope, call_e, tmpl, true);
             }
             return lb;
         }
@@ -10762,17 +11047,19 @@ type struct CallResolver {
             || tmpl.def.equals(reg.wellknown(LangItem::RangeTo));
     }
 
-    /// E0307 for a generic-owner static call whose owner type argument could only be
-    /// bound from a polymorphic literal's default (`Wrap::new(0)` in a context with no
-    /// turbofish, no concrete argument, and no expected type).  Pre-mono-after-sema
-    /// this was a silent i32 guess (the `Atomic<u64>::new(0)` trap); it is now an
-    /// error.  Emitted at most once per call (see `compute_static_owner_bindings`
-    /// step 3).  `scope.scope_name` is the owner, `scope.member_name` the method,
-    /// `tmpl` the owner's template.  The fix writes the owner's arguments as its
-    /// own parameter names, for the author to replace: nothing at the call says
-    /// which type is meant.
-    emit_static_owner_literal_default(mut &this, scope: ScopeResolutionExpr*,
-                                      call_e: ExpressionNode*, tmpl: const TemplateEntry*) -> void {
+    /// E0307 for a generic-owner static call whose owner type arguments nothing
+    /// at the call binds: no turbofish, no concrete argument, no expected type
+    /// and no default.  With `from_literal`, a polymorphic literal's default
+    /// could bind them (`Wrap::new(0)`), which is refused rather than guessed
+    /// (the `Atomic<u64>::new(0)` trap); emitted at most once per call (see
+    /// `compute_static_owner_bindings` step 3).  Without it nothing binds
+    /// them at all (`Array::new()`).  `scope.scope_name` is the owner,
+    /// `scope.member_name` the method, `tmpl` the owner's template.  The fix
+    /// writes the owner's arguments as its own parameter names, for the
+    /// author to replace: nothing at the call says which type is meant.
+    emit_static_owner_cannot_infer(mut &this, scope: ScopeResolutionExpr*,
+                                   call_e: ExpressionNode*, tmpl: const TemplateEntry*,
+                                   from_literal: boolean) -> void {
         const owner_str:  string = this.intern.resolve(scope.scope_name);
         const method_str: string = this.intern.resolve(scope.member_name);
         // The parameters with no default: a written list may stop before the
@@ -10789,12 +11076,21 @@ type struct CallResolver {
             if (i > 0) { parameters = parameters + ", "; }
             parameters = parameters + this.intern.resolve(tmpl.param_names[i]);
         }
-        mut d: Diagnostic = Diagnostic::error(
-            ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
-            fmt::format("cannot infer the owner type argument for `%s::%s` from a polymorphic literal",
-                owner_str, method_str));
+        mut d: Diagnostic = if (from_literal) {
+            Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
+                fmt::format("cannot infer the owner type argument for `%s::%s` from a polymorphic literal",
+                    owner_str, method_str))
+        } else {
+            Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
+                fmt::format("cannot infer the owner type arguments for `%s::%s`", owner_str, method_str))
+        };
         d = d.at(call_e.span);
-        d = d.with_note("the owner type argument would default to `i32` from an unsuffixed literal; a bare literal is no longer accepted as the only source for a generic owner's type argument");
+        d = if (from_literal) {
+            d.with_note("the owner type argument would default to `i32` from an unsuffixed literal; a bare literal is no longer accepted as the only source for a generic owner's type argument")
+        } else {
+            d.with_note(fmt::format("nothing at the call binds `%s`: no argument names it, and the call has no expected type",
+                parameters))
+        };
         d = d.help(fmt::format("write the owner's type arguments, `%s::<%s>::%s(...)` with each parameter replaced by the type meant, or give the call an expected type",
             owner_str, parameters, method_str));
         if (scope.scope_span.has_location() && parameters != "") {
@@ -10851,6 +11147,9 @@ type struct CallResolver {
         const base: TypeRef = this.types.view_generic_base(type_ref);
         const enum_t: Type* = this.arena.lookup(if (base.is_valid()) { base } else { type_ref });
         if (enum_t == null || enum_t.kind != TypeKind::Enum) { return TypeRef::invalid(); }
+        // A member the enum declares no variant of is no constructor; the
+        // caller refuses the path as naming nothing.
+        if (enum_t.as_enum().variant_index(scope.member_name) < 0) { return TypeRef::invalid(); }
         if (base.is_valid()) {
             scope_e.set_resolved_type(type_ref);
             return type_ref;
@@ -11253,6 +11552,9 @@ type struct CallResolver {
 
     /// Substitute a generic function's explicit turbofish args into its template
     /// return (concrete return BEFORE mono creates the spec).  Stashes the args.
+    /// The substitution is a free call's: inside a generic body the written
+    /// arguments may name the body's own parameters (`cmp::min::<U>(a, b)`),
+    /// and the call's type is then the return over them.
     subst_return_from_call_args(mut &this, call: mut CallExpr*, tmpl: const TemplateEntry*,
                                 generic_args: &[mut TypeAnnotation*], tmpl_ret: TypeRef) -> TypeRef {
         if (generic_args.length() != tmpl.param_types.length()) { return TypeRef::invalid(); }
@@ -11271,10 +11573,7 @@ type struct CallResolver {
             for (mut i: i64 = 0; i < arg_refs.length(); i++) { stash.push(arg_refs[i]); }
             call.set_resolved_type_args(stash);
         }
-        mut subst: TypeSubstitution = TypeSubstitution::from_params(tmpl.param_types, arg_refs);
-        const out: TypeRef = subst.apply(tmpl_ret, this.arena);
-        if (!out.is_valid() || this.types.contains_generic_param(out)) { return TypeRef::invalid(); }
-        return out;
+        return this.subst_free_call_return(tmpl, &arg_refs, tmpl_ret);
     }
 
     /// The generic template a written name refers to (`Atomic` in
@@ -11675,7 +11974,7 @@ type struct CallResolver {
         if (TypeAnnotation::refused(scope.impl_trait)) { return; }
         const trait_sym: DefId = TypeAnnotation::trait_def(scope.impl_trait);
         if (!trait_sym.is_valid()) { return; }
-        const entries: [OverloadId] = this.trait_delivered_entries(owner, trait_sym, scope.member_name);
+        const entries: [OverloadId] = this.head_delivered_entries(owner, scope, trait_sym);
         this.check_delivered_args(visitor, &entries, scope, call_e, call);
     }
 

@@ -122,8 +122,8 @@ or reads the store by identity.  Locked so far:
 
 What this table does not say: that the tree obeys rule three. Other
 functions in `compiler/src` still look a spelling up - duplicates of a
-door (`EnumType::get_variant` beside `variant_index`, the rib walks
-`Resolver::lookup` and `lookup_prelude` beside `lookup_value`, the four
+door (the rib walk `Resolver::lookup` beside `type_binding` and
+`lookup_value`, the four
 family readers beside `lookup_family_entries`) and lookups outside every
 door. Those are conversions still to make: each becomes a door's body, a
 caller of a door, or an identity lookup.
