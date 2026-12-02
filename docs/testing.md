@@ -763,8 +763,8 @@ Such a change declares those moves once, for that run.  The default run
 cannot show them, its two sides building one stdlib, so while the tree's
 stdlib differs from REV's it leaves the declared unit-test files', modules',
 projects' and examples' objects out without requiring them to have moved (`declared moved
-... left out, not judged`); a run against REV's own stdlib judges every
-declaration.  A stdlib change therefore passes both runs with
+... left out, not judged`), and asks no archive object to have moved for an
+`archive:` file; a run against REV's own stdlib judges every declaration.  A stdlib change therefore passes both runs with
 `--require-identical`, and an undeclared move fails either.  The programs
 are this tree's tests, so one using API that REV's stdlib lacks fails the
 baseline - a unit test stops the whole unit build - and the run fails naming
