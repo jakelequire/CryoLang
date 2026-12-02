@@ -2854,6 +2854,15 @@ Position` gives `Meter` a `scale` generic over `K`, whose calls each bind
 `K`, and its methods that take no lent parameter are `Meter`'s plain
 methods.
 
+A plain method has no lent parameter to name.  With `implement<E> trait
+Convert<E> for struct Report`, a `level(&this) -> i64` whose body writes
+`Option<E>` is refused there (`E0322`, "`level` names `E`, a parameter of
+its implementation that nothing binds for it"): no call of `level` says
+which `E` it means, as every `E` has the implementation.  A parameter the
+head names in neither its target nor its trait's arguments, and its
+where-clause does not derive, is lent to no method, so any method naming
+it is refused the same way.
+
 **Declaration-site bounds.** An associated type may carry a bound
 (`type Item: Copy;`). Every impl's concrete binding is checked against it - an
 impl whose `Item` does not satisfy the bound is rejected with `E0306`:

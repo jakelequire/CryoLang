@@ -38,6 +38,7 @@ import std::collections::array::{ Array };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::ffi::libc;
+import std::env;
 import std::sys::syscall::{ SECURITY_ATTRIBUTES, STARTUPINFOW, PROCESS_INFORMATION };
 import std::encoding::utf16::{ Utf16 };
 import std::alloc::layout;
@@ -395,7 +396,7 @@ public type struct Command {
     /// C runtime's `system` writes it; the POSIX copy says more.
     ![target(windows)]
     public static shell_command(command: Str) -> Command {
-        const interpreter: String = match (std::env::var(Str::new("COMSPEC"))) {
+        const interpreter: String = match (env::var(Str::new("COMSPEC"))) {
             Option::Some(path) => { path }
             Option::None       => { String::from_str(Str::new("cmd.exe")) }
         };
@@ -1306,16 +1307,21 @@ private function win_setup_stdio(setting: Stdio, std_id: u32, is_input: boolean)
             if (syscall::CreatePipe(&rd, &wr, &sa as u8*, 0) == 0) {
                 return Result::Err(IoError::last_os_error());
             }
-            if (is_input) {
-                // child reads `rd` (inheritable); parent writes `wr`.
-                syscall::SetHandleInformation(wr, syscall::HANDLE_FLAG_INHERIT, 0);
-                const f: i32 = libc::_open_osfhandle(wr as i64, 0);
-                return Result::Ok(WinStdio { child_handle: rd, parent_fd: f, extra_close: rd, close_file_descriptor: -1 });
+            // The parent's end becomes a C-runtime descriptor, which fails
+            // when the runtime's table is full: the pipe asked for is then
+            // no pipe, and the spawn fails rather than hand back a child
+            // without it.
+            const child_end: u8* = if (is_input) { rd } else { wr };
+            const parent_end: u8* = if (is_input) { wr } else { rd };
+            syscall::SetHandleInformation(parent_end, syscall::HANDLE_FLAG_INHERIT, 0);
+            const f: i32 = libc::_open_osfhandle(parent_end as i64, 0);
+            if (f < 0) {
+                const failure: IoError = IoError::from_errno(libc::errno());
+                syscall::CloseHandle(rd);
+                syscall::CloseHandle(wr);
+                return Result::Err(failure);
             }
-            // child writes `wr` (inheritable); parent reads `rd`.
-            syscall::SetHandleInformation(rd, syscall::HANDLE_FLAG_INHERIT, 0);
-            const f: i32 = libc::_open_osfhandle(rd as i64, 0);
-            return Result::Ok(WinStdio { child_handle: wr, parent_fd: f, extra_close: wr, close_file_descriptor: -1 });
+            return Result::Ok(WinStdio { child_handle: child_end, parent_fd: f, extra_close: child_end, close_file_descriptor: -1 });
         }
         Stdio::Null => {
             // Discard the child's stream by handing it an inheritable handle
