@@ -89,7 +89,7 @@ import compiler::diag::suggestion::{ Applicability, Suggestion, SuggestionPart }
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::resolver::{ Resolver };
 import compiler::resolver::symbol_str::{ SymbolStr };
-import compiler::module_graph::{ ModulePath };
+import compiler::module_graph::{ ModuleGraph, ModulePath };
 import compiler::resolver::symbol_id::{ SymbolID, SymbolKey };
 import compiler::sema::async_lower::{ AsyncLower, AsyncOwner };
 import compiler::sema::call_resolver::{ CallResolver };
@@ -1742,11 +1742,32 @@ type struct SemaVisitor {
                 if (same) { first = candidate; }
             }
             if (first == null) { continue; }
+            // Blocks in two modules were written in no order between them:
+            // the declaration whose module imports the other's is reported,
+            // and the other is only "also declared".  Every program imports
+            // the standard library, which imports no program, though that
+            // import is the prelude's and orders no module before another.
+            const checked_module: ModulePath = this.ctx.declaring_module(DeclarationNode::fn_of(m.func).def);
+            const first_module: ModulePath = this.ctx.declaring_module(DeclarationNode::fn_of(first.func).def);
+            const graph: ModuleGraph* = this.ctx.module_graph;
+            mut again: MethodDecl* = m;
+            mut also: MethodDecl* = first;
+            mut also_label: string = "first defined here";
+            if (graph != null && !checked_module.equals(first_module)) {
+                also_label = "also declared here";
+                const first_imports_checked: boolean =
+                    graph.depends_on(graph.find_module_index(first_module), graph.find_module_index(checked_module))
+                    || (graph.in_standard_library(checked_module) && !graph.in_standard_library(first_module));
+                if (first_imports_checked) {
+                    again = first;
+                    also = m;
+                }
+            }
             mut d: Diagnostic = Diagnostic::error(ErrorCode::E0308_CONFLICTING_TRAIT_IMPL,
                 fmt::format("conflicting definitions of method `%s`: both take the same parameters",
                     this.intern.resolve(name)));
-            d = d.at_with_label(m.func.name_span, "defined again here");
-            d = d.also_at(first.func.name_span, "first defined here");
+            d = d.at_with_label(again.func.name_span, "defined again here");
+            d = d.also_at(also.func.name_span, also_label);
             d = d.with_note("a call is selected among the methods of its name by its arguments, so only one of these could ever be called; rename one, or keep one definition");
             this.ctx.emit_diagnostic(d);
         }
@@ -2666,12 +2687,13 @@ type struct SemaVisitor {
         return call;
     }
 
-    /// Bind `bin`, a `+` whose left operand is a string, to the standard
-    /// library's `append(&this, other: string) -> string` on `string`,
-    /// where the `+` is written, so code generation calls the entry it is
-    /// handed.  The family is asked through the member-function door and
-    /// the entry chosen by its signature: a program's own `append` on
-    /// `string` taking anything else is another overload, and not it.
+    /// Bind `bin`, a `+` whose left operand is a string, to the method that
+    /// claims the language item `string_append`, where the `+` is written,
+    /// so code generation calls the entry it is handed.  The claim is the
+    /// method's identity, whatever it is named, so a program's own method
+    /// of the same name is never it.  A claimant not shaped
+    /// `(&this, other: string) -> string`, the call code generation makes,
+    /// is not bound, and neither is a `+` where nothing claims the item.
     /// Nothing for any other operator or operand.
     pin_string_append(mut &this, bin: mut BinaryExpr*, op: TokenType, lhs: TypeRef) -> void {
         if (op != TokenType::Plus) { return; }
@@ -2679,16 +2701,14 @@ type struct SemaVisitor {
         if (lt == null || lt.kind != TypeKind::String) { return; }
         const string_ty: TypeRef = this.arena.get_string();
         const di: DeclarationIndex* = this.ctx.decl_index;
-        const entries: [OverloadId] = di.lookup_family_entries(
-            FamilyOwner::Type(string_ty), this.intern.intern("append"));        for (mut i: i64 = 0; i < entries.length(); i++) {
-            const sig: Type* = this.arena.lookup(di.entry_signature(entries[i]));
-            if (sig == null || sig.kind != TypeKind::Function) { continue; }
-            const ft: FunctionType* = sig.as_function();
-            if (ft.param_types.length() == 2 && ft.param_types[1].equals(string_ty)
-                    && ft.return_type.equals(string_ty)) {
-                bin.append_entry = entries[i];
-                return;
-            }
+        const entry: OverloadId = di.entry_of_def(this.ctx.generic_registry.wellknown(LangItem::StringAppend));
+        if (!entry.is_valid()) { return; }
+        const sig: Type* = this.arena.lookup(di.entry_signature(entry));
+        if (sig == null || sig.kind != TypeKind::Function) { return; }
+        const ft: FunctionType* = sig.as_function();
+        if (ft.param_types.length() == 2 && ft.param_types[1].equals(string_ty)
+                && ft.return_type.equals(string_ty)) {
+            bin.append_entry = entry;
         }
     }
 
