@@ -19,11 +19,13 @@
 ///!     arm whose pattern matches every value (`_` or a binding name).
 ///!     Reported once per match, at the first such arm.
 ///!
-///!   * W0001 (unused variable) - a local `let`/`const`/`mut` binding that is
-///!     never referenced.  A leading-underscore name (`_scratch`) opts out,
-///!     as a deliberate mark of an unused name.  Destructuring bindings
-///!     (`const { a, b } = pair;`) are exempt: they frequently exist to move a
-///!     field out of an aggregate while deliberately discarding the rest.
+///!   * W0001 (unused variable) - a local `const`/`mut` binding that is never
+///!     referenced, a name a destructuring declaration binds among them (a
+///!     tuple pattern's, a `for` loop's included).  A leading-underscore name
+///!     (`_scratch`) opts out, as a deliberate mark of an unused name, and so
+///!     does a tuple pattern's `_`.  The fix discards a tuple element with
+///!     `_`; a struct pattern binds every field, so there it renames the
+///!     field's local `_name`.
 ///!
 ///!   * W0002 (unused function/method) - a PRIVATE, module-local function or
 ///!     method that no call site targets.  Method usage is read from the
@@ -64,7 +66,7 @@ import compiler::resolver::{ resolver, symbol, symbol_str, resolution_map };
 import std::collections::hashmap::{ HashMap };
 import std::fmt;
 import compiler::ast::declaration::{
-    DeclarationNode, DeclKind, FunctionDecl, ImplBlock,
+    DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, FunctionDecl, ImplBlock,
     MethodDecl, StructDecl, UnionDecl, VarDecl
 };
 import compiler::ast::expression::{
@@ -332,8 +334,8 @@ type struct DeadCodeChecker {
         return stmt.span;
     }
 
-    /// If `stmt` declares a plain local binding that is never referenced, warn
-    /// (W0001).  Destructuring bindings are exempt (see the module header).
+    /// Warn (W0001) for each local `stmt` declares that is never referenced:
+    /// a variable, or a name a destructuring declaration binds.
     check_local_decl(mut &this, stmt: Stmt*) -> void {
         if (!this.body_resolved) { return; }   // unresolved body: `used` is incomplete
         const ds: DeclStmt* = match (stmt.kind) {
@@ -344,6 +346,41 @@ type struct DeadCodeChecker {
         // A binding the compiler wrote (a closure's copy of a capture, read
         // through the captured binding's identity) is not the user's to name.
         if (ds.declaration.generated) { return; }
+        const destructure: DestructureDecl* = match (ds.declaration.kind) {
+            DeclKind::Destructure(dd) => { dd }
+            _                         => { null }
+        };
+        if (destructure != null) {
+            for (mut i: i64 = 0; i < destructure.bindings.length(); i++) {
+                const binding: DestructureBinding = destructure.bindings[i];
+                if (binding.discards || !binding.name_span.has_location()) { continue; }
+                const bound: string = this.ctx.resolve_str(binding.local_name);
+                if (bound == "" || Str::new(bound).starts_with("_")) { continue; }
+                if (this.is_referenced(ResolutionMap::make_key(binding.name_span))) { continue; }
+                mut diag: Diagnostic = Diagnostic::warning(
+                    ErrorCode::W0001_UNUSED_VARIABLE,
+                    fmt::format("unused variable `%s`; prefix it with `_` to silence this warning", bound));
+                diag = diag.at_with_label(binding.name_span, "bound here and never used");
+                if (binding.tuple >= 0) {
+                    diag = diag.suggest(Suggestion::machine_applicable(binding.span, "_",
+                        "discard the element with `_`"));
+                } else if (binding.renamed) {
+                    const before_name: SourceSpan = SourceSpan::new(binding.name_span.file,
+                        binding.name_span.start_line, binding.name_span.start_col,
+                        binding.name_span.start_line, binding.name_span.start_col);
+                    diag = diag.suggest(Suggestion::machine_applicable(before_name, "_",
+                        fmt::format("rename it `_%s`", bound)));
+                } else {
+                    const after_field: SourceSpan = SourceSpan::new(binding.name_span.file,
+                        binding.name_span.end_line, binding.name_span.end_col,
+                        binding.name_span.end_line, binding.name_span.end_col);
+                    diag = diag.suggest(Suggestion::machine_applicable(after_field,
+                        fmt::format(": _%s", bound).into_raw(), fmt::format("bind the field to `_%s`", bound)));
+                }
+                this.ctx.emit_diagnostic(diag);
+            }
+            return;
+        }
         if (DeclarationNode::var_of(ds.declaration) == null) { return; }
 
         const vd: VarDecl* = DeclarationNode::var_of(ds.declaration);

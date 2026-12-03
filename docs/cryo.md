@@ -841,9 +841,15 @@ binding no name reaches, and released at the end of the scope with the others.
 In a `mut` declaration every name is writable; in a `const` one, an element
 written `mut name` is.
 
+A name the scope never uses is warned about as an unused local is (`W0001`),
+with `_` in its place as the fix; a name that begins with `_` is not.
+
 A pattern is checked against the value's type. A value that is not a tuple is
 refused (`E0361`, "cannot take apart `i32` with a tuple pattern: it is not a
-tuple"), and so is a pattern with fewer or more elements than the tuple
+tuple"), a pointer to a tuple among them: a pattern takes the elements apart by
+value, so a loop over `iterate_references()` is refused, with help naming the
+loops that hand out each tuple by value, `iterate()` (which moves it out) and
+`.iter()` (which copies it). So is a pattern with fewer or more elements than the tuple
 (`E0362`, "a tuple pattern of 2 elements cannot take apart `(i32, i32, i32)`,
 which has 3"); for too few, the fix that discards the rest is suggested:
 
@@ -2191,7 +2197,7 @@ A method is reached only by calling it.  `r.area` with no call, where `area` is 
 
 #### Struct-destructuring bindings
 
-A `const`/`mut` binding may use a **destructuring pattern** - `{ field, field, ... }` with a type annotation naming the struct - to move a struct's fields out into individually named locals. Each field is moved into a like-named local (field order need not match the declaration). This is the idiomatic companion to a consuming (`this`) receiver: binding the fields marks the receiver as *fully consumed*, so its automatic drop is suppressed and the fields can be handed off without a double free. Any bound field you don't move onward is dropped normally at the end of scope. A tuple is taken apart the same way with a tuple pattern, `const (a, b) = pair;` ([section 2.6](#tuple-patterns)).
+A `const`/`mut` binding may use a **destructuring pattern** - `{ field, field, ... }` with a type annotation naming the struct - to move a struct's fields out into individually named locals. Each field is moved into a like-named local (field order need not match the declaration). This is the idiomatic companion to a consuming (`this`) receiver: binding the fields marks the receiver as *fully consumed*, so its automatic drop is suppressed and the fields can be handed off without a double free. Any bound field you don't move onward is dropped normally at the end of scope. A pattern binds every field, so a field the code does not use is bound to a name that begins with `_` (`alloc: _alloc`); a destructured local that is never used, under any other name, is warned about as any unused local is (`W0001`), with that rename as the fix. A tuple is taken apart the same way with a tuple pattern, `const (a, b) = pair;` ([section 2.6](#tuple-patterns)).
 
 ```cryo
 type struct Box<T, A = GlobalAllocator> {
@@ -2200,10 +2206,10 @@ type struct Box<T, A = GlobalAllocator> {
 
     // Consume the Box and return its raw pointer, transferring ownership
     // to the caller. Destructuring `this` moves both fields out, so the
-    // Box itself is not dropped (that would free `ptr`); `alloc` is dropped
+    // Box itself is not dropped (that would free `ptr`); `_alloc` is dropped
     // at function end (a no-op for GlobalAllocator).
     into_raw(mut this) -> T* {
-        const { ptr, alloc }: Box<T, A> = this;
+        const { ptr, alloc: _alloc }: Box<T, A> = this;
         return ptr;
     }
 }
