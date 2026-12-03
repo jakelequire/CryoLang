@@ -22,8 +22,13 @@
 ///! region's base is aligned only as its source aligns it, and the returned
 ///! pointer is bumped up to satisfy `align`, so the base is not recoverable
 ///! from the user pointer alone).
+///!
+///! It also defines `__cryo_out_of_memory(size)`, the report an allocator
+///! gives instead of a null when `new` asked and there is no memory.
 
 namespace CryoRt::Alloc;
+
+import CryoRt::Sys;
 
 const MMAP:          i64 = 0x9;
 const MUNMAP:        i64 = 0xb;
@@ -146,17 +151,38 @@ function align_up(x: u64, a: u64) -> u64 {
 /// The bytes of header every allocation carries below its pointer.
 const HEADER_SIZE: u64 = 16;
 
+/// Report that an allocation of `size` bytes found no memory -
+/// "out of memory allocating <size> bytes" - and end the process with the
+/// panic exit code (101) without unwinding: an unwind runs drops, and a drop
+/// may need memory. The report is built on the stack, so it allocates
+/// nothing. Every allocator that must not hand `new` a null calls it: this
+/// one, and the standard library's `alloc` language item.
+![no_mangle]
+function __cryo_out_of_memory(size: u64) -> never {
+    mut report: [u8; 64] = [0; 64];
+    mut pos: u64 = 0;
+    Sys::append_cstr(&report[0], &pos, "out of memory allocating ");
+    Sys::append_u64(&report[0], &pos, size);
+    Sys::append_cstr(&report[0], &pos, " bytes");
+    report[pos] = 10;   // '\n'
+    pos = pos + 1;
+    Sys::write_all(&report[0] as i64, pos);
+    Sys::end_panicking_process();
+}
+
 /// Allocate `size` bytes aligned to `align`. Weak + unmangled so a user object
 /// can override it. The mapping carries 16 bytes of header (base + total)
 /// below the returned pointer, plus `align` slack so the aligned user pointer
 /// always leaves room for that header above the base.
 ///
-/// An `align` of 0 asks for no alignment and is taken as 1. Returns null when
-/// `align` is not a power of two (rounding up to it would not align the
-/// pointer, and could put the header outside the mapping), when `size` plus
-/// the header and slack does not fit in a `u64` (the sum would wrap and map
-/// a region smaller than asked for), and when the region's source has no
-/// memory to give.
+/// An `align` of 0 asks for no alignment and is taken as 1. One that is not a
+/// power of two is no request at all - rounding up to it would not align the
+/// pointer, and could put the header outside the mapping - and returns null;
+/// `new` never asks for one. Every other request is served or reported: when
+/// `size` plus the header and slack does not fit in a `u64` (the sum would
+/// wrap and map a region smaller than asked for), or the region's source has
+/// no memory to give, `__cryo_out_of_memory` ends the process, since `new`
+/// stores into whatever it is given.
 ![weak] ![no_mangle]
 function __cryo_alloc(size: u64, align: u64) -> mut u8* {
     mut a: u64 = align;
@@ -165,9 +191,9 @@ function __cryo_alloc(size: u64, align: u64) -> mut u8* {
     // Header and slack together are below 2^64 (`a` is at most 2^63), so a
     // sum that wraps wraps once and comes out smaller than `size`.
     const total: u64 = size + HEADER_SIZE + a;
-    if (total < size) { return null; }
+    if (total < size) { __cryo_out_of_memory(size); }
     const base: i64 = os_map(total);
-    if (base < 0) { return null; }
+    if (base < 0) { __cryo_out_of_memory(size); }
     const user: u64 = align_up((base as u64) + HEADER_SIZE, a);
     // Header just below the user pointer: h[0] = base, h[1] = total.
     const h: mut u64* = (user - HEADER_SIZE) as mut u64*;

@@ -4050,6 +4050,8 @@ type trait Allocate {
 
 `new T { ... }` of a struct that implements `Allocate` takes its storage from `T::allocate(size, align)`, with `T`'s size and alignment 16; the literal is then stored into it as for any `new`. `new T[n]` of such an element type takes the block from the same `allocate`. A type with no implementation uses the global allocator, unchanged.
 
+**When there is no memory.** `new`, `new T[n]`, a boxed enum variant and the heap storage of an array literal store into the storage their allocator returns without checking it, so no allocator that serves them returns null. The global allocator does not: when it has no memory it writes `out of memory allocating <size> bytes` to stderr and ends the process with exit code 101. It does not unwind, under either panic strategy, since an unwind runs drops and a drop may need memory; no `catch_unwind` sees it. A type's own `allocate` keeps the same contract: with no memory left it ends the program itself (a panic) rather than returning null. A program that can recover from running out allocates through an `Allocator` (`GlobalAllocator::allocate`, `Box::try_new`), which returns the error instead.
+
 `delete p` releases `*p` as a scope exit releases a value of `p`'s pointee type: that type's `Drop`, if it has one, then the values its fields own, each released the same way. Then `delete p` hands `p` to the same implementation's `release` with the pointee type's alignment, instead of freeing it. `release` does nothing unless an implementation writes it, which is what an arena wants: its storage is reclaimed whole, never one object at a time. An allocator that does free single objects writes both methods.
 
 ```cryo
@@ -5759,8 +5761,15 @@ its own `Allocate` uses that instead).  A `no_std` build has no such
 declaration, and allocates through the runtime's `__cryo_alloc` and
 `__cryo_dealloc`, which every runtime configuration defines: from libc's
 heap in a hosted build, from the operating system's mappings in a
-freestanding one.  Both are weak, so a program that defines either itself
-replaces the runtime's.
+freestanding one.  The runtime's `__cryo_alloc` never returns null for a
+request `new` makes: with no memory to give, it reports out of memory and
+ends the process with 101, as the standard library's allocator does.  Both
+are weak, so a program that defines either itself replaces the runtime's.  A
+program's own `__cryo_alloc` keeps the same contract: `new` stores into what it
+returns unchecked, so it must not return null; with no memory to give it
+reports that itself, or calls the runtime's
+`__cryo_out_of_memory(size: u64) -> never`, which writes the report and ends
+the process.
 
 `![config(no_runtime)]` / `![config(not(no_runtime))]` gate a declaration on the
 freestanding build flag, exactly like the OS atoms (`![config(linux)]`, …), and
