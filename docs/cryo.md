@@ -1759,7 +1759,7 @@ function add(a: int, b: int) -> int {
 }
 ```
 
-`return` exits the current function. If the function has a non-`void` return type, a value is required.
+`return` exits the current function. If the function has a non-`void` return type, a value is required, and every path through its body ends in a `return`, a call that does not return (`-> never`, such as `panic`), or a `loop` with no `break`; a body that can reach its end is refused (`E0403`). A generic function or method, and every method of a generic type, is checked once against its own type parameters, whether or not it is ever instantiated. A `static match` in a generic body ends a path only when every one of its arms does, since any arm may be the one an instance keeps.
 
 ### 6.11 Unsafe Blocks
 
