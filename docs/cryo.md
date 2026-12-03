@@ -5763,8 +5763,12 @@ declaration, and allocates through the runtime's `__cryo_alloc` and
 heap in a hosted build, from the operating system's mappings in a
 freestanding one.  The runtime's `__cryo_alloc` never returns null for a
 request `new` makes: with no memory to give, it reports out of memory and
-ends the process with 101, as the standard library's allocator does.  Both
-are weak, so a program that defines either itself replaces the runtime's.  A
+ends the process with 101, as the standard library's allocator does.  It
+never returns null for a direct call either.  An alignment of 0 is taken as
+1; one that is not a power of two is the caller's error, and the call panics
+`alignment <align> is not a power of two` (exit 101 when nothing catches it)
+rather than reporting out of memory, since no amount of memory serves it.
+`new` never asks for such an alignment.  Both are weak, so a program that defines either itself replaces the runtime's.  A
 program's own `__cryo_alloc` keeps the same contract: `new` stores into what it
 returns unchecked, so it must not return null; with no memory to give it
 reports that itself, or calls the runtime's

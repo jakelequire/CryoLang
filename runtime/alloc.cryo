@@ -143,6 +143,12 @@ function os_unmap(addr: i64, len: u64) -> void {
 
 // --- Configuration-agnostic allocator ---------------------------------------
 
+/// The panic funnel, defined by the panic strategy the build is compiled
+/// with (`panic/abort` or `panic/unwind`).
+extern "C" {
+    function __cryo_panic(msg: string, loc: Sys::Location*) -> never;
+}
+
 /// Round `x` up to a multiple of `a` (a power of two, >= 1).
 function align_up(x: u64, a: u64) -> u64 {
     return (x + a - 1) & ~(a - 1);
@@ -176,18 +182,28 @@ function __cryo_out_of_memory(size: u64) -> never {
 /// always leaves room for that header above the base.
 ///
 /// An `align` of 0 asks for no alignment and is taken as 1. One that is not a
-/// power of two is no request at all - rounding up to it would not align the
-/// pointer, and could put the header outside the mapping - and returns null;
-/// `new` never asks for one. Every other request is served or reported: when
-/// `size` plus the header and slack does not fit in a `u64` (the sum would
-/// wrap and map a region smaller than asked for), or the region's source has
-/// no memory to give, `__cryo_out_of_memory` ends the process, since `new`
-/// stores into whatever it is given.
+/// power of two is the caller's error - rounding up to it would not align the
+/// pointer, and could put the header outside the mapping - and panics
+/// "alignment <align> is not a power of two"; `new` never asks for one.
+/// Every other request is served or reported: when `size` plus the header
+/// and slack does not fit in a `u64` (the sum would wrap and map a region
+/// smaller than asked for), or the region's source has no memory to give,
+/// `__cryo_out_of_memory` ends the process, since `new` stores into whatever
+/// it is given.
 ![weak] ![no_mangle]
 function __cryo_alloc(size: u64, align: u64) -> mut u8* {
     mut a: u64 = align;
     if (a < 1) { a = 1; }
-    if ((a & (a - 1)) != 0) { return null; }
+    if ((a & (a - 1)) != 0) {
+        mut message: [u8; 64] = [0; 64];
+        mut pos: u64 = 0;
+        Sys::append_cstr(&message[0], &pos, "alignment ");
+        Sys::append_u64(&message[0], &pos, a);
+        Sys::append_cstr(&message[0], &pos, " is not a power of two");
+        message[pos] = 0;
+        const place: Sys::Location = Sys::location();
+        __cryo_panic(&message[0] as string, &place);
+    }
     // Header and slack together are below 2^64 (`a` is at most 2^63), so a
     // sum that wraps wraps once and comes out smaller than `size`.
     const total: u64 = size + HEADER_SIZE + a;
