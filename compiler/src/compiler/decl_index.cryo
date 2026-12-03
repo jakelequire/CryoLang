@@ -41,7 +41,8 @@ import std::collections::hashset::{ HashSet };
 import std::core::pair::{ Pair };
 import compiler::intrinsic_kind::{ IntrinsicKind };
 import std::core::hash::{ Hash, Hasher };
-import std::core::cmp::{ Eq };
+import std::core::cmp::{ Eq, Ordering };
+import std::collections::str::{ Str };
 import compiler::types::type_ref::{ TypeKey };
 import compiler::types::user_defined::{ EnumType, MethodInfo, StructType };
 import std::core::intrinsics;
@@ -202,6 +203,23 @@ implement trait Eq for struct CopyKey {
     equals(&this, other: &CopyKey) -> boolean {
         return this.packed == other.packed;
     }
+}
+
+/// One `extern "C"` block's declaration of a C symbol, as W0011 compares it.
+type struct ExternDeclaration {
+    /// The C symbol declared.
+    symbol:       SymbolStr;
+    /// The declaration's own key, which a report names.
+    key:          SymbolStr;
+    /// Its function type's key.
+    signature:    u64;
+    /// Where it is written.
+    span:         SourceSpan;
+    /// Whether a module of the package being built declares it.
+    local:        boolean;
+    /// In a clash `extern_signature_clashes` answers, the declaration of the
+    /// same symbol with another signature that it names; empty otherwise.
+    differs_from: SymbolStr;
 }
 
 /// The key of an implicit conversion: the argument type and the return
@@ -394,11 +412,10 @@ type struct DeclarationIndex {
     // Family slot (`family_slot`) -> positions in the `overload_func_*` arrays.
     private overload_index:      HashMap<FamilySlot, [u32], GlobalAllocator, FnvHasher>;
 
-    // C symbol -> (key, function type id) of the FIRST `extern "C"` block
-    // declaration carrying it, for W0011: a later extern block declaring the
-    // same symbol with another signature is reported against this one.
+    // Every `extern "C"` block declaration of a C symbol, in the order
+    // registered, for W0011 to compare once all are known.
 private:
-    extern_symbol_first: HashMap<u32, Pair<u32, u64>, GlobalAllocator, FnvHasher>;
+    extern_declarations: [ExternDeclaration];
 
     // Entry position -> the body of a function or method marked
     // `![inline]`, for the modules that call it to emit a copy of.
@@ -486,7 +503,7 @@ public:
             overload_func_family: [],
             overload_func_intrinsic: [],
             overload_index:     HashMap::<FamilySlot, [u32], GlobalAllocator, FnvHasher>::new(),
-            extern_symbol_first: HashMap::<u32, Pair<u32, u64>, GlobalAllocator, FnvHasher>::new(),
+            extern_declarations: [],
             inline_bodies:      HashMap::<u32, InlineBody, GlobalAllocator, FnvHasher>::new(),
             pending_symbols:       HashMap::<u32, i64, GlobalAllocator, FnvHasher>::new(),
             pending_symbol_inputs: [],
@@ -1008,29 +1025,48 @@ public:
     }
 
     /// Record an `extern "C"` block's declaration `key` of the C symbol
-    /// `sym` with signature `func_type_ref`.  The first declaration of a
-    /// symbol is what a later one is compared against; a second record is
-    /// not kept, because the record exists for W0011's evidence and not for
-    /// binding - a call binds the declaration its stamp names.
-    note_extern_symbol(mut &this, sym: SymbolStr, key: SymbolStr, func_type_ref: TypeRef) -> void {
-        if (this.extern_symbol_first.contains_key(&sym.id)) { return; }
-        this.extern_symbol_first.insert(sym.id, Pair::<u32, u64>::new(key.id, func_type_ref.key()));
+    /// `sym` with signature `func_type_ref`, written at `span` in a module
+    /// of the package being built when `local`.  The record exists for
+    /// W0011's evidence and not for binding - a call binds the declaration
+    /// its stamp names.
+    note_extern_symbol(mut &this, sym: SymbolStr, key: SymbolStr, func_type_ref: TypeRef,
+                       span: SourceSpan, local: boolean) -> void {
+        this.extern_declarations.push(ExternDeclaration {
+            symbol: sym, key: key, signature: func_type_ref.key(), span: span, local: local,
+            differs_from: SymbolStr::empty(),
+        });
     }
 
-    /// The key of the extern block declaration first recorded for the C
-    /// symbol `sym` when its signature is not `func_type_ref`, else empty:
-    /// two extern blocks disagreeing about one C name's Cryo signature,
-    /// which W0011 reports.  An identical redeclaration shares the interned
-    /// function type and is not a conflict; an intrinsic reaching the same
-    /// symbol is not an extern block and is not recorded here.
-    extern_symbol_conflict(&this, sym: SymbolStr, func_type_ref: TypeRef) -> SymbolStr {
-        match (this.extern_symbol_first.get_reference(&sym.id)) {
-            Option::Some(first) => {
-                if ((*first).second != func_type_ref.key()) { return SymbolStr::from_id((*first).first); }
+    /// Every extern block declaration of the package being built whose C
+    /// symbol another recorded declaration gives a different Cryo signature
+    /// (W0011), each with the first such other declaration in source order
+    /// as `differs_from`, sorted by where they are written.  The answer reads
+    /// every declaration of the build, so it is the same whatever order the
+    /// modules registered theirs in.  An identical redeclaration shares the
+    /// interned function type and is not a clash; an intrinsic reaching the
+    /// same symbol is not an extern block and is not recorded.
+    extern_signature_clashes(&this) -> [ExternDeclaration] {
+        mut ordered: [ExternDeclaration] = [];
+        for (mut i: i64 = 0; i < this.extern_declarations.length(); i++) { ordered.push(this.extern_declarations[i]); }
+        ordered.sort_by((left: &ExternDeclaration, right: &ExternDeclaration) -> Ordering {
+            const by_file: Ordering = Str::new(left.span.file).compare(&Str::new(right.span.file));
+            if (by_file != Ordering::Equal) { return by_file; }
+            if (left.span.start_line != right.span.start_line) { return left.span.start_line.compare(&right.span.start_line); }
+            return left.span.start_col.compare(&right.span.start_col);
+        });
+        mut clashes: [ExternDeclaration] = [];
+        for (mut i: i64 = 0; i < ordered.length(); i++) {
+            if (!ordered[i].local) { continue; }
+            for (mut j: i64 = 0; j < ordered.length(); j++) {
+                if (ordered[j].symbol.id == ordered[i].symbol.id && ordered[j].signature != ordered[i].signature) {
+                    mut clash: ExternDeclaration = ordered[i];
+                    clash.differs_from = ordered[j].key;
+                    clashes.push(clash);
+                    break;
+                }
             }
-            Option::None => { }
         }
-        return SymbolStr::empty();
+        return clashes;
     }
 
     /// The DEFINITION a type names, or an invalid id when the type is not a

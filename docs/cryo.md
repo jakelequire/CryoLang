@@ -4953,6 +4953,8 @@ extern function exit(code: int) -> void;
 
 It is the programmer's responsibility to ensure the Cryo signature matches the C signature; the compiler cannot verify this across the language boundary.
 
+Two extern blocks may declare one C symbol; a call binds the declaration its name reaches. When they give it different Cryo signatures, at most one can match the C definition, so each such declaration in the package being built is warned about (`W0011`), with the help naming another declaration of the symbol that differs. The clash is judged once every module's declarations are known, so the same declarations are reported, in the order they are written, whatever order the modules are compiled in. Two identical declarations say nothing.
+
 C's `long` and `unsigned long` are 64 bits on Linux and 32 on Windows, so no fixed-width integer spells them on both. `std::ffi::libc` declares `CLong` and `CUnsignedLong`, a type alias per target, and writes every binding whose C header says `long` with them: `libc::lround(value: f64) -> CLong`. A result is an `i32` on Windows and an `i64` on Linux, and widens implicitly into an `i64`.
 
 A function declared in an `extern` block is a top-level declaration of the

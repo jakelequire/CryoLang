@@ -743,14 +743,6 @@ the comparison reads:
   must have moved; one that is unchanged, or in one run only, fails.  The
   synthesized objects are judged before a `moved:<project>` line, so such a
   line needs another of its project's objects to have moved.
-- `warnings:<project>` in `tests/started-passing` - a project both compilers
-  build and pass whose build warnings the change moves on purpose: a change
-  to the order the compiler registers declarations in moves which of two
-  clashing declarations a warning names.  The baseline's census must pass
-  it, its warnings are left out of the project-warning comparison, and the
-  set the tree's census lists for it must differ from the baseline's; a
-  declared project whose warnings are unchanged fails.  Its objects are
-  compared as any other project's.
 - `moved-runtime:<configuration>/<member>` in `tests/started-passing` - a
   member of the runtime archive of one configuration (`freestanding`,
   `hosted-abort` or `hosted-unwind`), written by the configuration and the

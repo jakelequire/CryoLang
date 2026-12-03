@@ -132,7 +132,7 @@ proved on its own, then committed **locally**:
   under test;
 - the objects it moves declared in **its own commit**, each with the
   reason: `moved:`, `moved-instances:`, `moved-synthesized:`, `moved-archive:`,
-  `moved-runtime:`, and the project build warnings it moves as `warnings:`.
+  `moved-runtime:`.
 
 Then **one** `make verify ARGS="--baseline <last pushed tip>
 --require-identical"` at the end of the session covers every local
