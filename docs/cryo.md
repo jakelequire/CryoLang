@@ -2029,6 +2029,17 @@ match (v) {
 
 If you don't need a payload, use `_`: `Option::Some(_) => { ... }`.
 
+**An arm that gives away a value its pattern bound takes the subject apart.** A payload that is not `Copy` lies in the subject, so when an arm moves one out - passes it to a function that takes it by value, returns it, stores it - the subject is moved there, and using it afterwards is refused (`E0452`). The arm then owns every element its pattern reaches: each one it does not give away, whether a name binds it or a `_` stands for it, nested patterns included, is released when the arm ends, on whichever path it ends by, in element order, as the subject's own release would release it. An arm that only reads what it bound leaves the subject whole, released where it goes out of scope.
+
+```cryo
+match (make_pair()) {
+    Two::Both(first, _) => { consume(first); }   // the second element is released here
+    Two::Neither => { }
+}
+```
+
+An arm with alternatives does not know, where it ends, which alternative matched, so it cannot give a value away while a `_` in one of them stands for an element that needs releasing (`E0463`); write each alternative as an arm of its own.
+
 The alternatives of an or-pattern bind **one** variable per name, whichever alternative matched, so every alternative must bind the same names, each at the same type and each written `mut` alike; otherwise the arm is refused (`E0407`):
 
 ```cryo
@@ -4397,6 +4408,7 @@ for (pair in source) {
 ```
 
 A `return`, `break` or `continue` before the move releases the whole local, and one after it releases what is left.  The loop's own binding (`pair`) is a pattern binding, which is never taken apart.  The refusal names the local and the field ("cannot move field 'a' out of `h` on only some paths"); a field moved out of a value whose type implements `Drop` is refused as owning a destructor, and one out of any other value the partial move does not track (a tuple, a pattern binding, a field of a field) as a value that drops it at scope exit.
+- **A `match` subject used after its payload was given away** (`E0452`) - a payload binding lies in the subject, so an arm that gives one away moves the subject there ([section 7.2](#72-enum-destructuring)): passing the subject on, returning it or matching it again afterwards would release that payload a second time.  An arm with alternatives that gives a value away while a `_` in one of them stands for an element that needs releasing is refused (`E0463`): where the arm ends, which alternative matched is not known, so neither is what is left to release.
 - **A reference to a value with a field moved out** (`E0452`) - a reference names the whole value, and a store through it releases what it displaces, so `&p`, `p` passed where a reference is taken, and a method called on `p` are refused once a field has been moved out of `p`, until that field is given a new value.  The fields that remain may still be read and borrowed (`&p.b`).
 - **A field moved out of a value no binding owns** (`E0453` with a destructor) - `const n: String = make().name;` moves `name` out of the call's result, and the result's other fields are released, each once, when the statement ends; the same holds through fields of fields (`make().inner.name`) and for a tuple's element (`pair().1`).  Read only as a borrow (`make().name.length()`, `&make().name`), the field is released with the rest of the value then.  A value with a destructor is never taken apart: when the value, or any value the field is read out of, has a type that implements `Drop`, moving the field out is refused ("cannot move field `inner` out of a value that owns a destructor"), and borrowing it is allowed - the destructor runs over the whole value when the statement ends.
 - **An owning array read by value through a pointer or reference** (`E0453`) - `const xs: [T] = p.items;` or `xs = p.items;`, with `p` a pointer or reference, copies the array's handle while the struct `p` names still owns the same buffer, so the buffer is released twice.  `[T]` and `[T; N]` alike; borrow the field (`&p.items`) or clone it.  A take that is sound - the old value is meant to leave - swaps it out with `mem::swap`.
