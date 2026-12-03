@@ -177,20 +177,26 @@ function compare_exchange(slot: mut u64*, expected: u64, desired: u64) -> u64 {
     return previous;
 }
 
-/// End the process after a panic's report has been written, with the panic
-/// exit code (101), exactly once whatever else is panicking.
+/// The thread ending the process after a panic or an allocation that found no
+/// memory, or 0 while none is (`end_panicking_process`). A plain global, not
+/// thread-local: it is one record for the whole process, whichever panic
+/// strategy the build has.
+mut terminating_thread: u64 = 0;
+
+/// End the process after a panic's or an out-of-memory report has been
+/// written, with the panic exit code (101), exactly once whatever else is
+/// ending it.
 ///
-/// `terminating_thread` is the panic strategy's process-wide record of the thread
-/// that is ending the process (0 while none is). The first thread to claim it
-/// exits through `rt_exit`. A later panic on ANOTHER thread has written its
-/// report and parks: the process is already ending, and a second `exit` from
-/// another thread is undefined. A later panic on the SAME thread is one raised
-/// while the first `exit` runs (an atexit handler, a destructor `exit` runs)
-/// and terminates at once, since `exit` must not be re-entered.
-function end_panicking_process(terminating_thread: mut u64*) -> never {
+/// The first thread to claim `terminating_thread` exits through `rt_exit`. A
+/// later report on ANOTHER thread has been written and that thread parks: the
+/// process is already ending, and a second `exit` from another thread is
+/// undefined. A later one on the SAME thread is raised while the first `exit`
+/// runs (an atexit handler, a destructor `exit` runs) and terminates at once,
+/// since `exit` must not be re-entered.
+function end_panicking_process() -> never {
     const PANIC_EXIT_CODE: i32 = 101;
     const this_thread: u64 = current_thread_id();
-    const previous: u64 = compare_exchange(terminating_thread, 0, this_thread);
+    const previous: u64 = compare_exchange(&terminating_thread, 0, this_thread);
     if (previous == 0) { rt_exit(PANIC_EXIT_CODE); }
     if (previous == this_thread) { rt_terminate_now(PANIC_EXIT_CODE); }
     park_forever();
@@ -308,6 +314,9 @@ type struct Location {
     function: string;
 }
 
+/// The place this call is written: its file, line, column and function.
+intrinsic function location() -> Location;
+
 /// Write all `len` bytes at `buf` to stderr: a write may take fewer than it is
 /// given, and on Linux one a signal interrupts (`-EINTR`) takes none and is
 /// tried again. Any other failure ends the attempt - there is nowhere left to
@@ -334,16 +343,22 @@ function append_report_text(buf: mut u8*, pos: mut u64*, capacity: u64, s: strin
     }
 }
 
-/// Write `panicked at <file>:<line>:<column> in <function>: <msg>` and a
+/// The opening of a panic's report.
+const PANIC_REPORT_OPENING: string = "panicked at ";
+
+/// The opening of the report of a panic raised while another unwinds.
+const NESTED_PANIC_REPORT_OPENING: string = "panicked again while unwinding, at ";
+
+/// Write `<opening><file>:<line>:<column> in <function>: <msg>` and a
 /// newline, leaving out the column when it is 0 and the function when it has
 /// no name. The report is built in one buffer and written as one, so two
 /// threads panicking at once do not interleave their lines; one longer than
 /// the buffer is cut before its newline.
-function write_panic_report(msg: string, loc: Location*) -> void {
+function write_panic_report(opening: string, msg: string, loc: Location*) -> void {
     const capacity: u64 = 2048;
     mut report: [u8; 2048] = [0; 2048];
     mut pos: u64 = 0;
-    append_report_text(&report[0], &pos, capacity, "panicked at ");
+    append_report_text(&report[0], &pos, capacity, opening);
     append_report_text(&report[0], &pos, capacity, loc.file);
     append_report_text(&report[0], &pos, capacity, ":");
     // A u32 is at most 10 digits, so a number never takes the newline's room

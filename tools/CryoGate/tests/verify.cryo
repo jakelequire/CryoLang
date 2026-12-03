@@ -14,6 +14,7 @@ import std::test::assert::{ expect, expect_equal };
 import std::collections::hashmap::{ HashMap };
 import std::core::pair::{ Pair };
 
+import std::fs::directory::{ Directory };
 import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
 import std::fs::temporary::{ TemporaryDirectory };
@@ -53,14 +54,14 @@ type struct Judged {
         return out;
     }
 
-    private static census(declared: Str, accounted: boolean, unit_failed: i64, negatives_failed: i64, failed: Str,
+    private static census(own_stdlib: boolean, declared: Str, accounted: boolean, unit_failed: i64, negatives_failed: i64, failed: Str,
                   fixed: Str, namespaces: Str) -> i64 {
         const census: BaselineCensus = BaselineCensus {
             accounted: accounted, unit_failed: unit_failed, negatives_failed: negatives_failed,
             failed: Judged::list(failed),
         };
         const held: HashMap<String, String> = Judged::map(namespaces);
-        return VerifyJudges::baseline_census(&census, &Judged::list(declared), &Judged::list(fixed), &held).length();
+        return VerifyJudges::baseline_census(&census, &Judged::list(declared), &Judged::list(fixed), &held, own_stdlib).length();
     }
 
     private static unit_moves(file: Str, suffix: Str, a: Str, b: Str) -> i64 {
@@ -87,6 +88,12 @@ type struct Judged {
         mut left: HashMap<String, String> = Judged::map(a);
         mut right: HashMap<String, String> = Judged::map(b);
         return VerifyJudges::instance_moves(&Judged::list(names), &left, &right).length();
+    }
+
+    private static synthesized_moves(names: Str, a: Str, b: Str) -> i64 {
+        mut left: HashMap<String, String> = Judged::map(a);
+        mut right: HashMap<String, String> = Judged::map(b);
+        return VerifyJudges::synthesized_moves(&Judged::list(names), &left, &right).length();
     }
 
     private static runtime_moves(names: Str, a: Str, b: Str) -> i64 {
@@ -166,17 +173,52 @@ function a_compiler_run_with_its_libraries_beside_it_loads_none_from_path() -> R
     const home: Path = scratch.path();
     const compiler: PathBuf = home.join(Str::new("cryo.exe"));
     Checkout::place(root.join(Str::new("bin/cryo.exe")).as_path(), compiler.as_path())?;
-    mut bare: Job = VerifyChild::job(compiler.as_path().as_str(), Str::new(""), Str::new(""), true);
+    mut bare: Job = VerifyChild::job(compiler.as_path().as_str(), Str::new(""), Str::new(""), Option::Some(compiler.as_path().as_str()));
     bare.argument(Str::new("version"));
     bare.log_to(home.join(Str::new("bare.log")).as_path().as_str());
     expect(!bare.run().outcome.succeeded(), Str::new("with no library beside it, the compiler loaded one from PATH"))?;
     for (name in LibrarySearch::libraries().iterate_references()) {
         Checkout::place(root.join(Str::new("bin")).join(*name).as_path(), home.join(*name).as_path())?;
     }
-    mut beside: Job = VerifyChild::job(compiler.as_path().as_str(), Str::new(""), Str::new(""), true);
+    mut beside: Job = VerifyChild::job(compiler.as_path().as_str(), Str::new(""), Str::new(""), Option::Some(compiler.as_path().as_str()));
     beside.argument(Str::new("version"));
     beside.log_to(home.join(Str::new("beside.log")).as_path().as_str());
     return expect(beside.run().outcome.succeeded(), Str::new("with its libraries beside it, the compiler starts"));
+}
+
+/// A program a baseline home's compiler builds and runs that links the
+/// compiler library loads the home's copies of its libraries: a copy of the
+/// pin in a directory of its own, with none beside it, starts when the
+/// job's libraries are a home holding them.
+![target(windows)]
+![test]
+function a_program_run_for_a_compiler_with_its_libraries_beside_it_loads_the_homes() -> Result<(), TestError> {
+    const root: PathBuf = Checkout::root()?;
+    const scratch: TemporaryDirectory = match (TemporaryDirectory::create()) {
+        Result::Ok(directory) => { directory }
+        Result::Err(error)    => { return Result::Err(TestError::other(error.describe())); }
+    };
+    const home: PathBuf = scratch.path().join(Str::new("home"));
+    const elsewhere: PathBuf = scratch.path().join(Str::new("program"));
+    match (Directory::create_all(home.as_path())) {
+        Result::Ok(_)      => { }
+        Result::Err(error) => { return Result::Err(TestError::other(error.describe())); }
+    }
+    match (Directory::create_all(elsewhere.as_path())) {
+        Result::Ok(_)      => { }
+        Result::Err(error) => { return Result::Err(TestError::other(error.describe())); }
+    }
+    const compiler: PathBuf = home.join(Str::new("cryo.exe"));
+    Checkout::place(root.join(Str::new("bin/cryo.exe")).as_path(), compiler.as_path())?;
+    for (name in LibrarySearch::libraries().iterate_references()) {
+        Checkout::place(root.join(Str::new("bin")).join(*name).as_path(), home.join(*name).as_path())?;
+    }
+    const program: PathBuf = elsewhere.join(Str::new("linked.exe"));
+    Checkout::place(root.join(Str::new("bin/cryo.exe")).as_path(), program.as_path())?;
+    mut job: Job = VerifyChild::job(program.as_path().as_str(), Str::new(""), Str::new(""), Option::Some(compiler.as_path().as_str()));
+    job.argument(Str::new("version"));
+    job.log_to(elsewhere.join(Str::new("linked.log")).as_path().as_str());
+    return expect(job.run().outcome.succeeded(), Str::new("a program linking the compiler library found no copy of its libraries"));
 }
 
 ![test]
@@ -279,9 +321,10 @@ function a_census_run_records_a_failed_project_and_a_passing_negative_file() -> 
 }
 
 /// A failure whose output shows the host out of memory - an allocation
-/// failure's panic below the verdict line, or an access violation's exit -
-/// is no record, so the next run builds the program again; a failure of
-/// its own, and a pass, are recorded as before.
+/// failure's panic or the runtime's out-of-memory report below the verdict
+/// line, or an access violation's exit - is no record, so the next run
+/// builds the program again; a failure of its own, and a pass, are recorded
+/// as before.
 ![test]
 function a_failure_showing_the_host_out_of_memory_is_not_recorded() -> Result<(), TestError> {
     const shown: String = Judged::records(Str::new(
@@ -289,9 +332,21 @@ function a_failure_showing_the_host_out_of_memory_is_not_recorded() -> Result<()
         "test (project) q ... FAILED (exit -1073741819, expected 0)|"
         "test (project) r ... FAILED (exit 1, expected 0)|error[E0200]: mismatched types|"
         "test (negative) E1_x.cryo ... FAILED|string::append: allocation failed|"
+        "test (project) t ... FAILED (exit 101, expected 0)|out of memory allocating 64 bytes|"
         "test (project) s ... ok"),
-        Str::new("p,q,r,negative/E1_x.cryo,s"), Str::new(""));
+        Str::new("p,q,r,negative/E1_x.cryo,t,s"), Str::new(""));
     return expect_equal(shown.as_str(), Str::new("r=FAILED:0;s=ok:0"));
+}
+
+![test]
+function a_linux_signal_death_from_the_host_out_of_memory_is_not_recorded() -> Result<(), TestError> {
+    const shown: String = Judged::records(Str::new(
+        "test (project) p ... FAILED (exit 137, expected 0)|"
+        "test (project) q ... FAILED (exit 139, expected 0)|"
+        "test (project) r ... FAILED (exit 13, expected 0)|"
+        "test (project) s ... FAILED (exit 1, expected 137)|"),
+        Str::new("p,q,r,s"), Str::new(""));
+    return expect_equal(shown.as_str(), Str::new("r=FAILED:0;s=FAILED:0"));
 }
 
 ![test]
@@ -405,8 +460,8 @@ type struct Comparing {
             names: Array::<String>::new(), units: Array::<Pair<String, String>>::new(),
             moved_projects: Array::<String>::new(), moved_examples: Array::<String>::new(),
             moved_modules: Array::<String>::new(), deleted_modules: Array::<String>::new(),
-            moved_instances: Array::<String>::new(), moved_members: Array::<String>::new(),
-            archive_files: Array::<String>::new(), problems: Array::<String>::new(),
+            moved_instances: Array::<String>::new(), moved_synthesized: Array::<String>::new(),
+            moved_members: Array::<String>::new(), archive_files: Array::<String>::new(), problems: Array::<String>::new(),
         };
     }
 
@@ -478,44 +533,57 @@ function a_declared_projects_objects_are_left_out_of_the_comparison() -> Result<
 
 ![test]
 function the_baseline_census_fails_on_declared_programs_only() -> Result<(), TestError> {
-    expect_equal(Judged::census(Str::new("p"), true, 0, 0, Str::new("p"), Str::new(""), Str::new("")), 0)?;
-    expect_equal(Judged::census(Str::new(""), true, 0, 0, Str::new(""), Str::new(""), Str::new("")), 0)?;
-    expect_equal(Judged::census(Str::new("p"), true, 0, 0, Str::new("p,q"), Str::new(""), Str::new("")), 1)?;
-    expect_equal(Judged::census(Str::new("p,q"), true, 0, 0, Str::new("p"), Str::new(""), Str::new("")), 1)?;
-    expect_equal(Judged::census(Str::new("p"), true, 1, 0, Str::new("p"), Str::new(""), Str::new("")), 1)?;
-    expect_equal(Judged::census(Str::new("p"), false, 0, 0, Str::new("p"), Str::new(""), Str::new("")), 1)?;
-    expect_equal(Judged::census(Str::new(""), true, 0, 0, Str::new("q"), Str::new("q"), Str::new("")), 0)?;
-    expect_equal(Judged::census(Str::new(""), true, 0, 0, Str::new(""), Str::new("q"), Str::new("")), 1)?;
-    return expect_equal(Judged::census(Str::new("q"), true, 0, 0, Str::new("q"), Str::new("q"), Str::new("")), 1);
+    expect_equal(Judged::census(false, Str::new("p"), true, 0, 0, Str::new("p"), Str::new(""), Str::new("")), 0)?;
+    expect_equal(Judged::census(false, Str::new(""), true, 0, 0, Str::new(""), Str::new(""), Str::new("")), 0)?;
+    expect_equal(Judged::census(false, Str::new("p"), true, 0, 0, Str::new("p,q"), Str::new(""), Str::new("")), 1)?;
+    expect_equal(Judged::census(false, Str::new("p,q"), true, 0, 0, Str::new("p"), Str::new(""), Str::new("")), 1)?;
+    expect_equal(Judged::census(false, Str::new("p"), true, 1, 0, Str::new("p"), Str::new(""), Str::new("")), 1)?;
+    expect_equal(Judged::census(false, Str::new("p"), false, 0, 0, Str::new("p"), Str::new(""), Str::new("")), 1)?;
+    expect_equal(Judged::census(false, Str::new(""), true, 0, 0, Str::new("q"), Str::new("q"), Str::new("")), 0)?;
+    expect_equal(Judged::census(false, Str::new(""), true, 0, 0, Str::new(""), Str::new("q"), Str::new("")), 1)?;
+    return expect_equal(Judged::census(false, Str::new("q"), true, 0, 0, Str::new("q"), Str::new("q"), Str::new("")), 1);
 }
 
 ![test]
 function the_baseline_census_judges_negative_files_and_examples_by_name() -> Result<(), TestError> {
-    expect_equal(Judged::census(Str::new(""), true, 0, 1, Str::new("negative/n.cryo"), Str::new("negative/n.cryo"), Str::new("")), 0)?;
-    expect_equal(Judged::census(Str::new(""), true, 0, 1, Str::new("negative/n.cryo"), Str::new(""), Str::new("")), 1)?;
-    expect_equal(Judged::census(Str::new(""), true, 0, 0, Str::new(""), Str::new("negative/n.cryo"), Str::new("")), 1)?;
-    expect_equal(Judged::census(Str::new(""), true, 0, 2, Str::new("negative/n.cryo"), Str::new("negative/n.cryo"), Str::new("")), 1)?;
-    expect_equal(Judged::census(Str::new(""), true, 0, 0, Str::new("examples/e"), Str::new("examples/e"), Str::new("")), 0)?;
-    expect_equal(Judged::census(Str::new(""), true, 0, 0, Str::new("examples/e"), Str::new(""), Str::new("")), 1)?;
-    return expect_equal(Judged::census(Str::new(""), true, 0, 0, Str::new(""), Str::new("examples/e"), Str::new("")), 1);
+    expect_equal(Judged::census(false, Str::new(""), true, 0, 1, Str::new("negative/n.cryo"), Str::new("negative/n.cryo"), Str::new("")), 0)?;
+    expect_equal(Judged::census(false, Str::new(""), true, 0, 1, Str::new("negative/n.cryo"), Str::new(""), Str::new("")), 1)?;
+    expect_equal(Judged::census(false, Str::new(""), true, 0, 0, Str::new(""), Str::new("negative/n.cryo"), Str::new("")), 1)?;
+    expect_equal(Judged::census(false, Str::new(""), true, 0, 2, Str::new("negative/n.cryo"), Str::new("negative/n.cryo"), Str::new("")), 1)?;
+    expect_equal(Judged::census(false, Str::new(""), true, 0, 0, Str::new("examples/e"), Str::new("examples/e"), Str::new("")), 0)?;
+    expect_equal(Judged::census(false, Str::new(""), true, 0, 0, Str::new("examples/e"), Str::new(""), Str::new("")), 1)?;
+    return expect_equal(Judged::census(false, Str::new(""), true, 0, 0, Str::new(""), Str::new("examples/e"), Str::new("")), 1);
 }
 
 ![test]
 function a_unit_failure_must_be_held_by_a_declared_unit_test_file() -> Result<(), TestError> {
-    expect_equal(Judged::census(Str::new(""), true, 0, 0, Str::new(""), Str::new("lang/u.cryo"), Str::new("")), 0)?;
-    expect_equal(Judged::census(Str::new(""), true, 1, 0, Str::new(""), Str::new("lang/u.cryo"), Str::new("lang/u.cryo=A::U")), 1)?;
-    expect_equal(Judged::census(Str::new(""), true, 1, 0, Str::new("A::U::t"), Str::new("lang/u.cryo"), Str::new("lang/u.cryo=A::U")), 0)?;
-    expect_equal(Judged::census(Str::new(""), true, 1, 0, Str::new("A::V::t"), Str::new("lang/u.cryo"), Str::new("lang/u.cryo=A::U")), 1)?;
-    expect_equal(Judged::census(Str::new(""), true, 1, 0, Str::new("A::U::t"), Str::new(""), Str::new("")), 1)?;
-    expect_equal(Judged::census(Str::new(""), true, 1, 0, Str::new("A::U::t"), Str::new("archive:lang/u.cryo"), Str::new("archive:lang/u.cryo=A::U")), 0)?;
-    return expect_equal(Judged::census(Str::new(""), true, 1, 0, Str::new("A::V::t"), Str::new("archive:lang/u.cryo"), Str::new("archive:lang/u.cryo=A::U")), 1);
+    expect_equal(Judged::census(false, Str::new(""), true, 0, 0, Str::new(""), Str::new("lang/u.cryo"), Str::new("")), 0)?;
+    expect_equal(Judged::census(false, Str::new(""), true, 1, 0, Str::new(""), Str::new("lang/u.cryo"), Str::new("lang/u.cryo=A::U")), 1)?;
+    expect_equal(Judged::census(false, Str::new(""), true, 1, 0, Str::new("A::U::t"), Str::new("lang/u.cryo"), Str::new("lang/u.cryo=A::U")), 0)?;
+    expect_equal(Judged::census(false, Str::new(""), true, 1, 0, Str::new("A::V::t"), Str::new("lang/u.cryo"), Str::new("lang/u.cryo=A::U")), 1)?;
+    expect_equal(Judged::census(false, Str::new(""), true, 1, 0, Str::new("A::U::t"), Str::new(""), Str::new("")), 1)?;
+    expect_equal(Judged::census(false, Str::new(""), true, 1, 0, Str::new("A::U::t"), Str::new("archive:lang/u.cryo"), Str::new("archive:lang/u.cryo=A::U")), 0)?;
+    return expect_equal(Judged::census(false, Str::new(""), true, 1, 0, Str::new("A::V::t"), Str::new("archive:lang/u.cryo"), Str::new("archive:lang/u.cryo=A::U")), 1);
 }
 
 ![test]
 function a_program_declared_moved_is_one_the_baseline_passes() -> Result<(), TestError> {
-    expect_equal(Judged::census(Str::new(""), true, 0, 0, Str::new(""), Str::new("moved:p"), Str::new("")), 0)?;
-    expect_equal(Judged::census(Str::new(""), true, 0, 0, Str::new("p"), Str::new("moved:p"), Str::new("")), 1)?;
-    return expect_equal(Judged::census(Str::new(""), true, 0, 0, Str::new(""), Str::new("moved-archive:std::m"), Str::new("")), 0);
+    expect_equal(Judged::census(false, Str::new(""), true, 0, 0, Str::new(""), Str::new("moved:p"), Str::new("")), 0)?;
+    expect_equal(Judged::census(false, Str::new(""), true, 0, 0, Str::new("p"), Str::new("moved:p"), Str::new("")), 1)?;
+    return expect_equal(Judged::census(false, Str::new(""), true, 0, 0, Str::new(""), Str::new("moved-archive:std::m"), Str::new("")), 0);
+}
+
+/// A project a stdlib change alone makes pass is judged only with the
+/// baseline's programs built against its own stdlib, where the baseline
+/// must fail it; against the tree's stdlib its verdict is not judged.
+![test]
+function a_project_declared_stdlib_fixed_is_judged_against_the_baselines_own_stdlib() -> Result<(), TestError> {
+    expect_equal(Judged::census(true, Str::new(""), true, 0, 0, Str::new("p"), Str::new("stdlib:p"), Str::new("")), 0)?;
+    expect_equal(Judged::census(true, Str::new(""), true, 0, 0, Str::new(""), Str::new("stdlib:p"), Str::new("")), 1)?;
+    expect_equal(Judged::census(false, Str::new(""), true, 0, 0, Str::new(""), Str::new("stdlib:p"), Str::new("")), 0)?;
+    expect_equal(Judged::census(false, Str::new(""), true, 0, 0, Str::new("p"), Str::new("stdlib:p"), Str::new("")), 0)?;
+    // Another project's failure is not explained by the line.
+    return expect_equal(Judged::census(true, Str::new(""), true, 0, 0, Str::new("p,q"), Str::new("stdlib:p"), Str::new("")), 1);
 }
 
 ![test]
@@ -641,7 +709,7 @@ function the_moved_runtime_form_is_its_own_kind_naming_configuration_and_member(
 
 ![test]
 function a_runtime_member_declared_moved_asks_nothing_of_the_baseline_census() -> Result<(), TestError> {
-    return expect_equal(Judged::census(Str::new(""), true, 0, 0, Str::new(""), Str::new("moved-runtime:hosted-unwind/Sys.o"), Str::new("")), 0);
+    return expect_equal(Judged::census(false, Str::new(""), true, 0, 0, Str::new(""), Str::new("moved-runtime:hosted-unwind/Sys.o"), Str::new("")), 0);
 }
 
 ![test]
@@ -781,9 +849,16 @@ function an_archives_members_are_named_by_the_long_name_table_and_the_bsd_form_a
 
 ![test]
 function an_archive_declared_unit_test_file_needs_an_archive_object_to_move() -> Result<(), TestError> {
-    expect_equal(VerifyJudges::archive_moves(&Judged::list(Str::new("archive:lang/u.cryo")), 0).length(), 1)?;
-    expect_equal(VerifyJudges::archive_moves(&Judged::list(Str::new("archive:lang/u.cryo")), 2).length(), 0)?;
-    return expect_equal(VerifyJudges::archive_moves(&Judged::list(Str::new("")), 0).length(), 0);
+    expect_equal(VerifyJudges::archive_moves(&Judged::list(Str::new("archive:lang/u.cryo")), 0, true).length(), 1)?;
+    expect_equal(VerifyJudges::archive_moves(&Judged::list(Str::new("archive:lang/u.cryo")), 2, true).length(), 0)?;
+    return expect_equal(VerifyJudges::archive_moves(&Judged::list(Str::new("")), 0, true).length(), 0);
+}
+
+/// Where both sides build the tree's stdlib and the change edits it, the
+/// archive is the same on both, so an archive-failing file asks nothing.
+![test]
+function an_archive_declared_unit_test_file_is_not_judged_where_both_sides_build_the_trees_stdlib() -> Result<(), TestError> {
+    return expect_equal(VerifyJudges::archive_moves(&Judged::list(Str::new("archive:lang/u.cryo")), 0, false).length(), 0);
 }
 
 ![test]
@@ -956,6 +1031,25 @@ function a_line_rewritten_into_the_moved_form_with_its_reason_kept_declares_noth
 }
 
 ![test]
+function a_synthesized_object_declared_moved_must_move_in_every_test_build() -> Result<(), TestError> {
+    const declared: Str = Str::new("moved-synthesized:__cryo_test_main.o");
+    const unit: Str = Str::new("tests/build/target/release/local/deps/__cryo_test_main.o");
+    const project: Str = Str::new("tests/tests/projects/p/build/target/release/local/deps/__cryo_test_main.o");
+    expect_equal(Judged::synthesized_moves(declared, f"{unit}=1;{project}=1".as_str(), f"{unit}=2;{project}=2".as_str()), 0)?;
+    // One build's object did not move: the declaration is false for it.
+    expect_equal(Judged::synthesized_moves(declared, f"{unit}=1;{project}=1".as_str(), f"{unit}=2;{project}=1".as_str()), 1)?;
+    expect_equal(Judged::synthesized_moves(declared, Str::new(""), Str::new("")), 1)?;
+    expect_equal(Judged::synthesized_moves(declared, f"{unit}=1;{project}=1".as_str(), f"{unit}=2".as_str()), 1)?;
+    // An object whose file name only ends like the declared one stays.
+    const other: Str = Str::new("tests/build/target/release/local/deps/x__cryo_test_main.o");
+    mut left: HashMap<String, String> = Judged::map(f"{unit}=1;{project}=1;{other}=1".as_str());
+    mut right: HashMap<String, String> = Judged::map(f"{unit}=2;{project}=2;{other}=2".as_str());
+    expect_equal(VerifyJudges::synthesized_moves(&Judged::list(declared), &left, &right).length(), 0)?;
+    return expect(left.length() == 1 && right.length() == 1 && left.contains_key(&String::from_str(other)),
+        Str::new("only the objects of the declared file name are removed"));
+}
+
+![test]
 function the_moved_archive_form_is_its_own_kind_naming_the_module() -> Result<(), TestError> {
     const name: Str = Str::new("moved-archive:std::a::b");
     const kind: DeclarationKind = Declarations::kind(name);
@@ -969,8 +1063,12 @@ function the_moved_archive_form_is_its_own_kind_naming_the_module() -> Result<()
 function each_form_names_its_kind() -> Result<(), TestError> {
     expect(match (Declarations::kind(Str::new("archive:lang/u.cryo"))) { DeclarationKind::Archive => { true } _ => { false } }, Str::new("archive"))?;
     expect(match (Declarations::kind(Str::new("moved:p"))) { DeclarationKind::Moved => { true } _ => { false } }, Str::new("moved"))?;
+    expect(match (Declarations::kind(Str::new("stdlib:p"))) { DeclarationKind::StdlibFixed => { true } _ => { false } }, Str::new("stdlib"))?;
+    expect_equal(Declarations::program_of(Str::new("stdlib:p")), Str::new("p"))?;
     expect(match (Declarations::kind(Str::new("moved-instances:std::a"))) { DeclarationKind::MovedInstances => { true } _ => { false } }, Str::new("moved-instances"))?;
     expect_equal(Declarations::program_of(Str::new("moved-instances:std::a")), Str::new("std::a"))?;
+    expect(match (Declarations::kind(Str::new("moved-synthesized:m.o"))) { DeclarationKind::MovedSynthesized => { true } _ => { false } }, Str::new("moved-synthesized"))?;
+    expect_equal(Declarations::program_of(Str::new("moved-synthesized:m.o")), Str::new("m.o"))?;
     expect(match (Declarations::kind(Str::new("negative/E1_x.cryo"))) { DeclarationKind::Negative => { true } _ => { false } }, Str::new("negative before unit"))?;
     expect(match (Declarations::kind(Str::new("examples/01-hello"))) { DeclarationKind::Example => { true } _ => { false } }, Str::new("example"))?;
     expect(match (Declarations::kind(Str::new("lang/u.cryo"))) { DeclarationKind::Unit => { true } _ => { false } }, Str::new("unit"))?;

@@ -38,6 +38,7 @@ import std::collections::array::{ Array };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::ffi::libc;
+import std::env;
 import std::sys::syscall::{ SECURITY_ATTRIBUTES, STARTUPINFOW, PROCESS_INFORMATION };
 import std::encoding::utf16::{ Utf16 };
 import std::alloc::layout;
@@ -362,14 +363,18 @@ public type struct Command {
     }
 
     /// Run `command` through the platform shell (`/bin/sh -c` on POSIX,
-    /// `cmd /c` on Windows), inheriting stdio, and return the child's exit
-    /// code (0 on success), or -1 if the shell could not be spawned or the
-    /// child was killed by a signal. The cross-platform replacement for the
+    /// `cmd /c` on Windows), inheriting stdio, and return the status the
+    /// child ended with (`ExitStatus::shell_status`: 0 on success, 128 plus
+    /// the signal for a signal death, a crash's own status on Windows), or
+    /// -1 if the shell could not be spawned. The cross-platform replacement for the
     /// raw `system(3)` intrinsic when a command genuinely needs shell
     /// semantics (pipes, redirects, glob expansion). For a plain program
     /// invocation, build the argv with `new`/`argument` and call `status` instead.
     public static shell(command: Str) -> i32 {
-        return decode_shell_status(Command::shell_command(command).status());
+        match (Command::shell_command(command).status()) {
+            Result::Ok(status) => { return status.shell_status(); }
+            Result::Err(_)     => { return -1; }
+        }
     }
 
     /// A command running `command` through the platform shell, as `shell`
@@ -391,7 +396,7 @@ public type struct Command {
     /// C runtime's `system` writes it; the POSIX copy says more.
     ![target(windows)]
     public static shell_command(command: Str) -> Command {
-        const interpreter: String = match (std::env::var(Str::new("COMSPEC"))) {
+        const interpreter: String = match (env::var(Str::new("COMSPEC"))) {
             Option::Some(path) => { path }
             Option::None       => { String::from_str(Str::new("cmd.exe")) }
         };
@@ -400,21 +405,6 @@ public type struct Command {
         return c;
     }
 
-}
-
-/// Collapse a `status()` Result into a plain exit code: the child's code on
-/// a normal exit (0 on success), or -1 on spawn failure / signal death.
-/// Backs `Command::shell`.
-private function decode_shell_status(r: Result<ExitStatus, IoError>) -> i32 {
-    match (r) {
-        Result::Ok(st) => {
-            match (st.exit_code()) {
-                Option::Some(code) => { return code; }
-                Option::None       => { return -1; }
-            }
-        }
-        Result::Err(_) => { return -1; }
-    }
 }
 
 // Output: the result of `Command::output()`
@@ -498,7 +488,7 @@ private function prepare_stdio(setting: Stdio) -> Result<PipePair, IoError> {
     return match (setting) {
         Stdio::Piped => { create_pipe() }
         _            => { Result::Ok(make_pipe_pair()) }
-    }
+    };
 }
 
 /// After fork, in the child: replace `target_fd` (0/1/2) according
@@ -1317,16 +1307,21 @@ private function win_setup_stdio(setting: Stdio, std_id: u32, is_input: boolean)
             if (syscall::CreatePipe(&rd, &wr, &sa as u8*, 0) == 0) {
                 return Result::Err(IoError::last_os_error());
             }
-            if (is_input) {
-                // child reads `rd` (inheritable); parent writes `wr`.
-                syscall::SetHandleInformation(wr, syscall::HANDLE_FLAG_INHERIT, 0);
-                const f: i32 = libc::_open_osfhandle(wr as i64, 0);
-                return Result::Ok(WinStdio { child_handle: rd, parent_fd: f, extra_close: rd, close_file_descriptor: -1 });
+            // The parent's end becomes a C-runtime descriptor, which fails
+            // when the runtime's table is full: the pipe asked for is then
+            // no pipe, and the spawn fails rather than hand back a child
+            // without it.
+            const child_end: u8* = if (is_input) { rd } else { wr };
+            const parent_end: u8* = if (is_input) { wr } else { rd };
+            syscall::SetHandleInformation(parent_end, syscall::HANDLE_FLAG_INHERIT, 0);
+            const f: i32 = libc::_open_osfhandle(parent_end as i64, 0);
+            if (f < 0) {
+                const failure: IoError = IoError::from_errno(libc::errno());
+                syscall::CloseHandle(rd);
+                syscall::CloseHandle(wr);
+                return Result::Err(failure);
             }
-            // child writes `wr` (inheritable); parent reads `rd`.
-            syscall::SetHandleInformation(rd, syscall::HANDLE_FLAG_INHERIT, 0);
-            const f: i32 = libc::_open_osfhandle(rd as i64, 0);
-            return Result::Ok(WinStdio { child_handle: wr, parent_fd: f, extra_close: wr, close_file_descriptor: -1 });
+            return Result::Ok(WinStdio { child_handle: child_end, parent_fd: f, extra_close: child_end, close_file_descriptor: -1 });
         }
         Stdio::Null => {
             // Discard the child's stream by handing it an inheritable handle

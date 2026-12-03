@@ -210,6 +210,91 @@ implement trait Walk for struct SliceValueCheck {
     }
 }
 
+/// The walk that refuses a method of an implementation naming one of the
+/// implementation's parameters that nothing binds for that method (E0322).
+/// A parameter the target does not carry is a method's only when the
+/// method takes it, in its parameters or (unless the where-clause derives
+/// it) its return - it is lent to the method then - or when the
+/// where-clause derives it.  A method it is not lent to is a plain method
+/// of the target, and no call of it says which `E` it means: a body naming
+/// one has no type to be compiled at.  `params` are the parameters unbound
+/// for the method walked; the method's first use of one is reported.
+type struct UnboundImplementationParameter {
+    ctx:      mut CompilationContext*;
+    block:    ImplBlock*;
+    method:   FunctionDecl*;
+    params:   [DeclarationNode*];
+    reported: boolean;
+
+    /// Walk each method of `block`, an implementation of a trait written in
+    /// the source, its parameters lent, for the parameters unbound for it.
+    static refuse_in(ctx: mut CompilationContext*, block: ImplBlock*) -> void {
+        for (mut mi: i64 = 0; mi < block.methods.length(); mi++) {
+            const method: MethodDecl* = DeclarationNode::method_of(block.methods[mi]);
+            if (method == null || method.func == null) { continue; }
+            const f: FunctionDecl* = DeclarationNode::fn_of(method.func);
+            if (f.is_synth_default) { continue; }
+            mut walk: UnboundImplementationParameter = UnboundImplementationParameter {
+                ctx: ctx, block: block, method: f, params: [], reported: false,
+            };
+            for (mut pi: i64 = 0; pi < block.generic_params.length(); pi++) {
+                const param_decl: DeclarationNode* = block.generic_params[pi];
+                const param: GenericParamDecl* = DeclarationNode::generic_param_of(param_decl);
+                if (param == null || !param.sym_id.is_valid() || param.sym_id.equals(block.target_param())) { continue; }
+                if (TypeResolutionPasses::annotations_name(&block.target_args, param.sym_id)) { continue; }
+                if (TypeResolutionPasses::where_clause_derives(block, param.sym_id)) { continue; }
+                mut lent: boolean = false;
+                for (mut g: i64 = 0; g < f.generic_params.length(); g++) {
+                    if (f.generic_params[g] == param_decl) { lent = true; }
+                }
+                if (!lent) { walk.params.push(param_decl); }
+            }
+            if (walk.params.length() > 0) { walk.walk_decl(block.methods[mi]); }
+        }
+    }
+
+    /// E0322 at `written`, which names `param_decl`.
+    refuse(mut &this, written: TypeAnnotation*, param_decl: DeclarationNode*) -> void {
+        const param: GenericParamDecl* = DeclarationNode::generic_param_of(param_decl);
+        const param_shown: string = this.ctx.intern_table.resolve(param.name);
+        const method_shown: string = this.ctx.intern_table.resolve(this.method.name);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0322_IMPLEMENTATION_PARAMETER_UNBOUND,
+            fmt::format("`%s` names `%s`, a parameter of its implementation that nothing binds for it",
+                method_shown, param_shown));
+        diag = diag.at_with_label(annotation_span(written),
+            fmt::format("`%s` is not a parameter of `%s`", param_shown, method_shown));
+        diag = diag.with_note(fmt::format(
+            "a parameter of an implementation that its target does not carry is a method's only when the method takes it, so no call of `%s` says which `%s` it means",
+            method_shown, param_shown));
+        const trait_generic: GenericAnnotation* = GenericRegistry::trait_generic_of(this.block.trait_annotation);
+        const in_trait_arguments: boolean = trait_generic != null
+            && TypeResolutionPasses::annotations_name(&trait_generic.args, param.sym_id);
+        diag = diag.help(if (in_trait_arguments) {
+            fmt::format("take a value whose type names `%s` in `%s`'s parameters, so each call binds it, or write a type in its place",
+                param_shown, method_shown).into_raw()
+        } else {
+            fmt::format("`%s` is named by neither the implementation's target nor its trait's arguments, so nothing can bind it; write it in one of them, or write a type in its place",
+                param_shown).into_raw()
+        });
+        this.ctx.emit_diagnostic(diag);
+        this.reported = true;
+    }
+}
+
+implement trait Walk for struct UnboundImplementationParameter {
+    walk_annotation(mut &this, ann: TypeAnnotation*) -> void {
+        if (this.reported || ann == null) { return; }
+        const none: [HeadBinding] = [];
+        for (mut i: i64 = 0; i < this.params.length(); i++) {
+            const param: GenericParamDecl* = DeclarationNode::generic_param_of(this.params[i]);
+            if (GenericRegistry::head_occurs(param.sym_id, ann, &none)) {
+                this.refuse(ann, this.params[i]);
+                return;
+            }
+        }
+    }
+}
+
 
 // TypeResolutionRunner: holds shared resolution state for pass methods
 
@@ -1887,11 +1972,11 @@ type struct TypeResolutionPasses {
                     // module and the name it is written with.  A copy (a
                     // monomorphized instance) is registered in none: a call
                     // reaches it by its instance, and its symbol is mangled
-                    // under the module of the definition it copies.
+                    // under the owner of the definition it copies.
                     const decl_span: SourceSpan = if (func_decl.has_name_span()) { func_decl.name_span } else { func_decl.span };
                     const entry: OverloadId = if (!func.def.is_valid() && func.copy_of.is_valid()) {
                         ctx.decl_index.register_copy_signature(
-                            ctx.copy_module_family(func.copy_of), func.name, func.resolved_return_type,
+                            ctx.copy_family(func.copy_of), func.name, func.resolved_return_type,
                             func_type_ref, ctx.intern_table, arena, decl_span, func_decl)
                     } else {
                         ctx.decl_index.register_function_signature(
@@ -1909,7 +1994,7 @@ type struct TypeResolutionPasses {
                         ctx.decl_index.mark_intrinsic(entry, if (func.copy_of.is_valid()) {
                             ctx.decl_index.entry_intrinsic_kind(ctx.decl_index.entry_of_def(func.copy_of))
                         } else {
-                            IntrinsicKind::from_name(ctx.intern_table.resolve(func.name))
+                            TypeResolutionPasses::claim_intrinsic(func.name, decl_span, ctx)
                         });
                     }
                     ctx.decl_index.set_decl_visibility(func.def, func.visibility);
@@ -2099,6 +2184,7 @@ type struct TypeResolutionPasses {
         }
         if (is_source_decl && node.is_trait_impl()) {
             TypeResolutionPasses::lend_trait_argument_parameters(node);
+            UnboundImplementationParameter::refuse_in(ctx, node);
         }
         if (blanket) { return; }
         // The head's methods under the owner the index names, their returns
@@ -2519,14 +2605,7 @@ type struct TypeResolutionPasses {
             if (param == null || !param.sym_id.is_valid() || param.sym_id.equals(node.target_param())) { continue; }
             if (TypeResolutionPasses::annotations_name(&node.target_args, param.sym_id)) { continue; }
             if (!TypeResolutionPasses::annotations_name(&trait_generic.args, param.sym_id)) { continue; }
-            mut derived: boolean = false;
-            for (mut b: i64 = 0; b < node.where_bounds.length(); b++) {
-                for (mut r: i64 = 0; r < node.where_bounds[b].trait_refs.length(); r++) {
-                    if (TypeResolutionPasses::annotations_name(&node.where_bounds[b].trait_refs[r].type_args, param.sym_id)) {
-                        derived = true;
-                    }
-                }
-            }
+            const derived: boolean = TypeResolutionPasses::where_clause_derives(node, param.sym_id);
             for (mut mi: i64 = 0; mi < node.methods.length(); mi++) {
                 const method: MethodDecl* = DeclarationNode::method_of(node.methods[mi]);
                 if (method == null || method.func == null) { continue; }
@@ -2548,6 +2627,20 @@ type struct TypeResolutionPasses {
                 f.inherited_params += 1;
             }
         }
+    }
+
+    /// Whether `block`'s where-clause derives its parameter `param`: one of
+    /// its bounds writes `param` among a trait's arguments, which the
+    /// implementation the bound selects binds.
+    static where_clause_derives(block: ImplBlock*, param: SymbolID) -> boolean {
+        for (mut b: i64 = 0; b < block.where_bounds.length(); b++) {
+            for (mut r: i64 = 0; r < block.where_bounds[b].trait_refs.length(); r++) {
+                if (TypeResolutionPasses::annotations_name(&block.where_bounds[b].trait_refs[r].type_args, param)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /// Whether any of `annotations` names the parameter `param`.
@@ -2895,7 +2988,12 @@ type struct TypeResolutionPasses {
             for (mut j: i64 = 0; j < wb.trait_refs.length(); j++) {
                 const tr: TraitRef* = &wb.trait_refs[j];
                 key.push(COH_DEF);
-                key.push(if (tr.path.length() > 0) { (ctx.defs.slot(tr.definition()) as u64) + 1 } else { 0 });
+                if (tr.path.length() > 0) {
+                    if (tr.refused || !tr.definition().is_valid()) { return false; }
+                    key.push((ctx.defs.slot(tr.definition()) as u64) + 1);
+                } else {
+                    key.push(0);
+                }
                 key.push(tr.type_args.length() as u64);
                 for (mut k: i64 = 0; k < tr.type_args.length(); k++) {
                     if (!TypeResolutionPasses::ann_key(tr.type_args[k], node, ctx, key)) { return false; }
@@ -3239,15 +3337,18 @@ type struct TypeResolutionPasses {
             // An unresolved field type must never be baked into the arena:
             // TypeLowering would size the struct from the id-0 sentinel (wrong
             // layout) or the mangler would ICE, both decoupled from any
-            // diagnostic.  Emit E0203 here so the pass fails (via
-            // from_snapshot) and Phase 5 aborts before codegen ever sees the
-            // poisoned StructType.
+            // diagnostic.  The field is left out, and the build fails before
+            // codegen ever sees the poisoned StructType: on the refusal of a
+            // name the annotation writes, reported where it is written, or
+            // else on the E0203 here.
             if (!field.resolved_type.is_valid()) {
-                const fname: string = ctx.intern_table.resolve(field.name);
-                const sname: string = ctx.intern_table.resolve(node.name);
-                ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE,
-                    fmt::format("cannot resolve type for field `%s` of `%s`", fname, sname),
-                    field_decl.span);
+                if (!TypeAnnotation::refused(field.type_annotation)) {
+                    const fname: string = ctx.intern_table.resolve(field.name);
+                    const sname: string = ctx.intern_table.resolve(node.name);
+                    ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE,
+                        fmt::format("cannot resolve type for field `%s` of `%s`", fname, sname),
+                        field_decl.span);
+                }
                 continue;
             }
             mut fi: FieldInfo = FieldInfo::new(field.name, field.resolved_type, field.visibility, true);
@@ -3500,7 +3601,8 @@ type struct TypeResolutionPasses {
     /// Record a non-generic union's resolved fields and methods on its arena
     /// type (a StructType with is_union set); false when there is nothing to
     /// record - a template, or no arena type to record on.  A field whose type
-    /// did not resolve is refused (E0203) and left out.
+    /// did not resolve is left out, and refused (E0203) unless a name its
+    /// annotation writes was refused already.
     static sync_union_members(node: UnionDecl*, ctx: mut CompilationContext*, arena: mut TypeArena*) -> boolean {
         if (node.is_generic()) { return false; }
 
@@ -3517,11 +3619,13 @@ type struct TypeResolutionPasses {
             const field: FieldDecl* = DeclarationNode::field_of(field_decl);
             if (field == null) { continue; }
             if (!field.resolved_type.is_valid()) {
-                const fname: string = ctx.intern_table.resolve(field.name);
-                const sname: string = ctx.intern_table.resolve(node.name);
-                ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE,
-                    fmt::format("cannot resolve type for field `%s` of `%s`", fname, sname),
-                    field_decl.span);
+                if (!TypeAnnotation::refused(field.type_annotation)) {
+                    const fname: string = ctx.intern_table.resolve(field.name);
+                    const sname: string = ctx.intern_table.resolve(node.name);
+                    ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE,
+                        fmt::format("cannot resolve type for field `%s` of `%s`", fname, sname),
+                        field_decl.span);
+                }
                 continue;
             }
             mut fi: FieldInfo = FieldInfo::new(field.name, field.resolved_type, field.visibility, true);
@@ -3714,6 +3818,27 @@ type struct TypeResolutionPasses {
             alias_count++;
         }
         return alias_count;
+    }
+
+    /// The kind the `intrinsic function` declared as `name` at `at` lowers
+    /// as.  A name the compiler's table does not hold is refused there
+    /// (E0367) and registers `Call`, so nothing after it reports it again.
+    static claim_intrinsic(name: SymbolStr, at: SourceSpan, ctx: mut CompilationContext*) -> IntrinsicKind {
+        const spelled: string = ctx.intern_table.resolve(name);
+        return match (IntrinsicKind::from_name(spelled)) {
+            Option::Some(kind) => { kind }
+            Option::None => {
+                mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0367_UNKNOWN_INTRINSIC,
+                    f"`{spelled}` is not an intrinsic the compiler knows");
+                refusal = refusal.at_with_label(at, "declared here as an intrinsic");
+                refusal = refusal.with_note("an `intrinsic function` names an operation the compiler lowers itself; the ones it knows are declared in `std::core::intrinsics`");
+                refusal = refusal.help_with_example(
+                    "a function defined in C is declared in an `extern \"C\"` block",
+                    f"extern \"C\" {{\n    function {spelled}(...) -> ...;\n}}");
+                ctx.emit_diagnostic(refusal);
+                IntrinsicKind::Call
+            }
+        };
     }
 
     static run_function_signature(ctx: mut CompilationContext*) -> PassResult {
@@ -3959,11 +4084,11 @@ type struct TypeResolutionPasses {
                         // the declaration's own name here, the one place a
                         // spelling decides it: codegen's inline decision reads
                         // the kind off the pin.  Its leaf is a key nowhere: a
-                        // bare `malloc` with no declaration in scope is an
+                        // bare `ptr_diff` with no declaration in scope is an
                         // error, and the intrinsic is reached as
-                        // `intrinsics::malloc` like every declaration.
+                        // `intrinsics::ptr_diff` like every declaration.
                         ctx.decl_index.mark_intrinsic(i_entry,
-                            IntrinsicKind::from_name(ctx.intern_table.resolve(node.name)));
+                            TypeResolutionPasses::claim_intrinsic(node.name, decl.span, ctx));
                         // Intrinsics are always public (an intrinsic
                         // carries no visibility); record it explicitly so
                         // the verdict is stated rather than inherited from

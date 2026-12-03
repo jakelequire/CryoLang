@@ -22,6 +22,7 @@ import std::collections::string::{ String };
 import std::collections::array::{ Array };
 import std::core::hash::{ digest };
 import std::encoding::value;
+import std::encoding::percent::{ PercentEncoding };
 
 import compiler::diag;
 import compiler::diag::severity;
@@ -112,11 +113,13 @@ type struct UriPath {
 
     /// Reconstruct a `file://` URI from the absolute filesystem path the
     /// compiler stamps onto every span - the inverse of `uri_to_fs_path`.
+    /// Every byte a URI path cannot carry as itself (a space, `#`, `%`, `?`,
+    /// a non-ASCII byte, a drive colon) is percent-encoded.
     static uri_string_from_fs_path(file: string) -> String {
-        const path: string = UriPath::uri_path(file);
+        const path: String = PercentEncoding::encode_path(str::Str::new(UriPath::uri_path(file)));
         mut s: String = String::with_capacity(path.length() + FILE_SCHEME.length());
         s.append(FILE_SCHEME);
-        s.append(path);
+        s.append(path.as_str());
         return s;
     }
 
@@ -137,6 +140,14 @@ type struct UriPath {
     static uri_path(file: string) -> string {
         return file;
     }
+}
+
+
+/// What the server says on a line of a document, where no diagnostic of
+/// the analysis is placed: the errors of a library the line imports.
+type struct LineNotice {
+    span:    source_span::SourceSpan;
+    message: String;
 }
 
 
@@ -176,8 +187,11 @@ type struct DiagnosticConverter {
     /// `publishDiagnostics` notification is per-URI on the wire.  Without
     /// the filter, an editor showing `main.cryo` would render diagnostics
     /// from sibling files at made-up positions in the active buffer.
+    ///
+    /// `notice`, when there is one, is a warning on the document's first
+    /// line; each of `lines` is an error on the line it names.
     static build_publish_params(uri: str::Str, diags: &[diagnostic::Diagnostic],
-                                notice: Option<String>,
+                                notice: Option<String>, lines: &Array<LineNotice>,
                                 cache: mut diag_render_cache::DiagRenderCache*,
                                 positions: &docs::Docs) -> value::Value {
         // Open a publish cycle for this URI: drops the cache entries this
@@ -206,8 +220,16 @@ type struct DiagnosticConverter {
             }
         }
         match (notice) {
-            Option::Some(text) => { arr.push(DiagnosticConverter::notice_json(text)); }
+            Option::Some(text) => {
+                const origin: lsp::Position = lsp::Position::new(0, 0);
+                arr.push(DiagnosticConverter::notice_json(lsp::Range::new(origin, origin),
+                                                          severity::Severity::Warning, text));
+            }
             Option::None       => { }
+        }
+        for (line in lines.iterate_references()) {
+            arr.push(DiagnosticConverter::notice_json(positions.range_of_span(line.span),
+                                                      severity::Severity::Error, line.message.clone()));
         }
         mem::drop(fs_path_owned);
 
@@ -217,14 +239,14 @@ type struct DiagnosticConverter {
         return value::Value::Object(params);
     }
 
-    /// A warning at the start of the document saying `message`: what the
-    /// server says of a file the analysis did not read, which has no place
-    /// of its own in the source.
-    static notice_json(message: String) -> value::Value {
-        const origin: lsp::Position = lsp::Position::new(0, 0);
+    /// A diagnostic of the server's own over `range` saying `message`: what
+    /// it says of a file the analysis did not read (a warning at the
+    /// document's start), or of a line importing a library that holds
+    /// errors (an error on the import).
+    static notice_json(range: lsp::Range, sev: severity::Severity, message: String) -> value::Value {
         mut o: value::Object = value::Object::new();
-        o.put("range", lsp::Range::new(origin, origin).to_json());
-        o.put("severity", value::Value::integer_value(2));
+        o.put("range", range.to_json());
+        o.put("severity", value::Value::integer_value(DiagnosticConverter::severity_int_from(sev)));
         o.put("source", value::Value::from("cryolsp"));
         o.put("message", value::Value::String(message));
         return value::Value::Object(o);

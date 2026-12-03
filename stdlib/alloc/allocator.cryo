@@ -19,13 +19,13 @@ import std::core::pointer::{ NonNull };
 import std::core::result::{ Result };
 import std::alloc::layout::{ Layout };
 import std::collections::str::{ Str };
-// One-way edge: `arena` is allocator-free (its `Allocator`/`Drop` impls
-// live in `arena_allocator`), so importing it here forms no cycle.  Brings the
+// One-way edge: `arena` is allocator-free (its `Allocator` impl lives
+// below), so importing it here forms no cycle.  Brings the
 // per-target global-arena routing hooks into scope; `GlobalAllocator` consults
 // them so the compiler's whole `[T]`/`HashMap`/`Box`/`String` heap can be
 // arena-backed and bulk-reclaimed between targets.  Null/inactive in every
 // other program -> the branches below are never taken.
-import std::alloc::arena::{ GlobalArena };
+import std::alloc::arena::{ Arena, GlobalArena };
 // Same one-way-edge shape as `arena`: `heap` is allocator-free (raw
 // `void*`/`u64` surface), so importing it here forms no cycle.  Supplies the
 // `native_alloc` backend arms and `NativeHeap`'s implementation below.
@@ -336,6 +336,47 @@ implement trait Allocator for struct NativeHeap {
     }
 }
 
+// Arena: the bump allocator, named directly.  Declared in `arena`,
+// implemented here because `arena` may not import this module.
+
+implement trait Allocator for struct Arena {
+    allocate(mut &this, block: Layout) -> Result<NonNull<u8>, AllocationError> {
+        if (block.size() == 0) {
+            return Result::Err(AllocationError::new(AllocationErrorKind::ZeroSized, block));
+        }
+        const raw: mut void* = this.bump(block.size(), block.alignment());
+        if (raw == null) {
+            return Result::Err(AllocationError::new(AllocationErrorKind::OutOfMemory, block));
+        }
+        return Result::Ok(NonNull::new(raw as mut u8*));
+    }
+
+    /// Arenas don't free individuals. This is a no-op; memory comes
+    /// back at `reset` or `drop`.
+    deallocate(mut &this, ptr: NonNull<u8>, block: Layout) -> void {
+    }
+
+    /// Grow in place at the frontier when possible (see `Arena::grow`),
+    /// else allocate-new + copy.
+    reallocate(mut &this,
+               ptr: NonNull<u8>,
+               old_layout: Layout,
+               new_layout: Layout) -> Result<NonNull<u8>, AllocationError> {
+        if (new_layout.size() == 0) {
+            return Result::Err(AllocationError::new(AllocationErrorKind::ZeroSized, new_layout));
+        }
+        const raw: mut void* = this.grow(
+            ptr.as_pointer() as mut void*,
+            old_layout.size(),
+            new_layout.size(),
+            new_layout.alignment());
+        if (raw == null) {
+            return Result::Err(AllocationError::new(AllocationErrorKind::OutOfMemory, new_layout));
+        }
+        return Result::Ok(NonNull::new(raw as mut u8*));
+    }
+}
+
 // `new` / `delete` codegen lowering allocates through THIS pair rather than a
 // parallel routing path: both delegate to the canonical `GlobalAllocator`, so a
 // `new T()` shares the exact arena routing as every `[T]`/`Box`/`String`
@@ -343,9 +384,19 @@ implement trait Allocator for struct NativeHeap {
 // otherwise).  They add no allocation logic of their own - they only bridge
 // codegen's raw `call`/`void*` world to the typed `Allocator` API.
 
-/// Allocate `size` bytes aligned to `align` via `GlobalAllocator`.  Null/zero
-/// guarded; returns null on OOM so the emitter's existing null-check on the
-/// old `malloc` result is unchanged.
+/// The runtime's out-of-memory report (`runtime/alloc.cryo`): writes
+/// "out of memory allocating <size> bytes" and ends the process with 101,
+/// without unwinding and without allocating.
+private extern "C" {
+    function __cryo_out_of_memory(size: u64) -> never;
+}
+
+/// Allocate `size` bytes aligned to `align` via `GlobalAllocator`; a zero size
+/// is taken as 1 and a zero alignment as 16.  Never returns null: `new` and
+/// array literals store into what it returns, so when `GlobalAllocator` has no
+/// memory the runtime reports it and the process ends with 101.  A caller that
+/// can recover from running out calls `GlobalAllocator::allocate`, which
+/// returns the error.
 ![language("alloc")]
 public function allocate(size: u64, align: u64) -> mut void* {
     mut sz: u64 = size;
@@ -355,7 +406,7 @@ public function allocate(size: u64, align: u64) -> mut void* {
     mut ga: GlobalAllocator = GlobalAllocator::new();
     const r: Result<NonNull<u8>, AllocationError> = ga.allocate(Layout::new(sz, al));
     if (r.is_ok()) { return r.unwrap().as_pointer() as mut void*; }
-    return null;
+    __cryo_out_of_memory(sz);
 }
 
 /// Free a block from `allocate` via `GlobalAllocator::deallocate`, which

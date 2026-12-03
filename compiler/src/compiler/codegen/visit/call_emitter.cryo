@@ -51,6 +51,7 @@ import compiler::codegen::context::{ CodegenContext };
 import compiler::codegen::llvm_types::{ LBasicBlock, LLinkage, LOpcode, LType, LTypeKind, LValue };
 import compiler::codegen::ops::symbol_resolver::{ SymbolResolver };
 import compiler::codegen::ops::declaration_emitter::{ DeclarationEmitter };
+import compiler::codegen::ops::expr_ops::{ ExprOps };
 import compiler::codegen::visit::expr_dispatch::{ ExprDispatch };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
@@ -185,13 +186,7 @@ type struct CallEmitter {
     /// method's receiver points at, itself a reference.  Invalid for any
     /// other method, whose receiver is loaded down to the value.
     reference_method_owner(&this, node: CallExpr*) -> TypeRef {
-        if (!node.resolved_callee.decl_entry().is_valid()) { return TypeRef::invalid(); }
-        const m: MethodDecl* = DeclarationNode::method_of(
-            this.cg.ctx.decl_index.entry_method(node.resolved_callee.decl_entry()));
-        if (m == null || m.func == null) { return TypeRef::invalid(); }
-        const f: FunctionDecl* = DeclarationNode::fn_of(m.func);
-        if (f.parameters.length() == 0) { return TypeRef::invalid(); }
-        const receiver: VarDecl* = DeclarationNode::var_of(f.parameters[0]);
+        const receiver: VarDecl* = this.bound_receiver(node);
         if (receiver == null || !receiver.is_ref_receiver()) { return TypeRef::invalid(); }
         const receiver_t: Type* = this.cg.arena_type(receiver.resolved_type);
         if (receiver_t == null) { return TypeRef::invalid(); }
@@ -203,6 +198,21 @@ type struct CallEmitter {
         const owner_t: Type* = this.cg.arena_type(owner);
         if (owner_t == null || owner_t.kind != TypeKind::Reference) { return TypeRef::invalid(); }
         return owner;
+    }
+
+    /// The receiver parameter of the method a method call is bound to; null
+    /// for a call bound to no method, or to one whose first parameter is not
+    /// its receiver.
+    bound_receiver(&this, node: CallExpr*) -> VarDecl* {
+        if (!node.resolved_callee.decl_entry().is_valid()) { return null; }
+        const m: MethodDecl* = DeclarationNode::method_of(
+            this.cg.ctx.decl_index.entry_method(node.resolved_callee.decl_entry()));
+        if (m == null || m.func == null) { return null; }
+        const f: FunctionDecl* = DeclarationNode::fn_of(m.func);
+        if (f.parameters.length() == 0) { return null; }
+        const receiver: VarDecl* = DeclarationNode::var_of(f.parameters[0]);
+        if (receiver == null || !receiver.is_receiver()) { return null; }
+        return receiver;
     }
 
     /// Stack slot for a value spilled so its address can be taken.
@@ -705,10 +715,22 @@ type struct CallEmitter {
             // reference, the type its receiver points at.  For value
             // receivers (`runner: Runner`), and a receiver that is that
             // reference itself, take the lvalue address as `this`.
+            // `obj` is then the place of the value the method is declared
+            // on, of type `value_type`: a method borrowing its receiver
+            // (`&this`) is passed that place, and one taking it by value
+            // (`this`) the value read from it.  A value whose lowering is a
+            // pointer (`string`) looks the same either way, so the
+            // method's declaration decides, never the LLVM types.  A
+            // receiver written with a type of its own (`this: T*`) is a
+            // parameter of that type, lowered as any other, so only a bare
+            // `this` takes the value.
             const recv_t: Type* = this.cg.arena_type(ma.object.resolved_type);
             const method_owner: TypeRef = this.reference_method_owner(node);
             const is_method_owner: boolean = method_owner.is_valid() && ma.object.resolved_type.equals(method_owner);
+            const receiver: VarDecl* = this.bound_receiver(node);
+            const by_value: boolean = receiver != null && receiver.is_value_receiver() && receiver.type_annotation == null;
             mut obj: LValue = LValue::null();
+            mut value_type: TypeRef = ma.object.resolved_type;
             if (recv_t != null && !is_method_owner && (recv_t.kind == TypeKind::Pointer
                                 || recv_t.kind == TypeKind::Reference)) {
                 // A wide reference is the slice itself: a receiver that is
@@ -722,6 +744,7 @@ type struct CallEmitter {
                     } else {
                         layer.as_reference().referent
                     };
+                    value_type = inner;
                     if (method_owner.is_valid() && inner.equals(method_owner)) { break; }
                     layer = this.cg.arena_type(inner);
                     if (layer == null || (layer.kind != TypeKind::Pointer && layer.kind != TypeKind::Reference)) {
@@ -769,7 +792,12 @@ type struct CallEmitter {
                     }
                 }
             }
-            args.push(Pair::<LValue, TypeRef>::new(obj, ma.object.resolved_type));
+            if (by_value && obj.is_valid()) {
+                obj = this.cg.builder.build_load(this.cg.type_mapper.map_type(value_type), obj, "recvval");
+                args.push(Pair::<LValue, TypeRef>::new(obj, value_type));
+            } else {
+                args.push(Pair::<LValue, TypeRef>::new(obj, ma.object.resolved_type));
+            }
         }
         // Win64: an argument bound to a `va_list` parameter must be passed BY
         // VALUE (a `char*`), but the program holds the ADDRESS of the va_list
@@ -1261,7 +1289,7 @@ type struct CallEmitter {
         const done_bb: LBasicBlock = LBasicBlock::append(cur_fn, "cu.done");
 
         // Any function with a landing pad needs the personality attached.
-        const pers: LValue = this.cg.expr_ops.get_or_decl_personality();
+        const pers: LValue = ExprOps::get_or_decl_personality(&this.cg.llvm_module);
         if (pers.is_valid()) { cur_fn.set_personality_fn(pers); }
 
         // `invoke` is a terminator; the builder must be repositioned to a real
@@ -1280,9 +1308,19 @@ type struct CallEmitter {
         // non-phi instruction in the block.  No `set_cleanup` - the catch
         // clause alone makes this the phase-1 handler.
         this.cg.builder.position_at_end(lpad_bb);
-        const lpad_ty: LType = this.cg.expr_ops.landingpad_type();
+        const lpad_ty: LType = ExprOps::landingpad_type();
         const lp: LValue = this.cg.builder.build_landing_pad(lpad_ty, 1, "cu.eh");
         lp.add_clause(LType::const_pointer_null(ptr_ty));
+        // The catch has taken the panic: the runtime's `__cryo_panic_caught`
+        // ends its unwind, so a panic raised after this is not one raised
+        // while another unwinds.  Only here: an unwinder may install the
+        // handler's pad before it runs the cleanups below it.
+        const caught_ty: LType = LType::function_type(LType::void_type(), null, 0, false);
+        mut caught_fn: LValue = this.cg.llvm_module.get_named_function(MangledName::new("__cryo_panic_caught"));
+        if (!caught_fn.is_valid()) {
+            caught_fn = this.cg.llvm_module.add_function(MangledName::new("__cryo_panic_caught"), caught_ty);
+        }
+        this.cg.builder.build_call(caught_ty, caught_fn, null, 0, "");
         this.cg.builder.build_br(done_bb);
 
         // Merge: caught flag.
@@ -1533,7 +1571,7 @@ type struct CallEmitter {
         if (arena == null) { return; }
         const registry: GenericRegistry* = this.cg.ctx.generic_registry;
         const intern: mut InternTable* = this.cg.get_intern();
-        const drop_sym: SymbolStr = intern.intern("drop");
+        const drop_sym: SymbolStr = this.cg.ctx.generic_registry.lang_item_leaf(LangItem::DropDrop);
         for (mut i: i64 = 0; i < tt.elements.length(); i++) {
             const elem_type: TypeRef = tt.elements[i];
             if (!OwnershipQuery::needs_drop(arena, registry, intern, elem_type)) {
@@ -1566,8 +1604,7 @@ type struct CallEmitter {
         if (at == null) { return; }
         const arena: mut TypeArena* = this.cg.get_arena();
         if (arena == null) { return; }
-        const intern: mut InternTable* = this.cg.get_intern();
-        const drop_sym: SymbolStr = intern.intern("drop");
+        const drop_sym: SymbolStr = this.cg.ctx.generic_registry.lang_item_leaf(LangItem::DropDrop);
         const idx_type: TypeRef = arena.get_i64();
         const n: i64 = at.size;
         for (mut i: i64 = 0; i < n; i++) {
@@ -1600,7 +1637,7 @@ type struct CallEmitter {
         const arena: mut TypeArena* = this.cg.get_arena();
         const registry: GenericRegistry* = this.cg.ctx.generic_registry;
         const intern: mut InternTable* = this.cg.get_intern();
-        const drop_sym: SymbolStr = intern.intern("drop");
+        const drop_sym: SymbolStr = this.cg.ctx.generic_registry.lang_item_leaf(LangItem::DropDrop);
         for (mut i: i64 = 0; i < fields.length(); i++) {
             const f: FieldInfo = fields[i];
             if (!OwnershipQuery::needs_drop(arena, registry, intern, f.field_type)) {
@@ -1638,7 +1675,7 @@ type struct CallEmitter {
         const arena: mut TypeArena* = this.cg.get_arena();
         const registry: GenericRegistry* = this.cg.ctx.generic_registry;
         const intern: mut InternTable* = this.cg.get_intern();
-        const drop_sym: SymbolStr = intern.intern("drop");
+        const drop_sym: SymbolStr = this.cg.ctx.generic_registry.lang_item_leaf(LangItem::DropDrop);
 
         // Count variants with at least one droppable payload (switch arity).
         mut ndrop: u32 = 0;

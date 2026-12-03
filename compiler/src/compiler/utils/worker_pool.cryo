@@ -3,6 +3,7 @@
 
 namespace compiler::utils::worker_pool;
 
+import std::core::intrinsics;
 import std::sync::atomic::{ Atomic, MemoryOrder };
 import std::thread;
 import std::time::duration::{ Duration };
@@ -16,7 +17,11 @@ import std::time::duration::{ Duration };
 /// A worker stops only once the pool is closed, so the pool closes itself
 /// when it is dropped: a panic that unwinds out of the owner's loop still
 /// lets every worker finish what was published and return, and the join in
-/// the drop then completes instead of waiting forever.  The workers point
+/// the drop then completes instead of waiting forever.  A job that panics
+/// ends its worker, which reports the panic; the job is never done, so an
+/// owner waiting on it closes the pool (`close_on_a_stopped_worker`), and
+/// closing a pool one of whose workers panicked panics on the owner's
+/// thread, as `thread::scope` does for a scoped thread.  The workers point
 /// into the pool and into the job table, so neither may move once `start`
 /// has run, and the pool must be declared after the job table so it is
 /// dropped (and joined) first.
@@ -62,14 +67,34 @@ type struct WorkerPool<J> {
         this.published.store(count, MemoryOrder::Release);
     }
 
-    /// Let every worker run what is published and stop, and wait for them.
+    /// Let every worker run what is published and stop, and wait for them;
+    /// then panic if one of them panicked, which it reported when it did.
     /// A closed pool takes no more jobs; closing again does nothing.
     close(mut &this) -> void {
         this.closed.store(1, MemoryOrder::Release);
+        mut panicked: boolean = false;
         loop {
             match (this.workers.pop()) {
-                Option::Some(worker) => { worker.join().unwrap(); }
-                Option::None         => { break; }
+                Option::Some(worker) => {
+                    if (worker.join().is_err()) { panicked = true; }
+                }
+                Option::None => { break; }
+            }
+        }
+        if (panicked) {
+            panic("a worker thread panicked", intrinsics::location());
+        }
+    }
+
+    /// Close the pool when a worker has stopped while it is open.  A worker
+    /// returns only once the pool is closed, so one that stopped before
+    /// ended on a panic and the job it took will never be done; an owner
+    /// waiting on the pool's jobs calls this while it waits.
+    close_on_a_stopped_worker(mut &this) -> void {
+        for (mut w: i64 = 0; w < this.workers.length(); w++) {
+            if (this.workers[w].is_finished()) {
+                this.close();
+                return;
             }
         }
     }

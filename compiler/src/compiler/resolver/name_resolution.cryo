@@ -207,7 +207,7 @@ type struct NameResolver {
             } else if (defaulted != null) {
                 this.refuse_parameter_after_default(gp_decl, defaulted);
             }
-            const prior_id: SymbolID = this.resolver.lookup(gp.name, this.resolver.current_scope);
+            const prior_id: SymbolID = this.resolver.type_binding(gp.name, this.resolver.current_scope);
             if (prior_id.is_valid()) {
                 const prior: Symbol = this.resolver.get_symbol(prior_id);
                 if (prior.kind == SymbolKind::GenericParam) {
@@ -359,7 +359,8 @@ type struct NameResolver {
     define_method(&this, owner: DefId, func_decl: DeclarationNode*, decl: DeclarationNode*) -> DefId {
         const func: mut FunctionDecl* = DeclarationNode::fn_of(func_decl);
         if (!owner.is_valid()) { return DefId::invalid(); }
-        func.def = this.ctx.define_method(owner, func.name, func_decl.span, decl);
+        func.def = this.ctx.define_method(owner, this.ctx.module_def_of(this.resolver.current_module),
+            func.name, func_decl.span, decl);
         return func.def;
     }
 
@@ -384,7 +385,8 @@ type struct NameResolver {
                     fmt::format("a generic type cannot declare constants, and `%s` is declared on one", leaf),
                     decl.name_span);
             }
-            constant.def = this.ctx.defs.register(owner, constant.name, DefKind::Value, decl.span);
+            constant.def = this.ctx.defs.register(owner, this.ctx.module_def_of(this.resolver.current_module),
+                constant.name, DefKind::Value, decl.span);
             this.ctx.decl_index.keep_declaration(constant.def, decl);
             if (!this.ctx.const_table.declare_type_constant(owner, constant.name, constant.def)) {
                 this.ctx.emit_error_at(ErrorCode::E0205_REDEFINED_SYMBOL,
@@ -1163,10 +1165,10 @@ type struct NameResolver {
                 d = d.with_note(
                     f"a bare name means a declaration in this module; `{name}` is declared in {declared_in} - write {spellings}, or import it");
             } else {
-                d = d.did_you_mean(name, this.visible_function_names(), "function", e.span);
+                d = d.did_you_mean(name, this.visible_function_names(), "function", e.span, true);
             }
         } else {
-            d = d.did_you_mean(name, this.visible_local_names(), "local", e.span);
+            d = d.did_you_mean(name, this.visible_local_names(), "local", e.span, true);
         }
         this.ctx.emit_diagnostic(d);
         node.set_res(Res::Err);
@@ -1238,14 +1240,15 @@ type struct NameResolver {
     /// names, less the name a type alias is DEFINING.  That name cannot be
     /// the fix for a name inside its own definition - accepting it yields
     /// `type Foo = Foo;`, and the suggestion is machine-applicable - so it is
-    /// dropped and a genuine second-best name is still offered.
-    type_name_candidates(&this) -> [string] {
-        mut cands: [string] = [];
-        const visible: [string] = this.visible_type_names();
+    /// dropped and a genuine second-best name is still offered.  Each name
+    /// comes with what its declaration is called (`type_noun`).
+    type_name_candidates(&this) -> [Pair<string, string>] {
+        mut cands: [Pair<string, string>] = [];
+        const visible: [Pair<string, string>] = this.visible_type_names();
         if (!this.defining_type.is_valid()) { return visible; }
         const defining: string = this.resolver.intern_table.resolve(this.defining_type);
         for (mut i: i64 = 0; i < visible.length(); i++) {
-            if (visible[i].eq(defining)) { continue; }
+            if (visible[i].first.eq(defining)) { continue; }
             cands.push(visible[i]);
         }
         return cands;
@@ -1253,22 +1256,27 @@ type struct NameResolver {
 
     /// The type names the writer can see by a bare spelling: the primitives,
     /// every type the rib chain binds - declared, or imported and followed
-    /// to a type - and the prelude's.  The did-you-mean pool for a type
-    /// name nothing binds; a name outside it is not a typo of anything the
-    /// writer could have written bare.
-    visible_type_names(&this) -> [string] {
-        mut out: [string] = [
+    /// to a type - and the prelude's, each with what its declaration is
+    /// called.  The did-you-mean pool for a type name nothing binds; a name
+    /// outside it is not a typo of anything the writer could have written
+    /// bare.
+    visible_type_names(&this) -> [Pair<string, string>] {
+        const primitives: [string] = [
             "boolean", "char", "string", "void", "va_list",
             "i8", "i16", "i32", "i64", "i128",
             "u8", "u16", "u32", "u64", "u128",
             "isize", "usize",
             "f32", "f64",
         ];
+        mut out: [Pair<string, string>] = [];
+        for (mut i: i64 = 0; i < primitives.length(); i++) {
+            out.push(Pair::new(primitives[i], "type"));
+        }
         const seen: [SymbolID] = this.resolver.visible_bindings(this.resolver.current_scope);
         for (mut i: i64 = 0; i < seen.length(); i++) {
             const s: Symbol = this.resolver.get_symbol(seen[i]);
             if (this.symbol_names_type(&s)) {
-                out.push(this.resolver.intern_table.resolve(s.name));
+                out.push(Pair::new(this.resolver.intern_table.resolve(s.name), this.type_noun(&s)));
             }
         }
         for (mut p: i64 = 0; p < this.resolver.prelude_modules.length(); p++) {
@@ -1276,11 +1284,24 @@ type struct NameResolver {
             for (mut i: i64 = 0; i < ex.length(); i++) {
                 const s: Symbol = this.resolver.get_symbol(ex[i]);
                 if (s.kind == SymbolKind::Type || s.kind == SymbolKind::TypeAlias) {
-                    out.push(this.resolver.intern_table.resolve(s.name));
+                    out.push(Pair::new(this.resolver.intern_table.resolve(s.name), this.type_noun(&s)));
                 }
             }
         }
         return out;
+    }
+
+    /// What the declaration a type-namespace symbol `s` names is called in
+    /// a report: "trait" for a trait, "type" for any other.  An import is
+    /// followed to the declaration it binds.
+    type_noun(&this, s: &Symbol) -> string {
+        mut def: DefId = s.def;
+        if (s.kind != SymbolKind::Type && s.kind != SymbolKind::TypeAlias) {
+            const target: SymbolID = this.resolver.import_target(s, Namespace::Type);
+            if (target.is_valid()) { def = this.resolver.get_symbol(target).def; }
+        }
+        if (def.is_valid() && this.ctx.generic_registry.get_trait_decl(def) != null) { return "trait"; }
+        return "type";
     }
 
     /// Byte order over two equal-length paths, so the tie-break between two
@@ -1489,7 +1510,16 @@ type struct NameResolver {
         mut d: Diagnostic = Diagnostic::error(this.not_found_code(),
             fmt::format("cannot find %s `%s` in this scope", this.noun(), written));
         d = d.at_with_label(span, "not found in this scope");
-        d = d.did_you_mean(written, this.type_name_candidates(), this.noun(), span);
+        // The pool holds traits and types alike, each named for what it is,
+        // and a trait written where a type stands (or a type where a trait
+        // does) is refused, so no edit.
+        const candidates: [Pair<string, string>] = this.type_name_candidates();
+        mut names: [Str] = [];
+        for (mut i: i64 = 0; i < candidates.length(); i++) { names.push(candidates[i].first); }
+        match (find_best_candidate(written, &names)) {
+            Option::Some(best) => { d = d.similar_name(candidates[best].first, candidates[best].second, span, false); }
+            Option::None       => { }
+        }
         this.ctx.emit_diagnostic(d);
         return true;
     }
@@ -1539,7 +1569,7 @@ type struct NameResolver {
         // name that module's sub-modules; `out_module`, when given, receives
         // the module the whole of `written` names that way.
         mut aliased: ModuleSpellingMatch = this.module_alias_match(SymbolID::invalid());
-        const head_bound: SymbolID = this.resolver.lookup(
+        const head_bound: SymbolID = this.resolver.type_binding(
             this.resolver.intern_table.intern(QualifiedName::head_of(prefix)), this.resolver.current_scope);
         if (head_bound.is_valid()) {
             if (!Str::new(prefix).contains("::")) {
@@ -1789,6 +1819,19 @@ type struct NameResolver {
                 return;
             }
         }
+        // A segment bound in the type namespace and not answered above (a
+        // trait) keeps that binding when module spellings cannot name it; one
+        // bound to a value only, as the prelude's function `panic` binds
+        // `panic` bare, owns no members, so the module spellings decide it.
+        mut binds_a_type: boolean = false;
+        if (binds_in_scope) {
+            const bound: Symbol = this.resolver.get_symbol(scope_sym);
+            binds_a_type = if (bound.kind == SymbolKind::Import) {
+                this.resolver.import_target(&bound, Namespace::Type).is_valid()
+            } else {
+                Namespace::Type.accepts(bound.kind)
+            };
+        }
         // A segment bound to an import alias names the module the alias
         // binds, and a path through one names a sub-module of it; any other
         // segment is asked as a module's spelling.
@@ -1852,7 +1895,7 @@ type struct NameResolver {
             // picking is the defect.
             const a: string = this.resolver.intern_table.shown(found.decl_name());
             const b: string = this.resolver.intern_table.shown(other.decl_name());
-            if (!binds_in_scope) {
+            if (!binds_a_type) {
                 mut d: Diagnostic = Diagnostic::error(
                     ErrorCode::E0154_AMBIGUOUS_CALL,
                     fmt::format("`%s` names more than one module in scope", written));
@@ -1863,9 +1906,10 @@ type struct NameResolver {
                 this.ctx.emit_diagnostic(d);
                 node.set_scope_res(Res::Err);
             } else {
-                // The segment binds in scope, so it names a TYPE and the module
-                // spellings never applied to it.  No diagnostic was emitted, so
-                // `Err` would be a refusal nobody reported.
+                // The segment binds in the type namespace, so it names that
+                // declaration and the module spellings never applied to it.
+                // No diagnostic was emitted, so `Err` would be a refusal
+                // nobody reported.
                 this.answer_type_scope(e, node, base, trailing);
             }
             return;
@@ -1875,7 +1919,7 @@ type struct NameResolver {
             // The name exists, so this is E0240's story and not "no such name"
             // (E0203) nor "reachable but private" (E0353).
             const owner: string = this.resolver.intern_table.shown(any.decl_name());
-            if (!binds_in_scope) {
+            if (!binds_a_type) {
                 mut d: Diagnostic = Diagnostic::error(
                     ErrorCode::E0240_NAMESPACE_NOT_REACHABLE,
                     fmt::format("`%s` is not reachable from this module", written));
@@ -1888,9 +1932,9 @@ type struct NameResolver {
                 this.ctx.emit_diagnostic(this.with_module_import_fix(d, node.scope_span, owner));
                 node.set_scope_res(Res::Err);
             } else {
-                // Binds in scope: a type wearing a module's spelling.  The
-                // module was never what this path named, so its unreachability
-                // is not this node's answer.
+                // Binds in the type namespace: a declaration wearing a
+                // module's spelling.  The module was never what this path
+                // named, so its unreachability is not this node's answer.
                 this.answer_type_scope(e, node, base, trailing);
             }
             return;
@@ -1984,6 +2028,7 @@ type struct NameResolver {
                         tref.resolved = q;
                         this.refuse_bound_argument_count(tref);
                     }
+                    Res::Err    => { tref.refused = true; }
                     _           => { }
                 }
             }
@@ -3832,7 +3877,7 @@ implement trait Walk for struct NameResolver {
         this.declare_generics(node.generic_params);
 
         // Resolve the target type name
-        const target_id: SymbolID = this.resolver.lookup(
+        const target_id: SymbolID = this.resolver.type_binding(
             node.target_type, this.resolver.current_scope);
         if (target_id.is_valid()) {
             this.resolver.record_resolution(decl.span, target_id);
@@ -4051,9 +4096,9 @@ implement trait Walk for struct NameResolver {
         mut sym_id: SymbolID = this.resolver.lookup_value(
             node.name, this.resolver.current_scope);
         if (!sym_id.is_valid()) {
-            // A type is not a value.  Asking whether the name binds at all
+            // A type is not a value.  Asking whether the name binds a type
             // chooses the message only - the answer is a refusal either way.
-            if (this.resolver.lookup(node.name, this.resolver.current_scope).is_valid()) {
+            if (this.resolver.type_binding(node.name, this.resolver.current_scope).is_valid()) {
                 this.refuse_type_as_value(e, node);
                 this.stamp_type_argument_list(&node.generic_args);
                 return;
@@ -4266,7 +4311,7 @@ implement trait Walk for struct NameResolver {
 
         // Resolve type name.  After the split above, so a variant path records
         // the ENUM rather than a leaf no scope binds.
-        const type_sym: SymbolID = this.resolver.lookup(
+        const type_sym: SymbolID = this.resolver.type_binding(
             node.type_name, this.resolver.current_scope);
         if (type_sym.is_valid()) {
             this.resolver.record_resolution(e.span, type_sym);
@@ -4299,7 +4344,7 @@ implement trait Walk for struct NameResolver {
 
     walk_struct_literal(mut &this, e: mut ExpressionNode*, node: mut StructExpr*) -> void {
         // Resolve struct type name
-        const type_sym: SymbolID = this.resolver.lookup(
+        const type_sym: SymbolID = this.resolver.type_binding(
             node.struct_type, this.resolver.current_scope);
         if (type_sym.is_valid()) {
             this.resolver.record_resolution(e.span, type_sym);
@@ -4450,7 +4495,7 @@ implement trait Walk for struct NameResolver {
         // A desugaring's `Option::Some` names the language's enum, answered
         // before the walk; only its bindings are this scope's.
         if (!NameResolver::answered_before_walk(node.res)) {
-            const enum_sym: SymbolID = this.resolver.lookup(
+            const enum_sym: SymbolID = this.resolver.type_binding(
                 node.enum_name, this.resolver.current_scope);
             if (enum_sym.is_valid()) {
                 this.resolver.record_resolution(p.span, enum_sym);

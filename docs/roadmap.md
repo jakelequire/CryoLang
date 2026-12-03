@@ -133,7 +133,7 @@ manual dispatch.  As it stands:
 | census (`test-census`) | yes | yes, both hosts |
 | examples build | yes | yes, both hosts |
 | `lsp-check` | yes | yes, both hosts |
-| `cross-check` | yes | windows native only: a Linux host links the windows-gnu build and needs mingw and the LLVM-C import lib, until `cryo build` can stop at objects (below) |
+| `cross-check` | yes | yes, both hosts |
 | `incremental-instance-check` | yes | yes, both hosts |
 | `incremental-runtime-check` | yes | yes, both hosts |
 | `check-fast` (the two self-tests) | yes | yes, both hosts |
@@ -164,9 +164,6 @@ itself cannot be checked object-for-object against `main`; compare against
 `naming-impl`'s tip instead.
 
 **Known red or unexercised.**
-- `make cross-check`, and with it `make verify`, cannot pass on a Linux
-  host: the compiler links the windows-gnu build there rather than stopping
-  at objects.  Run verify from Windows, or pass `--only` to leave cross out.
 - The release smoke runs the STAGED tree, not the archive, and the Windows
   tree under wine with llvm-mingw's `clang.exe` driving the link; nothing
   runs the zip on a Windows host with the mingw `gcc` an installed
@@ -335,13 +332,6 @@ normalised before the comparison.
 - **`scripts/` is restructured** into `gates/`, `pin/`, `release/`,
   `toolchain/` and `dev/` (ruling 273: the restructure happens after the
   merge).  Renames only, with every caller updated in the same commit.
-- **`cryo build` can stop at object files** (ruling 322: on the roadmap,
-  not built yet).  A Linux host links a windows-gnu build rather than
-  stopping at objects, so `make cross-check` there needs mingw and the
-  LLVM-C import lib, and `make verify` cannot pass on Linux; CI runs
-  cross-check from the Windows job only.  A flag that ends the build before
-  the link lets the gate check what it claims to, objects only, from either
-  host.
 - **The Windows release zip is tested on a real Windows host before the
   first tagged release** (ruling 323): unpacked, and a hello-world built and
   run with the mingw `gcc` an installed `cryo.exe` finds there.  Until then
@@ -627,6 +617,44 @@ source-shaped nodes.
 Open: which of today's passes (drop insertion, async lowering, the move
 checker, monomorphization) move to which level, and in what order the
 move happens.
+
+## The compiler library in layers (after v1.0)
+
+A program that builds syntax-tree nodes through the compiler library links
+nearly the whole compiler, code generation and LLVM included, so a library
+test of the syntax tree cannot run without LLVM's library at hand.  The
+syntax tree, the type data and the name indexes are reached through module
+files that also list the passes, and the compilation context imports code
+generation.  Moving only the name tables to a package of their own was
+built and measured, and was not enough: the build still reached code
+generation.
+
+The direction: the syntax tree, the type data and the indexes form a layer
+below the passes, which imports nothing above it; the compilation context
+that ties the passes to code generation sits above that layer.  Then a test
+of the syntax tree links that layer alone.
+
+The test waiting on it, the measured split that was not enough, and the
+report of the defect are kept outside the repository, in
+`cryo-handoff-archive/pre-bugfix-final/`: `0439-ast-copy-keeps-desugar-sharing.repro.cryo`
+(the test, meant to land as `tests/tests/projects/ast_copy_keeps_desugar_sharing`),
+`names-package-split.patch` and `0439-compiler-library-ast-links-code-generation-and-llvm.md`.
+
+## The prelude as a dependency edge (after v1.0)
+
+Every module reaches the standard library's prelude without an import, and
+`ModuleGraph` records no edge for it, so `depends_on` answers false between
+a program's module and the prelude module it uses.  A question that asks
+which of two modules imports the other must therefore add a second clause
+for the prelude: E0308 puts its primary label on the declaration whose
+module imports the other's, by `depends_on`, or by the checked module being
+in the standard library while the other is not.
+
+The direction: the graph records the prelude as an edge from every module
+that receives it, so `depends_on` alone answers and the second clause is
+deleted.  Every walk over the graph's edges (the topological order, the
+reach table, incremental invalidation) then sees the edge, which is why it
+waits for its own branch.
 
 ## Compile-time execution
 
@@ -965,10 +993,6 @@ at 2.0.  Phases 5 (threads, with the thread-marker type) and 6 (the
 collections' change counters) are later still.  The phase-2 design and its
 open questions are kept with the memory-safety work's records, outside the
 tree.
-
-Also owed from phase 1: `W0018`, the report of a `Copy` local read before
-it holds a value, becomes `E0219` once the main line has carried it with
-none reported.
 
 ## `mem::replace` and `Option::take`
 

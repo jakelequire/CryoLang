@@ -188,7 +188,10 @@ A specialization's identifier - the leaf with its argument list, `4Pair$Li$G` -
 is the name the compiler declares the monomorphized item under, and as a PATH
 SEGMENT (§5) it is length-prefixed like any other identifier: `Pair<int>::new`
 is `104Pair$Li$G-3new`, `identity<int>` is `148identity$Li$G`, and the length
-counts the whole identifier, `$L…$G` included.  Inside a type encoding (§8)
+counts the whole identifier, `$L…$G` included.  A generic method's instance
+names its member segment the same way, with the method's own arguments:
+`S.pick<int>` is `1S-104pick$Li$G`, and `Pair<long>::make<int>` is
+`104Pair$Ll$G-104make$Li$G`.  Inside a type encoding (§8)
 the leaf-generics form is written directly, `N$L4Pair$Li$G$G`, because there
 the argument list belongs to the type reference rather than to a declared
 identifier.  So one specialization is spelled two ways: `137NonNull$Lh$G` as

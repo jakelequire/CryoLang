@@ -29,11 +29,11 @@ import compiler::resolver::stamp_check::{ StampCheck };
 import compiler::ast::{ node, declaration, dumper};
 import compiler::deps::dep_resolver::{ DepResolver, ResolveMode, ResolveOutcome };
 import compiler::deps::lockfile::{ LockedVendor, Lockfile };
-import compiler::vendor::auto_vendor::{ AutoVendor };
+import compiler::vendor::registry::{ VendorRegistry };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::fix_applier::{ FixApplier };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
-import compiler::diag::source_span::{ ProgramFileNames };
+import compiler::diag::source_span::{ ProgramFileNames, SourceSpan };
 import compiler::lex::lexer;
 import compiler::utils;
 import compiler::utils::log::{ Log, LogArea, LogLevel };
@@ -50,7 +50,6 @@ import std::collections::str::{ Str };
 import compiler::build_manifest::{ ContentHasher, ModuleObjectCache };
 import compiler::prebuilt_stdlib::{ PrebuiltStdlib };
 import compiler::prebuilt_runtime::{ PrebuiltRuntime, RuntimeConfiguration };
-import compiler::codegen::passes::{ LinkerConfig };
 import std::core::mem;
 import std::ffi::libc;
 import compiler::artifacts::{ ASTOutput, IROutput, TokenStream };
@@ -69,7 +68,7 @@ import compiler::compilation_context::{
 import compiler::compile_mode::{ CompileMode };
 import compiler::diag::{ ErrorCode };
 import compiler::module_graph::{ ModuleInfo, ModuleOrigin, ModulePackage, PackageDeclaration, PackageLibrary, PackageRoots };
-import compiler::module_loader::{ ModuleLoader };
+import compiler::module_loader::{ ModuleLoader, PathLine };
 import compiler::passes::pass_id::{ PassID, PassResult, Provision, ProvisionSet };
 import compiler::passes::pass_registry::{ PassRegistry };
 import compiler::passes::specialization::{ SpecializationPasses };
@@ -160,6 +159,9 @@ type struct CompilerConfig {
     /// keeps the fast dynamic link.  Linux host only for v1.  Consumed at link
     /// time in `CodegenPasses::run_linking`; does not affect emitted IR.
     release_static:      boolean;
+    /// `cryo build --no-link`: compile every module to its object and stop
+    /// before the link.  A library's archive is still bundled.
+    no_link:             boolean;
     /// `--no-std`: build without the standard library (no prelude, no
     /// stdlib module discovery, no libcryo.a at link time).  For project
     /// builds this is OR'd with the cryoconfig `no_std` key (the flag can
@@ -223,6 +225,7 @@ type struct CompilerConfig {
             overflow_checks_override: -1,
             incremental:         true,
             release_static:      false,
+            no_link:             false,
             no_std:              false,
             no_runtime:          false,
             panic:               PanicStrategy::Unspecified,
@@ -251,6 +254,9 @@ type struct CompilationResult {
     /// How many machine-applicable suggestions `--apply-fixes` made in the
     /// build's files; 0 without the flag.
     fixes_applied: i64;
+    /// Every target found its inputs unchanged and its artifacts in place,
+    /// compiled nothing, and said so.
+    up_to_date:    boolean;
 
     static ok(output_path: PathBuf) -> CompilationResult {
         return CompilationResult {
@@ -260,6 +266,7 @@ type struct CompilationResult {
             output_path:   output_path,
             stdlib_root:   "",
             fixes_applied: 0,
+            up_to_date:    false,
         };
     }
 
@@ -271,6 +278,7 @@ type struct CompilationResult {
             output_path:   PathBuf::new(),
             stdlib_root:   "",
             fixes_applied: 0,
+            up_to_date:    false,
         };
     }
 }
@@ -693,6 +701,7 @@ type struct CompilerInstance {
         // back the first target's stale LLVMTypeRef and crashes during
         // IRGen on the first generic instantiation it tries to map.
         mut last_output: PathBuf = PathBuf::new();
+        mut every_up_to_date: boolean = true;
 
         // A project with `[[bin]]` targets builds its executables; its
         // `[lib]` names what a dependent compiles (a dependency is compiled
@@ -712,6 +721,7 @@ type struct CompilerInstance {
             const r: CompilationResult = this.compile_project_with_config(lib_view);
             if (!r.success) { return r; }
             if (!r.output_path.as_path().is_empty()) { last_output = PathBuf::from(r.output_path.as_str()); }
+            every_up_to_date = every_up_to_date && r.up_to_date;
         }
 
         for (mut i: i64 = 0; i < base.bins.length(); i++) {
@@ -722,6 +732,7 @@ type struct CompilerInstance {
             const r: CompilationResult = this.compile_project_with_config(bin_view);
             if (!r.success) { return r; }
             if (!r.output_path.as_path().is_empty()) { last_output = PathBuf::from(r.output_path.as_str()); }
+            every_up_to_date = every_up_to_date && r.up_to_date;
         }
 
         // Workspace `[[lib]]` members: build each as an independent library
@@ -739,9 +750,12 @@ type struct CompilerInstance {
             const r: CompilationResult = this.compile_project_with_config(lib_view);
             if (!r.success) { return r; }
             if (!r.output_path.as_path().is_empty()) { last_output = PathBuf::from(r.output_path.as_str()); }
+            every_up_to_date = every_up_to_date && r.up_to_date;
         }
 
-        return CompilationResult::ok(last_output);
+        mut result: CompilationResult = CompilationResult::ok(last_output);
+        result.up_to_date = every_up_to_date;
+        return result;
     }
 
     /// Compile a single target view of a project.  Shared between the
@@ -854,6 +868,7 @@ type struct CompilerInstance {
         mut options: BuildOptions = BuildOptions::defaults(mode);
         options.output = OutputOverride::from_cli(this.config.output_kind,
                                                   this.config.output_path_override);
+        options.link = !this.config.no_link;
         // Base from the profile (debug => O0, release => O2).  An explicit
         // `[compiler] optimize` wins over the profile the cryoconfig selects,
         // but not over one the command line names: `--dev` is a fast debug
@@ -1001,19 +1016,27 @@ type struct CompilerInstance {
             config.project_root, root_path, stdlib_root, config.no_std,
             effective_roots);
         // Vendored bindings are the loader's copies in `<profile_dir>/vendor/
-        // <Name>/<Name>.cryo`, checked first as the most specific root; their
-        // output routes to `vendor/<Name>/{deps,ir}`.  The dep-root prefix
-        // mirrors the loader's scan-root form: relative dep roots are
-        // prefixed with project_root before scanning.
+        // <Name>/<Name>.cryo` in a build that generates code, else the
+        // registry's own `<Name>.cryo` under its cache; both are checked first
+        // as the most specific roots.  A copy's output routes to
+        // `vendor/<Name>/{deps,ir}`.  The dep-root prefix mirrors the loader's
+        // scan-root form: relative dep roots are prefixed with project_root
+        // before scanning.
         mut roots: PackageRoots = PackageRoots {
             vendor_root: if (ctx.project_config != null) { ctx.project_config.vendor_dir() } else { PathBuf::new() },
+            vendor_cache_root: VendorRegistry::vendor_root(),
             stdlib_root: if (config.no_std) { PathBuf::new() } else { PathBuf::from(Str::new(stdlib_root)) },
             dep_roots:   [],
             dep_names:   [],
             dep_identities: [],
             declarations: [],
             libraries: [],
+            entry_points: [PathBuf::from(Str::new(root_path))],
         };
+        for (mut bi: i64 = 0; bi < config.bins.length(); bi++) {
+            roots.entry_points.push(CompilerInstance::under_project_root(
+                config.project_root, Str::new(config.bins[bi].entry_point)));
+        }
         for (mut dd: i64 = 0; dd < dep_outcome.declarations.length(); dd++) {
             roots.declarations.push(PackageDeclaration {
                 declarer: dep_outcome.declarations[dd].declarer.clone(),
@@ -1054,14 +1077,10 @@ type struct CompilerInstance {
         }
         loader.set_package_roots(roots);
 
-        // Vendor libraries: honor any cryoconfig `[vendor.<Name>]` pins first,
-        // generating bindings for each pinned triple on a cache miss (this is
-        // the only libclang work on the build path; the loader stays read-only
-        // over the generated `.cryo`).  Then enable `import vendor::Name`
-        // resolution against the global registry - loaded AFTER the hook so it
-        // sees freshly auto-vendored bindings - keyed on this build's effective
-        // target triple, with the pins overriding it per library.
-        AutoVendor::ensure_pins(&config.vendor_pins, config.target_triple);
+        // Vendor libraries: `import vendor::Name` resolves against the global
+        // registry, keyed on this build's effective target triple with the
+        // cryoconfig `[vendor.<Name>]` pins overriding it per library; the
+        // loader regenerates a library's stale bindings at its first import.
         // Mirror resolved vendor bindings into the project build tree under
         // `<profile_dir>/vendor/<Name>/` so the generated `.cryo` (and its
         // object/IR output) is visible alongside std/local; empty when there's
@@ -1138,6 +1157,13 @@ type struct CompilerInstance {
         // binary links against them with no hand-written `[link]` flags.
         if (ctx.project_config != null) {
             loader.merge_vendor_links(ctx.project_config);
+            // Each library the program builds from brings its own `[link]`,
+            // its relative paths read from its own directory.
+            for (mut dl: i64 = 0; dl < dep_outcome.links.length(); dl++) {
+                const directory: PathBuf = CompilerInstance::under_project_root(
+                    config.project_root, dep_outcome.links[dl].directory.as_str());
+                ctx.project_config.absorb_links(&dep_outcome.links[dl].config, directory.as_path());
+            }
         }
 
         // Vendor reproducibility lock: record (or, under `--locked`, verify) the
@@ -1145,8 +1171,10 @@ type struct CompilerInstance {
         // the `cryoconfig.lock` vendor section.  A normal build pins/updates it;
         // `--locked` instead FAILS when a binding drifts from the lock (e.g. a
         // system header or libclang upgrade silently changed the bound API).
+        // A run that generates no code (`cryo check`, the language server)
+        // only reads: it verifies under `--locked` and writes nothing.
         const used_locks: [LockedVendor] = loader.collect_vendor_locks();
-        if (used_locks.length() > 0) {
+        if (used_locks.length() > 0 && (ctx.options.mode.codegen_enabled() || this.config.locked)) {
             if (!CompilerInstance::sync_vendor_lock(lock_path.as_path(), &used_locks, this.config.locked)) {
                 // Only `--locked` returns false (a drift/missing-entry gate
                 // failure); the diagnostic was already printed.
@@ -1158,9 +1186,13 @@ type struct CompilerInstance {
         // auto-imports are enabled.  Module discovery runs before AutoImport
         // injects the synthetic `import std::prelude`, so prelude submodules
         // wouldn't otherwise be discovered.
+        // The prelude is found as an import of `std::prelude` finds it, so
+        // which file of the standard library declares it is the library's
+        // own choice.
         if (ctx.options.mode.auto_imports_enabled() && !config.no_std && stdlib_root.length() > 0) {
-            const prelude_path: string = stdlib_root + "/prelude.cryo";
-            if (Path::from(prelude_path).exists()) {
+            const prelude_path: string = loader.resolve_import_path(ctx.intern_table,
+                ctx.intern_table.intern(LangModule::Prelude.path()), "", PathLine::Names);
+            if (prelude_path.length() > 0) {
                 loader.discover_module(
                     ctx.intern_table, ctx.module_graph, ctx.diagnostics,
                     prelude_path);
@@ -1176,9 +1208,10 @@ type struct CompilerInstance {
         // DI; the synthesized test main names them by their index entry,
         // which does not exist otherwise.
         if (ctx.options.mode.skip_user_main()) {
-            const tests_dir: string = Path::from(config.project_root).join("tests").into_raw();
+            const tests_dir: string = String::from_str(loader.tests_root.as_path().as_str()).into_raw();
             if (Path::from(tests_dir).exists()) {
                 loader.scan_all_project_files(ctx.intern_table, tests_dir);
+                loader.report_module_lines(ctx.intern_table, ctx.diagnostics);
                 loader.discover_tests_directory(
                     ctx.intern_table, ctx.module_graph, ctx.diagnostics,
                     tests_dir);
@@ -1217,8 +1250,9 @@ type struct CompilerInstance {
         if (ctx.options.mode.auto_imports_enabled() && !config.no_std
                 && stdlib_root.length() > 0
                 && ctx.module_graph.uses_fstring) {
-            const interp_path: string = LangModule::Interp.file_below(stdlib_root);
-            if (Path::from(interp_path).exists()) {
+            const interp_path: string = loader.resolve_import_path(ctx.intern_table,
+                ctx.intern_table.intern(LangModule::Interp.path()), "", PathLine::Names);
+            if (interp_path.length() > 0) {
                 loader.discover_module(
                     ctx.intern_table, ctx.module_graph, ctx.diagnostics,
                     interp_path);
@@ -1256,13 +1290,15 @@ type struct CompilerInstance {
         if (ctx.options.mode == CompileMode::Lsp) {
             ctx.module_graph.indexed = loader.indexed_modules(ctx.intern_table);
         }
+        // Discovery is done with the packages; the graph answers by them now.
+        mem::swap(&ctx.module_graph.package_roots, &loader.package_roots);
 
         // Give each module the list of modules it can see through its imports,
         // which answers whether a use site's module reaches another
         // (`ModuleGraph::imports`).  Done once here, after discovery, where
         // every module's namespace and dependency edges are known and before
         // any pass calls the resolver.
-        // Prelude re-export set, DERIVED from `stdlib/prelude.cryo`'s
+        // Prelude re-export set, DERIVED from `std::prelude`'s
         // `module` declarations rather than transcribed into a constant.
         // The loader records each declaration's resolved namespace on the
         // declaring module (`ModuleInfo.submodules`), so the prelude's own
@@ -1417,10 +1453,8 @@ type struct CompilerInstance {
         // stdlib modules it reaches itself.
         const links_prebuilt_stdlib: boolean = ctx.options.mode.codegen_enabled()
             && !config.no_std && stdlib_root.length() > 0
-            && config.requires_entry_point()
-            && !ctx.options.output.is_unlinked_artifact()
-            && !ctx.options.freestanding() && !ctx.options.native_heap()
-            && LinkerConfig::linker_config_for_triple(ctx.options.target_triple).supported;
+            && config.requires_entry_point() && CodegenPasses::links(ctx)
+            && !ctx.options.freestanding() && !ctx.options.native_heap();
         stage_start = TimeTrace::now();
         if (links_prebuilt_stdlib) {
             match (PrebuiltStdlib::ensure(stdlib_root, ctx.options.target_triple,
@@ -1444,9 +1478,7 @@ type struct CompilerInstance {
         // fingerprint below folds it.  The runtime's own build is a
         // library's, so it never asks for itself.
         const links_runtime: boolean = ctx.options.mode.codegen_enabled()
-            && config.requires_entry_point()
-            && !ctx.options.output.is_unlinked_artifact()
-            && LinkerConfig::linker_config_for_triple(ctx.options.target_triple).supported;
+            && config.requires_entry_point() && CodegenPasses::links(ctx);
         stage_start = TimeTrace::now();
         if (links_runtime) {
             const failure: String = CompilerInstance::open_runtime(ctx, stdlib_root);
@@ -1523,6 +1555,13 @@ type struct CompilerInstance {
             } else {
                 manifest_artifacts.push(ctx.project_config.lib_archive_path(config.archive_name().as_str()));
             }
+            // Every module's `.ll` is an output the build was asked for.
+            if (ctx.options.emit_llvm) {
+                for (mut e: i64 = 0; e < mod_entries.length(); e++) {
+                    manifest_artifacts.push(CompilerInstance::module_ir_path(ctx,
+                        mod_entries[e].origin_subdir.as_str(), mod_entries[e].namespace_name));
+                }
+            }
             mut shape_hasher: ContentHasher = ContentHasher::new();
             ctx.options.fold_build_shape(&shape_hasher);
             build_shape = shape_hasher.finish128();
@@ -1547,6 +1586,7 @@ type struct CompilerInstance {
                 fmt::println(f"{config.project_name} is up to date ({config.profile})");
                 mut utd_result: CompilationResult = CompilationResult::ok(up_to_date_out);
                 utd_result.stdlib_root = ctx.options.stdlib_root;
+                utd_result.up_to_date = true;
                 return utd_result;
             }
         }
@@ -1814,6 +1854,20 @@ type struct CompilerInstance {
                 }
             }
             Option::None => { }
+        }
+
+        // A program starts at its entry file's `main`, so a build linking an
+        // executable from a program that declares none is refused here
+        // rather than by the linker.  A library has no entry point, a single
+        // object is not linked, and a test build supplies its own `main`.
+        if (!phase6_failed && ctx.options.mode.codegen_enabled() && config.requires_entry_point()
+            && !ctx.options.output.is_unlinked_artifact() && !ctx.options.mode.skip_user_main()
+            && !ctx.entry_fn.is_valid()) {
+            ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0366_MISSING_MAIN,
+                    fmt::format("`%s` declares no `main`, where a program starts", ctx.entry_file))
+                .at(SourceSpan::new(ctx.entry_file, 1, 1, 1, 1))
+                .help("declare `function main() -> i32` in the program's entry file, or build the project as a library (`target_type = \"library\"`)"));
+            phase6_failed = true;
         }
 
         // Codegen: per-module IR generation, optimization, object emission.
@@ -2371,13 +2425,14 @@ type struct CompilerInstance {
         // (`<output_dir>/<project_name>[.exe]`, at the build root - same
         // shape as `bin_artifact_path_for_target` / CodegenPasses::run_linking)
         // so `cryo run` knows where to exec.  Library / stdlib targets have
-        // no entry point, so we leave output_path empty for those.  Test-mode
+        // no entry point, and a build that stops at its objects links
+        // nothing, so output_path is left empty for those.  Test-mode
         // builds add a `-test` suffix to coexist with a regular build of the
         // same project; `run_linking` applies the same suffix.  On Windows
         // targets the helper appends `.exe` so the reported path matches
         // what the linker actually wrote.
         const exe_path: PathBuf = if (ctx.project_config != null
-                && ctx.project_config.requires_entry_point()) {
+                && ctx.project_config.requires_entry_point() && CodegenPasses::links(ctx)) {
             CodegenPasses::bin_artifact_path_for_target(ctx.project_config, ctx)
         } else {
             PathBuf::new()
@@ -3349,10 +3404,12 @@ type struct CompilerInstance {
     /// retires.  A job stopped on a stale earlier object is handed back: its
     /// module moves to the next free slot, cleared for emission, and is
     /// published again, so it stays live.  A retired job that did not
-    /// succeed sets `*failed`.
+    /// succeed sets `*failed`.  A job that panicked is never finished, so a
+    /// worker it stopped closes the pool here, which panics.
     static retire_finished_jobs(jobs: mut [EmitJob]*, done: [Atomic<u32>]*, filled: mut u64*,
                                 final_slot: mut [i64]*, pool: mut WorkerPool<EmitJob>*,
                                 failed: mut boolean*) -> u32 {
+        (*pool).close_on_a_stopped_worker();
         mut retired: u32 = 0;
         const seen_up_to: u64 = *filled;
         for (mut d: u64 = 0; d < seen_up_to; d++) {
@@ -3397,20 +3454,27 @@ type struct CompilerInstance {
         return ctx.intern_table.shown(info.path().decl_name());
     }
 
-    /// Write one module's IR text under its origin's `ir/` directory.  The
-    /// files mirror the module namespace as subdirectories, by the same
+    /// Where one module's IR text is written: under its origin's `ir/`
+    /// directory, the module namespace mirrored as subdirectories by the same
     /// `Manifest::path_module` mapping as the objects under `deps/`, so the
-    /// IR tree mirrors the source tree.
-    static write_module_ir(ctx: CompilationContext*, mod_info: ModuleInfo*,
-                           mod_name: string, llvm_module: mut void*) -> void {
+    /// IR tree mirrors the source tree.  The up-to-date check asks for the
+    /// same path, so a missing `.ll` makes the build run again.
+    static module_ir_path(ctx: CompilationContext*, origin_subdir: Str, mod_name: string) -> PathBuf {
         const ir_dir: PathBuf = if (ctx.project_config != null) {
-            ctx.project_config.ir_dir_for(
-                ModuleInfo::origin_subdir(mod_info.origin, mod_info.origin_name.as_str()).as_str())
+            ctx.project_config.ir_dir_for(origin_subdir)
         } else {
             PathBuf::from(Str::new("build/target/release/local/ir"))
         };
         const ll_rel: string = compiler::build_manifest::Manifest::path_module(mod_name);
-        const ll_path: string = ir_dir.join(f"{ll_rel}.ll".as_str()).into_raw();
+        return ir_dir.join(f"{ll_rel}.ll".as_str());
+    }
+
+    /// Write one module's IR text to its `module_ir_path`.
+    static write_module_ir(ctx: CompilationContext*, mod_info: ModuleInfo*,
+                           mod_name: string, llvm_module: mut void*) -> void {
+        const ll_path: string = CompilerInstance::module_ir_path(ctx,
+            ModuleInfo::origin_subdir(mod_info.origin, mod_info.origin_name.as_str()).as_str(),
+            mod_name).into_raw();
         ProjectConfig::mkdir_p(Path::from(ll_path).parent().unwrap_or(Path::from(".")));
         mut ll_err: i8* = null;
         const ll_rc: i32 = llvm::LLVMPrintModuleToFile(llvm_module, ll_path, &ll_err as mut void*);

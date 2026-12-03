@@ -203,10 +203,6 @@ type struct Monomorphizer {
     /// Process all pending monomorphization requests.
     /// Returns true if all succeeded, false if any errors occurred.
     process_all(mut &this) -> boolean {
-        // Flag same-leaf free functions in different modules before any
-        // specialization so their spec symbols don't collide (idempotent).
-        this.generic_registry.finalize_disambiguation(this.intern_table);
-
         // Import all unmonomorphized instantiations from the generic registry
         const unprocessed: [TypeRef] = this.generic_registry.collect_unmonomorphized();
 
@@ -593,9 +589,10 @@ type struct Monomorphizer {
         // places it.
         if (concrete_type.is_valid()) {
             // An instantiation is registered beside its template, in the
-            // template's parent, under the specialization's own leaf.
+            // template's parent and module, under the specialization's own leaf.
+            const template_def: DefId = this.decl_index.registered_def(entry.base_type);
             const spec_def: DefId = this.decl_index.defs.register(
-                this.decl_index.defs.parent_of(this.decl_index.registered_def(entry.base_type)),
+                this.decl_index.defs.parent_of(template_def), this.decl_index.defs.module_of(template_def),
                 spec_name_sym, DefKind::Instance, SourceSpan::none());
             this.decl_index.register_type(spec_def, concrete_type,
                 Monomorphizer::node_visibility(result.specialized_ast));
@@ -650,10 +647,14 @@ type struct Monomorphizer {
         // didn't reach in the clone (no-op on an already-concrete stash).  Each
         // queued function/type spec is itself drained + walked by the worklist
         // loop, so this is fully transitive.  (Walk via `walk_impls`, which aliases
-        // the impl nodes now owned by the registered entry.)
+        // the impl nodes now owned by the registered entry.)  An impl block's
+        // bodies are written in its own parameters, so they are walked under
+        // those, bound through its head, as they were resolved.
         this.call_specializer.specialize_calls_in_spec_decl(result.specialized_ast, &subst);
         for (mut ri: i64 = 0; ri < walk_impls.length(); ri++) {
-            this.call_specializer.specialize_calls_in_spec_decl(walk_impls[ri], &subst);
+            mut head: TypeSubstitution = this.trait_spec.head_bindings(
+                declaration::DeclarationNode::impl_of(walk_impls[ri]), &request.type_args);
+            this.call_specializer.specialize_calls_in_spec_decl(walk_impls[ri], &head);
         }
 
         // Populate the concrete type.  On the swap path, flip the wrapper slot to
@@ -755,12 +756,13 @@ type struct Monomorphizer {
 
     create_concrete_type(mut &this, entry: const TemplateEntry*, spec_name: SymbolStr,
                          subst: TypeSubstitution*) -> TypeRef {
+        const declared_at: SourceSpan = if (entry.ast_node != null) { entry.ast_node.span } else { SourceSpan::none() };
         return match (entry.kind) {
             TemplateKind::Struct => {
-                this.arena.create_struct(spec_name, entry.declared_in)
+                this.arena.create_struct(spec_name, entry.declared_in, declared_at)
             }
             TemplateKind::Union => {
-                this.arena.create_union(spec_name, entry.declared_in)
+                this.arena.create_union(spec_name, entry.declared_in, declared_at)
             }
             TemplateKind::Enum => {
                 this.arena.create_enum(spec_name, entry.declared_in)
@@ -772,10 +774,10 @@ type struct Monomorphizer {
                 TypeRef::invalid()
             }
             TemplateKind::Trait => {
-                this.arena.create_struct(spec_name, entry.declared_in)
+                this.arena.create_struct(spec_name, entry.declared_in, declared_at)
             }
             TemplateKind::TypeAlias => {
-                this.arena.create_struct(spec_name, entry.declared_in)
+                this.arena.create_struct(spec_name, entry.declared_in, declared_at)
             }
         };
     }

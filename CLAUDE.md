@@ -68,8 +68,7 @@ make warnings-check      # compiler/ + stdlib archive built with -Werror by the 
                          # under test, the stdlib for both OSes and both panic strategies;
                          # DELETES the host's prebuilt stdlib archives first
 make cross-check         # runtime/stdlib/compiler/LSP/cryogate/cryosmith for the OTHER OS, objects only, ~80s;
-                         # from WINDOWS only - a Linux host links the windows-gnu
-                         # build and fails without mingw + the LLVM-C import lib
+                         # `cryo build --no-link`, so from either host
 make vendor-check        # every constant shape survives `cryo vendor`
 make deps-flow           # init a library and a program, fetch, run, test, update and build
                          # offline against a local git repository, scratch cache (needs git);
@@ -132,7 +131,8 @@ proved on its own, then committed **locally**:
 - `make check-fast`, and a `-Werror` build of `compiler/` by the compiler
   under test;
 - the objects it moves declared in **its own commit**, each with the
-  reason: `moved:`, `moved-instances:`, `moved-archive:`, `moved-runtime:`.
+  reason: `moved:`, `moved-instances:`, `moved-synthesized:`, `moved-archive:`,
+  `moved-runtime:`.
 
 Then **one** `make verify ARGS="--baseline <last pushed tip>
 --require-identical"` at the end of the session covers every local
@@ -160,9 +160,10 @@ not done. The remaining limits are here so nobody rediscovers them:
   Use `make test-census` wherever the run is being taken as evidence; it
   reconciles what ran against the roster golden. `make test` stays for the
   working loop, where a pattern filter is the point.
-- **`cryo test --list` enumerates the UNIT suite only** - it returns before
-  the compile-fail and project suites. `roster-check` therefore enumerates
-  those two from the filesystem itself. Adding a project or a negative file
+- **`cryo test --list` names, it does not pin** - it lists the unit tests,
+  the compile-fail files and the projects a run would take, but not what
+  each checks, so `roster-check` reads the compile-fail files and projects
+  from the filesystem itself. Adding a project or a negative file
   means re-pinning the golden (`--merge` when ADDING; `--update` only when
   deliberately REMOVING). `--update` no longer deletes the other host's
   OS-gated entries - it keeps a golden entry whose test is still
@@ -254,7 +255,10 @@ not done. The remaining limits are here so nobody rediscovers them:
   `--require-identical`.  The cost: a tree test that uses stdlib API REV
   lacks fails the baseline (a unit test stops the whole unit build), and the
   run fails saying so - run the default mode, or the option against a REV
-  that has the API (the commit that added it).  A record made against REV's stdlib is keyed by that
+  that has the API (the commit that added it).  A project that the stdlib
+  change alone makes pass is declared `stdlib:<project>` in
+  tests/started-passing: only this run judges it, requiring the baseline to
+  fail it.  A record made against REV's stdlib is keyed by that
   stdlib's origin and text and is never read by a default run, nor the
   reverse.
 
@@ -687,9 +691,9 @@ with no diff to check it against.
   that never ran also prints nothing. The two are indistinguishable except by
   `projects: N passed` moving. After adding a project, check N went up.
 - **A test project needs a `test.json`** (`{"outcome": "collect"}`) beside its
-  `cryoconfig`, or `cryo test` skips the whole directory without a word. A
-  freshly added project with no marker reports the same green, same N, as
-  before it existed.
+  `cryoconfig`: every directory under `tests/projects/` is a project, and one
+  with no marker fails the run (`no test.json says how the project is
+  checked`).
 - cryoconfig keys are `project_name` / `entry_point` / `source_dir`.
 
 ## Enforcement (maintainer setup — not yet wired)

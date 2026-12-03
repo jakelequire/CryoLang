@@ -48,6 +48,21 @@ type enum FrameError {
     MessageTooLarge;
 }
 
+implement enum FrameError {
+    /// What is wrong with the input, as the server's last line on stderr
+    /// says it before the server stops.
+    describe(&this) -> str::Str {
+        return match (this) {
+            FrameError::Io(error)            => { error.describe() }
+            FrameError::MissingContentLength => { str::Str::new("a message's header has no Content-Length") }
+            FrameError::InvalidContentLength => { str::Str::new("a message's Content-Length is not a length") }
+            FrameError::UnexpectedEof        => { str::Str::new("the input ended inside a message") }
+            FrameError::HeaderTooLong        => { str::Str::new("a header line is too long") }
+            FrameError::MessageTooLarge      => { str::Str::new("a message's Content-Length is too large") }
+        };
+    }
+}
+
 /// Status of one header-line read.  `Eof` means zero bytes arrived
 /// before EOF - graceful terminator.  Any other premature closure
 /// surfaces as `FrameError::UnexpectedEof` from the caller.
@@ -80,6 +95,11 @@ const BODY_CHUNK_SIZE: i64 = 65536;
 /// Matched case-sensitively: the protocol fixes the header's casing.
 const HEADER_CONTENT_LENGTH: string = "Content-Length:";
 
+/// The UTF-8 byte-order mark.  A host writing through a text stream whose
+/// encoding carries one (a .NET `Process.StandardInput` under a UTF-8
+/// console) sends it ahead of the first header.
+const UTF8_BYTE_ORDER_MARK: string = "\u{FEFF}";
+
 
 // FrameCodec - LSP Content-Length frame reader/writer
 //
@@ -95,8 +115,10 @@ type struct FrameCodec {
     /// body bytes; the caller drops it after handing the body to the JSON
     /// parser.  `Ok(None)` means a clean EOF before any byte arrived (the
     /// client closed stdin between frames) - the server treats that as a
-    /// normal exit if shutdown was requested.
-    static read_message(reader: mut &stdio::Stdin) -> Result<Option<String>, FrameError> {
+    /// normal exit if shutdown was requested.  `opening` says no message has
+    /// been read from `reader` yet: the input may then open with a UTF-8
+    /// byte-order mark, which belongs to no header and is skipped.
+    static read_message(reader: mut &stdio::Stdin, opening: boolean) -> Result<Option<String>, FrameError> {
         mut content_length: i64    = 0;
         mut got_length:    boolean = false;
         mut saw_any_byte:  boolean = false;
@@ -119,8 +141,12 @@ type struct FrameCodec {
                             break;
                         }
                         LineStatus::Read => {
+                            mut header: str::Str = line_buf.as_str();
+                            if (opening && !saw_any_byte) {
+                                header = header.strip_prefix(str::Str::from(UTF8_BYTE_ORDER_MARK)).unwrap_or(header);
+                            }
                             saw_any_byte = true;
-                            match (line_buf.strip_prefix(str::Str::from(HEADER_CONTENT_LENGTH))) {
+                            match (header.strip_prefix(str::Str::from(HEADER_CONTENT_LENGTH))) {
                                 Option::Some(value) => {
                                     match (FrameCodec::parse_decimal_skip_ws(value)) {
                                         Option::Some(n) => {

@@ -17,6 +17,7 @@ import compiler::lex::{ Token, TokenType };
 import compiler::lex::lexer::{ Lexer };
 import compiler::project_config::{ ProjectConfig, VendorPin };
 import compiler::vendor::registry::{ VendorRegistry };
+import compiler::vendor::auto_vendor::{ AutoVendor };
 import compiler::deps::lockfile::{ LockedVendor };
 import compiler::utils::log::{ Log, LogArea, LogLevel };
 import compiler::utils::time_trace::{ TimeTrace };
@@ -231,8 +232,9 @@ public:
     options: mut BuildOptions*;
 
     /// Vendor library resolution.  `import vendor::Name` consults this
-    /// registry (loaded once via `set_vendor_context`) and resolves to the
-    /// generated bindings cached for `vendor_triple`.  `used_vendor_keys`
+    /// registry (loaded via `set_vendor_context`, reloaded when an import
+    /// refreshes a library) and resolves to the generated bindings cached
+    /// for `vendor_triple`.  `used_vendor_keys`
     /// records which vendor libs an import-walk actually touched, so their
     /// native link metadata can be merged into the project link command
     /// afterwards (`merge_vendor_links`).  Empty/disabled in builds that
@@ -247,11 +249,11 @@ public:
     vendor_pins:      [VendorPin];
     /// Project build-folder umbrella for vendored libraries
     /// (`<profile_dir>/vendor`, from `ProjectConfig::vendor_dir`).  When
-    /// non-empty, a resolved `vendor::Name` import is copied out of the global
-    /// cache into `<vendor_build_root>/<Name>/<Name>.cryo` and THAT path is
-    /// compiled, so the bindings (and their `deps/*.o`, `ir/*.ll`) are visible
-    /// in the project's build tree.  Empty with no project configuration,
-    /// where resolution answers the cache path.
+    /// non-empty, a run that generates code copies a resolved `vendor::Name`
+    /// import out of the global cache into `<vendor_build_root>/<Name>/<Name>.cryo`
+    /// and compiles THAT path, so the bindings (and their `deps/*.o`,
+    /// `ir/*.ll`) are visible in the project's build tree.  Empty with no
+    /// project configuration, where resolution answers the cache path.
     vendor_build_root: PathBuf;
     /// The roots that tell which package a file is in.  A module path
     /// written in a file names only a file of a package the writer's may
@@ -264,6 +266,9 @@ public:
     /// Every file whose top-level namespace another package's file
     /// declared first, one per (namespace, package): E0507 each.
     namespace_clashes: [NamespaceClash];
+    /// The project's tests folder, `tests/` below the project root, which
+    /// `cryo test` walks for test files.
+    tests_root: PathBuf;
 
     static new(project_root: string, entry_point: string,
                stdlib_root: string, no_std: boolean,
@@ -291,17 +296,11 @@ public:
             used_vendor_keys: [],
             vendor_pins:      [],
             vendor_build_root: PathBuf::new(),
-            package_roots: PackageRoots {
-                vendor_root: PathBuf::new(),
-                stdlib_root: if (no_std) { PathBuf::new() } else { PathBuf::from(Str::new(stdlib_root)) },
-                dep_roots:   [],
-                dep_names:   [],
-                dep_identities: [],
-                declarations: [],
-                libraries: [],
-            },
+            package_roots: PackageRoots::with_stdlib(
+                if (no_std) { PathBuf::new() } else { PathBuf::from(Str::new(stdlib_root)) }),
             namespace_owners: HashMap::<String, string, GlobalAllocator, FnvHasher>::new(),
             namespace_clashes: [],
+            tests_root:    Path::from(project_root).join("tests"),
         };
     }
 
@@ -315,9 +314,9 @@ public:
     /// Enable `vendor::` import resolution.  Loads the global vendor registry
     /// into this loader and records the effective target triple used to pick a
     /// library's cached bindings, plus any cryoconfig `[vendor.<Name>]` pins
-    /// that override that triple per library.  Called once, before
-    /// `discover_project`, on the project-build path - after the AutoVendor
-    /// hook has generated any pinned bindings, so the load sees them.
+    /// that override that triple per library; a pin naming no registered
+    /// library is warned about and ignored.  Called once, before
+    /// `discover_project`.
     set_vendor_context(mut &this, triple: string, pins: &[VendorPin],
                        build_root: PathBuf) -> void {
         this.vendor_triple     = triple;
@@ -325,6 +324,9 @@ public:
         this.vendor_build_root = build_root;
         this.vendor_pins       = [];
         for (mut i: i64 = 0; i < pins.length(); i++) {
+            if (this.vendor_registry.find_index(Str::new(pins[i].name)) < 0) {
+                fmt::eprint(f"warning: [vendor.{pins[i].name}] pins a library that is not registered;\n         register it with `cryo vendor <path>` (the pin is ignored).\n");
+            }
             this.vendor_pins.push(pins[i]);
         }
     }
@@ -421,6 +423,7 @@ public:
         const libraries_whole: boolean = this.report_namespaces_outside_libraries(sink);
         if (!libraries_named || !libraries_whole) { return false; }
         if (!this.report_namespace_clashes(sink)) { return false; }
+        if (!this.report_module_lines(intern, sink)) { return false; }
 
         return this.discover_module(intern, graph, sink, entry_path);
     }
@@ -450,11 +453,10 @@ public:
                     if (Path::from(full_path).is_directory()) {
                         // `tests/negative/` holds compile-fail cases (files that
                         // are intentionally malformed so the compiler rejects
-                        // them) and `tests/projects/` holds independent test
-                        // PACKAGES (own cryoconfig + src/). Neither may fold into
-                        // the shared test binary - one bad file would break the
-                        // whole build - so `cmd_test` drives them separately.
-                        if (!name.eq("negative") && !name.eq("projects")) {
+                        // them), which may not fold into the shared test binary -
+                        // one bad file would break the whole build - so
+                        // `cmd_test` drives them separately.
+                        if (!name.eq("negative") && this.reads_directory(Str::new(full_path), Str::new(name))) {
                             // Recurse into subdirectories.
                             if (!this.discover_tests_directory(
                                     intern, graph, sink, full_path)) {
@@ -517,19 +519,30 @@ public:
             const child: string = if (relative.length() == 0) { name_text } else { relative + "/" + name_text };
 
             if (this.listings.listings[listing].is_directory(e, Path::from(full_path))) {
-                // `tests/projects/` are independent sub-packages (see
-                // `discover_tests_directory`); don't scan their
-                // namespaces into this project's resolution map.  A
-                // directory named with a leading `.` holds no sources - a
-                // build's outputs (`stdlib/.bin`), a tool's state - as the
-                // stdlib archive's key treats it.
-                if (name != Str::new("projects") && !name.starts_with(Str::new("."))) {
+                if (this.reads_directory(Str::new(full_path), name)) {
                     this.scan_directory(intern, full_path, child);
                 }
             } else if (name.ends_with(Str::new(".cryo")) && name.length() > 5) {
                 this.scan_file_namespace(intern, full_path, child);
             }
         }
+    }
+
+    /// Whether discovery reads the directory `path`, named `name`.  A
+    /// directory named with a leading `.` holds no sources - a build's
+    /// outputs (`stdlib/.bin`), a tool's state - as the stdlib archive's
+    /// key treats it.  A `projects` directory below the tests root holds
+    /// independent test packages (own cryoconfig + src/) that `cmd_test`
+    /// builds one by one, so no file of theirs is this project's; anywhere
+    /// else `projects` is a directory like any other.  The pre-scan, the
+    /// test walk and the search for a written path all ask this, so every
+    /// file a build loads is one the pre-scan read.
+    reads_directory(&this, path: Str, name: Str) -> boolean {
+        if (name.starts_with(Str::new("."))) { return false; }
+        if (name != Str::new("projects")) { return true; }
+        const directory: PathBuf = Path::from(path).normalize();
+        const tests: PathBuf = this.tests_root.as_path().normalize();
+        return !directory.as_path().starts_with(tests.as_path());
     }
 
     /// Read what the .cryo file `file_path` (`relative` below the root being
@@ -553,7 +566,7 @@ public:
         if (!cached) {
             mut scan_sink: DiagnosticSink = DiagnosticSink::new();
             mut lexer: Lexer = Lexer::new(file_path, source, &scan_sink);
-            const tokens: [Token] = lexer.lex();
+            const tokens: [Token] = lexer.lex_for_parsing();
             const scan: ModuleScanResult = ModuleLoader::scan_tokens(intern, &tokens);
             declared.content = String::from_string(content);
             if (scan.namespace_name.is_valid()) {
@@ -562,6 +575,8 @@ public:
             for (mut s: i64 = 0; s < scan.submodule_count; s++) {
                 declared.module_paths.push(String::from_string(intern.resolve(scan.submodule_paths[s])));
                 declared.module_internal.push(scan.submodule_internal[s]);
+                declared.module_lines.push(scan.submodule_spans[s].start_line);
+                declared.module_columns.push(scan.submodule_spans[s].start_col);
             }
         }
         if (this.index_cache_open) { this.index_cache.keep(relative, &declared, !cached); }
@@ -576,6 +591,8 @@ public:
                 writer:      file_path,
                 declarer:    ModuleGraph::module_key(file_path),
                 is_internal: declared.module_internal[s],
+                at:          SourceSpan::new(file_path, declared.module_lines[s], declared.module_columns[s],
+                                             declared.module_lines[s], declared.module_columns[s]),
                 target:      String::new(),
                 resolved:    false,
             });
@@ -718,19 +735,68 @@ public:
         return out;
     }
 
-    /// Whether the file `norm_path` (lower-cased) reaches only its package:
-    /// a `module` line declares it `internal module`, or declares it under a
-    /// module that is.  Every pre-scanned file's lines are read, so the
-    /// answer does not depend on which files this build loads.  A line's
-    /// path resolves as discovery resolves it, once the pre-scan has
-    /// indexed every namespace it can name.
-    declared_internal(mut &this, intern: InternTable*, norm_path: Str) -> boolean {
+    /// Resolve every `module` line the pre-scan has read and not yet
+    /// resolved, as discovery resolves it, once the pre-scan has indexed
+    /// every namespace it can name.
+    resolve_module_lines(mut &this, intern: InternTable*) -> void {
         for (mut k: i64 = 0; k < this.module_lines.length(); k++) {
             if (this.module_lines[k].resolved) { continue; }
             this.module_lines[k].target = ModuleGraph::module_key(this.resolve_import_path(
-                intern, this.module_lines[k].written, this.module_lines[k].writer));
+                intern, this.module_lines[k].written, this.module_lines[k].writer, PathLine::Declares));
             this.module_lines[k].resolved = true;
         }
+    }
+
+    /// Report every `module` line the pre-scan read that is written outside
+    /// an aggregator (E0511) or names no file (E0500), and whether there was
+    /// none.  A `module` line declares a file of its own package, written
+    /// only in its directory's `_module.cryo` or in its package's root file
+    /// (`PackageRoots::is_root_file`).  Every pre-scanned file's lines are
+    /// read, so whether a line is refused does not depend on which modules
+    /// this build imports.
+    report_module_lines(mut &this, intern: InternTable*, sink: mut DiagnosticSink*) -> boolean {
+        this.resolve_module_lines(intern);
+        mut all_found: boolean = true;
+        for (mut k: i64 = 0; k < this.module_lines.length(); k++) {
+            const line: &ModuleLine = &this.module_lines[k];
+            const writer: Path = Path::from(line.writer);
+            const aggregator: boolean = match (writer.file_name()) {
+                Option::Some(name) => { ModuleGraph::module_key(name) == ModuleGraph::module_key(Str::new("_module.cryo")) }
+                Option::None       => { false }
+            };
+            if (!aggregator && !this.package_roots.is_root_file(Str::new(line.writer))) {
+                all_found = false;
+                const directory_aggregator: PathBuf =
+                    writer.parent().unwrap_or(Path::from(".")).join(Str::new("_module.cryo"));
+                mut diag: Diagnostic = Diagnostic::error(
+                    ErrorCode::E0511_MODULE_LINE_OUTSIDE_AGGREGATOR,
+                    "a `module` line is written outside an aggregator");
+                diag = diag.at_with_label(line.at, "this file is neither its directory's `_module.cryo` nor its package's root file");
+                diag = diag.with_note("modules are declared only by an aggregator, `_module.cryo`, and by a package's root file: the program's entry point or a library's `lib.cryo`");
+                diag = diag.help(f"move this line into {directory_aggregator.as_path().as_str()}, the aggregator of this file's directory");
+                sink.emit(diag);
+                continue;
+            }
+            if (line.target.length() > 0) { continue; }
+            all_found = false;
+            const written: string = intern.resolve(line.written);
+            const leaf_path: string = Str::new(written).replace("::", "/").into_raw();
+            mut diag: Diagnostic = Diagnostic::error(
+                ErrorCode::E0500_MODULE_NOT_FOUND,
+                fmt::format("cannot find module `%s`", written));
+            diag = diag.at_with_label(line.at, "no file of this package declares this module");
+            diag = diag.help(f"a `module` line declares a file of its own package: write `{leaf_path}.cryo` or `{leaf_path}/_module.cryo` beside this file, or remove the line");
+            sink.emit(diag);
+        }
+        return all_found;
+    }
+
+    /// Whether the file `norm_path` (lower-cased) reaches only its package:
+    /// a `module` line declares it `internal module`, or declares it under a
+    /// module that is.  Every pre-scanned file's lines are read, so the
+    /// answer does not depend on which files this build loads.
+    declared_internal(mut &this, intern: InternTable*, norm_path: Str) -> boolean {
+        this.resolve_module_lines(intern);
         mut chain: [String] = [String::from_str(norm_path)];
         for (mut c: i64 = 0; c < chain.length(); c++) {
             for (mut k: i64 = 0; k < this.module_lines.length(); k++) {
@@ -753,30 +819,48 @@ public:
     ///
     /// The file the written module path `written` names (e.g. "BattleTest"
     /// or "compiler::ast"): a vendored library's bindings, a file declaring
-    /// that namespace, or a file at that path under the project root, the
-    /// entry point's directory, the standard library, and last the
+    /// that namespace, or a file at that path under the entry point's
+    /// directory, the standard library, and last the
     /// directory of `writer`, the file that wrote it ("" asks none).  A
-    /// file of a package `writer`'s may not name is passed over, so a
-    /// program's `core/_module.cryo` is never the standard library's
-    /// `core::_module`.  "" when none is found.
-    resolve_import_path(mut &this, intern: InternTable*, written: SymbolStr, writer: string) -> string {
+    /// `module` line declares a submodule, so its path is looked for in
+    /// that directory first: `module abi;` beside a `gates/_module.cryo`
+    /// is `gates/abi.cryo` even when the package has a top-level `abi`.  A
+    /// file the `line` written in `writer`'s package cannot name is passed
+    /// over (`names_reachable_file`), so a program's `core/_module.cryo` is
+    /// never the standard library's `core::_module`, and a program's
+    /// `module log;` never the standard library's `log`.  "" when none is
+    /// found.
+    resolve_import_path(mut &this, intern: InternTable*, written: SymbolStr, writer: string, line: PathLine) -> string {
         const writer_package: ModulePackage = this.package_roots.package_of(Path::from(writer));
-        const found: string = this.resolve_written_path(intern.resolve(written), &writer_package);
-        if (found.length() > 0 || writer.length() == 0) { return found; }
-        // A path found here names a module for the rest of the build.
+        const declares: boolean = match (line) {
+            PathLine::Declares => { true }
+            PathLine::Names    => { false }
+        };
+        // A path found beside the writer names a module for the rest of the build.
         const writer_directory: string = String::from_str(Path::from(writer).parent().unwrap_or(Path::from(".")).as_str()).into_raw();
         const fs_path: string = Str::new(intern.resolve(written)).replace("::", "/").into_raw();
+        if (declares && writer.length() > 0) {
+            const beside: String = this.search_location(writer_directory, fs_path);
+            if (beside.length() > 0) { return beside.into_raw(); }
+        }
+        const found: string = this.resolve_written_path(intern.resolve(written), &writer_package, line);
+        if (found.length() > 0 || declares || writer.length() == 0) { return found; }
         return this.search_location(writer_directory, fs_path).into_raw();
     }
 
-    /// Whether a module path written in `writer`'s package may name `file`.
-    names_reachable_file(&this, writer: &ModulePackage, file: Str) -> boolean {
+    /// Whether a module path written in a `line` of `writer`'s package may
+    /// name `file`: an import or an export names a file of any package
+    /// `writer` may name, a `module` line a file of `writer` itself.
+    names_reachable_file(&this, writer: &ModulePackage, file: Str, line: PathLine) -> boolean {
         const target: ModulePackage = this.package_roots.package_of(Path::from(file));
-        return this.package_roots.may_name(writer, &target);
+        return match (line) {
+            PathLine::Names    => { this.package_roots.may_name(writer, &target) }
+            PathLine::Declares => { target.is(writer) }
+        };
     }
 
     /// `resolve_import_path`'s search before the writing file's directory.
-    resolve_written_path(mut &this, import_path: string, writer: &ModulePackage) -> string {
+    resolve_written_path(mut &this, import_path: string, writer: &ModulePackage, line: PathLine) -> string {
         // Vendor libraries: `import vendor::Name` resolves through the vendor
         // registry to the bindings generated for the active target triple,
         // never the project tree or stdlib.  Handled before any filesystem
@@ -786,11 +870,18 @@ public:
         // standard E0500 "cannot find module" diagnostic still fires.
         if (ModuleLoader::is_vendor_path(import_path)) {
             const lib: string = import_path + 8;   // strip "vendor::"
-            const idx: i64 = this.vendor_registry.find_index(lib);
-            if (idx < 0) { return ""; }
+            const registered: i64 = this.vendor_registry.find_index(lib);
+            if (registered < 0) { return ""; }
             // A `[vendor.<lib>]` pin overrides the build triple for this lib.
             const triple: Str =
                 VendorRegistry::normalize_triple(this.triple_for_lib(lib));
+            // The first import of a library in this build brings its bindings
+            // up to date.
+            if (!this.imported_vendor_library(this.vendor_registry.entries[registered].key.as_str())) {
+                AutoVendor::refresh(&this.vendor_registry, Str::new(lib), triple);
+            }
+            const idx: i64 = this.vendor_registry.find_index(lib);
+            if (idx < 0) { return ""; }
             const cached: Str = this.vendor_registry.entries[idx].cache_file_for(triple);
             if (cached.length() > 0 && Path::from(cached).exists()) {
                 // Surface the binding in the project build tree: copy the
@@ -801,8 +892,13 @@ public:
                 // resolved copy for this build.  Copy every resolve so a cache
                 // regeneration this build is reflected; falls back to the
                 // cache path if there's no build folder or the copy fails.
+                // A run that generates no code (`cryo check`, the language
+                // server) writes no build output and reads the cache file:
+                // the editor watches the copy, and a copy written by every
+                // analysis would owe the next one.
                 mut chosen: PathBuf = PathBuf::from(cached);
-                if (!this.vendor_build_root.is_empty()) {
+                if (!this.vendor_build_root.is_empty()
+                        && this.options != null && this.options.mode.codegen_enabled()) {
                     const name: Str = this.vendor_registry.entries[idx].name.as_str();
                     const dest: PathBuf = this.vendor_build_root.join(name)
                         .join(f"{name}.cryo".as_str());
@@ -832,7 +928,7 @@ public:
         // the map was built by walking the actual filesystem.
         match (this.ns_map.get(&String::from_string(import_path))) {
             Option::Some(file) => {
-                if (this.names_reachable_file(writer, Str::new(file))) { return file; }
+                if (this.names_reachable_file(writer, Str::new(file), line)) { return file; }
             }
             Option::None => { }
         }
@@ -840,22 +936,18 @@ public:
         const fs_path: string = Str::new(import_path).replace("::", "/").into_raw();
 
         // Search locations in priority order.  A path found names a module
-        // for the rest of the build.
-        // 1. Project root
-        mut from_root: String = this.search_location(this.project_root, fs_path);
-        if (from_root.length() > 0 && this.names_reachable_file(writer, from_root.as_str())) {
-            return from_root.into_raw();
-        }
-
-        // 2. Entry point directory (if different from root)
-        if (!this.entry_dir.eq(this.project_root) && this.entry_dir.length() > 0) {
+        // for the rest of the build.  Only the roots the pre-scan indexes
+        // are searched, so every file discovery loads has had its `module`
+        // lines read.
+        // 1. Entry point directory
+        if (this.entry_dir.length() > 0) {
             mut from_entry: String = this.search_location(this.entry_dir, fs_path);
-            if (from_entry.length() > 0 && this.names_reachable_file(writer, from_entry.as_str())) {
+            if (from_entry.length() > 0 && this.names_reachable_file(writer, from_entry.as_str(), line)) {
                 return from_entry.into_raw();
             }
         }
 
-        // 3. Stdlib (unless no_std)
+        // 2. Stdlib (unless no_std)
         // Strip "std/" prefix from fs_path since the stdlib_root already
         // points to the stdlib directory (e.g., "../stdlib").
         // Import "std::collections::hashmap" -> fs_path "std/collections/hashmap"
@@ -867,7 +959,9 @@ public:
                 stdlib_fs_path = fs_path + 4;  // skip "std/"
             }
             mut from_stdlib: String = this.search_location(this.stdlib_root, stdlib_fs_path);
-            if (from_stdlib.length() > 0) { return from_stdlib.into_raw(); }
+            if (from_stdlib.length() > 0 && this.names_reachable_file(writer, from_stdlib.as_str(), line)) {
+                return from_stdlib.into_raw();
+            }
         }
 
         return "";
@@ -893,10 +987,17 @@ public:
         this.vendor_modules.insert(ModuleGraph::module_key(resolved),
             f"vendor::{this.vendor_registry.entries[idx].name}");
         const key: Str = this.vendor_registry.entries[idx].key.as_str();
-        for (mut i: i64 = 0; i < this.used_vendor_keys.length(); i++) {
-            if (this.used_vendor_keys[i].as_str() == key) { return; }
-        }
+        if (this.imported_vendor_library(key)) { return; }
         this.used_vendor_keys.push(String::from_str(key));
+    }
+
+    /// Whether an import of this build already reached the vendor library
+    /// whose registry key is `key`.
+    imported_vendor_library(&this, key: Str) -> boolean {
+        for (mut i: i64 = 0; i < this.used_vendor_keys.length(); i++) {
+            if (this.used_vendor_keys[i].as_str() == key) { return true; }
+        }
+        return false;
     }
 
     /// Merge every used vendor library's link metadata into `cfg`'s link
@@ -933,17 +1034,11 @@ public:
     }
 
 
-    /// Best-effort "did you mean" for an unresolved import. Scans the
-    /// pre-built namespace map - every discoverable module's declared
-    /// namespace - for the closest name by Damerau-Levenshtein distance.
-    /// Catches the common case mismatch (`utils` -> `Utils`) and small
-    /// typos (`compiler::Reslover` -> `compiler::resolver`). Returns ""
-    /// when nothing is close enough or the map is empty.
     /// E0500 for the import at `scan.import_spans[at]`, which names no
     /// module: `path` is the module it was read as.  The diagnostic is
-    /// anchored at the path and, when a near-match exists in the discovered
-    /// namespace map, suggests it.  The lockstep span carries no file
-    /// (`scan_tokens` has none), so it is rebuilt with this file's path.
+    /// anchored at the path and notes the modules `suggest_module` finds.
+    /// The lockstep span carries no file (`scan_tokens` has none), so it is
+    /// rebuilt with this file's path.
     module_not_found(&this, file_path: string, scan: &ModuleScanResult, at: i64, path: string) -> Diagnostic {
         mut span: SourceSpan = SourceSpan::none();
         if (at < scan.import_spans.length()) {
@@ -956,7 +1051,7 @@ public:
             Option::Some(target) => { return ModuleLoader::undeclared_dependency_diagnostic(&target, this.package_roots.package_of(Path::from(file_path)), path, span); }
             Option::None => { }
         }
-        const suggestion: Option<String> = this.suggest_module(path);
+        const suggestions: [String] = this.suggest_module(file_path, path);
         mut diag: Diagnostic = Diagnostic::error(
             ErrorCode::E0500_MODULE_NOT_FOUND,
             fmt::format("cannot find module `%s`", path));
@@ -964,9 +1059,15 @@ public:
             diag = diag.at_with_label(span,
                 fmt::format("no module named `%s` is in scope", path));
         }
-        match (suggestion) {
-            Option::Some(name) => { diag = diag.with_note(f"did you mean `{name}`?"); }
-            Option::None => { }
+        if (suggestions.length() == 1) {
+            diag = diag.with_note(f"did you mean `{suggestions[0]}`?");
+        } else if (suggestions.length() > 1) {
+            mut listed: String = String::new();
+            for (mut s: i64 = 0; s < suggestions.length(); s++) {
+                if (s > 0) { listed.append(", "); }
+                listed.append(f"`{suggestions[s]}`");
+            }
+            diag = diag.with_note(f"the modules named `{QualifiedName::leaf_of(Str::new(path))}` are {listed}");
         }
         // A path below a library's namespace names one of that library's
         // modules, so the help lists the ones it has.
@@ -991,7 +1092,7 @@ public:
             return diag.help(f"`{top}` is the namespace of {library.package.describe()}, which has the modules {listed}; import one of them, as `import {modules[0]};`");
         }
         return diag.help(
-            "imports resolve against the project root, the entry-point directory, and the standard library; module paths are case-sensitive");
+            "imports resolve against the files below the entry point's directory, the cryoconfig's `source_paths`, the dependencies and the standard library; module paths are case-sensitive");
     }
 
     /// The dependency holding the module `path` when that is why the file
@@ -1031,15 +1132,32 @@ public:
         return diag.help(f"a package's imports name its own modules, the standard library's, and those of the dependencies its own cryoconfig declares; add `{target.origin_name}` to the [dependencies] of {writer_text}'s cryoconfig");
     }
 
-    suggest_module(&this, import_path: string) -> Option<String> {
+    /// The "did you mean" for `import_path`, written in `writer`, which
+    /// names no module: among the discoverable modules `writer`'s package
+    /// may name, those whose last segment is the path's (the module moved),
+    /// sorted; else the one nearest the whole path by edit distance (a
+    /// typo); else none.  The result flows only into message text.
+    suggest_module(&this, writer: string, import_path: string) -> [String] {
+        const writer_package: ModulePackage = this.package_roots.package_of(Path::from(writer));
+        const leaf: Str = QualifiedName::leaf_of(Str::new(import_path));
+        mut moved: [String] = [];
         mut views: [Str] = [];
-        for (name in this.ns_map.key_references()) {
+        for (entry in this.ns_map.entries()) {
+            if (!this.names_reachable_file(&writer_package, Str::new(*entry.second), PathLine::Names)) { continue; }
+            const name: String* = entry.first;
             views.push(name.as_str());
+            if (QualifiedName::leaf_of(name.as_str()) == leaf) { moved.push(name.clone()); }
         }
-        return match (find_best_candidate(import_path, &views)) {
-            Option::Some(at) => { Option::Some(String::from_str(views[at])) }
-            Option::None     => { Option::None }
-        };
+        if (moved.length() > 0) {
+            moved.sort();
+            return moved;
+        }
+        mut nearest: [String] = [];
+        match (find_best_candidate(import_path, &views)) {
+            Option::Some(at) => { nearest.push(String::from_str(views[at])); }
+            Option::None     => { }
+        }
+        return nearest;
     }
 
 
@@ -1099,7 +1217,7 @@ public:
         scan_sink.set_config(DiagConfig::keeping_every_report());
         const read: Option<string> = this.source_for(file_path);
         mut lexer: Lexer = Lexer::new(file_path, read.unwrap_or(""), &scan_sink);
-        mut tokens: [Token] = lexer.lex();
+        mut tokens: [Token] = lexer.lex_for_parsing();
 
         // Extract namespace and imports from token stream
         const scan: ModuleScanResult = ModuleLoader::scan_tokens(intern, &tokens);
@@ -1166,7 +1284,7 @@ public:
             // Resolve to filesystem path, last relative to the declaring
             // file's directory (bare `module X;` declarations in
             // _module.cryo).
-            mut resolved: string = this.resolve_import_path(intern, import_sym, file_path);
+            mut resolved: string = this.resolve_import_path(intern, import_sym, file_path, PathLine::Names);
             if (Log::enabled(LogArea::Loader, LogLevel::Trace)) {
                 Log::trace(LogArea::Loader, f"import '{import_path}' resolved to '{resolved}'");
             }
@@ -1182,7 +1300,7 @@ public:
                 const already_idx: i64 = graph.find_module_index(graph.module_of_written_path(import_sym));
                 const writer_package: ModulePackage = this.package_roots.package_of(Path::from(file_path));
                 if (already_idx >= 0
-                        && this.names_reachable_file(&writer_package, Str::new(graph.modules[already_idx].file_path))) {
+                        && this.names_reachable_file(&writer_package, Str::new(graph.modules[already_idx].file_path), PathLine::Names)) {
                     // Module already in graph: use its recorded file path
                     resolved = graph.modules[already_idx].file_path;
                     if (Log::enabled(LogArea::Loader, LogLevel::Trace)) {
@@ -1266,7 +1384,7 @@ public:
         for (mut ii: i64 = 0; ii < scan.import_item_count; ii++) {
             const item_sym: SymbolStr = scan.import_items[ii];
             const item_path: string = intern.resolve(item_sym);
-            const item_resolved: string = this.resolve_import_path(intern, item_sym, file_path);
+            const item_resolved: string = this.resolve_import_path(intern, item_sym, file_path, PathLine::Names);
             if (item_resolved.length() > 0) {
                 if (!this.discover_module(intern, graph, sink, item_resolved)) {
                     success = false;
@@ -1345,7 +1463,7 @@ public:
             const braced: boolean = scan.export_braced[ei];
             const exp_sym: SymbolStr = scan.export_paths[ei];
             const exp_path: string = intern.resolve(exp_sym);
-            const exp_resolved: string = this.resolve_import_path(intern, exp_sym, file_path);
+            const exp_resolved: string = this.resolve_import_path(intern, exp_sym, file_path, PathLine::Names);
             if (Log::enabled(LogArea::Loader, LogLevel::Trace)) {
                 Log::trace(LogArea::Loader, f"export '{exp_path}' resolved to '{exp_resolved}'");
             }
@@ -1404,7 +1522,7 @@ public:
         // inside the path, mirroring the import-item loop above.
         for (mut eii: i64 = 0; eii < scan.export_item_count; eii++) {
             const eitem_sym: SymbolStr = scan.export_items[eii];
-            const eitem_resolved: string = this.resolve_import_path(intern, eitem_sym, file_path);
+            const eitem_resolved: string = this.resolve_import_path(intern, eitem_sym, file_path, PathLine::Names);
             if (eitem_resolved.length() > 0) {
                 if (!this.discover_module(intern, graph, sink, eitem_resolved)) {
                     success = false;
@@ -1439,9 +1557,12 @@ public:
         // children, but this isn't a real data dependency; the parent doesn't
         // need its children compiled first.  Treating these as dependencies
         // creates false cycles (e.g., AST -> Specializer -> Types -> AST).
+        // A line written outside an aggregator or naming no file was refused
+        // when the pre-scan read it (`report_module_lines`), so a line naming
+        // no file is passed over here.
         for (mut s: i64 = 0; s < scan.submodule_count; s++) {
             const sub_sym: SymbolStr = scan.submodule_paths[s];
-            const sub_resolved: string = this.resolve_import_path(intern, sub_sym, file_path);
+            const sub_resolved: string = this.resolve_import_path(intern, sub_sym, file_path, PathLine::Declares);
             if (Log::enabled(LogArea::Loader, LogLevel::Trace)) {
                 Log::trace(LogArea::Loader, f"submodule '{intern.resolve(sub_sym)}' resolved to '{sub_resolved}'");
             }
@@ -1527,13 +1648,25 @@ public:
         return String::new();
     }
 
-    /// Whether `base_dir/relative` exists.  A path one of whose directories
-    /// holds no entry its component names under any spelling exists on no
-    /// filesystem, which the listings answer; any other is the operating
-    /// system's to answer, since whether a spelling differing only in case
-    /// names an entry is the filesystem's rule.
+    /// Whether `base_dir/relative` exists as a file discovery reads.  A
+    /// path one of whose directories holds no entry its component names
+    /// under any spelling exists on no filesystem, which the listings
+    /// answer; a path through a directory discovery does not read
+    /// (`reads_directory`) names no file of the build; any other is the
+    /// operating system's to answer, since whether a spelling differing
+    /// only in case names an entry is the filesystem's rule.
     exists_under(mut &this, base_dir: string, relative: Str) -> boolean {
         if (!this.listings.may_hold(base_dir, relative)) { return false; }
+        match (Path::from(relative).parent()) {
+            Option::Some(directories) => {
+                mut directory: PathBuf = PathBuf::from(base_dir);
+                for (component in directories.as_str().split(Str::new("/"))) {
+                    directory.push(component);
+                    if (!this.reads_directory(directory.as_path().as_str(), component)) { return false; }
+                }
+            }
+            Option::None => { }
+        }
         const candidate: PathBuf = Path::from(base_dir).join(relative);
         return candidate.as_path().exists();
     }
@@ -2096,15 +2229,25 @@ type struct ModuleScanResult {
     uses_fstring:    boolean;     // file contains at least one f-string (`f"..."`)
 }
 
+/// The kind of line a module path is written in: an `import` or an
+/// `export` names a module, a `module` line declares one of its own
+/// package.
+type enum PathLine {
+    Names;
+    Declares;
+}
+
 /// A `module` line the pre-scan read: the path as written, the file
-/// writing it (which resolves it as an import's path is), that file
-/// lower-cased, and whether it is `internal module`.  `target` is the file
-/// the path names, lower-cased, once `resolved`.
+/// writing it (which resolves it as a declaring line's path), that file
+/// lower-cased, whether it is `internal module`, and where its path is
+/// written.  `target` is the file the path names, lower-cased, once
+/// `resolved`; empty when it names none.
 type struct ModuleLine {
     written:     SymbolStr;
     writer:      string;
     declarer:    String;
     is_internal: boolean;
+    at:          SourceSpan;
     target:      String;
     resolved:    boolean;
 }

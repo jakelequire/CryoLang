@@ -538,7 +538,7 @@ type struct DeclarationEmitter {
         // `main` wrapper that catches an uncaught panic at the root (see
         // `wrap_main_unwind`).
         if (wrap_main_unwind) {
-            this.emit_main_unwind_wrapper(fn_val, fn_type);
+            DeclarationEmitter::emit_main_unwind_wrapper(this.llvm_module, this.builder, fn_val, fn_type);
         }
 
         // `sret(%T)` and `byval(%T)` where the classifier made the return or
@@ -1746,16 +1746,17 @@ type struct DeclarationEmitter {
     /// (`void() -> never`, defined by the runtime's `panic/unwind`): report
     /// the stashed panic payload and exit 101.  Called only from the `main`
     /// wrapper's catch pad.
-    get_or_decl_panic_finish(mut &this) -> LValue {
-        mut fn: LValue = this.llvm_module.get_named_function(MangledName::new("__cryo_panic_finish"));
+    static get_or_decl_panic_finish(llvm_module: LModule*) -> LValue {
+        mut fn: LValue = llvm_module.get_named_function(MangledName::new("__cryo_panic_finish"));
         if (fn.is_valid()) { return fn; }
         const fty: LType = LType::function_type(LType::void_type(), null, 0, false);
-        return this.llvm_module.add_function(MangledName::new("__cryo_panic_finish"), fty);
+        return llvm_module.add_function(MangledName::new("__cryo_panic_finish"), fty);
     }
 
-    /// Synthesize the `--panic=unwind` root-catch wrapper.  `user_main` is the
-    /// user's `main` (declared under the internal symbol `__cryo_user_main` with
-    /// signature `fn_type`); this emits a strong C `main` of the same signature
+    /// Synthesize the `--panic=unwind` root-catch wrapper in `llvm_module`.
+    /// `user_main` is the program's `main`, or the `main` `cryo test`
+    /// synthesizes, declared under the internal symbol `__cryo_user_main` with
+    /// signature `fn_type`; this emits a strong C `main` of the same signature
     /// that forwards its arguments to `__cryo_user_main` inside a catch-all
     /// landing pad:
     ///
@@ -1771,20 +1772,21 @@ type struct DeclarationEmitter {
     /// phase-1 handler makes phase 2 run every intermediate frame's cleanup pad
     /// first, so destructors execute before the process ends.  The catch is
     /// catch-all + unconditional (the selector is never inspected).
-    emit_main_unwind_wrapper(mut &this, user_main: LValue, fn_type: LType) -> void {
-        const wrapper: LValue = this.llvm_module.add_function(MangledName::new("main"), fn_type);
+    static emit_main_unwind_wrapper(llvm_module: LModule*, builder: LBuilder*,
+                                    user_main: LValue, fn_type: LType) -> void {
+        const wrapper: LValue = llvm_module.add_function(MangledName::new("main"), fn_type);
         if (!wrapper.is_valid()) { return; }
 
-        const pers: LValue = this.expr_ops.get_or_decl_personality();
+        const pers: LValue = ExprOps::get_or_decl_personality(llvm_module);
         if (pers.is_valid()) { wrapper.set_personality_fn(pers); }
 
-        const saved_bb: LBasicBlock = this.builder.get_insert_block();
+        const saved_bb: LBasicBlock = builder.get_insert_block();
 
         const entry_bb: LBasicBlock = LBasicBlock::append(wrapper, "entry");
         const cont_bb:  LBasicBlock = LBasicBlock::append(wrapper, "cont");
         const lpad_bb:  LBasicBlock = LBasicBlock::append(wrapper, "lpad");
 
-        this.builder.position_at_end(entry_bb);
+        builder.position_at_end(entry_bb);
 
         // Forward every parameter (argc/argv/envp, or the user signature) to
         // __cryo_user_main.
@@ -1797,30 +1799,30 @@ type struct DeclarationEmitter {
                 arg_slots[i] = wrapper.get_param(i).raw;
             }
         }
-        const r: LValue = this.builder.build_invoke(
+        const r: LValue = builder.build_invoke(
             fn_type, user_main, arg_buf, nparams, cont_bb, lpad_bb, "");
         if (arg_buf != null) { libc::free(arg_buf); }
 
         // Normal exit: return the user main's result (or void).
-        this.builder.position_at_end(cont_bb);
+        builder.position_at_end(cont_bb);
         const ret_ty: LType = LType { raw: llvm::LLVMGetReturnType(fn_type.raw) };
         if (LType::kind_of(ret_ty.raw) == LTypeKind::Void) {
-            this.builder.build_ret_void();
+            builder.build_ret_void();
         } else {
-            this.builder.build_ret(r);
+            builder.build_ret(r);
         }
 
         // Uncaught panic reached the root: catch-all, report + exit 101.
-        this.builder.position_at_end(lpad_bb);
-        const lpad_ty: LType = this.expr_ops.landingpad_type();
-        const lp: LValue = this.builder.build_landing_pad(lpad_ty, 1, "eh");
+        builder.position_at_end(lpad_bb);
+        const lpad_ty: LType = ExprOps::landingpad_type();
+        const lp: LValue = builder.build_landing_pad(lpad_ty, 1, "eh");
         lp.add_clause(LType::const_pointer_null(LType::pointer_to(LType::i8())));
-        const finish_fn: LValue = this.get_or_decl_panic_finish();
+        const finish_fn: LValue = DeclarationEmitter::get_or_decl_panic_finish(llvm_module);
         const finish_ty: LType = LType::function_type(LType::void_type(), null, 0, false);
-        this.builder.build_call(finish_ty, finish_fn, null, 0, "");
-        this.builder.build_unreachable();
+        builder.build_call(finish_ty, finish_fn, null, 0, "");
+        builder.build_unreachable();
 
-        if (saved_bb.is_valid()) { this.builder.position_at_end(saved_bb); }
+        if (saved_bb.is_valid()) { builder.position_at_end(saved_bb); }
     }
 
     /// Emit implicit void return ONLY for void/unit functions.

@@ -12,7 +12,9 @@
 ///   * a `define i32 @main(i32 argc, ptr argv)` that calls
 ///     `std::env::set_args(argc, argv)` and then
 ///     `std::test::runner::run_all(argc, argv, &descriptors[0], N,
-///     &descriptors[N], R)`, returning whatever the runner returned.
+///     &descriptors[N], R)`, returning whatever the runner returned; under
+///     `--panic=unwind` it is `__cryo_user_main`, called by the root-catch
+///     `main` that `DeclarationEmitter::emit_main_unwind_wrapper` emits.
 ///
 /// The synthesized module is emitted to
 /// `<output_dir>/target/<profile>/local/deps/__cryo_test_main.o` and pushed
@@ -35,6 +37,7 @@ import compiler::decl_index::{ DeclarationIndex };
 import compiler::resolver::{ symbol_str, intern_table };
 import compiler::codegen::{ llvm };
 import compiler::codegen::passes::{ CodegenPasses };
+import compiler::codegen::ops::declaration_emitter::{ DeclarationEmitter };
 import compiler::codegen::llvm_types::{
     LBasicBlock, LBuilder, LFileType, LLinkage, LModule, LTargetMachine, LType, LValue
 };
@@ -294,7 +297,7 @@ type struct TestMainCodegen {
         llvm::LLVMSetGlobalConstant(g.raw, 1);
         // Private linkage: the symbol is internal to this object file and
         // won't pollute the link namespace.
-        llvm::LLVMSetLinkage(g.raw, LLinkage::Private);
+        g.set_linkage(LLinkage::Private);
         return g;
     }
 
@@ -389,9 +392,15 @@ type struct TestMainCodegen {
 
         // Declare main(i32, ptr, ptr) -> i32.  The third `char** envp`
         // param mirrors the user-program main-widening so `env::vars()`
-        // works under `cryo test`; the C runtime always passes it.
+        // works under `cryo test`; the C runtime always passes it.  Under
+        // `--panic=unwind` it is `__cryo_user_main`, run inside the root-catch
+        // wrapper a program's `main` gets, so a test's panic runs its
+        // destructors before the report.
+        const wraps_unwind: boolean = ctx.options.unwinds() && !ctx.options.freestanding();
+        mut main_name: string = "main";
+        if (wraps_unwind) { main_name = "__cryo_user_main"; }
         const main_ty: LType = TestMainCodegen::make_function_type(i32_ty, [i32_ty, ptr_ty, ptr_ty]);
-        const main_fn: LValue = test_mod.add_function(MangledName::new("main"), main_ty);
+        const main_fn: LValue = test_mod.add_function(MangledName::new(main_name), main_ty);
         const entry:   LBasicBlock = LBasicBlock::append(main_fn, "entry");
         mut builder: LBuilder = LBuilder::create();
         builder.position_at_end(entry);
@@ -445,6 +454,9 @@ type struct TestMainCodegen {
         libc::free(args_buf);
 
         builder.build_ret(rc);
+        if (wraps_unwind) {
+            DeclarationEmitter::emit_main_unwind_wrapper(&test_mod, &builder, main_fn, main_ty);
+        }
         builder.dispose();
         return true;
     }

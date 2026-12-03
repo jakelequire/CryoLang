@@ -132,8 +132,11 @@ type trait Fixture {
 Cryo runs drop glue on **every** scope exit - the success path and the
 early-return paths that `?` and `return Err(...)` take - so a fixture bound as a
 local is torn down on success *and* on assertion failure, with no per-test
-cleanup code. (A hard process abort/panic is the one path `Drop` cannot cover;
-there the OS reclaims everything.)
+cleanup code. A panic is covered too under `--panic=unwind`, the hosted
+default: it unwinds the test's frames, running each local's `Drop`, before the
+test is reported failed. An abort - a panic under `--panic=abort`, a crash, a
+test killed for its time limit - is the one path `Drop` cannot cover; there the
+OS reclaims everything.
 
 ```cryo
 type struct TmpDir { path: String; }
@@ -216,8 +219,11 @@ give each its own `![test]` function, or use a separate multi-module project
 
 Each test runs in **its own child process** - `fork` on POSIX, a
 `CreateProcessA` re-exec on Windows. A panic, abort, or crash in one test
-cannot corrupt or take down any other. Cryo has no in-process panic catch
-(`setjmp`/`longjmp`), so process isolation is the simplest correct option.
+cannot corrupt or take down any other. The runner catches no panic in its own
+process - `catch_unwind` does not compile under `--panic=abort` - so a test is
+isolated by its process under either strategy. A panicking test reports
+`panicked at ...` and exits 101, which fails it, on Windows as elsewhere; under
+`--panic=unwind` its destructors run first.
 
 A per-test wall-clock watchdog (default 60 s) kills a hung test and reports it
 as a timeout rather than letting the whole run stall.
@@ -245,7 +251,7 @@ exits 1. A unit test's name is its namespace path and function name
 | Flag | Effect |
 | --- | --- |
 | `--suite=unit\|compile-fail\|projects` | Run one suite alone; without it all three run, in that order |
-| `--list` | List matching unit tests without running them (refused beside `--suite=compile-fail` or `--suite=projects`) |
+| `--list` | List what the run would take without running it: matching unit tests (`<name>: test`), compile-fail files (`<file>: compile-fail`) and projects (`<directory>: project`), of the suites `--suite` selects |
 | `--ignored` | Run only the `![ignore]`-marked tests |
 | `--exact` | A unit test's name must be one `PATTERN`, whole, not contain one |
 | `-q`, `--quiet` | Terse output |
@@ -373,8 +379,10 @@ tests/projects/
         +-- lib.cryo
 ```
 
-A directory is recognized as a project by the presence of **`test.json`**.
-`cryo test` discovers each such project and drives this very compiler as a
+Every directory under `tests/projects/` is a project, and its **`test.json`**
+says how it is checked: a directory without one fails the run (`no test.json
+says how the project is checked`), so a project that forgot its marker never
+passes as a run of nothing. `cryo test` discovers each project and drives this very compiler as a
 subprocess to check it against its declared **outcome**. Projects report under a
 `projects` section in the normal `cryo test` output, and a project failure fails
 the overall run (non-zero exit).
@@ -688,6 +696,16 @@ the comparison reads:
   `negative/<file>.cryo`, an example as `examples/<name>`, a unit-test file by
   its path under `tests/tests` (its object must move), or `archive:<path>` for
   a unit-test file the baseline fails through the stdlib archive.
+- `stdlib:<project>` in `tests/started-passing` - a project a standard-library
+  change alone makes pass.  The default run builds both compilers' programs
+  against this tree's stdlib, so both pass it there and its verdict is not
+  judged; a run against the baseline's own stdlib (below) requires the
+  baseline's census to fail it.  Its objects are left out of the comparison
+  in both runs, as a declared project's are.  It cannot be declared in
+  `tests/started-compiling`.  The line names no host and is judged on every
+  host the run is made on, so a project whose stdlib fix is gated to one OS
+  fails that run on the others, where the baseline's stdlib already passed
+  it.
 - `moved:<project>` in `tests/started-passing` - a project both compilers
   build and pass whose objects the change moves on purpose (a codegen
   correction no assertion of the project observes).  The baseline's census
@@ -716,6 +734,15 @@ the comparison reads:
   comparison and must have moved; a declared module the unit suite built no
   object of, or whose object is unchanged, fails.  A project's object of the
   same module is the project's, declared with `moved:<project>`.
+- `moved-synthesized:<file>.o` in `tests/started-passing` - an object the
+  compiler synthesizes into every test build, written by its file name
+  (`moved-synthesized:__cryo_test_main.o`), that the change moves in all of
+  them: a change to the test `main` `cryo test` generates moves the unit
+  suite's and every project's at once.  Every object of that file name in the
+  tests is left out of their comparison, and each must be in both runs and
+  must have moved; one that is unchanged, or in one run only, fails.  The
+  synthesized objects are judged before a `moved:<project>` line, so such a
+  line needs another of its project's objects to have moved.
 - `moved-runtime:<configuration>/<member>` in `tests/started-passing` - a
   member of the runtime archive of one configuration (`freestanding`,
   `hosted-abort` or `hosted-unwind`), written by the configuration and the
@@ -747,8 +774,8 @@ Such a change declares those moves once, for that run.  The default run
 cannot show them, its two sides building one stdlib, so while the tree's
 stdlib differs from REV's it leaves the declared unit-test files', modules',
 projects' and examples' objects out without requiring them to have moved (`declared moved
-... left out, not judged`); a run against REV's own stdlib judges every
-declaration.  A stdlib change therefore passes both runs with
+... left out, not judged`), and asks no archive object to have moved for an
+`archive:` file; a run against REV's own stdlib judges every declaration.  A stdlib change therefore passes both runs with
 `--require-identical`, and an undeclared move fails either.  The programs
 are this tree's tests, so one using API that REV's stdlib lacks fails the
 baseline - a unit test stops the whole unit build - and the run fails naming

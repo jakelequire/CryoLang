@@ -90,7 +90,7 @@ or reads the store by identity.  Locked so far:
 | door | function | file | kind |
 |---|---|---|---|
 | `scope-value` | `Resolver::lookup_value` | `compiler/src/compiler/resolver/resolver.cryo` | bare identifier to its binding, value namespace |
-| `scope-type` | `Resolver::type_binding` | `compiler/src/compiler/resolver/resolver.cryo` | written type name, or a type path's first segment, to its binding in the writer's ribs; the name layer's `NameResolver::type_spelling_res` asks it and reads the binding's kind |
+| `scope-type` | `Resolver::type_binding` | `compiler/src/compiler/resolver/resolver.cryo` | written type name, or a type path's first segment, to its binding in the writer's ribs; the name layer's `NameResolver::type_spelling_res` asks it and reads the binding's kind, as do the name layer's other type questions (a generic parameter's shadowing, a path head's alias, an impl's target, a `new`, a struct literal's and an enum pattern's type, a value name that binds a type) |
 | `scope-type` | `Resolver::type_res_in_scope` | `compiler/src/compiler/resolver/resolver.cryo` | written type name's leaf, type namespace, walking outward from an explicit scope: a module's own scope |
 | `member-function` | `DeclarationIndex::lookup_family_entries` | `compiler/src/compiler/decl_index.cryo` | member: a function or method family, by owner and leaf; a generic type's own methods under the template itself (`FamilyOwner::Template`) |
 | `member-export` | `Resolver::exports_named` | `compiler/src/compiler/resolver/resolver.cryo` | member: a module's public declarations, by the module and leaf, read off its export list |
@@ -105,7 +105,7 @@ or reads the store by identity.  Locked so far:
 | `module-by-path` | `ModuleGraph::module_named` | `compiler/src/compiler/module_graph.cryo` | written module path to its module |
 | `module-by-path` | `ModuleGraph::module_path_over` | `compiler/src/compiler/module_graph.cryo` | an import's written path to itself as a path to list modules within, when the graph holds a module at it or under it, whether or not it names a module (`import std::`) |
 | `module-by-path` | `ModuleGraph::modules_in_view` | `compiler/src/compiler/module_graph.cryo` | a path written in a body to the modules it names, among those the writing file can see: its own, the ones it imports, the prelude, or a package root written whole |
-| `loader-path` | `ModuleLoader::resolve_import_path` | `compiler/src/compiler/module_loader.cryo` | a module path written in an `import`, an `export` or a `module` line to the file of the module it names: a vendored library, a file declaring the namespace, or a file at the path on disk, only ever in a package the writing file's package may name (`PackageRoots::may_name`): its own, the standard library, a vendored library, and the dependencies its own cryoconfig declares |
+| `loader-path` | `ModuleLoader::resolve_import_path` | `compiler/src/compiler/module_loader.cryo` | a module path written in an `import`, an `export` or a `module` line to the file of the module it names: a vendored library, a file declaring the namespace, or a file at the path on disk, only ever in a package the writing file's package may name (`PackageRoots::may_name`): its own, the standard library, a vendored library, and the dependencies its own cryoconfig declares; a `module` line's path (`PathLine::Declares`) only in the writing file's own package, looked for beside that file first |
 | `loader-path` | `ModuleLoader::binding_of` | `compiler/src/compiler/module_loader.cryo` | a body path's head to the import of the file that binds it |
 | `loader-path` | `ModuleLoader::sub_module_file` | `compiler/src/compiler/module_loader.cryo` | a path's continuation past an import binding to the file of the sub-module it names |
 | `primitive` | `ResBase::is_primitive_spelling` | `compiler/src/compiler/resolver/res.cryo` | the fixed primitive table |
@@ -122,9 +122,8 @@ or reads the store by identity.  Locked so far:
 
 What this table does not say: that the tree obeys rule three. Other
 functions in `compiler/src` still look a spelling up - duplicates of a
-door (`EnumType::get_variant` beside `variant_index`, the rib walks
-`Resolver::lookup` and `lookup_prelude` beside `lookup_value`, the four
-family readers beside `lookup_family_entries`) and lookups outside every
+door (the four family readers beside `lookup_family_entries`) and
+lookups outside every
 door. Those are conversions still to make: each becomes a door's body, a
 caller of a door, or an identity lookup.
 
@@ -133,6 +132,19 @@ caller of a door, or an identity lookup.
 Decisions Jake made in plain text on questions the rules above leave open.
 Each is stated as the behaviour it requires; whether the compiler has it
 yet is recorded with the change that builds it, not here.
+
+### 2026-12-02
+
+741. **A plain method may not name a parameter of its implementation.**
+     A method of an implementation whose parameters are lent to its
+     methods, when it takes no lent parameter itself, is its target's
+     plain method, so a parameter of the implementation its body names is
+     bound by nothing: no call of it says which
+     one it means.  It is refused where it first names one (E0322), and so
+     is any method naming a parameter the head names in neither its target
+     nor its trait's arguments and its where-clause does not derive.  A
+     call bound through a bound (`R: Convert<i64>`) that used to run such
+     a body is refused with it.  (Jake, the v1 freeze)
 
 ### 2026-11-29
 

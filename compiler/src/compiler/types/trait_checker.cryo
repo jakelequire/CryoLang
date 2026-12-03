@@ -241,6 +241,20 @@ type struct TraitChecker {
         return true;
     }
 
+    /// Whether the bound `tr` on `subject` is `type_implements_trait`'s to
+    /// judge, not an implementation's that binds the trait at its arguments:
+    /// a trait written without arguments, whose structural markers (`Copy`,
+    /// `Send`, `Sync`, the primitive traits) a type has by its shape; any
+    /// trait on an object, whose implementations the compiler makes; and a
+    /// trait a slice answers for an array (`slice_answers_at`).  Asked alike
+    /// whether the bound is written on a parameter, on a type or on a
+    /// projection.
+    judged_by_type(&this, subject: TypeRef, tr: const TraitRef*, subst: TypeSubstitution*) -> boolean {
+        const subject_t: Type* = this.arena.lookup(subject);
+        if (subject_t != null && subject_t.kind == TypeKind::Object) { return true; }
+        return tr.argument_types.length() == 0 || this.slice_answers_at(subject, tr, subst);
+    }
+
     /// The traits `answered_through_slice` accepts, those this program's
     /// module graph declares.
     traits_answered_through_slice(&this) -> [DefId] {
@@ -492,11 +506,13 @@ type struct TraitChecker {
     }
 
     /// The subject of a bound written on a type, `subst` applied; invalid
-    /// for a bound on a parameter or a projection.
+    /// for a bound on a parameter or a projection.  It is built to judge
+    /// the bound, which uses no value of it (`Wrap<i32>` for
+    /// `where Wrap<T>: Show` at `T = i32`), so it is not demanded.
     written_bound_subject(&this, bound: const TraitBound*, subst: TypeSubstitution*) -> TypeRef {
         if (!bound.subject_type.is_valid()) { return TypeRef::invalid(); }
         if (subst == null) { return bound.subject_type; }
-        return subst.apply(bound.subject_type, this.arena);
+        return subst.apply_without_demand(bound.subject_type, this.arena);
     }
 
     /// The trait of `bound`, written on a type that is neither a parameter
@@ -505,7 +521,8 @@ type struct TraitChecker {
     /// the declaring declaration's parameters: the subject and the trait's
     /// arguments, as the type layer resolved them in those parameters, are
     /// substituted, and an implementation must bind the trait at those
-    /// arguments with its own bounds holding.  `*out_subject` is the
+    /// arguments with its own bounds holding, unless the trait is one
+    /// `judged_by_type`.  `*out_subject` is the
     /// substituted subject.  Null when every trait has one, for a bound on
     /// a parameter or a projection, and when the subject or an argument
     /// still names a parameter, which the copy that binds it decides.
@@ -517,9 +534,16 @@ type struct TraitChecker {
             const tr: const TraitRef* = &bound.trait_refs[ri];
             // A bound refused where it is written is reported there.
             if (tr.path.length() == 0 || tr.refused) { continue; }
+            if (this.judged_by_type(subject, tr, subst)) {
+                if (!this.type_implements_trait(subject, tr.definition(), depth)) {
+                    *out_subject = subject;
+                    return tr;
+                }
+                continue;
+            }
             mut args: [TypeRef] = [];
             for (mut ai: i64 = 0; ai < tr.argument_types.length(); ai++) {
-                const arg: TypeRef = if (subst != null) { subst.apply(tr.argument_types[ai], this.arena) } else { tr.argument_types[ai] };
+                const arg: TypeRef = if (subst != null) { subst.apply_without_demand(tr.argument_types[ai], this.arena) } else { tr.argument_types[ai] };
                 if (!arg.is_valid() || this.arena.contains_generic_param(arg)) { return null; }
                 args.push(arg);
             }
@@ -535,17 +559,14 @@ type struct TraitChecker {
     /// the parameter's binding, does not implement.  A trait written with
     /// arguments needs an implementation that binds it at those arguments,
     /// substituted by `subst`: `From<T> for T` gives every type `From`, so
-    /// only the arguments tell `F: From<E>` from any other `From`.  A
-    /// trait written without arguments, and any trait on an object, whose
-    /// implementations the compiler makes, is `type_implements_trait`'s.
+    /// only the arguments tell `F: From<E>` from any other `From`, unless
+    /// the trait is one `judged_by_type`.
     /// Null when every trait holds, and when an argument still names a
     /// parameter, which the copy that binds it decides - unless the subject
     /// is concrete and implements the trait at no arguments at all, which
     /// no binding of the argument can change (`i32` for `F: Future<R>`).
     unmet_parameter_trait(&this, bound: const TraitBound*, subject: TypeRef, subst: TypeSubstitution*,
                           depth: i32) -> const TraitRef* {
-        const subject_t: Type* = this.arena.lookup(subject);
-        const object: boolean = subject_t != null && subject_t.kind == TypeKind::Object;
         for (mut ri: i64 = 0; ri < bound.trait_refs.length(); ri++) {
             const tr: const TraitRef* = &bound.trait_refs[ri];
             // A bound refused where it is written is reported there.
@@ -554,8 +575,7 @@ type struct TraitChecker {
                 if (!this.thread_safe_structurally(subject)) { return tr; }
                 continue;
             }
-            if (object || tr.argument_types.length() == 0
-                    || this.slice_answers_at(subject, tr, subst)) {
+            if (this.judged_by_type(subject, tr, subst)) {
                 if (!this.type_implements_trait(subject, tr.definition(), depth)) { return tr; }
                 continue;
             }

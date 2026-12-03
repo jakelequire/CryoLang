@@ -12,7 +12,19 @@ import std::sync::atomic::{ Atomic, MemoryOrder };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::fs::path::{ PathBuf };
+import std::time::clock::{ SystemTime };
+import std::collections::array::{ Array };
+import std::encoding::utf16::{ Utf16 };
+import std::ffi::libc;
+import std::ffi::libc::{ timespec };
+import std::sys::syscall;
+import std::sys::syscall::{ FILETIME, Syscall };
 import compiler::utils::directory_lock::{ DirectoryLock };
+
+/// `FILE_WRITE_ATTRIBUTES`: the access a handle needs to set a file's times.
+const FILE_WRITE_ATTRIBUTES: u32 = 256;
+/// A FILETIME counts 100-nanosecond ticks.
+const FILETIME_TICKS_PER_SECOND: u64 = 10000000;
 
 mut g_failed: i32 = 0;
 
@@ -27,6 +39,36 @@ function check(what: string, held: boolean) -> void {
 function lock_path(name: string) -> String {
     const path: PathBuf = env::temporary_directory().join(f"cryo_cache_lock_{process::id()}_{name}.lock".as_str());
     return String::from_str(path.as_path().as_str());
+}
+
+/// Set the modification time of the directory at `path` back by
+/// `seconds`, as a lock left by a process that died long ago has it.
+![target(windows)]
+function backdate(path: Str, seconds: i64) -> void {
+    const wide: Array<u16> = Utf16::encode(path);
+    const handle: u8* = syscall::CreateFileW(wide.as_pointer(), FILE_WRITE_ATTRIBUTES,
+        syscall::FILE_SHARE_READ | syscall::FILE_SHARE_WRITE | syscall::FILE_SHARE_DELETE,
+        null, syscall::OPEN_EXISTING, syscall::FILE_FLAG_BACKUP_SEMANTICS, null);
+    if ((handle as i64) == -1) { return; }
+    mut written: FILETIME = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    if (syscall::GetFileTime(handle, null, null, &written) != 0) {
+        const ticks: u64 = ((written.dwHighDateTime as u64) << 32 | (written.dwLowDateTime as u64))
+            - (seconds as u64) * FILETIME_TICKS_PER_SECOND;
+        const earlier: FILETIME = FILETIME {
+            dwLowDateTime: (ticks & 0xFFFFFFFF) as u32, dwHighDateTime: (ticks >> 32) as u32,
+        };
+        syscall::SetFileTime(handle, null, null, &earlier);
+    }
+    syscall::CloseHandle(handle);
+}
+
+![target(linux)]
+function backdate(path: Str, seconds: i64) -> void {
+    const at: i64 = SystemTime::now().unix_seconds() - seconds;
+    const times: [timespec; 2] = [timespec { tv_sec: at, tv_nsec: 0 }, timespec { tv_sec: at, tv_nsec: 0 }];
+    mut c_path: String = String::with_null(path);
+    syscall::syscall(Syscall::utimensat, libc::AT_FDCWD as i64, c_path.as_pointer() as i64,
+        (&times[0]) as i64, 0 as i64);
 }
 
 /// One thread contending for the lock at `path`: each turn it takes the
@@ -73,8 +115,8 @@ function main() -> int {
     check("a lock is left behind", dead.attempt().unwrap_or(false));
     mut fresh: DirectoryLock = DirectoryLock::new(stale_path.as_str(), Str::new("to test it"), 600);
     check("a lock younger than its expiry is not cleared", !fresh.attempt().unwrap_or(true));
-    thread::sleep(Duration::from_milliseconds(1500));
-    mut late: DirectoryLock = DirectoryLock::new(stale_path.as_str(), Str::new("to test it"), 0);
+    backdate(stale_path.as_str(), 3600);
+    mut late: DirectoryLock = DirectoryLock::new(stale_path.as_str(), Str::new("to test it"), 600);
     late.pause();
     check("a lock older than its expiry is cleared and taken", late.attempt().unwrap_or(false));
     late.release();

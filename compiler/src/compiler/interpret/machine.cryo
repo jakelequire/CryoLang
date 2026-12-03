@@ -134,6 +134,12 @@ implement struct Interpreter {
             const bytes: i64 = this.count_argument(values, 0, span)?;
             return Result::Ok(Operand::Value(Scalar::Pointer(Address::at(this.memory.allocate_heap(bytes), 0))));
         }
+        // C11 `aligned_alloc(alignment, size)`: a heap block, which every
+        // alignment suits, released by `free`.
+        if (symbol == Str::new("aligned_alloc")) {
+            const bytes: i64 = this.count_argument(values, 1, span)?;
+            return Result::Ok(Operand::Value(Scalar::Pointer(Address::at(this.memory.allocate_heap(bytes), 0))));
+        }
         if (symbol == Str::new("free")) {
             this.free(this.address_argument(values, 0, span)?, span)?;
             return Result::Ok(Operand::Nothing);
@@ -177,6 +183,33 @@ implement struct Interpreter {
             return this.integer_result(byte as u64, result, span);
         }
         if (symbol == Str::new("fflush")) { return this.integer_result(0, result, span); }
+        // The standard error stream: `fdopen` of its descriptor answers the
+        // stream's address, and `fwrite` and `fputc` through it write to
+        // the run's standard error.
+        if (symbol == Str::new("fdopen")) {
+            if (this.count_argument(values, 0, span)? != Interpreter::STANDARD_ERROR_DESCRIPTOR) {
+                return Result::Err(Interpreter::not_covered("`fdopen` of a descriptor other than standard error", span));
+            }
+            if (this.error_stream.is_null()) {
+                const allocation: i64 = this.memory.allocate(Element::byte(), 1, AllocationKind::Stack);
+                this.memory.seal(allocation);
+                this.error_stream = Address::at(allocation, 0);
+            }
+            return Result::Ok(Operand::Value(Scalar::Pointer(this.error_stream)));
+        }
+        if (symbol == Str::new("fwrite")) {
+            this.standard_error_argument(values, 3, span)?;
+            const count: i64 = this.count_argument(values, 2, span)?;
+            const text: String = this.byte_run(this.address_argument(values, 0, span)?, this.count_argument(values, 1, span)? * count, span)?;
+            this.errors.append(text.as_str());
+            return this.integer_result(count as u64, result, span);
+        }
+        if (symbol == Str::new("fputc")) {
+            this.standard_error_argument(values, 1, span)?;
+            const byte: i64 = this.count_argument(values, 0, span)?;
+            this.errors.push_byte(byte as u8);
+            return this.integer_result(byte as u64, result, span);
+        }
         // The operating system's random sources: `SystemFunction036`
         // (`RtlGenRandom`) fills its buffer and answers true, `getrandom`
         // fills it and answers the count.
@@ -221,6 +254,16 @@ implement struct Interpreter {
             Scalar::Pointer(address) => { Result::Ok(address) }
             _ => { Result::Err(Interpreter::violation("a foreign call given no address where one is taken", span)) }
         };
+    }
+
+    /// The stream argument at `index`, which must be the standard error
+    /// stream `fdopen` answered.
+    standard_error_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<(), Stop> {
+        const stream: Address = this.address_argument(values, index, span)?;
+        if (this.error_stream.is_null() || stream.allocation != this.error_stream.allocation) {
+            return Result::Err(Interpreter::not_covered("a stream write other than to standard error", span));
+        }
+        return Result::Ok(());
     }
 
     count_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<i64, Stop> {
@@ -378,6 +421,9 @@ implement struct Interpreter {
     /// The step the random sources' stream advances by per byte: an odd
     /// constant, so the stream visits every state before repeating.
     const RANDOM_STEP: u64 = 0x9E3779B97F4A7C15;
+
+    /// The descriptor of standard error, which `fdopen` opens a stream over.
+    const STANDARD_ERROR_DESCRIPTOR: i64 = 2;
 
     // ---- Text ----
 

@@ -250,7 +250,11 @@ public type struct Smoke {
         const main: PathBuf = root.as_path().join(Str::new("src/main.cryo"));
         const main_uri: String = Locations::uri_for(main.as_path().as_str());
         const origin: Position = Position { line: 0, character: 0 };
+        // A host writing through a UTF-8 text stream (a .NET
+        // `Process.StandardInput`) opens the input with a byte-order mark.
+        server.write(Str::new("\u{FEFF}"));
         const early: Option<Value> = server.request(Str::new("textDocument/hover"), Smoke::at_position(main_uri.as_str(), &origin).as_str(), 30);
+        tally.check(early.is_some(), Str::new("protocol: input opened by a byte-order mark is read"), Smoke::server_state(&server).as_str());
         tally.check(Smoke::error_code(&early) == -32002, Str::new("protocol: a request before initialize is refused as not initialized"),
                     f"got {Smoke::shown(&early).as_str()}".as_str());
         const _: Value = Smoke::initialize(&server, root.as_path().as_str(), tally, Str::new("protocol errors"));
@@ -1041,19 +1045,27 @@ public type struct Smoke {
     }
 
     /// Write the vendor registry under `home` holding the fixture's
-    /// vendored libraries, each with its bindings file cached for the host.
-    private static register_vendor(home: Path, fixture: &Fixture) -> Result<(), String> {
+    /// vendored libraries, each with a copy of its bindings file cached for
+    /// the host where `cryo vendor` caches it.
+    private static register_vendor(home: Path, fixture: mut &Fixture) -> Result<(), String> {
         mut libraries: Array<String> = Array::<String>::new();
+        const vendor: PathBuf = home.join(Str::new("cache/vendor"));
         const names: Array<String> = Judges::sorted(Reading::keys(&fixture.specification, Str::new("vendor")));
         for (name in names.iterate_references()) {
             const bindings: Str = Reading::text(Reading::at(&fixture.specification, Str::new("vendor")).unwrap(), name.as_str());
-            const file: PathBuf = Path::from(fixture.root.as_str()).join(bindings);
-            libraries.push(f"{{\"key\":{Frames::quoted(name.as_str().to_ascii_lowercase().as_str()).as_str()},\"name\":{Frames::quoted(name.as_str()).as_str()},\"source_path\":{Frames::quoted(fixture.root.as_str()).as_str()},\"binding_source\":\"manual\",\"headers\":[],\"include_dirs\":[],\"defines\":[],\"language\":\"\",\"std\":\"\",\"link\":{{}},\"cache\":[{{\"triple\":\"host\",\"file\":{Frames::quoted(file.as_path().as_str()).as_str()},\"key\":\"\"}}]}}");
-        }
-        const vendor: PathBuf = home.join(Str::new("cache/vendor"));
-        match (Directory::create_all(vendor.as_path())) {
-            Result::Ok(_)      => { }
-            Result::Err(error) => { return Result::Err(f"cannot create {vendor.as_path().as_str()}: {error.describe()}"); }
+            const key: String = name.as_str().to_ascii_lowercase();
+            const cached: PathBuf = vendor.as_path().join(key.as_str()).as_path().join(Str::new("host"));
+            match (Directory::create_all(cached.as_path())) {
+                Result::Ok(_)      => { }
+                Result::Err(error) => { return Result::Err(f"cannot create {cached.as_path().as_str()}: {error.describe()}"); }
+            }
+            const file: PathBuf = cached.as_path().join(f"{name.as_str()}.cryo".as_str());
+            match (File::copy(Path::from(fixture.root.as_str()).join(bindings).as_path(), file.as_path())) {
+                Result::Ok(_)      => { }
+                Result::Err(error) => { return Result::Err(f"cannot copy {bindings}: {error.describe()}"); }
+            }
+            fixture.register(bindings, file.as_path());
+            libraries.push(f"{{\"key\":{Frames::quoted(key.as_str()).as_str()},\"name\":{Frames::quoted(name.as_str()).as_str()},\"source_path\":{Frames::quoted(fixture.root.as_str()).as_str()},\"binding_source\":\"manual\",\"headers\":[],\"include_dirs\":[],\"defines\":[],\"language\":\"\",\"std\":\"\",\"link\":{{}},\"cache\":[{{\"triple\":\"host\",\"file\":{Frames::quoted(file.as_path().as_str()).as_str()},\"key\":\"\"}}]}}");
         }
         const registry: String = f"{{\"schema_version\":1,\"libraries\":[{Text::joined(&libraries, Str::new(",")).as_str()}]}}";
         return match (File::write_text(vendor.as_path().join(Str::new("registry.json")).as_path(), registry.as_str())) {

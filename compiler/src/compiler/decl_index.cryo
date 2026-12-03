@@ -241,14 +241,17 @@ type struct MethodSymbolInputs {
     is_variadic:  boolean;
     spec_args:    [TypeRef];
 
-    /// The interned linker symbol.  A generic method's type arguments are
-    /// folded in (`$MG...`): two instances whose signatures do not mention
-    /// the method's parameters would otherwise share a symbol.
+    /// The interned linker symbol.  A generic method's instance names its
+    /// member segment with its type arguments, the specialization
+    /// identifier (`-104pick$Li$G`): two instances whose signatures do not
+    /// mention the method's parameters would otherwise share a symbol.
     mangle(&this, intern: mut InternTable*, arena: TypeArena*) -> SymbolStr {
-        const base: MangledName = MangledName::for_method_or_trait_impl(
+        const member: SymbolStr = if (this.spec_args.length() == 0) { this.method } else {
+            MangledName::specialized_identifier(intern, arena, QualifiedName::from_symbol(this.method), &this.spec_args)
+        };
+        return intern.intern(MangledName::for_method_or_trait_impl(
             intern, arena, QualifiedName::from_symbol(this.owner), this.origin_trait, &this.trait_args,
-            this.method, this.receiver, &this.params, this.return_type, this.is_variadic);
-        return intern.intern(base.with_method_spec_args(intern, arena, &this.spec_args).as_string());
+            member, this.receiver, &this.params, this.return_type, this.is_variadic).as_string());
     }
 }
 
@@ -714,7 +717,7 @@ public:
     /// closure-argument specialization - under no family.  Nothing looks a
     /// copy up by owner and leaf: a call reaches it by the pin its minter
     /// wrote (the entry, or the instance it is recorded under).  Its linker
-    /// symbol is mangled from `home`'s path - the module of what it copies -
+    /// symbol is mangled from `home`'s path - the owner of what it copies -
     /// and the name it was minted with, as a declaration's is from its
     /// family's.
     register_copy_signature(mut &this, home: FamilyOwner, minted: SymbolStr,
@@ -1637,18 +1640,23 @@ public:
             this.register_signature(owner, leaf, func_type_ref, return_type, sym, DefId::invalid(), span, decl));
     }
 
-    /// The Cryo mangling of a free function named `leaf` under `owner`,
-    /// with signature `func_type_ref`: the qualified name it encodes is the
-    /// owner's path and the leaf, as a definition's own path is composed.
+    /// The Cryo mangling of a function named `leaf` under `owner`, with
+    /// signature `func_type_ref`: the owner's path and the leaf, as a
+    /// definition's own path is composed - a module's member after `.`, a
+    /// type's after `-` (a static method's form).
     mangle_function_symbol(&this, owner: FamilyOwner, leaf: SymbolStr, return_type: TypeRef,
                            func_type_ref: TypeRef, intern: mut InternTable*, arena: TypeArena*) -> SymbolStr {
         const owner_path: DeclName = this.family_owner_path(owner);
-        const name: SymbolStr = if (owner_path.is_valid()) {
-            intern.intern(intern.shown(owner_path) + "::" + intern.resolve(leaf))
-        } else {
-            leaf
+        const member_of_type: boolean = match (owner) {
+            FamilyOwner::Def(d) => {
+                d.is_valid() && match (this.defs.kind_of(d)) {
+                    DefKind::Type | DefKind::Primitive | DefKind::Instance | DefKind::Implementation => { true }
+                    _ => { false }
+                }
+            }
+            FamilyOwner::Type(_)     => { true }
+            FamilyOwner::Template(_) => { true }
         };
-        const qname: QualifiedName = QualifiedName::from_symbol(name);
         // Borrow the FunctionType's param list rather than aliasing it into an
         // owning local: a `mut params: [TypeRef] = ...; params = fn_ty.param_types`
         // local would free the FunctionType's buffer when it drops (the
@@ -1663,8 +1671,17 @@ public:
             params = &fn_ty.param_types;
             is_variadic = fn_ty.is_variadic;
         }
+        if (member_of_type) {
+            return intern.intern(MangledName::for_method(intern, arena, QualifiedName::from_symbol(owner_path.spelling()),
+                leaf, ReceiverKind::None, params, return_type, is_variadic).as_string());
+        }
+        const name: SymbolStr = if (owner_path.is_valid()) {
+            intern.intern(intern.shown(owner_path) + "::" + intern.resolve(leaf))
+        } else {
+            leaf
+        };
         const mangled: MangledName = MangledName::for_free_function(
-            intern, arena, qname, params, return_type, is_variadic);
+            intern, arena, QualifiedName::from_symbol(name), params, return_type, is_variadic);
         return intern.intern(mangled.as_string());
     }
 
@@ -1689,7 +1706,7 @@ public:
     /// Iterator, Array, Slice, ...) are auto-in-scope in every module via the
     /// injected `import std::prelude`.
     ///
-    /// The list is DERIVED from `stdlib/prelude.cryo`'s `module`
+    /// The list is DERIVED from `std::prelude`'s `module`
     /// declarations by the caller (`instance.cryo`), which reads them off the
     /// module graph.  It arrives as a parameter because `module_graph.cryo`
     /// already imports this module, so reaching a `ModuleGraph*` back the
