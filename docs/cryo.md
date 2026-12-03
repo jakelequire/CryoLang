@@ -821,6 +821,45 @@ that).
 > **Note:** a leading `[` in a type starts an array type, `[T]` or `[T; N]`,
 > so `[T, U]` is refused (E0104). Write `(T, U)`.
 
+#### Tuple patterns
+
+A `const`/`mut` declaration may take a tuple apart with a **tuple pattern**,
+which names each element in order. Patterns nest, an element may be `_`, and the
+type may be written after the pattern or left to the initializer, as a local's
+may:
+
+```cryo
+const (code, name) = (42, "answer");          // code: i32, name: string
+mut (count, (low, _)): (i64, (i32, i32)) = (3, (1, 9));
+const (only,) = (7,);                          // one element: trailing comma
+```
+
+The value is moved apart: each name owns its element as a local of its own, an
+element a name gives away is not released again, and every other element is
+released when its name goes out of scope. A `_` element is moved out too, into a
+binding no name reaches, and released at the end of the scope with the others.
+In a `mut` declaration every name is writable; in a `const` one, an element
+written `mut name` is.
+
+A pattern is checked against the value's type. A value that is not a tuple is
+refused (`E0361`, "cannot take apart `i32` with a tuple pattern: it is not a
+tuple"), and so is a pattern with fewer or more elements than the tuple
+(`E0362`, "a tuple pattern of 2 elements cannot take apart `(i32, i32, i32)`,
+which has 3"); for too few, the fix that discards the rest is suggested:
+
+```
+error[E0362]: a tuple pattern of 2 elements cannot take apart `(i32, i32, i32)`, which has 3
+ suggestion [machine-applicable]: discard the remaining element with `_`
+   |
+ 7 |     const (a, b, _) = triple;
+   |               +++
+```
+
+An element is a name, `mut` and a name, `_`, or a tuple pattern; anything else
+is refused where it is written (`E0113`), as are `()` and one element without a
+trailing comma, `(a)`. A name bound twice in one pattern is `E0205`. The same
+patterns are a `for` loop's binding ([section 6.3](#63-for-loops)).
+
 ### 2.7 The Unit Type
 
 The unit type `()` represents "a value that carries no information." It is distinct from `void`:
@@ -1672,6 +1711,20 @@ for (name in names.iterate_references()) { fmt::println(f"{*name}"); }  // borro
 for (name in names) { fmt::println(f"{name}"); }  // consumes: `names` is moved
 ```
 
+The binding may be a tuple pattern instead of a name, taking each item apart as a tuple destructuring declaration does ([section 2.6](#tuple-patterns)): patterns nest, an element may be `_`, and the item must be a tuple of as many elements as the pattern writes (`E0361`, `E0362`). The loop's arm binds the item to a hidden local, and the body's block begins `mut <pattern> = item;`, so each name owns its element for one iteration: an element the body gives away is not released again, and every other element, a `_` one included, is released at the end of the iteration, after `continue` and `break` too. As with a name, every name the pattern binds is writable.
+
+```cryo
+mut pairs: Array<(i32, String)> = Array::new();
+pairs.push((1, String::from("one")));
+for ((number, word) in pairs) {          // each item is moved apart
+    fmt::println(f"{number}: {word}");
+}
+
+mut rows: Array<(i64, (f64, f64))> = Array::new();
+mut total: f64 = 0.0;
+for ((id, (x, _)) in rows) { total = total + x; }   // nested; the second coordinate is discarded
+```
+
 Range literals are ordinary expressions and may appear anywhere, not only in a `for` header: `const r: Range<i32> = 2..7;`. `..` binds looser than the arithmetic operators, so `a..b + 1` parses as `a..(b + 1)`.
 
 ### 6.4 Loop
@@ -2127,7 +2180,7 @@ A method is reached only by calling it.  `r.area` with no call, where `area` is 
 
 #### Struct-destructuring bindings
 
-A `const`/`mut` binding may use a **destructuring pattern** - `{ field, field, ... }` with a type annotation naming the struct - to move a struct's fields out into individually named locals. Each field is moved into a like-named local (field order need not match the declaration). This is the idiomatic companion to a consuming (`this`) receiver: binding the fields marks the receiver as *fully consumed*, so its automatic drop is suppressed and the fields can be handed off without a double free. Any bound field you don't move onward is dropped normally at the end of scope.
+A `const`/`mut` binding may use a **destructuring pattern** - `{ field, field, ... }` with a type annotation naming the struct - to move a struct's fields out into individually named locals. Each field is moved into a like-named local (field order need not match the declaration). This is the idiomatic companion to a consuming (`this`) receiver: binding the fields marks the receiver as *fully consumed*, so its automatic drop is suppressed and the fields can be handed off without a double free. Any bound field you don't move onward is dropped normally at the end of scope. A tuple is taken apart the same way with a tuple pattern, `const (a, b) = pair;` ([section 2.6](#tuple-patterns)).
 
 ```cryo
 type struct Box<T, A = GlobalAllocator> {

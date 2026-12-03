@@ -108,10 +108,17 @@ DirectiveArg       ::= StringLit | Ident | NumLit | BoolLit
 
 VarDecl            ::= ("const" | "mut") BindingName ":" Type ("=" Expr)? ";"
                      | ("const" | "mut") StructDestructure ":" Type "=" Expr ";"
+                     | ("const" | "mut") TuplePattern (":" Type)? "=" Expr ";"
 (*  Struct-destructuring binding: moves each named field of a struct value
     into a like-named local.  Idiomatic with a by-value `this` receiver to
     move fields out of a consumed value (see cryo.md S8.3).                *)
 StructDestructure  ::= "{" Ident ("," Ident)* "}"
+(*  Tuple pattern: moves each element of a tuple value into a local of its
+    own; `_` moves an element into a binding no name reaches.  One element
+    is written with a trailing comma, `(a,)` (see cryo.md S2.6).           *)
+TuplePattern       ::= "(" TupleElement "," ")"
+                     | "(" TupleElement ("," TupleElement)+ ","? ")"
+TupleElement       ::= "mut"? BindingName | "_" | TuplePattern
 
 FunctionDecl       ::= Visibility? "async"? "function" BindingName Generics?
                        "(" ParamList? ")" ("->" Type)?
@@ -465,6 +472,7 @@ While              ::= "while" Cond Block
 DoWhile            ::= "do" Block "while" Cond ";"
 For                ::= "for" "("? ForInit Expr ";" Expr ")"? Block   (* C-style *)
                      | "for" "("? Ident "in" Expr ")"? Block         (* for-in over an iterable *)
+                     | "for" "("? TuplePattern "in" Expr ")"? Block  (* for-in taking each item apart *)
                        (* the `(` and `)` are optional but must be balanced *)
 ForInit            ::= VarDecl | Ident ":" Type ("=" Expr)? ";"
 

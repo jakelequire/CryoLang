@@ -1257,30 +1257,18 @@ type struct IRGeneratorVisitor {
         return out;
     }
 
-    /// Lower a struct destructure declaration into N field reads + N allocas.
-    /// Picks `extractvalue` (for SSA struct values) vs `struct_gep + load`
-    /// (for stored structs) per source, same dispatch as codegen_member_access.
+    /// Lower a destructure declaration into N part reads + N allocas.  Each
+    /// binding's part is reached by its element path, one struct field or
+    /// tuple element per level.  Picks `extractvalue` (for SSA aggregate
+    /// values) vs `struct_gep + load` (for stored ones) per source, same
+    /// dispatch as codegen_member_access.
     visit_destructure(mut &this, node: DestructureDecl*) -> Emitted {
         mut out: Emitted = Emitted::none();
         if (node.initializer == null) { return out; }
         if (!node.resolved_type.is_valid()) { return out; }
-
-        // Pull the struct fields off the resolved type so we can map binding
-        // names -> field indices.
         const ty: Type* = this.cg.arena_type(node.resolved_type);
-        if (ty == null) { return out; }
-
-        const empty_fields: [FieldInfo] = [];
-        mut fields_arr: &[FieldInfo] = &empty_fields;
-        if (ty.kind == TypeKind::Struct) {
-            const st: StructType* = ty.as_struct();
-            fields_arr = &st.fields;
-        } else {
-            return out;  // sema already errored on non-struct destructure
-        }
-
-        const struct_lty: LType = this.cg.type_mapper.map_type(node.resolved_type);
-        if (!struct_lty.is_valid()) { return out; }
+        // Sema already refused a pattern that does not fit its value.
+        if (ty == null || (ty.kind != TypeKind::Struct && ty.kind != TypeKind::Tuple)) { return out; }
 
         // Codegen the initializer once.  What it emits mirrors the
         // conventions used by member-access: an alloca pointer (a place) or
@@ -1298,30 +1286,46 @@ type struct IRGeneratorVisitor {
         for (mut i: i64 = 0; i < node.bindings.length(); i++) {
             const b: DestructureBinding = node.bindings[i];
             if (!b.resolved_type.is_valid()) { continue; }
-
-            const field_idx: i64 = b.field_index;
-            if (field_idx < 0 || field_idx >= fields_arr.length()) { continue; }
-            // `fields_arr` is the type's field list; the body it is read out
-            // of carries alignment padding between fields.
-            const slot: i64 = this.cg.type_mapper.field_element_index(ty, field_idx);
-            if (slot < 0) { continue; }
-
-            mut field_val: LValue = LValue::null();
-            if (src_is_struct_value) {
-                field_val = this.cg.builder.build_extract_value(
-                    src_val, slot as u32, "destruct.field");
-            } else {
-                const field_ptr: LValue = this.cg.builder.build_struct_gep(
-                    struct_lty, src_val, slot as u32, "destruct.fieldptr");
-                const field_lty: LType = this.cg.type_mapper.map_type(b.resolved_type);
-                if (!field_lty.is_valid()) { continue; }
-                field_val = this.cg.builder.build_load(field_lty, field_ptr, "destruct.fieldval");
-            }
-
+            const path: [i64] = node.element_path(i);
+            const field_val: LValue = this.destructured_part(src_val, src_is_struct_value,
+                node.resolved_type, &path, b.resolved_type);
+            if (!field_val.is_valid()) { continue; }
             this.cg.expr_ops.codegen_local_var(b.local_name, b.sym_id, b.resolved_type,
                               field_val, b.resolved_type, true, b.span, false);
         }
         return out;
+    }
+
+    /// The part of `value` (of type `value_type`) at `path`, one field or
+    /// element position per level, which sema typed `part_type`: read out
+    /// of an SSA aggregate by `extractvalue`, or out of a stored one by
+    /// `struct_gep` down the path and one load.  Null when a level's type has
+    /// no such part.
+    destructured_part(mut &this, value: LValue, is_ssa: boolean, value_type: TypeRef,
+                      path: &[i64], part_type: TypeRef) -> LValue {
+        mut part: LValue = value;
+        mut aggregate_type: TypeRef = value_type;
+        for (mut level: i64 = 0; level < path.length(); level++) {
+            const ty: Type* = this.cg.arena_type(aggregate_type);
+            if (ty == null) { return LValue::null(); }
+            const element_type: TypeRef = this.cg.get_arena().part_type(ty, path[level]);
+            // The type's field list and the LLVM body differ by the
+            // alignment padding between fields.
+            const slot: i64 = this.cg.type_mapper.field_element_index(ty, path[level]);
+            if (slot < 0 || !element_type.is_valid()) { return LValue::null(); }
+            if (is_ssa) {
+                part = this.cg.builder.build_extract_value(part, slot as u32, "destruct.field");
+            } else {
+                const aggregate_lty: LType = this.cg.type_mapper.map_type(aggregate_type);
+                if (!aggregate_lty.is_valid()) { return LValue::null(); }
+                part = this.cg.builder.build_struct_gep(aggregate_lty, part, slot as u32, "destruct.fieldptr");
+            }
+            aggregate_type = element_type;
+        }
+        if (is_ssa) { return part; }
+        const part_lty: LType = this.cg.type_mapper.map_type(part_type);
+        if (!part_lty.is_valid()) { return LValue::null(); }
+        return this.cg.builder.build_load(part_lty, part, "destruct.fieldval");
     }
 
 

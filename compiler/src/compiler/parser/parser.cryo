@@ -30,7 +30,7 @@ import std::ffi::libc;
 import std::fmt;
 import compiler::ast::declaration::{
     AssocTypeDeclNode, DeclarationNode, DeclKind, DestructureBinding,
-    DestructureDecl, EnumDecl, EnumVariant, ExternBlock, FieldDecl,
+    DestructureDecl, DestructureTuple, EnumDecl, EnumVariant, ExternBlock, FieldDecl,
     FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl,
     IntrinsicDecl, KindKeyword, MethodDecl, ModuleDecl, ReceiverForm,
     StructDecl,
@@ -493,11 +493,11 @@ implement struct Parser {
         }
 
         // Variable declaration: const or mut.  If the next-after token is `{`
-        // it's a struct destructure binding (`const { f }: T = expr;`); these
-        // are body-only (no global destructures), so the global path stays on
-        // the VarDecl form.
+        // or `(` it's a destructure binding (`const { f }: T = expr;`,
+        // `const (a, b) = expr;`); these are body-only (no global
+        // destructures), so the global path stays on the VarDecl form.
         if (tok.kind == TokenType::KwConst || tok.kind == TokenType::KwMut) {
-            if (this.peek_at(1).kind == TokenType::LBrace && this.scope_depth > 0) {
+            if (Parser::opens_destructure_pattern(this.peek_at(1).kind) && this.scope_depth > 0) {
                 return Parser::declared(this.parse_destructure_decl(), directives, modifier);
             }
             const vd: mut DeclarationNode* = this.parse_variable_declaration();
@@ -683,8 +683,16 @@ implement struct Parser {
         return node_decl;
     }
 
-    /// Parse a struct destructure declaration: `const { f1, f2: alias, mut f3 }: T = expr;`.
-    /// Caller has confirmed the next-after-const/mut token is `{`.
+    /// Whether a token of `kind` after `const` or `mut` opens a destructure
+    /// pattern rather than a local's name.
+    static opens_destructure_pattern(kind: TokenType) -> boolean {
+        return kind == TokenType::LBrace || kind == TokenType::LParen;
+    }
+
+    /// Parse a destructure declaration: a struct pattern,
+    /// `const { f1, f2: alias, mut f3 }: T = expr;`, or a tuple pattern,
+    /// `const (a, (b, _)) = expr;`.  Caller has confirmed the
+    /// next-after-const/mut token is `{` or `(`.
     parse_destructure_decl(mut &this) -> mut DeclarationNode* {
         const start: Token = this.current();
         const is_mutable: boolean = this.current().kind == TokenType::KwMut;
@@ -692,6 +700,23 @@ implement struct Parser {
 
         const node: mut DestructureDecl* = DestructureDecl::new();
         node.is_mutable = is_mutable;
+
+        // A tuple pattern's type may be left to the initializer, as a
+        // local's may.
+        if (this.check(TokenType::LParen)) {
+            this.parse_tuple_destructure_pattern(node, -1, -1);
+            if (this.match_tok(TokenType::Colon)) {
+                node.type_annotation = this.parse_type_annotation();
+            }
+            if (this.match_tok(TokenType::Equal)) {
+                node.initializer = this.parse_expression();
+            } else {
+                this.report_error(ErrorCode::E0104_EXPECTED_TYPE,
+                    "destructure binding requires an initializer (`= expr`)");
+            }
+            this.consume(TokenType::Semicolon, "`;`");
+            return DeclarationNode::of(DeclKind::Destructure(node), this.span_from(start));
+        }
 
         this.consume(TokenType::LBrace, "`{`");
 
@@ -775,6 +800,80 @@ implement struct Parser {
 
         this.consume(TokenType::Semicolon, "`;`");
         return DeclarationNode::of(DeclKind::Destructure(node), this.span_from(start));
+    }
+
+    /// Parse a tuple pattern of a destructure into `node`: `(a, mut b, _,
+    /// (c, d))`.  Each element is a name, `mut` and a name, `_`, or a tuple
+    /// pattern of its own, which is element `position` of the tuple pattern
+    /// `parent` (-1 and -1 for the outermost).  Every name is writable when
+    /// the declaration is `mut`.  A pattern of one element is written with a
+    /// trailing comma, as a one-element tuple type is: `(a)` is no tuple.
+    parse_tuple_destructure_pattern(mut &this, node: mut DestructureDecl*, parent: i64, position: i64) -> void {
+        const start: Token = this.consume(TokenType::LParen, "`(`");
+        const index: i64 = node.tuples.length();
+        node.tuples.push(DestructureTuple {
+            parent: parent, position: position, arity: 0, span: this.span_from_token(start),
+        });
+        mut arity: i64 = 0;
+        mut trailing_comma: boolean = false;
+        mut refused: boolean = false;
+        while (!this.check(TokenType::RParen) && !this.is_at_end()) {
+            const element_start: Token = this.current();
+            if (this.check(TokenType::LParen)) {
+                this.parse_tuple_destructure_pattern(node, index, arity);
+            } else {
+                const element_mut: boolean = this.match_tok(TokenType::KwMut);
+                const name_tok: Token = this.current();
+                const discards: boolean = name_tok.kind == TokenType::Identifier && name_tok.lexeme == "_";
+                if (name_tok.kind != TokenType::Identifier && !name_tok.kind.is_keyword()) {
+                    this.error_count += 1;
+                    mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN,
+                        fmt::format("expected a name, `_` or a tuple pattern, found `%s`", name_tok.lexeme));
+                    diag = diag.at_with_label(this.span_from_token(name_tok), "not a binding");
+                    diag = diag.help("a tuple pattern binds each element whatever its value; to test an element, bind it to a name and compare it in the body");
+                    this.ctx.emit_diagnostic(diag);
+                    // The rest of this pattern is skipped, so the tokens
+                    // after it read as they would after a whole one.
+                    mut depth: int = 0;
+                    while (!this.is_at_end() && !(depth == 0 && this.check(TokenType::RParen))) {
+                        if (this.check(TokenType::LParen)) { depth += 1; }
+                        if (this.check(TokenType::RParen)) { depth -= 1; }
+                        this.advance();
+                    }
+                    refused = true;
+                    break;
+                }
+                if (!discards) { this.refuse_value_name(name_tok, "a variable name"); }
+                this.advance();
+                node.bindings.push(DestructureBinding::element(this.intern_lexeme(name_tok),
+                    element_mut || node.is_mutable, discards, index, arity,
+                    this.span_from(element_start)));
+            }
+            arity += 1;
+            trailing_comma = this.match_tok(TokenType::Comma);
+            if (!trailing_comma) { break; }
+        }
+        this.consume(TokenType::RParen, "`)`");
+        const span: SourceSpan = this.span_from(start);
+        node.tuples[index].arity = arity;
+        node.tuples[index].span = span;
+        // A pattern refused at an element is not counted again.
+        if (refused) { return; }
+        if (arity == 0) {
+            this.error_count += 1;
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN,
+                "a tuple pattern needs at least one element");
+            diag = diag.at_with_label(span, "an empty tuple pattern");
+            diag = diag.help("write a name to bind the whole value, or `_` to discard it");
+            this.ctx.emit_diagnostic(diag);
+        } else if (arity == 1 && !trailing_comma) {
+            this.error_count += 1;
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN,
+                "a tuple pattern of one element is written with a trailing comma");
+            diag = diag.at_with_label(span, "parentheses around one element");
+            diag = diag.help("write `(x,)` to take apart a one-element tuple, or the name alone to bind the whole value");
+            this.ctx.emit_diagnostic(diag);
+        }
     }
 
     /// Parse a function declaration: `function name<T>(params) -> RetType { body }`.
@@ -3441,10 +3540,11 @@ implement struct Parser {
         }
 
         // Variable declarations (as statements).  Peek past `const`/`mut`:
-        // if the next token is `{`, this is a struct destructure binding
-        // (`const { f }: T = expr;`); otherwise the standard var decl path.
+        // if the next token is `{` or `(`, this is a destructure binding
+        // (`const { f }: T = expr;`, `const (a, b) = expr;`); otherwise the
+        // standard var decl path.
         if (tok.kind == TokenType::KwConst || tok.kind == TokenType::KwMut) {
-            if (this.peek_at(1).kind == TokenType::LBrace) {
+            if (Parser::opens_destructure_pattern(this.peek_at(1).kind)) {
                 const dd: DeclarationNode* = this.parse_destructure_decl();
                 if (dd != null) {
                     return Stmt::decl_stmt(dd, dd.span);
@@ -3577,7 +3677,10 @@ implement struct Parser {
         // omitted, the trailing header expression (collection / update) is parsed
         // with bare struct literals suppressed so the following `{` reads as the
         // loop body.
-        const has_paren: boolean = this.match_tok(TokenType::LParen);
+        // A tuple pattern opens with `(` too, so a header written without
+        // parentheses around a pattern (`for (a, b) in it`) is told from the
+        // header's own `(` by the `in` after the group.
+        const has_paren: boolean = !this.paren_group_then_in() && this.match_tok(TokenType::LParen);
 
         // For-in syntax: `for (x in iter) body` desugars at parse time into
         //
@@ -3598,9 +3701,21 @@ implement struct Parser {
         // from the initializer once the latter is resolved.  Drop of the
         // iterator is handled by the existing scope-exit drop synthesis
         // on the outer block.
-        if (this.check(TokenType::Identifier) && this.peek_at(1).kind == TokenType::KwIn) {
-            const iter_tok: Token = this.advance();             // bound name (`x`)
-            this.advance();                                     // consume 'in'
+        //
+        // The binding may instead be a tuple pattern, `for ((i, x) in it)`,
+        // taken apart as a destructure declaration takes it apart.
+        const binds_pattern: boolean = this.paren_group_then_in();
+        if (binds_pattern || (this.check(TokenType::Identifier) && this.peek_at(1).kind == TokenType::KwIn)) {
+            const iter_tok: Token = this.current();             // bound name (`x`), or the pattern's `(`
+            mut pattern: mut DestructureDecl* = null;
+            if (binds_pattern) {
+                pattern = DestructureDecl::new();
+                pattern.is_mutable = true;
+                this.parse_tuple_destructure_pattern(pattern, -1, -1);
+            } else {
+                this.advance();
+            }
+            this.consume(TokenType::KwIn, "`in`");
             mut collection: mut ExpressionNode* = null;
             if (has_paren) { collection = this.parse_expression(); }
             else           { collection = this.parse_expr_no_struct_lit(); }
@@ -3613,7 +3728,7 @@ implement struct Parser {
             if (has_paren) { this.consume(TokenType::RParen, "`)`"); }
             const body: Stmt* = this.parse_statement_or_block();
             const full_span: SourceSpan = this.span_from(start);
-            return this.build_for_in_desugar(iter_tok, collection, body, full_span);
+            return this.build_for_in_desugar(iter_tok, pattern, collection, body, full_span);
         }
 
         // C-style for: for (init; cond; update) body
@@ -3677,15 +3792,27 @@ implement struct Parser {
     /// vars) supplies its type.  The user's loop variable is bound by the
     /// `Some(x)` arm pattern, which already means `break` / `continue` /
     /// `return` inside the body behave like an ordinary `loop`.
-    build_for_in_desugar(&this, iter_tok: Token, collection: mut ExpressionNode*,
-                         body: Stmt*, full_span: SourceSpan) -> Stmt* {
-        const iter_span: SourceSpan = this.span_from_token(iter_tok);
-        const user_name: SymbolStr  = this.intern_lexeme(iter_tok);
-
+    ///
+    /// A tuple `pattern` binds the item instead, as a destructure declaration
+    /// would bind it: the arm binds `__cryo_for_item_N`, and its body is
+    ///
+    ///     { mut <pattern> = __cryo_for_item_N; body }
+    ///
+    /// so each name owns its part of the item, and is released at the end of
+    /// the iteration unless the body gives it away.
+    build_for_in_desugar(&this, iter_tok: Token, pattern: mut DestructureDecl*,
+                         collection: mut ExpressionNode*, body: Stmt*, full_span: SourceSpan) -> Stmt* {
         // Fresh synthetic name `__cryo_for_iter_N`.
         g_for_in_counter += 1;
         const iter_str:  string    = fmt::format("__cryo_for_iter_%u", g_for_in_counter).into_raw();
         const iter_name: SymbolStr = this.ctx.intern(iter_str);
+
+        mut iter_span: SourceSpan = this.span_from_token(iter_tok);
+        mut user_name: SymbolStr  = this.intern_lexeme(iter_tok);
+        if (pattern != null) {
+            iter_span = pattern.tuples[0].span;
+            user_name = this.ctx.intern(fmt::format("__cryo_for_item_%u", g_for_in_counter).into_raw());
+        }
 
         // `mut __cryo_for_iter_N = collection;`
         mut iter_var: mut VarDecl* = VarDecl::new(iter_name);
@@ -3726,7 +3853,8 @@ implement struct Parser {
         some_pat.generated = true;
         const pb: mut PatternBinding* = new PatternBinding {
             name: user_name, span: iter_span, sym_id: SymbolID::invalid(),
-            resolved_type: TypeRef::invalid(), written_mut: false, aliases_caller: false
+            resolved_type: TypeRef::invalid(), written_mut: false, aliases_caller: false,
+            generated: pattern != null
         };
         some_pat.enum_payload().add_element(PatternElement::Binding(pb));
 
@@ -3747,7 +3875,21 @@ implement struct Parser {
                 }
             }
         };
-        some_arm.set_body(some_body);
+        if (pattern == null) {
+            some_arm.set_body(some_body);
+        } else {
+            // `{ mut <pattern> = __cryo_for_item_N; body }`.  The item is
+            // the compiler's; the pattern is the source's, so the block
+            // spans it and the body.
+            const item: mut ExpressionNode* = ExpressionNode::identifier_expr(user_name, iter_span);
+            item.generated = true;
+            pattern.initializer = item;
+            const destructure: mut DeclarationNode* = DeclarationNode::of(DeclKind::Destructure(pattern), iter_span);
+            const taken_apart: Stmt* = Stmt::block(SourceSpan::covering(iter_span, some_body.span));
+            taken_apart.as_block().add_statement(Stmt::decl_stmt(destructure, iter_span));
+            taken_apart.as_block().add_statement(some_body);
+            some_arm.set_body(taken_apart);
+        }
 
         // `Option::None => { break; }`
         const none_pat: mut Pattern* = this.lang_variant_pattern(LangItem::Option, "None", full_span);
@@ -3774,6 +3916,27 @@ implement struct Parser {
         outer.as_block().add_statement(iter_decl_stmt);
         outer.as_block().add_statement(loop_stmt);
         return outer;
+    }
+
+    /// Whether a parenthesised group opens at the current token and is
+    /// followed by `in`: the tuple pattern of a for-in header.  No expression
+    /// or declaration a C-style header starts with is followed by `in`.
+    paren_group_then_in(&this) -> boolean {
+        if (!this.check(TokenType::LParen)) { return false; }
+        mut depth: int = 0;
+        mut offset: int = 0;
+        while (offset < 4096) {
+            const kind: TokenType = this.peek_at(offset).kind;
+            if (kind == TokenType::EOF) { return false; }
+            if (kind == TokenType::LParen) {
+                depth += 1;
+            } else if (kind == TokenType::RParen) {
+                depth -= 1;
+                if (depth == 0) { return this.peek_at(offset + 1).kind == TokenType::KwIn; }
+            }
+            offset += 1;
+        }
+        return false;
     }
 
     /// Parse a match statement: match (expr) { arms }
