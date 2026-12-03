@@ -91,8 +91,8 @@ $msiInstall = Get-ChildItem "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uni
     Where-Object { $_.DisplayName -eq "Cryo" -and $_.InstallLocation -and
                    ([System.IO.Path]::GetFullPath($_.InstallLocation).TrimEnd('\') -eq $Prefix.TrimEnd('\')) }
 if ($msiInstall) {
-    Die ("Cryo is installed at $Prefix by its MSI. Upgrade it with a newer MSI or winget " +
-         "(winget upgrade CryoLang.Cryo), and remove it from Settings > Apps.")
+    Die ("Cryo is installed at $Prefix by its MSI. Upgrade it by running a newer release's MSI " +
+         "(https://github.com/$RepoSlug/releases), which replaces this install in place, and remove it from Settings > Apps.")
 }
 
 # The install's changes outside its tree (the PATH entry, the archives it
