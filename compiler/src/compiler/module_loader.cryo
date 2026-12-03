@@ -266,6 +266,9 @@ public:
     /// Every file whose top-level namespace another package's file
     /// declared first, one per (namespace, package): E0507 each.
     namespace_clashes: [NamespaceClash];
+    /// The project's tests folder, `tests/` below the project root, which
+    /// `cryo test` walks for test files.
+    tests_root: PathBuf;
 
     static new(project_root: string, entry_point: string,
                stdlib_root: string, no_std: boolean,
@@ -297,6 +300,7 @@ public:
                 if (no_std) { PathBuf::new() } else { PathBuf::from(Str::new(stdlib_root)) }),
             namespace_owners: HashMap::<String, string, GlobalAllocator, FnvHasher>::new(),
             namespace_clashes: [],
+            tests_root:    Path::from(project_root).join("tests"),
         };
     }
 
@@ -449,11 +453,10 @@ public:
                     if (Path::from(full_path).is_directory()) {
                         // `tests/negative/` holds compile-fail cases (files that
                         // are intentionally malformed so the compiler rejects
-                        // them) and `tests/projects/` holds independent test
-                        // PACKAGES (own cryoconfig + src/). Neither may fold into
-                        // the shared test binary - one bad file would break the
-                        // whole build - so `cmd_test` drives them separately.
-                        if (!name.eq("negative") && !name.eq("projects")) {
+                        // them), which may not fold into the shared test binary -
+                        // one bad file would break the whole build - so
+                        // `cmd_test` drives them separately.
+                        if (!name.eq("negative") && this.reads_directory(Str::new(full_path), Str::new(name))) {
                             // Recurse into subdirectories.
                             if (!this.discover_tests_directory(
                                     intern, graph, sink, full_path)) {
@@ -516,19 +519,30 @@ public:
             const child: string = if (relative.length() == 0) { name_text } else { relative + "/" + name_text };
 
             if (this.listings.listings[listing].is_directory(e, Path::from(full_path))) {
-                // `tests/projects/` are independent sub-packages (see
-                // `discover_tests_directory`); don't scan their
-                // namespaces into this project's resolution map.  A
-                // directory named with a leading `.` holds no sources - a
-                // build's outputs (`stdlib/.bin`), a tool's state - as the
-                // stdlib archive's key treats it.
-                if (name != Str::new("projects") && !name.starts_with(Str::new("."))) {
+                if (this.reads_directory(Str::new(full_path), name)) {
                     this.scan_directory(intern, full_path, child);
                 }
             } else if (name.ends_with(Str::new(".cryo")) && name.length() > 5) {
                 this.scan_file_namespace(intern, full_path, child);
             }
         }
+    }
+
+    /// Whether discovery reads the directory `path`, named `name`.  A
+    /// directory named with a leading `.` holds no sources - a build's
+    /// outputs (`stdlib/.bin`), a tool's state - as the stdlib archive's
+    /// key treats it.  A `projects` directory below the tests root holds
+    /// independent test packages (own cryoconfig + src/) that `cmd_test`
+    /// builds one by one, so no file of theirs is this project's; anywhere
+    /// else `projects` is a directory like any other.  The pre-scan, the
+    /// test walk and the search for a written path all ask this, so every
+    /// file a build loads is one the pre-scan read.
+    reads_directory(&this, path: Str, name: Str) -> boolean {
+        if (name.starts_with(Str::new("."))) { return false; }
+        if (name != Str::new("projects")) { return true; }
+        const directory: PathBuf = Path::from(path).normalize();
+        const tests: PathBuf = this.tests_root.as_path().normalize();
+        return !directory.as_path().starts_with(tests.as_path());
     }
 
     /// Read what the .cryo file `file_path` (`relative` below the root being
@@ -1634,13 +1648,25 @@ public:
         return String::new();
     }
 
-    /// Whether `base_dir/relative` exists.  A path one of whose directories
-    /// holds no entry its component names under any spelling exists on no
-    /// filesystem, which the listings answer; any other is the operating
-    /// system's to answer, since whether a spelling differing only in case
-    /// names an entry is the filesystem's rule.
+    /// Whether `base_dir/relative` exists as a file discovery reads.  A
+    /// path one of whose directories holds no entry its component names
+    /// under any spelling exists on no filesystem, which the listings
+    /// answer; a path through a directory discovery does not read
+    /// (`reads_directory`) names no file of the build; any other is the
+    /// operating system's to answer, since whether a spelling differing
+    /// only in case names an entry is the filesystem's rule.
     exists_under(mut &this, base_dir: string, relative: Str) -> boolean {
         if (!this.listings.may_hold(base_dir, relative)) { return false; }
+        match (Path::from(relative).parent()) {
+            Option::Some(directories) => {
+                mut directory: PathBuf = PathBuf::from(base_dir);
+                for (component in directories.as_str().split(Str::new("/"))) {
+                    directory.push(component);
+                    if (!this.reads_directory(directory.as_path().as_str(), component)) { return false; }
+                }
+            }
+            Option::None => { }
+        }
         const candidate: PathBuf = Path::from(base_dir).join(relative);
         return candidate.as_path().exists();
     }
