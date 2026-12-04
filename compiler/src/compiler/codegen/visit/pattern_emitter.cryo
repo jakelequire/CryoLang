@@ -27,7 +27,7 @@ import std::ffi::libc;
 import std::fmt;
 import compiler::ast::pattern::{
     BindingPattern, ConstantPattern, EnumPattern, LiteralPattern, MatchArmNode, Pattern, PatternKind,
-    RangePattern
+    RangePattern, TuplePattern
 };
 import compiler::diag::{ ErrorCode };
 import compiler::codegen::context::{ CodegenContext };
@@ -62,6 +62,8 @@ type struct MatchSubjectInfo {
                             // drives integer-pattern width + signedness
     in_place:    boolean;   // subject_ptr is a local matched by value, which
                             // the arm itself may assign
+    tuple_llvm:  LType;     // a tuple subject's LLVM type, subject_ptr then
+                            // pointing at its storage; null otherwise
 }
 
 
@@ -97,11 +99,21 @@ type struct PatternEmitter {
             tag_val:     LValue::null(),
             subject_ty:  subj_ref,
             in_place:    false,
+            tuple_llvm:  LType::null(),
         };
+
+        // A tuple matched by value: its elements are bound where they lie.
+        mut t: Type* = this.cg.arena_type(subj_ref);
+        if (t != null && t.kind == TypeKind::Tuple) {
+            info.tuple_llvm = this.cg.type_mapper.map_type(subj_ref);
+            if (info.tuple_llvm.is_valid()) {
+                this.place_subject(&info, subject, subject_addr, current_fn, info.tuple_llvm);
+            }
+            return info;
+        }
 
         // Unwrap Reference/Pointer/InstantiatedType to find the enum type.
         mut unwrap_ref: TypeRef = subj_ref;
-        mut t: Type* = this.cg.arena_type(unwrap_ref);
         mut depth: i32 = 0;
         while (t != null && depth < 8) {
             if (t.kind == TypeKind::Pointer) {
@@ -135,12 +147,8 @@ type struct PatternEmitter {
             return info;
         }
 
-        // LLVMPointerTypeKind = 12.
-        mut is_ptr: boolean = false;
         const subj_llvm_ty: mut void* = llvm::LLVMTypeOf(subject.raw);
-        if (subj_llvm_ty != null && LType::kind_of(subj_llvm_ty) == LTypeKind::Pointer) {
-            is_ptr = true;
-        }
+        const is_ptr: boolean = subj_llvm_ty != null && LType::kind_of(subj_llvm_ty) == LTypeKind::Pointer;
 
         if (info.enum_type.lowers_to_its_tag()) {
             // Simple enum: the value IS the tag.  No alloca needed; we either
@@ -157,8 +165,29 @@ type struct PatternEmitter {
             return info;
         }
 
-        // ADT enum: we need a ptr to do struct GEP for tag and payload.
-        // Only alloca when the subject is a raw struct value.
+        this.place_subject(&info, subject, subject_addr, current_fn, info.enum_llvm);
+
+        if (info.subject_ptr.is_valid()) {
+            const tag_ptr: LValue = this.cg.builder.build_struct_gep(
+                info.enum_llvm, info.subject_ptr, 0, "enum.tag.ptr");
+            if (tag_ptr.is_valid()) {
+                info.tag_val = this.cg.builder.build_load(
+                    LType::i32(), tag_ptr, "enum.tag");
+            }
+        }
+
+        return info;
+    }
+
+    /// Point `info.subject_ptr` at the storage of an aggregate subject of
+    /// LLVM type `value_llvm`, which a pattern takes apart by struct GEP:
+    /// the subject itself when it is a pointer, the local it names when it
+    /// is one, else a slot it is stored into.  Only a raw struct value is
+    /// stored.
+    place_subject(mut &this, info: mut &MatchSubjectInfo, subject: LValue, subject_addr: LValue,
+                  current_fn: LValue, value_llvm: LType) -> void {
+        const subj_llvm_ty: mut void* = llvm::LLVMTypeOf(subject.raw);
+        const is_ptr: boolean = subj_llvm_ty != null && LType::kind_of(subj_llvm_ty) == LTypeKind::Pointer;
         if (is_ptr) {
             info.subject_ptr = subject;
         } else if (subject_addr.is_valid()) {
@@ -181,27 +210,16 @@ type struct PatternEmitter {
             // precedes every read of it within an iteration.
             if (current_fn.is_valid()) {
                 info.subject_ptr = this.cg.flow.create_entry_alloca(
-                    current_fn, "match.subj", info.enum_llvm);
+                    current_fn, "match.subj", value_llvm);
             } else {
                 // No enclosing function to hoist into — extremely unusual; a
                 // local alloca still lowers correctly, it just cannot be hoisted.
-                info.subject_ptr = this.cg.builder.build_alloca(info.enum_llvm, "match.subj");
+                info.subject_ptr = this.cg.builder.build_alloca(value_llvm, "match.subj");
             }
             if (info.subject_ptr.is_valid()) {
                 this.cg.builder.build_store(subject, info.subject_ptr);
             }
         }
-
-        if (info.subject_ptr.is_valid()) {
-            const tag_ptr: LValue = this.cg.builder.build_struct_gep(
-                info.enum_llvm, info.subject_ptr, 0, "enum.tag.ptr");
-            if (tag_ptr.is_valid()) {
-                info.tag_val = this.cg.builder.build_load(
-                    LType::i32(), tag_ptr, "enum.tag");
-            }
-        }
-
-        return info;
     }
 
 
@@ -214,8 +232,18 @@ type struct PatternEmitter {
     /// `codegen_identifier` treats named values as lvalues, so `codegen_rvalue`
     /// loads through the ptr.
     bind_arm_enum_payloads(mut &this, arm: MatchArmNode*, minfo: MatchSubjectInfo) -> void {
-        if (minfo.enum_type == null || !minfo.subject_ptr.is_valid()) { return; }
-        if (!minfo.enum_llvm.is_valid()) { return; }
+        if (!minfo.subject_ptr.is_valid()) { return; }
+        if (minfo.tuple_llvm.is_valid()) {
+            for (mut p: i64 = 0; p < arm.patterns.length(); p++) {
+                const tuple: TuplePattern* = if (arm.patterns[p] != null) { arm.patterns[p].tuple_payload() } else { null };
+                if (tuple == null) { continue; }
+                this.bind_tuple_elements_rec(tuple, minfo.subject_ty, minfo.tuple_llvm,
+                                             minfo.subject_ptr, minfo.in_place);
+                return;
+            }
+            return;
+        }
+        if (minfo.enum_type == null || !minfo.enum_llvm.is_valid()) { return; }
 
         for (mut p: i64 = 0; p < arm.patterns.length(); p++) {
             const pat: Pattern* = arm.patterns[p];
@@ -342,6 +370,34 @@ type struct PatternEmitter {
                     this.bind_enum_payloads_rec(sub.enum_payload(), nested_ty,
                                                 field_llvm, field_ptr, in_place);
                 }
+            } else if (sub != null && sub.tuple_payload() != null) {
+                this.bind_tuple_elements_rec(sub.tuple_payload(), field_ref, field_llvm, field_ptr, in_place);
+            }
+        }
+    }
+
+    /// Bind a tuple pattern's elements to named lvalues, each the element
+    /// where it lies in the tuple of type `tuple_ref` (LLVM type
+    /// `tuple_llvm`) at `tuple_ptr`, descending through nested tuple
+    /// patterns.  `in_place` as for `bind_enum_payloads_rec`.
+    bind_tuple_elements_rec(mut &this, tuple: TuplePattern*, tuple_ref: TypeRef,
+                            tuple_llvm: LType, tuple_ptr: LValue, in_place: boolean) -> void {
+        const elements: [TypeRef] = this.cg.get_arena().tuple_element_types(tuple_ref);
+        for (mut pos: i64 = 0; pos < tuple.elements.length() && pos < elements.length(); pos++) {
+            const pb: PatternBinding* = tuple.binding_at(pos);
+            const sub: Pattern* = tuple.sub_at(pos);
+            if (pb == null && sub == null) { continue; }
+            const element_llvm: LType = this.cg.type_mapper.map_type(elements[pos]);
+            if (!element_llvm.is_valid()) { continue; }
+            const element_ptr: LValue = this.cg.builder.build_struct_gep(
+                tuple_llvm, tuple_ptr, pos as u32, "tuple.element.ptr");
+            if (!element_ptr.is_valid()) { continue; }
+            if (pb != null) {
+                this.cg.values.set(pb.sym_id, this.binding_place(element_ptr, pb.resolved_type,
+                    element_llvm, pb.written_mut, in_place));
+            } else if (sub.tuple_payload() != null) {
+                this.bind_tuple_elements_rec(sub.tuple_payload(), elements[pos], element_llvm,
+                                             element_ptr, in_place);
             }
         }
     }
@@ -668,7 +724,7 @@ type struct PatternEmitter {
             const need: boolean = match (epat.elements[i]) {
                 PatternElement::LiteralInt(_)    => { true }
                 PatternElement::LiteralFloat(_)  => { true }
-                PatternElement::Sub(_)           => { true }
+                PatternElement::Sub(ps)          => { ps.pattern != null && !ps.pattern.is_irrefutable() }
                 _                                => { false }
             };
             if (need) { return true; }
@@ -718,7 +774,7 @@ type struct PatternEmitter {
             const needs: boolean = match (epat.elements[pos]) {
                 PatternElement::LiteralInt(_)   => { true }
                 PatternElement::LiteralFloat(_) => { true }
-                PatternElement::Sub(_)          => { true }
+                PatternElement::Sub(ps)         => { ps.pattern != null && !ps.pattern.is_irrefutable() }
                 _                               => { false }
             };
             if (needs) { checks.push(pos); }

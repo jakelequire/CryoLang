@@ -502,12 +502,15 @@ Pattern            ::= "_"
                      | RangeBound ".." RangeBound         (* range, both bounds
                                                              same kind: char or
                                                              integer literal *)
+                     | TuplePattern                       (* tuple, irrefutable *)
 RangeBound         ::= CharLit | "-"? IntLit
-(* A PatElem may itself be a (qualified) enum pattern, giving nested
-   destructuring: `Some(Some(n))`, `Branch(Leaf(x), r)`.                 *)
+(* A PatElem may itself be a (qualified) enum pattern or a tuple pattern,
+   giving nested destructuring: `Some(Some(n))`, `Branch(Leaf(x), r)`,
+   `Some((k, v))`.                                                       *)
 PatElem            ::= "_" | "mut"? Ident | Literal
                      | QualName ("(" PatElem ("," PatElem)* ")")?  (* nested *)
                      | Primitive "::" Ident
+                     | TuplePattern
 
 
 (*  Types & Literals =========================================== *)

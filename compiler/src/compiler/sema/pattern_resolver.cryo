@@ -29,11 +29,12 @@ import compiler::const_table::{ ConstEval };
 import compiler::sema::{ state, type_utils, symbolic_checker, scope_manager, helpers };
 import std::fmt;
 import compiler::ast::expression::{ ExpressionNode };
-import compiler::ast::pattern::{ ConstantPattern, EnumPattern, MatchArmNode, Pattern, PatternKind, RangePattern };
+import compiler::ast::pattern::{ ConstantPattern, EnumPattern, MatchArmNode, Pattern, PatternKind, RangePattern, TuplePattern };
+import compiler::types::compound::{ TupleType };
 import compiler::ast::statement::{ Stmt, StmtKind };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::diag::suggestion::{ Applicability };
+import compiler::diag::suggestion::{ Applicability, Suggestion };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::symbol_id::{ SymbolID };
@@ -116,6 +117,7 @@ type struct PatternResolver {
                     }
                 }
                 PatternKind::Enum(e) => { this.bind_enum_pattern(e, subject_type, caller_backed, writable); }
+                PatternKind::Tuple(t) => { this.bind_tuple_pattern(t, pat.span, subject_type, caller_backed, writable); }
                 PatternKind::Constant(c) => { this.check_constant_pattern(pat, c, subject_type); }
                 _ => { }
             }
@@ -196,7 +198,6 @@ type struct PatternResolver {
     /// The names `pat` binds, at any depth, in the order written.
     static collect_alt_bindings(pat: Pattern*, out: mut &[AltBinding]) -> void {
         if (pat == null) { return; }
-        mut ep: EnumPattern* = null;
         match (pat.kind) {
             PatternKind::Binding(b) => {
                 out.push(AltBinding {
@@ -205,11 +206,10 @@ type struct PatternResolver {
                 });
                 return;
             }
-            PatternKind::Enum(e) => { ep = e; }
-            _ => { return; }
+            _ => { }
         }
-        for (mut j: i64 = 0; j < ep.elements.length(); j++) {
-            const pb: PatternBinding* = ep.binding_at(j);
+        for (mut j: i64 = 0; j < pat.element_count(); j++) {
+            const pb: PatternBinding* = pat.binding_element(j);
             if (pb != null) {
                 out.push(AltBinding {
                     sym: pb.sym_id, name: pb.name, ty: pb.resolved_type,
@@ -217,7 +217,7 @@ type struct PatternResolver {
                 });
                 continue;
             }
-            PatternResolver::collect_alt_bindings(ep.sub_at(j), out);
+            PatternResolver::collect_alt_bindings(pat.sub_element(j), out);
         }
     }
 
@@ -572,20 +572,114 @@ type struct PatternResolver {
                 }
             }
             PatternKind::Enum(e) => { this.bind_enum_pattern(e, value_type, caller_backed, writable); }
+            PatternKind::Tuple(t) => { this.bind_tuple_pattern(t, pat.span, value_type, caller_backed, writable); }
             _ => { }
         }
+    }
+
+    /// Bind the names of the tuple pattern `tuple`, written at `span`,
+    /// matched against a value of `value_type`: each element against the
+    /// tuple's element at its position, in place in the tuple, as a
+    /// payload is in its variant.  A name in a pattern refused here is
+    /// bound with no type, so a use of it is not reported again.
+    bind_tuple_pattern(mut &this, tuple: mut TuplePattern*, span: SourceSpan, value_type: TypeRef,
+                       caller_backed: boolean, writable: boolean) -> void {
+        const arity: i64 = tuple.elements.length();
+        mut value: TypeRef = value_type;
+        if (value.is_valid() && !this.tuple_pattern_fits(span, arity, tuple.element_span(arity - 1), value)) {
+            value = TypeRef::invalid();
+        }
+        tuple.resolved_type = value;
+        for (mut j: i64 = 0; j < arity; j++) {
+            const element: TypeRef = this.tuple_element_type(value, j);
+            mut pb: mut PatternBinding* = tuple.binding_at(j);
+            if (pb != null) {
+                pb.resolved_type = element;
+                pb.aliases_caller = caller_backed;
+                this.bind_payload(pb.sym_id, element, writable);
+                continue;
+            }
+            this.bind_subpattern(tuple.sub_at(j), element, caller_backed, writable);
+        }
+    }
+
+    /// The type of element `position` of the tuple type `tuple`; invalid
+    /// when `tuple` is no tuple or has no such element.
+    tuple_element_type(&this, tuple: TypeRef, position: i64) -> TypeRef {
+        if (!tuple.is_valid()) { return TypeRef::invalid(); }
+        const t: Type* = this.arena.lookup(tuple);
+        if (t == null || t.kind != TypeKind::Tuple) { return TypeRef::invalid(); }
+        const elements: TupleType* = t.as_tuple();
+        if (position < 0 || position >= elements.elements.length()) { return TypeRef::invalid(); }
+        return elements.elements[position];
+    }
+
+    /// Whether a tuple pattern at `span` writing `arity` elements, the last
+    /// at `last_element`, can take apart a value of type `value`: a tuple of
+    /// as many elements.  Reports why not.  A generic body's value whose
+    /// type is not yet known is checked in each specialization.
+    tuple_pattern_fits(mut &this, span: SourceSpan, arity: i64, last_element: SourceSpan, value: TypeRef) -> boolean {
+        const t: Type* = this.arena.lookup(value);
+        const shown: string = this.arena.resolve_display_name(value);
+        if (t == null || t.kind != TypeKind::Tuple) {
+            if (this.symbolic.symbolic_defer_type(value)) { return false; }
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0361_DESTRUCTURE_NON_STRUCT,
+                fmt::format("cannot take apart `%s` with a tuple pattern: it is not a tuple", shown));
+            diag = diag.at_with_label(span, fmt::format("a tuple pattern, but the value is `%s`", shown));
+            // A pattern takes its elements apart by value, so through a
+            // pointer or a reference to a tuple it would move them out of a
+            // tuple it does not own.
+            mut pointed_at: TypeRef = TypeRef::invalid();
+            if (t != null && t.kind == TypeKind::Pointer) { pointed_at = t.as_pointer().pointee; }
+            if (t != null && t.kind == TypeKind::Reference) { pointed_at = t.as_reference().referent; }
+            const pointed_at_type: Type* = if (pointed_at.is_valid()) { this.arena.lookup(pointed_at) } else { null };
+            if (pointed_at_type != null && pointed_at_type.kind == TypeKind::Tuple) {
+                diag = diag.help("a tuple pattern takes a tuple apart by value, not through a pointer to it; to loop over tuples by value, iterate with `iterate()`, which moves each one out, or `.iter()`, which copies each one");
+            } else {
+                diag = diag.help("a tuple pattern takes apart a tuple; to bind the whole value, write a name in its place");
+            }
+            this.ctx.emit_diagnostic(diag);
+            return false;
+        }
+        const value_arity: i64 = t.as_tuple().elements.length();
+        if (value_arity == arity) { return true; }
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0362_DESTRUCTURE_INCOMPLETE,
+            fmt::format("a tuple pattern of %lld element%s cannot take apart `%s`, which has %lld",
+                arity, if (arity == 1) { "" } else { "s" }, shown, value_arity));
+        diag = diag.at_with_label(span, fmt::format("%lld element%s here",
+            arity, if (arity == 1) { "" } else { "s" }));
+        diag = diag.with_note("a tuple pattern names every element of the tuple, in order, and no more");
+        if (value_arity > arity && last_element.has_location()) {
+            mut discards: string = "";
+            for (mut i: i64 = arity; i < value_arity; i++) { discards = fmt::format("%s, _", discards).into_raw(); }
+            const at: SourceSpan = SourceSpan::new(last_element.file, last_element.end_line, last_element.end_col,
+                last_element.end_line, last_element.end_col);
+            diag = diag.suggest(Suggestion::machine_applicable(at, discards,
+                if (value_arity - arity == 1) { "discard the remaining element with `_`" }
+                else { "discard the remaining elements with `_`" }));
+        } else if (value_arity < arity) {
+            diag = diag.help(if (arity - value_arity == 1) {
+                "remove the pattern's last element"
+            } else {
+                fmt::format("remove the pattern's last %lld elements", arity - value_arity).into_raw()
+            });
+        }
+        this.ctx.emit_diagnostic(diag);
+        return false;
     }
 
 
     // -- Refutability / exhaustiveness --
 
-    /// True when an enum arm's payload is irrefutable (no payload, or every element
-    /// is a binding/wildcard).  `None`/`Some(x)`/`Some(_)` yes; `Some(5)` no.
+    /// True when an enum arm's payload is irrefutable (no payload, or every
+    /// element is a binding, wildcard or tuple pattern).  `None`/`Some(x)`/
+    /// `Some(_)`/`Some((a, b))` yes; `Some(5)` no.
     arm_payload_irrefutable(&this, epat: EnumPattern*) -> boolean {
         for (mut i: i64 = 0; i < epat.elements.length(); i++) {
             const ok: boolean = match (epat.elements[i]) {
                 PatternElement::Binding(_)  => { true }
                 PatternElement::Wildcard(_) => { true }
+                PatternElement::Sub(ps)     => { ps.pattern != null && ps.pattern.is_irrefutable() }
                 _                           => { false }
             };
             if (!ok) { return false; }

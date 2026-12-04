@@ -18,6 +18,7 @@ import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::res::{ Res, ResSlot };
 import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::types::type_ref::{ TypeRef };
+import compiler::types::arena::{ TypeArena };
 import std::fmt;
 import compiler::ast::node::{ Node };
 import compiler::utils::keyword::{ Keyword };
@@ -66,12 +67,89 @@ type struct Pattern {
         };
     }
 
-    /// Whether this pattern accepts every value without a test: `_`, or a
-    /// name that binds.
+    /// The tuple pattern this is, or null for another kind.
+    tuple_payload(&this) -> mut TuplePattern* {
+        return match (this.kind) {
+            PatternKind::Tuple(t) => { t }
+            _                     => { null }
+        };
+    }
+
+    /// How many elements an enum or tuple pattern writes; 0 for another kind.
+    element_count(&this) -> i64 {
+        return match (this.kind) {
+            PatternKind::Enum(e)  => { e.elements.length() }
+            PatternKind::Tuple(t) => { t.elements.length() }
+            _                     => { 0 }
+        };
+    }
+
+    /// The binding at element `i` of an enum or tuple pattern, or null.
+    binding_element(&this, i: i64) -> mut PatternBinding* {
+        return match (this.kind) {
+            PatternKind::Enum(e)  => { e.binding_at(i) }
+            PatternKind::Tuple(t) => { t.binding_at(i) }
+            _                     => { null }
+        };
+    }
+
+    /// The nested pattern at element `i` of an enum or tuple pattern, or null.
+    sub_element(&this, i: i64) -> mut Pattern* {
+        return match (this.kind) {
+            PatternKind::Enum(e)  => { e.sub_at(i) }
+            PatternKind::Tuple(t) => { t.sub_at(i) }
+            _                     => { null }
+        };
+    }
+
+    /// Make element `i` of an enum or tuple pattern `element`.
+    set_element(&this, i: i64, element: PatternElement) -> void {
+        match (this.kind) {
+            PatternKind::Enum(e)  => { if (i >= 0 && i < e.elements.length()) { e.elements[i] = element; } }
+            PatternKind::Tuple(t) => { if (i >= 0 && i < t.elements.length()) { t.elements[i] = element; } }
+            _                     => { }
+        }
+    }
+
+    /// The span of element `i` of an enum or tuple pattern when it is `_`;
+    /// no location otherwise.
+    wildcard_element(&this, i: i64) -> SourceSpan {
+        mut element: PatternElement = PatternElement::Sub(null);
+        match (this.kind) {
+            PatternKind::Enum(e)  => { if (i >= 0 && i < e.elements.length()) { element = e.elements[i]; } }
+            PatternKind::Tuple(t) => { if (i >= 0 && i < t.elements.length()) { element = t.elements[i]; } }
+            _                     => { }
+        }
+        return match (element) {
+            PatternElement::Wildcard(w) => { w.span }
+            _                           => { SourceSpan::none() }
+        };
+    }
+
+    /// The types of an enum or tuple pattern's elements matched against a
+    /// value of type `value_ty`: the matched variant's payloads, or the
+    /// tuple's elements.  Empty for another kind, or for a value of neither
+    /// shape.
+    element_types(&this, arena: TypeArena*, value_ty: TypeRef) -> [TypeRef] {
+        return match (this.kind) {
+            PatternKind::Enum(e) => {
+                match (e.resolved_member) {
+                    MemberPin::Variant(v) => { arena.variant_payload_types(value_ty, v) }
+                    _                     => { [] }
+                }
+            }
+            PatternKind::Tuple(_) => { arena.tuple_element_types(value_ty) }
+            _                     => { [] }
+        };
+    }
+
+    /// Whether this pattern accepts every value without a test: `_`, a name
+    /// that binds, or a tuple pattern, whose elements are all of these.
     is_irrefutable(&this) -> boolean {
         return match (this.kind) {
             PatternKind::Wildcard   => { true }
             PatternKind::Binding(_) => { true }
+            PatternKind::Tuple(_)   => { true }
             _                       => { false }
         };
     }
@@ -93,6 +171,7 @@ type enum PatternKind {
     Binding(mut BindingPattern*);
     Constant(ConstantPattern*);
     Enum(mut EnumPattern*);
+    Tuple(mut TuplePattern*);
 }
 
 /// A literal pattern: `value` is the literal's text.  Which literal that is
@@ -331,6 +410,65 @@ type struct EnumPattern {
     /// Visit the nested sub-patterns in source order.
     static walk_children<V>(n: EnumPattern*, v: mut &V) -> void where V: Walk {
         for (mut i: i64 = 0; i < n.elements.length(); i++) { v.walk_node(Node::Pattern(n.sub_at(i))); }
+    }
+}
+
+/// `(a, mut b, _, (c, d))`: takes a tuple apart, each element bound in place
+/// in the tuple.  An element is a name, `_` or a tuple pattern of its own,
+/// so the pattern matches every tuple of its arity.
+type struct TuplePattern {
+    elements:      [PatternElement];
+    /// The tuple type the pattern takes apart, as sema bound it against the
+    /// value; invalid until then, or where sema refused the pattern.
+    resolved_type: TypeRef;
+
+    static new() -> mut TuplePattern* {
+        return new TuplePattern { elements: [], resolved_type: TypeRef::invalid() };
+    }
+
+    add_element(mut &this, elem: PatternElement) -> void {
+        this.elements.push(elem);
+    }
+
+    /// The binding at element-position `i`, or null if that element is not
+    /// a binding.
+    binding_at(&this, i: i64) -> mut PatternBinding* {
+        if (i < 0 || i >= this.elements.length()) { return null; }
+        return match (this.elements[i]) {
+            PatternElement::Binding(pb) => { pb }
+            _                           => { null }
+        };
+    }
+
+    /// The tuple pattern at element-position `i`, or null for a name or `_`.
+    sub_at(&this, i: i64) -> mut Pattern* {
+        if (i < 0 || i >= this.elements.length()) { return null; }
+        return match (this.elements[i]) {
+            PatternElement::Sub(ps) => { ps.pattern }
+            _                       => { null }
+        };
+    }
+
+    /// The span of element `i`; no location when there is none.
+    element_span(&this, i: i64) -> SourceSpan {
+        if (i < 0 || i >= this.elements.length()) { return SourceSpan::none(); }
+        return match (this.elements[i]) {
+            PatternElement::Binding(pb) => { pb.span }
+            PatternElement::Wildcard(w) => { w.span }
+            PatternElement::Sub(ps)     => { ps.span }
+            _                           => { SourceSpan::none() }
+        };
+    }
+
+    /// Visit the nested tuple patterns in source order.
+    static walk_children<V>(n: TuplePattern*, v: mut &V) -> void where V: Walk {
+        for (mut i: i64 = 0; i < n.elements.length(); i++) { v.walk_node(Node::Pattern(n.sub_at(i))); }
+    }
+}
+
+implement trait Allocate for struct TuplePattern {
+    static allocate(size: u64, align: u64) -> mut void* {
+        return cryo_ast_arena_alloc(size, align);
     }
 }
 

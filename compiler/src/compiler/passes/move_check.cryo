@@ -25,7 +25,7 @@ namespace compiler::passes::move_check;
 
 import compiler::diag::{ diagnostic, ErrorCode, sink, snapshot, source_span };
 import compiler::ast::{
-    ArgBinding, declaration, expression, MemberPin, node, pattern, PatternBinding, PatternElement,
+    ArgBinding, declaration, expression, node, pattern, PatternBinding,
     statement, TraitBound
 };
 import compiler::lex::{ TokenType };
@@ -58,7 +58,7 @@ import compiler::ast::expression::{
 };
 import compiler::ast::node::{ ProgramNode };
 import compiler::ast::node_locator::{ annotation_span };
-import compiler::ast::pattern::{ EnumPattern, MatchArmNode, Pattern, PatternKind };
+import compiler::ast::pattern::{ MatchArmNode, Pattern, PatternKind };
 import compiler::ast::statement::{ Stmt, StmtKind };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::suggestion::{ Applicability, Suggestion, SuggestionPart };
@@ -708,16 +708,16 @@ type struct MoveChecker {
                         if (b.aliases_caller) { this.caller_alias_keys.push(b.binding_sym.key()); }
                     }
                 }
-                PatternKind::Enum(e) => { this.register_enum_pat_bindings(e, arm, subject_key); }
-                _ => { }
+                _ => { this.register_element_pat_bindings(pat, arm, subject_key); }
             }
         }
     }
 
-    register_enum_pat_bindings(mut &this, epat: EnumPattern*, arm: mut MatchArmNode*, subject_key: u64) -> void {
-        if (epat == null) { return; }
-        for (mut pos: i64 = 0; pos < epat.elements.length(); pos++) {
-            const pb: PatternBinding* = epat.binding_at(pos);
+    /// Record the names an enum or tuple pattern binds at any depth.
+    register_element_pat_bindings(mut &this, pat: Pattern*, arm: mut MatchArmNode*, subject_key: u64) -> void {
+        if (pat == null) { return; }
+        for (mut pos: i64 = 0; pos < pat.element_count(); pos++) {
+            const pb: PatternBinding* = pat.binding_element(pos);
             if (pb != null) {
                 if (this.require_identity(pb.sym_id, pb.name, pb.span)) {
                     this.note_pat_binding(pb.sym_id.key(), arm, subject_key);
@@ -729,8 +729,7 @@ type struct MoveChecker {
                 }
                 continue;
             }
-            const sub: Pattern* = epat.sub_at(pos);
-            if (sub != null) { this.register_enum_pat_bindings(sub.enum_payload(), arm, subject_key); }
+            this.register_element_pat_bindings(pat.sub_element(pos), arm, subject_key);
         }
     }
 
@@ -2973,9 +2972,8 @@ type struct MoveChecker {
             if (arm == null || !arm.takes_apart || arm.patterns.length() < 2) { continue; }
             for (mut p: i64 = 0; p < arm.patterns.length(); p++) {
                 const pat: Pattern* = arm.patterns[p];
-                const epat: EnumPattern* = if (pat != null) { pat.enum_payload() } else { null };
-                if (epat == null) { continue; }
-                const wildcard: SourceSpan = this.unreleased_wildcard(epat, subject.resolved_type);
+                if (pat == null) { continue; }
+                const wildcard: SourceSpan = this.unreleased_wildcard(pat, subject.resolved_type);
                 if (!wildcard.has_location()) { continue; }
                 mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0463_UNRELEASED_ALTERNATIVE_ELEMENT,
                     "this arm gives away a value its pattern bound, but a `_` in one of its alternatives stands for a value nothing would release");
@@ -2989,24 +2987,22 @@ type struct MoveChecker {
         }
     }
 
-    /// The first `_` of `epat`, matched against a value of `value_ty`, that
-    /// stands for an element whose type needs releasing, nested patterns
-    /// included; a span with no location when there is none.
-    unreleased_wildcard(&this, epat: EnumPattern*, value_ty: TypeRef) -> SourceSpan {
-        const variant: i64 = match (epat.resolved_member) { MemberPin::Variant(v) => { v } _ => { -1 } };
-        const payloads: [TypeRef] = this.arena.variant_payload_types(value_ty, variant);
-        for (mut pos: i64 = 0; pos < epat.elements.length() && pos < payloads.length(); pos++) {
-            match (epat.elements[pos]) {
-                PatternElement::Wildcard(w) => {
-                    if (OwnershipQuery::needs_drop(this.arena, this.registry, this.intern, payloads[pos])) { return w.span; }
-                }
-                PatternElement::Sub(sub) => {
-                    const sub_enum: EnumPattern* = sub.pattern.enum_payload();
-                    if (sub_enum == null) { continue; }
-                    const nested: SourceSpan = this.unreleased_wildcard(sub_enum, payloads[pos]);
-                    if (nested.has_location()) { return nested; }
-                }
-                _ => { }
+    /// The first `_` of the enum or tuple pattern `pat`, matched against a
+    /// value of `value_ty`, that stands for an element whose type needs
+    /// releasing, nested patterns included; a span with no location when
+    /// there is none.
+    unreleased_wildcard(&this, pat: Pattern*, value_ty: TypeRef) -> SourceSpan {
+        const elements: [TypeRef] = pat.element_types(this.arena, value_ty);
+        for (mut pos: i64 = 0; pos < pat.element_count() && pos < elements.length(); pos++) {
+            const sub: Pattern* = pat.sub_element(pos);
+            if (sub != null) {
+                const nested: SourceSpan = this.unreleased_wildcard(sub, elements[pos]);
+                if (nested.has_location()) { return nested; }
+                continue;
+            }
+            const wildcard: SourceSpan = pat.wildcard_element(pos);
+            if (wildcard.has_location() && OwnershipQuery::needs_drop(this.arena, this.registry, this.intern, elements[pos])) {
+                return wildcard;
             }
         }
         return SourceSpan::none();

@@ -44,7 +44,7 @@ import compiler::ast::expression::{
 };
 import compiler::ast::pattern::{
     EnumPattern, LiteralPattern, MatchArmNode, Pattern, PatternKind, RangePattern,
-    StaticMatchArmNode
+    StaticMatchArmNode, TuplePattern
 };
 import compiler::ast::statement::{ MatchStmt, Stmt, StmtKind };
 import compiler::resolver::qualified_name::{ QualifiedName };
@@ -2354,6 +2354,10 @@ implement struct Parser {
             return this.parse_enum_pattern_internal();
         }
 
+        if (this.check(TokenType::LParen)) {
+            return this.parse_tuple_pattern_internal();
+        }
+
         // Literal pattern (number, string, char, bool)
         if (this.current().kind == TokenType::NumericConstant ||
             this.current().kind == TokenType::StringLiteral ||
@@ -2541,6 +2545,9 @@ implement struct Parser {
                         span:    sub.span,
                     };
                     pat.add_element(PatternElement::Sub(ps));
+                } else if (this.check(TokenType::LParen)) {
+                    const sub: mut Pattern* = this.parse_tuple_pattern_internal();
+                    pat.add_element(PatternElement::Sub(new PatternSub { pattern: sub, span: sub.span }));
                 } else if (this.check(TokenType::Identifier) || this.current().kind.is_keyword()) {
                     this.refuse_value_name(this.current(), "a binding name");
                     const bind_tok: Token = this.advance();
@@ -2589,6 +2596,50 @@ implement struct Parser {
 
         node.span = this.span_from(start);
         return node;
+    }
+
+    /// Parse a tuple pattern: `(a, mut b, _, (c, d))`.  Each element is a
+    /// name, `mut` and a name, `_`, or a tuple pattern of its own, as in a
+    /// tuple destructure, and a pattern of one element is written with a
+    /// trailing comma.
+    parse_tuple_pattern_internal(mut &this) -> mut Pattern* {
+        const start: Token = this.consume(TokenType::LParen, "`(`");
+        mut tuple: mut TuplePattern* = TuplePattern::new();
+        mut trailing_comma: boolean = false;
+        mut refused: boolean = false;
+        while (!this.check(TokenType::RParen) && !this.is_at_end()) {
+            if (this.check(TokenType::LParen)) {
+                const sub: mut Pattern* = this.parse_tuple_pattern_internal();
+                tuple.add_element(PatternElement::Sub(new PatternSub { pattern: sub, span: sub.span }));
+            } else {
+                const element_mut: boolean = this.match_tok(TokenType::KwMut);
+                const name_tok: Token = this.current();
+                if (name_tok.kind != TokenType::Identifier && !name_tok.kind.is_keyword()) {
+                    this.refuse_tuple_pattern_element(name_tok);
+                    refused = true;
+                    break;
+                }
+                const name_span: SourceSpan = this.span_from_token(name_tok);
+                if (name_tok.kind == TokenType::Identifier && name_tok.lexeme == "_") {
+                    this.advance();
+                    tuple.add_element(PatternElement::Wildcard(new PatternWildcard { span: name_span }));
+                } else {
+                    this.refuse_value_name(name_tok, "a binding name");
+                    this.advance();
+                    tuple.add_element(PatternElement::Binding(new PatternBinding {
+                        name: this.intern_lexeme(name_tok), span: name_span, sym_id: SymbolID::invalid(),
+                        resolved_type: TypeRef::invalid(), written_mut: element_mut, aliases_caller: false,
+                        generated: false
+                    }));
+                }
+            }
+            trailing_comma = this.match_tok(TokenType::Comma);
+            if (!trailing_comma) { break; }
+        }
+        this.consume(TokenType::RParen, "`)`");
+        const span: SourceSpan = this.span_from(start);
+        if (!refused) { this.check_tuple_pattern_arity(tuple.elements.length(), trailing_comma, span); }
+        return Pattern::of(PatternKind::Tuple(tuple), span);
     }
 
 

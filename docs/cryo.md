@@ -864,7 +864,9 @@ error[E0362]: a tuple pattern of 2 elements cannot take apart `(i32, i32, i32)`,
 An element is a name, `mut` and a name, `_`, or a tuple pattern; anything else
 is refused where it is written (`E0113`), as are `()` and one element without a
 trailing comma, `(a)`. A name bound twice in one pattern is `E0205`. The same
-patterns are a `for` loop's binding ([section 6.3](#63-for-loops)).
+patterns are a `for` loop's binding ([section 6.3](#63-for-loops)), and a `match`
+arm's pattern or an element of a variant's payload pattern, where they bind
+each element in place ([section 7.6](#76-tuple-patterns)).
 
 ### 2.7 The Unit Type
 
@@ -1953,6 +1955,7 @@ A pattern describes the shape of a value. When a value matches, any variables in
 | Enum (unit)         | `Color::Red`                   | That variant, no payload.               |
 | Enum (with payload) | `Shape::Circle(r)`             | That variant; binds the payload to `r`. |
 | Range               | `'0'..'9'`                     | Any value in the range (inclusive).     |
+| Tuple               | `(a, _, (b, c))`               | Any tuple of that arity; binds its elements. |
 | Or                  | `pat \| pat \| pat`            | Any of the listed patterns.             |
 
 A name in a pattern - on its own or in a payload position - is a constant pattern when it names a constant where the pattern is written, wherever the constant is declared: in the same module, brought in by an import, or reached through a module path (`codes::NOT_FOUND`, `C::NOT_FOUND` through `import codes as C;`). It compares the subject against the constant. Any other name, including a local spelled like a constant, binds. A path naming a function or a `mut` global is refused (`E0113`), and a constant the writer cannot reach is refused as it is anywhere else (`E0353`).
@@ -2087,6 +2090,24 @@ The parentheses around the condition are required. A guarded arm does **not** co
 ### 7.5 Exhaustiveness
 
 The compiler checks that every possible value of the matched type is covered. Forgetting a variant of an enum is an error. The wildcard `_` is the explicit way to opt in to a default arm.
+
+### 7.6 Tuple Patterns
+
+The tuple patterns of [section 2.6](#26-tuple-types) are also a `match` arm's pattern and an element of a variant's payload pattern. Each element is a name, `mut` and a name, `_`, or a nested tuple pattern; a literal, a constant or a variant in an element is refused (`E0113`), so a tuple pattern matches every tuple of its arity and an unguarded arm of one covers the subject, or its variant's payload, as `_` would. The subject or payload must be a tuple (`E0361`) of the pattern's arity (`E0362`); a pattern with fewer elements is offered the `, _` it lacks. Every element name binds, even one spelled like a constant.
+
+```cryo
+match (lookup(key)) {
+    Option::Some((count, total)) if (total > 0) => { count * 100 / total }
+    Option::Some((_, _))                        => { 0 }
+    Option::None                                => { -1 }
+}
+
+match (make_pair()) {
+    (first, (second, _)) => { first + second }
+}
+```
+
+The names bind in place as a variant's payload does ([section 7.2](#72-enum-destructuring)), each one on its own: a `Copy` element bound by a name not written `mut` is a copy taken when the arm is entered, and any other names the element where it lies in the subject. An arm that gives away an element it bound takes the subject apart, and the elements it does not give away, `_` included, are released when the arm ends, in element order.
 
 ---
 

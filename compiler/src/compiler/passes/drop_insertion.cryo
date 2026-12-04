@@ -69,7 +69,7 @@ import compiler::ast::expression::{
     TupleExpr, UnaryExpr
 };
 import compiler::ast::node::{ ProgramNode };
-import compiler::ast::pattern::{ EnumPattern, MatchArmNode, Pattern, PatternKind };
+import compiler::ast::pattern::{ MatchArmNode, Pattern, PatternKind };
 import compiler::ast::statement::{
     BlockStmt, DoWhileStmt, ForStmt, IfStmt, LoopStmt, MatchStmt, Stmt, StmtKind, WhileStmt
 };
@@ -1808,32 +1808,26 @@ type struct DropInserter {
                         count = count + 1;
                     }
                 }
-                PatternKind::Enum(e) => {
-                    count = count + this.register_enum_pattern_bindings(e);
-                }
-                _ => { }
+                _ => { count = count + this.register_element_pattern_bindings(pat); }
             }
         }
         return count;
     }
 
-    /// `register_arm_pattern_bindings` for an enum pattern's payloads, nested
-    /// ones included.
-    register_enum_pattern_bindings(mut &this, epat: EnumPattern*) -> i64 {
+    /// `register_arm_pattern_bindings` for an enum pattern's payloads or a
+    /// tuple pattern's elements, nested ones included.
+    register_element_pattern_bindings(mut &this, pat: Pattern*) -> i64 {
         mut count: i64 = 0;
-        for (mut pos: i64 = 0; pos < epat.elements.length(); pos++) {
-            const pb: PatternBinding* = epat.binding_at(pos);
+        if (pat == null) { return count; }
+        for (mut pos: i64 = 0; pos < pat.element_count(); pos++) {
+            const pb: PatternBinding* = pat.binding_element(pos);
             if (pb != null && pb.name.is_valid()) {
                 if (!this.require_identity(pb.sym_id, pb.name, pb.span)) { continue; }
                 this.register_param_type(pb.name, pb.sym_id, pb.resolved_type, pb.span);
                 count = count + 1;
                 continue;
             }
-            const sub: Pattern* = epat.sub_at(pos);
-            const sub_enum: EnumPattern* = if (sub != null) { sub.enum_payload() } else { null };
-            if (sub_enum != null) {
-                count = count + this.register_enum_pattern_bindings(sub_enum);
-            }
+            count = count + this.register_element_pattern_bindings(pat.sub_element(pos));
         }
         return count;
     }
@@ -1877,8 +1871,7 @@ type struct DropInserter {
                         this.register_binding(b.name, b.binding_sym, b.binding_type, pat.span, true);
                     }
                 }
-                PatternKind::Enum(e) => { this.collect_owned_elements(e, subject_ty, &elements); }
-                _ => { }
+                _ => { this.collect_owned_elements(pat, subject_ty, &elements); }
             }
         }
         for (mut i: i64 = elements.length() - 1; i >= 0; i--) {
@@ -1888,36 +1881,31 @@ type struct DropInserter {
         }
     }
 
-    /// The bindings of an enum pattern matched against a value of `value_ty`,
-    /// in element order, nested patterns included, onto `out`: each `_`
-    /// standing for an element whose type needs releasing is bound to a
-    /// hidden name first.
-    collect_owned_elements(mut &this, epat: mut EnumPattern*, value_ty: TypeRef,
+    /// The bindings of an enum or tuple pattern matched against a value of
+    /// `value_ty`, in element order, nested patterns included, onto `out`:
+    /// each `_` standing for an element whose type needs releasing is bound
+    /// to a hidden name first.
+    collect_owned_elements(mut &this, pat: Pattern*, value_ty: TypeRef,
                            out: mut [mut PatternBinding*]*) -> void {
-        const variant: i64 = match (epat.resolved_member) { MemberPin::Variant(v) => { v } _ => { -1 } };
-        const payloads: [TypeRef] = this.arena.variant_payload_types(value_ty, variant);
-        for (mut pos: i64 = 0; pos < epat.elements.length() && pos < payloads.length(); pos++) {
-            match (epat.elements[pos]) {
-                PatternElement::Binding(pb) => { out.push(pb); }
-                PatternElement::Wildcard(w) => {
-                    if (!this.type_needs_drop(payloads[pos])) { continue; }
-                    const hidden: PassLocal = this.mint_local(this.intern.intern(
-                        fmt::format("__match_rest%d", this.discard_seq).as_str()));
-                    this.discard_seq = this.discard_seq + 1;
-                    const pb: mut PatternBinding* = new PatternBinding {
-                        name: hidden.name, span: w.span, sym_id: hidden.binding,
-                        resolved_type: payloads[pos], written_mut: false,
-                        aliases_caller: false, generated: true,
-                    };
-                    epat.elements[pos] = PatternElement::Binding(pb);
-                    out.push(pb);
-                }
-                PatternElement::Sub(sub) => {
-                    const sub_enum: mut EnumPattern* = sub.pattern.enum_payload();
-                    if (sub_enum != null) { this.collect_owned_elements(sub_enum, payloads[pos], out); }
-                }
-                _ => { }
-            }
+        if (pat == null) { return; }
+        const elements: [TypeRef] = pat.element_types(this.arena, value_ty);
+        for (mut pos: i64 = 0; pos < pat.element_count() && pos < elements.length(); pos++) {
+            const bound: mut PatternBinding* = pat.binding_element(pos);
+            if (bound != null) { out.push(bound); continue; }
+            const sub: Pattern* = pat.sub_element(pos);
+            if (sub != null) { this.collect_owned_elements(sub, elements[pos], out); continue; }
+            const wildcard: SourceSpan = pat.wildcard_element(pos);
+            if (!wildcard.has_location() || !this.type_needs_drop(elements[pos])) { continue; }
+            const hidden: PassLocal = this.mint_local(this.intern.intern(
+                fmt::format("__match_rest%d", this.discard_seq).as_str()));
+            this.discard_seq = this.discard_seq + 1;
+            const pb: mut PatternBinding* = new PatternBinding {
+                name: hidden.name, span: wildcard, sym_id: hidden.binding,
+                resolved_type: elements[pos], written_mut: false,
+                aliases_caller: false, generated: true,
+            };
+            pat.set_element(pos, PatternElement::Binding(pb));
+            out.push(pb);
         }
     }
 
