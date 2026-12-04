@@ -1722,6 +1722,8 @@ for (name in names.iterate_references()) { fmt::println(f"{*name}"); }  // borro
 for (name in names) { fmt::println(f"{name}"); }  // consumes: `names` is moved
 ```
 
+A loop variable the body never reads is warned about as an unused local is (`W0001`), with `_` in its place as the fix: `for (_ in 0..3) { ... }` runs the body three times and names nothing. A name that begins with `_` is not warned about.
+
 The binding may be a tuple pattern instead of a name, taking each item apart as a tuple destructuring declaration does ([section 2.6](#tuple-patterns)): patterns nest, an element may be `_`, and the item must be a tuple of as many elements as the pattern writes (`E0361`, `E0362`). The loop's arm binds the item to a hidden local, and the body's block begins `mut <pattern> = item;`, so each name owns its element for one iteration: an element the body gives away is not released again, and every other element, a `_` one included, is released at the end of the iteration, after `continue` and `break` too. As with a name, every name the pattern binds is writable.
 
 ```cryo
