@@ -1026,7 +1026,7 @@ declaration* it introduces an implement block - the two never overlap.)
   the combinator on the producing expression instead
   (`arr.iter().take(2).count()`).  The standard library's adapters are
   themselves returned as `implement Iterator<...>`, so a named local holding
-  one is typed by the trait (`mut z: implement Iterator<Pair<i32, i32>> =
+  one is typed by the trait (`mut z: implement Iterator<(i32, i32)> =
   a.zip(b);`) and driven with `next`, `for` or a consuming method.
 
 To accept *any* iterator as a **parameter**, use a generic with a trait bound
