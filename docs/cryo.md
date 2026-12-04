@@ -2046,7 +2046,7 @@ match (make_pair()) {
 
 An arm with alternatives does not know, where it ends, which alternative matched, so it cannot give a value away while a `_` in one of them stands for an element that needs releasing (`E0463`); write each alternative as an arm of its own.
 
-The alternatives of an or-pattern bind **one** variable per name, whichever alternative matched, so every alternative must bind the same names, each at the same type and each written `mut` alike; otherwise the arm is refused (`E0407`):
+The alternatives of an or-pattern bind **one** variable per name, whichever alternative matched, so every alternative must bind the same names, each at the same type and each written `mut` alike; otherwise the arm is refused (`E0407`). Each alternative binds a name from the place it names, so `Shape::Left(_, v) | Shape::Right(v, _)` reads the second payload of a `Left` and the first of a `Right`, and `(0, x) | (x, 1)` reads whichever element its matching alternative names:
 
 ```cryo
 match (s) {

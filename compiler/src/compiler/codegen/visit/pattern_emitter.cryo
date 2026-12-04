@@ -5,7 +5,7 @@
 /// lowering (literal, identifier, enum-tag).  Shared by the `match`
 /// statement (`visit_match_stmt`) and the `match` expression
 /// (`visit_match_expr`); both pass through `prepare_match_subject`
-/// + `IRGeneratorVisitor::emit_match_dispatch` + `bind_arm_enum_payloads`.
+/// + `IRGeneratorVisitor::emit_match_dispatch` + `bind_arm`.
 ///
 /// Held by IRGeneratorVisitor (not by CodegenContext), so this module
 /// can safely import `compiler::codegen::context` and hold the context
@@ -26,7 +26,7 @@ import compiler::resolver::{ intern_table };
 import std::ffi::libc;
 import std::fmt;
 import compiler::ast::pattern::{
-    BindingPattern, ConstantPattern, EnumPattern, LiteralPattern, MatchArmNode, Pattern, PatternKind,
+    BindingPattern, BoundName, ConstantPattern, EnumPattern, LiteralPattern, MatchArmNode, Pattern, PatternKind,
     RangePattern, TuplePattern
 };
 import compiler::diag::{ ErrorCode };
@@ -38,6 +38,7 @@ import compiler::codegen::util::{ CodegenUtil };
 import compiler::codegen::visit::ir_generator::{ IRGeneratorVisitor };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::res::{ DefId, Res, ResSlot };
+import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::compound::{ PointerType, ReferenceType };
 import compiler::types::generic::{ InstantiatedType };
@@ -67,15 +68,25 @@ type struct MatchSubjectInfo {
 }
 
 
+/// The slot of a name an arm's alternatives bind, in one function: the
+/// alternative that matched stores where it put the name, and the arm's
+/// guard and body read it (`PatternEmitter::alternative_entry`).
+type struct AlternativePlace {
+    binding:  SymbolID;
+    enclosing_function: LValue;
+    slot:               LValue;
+}
+
 type struct PatternEmitter {
     // Back-pointer set by wire().  Null until wire() runs.
     cg: mut CodegenContext*;
+    alternative_places: [AlternativePlace];
 
     /// Stage 1 of two-phase init.  Produces a PatternEmitter with a null
     /// back-pointer; the parent IRGeneratorVisitor calls `wire()` after it
     /// is at its stable (heap) address.
     static null() -> PatternEmitter {
-        return PatternEmitter { cg: null };
+        return PatternEmitter { cg: null, alternative_places: [] };
     }
 
     /// Stage 2: store the context back-pointer.  Must be called from
@@ -225,38 +236,111 @@ type struct PatternEmitter {
 
     // Arm payload binding
 
-    /// Extract enum variant payload bindings into named values in the current scope.
-    /// No-op unless the arm's pattern is an enum pattern with bindings.
-    ///
-    /// Registers each binding as a pointer to its storage (`binding_place`).
-    /// `codegen_identifier` treats named values as lvalues, so `codegen_rvalue`
-    /// loads through the ptr.
-    bind_arm_enum_payloads(mut &this, arm: MatchArmNode*, minfo: MatchSubjectInfo) -> void {
-        if (!minfo.subject_ptr.is_valid()) { return; }
-        if (minfo.tuple_llvm.is_valid()) {
-            for (mut p: i64 = 0; p < arm.patterns.length(); p++) {
-                const tuple: TuplePattern* = if (arm.patterns[p] != null) { arm.patterns[p].tuple_payload() } else { null };
-                if (tuple == null) { continue; }
-                this.bind_tuple_elements_rec(tuple, minfo.subject_ty, minfo.tuple_llvm,
-                                             minfo.subject_ptr, minfo.in_place);
-                return;
-            }
+    /// Bind the names `arm` binds in the current scope, for its guard or its
+    /// body.  Each is registered as a pointer to its storage, which
+    /// `codegen_rvalue` loads through.  When the arm's alternatives bind
+    /// names (`A(_, v) | B(v, _)`), each alternative places them by its own
+    /// layout, so they are read from the slots the alternative that matched
+    /// filled (`alternative_entry`); otherwise the arm's one pattern binds
+    /// them where they lie.
+    bind_arm(mut &this, arm: MatchArmNode*, minfo: MatchSubjectInfo) -> void {
+        if (arm.patterns.length() == 0 || arm.patterns[0] == null) { return; }
+        if (!PatternEmitter::binds_per_alternative(arm)) {
+            this.bind_pattern(arm.patterns[0], minfo);
             return;
         }
-        if (minfo.enum_type == null || !minfo.enum_llvm.is_valid()) { return; }
+        const enclosing_function: LValue = this.cg.builder.get_insert_block().get_parent();
+        mut names: [BoundName] = [];
+        arm.patterns[0].bound_names(&names);
+        for (mut k: i64 = 0; k < names.length(); k++) {
+            const slot: LValue = this.alternative_slot(names[k].sym, enclosing_function);
+            if (!slot.is_valid()) { continue; }
+            this.cg.values.set(names[k].sym, this.cg.builder.build_load(
+                LType::pointer_to(LType::i8()), slot, "match.alternative.place"));
+        }
+    }
 
-        for (mut p: i64 = 0; p < arm.patterns.length(); p++) {
-            const pat: Pattern* = arm.patterns[p];
-            if (pat == null) { continue; }
-            const epat: EnumPattern* = pat.enum_payload();
-            if (epat == null || !epat.has_bindings()) { continue; }
+    /// Whether `arm` has alternatives that bind names.  The name layer gives
+    /// each name one binding across the alternatives and the type check
+    /// holds every alternative to the same names, so the first alternative
+    /// answers for all of them.
+    static binds_per_alternative(arm: MatchArmNode*) -> boolean {
+        if (arm.patterns.length() < 2 || arm.patterns[0] == null) { return false; }
+        mut names: [BoundName] = [];
+        arm.patterns[0].bound_names(&names);
+        return names.length() > 0;
+    }
 
-            this.bind_enum_payloads_rec(epat, minfo.enum_type, minfo.enum_llvm,
-                                        minfo.subject_ptr, minfo.in_place);
+    /// Where alternative `p` of `arm` goes when it matches: `target` itself
+    /// unless the arm's alternatives bind names.  Then it is a block of the
+    /// alternative's own, which binds the names where this alternative puts
+    /// them, stores each one's place into the name's slot and goes on to
+    /// `target`.  The builder is left where it was.
+    alternative_entry(mut &this, arm: MatchArmNode*, p: i64, target: LBasicBlock,
+                      minfo: MatchSubjectInfo, current_fn: LValue, name_prefix_text: string) -> LBasicBlock {
+        if (!PatternEmitter::binds_per_alternative(arm) || arm.patterns[p] == null) { return target; }
+        const resume: LBasicBlock = this.cg.builder.get_insert_block();
+        const entry: LBasicBlock = LBasicBlock::append(current_fn,
+            fmt::format("%s.alternative", name_prefix_text).into_raw());
+        this.cg.builder.position_at_end(entry);
+        this.cg.values.push_scope();
+        this.bind_pattern(arm.patterns[p], minfo);
+        mut names: [BoundName] = [];
+        arm.patterns[p].bound_names(&names);
+        for (mut k: i64 = 0; k < names.length(); k++) {
+            const place: LValue = this.cg.values.get(names[k].sym);
+            const slot: LValue = this.alternative_slot(names[k].sym, current_fn);
+            if (place.is_valid() && slot.is_valid()) {
+                this.cg.builder.build_store(place, slot);
+            }
+        }
+        this.cg.values.pop_scope();
+        this.cg.builder.build_br(target);
+        this.cg.builder.position_at_end(resume);
+        return entry;
+    }
 
-            // Only bind for the first enum pattern in this arm (multi-pattern
-            // arms with different variants can't share bindings anyway).
-            return;
+    /// The slot holding the place of `binding`, a name an arm's alternatives
+    /// bind, in `function`: made in its entry block on first use.  Keyed by
+    /// the function too, since every instance of a generic function emits
+    /// the same arm.
+    alternative_slot(mut &this, binding: SymbolID, enclosing_function: LValue) -> LValue {
+        for (mut i: i64 = 0; i < this.alternative_places.length(); i++) {
+            const known: AlternativePlace = this.alternative_places[i];
+            if (known.binding.equals(binding) && known.enclosing_function.raw == enclosing_function.raw) {
+                return known.slot;
+            }
+        }
+        const slot: LValue = this.cg.flow.create_entry_alloca(enclosing_function, "match.alternative.slot",
+            LType::pointer_to(LType::i8()));
+        if (slot.is_valid()) {
+            this.alternative_places.push(AlternativePlace {
+                binding: binding, enclosing_function: enclosing_function, slot: slot,
+            });
+        }
+        return slot;
+    }
+
+    /// Bind the names one pattern of an arm binds, each where it lies in the
+    /// subject: a name binding the whole subject, an enum pattern's payloads
+    /// or a tuple pattern's elements.
+    bind_pattern(mut &this, pat: Pattern*, minfo: MatchSubjectInfo) -> void {
+        if (pat == null || !minfo.subject_ptr.is_valid()) { return; }
+        match (pat.kind) {
+            PatternKind::Binding(b) => { this.bind_whole_subject(b, minfo); }
+            PatternKind::Tuple(tuple) => {
+                if (minfo.tuple_llvm.is_valid()) {
+                    this.bind_tuple_elements_rec(tuple, minfo.subject_ty, minfo.tuple_llvm,
+                                                 minfo.subject_ptr, minfo.in_place);
+                }
+            }
+            PatternKind::Enum(epat) => {
+                if (minfo.enum_type != null && minfo.enum_llvm.is_valid() && epat.has_bindings()) {
+                    this.bind_enum_payloads_rec(epat, minfo.enum_type, minfo.enum_llvm,
+                                                minfo.subject_ptr, minfo.in_place);
+                }
+            }
+            _ => { }
         }
     }
 
@@ -402,51 +486,35 @@ type struct PatternEmitter {
         }
     }
 
-    /// Materialize a top-level bare-identifier binding (`x => ...` /
-    /// `x if (cond) => ...`), which binds the whole subject to a name. The
-    /// binding is registered as a pointer-to-storage so `codegen_rvalue`
-    /// loads through it like any local. `minfo.subject_ptr` is already a
-    /// pointer for ADT enums (and reference/pointer subjects); for a scalar
-    /// or simple-enum subject it is the SSA value, so we spill it to a fresh
-    /// alloca first. Called in both the arm body and the guard block so each
-    /// sees the binding. No-op for wildcard / enum / literal patterns.
-    bind_arm_value_bindings(mut &this, arm: MatchArmNode*,
-                            minfo: MatchSubjectInfo) -> void {
-        for (mut p: i64 = 0; p < arm.patterns.length(); p++) {
-            const pat: Pattern* = arm.patterns[p];
-            if (pat == null) { continue; }
-            const binding: BindingPattern* = match (pat.kind) {
-                PatternKind::Binding(b) => { b }
-                _                       => { null }
-            };
-            if (binding == null) { continue; }
-            if (!minfo.subject_ptr.is_valid()) { continue; }
-
-            // Already an addressable slot (e.g. an ADT enum's alloca/ptr): bind
-            // it as `binding_place` says. Otherwise spill the value into a
-            // fresh slot of the subject's type.
-            mut slot: LValue = minfo.subject_ptr;
-            const sp_ty: mut void* = llvm::LLVMTypeOf(minfo.subject_ptr.raw);
-            const is_ptr: boolean = sp_ty != null
-                && LType::kind_of(sp_ty) == LTypeKind::Pointer;
-            if (is_ptr && minfo.in_place) {
-                slot = this.binding_place(minfo.subject_ptr, binding.binding_type,
-                    this.cg.type_mapper.map_type(binding.binding_type), false, true);
-            } else if (!is_ptr) {
-                const vty: LType = this.cg.type_mapper.map_type(minfo.subject_ty);
-                if (!vty.is_valid()) { continue; }
-                // Hoisted like `match.subj` above: a `match` in a loop body
-                // would otherwise spill the subject into a fresh slot every
-                // iteration and reclaim none of them.  One slot serves every
-                // iteration because the store below precedes every read of the
-                // binding within the arm that reads it.
-                slot = this.cg.flow.temp_slot(vty, "match.bind");
-                if (!slot.is_valid()) { continue; }
-                this.cg.builder.build_store(minfo.subject_ptr, slot);
-            }
-            this.cg.values.set(binding.binding_sym, slot);
-            return;
+    /// Bind a name that binds the whole subject (`x => ...`), registered as
+    /// a pointer to storage so `codegen_rvalue` loads through it like any
+    /// local.  `minfo.subject_ptr` is already a pointer for ADT enums (and
+    /// reference/pointer subjects); for a scalar or simple-enum subject it is
+    /// the SSA value, so it is spilled to a slot first.
+    bind_whole_subject(mut &this, binding: BindingPattern*, minfo: MatchSubjectInfo) -> void {
+        // Already an addressable slot (e.g. an ADT enum's alloca/ptr): bind
+        // it as `binding_place` says. Otherwise spill the value into a
+        // fresh slot of the subject's type.
+        mut slot: LValue = minfo.subject_ptr;
+        const sp_ty: mut void* = llvm::LLVMTypeOf(minfo.subject_ptr.raw);
+        const is_ptr: boolean = sp_ty != null
+            && LType::kind_of(sp_ty) == LTypeKind::Pointer;
+        if (is_ptr && minfo.in_place) {
+            slot = this.binding_place(minfo.subject_ptr, binding.binding_type,
+                this.cg.type_mapper.map_type(binding.binding_type), false, true);
+        } else if (!is_ptr) {
+            const vty: LType = this.cg.type_mapper.map_type(minfo.subject_ty);
+            if (!vty.is_valid()) { return; }
+            // Hoisted like `match.subj` above: a `match` in a loop body
+            // would otherwise spill the subject into a fresh slot every
+            // iteration and reclaim none of them.  One slot serves every
+            // iteration because the store below precedes every read of the
+            // binding within the arm that reads it.
+            slot = this.cg.flow.temp_slot(vty, "match.bind");
+            if (!slot.is_valid()) { return; }
+            this.cg.builder.build_store(minfo.subject_ptr, slot);
         }
+        this.cg.values.set(binding.binding_sym, slot);
     }
 
 
@@ -454,7 +522,9 @@ type struct PatternEmitter {
 
     /// Emit the comparison chain for one match arm into the current block.
     /// Handles OR-patterns (`a | b | c => ...`): every pattern is tested in
-    /// turn, each branching to `arm_bb` on a hit; a miss falls through to the
+    /// turn, each branching on a hit to `arm_bb`, through the alternative's
+    /// own entry when the alternatives bind names (`alternative_entry`); a
+    /// miss falls through to the
     /// next pattern's test, and the final miss falls through to `next_bb`.
     /// A wildcard pattern branches unconditionally (later OR alternatives are
     /// dead).  `name_prefix` namespaces the synthesised intermediate blocks
@@ -485,16 +555,18 @@ type struct PatternEmitter {
                 miss_bb = LBasicBlock::append(current_fn,
                     fmt::format("%s.or", name_prefix).into_raw());
             }
+            const hit_bb: LBasicBlock = this.alternative_entry(arm, p, arm_bb, minfo, current_fn,
+                                                               name_prefix_text);
 
             if (pat.is_irrefutable()) {
                 // Wildcard and bare-identifier bindings match unconditionally
                 // (an identifier binds the whole subject, like `_` but named);
                 // branch straight to the arm body. Any later OR alternatives
                 // are unreachable. The binding itself is materialized by
-                // `bind_arm_value_bindings` in the arm/guard block. A name the
+                // `bind_arm` in the arm/guard block. A name the
                 // resolver found to be a constant's is a `Constant` pattern,
                 // compared below.
-                this.cg.builder.build_br(arm_bb);
+                this.cg.builder.build_br(hit_bb);
                 return;
             }
 
@@ -523,7 +595,7 @@ type struct PatternEmitter {
                     // none branched above.
                     if (minfo.tuple_llvm.is_valid()) {
                         this.emit_tuple_pattern_test(tuple, minfo.subject_ty, minfo.tuple_llvm,
-                            minfo.subject_ptr, arm_bb, miss_bb, current_fn, name_prefix_text);
+                            minfo.subject_ptr, hit_bb, miss_bb, current_fn, name_prefix_text);
                         handled = true;
                     }
                 }
@@ -533,10 +605,10 @@ type struct PatternEmitter {
                         // Payload literals (`Some(5)`) or nested sub-patterns
                         // (`Some(Some(n))`) need value/tag checks beyond the
                         // outer tag. Emit the full recursive test, which
-                        // terminates the block by branching to arm_bb (full
+                        // terminates the block by branching to hit_bb (full
                         // match) / miss_bb.
                         this.emit_enum_pattern_test(epat, minfo.enum_type,
-                            minfo.enum_llvm, minfo.subject_ptr, arm_bb, miss_bb,
+                            minfo.enum_llvm, minfo.subject_ptr, hit_bb, miss_bb,
                             current_fn, name_prefix_text);
                         handled = true;
                     } else if (minfo.enum_type != null && minfo.tag_val.is_valid()) {
@@ -563,7 +635,7 @@ type struct PatternEmitter {
             if (handled) {
                 // The pattern emitted its own terminating branches.
             } else if (cmp.is_valid()) {
-                this.cg.builder.build_cond_br(cmp, arm_bb, miss_bb);
+                this.cg.builder.build_cond_br(cmp, hit_bb, miss_bb);
             } else {
                 // The pattern produced no comparison.  Sema refuses a
                 // pattern whose kind is not the subject's type, so reaching
