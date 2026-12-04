@@ -783,6 +783,40 @@ the refusal and the census log, and showing the two runs that can judge such
 a change: the default one, or `--baseline-stdlib` against a commit whose
 stdlib has that API.
 
+verify builds the baseline compiler from REV's `compiler/src` with the pin
+in `bin/`.  A pin stricter than REV's source - one that refuses a line REV
+wrote, as a pin that checks variant arguments refuses a read-only local
+passed where `mut` is wanted - builds no baseline, and the run fails at the
+baseline build.  Verify then against a synthetic baseline: REV with only the
+edits the new pin requires, each the smallest that makes the refused line
+compile (a `mut` added, never a behaviour changed), so the two compilers
+still differ by the change alone.  Find the edits by building REV's
+compiler with the pin, outside the tree:
+
+```bash
+mkdir -p <scratch>/base && git archive REV compiler runtime stdlib | tar -x -C <scratch>/base
+cd <scratch>/base/compiler && <tree>/bin/cryo build . --build-dir=<scratch>/base-build
+```
+
+Edit only the lines it refuses, in that copy, and build again until it
+builds.  Then make the synthetic commit from REV's tree with each edited
+file's blob put in place, and verify against it:
+
+```bash
+export GIT_INDEX_FILE=<scratch>/index
+git read-tree REV
+git update-index --cacheinfo 100644,$(git hash-object -w <scratch>/base/<path>),<path>   # each edited file
+tree=$(git write-tree); unset GIT_INDEX_FILE
+git update-ref refs/scratch/verify-base $(git commit-tree $tree -p REV -m "REV, built by the new pin")
+make verify ARGS="--baseline refs/scratch/verify-base --require-identical"
+git update-ref -d refs/scratch/verify-base
+```
+
+The edits are part of the baseline's compiler, so an edit that changed what
+that compiler emits would hide or invent a move: keep each to the line the
+pin refuses, and list them in the run's report.  The baseline's cache key is
+its trees, so the same edits made again reuse the compiler already built.
+
 A baseline compiler lives in its home with the libraries it loads (on
 Windows `LLVM-C.dll` and `libclang.dll`, linked from `bin/`), and everything
 it runs is given a PATH holding no directory with either, so it loads its

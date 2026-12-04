@@ -240,6 +240,12 @@ not done. The remaining limits are here so nobody rediscovers them:
 
   The baseline's cache key is its trees, so a synthetic commit rebuilt
   later from the same files reuses the compiler already built.
+- **A pin stricter than the baseline's source builds no baseline.** verify
+  builds REV's `compiler/src` with the pin, so after a repin whose pin
+  refuses a line REV wrote, the run fails at the baseline build.  Verify
+  against REV plus only the smallest edits the new pin requires, each kept
+  to the refused line: docs/testing.md ("Declaring what a change moves")
+  has the recipe.
 - **A stdlib-only change moves nothing verify compares by default** - both
   sides build against the tree's stdlib.  `make verify ARGS="--baseline REV
   --baseline-stdlib --require-identical"` builds the baseline compiler AND
