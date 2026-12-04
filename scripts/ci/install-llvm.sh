@@ -82,10 +82,12 @@ write_cache_tarball() {
     # toolchain whose libclang could not resolve <stddef.h>: clang's resource
     # headers are not all under /usr/lib/llvm-N, and exactly where they land
     # varies with the packaging.  Capturing the package file lists makes a
-    # restore equal to the fresh install by construction.
+    # restore equal to the fresh install by construction.  clang-tools-N is
+    # here for c-index-test-N, which clang_resource_ok runs on every restore:
+    # without it every cache hit failed its own smoke test and reinstalled.
     local pkgs=(
         "llvm-${LLVM_MAJOR}" "llvm-${LLVM_MAJOR}-dev" "llvm-${LLVM_MAJOR}-runtime"
-        "clang-${LLVM_MAJOR}" "libclang1-${LLVM_MAJOR}"
+        "clang-${LLVM_MAJOR}" "clang-tools-${LLVM_MAJOR}" "libclang1-${LLVM_MAJOR}"
         "libclang-common-${LLVM_MAJOR}-dev" "libclang-cpp${LLVM_MAJOR}"
         "libpolly-${LLVM_MAJOR}-dev" "libclang-${LLVM_MAJOR}-dev" "libllvm${LLVM_MAJOR}"
         "lld-${LLVM_MAJOR}" "liblld-${LLVM_MAJOR}"
