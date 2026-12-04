@@ -21,11 +21,12 @@
 ///!
 ///!   * W0001 (unused variable) - a local `const`/`mut` binding that is never
 ///!     referenced, a name a destructuring declaration binds among them (a
-///!     tuple pattern's, a `for` loop's included).  A leading-underscore name
-///!     (`_scratch`) opts out, as a deliberate mark of an unused name, and so
-///!     does a tuple pattern's `_`.  The fix discards a tuple element with
-///!     `_`; a struct pattern binds every field, so there it renames the
-///!     field's local `_name`.
+///!     tuple pattern's, a `for` loop's included), and a name a `match` arm's
+///!     pattern binds.  A leading-underscore name (`_scratch`) opts out, as a
+///!     deliberate mark of an unused name, and so does a tuple pattern's `_`.
+///!     The fix discards a tuple element or an arm's name with `_`; a struct
+///!     pattern binds every field, so there it renames the field's local
+///!     `_name`, and a name written `mut` is renamed `_name`.
 ///!
 ///!   * W0002 (unused function/method) - a PRIVATE, module-local function or
 ///!     method that no call site targets.  Method usage is read from the
@@ -76,12 +77,15 @@ import compiler::ast::expression::{
 };
 import compiler::ast::walk::{ Walk };
 import compiler::ast::node::{ ProgramNode };
-import compiler::ast::pattern::{ MatchArmNode, Pattern, StaticMatchArmNode };
+import compiler::ast::pattern::{ MatchArmNode, Pattern, PatternKind, StaticMatchArmNode };
+import compiler::ast::{ PatternBinding };
 import compiler::ast::statement::{ BlockStmt, DeclStmt, MatchStmt, Stmt, StmtKind };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::diag::suggestion::{ Suggestion };
+import compiler::diag::suggestion::{ Applicability, Suggestion, SuggestionPart };
 import compiler::resolver::resolution_map::{ ResolutionMap };
+import compiler::resolver::symbol_id::{ SymbolID };
+import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::resolver::{ Resolver };
 import compiler::decl_index::{ OverloadId };
 import compiler::utils::keyword::{ Keyword };
@@ -141,6 +145,114 @@ type struct UnreachableArms {
 }
 
 implement trait Walk for struct UnreachableArms {
+    walk_match_expr(mut &this, e: mut ExpressionNode*, n: MatchExpr*) -> void {
+        this.check_arms(&n.arms);
+        MatchExpr::walk_children(n, this);
+    }
+
+    walk_match_stmt(mut &this, s: Stmt*, n: MatchStmt*) -> void {
+        this.check_arms(&n.arms);
+        MatchStmt::walk_children(n, this);
+    }
+
+    walk_lambda(mut &this, e: mut ExpressionNode*, n: LambdaExpr*) -> void {
+        if (n.captured_names.length() > 0) { return; }
+        LambdaExpr::walk_children(n, this);
+    }
+}
+
+
+/// A name an arm's pattern binds: the binding, its spelling, where it is
+/// written and whether `mut` is written before it.
+type struct ArmName {
+    binding:     SymbolID;
+    name:        SymbolStr;
+    span:        SourceSpan;
+    written_mut: boolean;
+}
+
+/// Every `match` in a body, statement or expression, at any depth: a name an
+/// arm's pattern binds that nothing reads is unused (W0001), as a local is.
+/// The alternatives of one arm (`A(v) | B(v)`) bind one value under each
+/// name, declared where the first alternative writes it, so the name is
+/// judged there and the fix discards it in every alternative.  A pattern or
+/// a name the compiler wrote is skipped, and so is a `_`-prefixed name.  A
+/// capturing lambda's body is left to its closure's `__call__`, which is
+/// checked as a method.
+type struct UnusedPatternNames {
+    ctx:   mut CompilationContext*;
+    used:  HashMap<u64, boolean, GlobalAllocator, FnvHasher>*;
+    names: [ArmName];
+
+    check_arms(mut &this, arms: &[mut MatchArmNode*]) -> void {
+        if (this.used == null) { return; }
+        for (mut i: i64 = 0; i < arms.length(); i++) {
+            const arm: MatchArmNode* = arms[i];
+            if (arm == null || arm.generated) { continue; }
+            this.names = [];
+            for (mut p: i64 = 0; p < arm.patterns.length(); p++) { this.collect(arm.patterns[p]); }
+            for (mut n: i64 = 0; n < this.names.length(); n++) {
+                mut first: boolean = true;
+                for (mut earlier: i64 = 0; earlier < n; earlier++) {
+                    if (this.names[earlier].binding.key() == this.names[n].binding.key()) { first = false; }
+                }
+                if (first) { this.check_name(n); }
+            }
+        }
+    }
+
+    /// Record the names `pat` binds, nested patterns included.
+    collect(mut &this, pat: Pattern*) -> void {
+        if (pat == null || pat.generated) { return; }
+        match (pat.kind) {
+            PatternKind::Binding(b) => {
+                this.names.push(ArmName { binding: b.binding_sym, name: b.name, span: pat.span, written_mut: false });
+            }
+            _ => {
+                for (mut pos: i64 = 0; pos < pat.element_count(); pos++) {
+                    const pb: PatternBinding* = pat.binding_element(pos);
+                    if (pb == null) {
+                        this.collect(pat.sub_element(pos));
+                    } else if (!pb.generated) {
+                        this.names.push(ArmName { binding: pb.sym_id, name: pb.name, span: pb.span, written_mut: pb.written_mut });
+                    }
+                }
+            }
+        }
+    }
+
+    /// W0001 for `names[n]` when nothing reads it.  The fix writes `_` in
+    /// place of the name in every alternative, or, after a `mut`, `_` before
+    /// it.
+    check_name(mut &this, n: i64) -> void {
+        const first: ArmName = this.names[n];
+        if (!first.binding.is_valid() || !first.span.has_location()) { return; }
+        const bound: string = this.ctx.resolve_str(first.name);
+        if (bound == "" || Str::new(bound).starts_with("_")) { return; }
+        if (this.used.contains_key(&ResolutionMap::make_key(first.span))) { return; }
+        mut parts: [SuggestionPart] = [];
+        for (mut k: i64 = n; k < this.names.length(); k++) {
+            const at: ArmName = this.names[k];
+            if (at.binding.key() != first.binding.key()) { continue; }
+            if (at.written_mut) {
+                parts.push(SuggestionPart::new(SourceSpan::new(at.span.file, at.span.start_line, at.span.start_col,
+                                                               at.span.start_line, at.span.start_col), "_"));
+            } else {
+                parts.push(SuggestionPart::new(at.span, "_"));
+            }
+        }
+        mut diag: Diagnostic = Diagnostic::warning(
+            ErrorCode::W0001_UNUSED_VARIABLE,
+            fmt::format("unused variable `%s`; prefix it with `_` to silence this warning", bound));
+        diag = diag.at_with_label(first.span, "bound here and never used");
+        const message: String = if (first.written_mut) { fmt::format("rename it `_%s`", bound) }
+                                else { String::from("discard it with `_`") };
+        diag = diag.suggest(Suggestion::multipart(parts, message, Applicability::MachineApplicable));
+        this.ctx.emit_diagnostic(diag);
+    }
+}
+
+implement trait Walk for struct UnusedPatternNames {
     walk_match_expr(mut &this, e: mut ExpressionNode*, n: MatchExpr*) -> void {
         this.check_arms(&n.arms);
         MatchExpr::walk_children(n, this);
@@ -282,6 +394,10 @@ type struct DeadCodeChecker {
         }
         mut arms: UnreachableArms = UnreachableArms { ctx: this.ctx };
         arms.walk_stmt(body);
+        if (body_resolved) {
+            mut pattern_names: UnusedPatternNames = UnusedPatternNames { ctx: this.ctx, used: this.used, names: [] };
+            pattern_names.walk_stmt(body);
+        }
         this.body_resolved = true;
     }
 
