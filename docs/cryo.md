@@ -4133,7 +4133,20 @@ delete p;
 delete o;
 ```
 
-`new T { .. }` places a struct literal on the heap and yields a `T*`; `new E::V(args)` does the same for an enum variant.  Parentheses after the name build only a variant: `new Point(1, 2)` is refused (`E0117`).
+`new T { .. }` places a struct literal on the heap and yields a `T*`; `new E::V` does the same for a unit variant.
+
+**Placing a call's value (`new Path(args)`).** `new` followed by a call places the value the call returns and yields a pointer to it:
+
+```cryo
+const defs: mut DefTable* = new DefTable::new(intern);   // a static method's value
+const cell: Cell<i32>* = new Cell<i32>::make(5);         // a generic type's, its arguments on the type
+const some: Option<i64>* = new Option<i64>::Some(41);    // a variant's
+const pair: (i32, i32)* = new make_pair(3, 4);           // a function's
+const p: geo::Point* = new geo::Point::origin();         // through a module path
+delete defs;
+```
+
+The call is the call `Path(args)` written anywhere else: its path is resolved, its arguments checked and moved, and an argument left to inference inferred against the expected pointer's pointee, as for any call. Generic arguments written on a segment before the last are its scope's (`Cell<i32>::make`). The call runs first, then the storage is taken - from the value type's own `Allocate`, if it has one, else from the global allocator - and the value is moved into it. Nothing releases it where the `new` is written: `delete` releases it, its `Drop` first. A struct is not a function, so `new Point(1, 2)` is refused as `Point(1, 2)` is (`E0231`); a call that returns no value leaves nothing to place (`E0200`). A path naming a variant without parentheses names it in an enum only: `new Table::new` after a struct is refused (`E0640`).
 
 **Array allocation (`new T[n]`):**
 
@@ -4152,7 +4165,7 @@ type trait Allocate {
 }
 ```
 
-`new T { ... }` of a struct that implements `Allocate` takes its storage from `T::allocate(size, align)`, with `T`'s size and alignment 16; the literal is then stored into it as for any `new`. `new T[n]` of such an element type takes the block from the same `allocate`. A type with no implementation uses the global allocator, unchanged.
+`new T { ... }` of a struct that implements `Allocate`, and `new Path(args)` whose value is one, takes its storage from `T::allocate(size, align)`, with `T`'s size and alignment 16; the literal or the value is then stored into it as for any `new`. `new T[n]` of such an element type takes the block from the same `allocate`. A type with no implementation uses the global allocator, unchanged.
 
 **When there is no memory.** `new`, `new T[n]`, a boxed enum variant and the heap storage of an array literal store into the storage their allocator returns without checking it, so no allocator that serves them returns null. The global allocator does not: when it has no memory it writes `out of memory allocating <size> bytes` to stderr and ends the process with exit code 101. It does not unwind, under either panic strategy, since an unwind runs drops and a drop may need memory; no `catch_unwind` sees it. A type's own `allocate` keeps the same contract: with no memory left it ends the program itself (a panic) rather than returning null. A program that can recover from running out allocates through an `Allocator` (`GlobalAllocator::allocate`, `Box::try_new`), which returns the error instead.
 

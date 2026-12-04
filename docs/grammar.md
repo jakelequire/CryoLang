@@ -445,8 +445,11 @@ StructLit          ::= Ident TurbofishArgs?
 ArrayLit           ::= "[" (Expr ("," Expr)*)? "]"
                      | "[" Expr ";" Expr "]"
 NewExpr            ::= "new" Type ("(" ArgList? ")")?
-                       (* arguments build an enum variant, `new E::V(x)`;
-                          on any other type they are refused (E0117) *)
+                       (* with arguments, the value of the call `Path(args)`
+                          is placed: a variant's, a static method's, a
+                          function's.  Generic arguments before the last
+                          segment are the scope's, `new Cell<i32>::make(5)`.
+                          Without them, a type or a unit variant `new E::V` *)
                      | "new" Type "[" Expr "]"
                      | "new" Type "{" Ident ":" Expr
                                   ("," Ident ":" Expr)* ","? "}"

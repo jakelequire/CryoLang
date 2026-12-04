@@ -1,8 +1,8 @@
 /// New / Delete Emitter
 ///
-/// `new T { fields }` takes storage from `T`'s `Allocate` or else the
-/// global allocator and stores the struct literal's field inits;
-/// `new E::V(args)` boxes an enum variant.
+/// `new T { fields }` and `new Path(args)` take storage from `T`'s
+/// `Allocate` or else the global allocator, and store the struct literal's
+/// field inits or the call's value; `new E::V` boxes a unit variant.
 ///
 /// `delete ptr` is the manual-memory dual of an end-of-scope drop:
 /// release the pointee as a scope exit releases a value of its type
@@ -113,7 +113,7 @@ type struct NewDeleteEmitter {
     }
 
 
-    // new T { fields } / new E::V(args)
+    // new T { fields } / new Path(args) / new E::V
 
     emit_new(mut &this, visitor: mut IRGeneratorVisitor*, e: ExpressionNode*, node: NewExpr*) -> Emitted {
         mut out: Emitted = Emitted::none();
@@ -151,29 +151,35 @@ type struct NewDeleteEmitter {
             return out;
         }
 
-        // Heap-allocated enum variant: the one sema pinned inside the enum
+        // Heap-allocated unit variant: the one sema pinned inside the enum
         // the stamp names (a leaf the enum lacks was refused there).
         if (t.kind == TypeKind::Enum && node.has_variant()) {
             const et: EnumType* = t.as_enum();
             const variant: EnumVariantInfo* = CodegenUtil::pinned_variant(et, node.resolved_member);
             if (variant == null) {
                 this.cg.diag.emit_error_at_span(ErrorCode::E0635_TYPE_CONSTRUCTOR_UNDEFINED,
-                    "codegen: `new T::V(...)` carries no variant pin: no sema walk answered it",
+                    "codegen: `new T::V` carries no variant pin: no sema walk answered it",
                     e.span);
                 out.value = LValue::null();
                 out.is_lvalue = false;
                 return out;
             }
-            mut vargs: [LValue] = [];
-            mut varg_types: [TypeRef] = [];
-            for (mut i: i64 = 0; i < node.arguments.length(); i++) {
-                vargs.push(this.dispatch.codegen_rvalue(visitor,node.arguments[i]));
-                varg_types.push(node.arguments[i].resolved_type);
-            }
-            const variant_val: LValue = this.enum_variant.build(et, variant, type_ref, vargs, varg_types);
+            const variant_val: LValue = this.enum_variant.build(et, variant, type_ref, [], []);
             out.value = this.cg.expr_ops.heap_box_enum_variant(et, type_ref, variant_val, e.span);
             out.is_lvalue = false;
             return out;
+        }
+
+        // `new Path(args)`: the call is evaluated before the storage is
+        // taken, so a call that does not return leaves nothing allocated.
+        mut placed: LValue = LValue::null();
+        if (node.has_value()) {
+            placed = this.dispatch.codegen_rvalue(visitor, node.value);
+            if (!placed.is_valid()) {
+                out.value = LValue::null();
+                out.is_lvalue = false;
+                return out;
+            }
         }
 
         const mapped: LType = this.cg.type_mapper.map_type(type_ref);
@@ -250,6 +256,9 @@ type struct NewDeleteEmitter {
                     }
                 }
             }
+        }
+        if (placed.is_valid()) {
+            this.cg.builder.build_store(placed, obj_ptr);
         }
 
         out.value = obj_ptr;
