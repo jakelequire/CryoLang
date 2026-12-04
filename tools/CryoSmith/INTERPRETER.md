@@ -42,16 +42,17 @@ type-checked from source, in a compile mode of its own,
 ```
 parse -> resolve names -> declare -> resolve types -> type-check bodies
       -> monomorphise -> resolve generic expressions -> validate generics
-      -> [interpret main]
+      -> check moves -> [interpret main]
 ```
 
-The mode stops **before** the move check, drop insertion and type lowering.
-Drop insertion rewrites the program for code generation (it writes drop
-calls and drop flags into the tree), and the interpreter keeps its own
-account of moves and drops (section 5); reading a tree that pass had
-rewritten would make the interpreter agree with the pass by construction.
-The move checker reports, rather than rewrites, but the interpreter does
-not run it either: a read after a move is the interpreter's own finding.
+The mode stops **before** drop insertion and type lowering. Drop insertion
+rewrites the program for code generation (it writes drop calls and drop
+flags into the tree), and the interpreter keeps its own account of moves and
+drops (section 5); reading a tree that pass had rewritten would make the
+interpreter agree with the pass by construction. The move check reports
+rather than rewrites, and it runs here as in every build: a program it
+refuses is refused with the build's diagnostic and never run. A read after
+a move that the check let through is still the interpreter's own finding.
 
 The command line:
 
