@@ -700,6 +700,12 @@ language's features; each is a branch of its own after the merge.
   hand-written `match`, so every wire format with an enum (WebSocket's
   opcodes, HTTP/2's frame types) carries its own `op_from_u8`.  The
   conversion answers `Option` (or `TryFrom`) for a value no variant holds.
+- **One literal form in a variant's payload, after v1.0.**  An integer or
+  float written directly as a payload element (`Some(-7)`, `Celsius(36.6)`)
+  is its own element kind, tested apart from the literal pattern a tuple
+  element or a nested pattern holds (`Some((-1, 'q'))`).  Both forms become
+  the nested literal pattern, so one test, one interpreter path and one
+  type check serve every literal wherever it is written.
 
 ## Text and values: decided for after v1.0
 

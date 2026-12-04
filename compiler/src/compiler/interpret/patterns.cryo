@@ -13,9 +13,15 @@ namespace compiler::interpret::patterns;
 
 import compiler::ast::{ LiteralKind, MemberPin, PatternBinding, PatternElement };
 import compiler::ast::expression::{ ExpressionNode };
-import compiler::ast::pattern::{ EnumPattern, LiteralPattern, MatchArmNode, Pattern, PatternKind };
+import compiler::ast::pattern::{
+    ConstantPattern, EnumPattern, LiteralPattern, MatchArmNode, Pattern, PatternKind, RangePattern
+};
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::interpret::integer::{ IntegerKind, TrueValue };
+import compiler::interpret::float::{ FloatValue };
+import compiler::interpret::integer::{ TrueValue };
+import compiler::lex::lexer::{ Lexer };
+import compiler::resolver::res::{ Res };
+import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::interpret::interpreter::{ Interpreter, Operand };
 import compiler::interpret::memory::{ Address, CellState, Scalar };
 import compiler::interpret::outcome::{ Stop };
@@ -81,17 +87,113 @@ implement struct Interpreter {
             PatternKind::Enum(e)     => { this.matches_variant(e, place, t, pattern.span) }
             PatternKind::Literal(l)  => {
                 if (l.equals != null) { return this.matches_by_test(l, place, t, pattern.span); }
-                match (l.literal_kind) {
-                    LiteralKind::Boolean => {
-                        const value: Scalar = this.load(place, pattern.span)?;
-                        const wanted: boolean = Str::new(this.ctx.intern_table.resolve(l.value)) == Str::new("true");
-                        Result::Ok(match (value) { Scalar::Boolean(b) => { b == wanted } _ => { false } })
-                    }
-                    _ => { Result::Err(Interpreter::not_covered("a literal pattern other than a boolean", pattern.span)) }
+                this.matches_literal(l, place, pattern.span)
+            }
+            PatternKind::Range(r)    => { this.matches_range(r, place, pattern.span) }
+            PatternKind::Constant(c) => { this.matches_constant(c, place, pattern.span) }
+        };
+    }
+
+    /// Whether the value at `place` is the literal `literal`, as the compiled
+    /// test compares them: an integer or a character as bits at the value's
+    /// own width, a boolean by value, and a string by content.  The type
+    /// check holds the literal's kind to the value's type.
+    matches_literal(mut &this, literal: LiteralPattern*, place: Address, span: SourceSpan) -> Result<boolean, Stop> {
+        const text: string = this.ctx.intern_table.resolve(literal.value);
+        const value: Scalar = this.load(place, span)?;
+        match (literal.literal_kind) {
+            LiteralKind::Integer => {
+                return match (LiteralPattern::integer_bits(text, literal.suffix)) {
+                    Option::Some(bits) => { this.integer_equals(value, bits, span) }
+                    Option::None => { Result::Err(Interpreter::violation("an integer pattern past u128::MAX", span)) }
+                };
+            }
+            LiteralKind::Char => { return this.integer_equals(value, Lexer::char_literal_value(text) as u128, span); }
+            LiteralKind::Boolean => {
+                const wanted: boolean = Str::new(text) == Str::new("true");
+                return Result::Ok(match (value) { Scalar::Boolean(b) => { b == wanted } _ => { false } });
+            }
+            LiteralKind::String => {
+                return match (value) {
+                    Scalar::Pointer(address) => { Result::Ok(this.c_string(address, span)? == text) }
+                    _ => { Result::Err(Interpreter::violation("a string pattern tested against a value that is no string", span)) }
+                };
+            }
+            _ => { return Result::Err(Interpreter::violation("a literal pattern of a kind the type check refuses", span)); }
+        }
+    }
+
+    /// Whether `value` is the integer whose two's-complement bits are `bits`,
+    /// taken at the value's own width as the compiled comparison takes it.
+    integer_equals(&this, value: Scalar, bits: u128, span: SourceSpan) -> Result<boolean, Stop> {
+        return match (value) {
+            Scalar::Integer(held, kind) => { Result::Ok(kind.reduce(bits) == held) }
+            _ => { Result::Err(Interpreter::no_integer_bits(value, "an integer pattern tested against a value that is no integer", span)) }
+        };
+    }
+
+    /// Whether the integer or character at `place` lies in the inclusive
+    /// range `range`, both bounds taken at the value's own width and compared
+    /// by its signedness.
+    matches_range(mut &this, range: RangePattern*, place: Address, span: SourceSpan) -> Result<boolean, Stop> {
+        const value: Scalar = this.load(place, span)?;
+        const low: u128 = this.range_bound(range, range.low, range.low_suffix, span)?;
+        const high: u128 = this.range_bound(range, range.high, range.high_suffix, span)?;
+        return match (value) {
+            Scalar::Integer(held, kind) => {
+                const at: TrueValue = TrueValue::of(kind, held);
+                Result::Ok(at.compare(&TrueValue::of(kind, kind.reduce(low))) >= 0
+                    && at.compare(&TrueValue::of(kind, kind.reduce(high))) <= 0)
+            }
+            _ => { Result::Err(Interpreter::no_integer_bits(value, "a range pattern tested against a value that is no integer", span)) }
+        };
+    }
+
+    /// The bits of one bound of `range`, written `bound` with the lexer's
+    /// `suffix`: a character's code point or an integer's two's complement.
+    range_bound(&this, range: RangePattern*, bound: SymbolStr, suffix: string, span: SourceSpan) -> Result<u128, Stop> {
+        const text: string = this.ctx.intern_table.resolve(bound);
+        if (range.literal_kind == LiteralKind::Char) { return Result::Ok(Lexer::char_literal_value(text) as u128); }
+        return match (LiteralPattern::integer_bits(text, suffix)) {
+            Option::Some(bits) => { Result::Ok(bits) }
+            Option::None => { Result::Err(Interpreter::violation("a range bound past u128::MAX", span)) }
+        };
+    }
+
+    /// Whether the value at `place` equals the constant `constant` names,
+    /// read where a use of the name or the path it was written as reads it.
+    /// The type check holds the constant to the value's type, one a pattern
+    /// compares by value: a float compares as `==` does, a string by
+    /// content, and every other value by what it holds.
+    matches_constant(mut &this, constant: ConstantPattern*, place: Address, span: SourceSpan) -> Result<boolean, Stop> {
+        mut constant_place: Address = place;
+        if (constant.path != null) {
+            constant_place = this.place_of(constant.path)?;
+        } else {
+            match (constant.res.require("interpret: constant pattern")) {
+                Res::Local(symbol)   => { constant_place = this.local(symbol, span)?; }
+                Res::Def(definition) => { constant_place = this.global(definition, span)?; }
+                _ => { return Result::Err(Interpreter::violation("a constant pattern whose name names no constant", span)); }
+            }
+        }
+        const value: Scalar = this.load(place, span)?;
+        const wanted: Scalar = this.load(constant_place, span)?;
+        return match (value) {
+            Scalar::Integer(held, _) => { this.integer_equals(wanted, held, span) }
+            Scalar::Float(held, _) => {
+                match (wanted) {
+                    Scalar::Float(other, _) => { Result::Ok(held == other) }
+                    _ => { Result::Err(Interpreter::violation("a float constant pattern whose constant is no float", span)) }
                 }
             }
-            PatternKind::Range(_)    => { Result::Err(Interpreter::not_covered("a range pattern", pattern.span)) }
-            PatternKind::Constant(_) => { Result::Err(Interpreter::not_covered("a constant pattern", pattern.span)) }
+            Scalar::Boolean(held) => { Result::Ok(match (wanted) { Scalar::Boolean(other) => { held == other } _ => { false } }) }
+            Scalar::Pointer(address) => {
+                match (wanted) {
+                    Scalar::Pointer(other) => { Result::Ok(this.c_string(address, span)? == this.c_string(other, span)?) }
+                    _ => { Result::Err(Interpreter::violation("a string constant pattern whose constant is no string", span)) }
+                }
+            }
+            _ => { Result::Err(Interpreter::not_covered("a constant pattern over a value that is no integer, float, boolean or string", span)) }
         };
     }
 
@@ -122,23 +224,21 @@ implement struct Interpreter {
                 PatternElement::Wildcard(_) => { true }
                 PatternElement::Sub(sub)    => { this.matches(sub.pattern, element_place, element_type)? }
                 PatternElement::LiteralInt(literal) => {
-                    const value: Scalar = this.load(element_place, span)?;
-                    match (value) {
-                        Scalar::Integer(bits, kind) => {
-                            const wanted: TrueValue = TrueValue::of(IntegerKind::new(64, true), literal.value as u128);
-                            TrueValue::of(kind, bits).compare(&wanted) == 0
-                        }
-                        Scalar::AddressInteger(_, _) => {
-                            return Result::Err(Interpreter::no_integer_bits(value, "an integer pattern tested against a value that is no integer", span));
-                        }
-                        _ => { false }
+                    this.integer_equals(this.load(element_place, span)?, literal.value as u128, span)?
+                }
+                PatternElement::LiteralFloat(literal) => {
+                    // Compared as the compiled test compares it: the literal
+                    // rounded to the payload's width, then `==`.
+                    match (this.load(element_place, span)?) {
+                        Scalar::Float(held, kind) => { held == FloatValue::at(literal.value, kind) }
+                        _ => { return Result::Err(Interpreter::violation("a float pattern tested against a value that is no float", span)); }
                     }
                 }
                 PatternElement::LiteralBool(literal) => {
                     const value: Scalar = this.load(element_place, span)?;
                     match (value) { Scalar::Boolean(b) => { b == literal.value } _ => { false } }
                 }
-                _ => { return Result::Err(Interpreter::not_covered("a float or string literal inside an enum pattern", span)); }
+                _ => { return Result::Err(Interpreter::not_covered("a string literal inside an enum pattern", span)); }
             };
             if (!ok) { return Result::Ok(false); }
         }
