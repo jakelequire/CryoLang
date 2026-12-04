@@ -486,26 +486,39 @@ implement trait Allocate for struct VarDecl {
 }
 
 
-// DestructureDecl: `const { f1, f2: alias, mut f3 }: T = expr;`
+// DestructureDecl: `const { f1, f2: alias, mut f3 }: T = expr;` or
+// `const (a, (b, _)) = expr;`
 //
-// Binds individual fields of a struct value to fresh locals.  Full
-// destructure (every field of T bound) consumes the RHS, which the move-
-// checker treats as a composite move; drop is suppressed on the RHS root.
+// Binds the fields of a struct value, or the elements of a tuple value, to
+// fresh locals.  The pattern accounts for every field or element, so it
+// consumes the RHS, which the move-checker treats as a composite move; drop
+// is suppressed on the RHS root and each local is released on its own.
 
 type struct DestructureBinding {
-    source_field:  SymbolStr;     // field name on the struct
+    source_field:  SymbolStr;     // field name on the struct; empty in a tuple pattern
     local_name:    SymbolStr;     // bound local (== source_field unless renamed)
     is_mutable:    boolean;       // per-field mut
     span:          SourceSpan;    // span of the whole binding entry
     name_span:     SourceSpan;    // span of just the local name
-    resolved_type: TypeRef;       // sema fills from the struct field's type
+    resolved_type: TypeRef;       // sema fills from the field's or element's type
     /// The binding the name layer declared for `local_name`: the key a pass
     /// keeping per-binding state takes, as `VarDecl.sym_id` is.
     sym_id:        SymbolID;
-    /// The position of `source_field` among the type's declared fields, which
-    /// sema pins where it checks the destructure; -1 until then, or for a
-    /// binding it refused.  The same in every specialization of a template.
+    /// The position of the bound part in the value it is taken from: a
+    /// struct field's among the type's declared fields, which sema pins where
+    /// it checks the destructure (-1 until then, or for a binding it
+    /// refused), or a tuple element's, which the pattern writes.  The same in
+    /// every specialization of a template.
     field_index:   i64;
+    /// The tuple pattern this binding is an element of, as an index into
+    /// `DestructureDecl.tuples`; -1 in a struct pattern.
+    tuple:         i64;
+    /// A `_` element: the part is still moved out of the value into a binding
+    /// of its own, which no name reaches, so it is released with the others.
+    discards:      boolean;
+    /// A struct pattern's entry that names its local after a colon
+    /// (`field: name`); a shorthand entry (`field`) binds the field's own name.
+    renamed:       boolean;
 
     static new(source_field: SymbolStr, local_name: SymbolStr, is_mutable: boolean,
                span: SourceSpan, name_span: SourceSpan) -> DestructureBinding {
@@ -518,13 +531,45 @@ type struct DestructureBinding {
             resolved_type: TypeRef::invalid(),
             sym_id:        SymbolID::invalid(),
             field_index:   -1,
+            tuple:         -1,
+            discards:      false,
+            renamed:       false,
         };
     }
+
+    /// The binding of element `position` of tuple pattern `tuple`.
+    static element(local_name: SymbolStr, is_mutable: boolean, discards: boolean, tuple: i64,
+                   position: i64, span: SourceSpan) -> DestructureBinding {
+        mut binding: DestructureBinding = DestructureBinding::new(
+            SymbolStr::empty(), local_name, is_mutable, span, span);
+        binding.tuple = tuple;
+        binding.field_index = position;
+        binding.discards = discards;
+        return binding;
+    }
+}
+
+/// One tuple pattern of a tuple destructure: `(a, (b, c))` holds two, the
+/// outer one and the `(b, c)` that is its second element.
+type struct DestructureTuple {
+    /// The tuple pattern this one is an element of, as an index into
+    /// `DestructureDecl.tuples`; -1 for the outermost, which takes apart the
+    /// destructured value itself.  A parent comes before its elements.
+    parent:   i64;
+    /// Its element position in the parent; -1 for the outermost.
+    position: i64;
+    /// How many elements the pattern writes.
+    arity:    i64;
+    /// The pattern, parentheses included.
+    span:     SourceSpan;
 }
 
 
 type struct DestructureDecl {
     bindings:        [DestructureBinding];
+    /// The tuple patterns of a tuple destructure, the outermost first; empty
+    /// for a struct destructure.
+    tuples:          [DestructureTuple];
     type_annotation: mut TypeAnnotation*;
     initializer:     mut ExpressionNode*;
     resolved_type:   TypeRef;       // resolved composite type
@@ -533,6 +578,7 @@ type struct DestructureDecl {
     static new() -> mut DestructureDecl* {
         return new DestructureDecl {
             bindings:        [],
+            tuples:          [],
             type_annotation: null,
             initializer:     null,
             resolved_type:   TypeRef::invalid(),
@@ -542,6 +588,38 @@ type struct DestructureDecl {
 
     has_initializer(&this) -> boolean   { return this.initializer != null; }
     has_resolved_type(&this) -> boolean { return this.resolved_type.is_valid(); }
+
+    /// Whether the pattern is a tuple pattern rather than a struct pattern.
+    is_tuple(&this) -> boolean { return this.tuples.length() > 0; }
+
+    /// The span of element `position` of tuple pattern `tuple`: a name, `_`
+    /// or a tuple pattern of its own.  No location when there is none.
+    tuple_element_span(&this, tuple: i64, position: i64) -> SourceSpan {
+        for (mut i: i64 = 0; i < this.bindings.length(); i++) {
+            const binding: DestructureBinding = this.bindings[i];
+            if (binding.tuple == tuple && binding.field_index == position) { return binding.span; }
+        }
+        for (mut k: i64 = 0; k < this.tuples.length(); k++) {
+            if (this.tuples[k].parent == tuple && this.tuples[k].position == position) { return this.tuples[k].span; }
+        }
+        return SourceSpan::none();
+    }
+
+    /// Where binding `index`'s part lies in the destructured value: the
+    /// position at each level, the outermost first.  A struct field's path
+    /// is its one field position.
+    element_path(&this, index: i64) -> [i64] {
+        const binding: DestructureBinding = this.bindings[index];
+        mut reversed: [i64] = [binding.field_index];
+        mut tuple: i64 = binding.tuple;
+        while (tuple >= 0 && this.tuples[tuple].parent >= 0) {
+            reversed.push(this.tuples[tuple].position);
+            tuple = this.tuples[tuple].parent;
+        }
+        mut path: [i64] = [];
+        for (mut i: i64 = reversed.length() - 1; i >= 0; i -= 1) { path.push(reversed[i]); }
+        return path;
+    }
 
     static walk_children<V>(n: DestructureDecl*, v: mut &V) -> void where V: Walk {
         v.walk_annotation(n.type_annotation);

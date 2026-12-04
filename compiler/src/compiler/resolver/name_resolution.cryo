@@ -51,7 +51,7 @@ import compiler::ast::expression::{
 import compiler::ast::node::{ Node, ProgramNode, StaticAssertItem };
 import compiler::ast::pattern::{
     BindingPattern, ConstantPattern, DirectiveArgKind, DirectiveNode, EnumPattern, MatchArmNode,
-    Pattern, PatternKind, StaticMatchArmNode
+    Pattern, PatternKind, StaticMatchArmNode, TuplePattern
 };
 import compiler::ast::statement::{ BlockStmt, ForStmt, StaticMatchStmt, Stmt, StmtKind };
 import compiler::ast::walk::{ Walk };
@@ -921,9 +921,11 @@ type struct NameResolver {
         return false;
     }
 
-    /// Whether binding `i` of a destructuring repeats an earlier binding's local name.
+    /// Whether binding `i` of a destructuring repeats an earlier binding's
+    /// local name.  `_` binds no name, so it repeats none.
     static repeats_binding(node: DestructureDecl*, i: i64) -> boolean {
         for (mut j: i64 = 0; j < i; j++) {
+            if (node.bindings[j].discards) { continue; }
             if (node.bindings[j].local_name.id == node.bindings[i].local_name.id) { return true; }
         }
         return false;
@@ -2846,6 +2848,34 @@ type struct NameResolver {
         return this.resolver.declare_variable(name, span, false, SymbolVisibility::Private);
     }
 
+    /// The elements of an enum or tuple pattern `p`.  Each name is a binding
+    /// or a constant by the rule a bare pattern name follows
+    /// (`pattern_constant`); a constant is kept as a nested pattern
+    /// comparing that element against it.  A nested pattern (`Some(Some(n))`,
+    /// `(a, (b, c))`) binds in the same arm scope and is walked as a pattern
+    /// of its own.
+    walk_pattern_elements(mut &this, p: mut Pattern*) -> void {
+        for (mut i: i64 = 0; i < p.element_count(); i++) {
+            mut pb: mut PatternBinding* = p.binding_element(i);
+            if (pb != null) {
+                match (this.pattern_constant(pb.name, pb.span)) {
+                    ResSlot::Answered(r) => {
+                        mut c: mut ConstantPattern* = ConstantPattern::new(pb.name);
+                        c.res.answer(r);
+                        p.set_element(i, PatternElement::Sub(new PatternSub {
+                            pattern: Pattern::of(PatternKind::Constant(c), pb.span),
+                            span:    pb.span,
+                        }));
+                    }
+                    _ => { pb.sym_id = this.declare_pattern_binding(pb.name, pb.span); }
+                }
+                continue;
+            }
+            const sub: mut Pattern* = p.sub_element(i);
+            if (sub != null) { this.walk_node(Node::Pattern(sub)); }
+        }
+    }
+
     /// Visit block contents without creating a new scope (caller manages scope).
     visit_block_contents(mut &this, block: Stmt*) -> void {
         if (block == null) { return; }
@@ -4000,7 +4030,8 @@ implement trait Walk for struct NameResolver {
         if (node.has_initializer()) {
             this.walk_expr(node.initializer);
         }
-        // Declare each binding's local in the current scope.
+        // Declare each binding's local in the current scope; a `_` element
+        // is declared as every `_` is, in no scope.
         for (mut i: i64 = 0; i < node.bindings.length(); i++) {
             const b: DestructureBinding = node.bindings[i];
             // Reject two bindings that introduce the same local name (E0205):
@@ -4249,6 +4280,12 @@ implement trait Walk for struct NameResolver {
     }
 
     walk_new(mut &this, e: mut ExpressionNode*, node: mut NewExpr*) -> void {
+        // `new Path(args)` names no type of its own: its call's callee is
+        // resolved where every callee is.
+        if (node.has_value()) {
+            this.walk_expr(node.value);
+            return;
+        }
         // `new <path>` denotes one of two things and the parser decides
         // neither: a TYPE to allocate, or a VARIANT of an enum.  One question
         // separates them, and it is the question every path already asks.
@@ -4318,10 +4355,6 @@ implement trait Walk for struct NameResolver {
         }
 
         this.stamp_annotation_list(&node.generic_args);
-
-        for (mut i: i64 = 0; i < node.arguments.length(); i++) {
-            this.walk_expr(node.arguments[i]);
-        }
 
         if (node.has_array_size()) {
             this.walk_expr(node.array_size);
@@ -4532,30 +4565,11 @@ implement trait Walk for struct NameResolver {
             }
         }
 
-        // Each payload name is a binding or a constant by the rule a bare
-        // pattern name follows (`pattern_constant`); a constant is kept as a
-        // nested pattern comparing that payload against it.  A nested
-        // pattern (`Some(Some(n))`) binds in the same arm scope and is
-        // walked as a pattern of its own.
-        for (mut i: i64 = 0; i < node.elements.length(); i++) {
-            mut pb: mut PatternBinding* = node.binding_at(i);
-            if (pb != null) {
-                match (this.pattern_constant(pb.name, pb.span)) {
-                    ResSlot::Answered(r) => {
-                        mut c: mut ConstantPattern* = ConstantPattern::new(pb.name);
-                        c.res.answer(r);
-                        node.elements[i] = PatternElement::Sub(new PatternSub {
-                            pattern: Pattern::of(PatternKind::Constant(c), pb.span),
-                            span:    pb.span,
-                        });
-                    }
-                    _ => { pb.sym_id = this.declare_pattern_binding(pb.name, pb.span); }
-                }
-                continue;
-            }
-            const sub: mut Pattern* = node.sub_at(i);
-            if (sub != null) { this.walk_node(Node::Pattern(sub)); }
-        }
+        this.walk_pattern_elements(p);
+    }
+
+    walk_tuple_pattern(mut &this, p: mut Pattern*, node: mut TuplePattern*) -> void {
+        this.walk_pattern_elements(p);
     }
 
 }

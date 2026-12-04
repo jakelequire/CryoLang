@@ -729,7 +729,7 @@ type struct AsyncLower {
     /// not generic (pre-resolved, no lookup), `Fut<T, …>` when it is.
     future_type_ann(mut &this, d: AsyncDecl*, span: SourceSpan) -> mut TypeAnnotation* {
         if (!d.generic) { return this.spelling.pre_resolved(d.struct_ref, span); }
-        mut gen: GenericAnnotation* = new GenericAnnotation {
+        mut gen: mut GenericAnnotation* = new GenericAnnotation {
             base: this.spelling.definition(d.q_name, DeclarationNode::struct_of(d.struct_decl).def, span),
             args: this.spelling.generic_parameters(d.fut_params, span),
             span: span,
@@ -787,7 +787,7 @@ type struct AsyncLower {
     /// lowered does not get to say what `Poll` means in it.
     poll_type_ann(mut &this, arg: mut TypeAnnotation*, span: SourceSpan) -> mut TypeAnnotation* {
         const poll_q: SymbolStr = this.poll_identity();
-        mut gen: GenericAnnotation* = new GenericAnnotation {
+        mut gen: mut GenericAnnotation* = new GenericAnnotation {
             base: this.spelling.definition(poll_q,
                 this.ctx.generic_registry.wellknown(LangItem::Poll), span),
             args: [arg],
@@ -3723,22 +3723,26 @@ type struct AsyncLower {
     collect_pat_bindings(mut &this, pat: Pattern*, value_type: TypeRef,
                          bs: mut BindingCapture*) -> void {
         if (pat == null) { return; }
-        mut epat: mut EnumPattern* = null;
+        mut payloads: [TypeRef] = [];
         match (pat.kind) {
             PatternKind::Binding(b) => {
                 bs.push_unique(b.binding_sym, b.name, value_type);
                 return;
             }
-            PatternKind::Enum(e) => { epat = e; }
+            PatternKind::Enum(e) => { payloads = this.patterns.resolve_variant_payload_types(value_type, e); }
+            PatternKind::Tuple(_) => {
+                for (mut j: i64 = 0; j < pat.element_count(); j++) {
+                    payloads.push(this.patterns.tuple_element_type(value_type, j));
+                }
+            }
             _ => { return; }
         }
-        const payloads: [TypeRef] = this.patterns.resolve_variant_payload_types(value_type, epat);
-        for (mut j: i64 = 0; j < epat.elements.length(); j++) {
+        for (mut j: i64 = 0; j < pat.element_count(); j++) {
             mut elem_ty: TypeRef = value_type;
             if (j < payloads.length() && payloads[j].is_valid()) { elem_ty = payloads[j]; }
-            const pb: PatternBinding* = epat.binding_at(j);
+            const pb: PatternBinding* = pat.binding_element(j);
             if (pb != null && pb.name.is_valid()) { bs.push_unique(pb.sym_id, pb.name, elem_ty); continue; }
-            const sub: Pattern* = epat.sub_at(j);
+            const sub: Pattern* = pat.sub_element(j);
             if (sub != null) { this.collect_pat_bindings(sub, elem_ty, bs); }
         }
     }
@@ -6894,7 +6898,6 @@ type struct AsyncLower {
     /// sub-pattern) into `binds`. A constant's name introduces no binding.
     collect_pat_binding_syms(&this, pat: Pattern*, binds: mut ArmBindings*) -> void {
         if (pat == null) { return; }
-        mut epat: EnumPattern* = null;
         match (pat.kind) {
             PatternKind::Binding(b) => {
                 if (!binds.holds(b.binding_sym)) {
@@ -6903,11 +6906,10 @@ type struct AsyncLower {
                 }
                 return;
             }
-            PatternKind::Enum(e) => { epat = e; }
-            _ => { return; }
+            _ => { }
         }
-        for (mut j: i64 = 0; j < epat.elements.length(); j++) {
-            const pb: PatternBinding* = epat.binding_at(j);
+        for (mut j: i64 = 0; j < pat.element_count(); j++) {
+            const pb: PatternBinding* = pat.binding_element(j);
             if (pb != null && pb.name.is_valid()) {
                 if (!binds.holds(pb.sym_id)) {
                     binds.syms.push(pb.sym_id);
@@ -6915,7 +6917,7 @@ type struct AsyncLower {
                 }
                 continue;
             }
-            const sub: Pattern* = epat.sub_at(j);
+            const sub: Pattern* = pat.sub_element(j);
             if (sub != null) { this.collect_pat_binding_syms(sub, binds); }
         }
     }
@@ -6925,24 +6927,22 @@ type struct AsyncLower {
     /// AST node). The mirror of `collect_pat_binding_syms`.
     rn_pat_apply(&this, pat: Pattern*, map: RenameMap*) -> void {
         if (pat == null) { return; }
-        mut epat: EnumPattern* = null;
         match (pat.kind) {
             PatternKind::Binding(b) => {
                 const f: SymbolStr = map.fresh_of(b.binding_sym);
                 if (f.is_valid()) { b.name = f; }
                 return;
             }
-            PatternKind::Enum(e) => { epat = e; }
-            _ => { return; }
+            _ => { }
         }
-        for (mut j: i64 = 0; j < epat.elements.length(); j++) {
-            mut pb: mut PatternBinding* = epat.binding_at(j);
+        for (mut j: i64 = 0; j < pat.element_count(); j++) {
+            mut pb: mut PatternBinding* = pat.binding_element(j);
             if (pb != null && pb.name.is_valid()) {
                 const f: SymbolStr = map.fresh_of(pb.sym_id);
                 if (f.is_valid()) { pb.name = f; }
                 continue;
             }
-            const sub: Pattern* = epat.sub_at(j);
+            const sub: Pattern* = pat.sub_element(j);
             if (sub != null) { this.rn_pat_apply(sub, map); }
         }
     }
@@ -7019,7 +7019,7 @@ type struct AsyncLower {
         }
         const rn_new: NewExpr* = ExpressionNode::new_of(e);
         if (rn_new != null) {
-            for (mut i: i64 = 0; i < rn_new.arguments.length(); i++) { this.rn_expr(map, rn_new.arguments[i]); }
+            if (rn_new.has_value()) { this.rn_expr(map, rn_new.value); }
             if (rn_new.has_array_size()) { this.rn_expr(map, rn_new.array_size); }
             if (rn_new.has_struct_init()) { this.rn_expr(map, rn_new.struct_init); }
             return;
@@ -7251,24 +7251,22 @@ type struct AsyncLower {
 
     rb_pattern(mut &this, ctx: mut RebindCtx*, pat: Pattern*) -> void {
         if (pat == null) { return; }
-        mut epat: EnumPattern* = null;
         match (pat.kind) {
             PatternKind::Binding(b) => {
                 if (!b.binding_sym.is_valid()) { b.binding_sym = this.resolver.alloc_synthetic_binding(); }
                 this.rb_bind(ctx, b.binding_sym, b.binding_sym);
                 return;
             }
-            PatternKind::Enum(e) => { epat = e; }
-            _ => { return; }
+            _ => { }
         }
-        for (mut j: i64 = 0; j < epat.elements.length(); j++) {
-            mut pb: mut PatternBinding* = epat.binding_at(j);
+        for (mut j: i64 = 0; j < pat.element_count(); j++) {
+            mut pb: mut PatternBinding* = pat.binding_element(j);
             if (pb != null && pb.name.is_valid()) {
                 if (!pb.sym_id.is_valid()) { pb.sym_id = this.resolver.alloc_synthetic_binding(); }
                 this.rb_bind(ctx, pb.sym_id, pb.sym_id);
                 continue;
             }
-            const sub: Pattern* = epat.sub_at(j);
+            const sub: Pattern* = pat.sub_element(j);
             if (sub != null) { this.rb_pattern(ctx, sub); }
         }
     }
@@ -7352,7 +7350,7 @@ type struct AsyncLower {
         }
         const rb_new: NewExpr* = ExpressionNode::new_of(e);
         if (rb_new != null) {
-            for (mut i: i64 = 0; i < rb_new.arguments.length(); i++) { this.rb_expr(ctx, rb_new.arguments[i]); }
+            if (rb_new.has_value()) { this.rb_expr(ctx, rb_new.value); }
             if (rb_new.has_array_size()) { this.rb_expr(ctx, rb_new.array_size); }
             if (rb_new.has_struct_init()) { this.rb_expr(ctx, rb_new.struct_init); }
             return;
@@ -8050,7 +8048,7 @@ type struct AsyncLower {
         // walked by no resolver, so the synthesizer that holds the definition
         // records it.
         impl_node.res.answer(Res::Def(struct_decl.def));
-        mut gen: GenericAnnotation* = new GenericAnnotation {
+        mut gen: mut GenericAnnotation* = new GenericAnnotation {
             base: this.spelling.definition(future_leaf, future_id, span),
             args: [this.output_type_ann(&d, span)],
             span: span,

@@ -25,7 +25,8 @@ namespace compiler::passes::move_check;
 
 import compiler::diag::{ diagnostic, ErrorCode, sink, snapshot, source_span };
 import compiler::ast::{
-    ArgBinding, declaration, expression, node, pattern, PatternBinding, statement, TraitBound
+    ArgBinding, declaration, expression, node, pattern, PatternBinding,
+    statement, TraitBound
 };
 import compiler::lex::{ TokenType };
 import compiler::passes::pass_id::{ PassResult };
@@ -57,7 +58,7 @@ import compiler::ast::expression::{
 };
 import compiler::ast::node::{ ProgramNode };
 import compiler::ast::node_locator::{ annotation_span };
-import compiler::ast::pattern::{ EnumPattern, MatchArmNode, Pattern, PatternKind };
+import compiler::ast::pattern::{ MatchArmNode, Pattern, PatternKind };
 import compiler::ast::statement::{ Stmt, StmtKind };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::suggestion::{ Applicability, Suggestion, SuggestionPart };
@@ -341,6 +342,18 @@ type struct MoveChecker {
     /// after the join.
     /// Keyed by the binding the pattern declares, as every set in this pass is.
     pat_binding_keys: [u64];
+    /// Parallel to `pat_binding_keys`: the arm that binds each name, and the
+    /// binding its match takes apart when the subject is a local (0 when it
+    /// is not), so a name given away marks its arm, and each enclosing arm
+    /// whose binding that subject is, as taking its subject apart.
+    pat_binding_arms:     [mut MatchArmNode*];
+    pat_binding_subjects: [u64];
+    /// Parallel to `pat_binding_keys`: the type of the value the name is
+    /// bound out of whose type implements `Drop`, the outermost on the
+    /// pattern's path to the name, or invalid when none does; and the
+    /// name's own type.  Giving the name away would take that value apart.
+    pat_binding_drop_owners: [TypeRef];
+    pat_binding_types:       [TypeRef];
 
     /// Partial-move set: parallel arrays recording a non-Copy *droppable*
     /// FIELD moved out of a non-`Drop` owned local (a partial move, the
@@ -508,6 +521,10 @@ type struct MoveChecker {
             break_moves:        [],
             continue_moves:     [],
             pat_binding_keys:   [],
+            pat_binding_arms:     [],
+            pat_binding_subjects: [],
+            pat_binding_drop_owners: [],
+            pat_binding_types:       [],
             pm_binding:         [],
             pm_field:           [],
             pm_site:            [],
@@ -564,6 +581,10 @@ type struct MoveChecker {
         this.break_moves        = [];
         this.continue_moves     = [];
         this.pat_binding_keys   = [];
+        this.pat_binding_arms     = [];
+        this.pat_binding_subjects = [];
+        this.pat_binding_drop_owners = [];
+        this.pat_binding_types       = [];
         this.pm_binding         = [];
         this.pm_field           = [];
         this.pm_site            = [];
@@ -669,12 +690,19 @@ type struct MoveChecker {
     /// Record an arm's bindings - enum-pattern payloads (direct + nested), or a
     /// catch-all binding of the whole subject -
     /// as pattern-bound owned places for the duration of the arm walk, so
-    /// `check_field_move_out` catches a field moved out of one.  Mirrors
-    /// `drop_insertion::register_enum_pattern_bindings` (which registers the
-    /// same names for consumption/drop-glue on its side).  Returns nothing;
+    /// `check_field_move_out` catches a field moved out of one, and a name
+    /// given away marks its arm as taking the subject apart, which drop
+    /// insertion reads (`own_arm_pattern_bindings`).  Returns nothing;
     /// callers truncate `pat_binding_keys` back to a saved length after the join.
-    register_arm_pat_bindings(mut &this, arm: MatchArmNode*) -> void {
+    /// `subject` is the match's subject: its binding when it is a local not
+    /// already moved, whose read the match itself refuses.
+    register_arm_pat_bindings(mut &this, arm: mut MatchArmNode*, subject: ExpressionNode*) -> void {
         if (arm == null) { return; }
+        const subject_id: IdentifierExpr* = ExpressionNode::identifier_of(subject);
+        mut subject_key: u64 = 0;
+        if (subject_id != null && !this.is_moved(subject_id.res.local_sym())) {
+            subject_key = subject_id.res.local_sym().key();
+        }
         for (mut p: i64 = 0; p < arm.patterns.length(); p++) {
             const pat: Pattern* = arm.patterns[p];
             if (pat == null) { continue; }
@@ -685,24 +713,32 @@ type struct MoveChecker {
                     // moved out of it is refused as out of a payload, the subject's
                     // glue suppression being whole-value only.
                     if (this.require_identity(b.binding_sym, b.name, pat.span)) {
-                        this.pat_binding_keys.push(b.binding_sym.key());
+                        this.note_pat_binding(b.binding_sym.key(), arm, subject_key, TypeRef::invalid(), b.binding_type);
                         this.register_binding(b.binding_sym, b.binding_type, b.name, pat.span);
                         if (b.aliases_caller) { this.caller_alias_keys.push(b.binding_sym.key()); }
                     }
                 }
-                PatternKind::Enum(e) => { this.register_enum_pat_bindings(e); }
-                _ => { }
+                _ => {
+                    const subject_ty: TypeRef = if (subject != null) { subject.resolved_type } else { TypeRef::invalid() };
+                    this.register_element_pat_bindings(pat, arm, subject_key, subject_ty, TypeRef::invalid());
+                }
             }
         }
     }
 
-    register_enum_pat_bindings(mut &this, epat: EnumPattern*) -> void {
-        if (epat == null) { return; }
-        for (mut pos: i64 = 0; pos < epat.elements.length(); pos++) {
-            const pb: PatternBinding* = epat.binding_at(pos);
+    /// Record the names an enum or tuple pattern, matched against a value
+    /// of `value_ty`, binds at any depth.  `drop_owner` is the outermost
+    /// value enclosing this one whose type implements `Drop`, or invalid.
+    register_element_pat_bindings(mut &this, pat: Pattern*, arm: mut MatchArmNode*, subject_key: u64,
+                                  value_ty: TypeRef, drop_owner: TypeRef) -> void {
+        if (pat == null) { return; }
+        const owner: TypeRef = if (!drop_owner.is_valid() && this.has_user_drop(value_ty)) { value_ty } else { drop_owner };
+        const elements: [TypeRef] = pat.element_types(this.arena, value_ty);
+        for (mut pos: i64 = 0; pos < pat.element_count(); pos++) {
+            const pb: PatternBinding* = pat.binding_element(pos);
             if (pb != null) {
                 if (this.require_identity(pb.sym_id, pb.name, pb.span)) {
-                    this.pat_binding_keys.push(pb.sym_id.key());
+                    this.note_pat_binding(pb.sym_id.key(), arm, subject_key, owner, pb.resolved_type);
                     // The payload is a by-value copy the pattern took out of
                     // the subject: giving it away twice releases it twice,
                     // exactly as for a declared local.
@@ -711,13 +747,73 @@ type struct MoveChecker {
                 }
                 continue;
             }
-            const sub: Pattern* = epat.sub_at(pos);
-            if (sub != null) { this.register_enum_pat_bindings(sub.enum_payload()); }
+            const element_ty: TypeRef = if (pos < elements.length()) { elements[pos] } else { TypeRef::invalid() };
+            this.register_element_pat_bindings(pat.sub_element(pos), arm, subject_key, element_ty, owner);
         }
     }
 
+    /// `key` is a name `arm`'s pattern binds out of the subject `subject_key`,
+    /// of type `binding_ty`; `drop_owner` is as `pat_binding_drop_owners`
+    /// holds it.
+    note_pat_binding(mut &this, key: u64, arm: mut MatchArmNode*, subject_key: u64,
+                     drop_owner: TypeRef, binding_ty: TypeRef) -> void {
+        this.pat_binding_keys.push(key);
+        this.pat_binding_arms.push(arm);
+        this.pat_binding_subjects.push(subject_key);
+        this.pat_binding_drop_owners.push(drop_owner);
+        this.pat_binding_types.push(binding_ty);
+    }
+
+    /// A name a pattern bound is given away at `span`: its arm takes the
+    /// subject apart, and the subject, when it is a local, is moved there.  A
+    /// payload binding names storage inside the subject, so a use of the
+    /// subject after it - passing it on, returning it, matching it again -
+    /// would release that storage a second time.  When the subject is itself
+    /// an enclosing arm's binding, moving it gives that arm's away in turn.
+    /// A value whose type implements `Drop` is never taken apart, by the
+    /// same rule that refuses a field moved out of a struct that does.
+    note_taken_apart(mut &this, key: u64, span: SourceSpan, real: boolean) -> void {
+        for (mut i: i64 = this.pat_binding_keys.length() - 1; i >= 0; i--) {
+            if (this.pat_binding_keys[i] != key) { continue; }
+            if (this.pat_binding_drop_owners[i].is_valid() && !this.suppress_emit) {
+                this.emit_payload_move_out_error(span, this.pat_binding_drop_owners[i], this.pat_binding_types[i]);
+            }
+            this.pat_binding_arms[i].takes_apart = true;
+            const subject_key: u64 = this.pat_binding_subjects[i];
+            if (subject_key != 0 && subject_key != key) { this.mark_moved_key(subject_key, span, real); }
+            return;
+        }
+    }
+
+    /// Where in the moved set the subject a pattern bound `key` out of was
+    /// moved whole, or -1: when it is not moved, or when a binding taken out
+    /// of it was given away, which took it apart and moved it.
+    whole_subject_move_of(&this, key: u64) -> i64 {
+        mut subject_key: u64 = 0;
+        for (mut i: i64 = this.pat_binding_keys.length() - 1; i >= 0; i--) {
+            if (this.pat_binding_keys[i] == key) { subject_key = this.pat_binding_subjects[i]; break; }
+        }
+        if (subject_key == 0) { return -1; }
+        mut subject_move: i64 = -1;
+        for (mut j: i64 = 0; j < this.moved_keys.length(); j++) {
+            if (this.moved_keys[j] == subject_key) { subject_move = j; }
+            for (mut i: i64 = 0; i < this.pat_binding_keys.length(); i++) {
+                if (this.pat_binding_subjects[i] == subject_key && this.pat_binding_keys[i] == this.moved_keys[j]) {
+                    return -1;
+                }
+            }
+        }
+        return subject_move;
+    }
+
     truncate_pat_bindings(mut &this, n: i64) -> void {
-        while (this.pat_binding_keys.length() > n) { this.pat_binding_keys.pop(); }
+        while (this.pat_binding_keys.length() > n) {
+            this.pat_binding_keys.pop();
+            this.pat_binding_arms.pop();
+            this.pat_binding_subjects.pop();
+            this.pat_binding_drop_owners.pop();
+            this.pat_binding_types.pop();
+        }
     }
 
     is_pat_binding(&this, key: u64) -> boolean {
@@ -932,6 +1028,7 @@ type struct MoveChecker {
         this.moved_keys.push(key);
         this.moved_spans.push(span);
         this.moved_real.push(real);
+        this.note_taken_apart(key, span, real);
     }
 
     /// Clear the moved state for a binding (it has been reinitialized by an
@@ -1647,9 +1744,9 @@ type struct MoveChecker {
                 const pat_snap: i64 = this.pat_binding_keys.length();
                 mut arm_bodies: [Stmt*] = [];
                 for (mut ai: i64 = 0; ai < m.arms.length(); ai++) {
-                    const arm: MatchArmNode* = m.arms[ai];
+                    const arm: mut MatchArmNode* = m.arms[ai];
                     if (arm != null) {
-                        this.register_arm_pat_bindings(arm);
+                        this.register_arm_pat_bindings(arm, m.subject);
                         // A guard runs before the arm body; walk it as a read
                         // (like an `if` condition) so any move inside it is
                         // tracked. Reads of arm-local pattern bindings are
@@ -1659,7 +1756,7 @@ type struct MoveChecker {
                     }
                 }
                 this.merge_branches(arm_bodies, [], BranchResult::discarded());
-                this.move_subject_of_taken_payload(m.subject, pat_snap);
+                this.refuse_unreleasable_alternatives(m.subject, &m.arms);
                 this.truncate_pat_bindings(pat_snap);
             }
             StmtKind::StaticMatch(sm) => {
@@ -2877,9 +2974,9 @@ type struct MoveChecker {
         const pat_snap: i64 = this.pat_binding_keys.length();
         mut arm_bodies: [Stmt*] = [];
         for (mut i: i64 = 0; i < m.arms.length(); i++) {
-            const arm: MatchArmNode* = m.arms[i];
+            const arm: mut MatchArmNode* = m.arms[i];
             if (arm != null) {
-                this.register_arm_pat_bindings(arm);
+                this.register_arm_pat_bindings(arm, m.subject);
                 // Guard runs before the body; walk as a read (see the
                 // statement-match handler for the rationale).
                 if (arm.guard != null) { this.walk_expr_read(arm.guard); }
@@ -2887,55 +2984,68 @@ type struct MoveChecker {
             }
         }
         this.merge_branches(arm_bodies, [], result);
-        this.move_subject_of_taken_payload(m.subject, pat_snap);
+        this.refuse_unreleasable_alternatives(m.subject, &m.arms);
         this.truncate_pat_bindings(pat_snap);
         return;
     }
 
-    /// An arm that gave away what its pattern bound has given away the
-    /// subject's contents, so after the match the subject is moved on every
-    /// path through that arm.  A payload binding is a bitwise copy out of the
-    /// subject; giving it away hands its storage to someone else while the
-    /// subject still holds the same storage, and drop insertion already
-    /// withholds the subject's own release for that reason.  Without the
-    /// subject marked here, a use after the match - passing it on, returning
-    /// it, matching it again - releases that storage a second time.  An arm
-    /// that only reads its binding leaves the subject whole.
-    ///
-    /// `pat_snap` is where this match's bindings begin in `pat_binding_keys`;
-    /// a binding moved on a path that falls through is in the moved set after
-    /// the join, one moved only on a path that diverges is not.  Only a
-    /// subject that is a local names anything to mark - the subjects drop
-    /// insertion links a payload to.
-    move_subject_of_taken_payload(mut &this, subject: ExpressionNode*, pat_snap: i64) -> void {
-        const subj_id: IdentifierExpr* = ExpressionNode::identifier_of(subject);
-        if (subj_id == null) { return; }
-        const subj: SymbolID = subj_id.res.local_sym();
-        if (!subj.is_valid()) { return; }
-        for (mut i: i64 = pat_snap; i < this.pat_binding_keys.length(); i++) {
-            const key: u64 = this.pat_binding_keys[i];
-            for (mut j: i64 = 0; j < this.moved_keys.length(); j++) {
-                if (this.moved_keys[j] != key) { continue; }
-                this.mark_moved(subj, this.moved_spans[j], this.moved_real[j]);
+    /// E0463: an arm that takes its subject apart releases each element a
+    /// `_` of its pattern stands for, and an arm with alternatives
+    /// (`A(x, _) | B(x)`) does not know where it ends which alternative
+    /// matched, so which elements those are.  Refused when a `_` there stands
+    /// for an element whose type needs releasing; an arm per alternative
+    /// releases its own.
+    refuse_unreleasable_alternatives(mut &this, subject: ExpressionNode*, arms: &[mut MatchArmNode*]) -> void {
+        if (subject == null) { return; }
+        if (!OwnershipQuery::needs_drop(this.arena, this.registry, this.intern, subject.resolved_type)) { return; }
+        for (mut a: i64 = 0; a < arms.length(); a++) {
+            const arm: MatchArmNode* = arms[a];
+            if (arm == null || !arm.takes_apart || arm.patterns.length() < 2) { continue; }
+            for (mut p: i64 = 0; p < arm.patterns.length(); p++) {
+                const pat: Pattern* = arm.patterns[p];
+                if (pat == null) { continue; }
+                const wildcard: SourceSpan = this.unreleased_wildcard(pat, subject.resolved_type);
+                if (!wildcard.has_location()) { continue; }
+                mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0463_UNRELEASED_ALTERNATIVE_ELEMENT,
+                    "this arm gives away a value its pattern bound, but a `_` in one of its alternatives stands for a value nothing would release");
+                diag = diag.at_with_label(wildcard, "needs releasing, and only the alternative that matched could release it");
+                diag = diag.help("write each alternative as an arm of its own: an arm that gives a value away releases every element its `_`s stand for");
+                this.ctx.emit_diagnostic(diag);
+                this.fired += 1;
+                this.fatal += 1;
                 break;
             }
         }
     }
 
+    /// The first `_` of the enum or tuple pattern `pat`, matched against a
+    /// value of `value_ty`, that stands for an element whose type needs
+    /// releasing, nested patterns included; a span with no location when
+    /// there is none.
+    unreleased_wildcard(&this, pat: Pattern*, value_ty: TypeRef) -> SourceSpan {
+        const elements: [TypeRef] = pat.element_types(this.arena, value_ty);
+        for (mut pos: i64 = 0; pos < pat.element_count() && pos < elements.length(); pos++) {
+            const sub: Pattern* = pat.sub_element(pos);
+            if (sub != null) {
+                const nested: SourceSpan = this.unreleased_wildcard(sub, elements[pos]);
+                if (nested.has_location()) { return nested; }
+                continue;
+            }
+            const wildcard: SourceSpan = pat.wildcard_element(pos);
+            if (wildcard.has_location() && OwnershipQuery::needs_drop(this.arena, this.registry, this.intern, elements[pos])) {
+                return wildcard;
+            }
+        }
+        return SourceSpan::none();
+    }
+
     read_new(mut &this, n: NewExpr*) -> void {
         if (n == null) { return; }
-        // `new E::V(args)` arguments transfer ownership exactly like
-        // ordinary call arguments: a by-value (`T` parameter) argument is moved
-        // into the constructed object, so reusing the caller's binding
-        // afterwards is a use-after-move (and a loop-carried reuse double-frees
-        // once the object owns the storage).  drop_insertion::read_new treats
-        // the same argument as a move and suppresses its scope-exit drop, so
-        // the two passes agree on the move-set.  Mirror read_call (and
-        // drop_insertion::read_new) so they track the identical set: a borrow
-        // stays a read, a by-value droppable argument is a real move.
-        for (mut i: i64 = 0; i < n.arguments.length(); i++) {
-            this.walk_argument(n.arguments[i]);
-        }
+        // The value `new Path(args)` places moves into the allocation as a
+        // by-value call argument moves; the call's own arguments are its
+        // call's.  drop_insertion::read_new walks it the same way, so the two
+        // passes agree on the move-set.
+        if (n.value != null) { this.walk_argument(n.value); }
         // `new T { field: local }` field initializers live in struct_init,
         // not arguments, and store-by-value (move for owning fields) exactly
         // like a bare struct literal.  Walk them so this pass's move-set
@@ -3561,6 +3671,22 @@ type struct MoveChecker {
         this.fatal += 1;
     }
 
+    /// E0453 for a name a `match` pattern bound out of a value whose type
+    /// implements `Drop`, given away at `moved_at`: giving it away would
+    /// take the value apart, and its `drop` runs over the value whole.
+    emit_payload_move_out_error(mut &this, moved_at: SourceSpan, owner_ty: TypeRef, binding_ty: TypeRef) -> void {
+        const owner: string = this.arena.resolve_display_name_short(owner_ty);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE,
+            fmt::format("cannot move a payload out of `%s`, which owns a destructor", owner));
+        diag = diag.at_with_label(moved_at,
+            fmt::format("giving this away takes the `%s` apart, but its `drop` runs over the whole value", owner));
+        diag = diag.help(
+            "a value whose type implements `Drop` is never taken apart: borrow the payload, or clone it; a `match` on a borrow (`match (&value)`) binds the payloads without owning them");
+        this.ctx.emit_diagnostic(this.with_clone_hint(diag, binding_ty, moved_at, null));
+        this.fired += 1;
+        this.fatal += 1;
+    }
+
     /// Reject a value-copy of a droppable element out of an owning array.
     ///
     /// `const x: T = arr[i];` (and the return / assignment-RHS /
@@ -3701,6 +3827,24 @@ type struct MoveChecker {
                     "value moved here after one of its fields was already moved out");
                 diag = diag.help(
                     "a value with a moved-out field cannot be moved or consumed as a whole");
+                this.ctx.emit_diagnostic(diag);
+                this.fired += 1;
+                this.fatal += 1;
+            }
+            return;
+        }
+
+        // A payload binding lies in its subject: once the subject is moved
+        // whole, rather than taken apart through one of its own bindings, the
+        // binding names storage the subject's new owner releases.
+        const subject_move: i64 = this.whole_subject_move_of(sym.key());
+        if (subject_move >= 0) {
+            if (!this.suppress_emit) {
+                mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0452_USE_AFTER_MOVE,
+                    fmt::format("use of `%s` after the value it lies in was moved", this.intern.resolve(name)));
+                diag = diag.at_with_label(e.span, "used here, inside a value already moved");
+                diag = diag.also_at(this.moved_spans[subject_move], "the value the pattern took it from is moved here");
+                diag = diag.help("use what the pattern bound before the value it lies in is moved, or give the bound values away and not the whole value");
                 this.ctx.emit_diagnostic(diag);
                 this.fired += 1;
                 this.fatal += 1;

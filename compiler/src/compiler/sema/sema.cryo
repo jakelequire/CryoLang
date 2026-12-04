@@ -60,7 +60,7 @@ import compiler::passes::type_resolution::{ TypeResolutionPasses, TypeResolution
 import compiler::ast::cloner::{ ASTCloner };
 import compiler::ast::declaration::{
     AssocTypeDeclNode, DeclarationNode, DeclKind, DestructureBinding, DestructureDecl,
-    EnumVariant, FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, JsonFieldOptions, MethodDecl,
+    DestructureTuple, EnumVariant, FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, JsonFieldOptions, MethodDecl,
     StructDecl, TraitDecl, UnionDecl, VarDecl
 };
 import compiler::ast::expression::{
@@ -1745,10 +1745,11 @@ type struct SemaVisitor {
             }
             if (first == null) { continue; }
             // Blocks in two modules were written in no order between them:
-            // the declaration whose module imports the other's is reported,
-            // and the other is only "also declared".  Every program imports
-            // the standard library, which imports no program, though that
-            // import is the prelude's and orders no module before another.
+            // the declaration whose module depends on the other's is
+            // reported, and the other is only "also declared".  Every program
+            // depends on the standard library, which depends on no program,
+            // though a standard library module outside the prelude is
+            // reached only by the modules that import it.
             const checked_module: ModulePath = this.ctx.declaring_module(DeclarationNode::fn_of(m.func).def);
             const first_module: ModulePath = this.ctx.declaring_module(DeclarationNode::fn_of(first.func).def);
             const graph: ModuleGraph* = this.ctx.module_graph;
@@ -2082,6 +2083,9 @@ type struct SemaVisitor {
             if (node.has_resolved_type()) { this.state.expected_type = node.resolved_type; }
             const init_type: TypeRef = this.resolve_expr(node.initializer);
             this.state.expected_type = saved_expected;
+            // A pattern with no annotation takes apart the initializer's
+            // own type, as a local with none holds it.
+            if (node.type_annotation == null && init_type.is_valid()) { node.resolved_type = init_type; }
             if (node.has_resolved_type() && init_type.is_valid()) {
                 this.lambda.refuse_stored_closure(init_type, node.resolved_type,
                     if (node.initializer != null) { node.initializer.span } else { d.span }, "a variable",
@@ -2097,6 +2101,7 @@ type struct SemaVisitor {
             }
         }
         if (!node.has_resolved_type()) { this.register_destructure_locals_void(node); return; }
+        if (node.is_tuple()) { this.visit_tuple_destructure(node); return; }
         mut fields: [FieldAnswer] = [];
         if (!this.member.fields(node.resolved_type, &fields)) {
             // A generic body's type with no field list of its own (a type
@@ -2196,6 +2201,38 @@ type struct SemaVisitor {
             this.ctx.emit_diagnostic(diag);
         }
         return positions;
+    }
+
+    /// Type each binding of a tuple destructure from the element it takes
+    /// out, once every tuple pattern is held to the value it takes apart: a
+    /// tuple (E0361) of as many elements as the pattern writes (E0362).  A
+    /// binding in a pattern refused here is typed `void`, so its uses are
+    /// not reported again.
+    visit_tuple_destructure(mut &this, node: mut DestructureDecl*) -> void {
+        // The type each tuple pattern takes apart, or invalid where it was refused.
+        mut values: [TypeRef] = [];
+        for (mut k: i64 = 0; k < node.tuples.length(); k++) {
+            const pattern: DestructureTuple = node.tuples[k];
+            mut value: TypeRef = node.resolved_type;
+            if (pattern.parent >= 0) { value = this.patterns.tuple_element_type(values[pattern.parent], pattern.position); }
+            if (value.is_valid() && !this.patterns.tuple_pattern_fits(pattern.span, pattern.arity,
+                    node.tuple_element_span(k, pattern.arity - 1), value)) {
+                value = TypeRef::invalid();
+            }
+            values.push(value);
+        }
+        for (mut i: i64 = 0; i < node.bindings.length(); i++) {
+            mut b: DestructureBinding = node.bindings[i];
+            const element: TypeRef = this.patterns.tuple_element_type(values[b.tuple], b.field_index);
+            if (element.is_valid()) {
+                b.resolved_type = element;
+                node.bindings[i] = b;
+            }
+            // A name in a pattern refused where it was written, or one a
+            // generic body checks in each specialization, is bound with no
+            // type, so a use of it is silent rather than a second report.
+            this.scopes.declare(b.sym_id, element, b.is_mutable);
+        }
     }
 
     register_destructure_locals_void(mut &this, node: DestructureDecl*) -> void {
@@ -4864,7 +4901,7 @@ type struct SemaVisitor {
     /// nothing indexes the array: a `[T; 0]` gives the empty slice.
     fixed_array_slice(mut &this, reference: mut ExpressionNode*, array: ArrayType*, writable: boolean,
                       span: SourceSpan) -> mut ExpressionNode* {
-        mut element_named: NamedAnnotation* = new NamedAnnotation {
+        mut element_named: mut NamedAnnotation* = new NamedAnnotation {
             name: SymbolStr::empty(), span: span, pre_resolved: array.element, res: ResSlot::Pending,
         };
         const element_pointer: mut TypeAnnotation* = new TypeAnnotation::Pointer(new PointerAnnotation {
@@ -4882,7 +4919,7 @@ type struct SemaVisitor {
         // its node the definition it refers to, and this one knows it without
         // a lookup.
         scope.set_synthesized_res(this.ctx.generic_registry.wellknown(LangItem::Slice));
-        mut element_named_argument: NamedAnnotation* = new NamedAnnotation {
+        mut element_named_argument: mut NamedAnnotation* = new NamedAnnotation {
             name: SymbolStr::empty(), span: span, pre_resolved: array.element, res: ResSlot::Pending,
         };
         mut generic_arguments: [mut TypeAnnotation*] = [];
@@ -5638,6 +5675,11 @@ type struct SemaVisitor {
                     this.resolve_constant_paths(e.sub_at(i));
                 }
             }
+            PatternKind::Tuple(t) => {
+                for (mut i: i64 = 0; i < t.elements.length(); i++) {
+                    this.resolve_constant_paths(t.sub_at(i));
+                }
+            }
             _ => { }
         }
     }
@@ -6146,7 +6188,8 @@ type struct SemaVisitor {
         const ok_sym: SymbolID = this.resolver.alloc_synthetic_binding();
         const ok_pb: mut PatternBinding* = new PatternBinding {
             name: ok_bind, span: span, sym_id: ok_sym,
-            resolved_type: TypeRef::invalid(), written_mut: false, aliases_caller: false
+            resolved_type: TypeRef::invalid(), written_mut: false, aliases_caller: false,
+            generated: true
         };
         ok_pat.add_element(PatternElement::Binding(ok_pb));
         mut ok_arm: mut MatchArmNode* = MatchArmNode::new(span);
@@ -6165,7 +6208,8 @@ type struct SemaVisitor {
         const err_sym: SymbolID = this.resolver.alloc_synthetic_binding();
         const err_pb: mut PatternBinding* = new PatternBinding {
             name: err_bind, span: span, sym_id: err_sym,
-            resolved_type: TypeRef::invalid(), written_mut: false, aliases_caller: false
+            resolved_type: TypeRef::invalid(), written_mut: false, aliases_caller: false,
+            generated: true
         };
         err_pat.add_element(PatternElement::Binding(err_pb));
         const err_ident: mut ExpressionNode* = ExpressionNode::identifier_expr(err_bind, span);
@@ -7149,7 +7193,27 @@ type struct SemaVisitor {
     }
 
     resolve_new_expr(mut &this, expr: ExpressionNode*, new_expr: mut NewExpr*) -> TypeRef {
-        for (mut i: i64 = 0; i < new_expr.arguments.length(); i++) { this.resolve_expr(new_expr.arguments[i]); }
+        // `new Path(args)` places its call's value, typed as the call is
+        // wherever it is written, against the expected pointer's pointee.
+        if (new_expr.has_value()) {
+            const saved_expected: TypeRef = this.state.expected_type;
+            this.state.expected_type = this.arena.pointer_pointee_of(saved_expected);
+            const value_type: TypeRef = this.resolve_expr(new_expr.value);
+            this.state.expected_type = saved_expected;
+            if (!value_type.is_valid()) { return TypeRef::invalid(); }
+            const vt: Type* = this.arena.lookup(value_type);
+            if (vt == null || vt.is_error()) { return TypeRef::invalid(); }
+            if (vt.kind == TypeKind::Void || vt.kind == TypeKind::Unit || vt.kind == TypeKind::Never) {
+                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
+                    fmt::format("`new` places the value its call returns, and this call returns `%s`",
+                        this.arena.format_display(vt)));
+                d = d.at_with_label(new_expr.value.span, "no value to place");
+                d = d.help("call it without `new`");
+                this.ctx.emit_diagnostic(d);
+                return TypeRef::invalid();
+            }
+            return this.arena.get_pointer_to(value_type);
+        }
         if (new_expr.has_array_size()) { this.resolve_expr(new_expr.array_size); }
         // `new T { .. }` places the literal it holds, so the literal's type is
         // the type allocated: the instance its written arguments name, or the
@@ -7176,7 +7240,7 @@ type struct SemaVisitor {
         const named: TypeRef = this.types.spelling_type(new_expr.res);
         const base: TypeRef = this.calls.resolve_generic_scope_type(named, &new_expr.generic_args, expr.span);
         if (!base.is_valid()) { return TypeRef::invalid(); }
-        // `new E::V(..)`: the variant is found here, once, inside the enum the
+        // `new E::V`: the variant is found here, once, inside the enum the
         // stamp names, and its ordinal recorded for codegen to build from.  A
         // leaf the enum does not declare is refused as `E::V` in value
         // position is (`validate_enum_scope_member`).
@@ -7184,40 +7248,37 @@ type struct SemaVisitor {
             // An instantiation's variants are its declaration's, at the same
             // ordinals.
             const e: Type* = this.types.unwrap_to_enum(named);
-            if (e != null && e.kind == TypeKind::Enum) {
-                const et: EnumType* = e.as_enum();
-                const vi: i64 = et.variant_index(new_expr.variant_name);
-                if (vi >= 0) {
-                    new_expr.set_resolved_member(MemberPin::Variant(vi));
-                } else {
-                    const enum_name: string = this.intern.resolve(new_expr.type_name);
-                    const member: string = this.intern.resolve(new_expr.variant_name);
-                    mut cands: [string] = [];
-                    mut views: [Str] = [];
-                    for (mut i: i64 = 0; i < et.variants.length(); i++) {
-                        cands.push(et.variants[i].display_name(this.intern));
-                        views.push(cands[i]);
-                    }
-                    const found: Option<i64> = find_best_candidate(member, &views);
-                    mut d: Diagnostic = Diagnostic::error(ErrorCode::E0640_INVALID_ENUM_VARIANT_ACCESS,
-                        fmt::format("enum `%s` has no variant `%s`", enum_name, member));
-                    d = d.at_with_label(expr.span, "unknown variant");
-                    if (found.is_some()) { d = d.help(fmt::format("did you mean `%s::%s`?", enum_name, cands[found.unwrap()])); }
-                    this.ctx.diagnostics.emit(d);
-                    return TypeRef::invalid();
-                }
+            if (e == null || e.kind != TypeKind::Enum) {
+                const owner_name: string = this.intern.resolve(new_expr.type_name);
+                const member: string = this.intern.resolve(new_expr.variant_name);
+                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0640_INVALID_ENUM_VARIANT_ACCESS,
+                    fmt::format("`new %s::%s` names no variant: `%s` is not an enum", owner_name, member, owner_name));
+                d = d.at_with_label(expr.span, "not a variant");
+                d = d.help(fmt::format("only an enum has variants; `new %s::f(..)` places the value a function of `%s` returns",
+                    owner_name, owner_name));
+                this.ctx.diagnostics.emit(d);
+                return TypeRef::invalid();
             }
-        }
-        // Arguments in parentheses build only an enum variant: a type is
-        // built by its literal or by a function, never by a constructor.
-        if (!new_expr.has_variant() && new_expr.arguments.length() > 0) {
-            const shown: string = this.intern.resolve(new_expr.type_name);
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0117_REMOVED_FORM,
-                fmt::format("`new %s(..)` is not part of Cryo", shown));
-            d = d.at_with_label(expr.span, "a constructor call");
-            d = d.help(fmt::format("build it with `new %s { .. }`, or write a `static new` factory", shown));
-            this.ctx.emit_diagnostic(d);
-            return TypeRef::invalid();
+            const et: EnumType* = e.as_enum();
+            const vi: i64 = et.variant_index(new_expr.variant_name);
+            if (vi < 0) {
+                const enum_name: string = this.intern.resolve(new_expr.type_name);
+                const member: string = this.intern.resolve(new_expr.variant_name);
+                mut cands: [string] = [];
+                mut views: [Str] = [];
+                for (mut i: i64 = 0; i < et.variants.length(); i++) {
+                    cands.push(et.variants[i].display_name(this.intern));
+                    views.push(cands[i]);
+                }
+                const found: Option<i64> = find_best_candidate(member, &views);
+                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0640_INVALID_ENUM_VARIANT_ACCESS,
+                    fmt::format("enum `%s` has no variant `%s`", enum_name, member));
+                d = d.at_with_label(expr.span, "unknown variant");
+                if (found.is_some()) { d = d.help(fmt::format("did you mean `%s::%s`?", enum_name, cands[found.unwrap()])); }
+                this.ctx.diagnostics.emit(d);
+                return TypeRef::invalid();
+            }
+            new_expr.set_resolved_member(MemberPin::Variant(vi));
         }
         return this.arena.get_pointer_to(base);
     }
@@ -7476,7 +7537,11 @@ type struct SemaVisitor {
             if (last != null && last.span.has_location()) {
                 const anchor: SourceSpan = SourceSpan::new(last.span.file, last.span.end_line, last.span.end_col, last.span.end_line, last.span.end_col);
                 const placeholder: string = this.default_return_expr_for(ret);
-                diag = diag.suggest(Suggestion::single(anchor, fmt::format("\nreturn %s;", placeholder).into_raw(),
+                // The `return` goes after the last statement, so before the
+                // body's closing brace: on a line of its own, unless that
+                // brace closes the body on the last statement's line.
+                const separator: string = if (last.span.end_line == body_stmt.span.end_line) { " " } else { "\n" };
+                diag = diag.suggest(Suggestion::single(anchor, fmt::format("%sreturn %s;", separator, placeholder).into_raw(),
                     "add a `return` at the end of the body", Applicability::HasPlaceholders));
             }
         }

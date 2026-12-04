@@ -108,10 +108,17 @@ DirectiveArg       ::= StringLit | Ident | NumLit | BoolLit
 
 VarDecl            ::= ("const" | "mut") BindingName ":" Type ("=" Expr)? ";"
                      | ("const" | "mut") StructDestructure ":" Type "=" Expr ";"
+                     | ("const" | "mut") TuplePattern (":" Type)? "=" Expr ";"
 (*  Struct-destructuring binding: moves each named field of a struct value
     into a like-named local.  Idiomatic with a by-value `this` receiver to
     move fields out of a consumed value (see cryo.md S8.3).                *)
 StructDestructure  ::= "{" Ident ("," Ident)* "}"
+(*  Tuple pattern: moves each element of a tuple value into a local of its
+    own; `_` moves an element into a binding no name reaches.  One element
+    is written with a trailing comma, `(a,)` (see cryo.md S2.6).           *)
+TuplePattern       ::= "(" TupleElement "," ")"
+                     | "(" TupleElement ("," TupleElement)+ ","? ")"
+TupleElement       ::= "mut"? BindingName | "_" | TuplePattern
 
 FunctionDecl       ::= Visibility? "async"? "function" BindingName Generics?
                        "(" ParamList? ")" ("->" Type)?
@@ -438,8 +445,11 @@ StructLit          ::= Ident TurbofishArgs?
 ArrayLit           ::= "[" (Expr ("," Expr)*)? "]"
                      | "[" Expr ";" Expr "]"
 NewExpr            ::= "new" Type ("(" ArgList? ")")?
-                       (* arguments build an enum variant, `new E::V(x)`;
-                          on any other type they are refused (E0117) *)
+                       (* with arguments, the value of the call `Path(args)`
+                          is placed: a variant's, a static method's, a
+                          function's.  Generic arguments before the last
+                          segment are the scope's, `new Cell<i32>::make(5)`.
+                          Without them, a type or a unit variant `new E::V` *)
                      | "new" Type "[" Expr "]"
                      | "new" Type "{" Ident ":" Expr
                                   ("," Ident ":" Expr)* ","? "}"
@@ -465,6 +475,7 @@ While              ::= "while" Cond Block
 DoWhile            ::= "do" Block "while" Cond ";"
 For                ::= "for" "("? ForInit Expr ";" Expr ")"? Block   (* C-style *)
                      | "for" "("? Ident "in" Expr ")"? Block         (* for-in over an iterable *)
+                     | "for" "("? TuplePattern "in" Expr ")"? Block  (* for-in taking each item apart *)
                        (* the `(` and `)` are optional but must be balanced *)
 ForInit            ::= VarDecl | Ident ":" Type ("=" Expr)? ";"
 
@@ -494,12 +505,26 @@ Pattern            ::= "_"
                      | RangeBound ".." RangeBound         (* range, both bounds
                                                              same kind: char or
                                                              integer literal *)
+                     | MatchTuplePattern                  (* tuple *)
 RangeBound         ::= CharLit | "-"? IntLit
-(* A PatElem may itself be a (qualified) enum pattern, giving nested
-   destructuring: `Some(Some(n))`, `Branch(Leaf(x), r)`.                 *)
+(* A `match` arm's tuple pattern is a TuplePattern whose elements may also
+   be literals, ranges, constants and variants, each testing its element;
+   one with none matches every tuple of its arity.  A BindingName naming a
+   constant where the pattern is written is that constant.              *)
+MatchTuplePattern  ::= "(" MatchTupleElement "," ")"
+                     | "(" MatchTupleElement ("," MatchTupleElement)+ ","? ")"
+MatchTupleElement  ::= "mut"? BindingName | "_" | Literal
+                     | RangeBound ".." RangeBound
+                     | QualName ("(" PatElem ("," PatElem)* ")")?
+                     | Primitive "::" Ident
+                     | MatchTuplePattern
+(* A PatElem may itself be a (qualified) enum pattern or a tuple pattern,
+   giving nested destructuring: `Some(Some(n))`, `Branch(Leaf(x), r)`,
+   `Some((k, v))`.                                                       *)
 PatElem            ::= "_" | "mut"? Ident | Literal
                      | QualName ("(" PatElem ("," PatElem)* ")")?  (* nested *)
                      | Primitive "::" Ident
+                     | MatchTuplePattern
 
 
 (*  Types & Literals =========================================== *)

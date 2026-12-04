@@ -303,7 +303,11 @@ change the binding; every other binding (a `mut` one, one of a type that is
 not `Copy`, and every binding of a subject reached through a borrow or a
 pointer) names the payload where it lies, owning nothing, so moving out of
 it moves out of the subject. A nested pattern tests the payload's own
-value; `_` matches anything and binds nothing.
+value; `_` matches anything and binds nothing. An arm that moved part of
+a subject matched by value out has taken it apart: when the arm ends, the
+rest of the subject is released, as the subject's own release would
+release it, where the compiled program releases what the arm did not give
+away.
 
 ### 5.3 Moves and drops
 

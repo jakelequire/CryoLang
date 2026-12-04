@@ -29,11 +29,14 @@ import compiler::const_table::{ ConstEval };
 import compiler::sema::{ state, type_utils, symbolic_checker, scope_manager, helpers };
 import std::fmt;
 import compiler::ast::expression::{ ExpressionNode };
-import compiler::ast::pattern::{ ConstantPattern, EnumPattern, MatchArmNode, Pattern, PatternKind, RangePattern };
+import compiler::ast::pattern::{
+    BoundName, ConstantPattern, EnumPattern, MatchArmNode, Pattern, PatternKind, RangePattern, TuplePattern
+};
+import compiler::types::compound::{ TupleType };
 import compiler::ast::statement::{ Stmt, StmtKind };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::diag::suggestion::{ Applicability };
+import compiler::diag::suggestion::{ Applicability, Suggestion };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::symbol_id::{ SymbolID };
@@ -49,16 +52,6 @@ import compiler::types::substitution::{ TypeSubstitution };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
 import compiler::types::user_defined::{ EnumType, EnumVariantInfo };
-
-/// One name an alternative of a match arm binds, as the agreement check
-/// compares it with the arm's first alternative.
-type struct AltBinding {
-    sym:         SymbolID;
-    name:        SymbolStr;
-    ty:          TypeRef;
-    written_mut: boolean;
-    span:        SourceSpan;
-}
 
 type struct PatternResolver {
     arena:    mut TypeArena*;
@@ -116,6 +109,7 @@ type struct PatternResolver {
                     }
                 }
                 PatternKind::Enum(e) => { this.bind_enum_pattern(e, subject_type, caller_backed, writable); }
+                PatternKind::Tuple(t) => { this.bind_tuple_pattern(t, pat.span, subject_type, caller_backed, writable); }
                 PatternKind::Constant(c) => { this.check_constant_pattern(pat, c, subject_type); }
                 _ => { }
             }
@@ -132,16 +126,16 @@ type struct PatternResolver {
     /// alternative leaves unbound is read without ever being set, and a name
     /// typed differently is read as a type its value may not have.
     check_alternatives_agree(mut &this, arm: MatchArmNode*) -> void {
-        mut first: [AltBinding] = [];
+        mut first: [BoundName] = [];
         if (arm.patterns[0] == null) { return; }
-        PatternResolver::collect_alt_bindings(arm.patterns[0], &first);
+        arm.patterns[0].bound_names(&first);
         for (mut i: i64 = 1; i < arm.patterns.length(); i++) {
             const alt: Pattern* = arm.patterns[i];
             if (alt == null) { continue; }
-            mut here: [AltBinding] = [];
-            PatternResolver::collect_alt_bindings(alt, &here);
+            mut here: [BoundName] = [];
+            alt.bound_names(&here);
             for (mut k: i64 = 0; k < here.length(); k++) {
-                const b: AltBinding = here[k];
+                const b: BoundName = here[k];
                 const f: i64 = PatternResolver::alt_binding_position(&first, b.sym);
                 if (f < 0) {
                     this.report_alternatives(b.name, b.span,
@@ -151,7 +145,7 @@ type struct PatternResolver {
                         "the first alternative binds no such name");
                     continue;
                 }
-                const fb: AltBinding = first[f];
+                const fb: BoundName = first[f];
                 if (fb.ty.is_valid() && b.ty.is_valid() && !this.types.types_equivalent(fb.ty, b.ty)) {
                     this.report_alternatives(b.name, b.span,
                         fmt::format("`%s` has type `%s` here but `%s` in the arm's first alternative",
@@ -193,35 +187,7 @@ type struct PatternResolver {
         this.ctx.emit_diagnostic(diag);
     }
 
-    /// The names `pat` binds, at any depth, in the order written.
-    static collect_alt_bindings(pat: Pattern*, out: mut &[AltBinding]) -> void {
-        if (pat == null) { return; }
-        mut ep: EnumPattern* = null;
-        match (pat.kind) {
-            PatternKind::Binding(b) => {
-                out.push(AltBinding {
-                    sym: b.binding_sym, name: b.name, ty: b.binding_type,
-                    written_mut: false, span: pat.span,
-                });
-                return;
-            }
-            PatternKind::Enum(e) => { ep = e; }
-            _ => { return; }
-        }
-        for (mut j: i64 = 0; j < ep.elements.length(); j++) {
-            const pb: PatternBinding* = ep.binding_at(j);
-            if (pb != null) {
-                out.push(AltBinding {
-                    sym: pb.sym_id, name: pb.name, ty: pb.resolved_type,
-                    written_mut: pb.written_mut, span: pb.span,
-                });
-                continue;
-            }
-            PatternResolver::collect_alt_bindings(ep.sub_at(j), out);
-        }
-    }
-
-    static alt_binding_position(list: &[AltBinding], sym: SymbolID) -> i64 {
+    static alt_binding_position(list: &[BoundName], sym: SymbolID) -> i64 {
         for (mut i: i64 = 0; i < list.length(); i++) {
             if (list[i].sym.equals(sym)) { return i; }
         }
@@ -572,20 +538,121 @@ type struct PatternResolver {
                 }
             }
             PatternKind::Enum(e) => { this.bind_enum_pattern(e, value_type, caller_backed, writable); }
+            PatternKind::Tuple(t) => { this.bind_tuple_pattern(t, pat.span, value_type, caller_backed, writable); }
             _ => { }
         }
+    }
+
+    /// Bind the names of the tuple pattern `tuple`, written at `span`,
+    /// matched against a value of `value_type`: each element against the
+    /// tuple's element at its position, in place in the tuple, as a
+    /// payload is in its variant.  A name in a pattern refused here is
+    /// bound with no type, so a use of it is not reported again.
+    bind_tuple_pattern(mut &this, tuple: mut TuplePattern*, span: SourceSpan, value_type: TypeRef,
+                       caller_backed: boolean, writable: boolean) -> void {
+        const arity: i64 = tuple.elements.length();
+        mut value: TypeRef = value_type;
+        if (value.is_valid() && !this.tuple_pattern_fits(span, arity, tuple.element_span(arity - 1), value)) {
+            value = TypeRef::invalid();
+        }
+        tuple.resolved_type = value;
+        for (mut j: i64 = 0; j < arity; j++) {
+            const element: TypeRef = this.tuple_element_type(value, j);
+            mut pb: mut PatternBinding* = tuple.binding_at(j);
+            if (pb != null) {
+                pb.resolved_type = element;
+                pb.aliases_caller = caller_backed;
+                this.bind_payload(pb.sym_id, element, writable);
+                continue;
+            }
+            const sub: Pattern* = tuple.sub_at(j);
+            if (sub == null) { continue; }
+            match (sub.kind) {
+                PatternKind::Constant(c) => {
+                    if (element.is_valid()) { this.check_constant_pattern(sub, c, element); }
+                }
+                _ => { this.bind_subpattern(sub, element, caller_backed, writable); }
+            }
+        }
+    }
+
+    /// The type of element `position` of the tuple type `tuple`; invalid
+    /// when `tuple` is no tuple or has no such element.
+    tuple_element_type(&this, tuple: TypeRef, position: i64) -> TypeRef {
+        if (!tuple.is_valid()) { return TypeRef::invalid(); }
+        const t: Type* = this.arena.lookup(tuple);
+        if (t == null || t.kind != TypeKind::Tuple) { return TypeRef::invalid(); }
+        const elements: TupleType* = t.as_tuple();
+        if (position < 0 || position >= elements.elements.length()) { return TypeRef::invalid(); }
+        return elements.elements[position];
+    }
+
+    /// Whether a tuple pattern at `span` writing `arity` elements, the last
+    /// at `last_element`, can take apart a value of type `value`: a tuple of
+    /// as many elements.  Reports why not.  A generic body's value whose
+    /// type is not yet known is checked in each specialization.
+    tuple_pattern_fits(mut &this, span: SourceSpan, arity: i64, last_element: SourceSpan, value: TypeRef) -> boolean {
+        const t: Type* = this.arena.lookup(value);
+        const shown: string = this.arena.resolve_display_name(value);
+        if (t == null || t.kind != TypeKind::Tuple) {
+            if (this.symbolic.symbolic_defer_type(value)) { return false; }
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0361_DESTRUCTURE_NON_STRUCT,
+                fmt::format("cannot take apart `%s` with a tuple pattern: it is not a tuple", shown));
+            diag = diag.at_with_label(span, fmt::format("a tuple pattern, but the value is `%s`", shown));
+            // A pattern takes its elements apart by value, so through a
+            // pointer or a reference to a tuple it would move them out of a
+            // tuple it does not own.
+            mut pointed_at: TypeRef = TypeRef::invalid();
+            if (t != null && t.kind == TypeKind::Pointer) { pointed_at = t.as_pointer().pointee; }
+            if (t != null && t.kind == TypeKind::Reference) { pointed_at = t.as_reference().referent; }
+            const pointed_at_type: Type* = if (pointed_at.is_valid()) { this.arena.lookup(pointed_at) } else { null };
+            if (pointed_at_type != null && pointed_at_type.kind == TypeKind::Tuple) {
+                diag = diag.help("a tuple pattern takes a tuple apart by value, not through a pointer to it; to loop over tuples by value, iterate with `iterate()`, which moves each one out, or `.iter()`, which copies each one");
+            } else {
+                diag = diag.help("a tuple pattern takes apart a tuple; to bind the whole value, write a name in its place");
+            }
+            this.ctx.emit_diagnostic(diag);
+            return false;
+        }
+        const value_arity: i64 = t.as_tuple().elements.length();
+        if (value_arity == arity) { return true; }
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0362_DESTRUCTURE_INCOMPLETE,
+            fmt::format("a tuple pattern of %lld element%s cannot take apart `%s`, which has %lld",
+                arity, if (arity == 1) { "" } else { "s" }, shown, value_arity));
+        diag = diag.at_with_label(span, fmt::format("%lld element%s here",
+            arity, if (arity == 1) { "" } else { "s" }));
+        diag = diag.with_note("a tuple pattern names every element of the tuple, in order, and no more");
+        if (value_arity > arity && last_element.has_location()) {
+            mut discards: string = "";
+            for (mut i: i64 = arity; i < value_arity; i++) { discards = fmt::format("%s, _", discards).into_raw(); }
+            const at: SourceSpan = SourceSpan::new(last_element.file, last_element.end_line, last_element.end_col,
+                last_element.end_line, last_element.end_col);
+            diag = diag.suggest(Suggestion::machine_applicable(at, discards,
+                if (value_arity - arity == 1) { "discard the remaining element with `_`" }
+                else { "discard the remaining elements with `_`" }));
+        } else if (value_arity < arity) {
+            diag = diag.help(if (arity - value_arity == 1) {
+                "remove the pattern's last element"
+            } else {
+                fmt::format("remove the pattern's last %lld elements", arity - value_arity).into_raw()
+            });
+        }
+        this.ctx.emit_diagnostic(diag);
+        return false;
     }
 
 
     // -- Refutability / exhaustiveness --
 
-    /// True when an enum arm's payload is irrefutable (no payload, or every element
-    /// is a binding/wildcard).  `None`/`Some(x)`/`Some(_)` yes; `Some(5)` no.
+    /// True when an enum arm's payload is irrefutable (no payload, or every
+    /// element is a binding, wildcard or tuple pattern).  `None`/`Some(x)`/
+    /// `Some(_)`/`Some((a, b))` yes; `Some(5)` no.
     arm_payload_irrefutable(&this, epat: EnumPattern*) -> boolean {
         for (mut i: i64 = 0; i < epat.elements.length(); i++) {
             const ok: boolean = match (epat.elements[i]) {
                 PatternElement::Binding(_)  => { true }
                 PatternElement::Wildcard(_) => { true }
+                PatternElement::Sub(ps)     => { ps.pattern != null && ps.pattern.is_irrefutable() }
                 _                           => { false }
             };
             if (!ok) { return false; }
@@ -706,61 +773,87 @@ type struct PatternResolver {
     /// subject's type, compared through its `Eq`) fits any subject.  A pattern
     /// let past here has nothing to compare against and would never match; one
     /// whose test was already refused is not reported again.
+    ///
+    /// A literal or range element of a tuple pattern is tested against the
+    /// element it reaches by the same rule, the element taking the subject's
+    /// place, except that no string pattern there is given a test of its own:
+    /// a string element pattern needs a `string` element.
     check_literal_patterns(mut &this, arms: &[mut MatchArmNode*], subject_type: TypeRef) -> void {
-        mut subject: Type* = null;
-        if (subject_type.is_valid()) { subject = this.arena.lookup(subject_type); }
         for (mut i: i64 = 0; i < arms.length(); i++) {
             const arm: MatchArmNode* = arms[i];
             if (arm == null) { continue; }
             for (mut j: i64 = 0; j < arm.patterns.length(); j++) {
-                const pat: Pattern* = arm.patterns[j];
-                if (pat == null || pat.has_error) { continue; }
-                mut tested: boolean = false;
-                mut literal_kind: LiteralKind = LiteralKind::Integer;
-                mut range: RangePattern* = null;
-                match (pat.kind) {
-                    PatternKind::Literal(l) => { tested = true; literal_kind = l.literal_kind; }
-                    PatternKind::Range(r)   => { tested = true; literal_kind = r.literal_kind; range = r; }
-                    _                       => { }
-                }
-                if (!tested) { continue; }
-
-                if (subject != null) {
-                    this.check_pattern_fits_subject(pat, literal_kind, range != null, subject, subject_type);
-                }
-                if (range == null) { continue; }
-
-                // The bounds are ordered as the subject's values are: signed
-                // unless the subject is an unsigned integer or a char, so a
-                // `u64` bound past `i64::MAX` is a large value, not a negative one.
-                const lo: u128 = sema_decode_range_bound(
-                    this.intern.resolve(range.low), range.low_suffix, range.literal_kind);
-                const hi: u128 = sema_decode_range_bound(
-                    this.intern.resolve(range.high), range.high_suffix, range.literal_kind);
-                mut ordered_unsigned: boolean = range.literal_kind == LiteralKind::Char;
-                if (subject != null && subject.kind == TypeKind::Char) { ordered_unsigned = true; }
-                if (subject != null && subject.kind == TypeKind::Int && subject.int_kind().is_unsigned()) {
-                    ordered_unsigned = true;
-                }
-                if (ordered_unsigned && lo > hi) {
-                    this.ctx.emit_error_at(ErrorCode::E0628_PATTERN_MATCHING_ERROR,
-                        f"range pattern lower bound ({lo}) exceeds upper bound ({hi})", pat.span);
-                }
-                const low: i128 = lo as i128;
-                const high: i128 = hi as i128;
-                if (!ordered_unsigned && low > high) {
-                    this.ctx.emit_error_at(ErrorCode::E0628_PATTERN_MATCHING_ERROR,
-                        f"range pattern lower bound ({low}) exceeds upper bound ({high})", pat.span);
-                }
+                this.check_tested_pattern(arm.patterns[j], subject_type, true);
             }
         }
     }
 
-    /// E0200 when a literal or range pattern's kind is not the subject's own
-    /// type (see `check_literal_patterns`).
+    /// Validate the literal or range pattern `pat` against a value of
+    /// `value_type`, or the ones a tuple pattern's elements or an enum
+    /// pattern's payloads hold, each against the value it reaches (see
+    /// `check_literal_patterns`).  `whole_subject` says the value is the
+    /// match's subject.
+    check_tested_pattern(mut &this, pat: Pattern*, value_type: TypeRef, whole_subject: boolean) -> void {
+        if (pat == null || pat.has_error) { return; }
+        mut literal_kind: LiteralKind = LiteralKind::Integer;
+        mut range: RangePattern* = null;
+        match (pat.kind) {
+            PatternKind::Literal(l) => { literal_kind = l.literal_kind; }
+            PatternKind::Range(r)   => { literal_kind = r.literal_kind; range = r; }
+            PatternKind::Tuple(t)   => {
+                for (mut j: i64 = 0; j < t.elements.length(); j++) {
+                    this.check_tested_pattern(t.sub_at(j), this.tuple_element_type(t.resolved_type, j), false);
+                }
+                return;
+            }
+            PatternKind::Enum(e)    => {
+                const payloads: [TypeRef] = this.resolve_variant_payload_types(value_type, e);
+                for (mut j: i64 = 0; j < e.elements.length() && j < payloads.length(); j++) {
+                    this.check_tested_pattern(e.sub_at(j), payloads[j], false);
+                }
+                return;
+            }
+            _                       => { return; }
+        }
+
+        mut value: Type* = null;
+        if (value_type.is_valid()) { value = this.arena.lookup(value_type); }
+        if (value != null) {
+            this.check_pattern_fits_subject(pat, literal_kind, range != null, value, value_type, whole_subject);
+        }
+        if (range == null) { return; }
+
+        // The bounds are ordered as the value's are: signed unless the value
+        // is an unsigned integer or a char, so a `u64` bound past `i64::MAX`
+        // is a large value, not a negative one.
+        const lo: u128 = sema_decode_range_bound(
+            this.intern.resolve(range.low), range.low_suffix, range.literal_kind);
+        const hi: u128 = sema_decode_range_bound(
+            this.intern.resolve(range.high), range.high_suffix, range.literal_kind);
+        mut ordered_unsigned: boolean = range.literal_kind == LiteralKind::Char;
+        if (value != null && value.kind == TypeKind::Char) { ordered_unsigned = true; }
+        if (value != null && value.kind == TypeKind::Int && value.int_kind().is_unsigned()) {
+            ordered_unsigned = true;
+        }
+        if (ordered_unsigned && lo > hi) {
+            this.ctx.emit_error_at(ErrorCode::E0628_PATTERN_MATCHING_ERROR,
+                f"range pattern lower bound ({lo}) exceeds upper bound ({hi})", pat.span);
+        }
+        const low: i128 = lo as i128;
+        const high: i128 = hi as i128;
+        if (!ordered_unsigned && low > high) {
+            this.ctx.emit_error_at(ErrorCode::E0628_PATTERN_MATCHING_ERROR,
+                f"range pattern lower bound ({low}) exceeds upper bound ({high})", pat.span);
+        }
+    }
+
+    /// E0200 when a literal or range pattern's kind is not the own type of
+    /// the value it tests, the subject or, not `whole_subject`, a tuple
+    /// pattern's element (see `check_literal_patterns`).
     check_pattern_fits_subject(mut &this, pat: Pattern*, literal_kind: LiteralKind, is_range: boolean,
-                               subject: Type*, subject_type: TypeRef) -> void {
+                               subject: Type*, subject_type: TypeRef, whole_subject: boolean) -> void {
         const k: TypeKind = subject.kind;
+        const tested_value: string = if (whole_subject) { "subject" } else { "element" };
         mut fits: boolean = true;
         mut kind: string = "";
         mut wants: string = "";
@@ -771,6 +864,15 @@ type struct PatternResolver {
                     _                       => { false }
                 };
                 if (k == TypeKind::String || tested) { return; }
+                if (!whole_subject) {
+                    mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
+                        fmt::format("string pattern requires a `string` element, found `%s`",
+                            this.arena.resolve_display_name(subject_type)));
+                    refusal = refusal.at(pat.span);
+                    refusal = refusal.with_note("a string pattern inside a tuple pattern compares a `string` element by content");
+                    this.ctx.emit_diagnostic(refusal);
+                    return;
+                }
                 mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
                     fmt::format("string pattern requires a `string` subject, or one a string converts to, found `%s`",
                         this.arena.resolve_display_name(subject_type)));
@@ -794,7 +896,7 @@ type struct PatternResolver {
         if (fits) { return; }
         const shape: string = if (is_range) { "range pattern" } else { "pattern" };
         this.ctx.emit_error_at(ErrorCode::E0200_TYPE_MISMATCH,
-            fmt::format("%s %s requires %s subject, found `%s`", kind, shape, wants,
+            fmt::format("%s %s requires %s %s, found `%s`", kind, shape, wants, tested_value,
                 this.arena.resolve_display_name(subject_type)),
             pat.span);
     }

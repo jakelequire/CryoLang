@@ -15,7 +15,7 @@ namespace compiler::ast::substituter;
 import compiler::diag;
 import compiler::ast::{
     ArrayAnnotation, declaration, expression, FunctionAnnotation, GenericAnnotation,
-    MemberPin, NamedAnnotation, node, pattern, PatternElement, PointerAnnotation,
+    MemberPin, NamedAnnotation, node, pattern, PatternBinding, PatternElement, PointerAnnotation,
     PrimitiveAnnotation, ProjectionAnnotation, statement, TupleAnnotation, TypeAnnotation,
     walk
 };
@@ -39,7 +39,7 @@ import compiler::ast::expression::{
     TupleExpr, TypeofExpr, UnaryExpr, YieldExpr
 };
 import compiler::ast::pattern::{
-    BindingPattern, EnumPattern, MatchArmNode, Pattern, PatternKind, StaticMatchArmNode
+    BindingPattern, EnumPattern, MatchArmNode, Pattern, PatternKind, StaticMatchArmNode, TuplePattern
 };
 import compiler::ast::statement::{ MatchStmt, StaticMatchStmt, Stmt };
 import compiler::resolver::intern_table::{ InternTable };
@@ -262,7 +262,7 @@ type struct ASTTypeSubstituter {
             TypeAnnotation::Named(named) => {
                 return this.substitute_named_annotation(ann, named);
             }
-            TypeAnnotation::Primitive(prim) => {
+            TypeAnnotation::Primitive(_) => {
                 // Primitives never contain generic params
                 return ann;
             }
@@ -292,13 +292,13 @@ type struct ASTTypeSubstituter {
             TypeAnnotation::Generic(gen) => {
                 return this.substitute_generic_annotation(ann, gen);
             }
-            TypeAnnotation::Typeof(to) => {
+            TypeAnnotation::Typeof(_) => {
                 // Pass through: the operand is an opaque expression node this
                 // generic-param substituter doesn't walk.  `typeof` over a
                 // generic-typed operand isn't specialized (documented limit).
                 return ann;
             }
-            TypeAnnotation::ThisType(t) => {
+            TypeAnnotation::ThisType(_) => {
                 // Pass through during generic-param substitution. Phase B.1
                 // resolves `This` to the implementing type using a separate
                 // trait/impl-context walk; this substituter only rewrites
@@ -356,7 +356,7 @@ type struct ASTTypeSubstituter {
                 const member_str: Str = Str::new(nm_str).byte_substring(sep + 2, nm_len);
                 const member_sym: SymbolStr = this.intern_table.intern(member_str);
                 const base_pre: TypeRef = this.resolved_arg_typeref(pi);
-                const base_named: NamedAnnotation* = new NamedAnnotation {
+                const base_named: mut NamedAnnotation* = new NamedAnnotation {
                     name:         this.arg_label(base_pre),
                     span:         named.span,
                     pre_resolved: base_pre,
@@ -570,7 +570,7 @@ type struct ASTTypeSubstituter {
     /// second, writable one.
     static rewrite_to_pointer(ann: mut TypeAnnotation*, inner_name: SymbolStr,
                                 inner_pre_resolved: TypeRef, is_const: boolean, span: SourceSpan) -> void {
-        const inner_named: NamedAnnotation* = new NamedAnnotation {
+        const inner_named: mut NamedAnnotation* = new NamedAnnotation {
             name: inner_name,
             span: span,
             pre_resolved: inner_pre_resolved,
@@ -784,9 +784,7 @@ implement trait Walk for struct ASTTypeSubstituter {
         if (is_self && this.spec_typeref.is_valid()) {
             e.set_resolved_type(this.arena.get_pointer_to(this.spec_typeref));
         }
-        for (mut i: i64 = 0; i < node.arguments.length(); i++) {
-            this.walk_expr(node.arguments[i]);
-        }
+        this.walk_expr(node.value);
         if (node.generic_args.length() > 0) {
             node.generic_args = this.substitute_generic_type_args(node.generic_args);
         }
@@ -1001,6 +999,7 @@ implement trait Walk for struct ASTTypeSubstituter {
             match (pat.kind) {
                 PatternKind::Enum(n)    => { this.walk_enum_pattern(pat, n); }
                 PatternKind::Binding(b) => { this.walk_binding_pattern(pat, b); }
+                PatternKind::Tuple(t)   => { this.walk_tuple_pattern(pat, t); }
                 // Other pattern kinds hold no type to substitute
                 _                       => { }
             }
@@ -1125,6 +1124,7 @@ implement trait Walk for struct ASTTypeSubstituter {
                         match (sub.pattern.kind) {
                             PatternKind::Enum(n)    => { this.walk_enum_pattern(sub.pattern, n); }
                             PatternKind::Binding(b) => { this.walk_binding_pattern(sub.pattern, b); }
+                            PatternKind::Tuple(t)   => { this.walk_tuple_pattern(sub.pattern, t); }
                             _                       => { }
                         }
                     }
@@ -1136,6 +1136,26 @@ implement trait Walk for struct ASTTypeSubstituter {
                 }
                 _ => { }
             }
+        }
+    }
+
+    /// A tuple pattern: the tuple it takes apart and each binding's decided
+    /// type as this copy sees them.
+    walk_tuple_pattern(mut &this, p: mut Pattern*, node: mut TuplePattern*) -> void {
+        if (this.subst != null && node.resolved_type.is_valid()) {
+            node.resolved_type = this.in_copy(node.resolved_type);
+        }
+        for (mut i: i64 = 0; i < node.elements.length(); i++) {
+            const pb: mut PatternBinding* = node.binding_at(i);
+            if (pb != null) {
+                if (this.subst != null && pb.resolved_type.is_valid()) {
+                    pb.resolved_type = this.in_copy(pb.resolved_type);
+                }
+                continue;
+            }
+            // A literal or range element holds no type to substitute.
+            const sub: mut Pattern* = node.sub_at(i);
+            if (sub != null && sub.tuple_payload() != null) { this.walk_tuple_pattern(sub, sub.tuple_payload()); }
         }
     }
 

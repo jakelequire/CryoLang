@@ -5,7 +5,7 @@
 /// lowering (literal, identifier, enum-tag).  Shared by the `match`
 /// statement (`visit_match_stmt`) and the `match` expression
 /// (`visit_match_expr`); both pass through `prepare_match_subject`
-/// + `IRGeneratorVisitor::emit_match_dispatch` + `bind_arm_enum_payloads`.
+/// + `IRGeneratorVisitor::emit_match_dispatch` + `bind_arm`.
 ///
 /// Held by IRGeneratorVisitor (not by CodegenContext), so this module
 /// can safely import `compiler::codegen::context` and hold the context
@@ -26,8 +26,8 @@ import compiler::resolver::{ intern_table };
 import std::ffi::libc;
 import std::fmt;
 import compiler::ast::pattern::{
-    BindingPattern, ConstantPattern, EnumPattern, LiteralPattern, MatchArmNode, Pattern, PatternKind,
-    RangePattern
+    BindingPattern, BoundName, ConstantPattern, EnumPattern, LiteralPattern, MatchArmNode, Pattern, PatternKind,
+    RangePattern, TuplePattern
 };
 import compiler::diag::{ ErrorCode };
 import compiler::codegen::context::{ CodegenContext };
@@ -38,6 +38,7 @@ import compiler::codegen::util::{ CodegenUtil };
 import compiler::codegen::visit::ir_generator::{ IRGeneratorVisitor };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::res::{ DefId, Res, ResSlot };
+import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::compound::{ PointerType, ReferenceType };
 import compiler::types::generic::{ InstantiatedType };
@@ -62,18 +63,30 @@ type struct MatchSubjectInfo {
                             // drives integer-pattern width + signedness
     in_place:    boolean;   // subject_ptr is a local matched by value, which
                             // the arm itself may assign
+    tuple_llvm:  LType;     // a tuple subject's LLVM type, subject_ptr then
+                            // pointing at its storage; null otherwise
 }
 
+
+/// The slot of a name an arm's alternatives bind, in one function: the
+/// alternative that matched stores where it put the name, and the arm's
+/// guard and body read it (`PatternEmitter::alternative_entry`).
+type struct AlternativePlace {
+    binding:  SymbolID;
+    enclosing_function: LValue;
+    slot:               LValue;
+}
 
 type struct PatternEmitter {
     // Back-pointer set by wire().  Null until wire() runs.
     cg: mut CodegenContext*;
+    alternative_places: [AlternativePlace];
 
     /// Stage 1 of two-phase init.  Produces a PatternEmitter with a null
     /// back-pointer; the parent IRGeneratorVisitor calls `wire()` after it
     /// is at its stable (heap) address.
     static null() -> PatternEmitter {
-        return PatternEmitter { cg: null };
+        return PatternEmitter { cg: null, alternative_places: [] };
     }
 
     /// Stage 2: store the context back-pointer.  Must be called from
@@ -97,11 +110,21 @@ type struct PatternEmitter {
             tag_val:     LValue::null(),
             subject_ty:  subj_ref,
             in_place:    false,
+            tuple_llvm:  LType::null(),
         };
+
+        // A tuple matched by value: its elements are bound where they lie.
+        mut t: Type* = this.cg.arena_type(subj_ref);
+        if (t != null && t.kind == TypeKind::Tuple) {
+            info.tuple_llvm = this.cg.type_mapper.map_type(subj_ref);
+            if (info.tuple_llvm.is_valid()) {
+                this.place_subject(&info, subject, subject_addr, current_fn, info.tuple_llvm);
+            }
+            return info;
+        }
 
         // Unwrap Reference/Pointer/InstantiatedType to find the enum type.
         mut unwrap_ref: TypeRef = subj_ref;
-        mut t: Type* = this.cg.arena_type(unwrap_ref);
         mut depth: i32 = 0;
         while (t != null && depth < 8) {
             if (t.kind == TypeKind::Pointer) {
@@ -135,12 +158,8 @@ type struct PatternEmitter {
             return info;
         }
 
-        // LLVMPointerTypeKind = 12.
-        mut is_ptr: boolean = false;
         const subj_llvm_ty: mut void* = llvm::LLVMTypeOf(subject.raw);
-        if (subj_llvm_ty != null && LType::kind_of(subj_llvm_ty) == LTypeKind::Pointer) {
-            is_ptr = true;
-        }
+        const is_ptr: boolean = subj_llvm_ty != null && LType::kind_of(subj_llvm_ty) == LTypeKind::Pointer;
 
         if (info.enum_type.lowers_to_its_tag()) {
             // Simple enum: the value IS the tag.  No alloca needed; we either
@@ -157,8 +176,29 @@ type struct PatternEmitter {
             return info;
         }
 
-        // ADT enum: we need a ptr to do struct GEP for tag and payload.
-        // Only alloca when the subject is a raw struct value.
+        this.place_subject(&info, subject, subject_addr, current_fn, info.enum_llvm);
+
+        if (info.subject_ptr.is_valid()) {
+            const tag_ptr: LValue = this.cg.builder.build_struct_gep(
+                info.enum_llvm, info.subject_ptr, 0, "enum.tag.ptr");
+            if (tag_ptr.is_valid()) {
+                info.tag_val = this.cg.builder.build_load(
+                    LType::i32(), tag_ptr, "enum.tag");
+            }
+        }
+
+        return info;
+    }
+
+    /// Point `info.subject_ptr` at the storage of an aggregate subject of
+    /// LLVM type `value_llvm`, which a pattern takes apart by struct GEP:
+    /// the subject itself when it is a pointer, the local it names when it
+    /// is one, else a slot it is stored into.  Only a raw struct value is
+    /// stored.
+    place_subject(mut &this, info: mut &MatchSubjectInfo, subject: LValue, subject_addr: LValue,
+                  current_fn: LValue, value_llvm: LType) -> void {
+        const subj_llvm_ty: mut void* = llvm::LLVMTypeOf(subject.raw);
+        const is_ptr: boolean = subj_llvm_ty != null && LType::kind_of(subj_llvm_ty) == LTypeKind::Pointer;
         if (is_ptr) {
             info.subject_ptr = subject;
         } else if (subject_addr.is_valid()) {
@@ -181,54 +221,126 @@ type struct PatternEmitter {
             // precedes every read of it within an iteration.
             if (current_fn.is_valid()) {
                 info.subject_ptr = this.cg.flow.create_entry_alloca(
-                    current_fn, "match.subj", info.enum_llvm);
+                    current_fn, "match.subj", value_llvm);
             } else {
                 // No enclosing function to hoist into — extremely unusual; a
                 // local alloca still lowers correctly, it just cannot be hoisted.
-                info.subject_ptr = this.cg.builder.build_alloca(info.enum_llvm, "match.subj");
+                info.subject_ptr = this.cg.builder.build_alloca(value_llvm, "match.subj");
             }
             if (info.subject_ptr.is_valid()) {
                 this.cg.builder.build_store(subject, info.subject_ptr);
             }
         }
-
-        if (info.subject_ptr.is_valid()) {
-            const tag_ptr: LValue = this.cg.builder.build_struct_gep(
-                info.enum_llvm, info.subject_ptr, 0, "enum.tag.ptr");
-            if (tag_ptr.is_valid()) {
-                info.tag_val = this.cg.builder.build_load(
-                    LType::i32(), tag_ptr, "enum.tag");
-            }
-        }
-
-        return info;
     }
 
 
     // Arm payload binding
 
-    /// Extract enum variant payload bindings into named values in the current scope.
-    /// No-op unless the arm's pattern is an enum pattern with bindings.
-    ///
-    /// Registers each binding as a pointer to its storage (`binding_place`).
-    /// `codegen_identifier` treats named values as lvalues, so `codegen_rvalue`
-    /// loads through the ptr.
-    bind_arm_enum_payloads(mut &this, arm: MatchArmNode*, minfo: MatchSubjectInfo) -> void {
-        if (minfo.enum_type == null || !minfo.subject_ptr.is_valid()) { return; }
-        if (!minfo.enum_llvm.is_valid()) { return; }
-
-        for (mut p: i64 = 0; p < arm.patterns.length(); p++) {
-            const pat: Pattern* = arm.patterns[p];
-            if (pat == null) { continue; }
-            const epat: EnumPattern* = pat.enum_payload();
-            if (epat == null || !epat.has_bindings()) { continue; }
-
-            this.bind_enum_payloads_rec(epat, minfo.enum_type, minfo.enum_llvm,
-                                        minfo.subject_ptr, minfo.in_place);
-
-            // Only bind for the first enum pattern in this arm (multi-pattern
-            // arms with different variants can't share bindings anyway).
+    /// Bind the names `arm` binds in the current scope, for its guard or its
+    /// body.  Each is registered as a pointer to its storage, which
+    /// `codegen_rvalue` loads through.  When the arm's alternatives bind
+    /// names (`A(_, v) | B(v, _)`), each alternative places them by its own
+    /// layout, so they are read from the slots the alternative that matched
+    /// filled (`alternative_entry`); otherwise the arm's one pattern binds
+    /// them where they lie.
+    bind_arm(mut &this, arm: MatchArmNode*, minfo: MatchSubjectInfo) -> void {
+        if (arm.patterns.length() == 0 || arm.patterns[0] == null) { return; }
+        if (!PatternEmitter::binds_per_alternative(arm)) {
+            this.bind_pattern(arm.patterns[0], minfo);
             return;
+        }
+        const enclosing_function: LValue = this.cg.builder.get_insert_block().get_parent();
+        mut names: [BoundName] = [];
+        arm.patterns[0].bound_names(&names);
+        for (mut k: i64 = 0; k < names.length(); k++) {
+            const slot: LValue = this.alternative_slot(names[k].sym, enclosing_function);
+            if (!slot.is_valid()) { continue; }
+            this.cg.values.set(names[k].sym, this.cg.builder.build_load(
+                LType::pointer_to(LType::i8()), slot, "match.alternative.place"));
+        }
+    }
+
+    /// Whether `arm` has alternatives that bind names.  The name layer gives
+    /// each name one binding across the alternatives and the type check
+    /// holds every alternative to the same names, so the first alternative
+    /// answers for all of them.
+    static binds_per_alternative(arm: MatchArmNode*) -> boolean {
+        if (arm.patterns.length() < 2 || arm.patterns[0] == null) { return false; }
+        mut names: [BoundName] = [];
+        arm.patterns[0].bound_names(&names);
+        return names.length() > 0;
+    }
+
+    /// Where alternative `p` of `arm` goes when it matches: `target` itself
+    /// unless the arm's alternatives bind names.  Then it is a block of the
+    /// alternative's own, which binds the names where this alternative puts
+    /// them, stores each one's place into the name's slot and goes on to
+    /// `target`.  The builder is left where it was.
+    alternative_entry(mut &this, arm: MatchArmNode*, p: i64, target: LBasicBlock,
+                      minfo: MatchSubjectInfo, current_fn: LValue, name_prefix_text: string) -> LBasicBlock {
+        if (!PatternEmitter::binds_per_alternative(arm) || arm.patterns[p] == null) { return target; }
+        const resume: LBasicBlock = this.cg.builder.get_insert_block();
+        const entry: LBasicBlock = LBasicBlock::append(current_fn,
+            fmt::format("%s.alternative", name_prefix_text).into_raw());
+        this.cg.builder.position_at_end(entry);
+        this.cg.values.push_scope();
+        this.bind_pattern(arm.patterns[p], minfo);
+        mut names: [BoundName] = [];
+        arm.patterns[p].bound_names(&names);
+        for (mut k: i64 = 0; k < names.length(); k++) {
+            const place: LValue = this.cg.values.get(names[k].sym);
+            const slot: LValue = this.alternative_slot(names[k].sym, current_fn);
+            if (place.is_valid() && slot.is_valid()) {
+                this.cg.builder.build_store(place, slot);
+            }
+        }
+        this.cg.values.pop_scope();
+        this.cg.builder.build_br(target);
+        this.cg.builder.position_at_end(resume);
+        return entry;
+    }
+
+    /// The slot holding the place of `binding`, a name an arm's alternatives
+    /// bind, in `function`: made in its entry block on first use.  Keyed by
+    /// the function too, since every instance of a generic function emits
+    /// the same arm.
+    alternative_slot(mut &this, binding: SymbolID, enclosing_function: LValue) -> LValue {
+        for (mut i: i64 = 0; i < this.alternative_places.length(); i++) {
+            const known: AlternativePlace = this.alternative_places[i];
+            if (known.binding.equals(binding) && known.enclosing_function.raw == enclosing_function.raw) {
+                return known.slot;
+            }
+        }
+        const slot: LValue = this.cg.flow.create_entry_alloca(enclosing_function, "match.alternative.slot",
+            LType::pointer_to(LType::i8()));
+        if (slot.is_valid()) {
+            this.alternative_places.push(AlternativePlace {
+                binding: binding, enclosing_function: enclosing_function, slot: slot,
+            });
+        }
+        return slot;
+    }
+
+    /// Bind the names one pattern of an arm binds, each where it lies in the
+    /// subject: a name binding the whole subject, an enum pattern's payloads
+    /// or a tuple pattern's elements.
+    bind_pattern(mut &this, pat: Pattern*, minfo: MatchSubjectInfo) -> void {
+        if (pat == null || !minfo.subject_ptr.is_valid()) { return; }
+        match (pat.kind) {
+            PatternKind::Binding(b) => { this.bind_whole_subject(b, minfo); }
+            PatternKind::Tuple(tuple) => {
+                if (minfo.tuple_llvm.is_valid()) {
+                    this.bind_tuple_elements_rec(tuple, minfo.subject_ty, minfo.tuple_llvm,
+                                                 minfo.subject_ptr, minfo.in_place);
+                }
+            }
+            PatternKind::Enum(epat) => {
+                if (minfo.enum_type != null && minfo.enum_llvm.is_valid() && epat.has_bindings()) {
+                    this.bind_enum_payloads_rec(epat, minfo.enum_type, minfo.enum_llvm,
+                                                minfo.subject_ptr, minfo.in_place);
+                }
+            }
+            _ => { }
         }
     }
 
@@ -342,55 +454,67 @@ type struct PatternEmitter {
                     this.bind_enum_payloads_rec(sub.enum_payload(), nested_ty,
                                                 field_llvm, field_ptr, in_place);
                 }
+            } else if (sub != null && sub.tuple_payload() != null) {
+                this.bind_tuple_elements_rec(sub.tuple_payload(), field_ref, field_llvm, field_ptr, in_place);
             }
         }
     }
 
-    /// Materialize a top-level bare-identifier binding (`x => ...` /
-    /// `x if (cond) => ...`), which binds the whole subject to a name. The
-    /// binding is registered as a pointer-to-storage so `codegen_rvalue`
-    /// loads through it like any local. `minfo.subject_ptr` is already a
-    /// pointer for ADT enums (and reference/pointer subjects); for a scalar
-    /// or simple-enum subject it is the SSA value, so we spill it to a fresh
-    /// alloca first. Called in both the arm body and the guard block so each
-    /// sees the binding. No-op for wildcard / enum / literal patterns.
-    bind_arm_value_bindings(mut &this, arm: MatchArmNode*,
-                            minfo: MatchSubjectInfo) -> void {
-        for (mut p: i64 = 0; p < arm.patterns.length(); p++) {
-            const pat: Pattern* = arm.patterns[p];
-            if (pat == null) { continue; }
-            const binding: BindingPattern* = match (pat.kind) {
-                PatternKind::Binding(b) => { b }
-                _                       => { null }
-            };
-            if (binding == null) { continue; }
-            if (!minfo.subject_ptr.is_valid()) { continue; }
-
-            // Already an addressable slot (e.g. an ADT enum's alloca/ptr): bind
-            // it as `binding_place` says. Otherwise spill the value into a
-            // fresh slot of the subject's type.
-            mut slot: LValue = minfo.subject_ptr;
-            const sp_ty: mut void* = llvm::LLVMTypeOf(minfo.subject_ptr.raw);
-            const is_ptr: boolean = sp_ty != null
-                && LType::kind_of(sp_ty) == LTypeKind::Pointer;
-            if (is_ptr && minfo.in_place) {
-                slot = this.binding_place(minfo.subject_ptr, binding.binding_type,
-                    this.cg.type_mapper.map_type(binding.binding_type), false, true);
-            } else if (!is_ptr) {
-                const vty: LType = this.cg.type_mapper.map_type(minfo.subject_ty);
-                if (!vty.is_valid()) { continue; }
-                // Hoisted like `match.subj` above: a `match` in a loop body
-                // would otherwise spill the subject into a fresh slot every
-                // iteration and reclaim none of them.  One slot serves every
-                // iteration because the store below precedes every read of the
-                // binding within the arm that reads it.
-                slot = this.cg.flow.temp_slot(vty, "match.bind");
-                if (!slot.is_valid()) { continue; }
-                this.cg.builder.build_store(minfo.subject_ptr, slot);
+    /// Bind a tuple pattern's elements to named lvalues, each the element
+    /// where it lies in the tuple of type `tuple_ref` (LLVM type
+    /// `tuple_llvm`) at `tuple_ptr`, descending through nested tuple
+    /// patterns.  `in_place` as for `bind_enum_payloads_rec`.
+    bind_tuple_elements_rec(mut &this, tuple: TuplePattern*, tuple_ref: TypeRef,
+                            tuple_llvm: LType, tuple_ptr: LValue, in_place: boolean) -> void {
+        const elements: [TypeRef] = this.cg.get_arena().tuple_element_types(tuple_ref);
+        for (mut pos: i64 = 0; pos < tuple.elements.length() && pos < elements.length(); pos++) {
+            const pb: PatternBinding* = tuple.binding_at(pos);
+            const sub: Pattern* = tuple.sub_at(pos);
+            if (pb == null && sub == null) { continue; }
+            const element_llvm: LType = this.cg.type_mapper.map_type(elements[pos]);
+            if (!element_llvm.is_valid()) { continue; }
+            const element_ptr: LValue = this.cg.builder.build_struct_gep(
+                tuple_llvm, tuple_ptr, pos as u32, "tuple.element.ptr");
+            if (!element_ptr.is_valid()) { continue; }
+            if (pb != null) {
+                this.cg.values.set(pb.sym_id, this.binding_place(element_ptr, pb.resolved_type,
+                    element_llvm, pb.written_mut, in_place));
+            } else if (sub.tuple_payload() != null) {
+                this.bind_tuple_elements_rec(sub.tuple_payload(), elements[pos], element_llvm,
+                                             element_ptr, in_place);
             }
-            this.cg.values.set(binding.binding_sym, slot);
-            return;
         }
+    }
+
+    /// Bind a name that binds the whole subject (`x => ...`), registered as
+    /// a pointer to storage so `codegen_rvalue` loads through it like any
+    /// local.  `minfo.subject_ptr` is already a pointer for ADT enums (and
+    /// reference/pointer subjects); for a scalar or simple-enum subject it is
+    /// the SSA value, so it is spilled to a slot first.
+    bind_whole_subject(mut &this, binding: BindingPattern*, minfo: MatchSubjectInfo) -> void {
+        // Already an addressable slot (e.g. an ADT enum's alloca/ptr): bind
+        // it as `binding_place` says. Otherwise spill the value into a
+        // fresh slot of the subject's type.
+        mut slot: LValue = minfo.subject_ptr;
+        const sp_ty: mut void* = llvm::LLVMTypeOf(minfo.subject_ptr.raw);
+        const is_ptr: boolean = sp_ty != null
+            && LType::kind_of(sp_ty) == LTypeKind::Pointer;
+        if (is_ptr && minfo.in_place) {
+            slot = this.binding_place(minfo.subject_ptr, binding.binding_type,
+                this.cg.type_mapper.map_type(binding.binding_type), false, true);
+        } else if (!is_ptr) {
+            const vty: LType = this.cg.type_mapper.map_type(minfo.subject_ty);
+            if (!vty.is_valid()) { return; }
+            // Hoisted like `match.subj` above: a `match` in a loop body
+            // would otherwise spill the subject into a fresh slot every
+            // iteration and reclaim none of them.  One slot serves every
+            // iteration because the store below precedes every read of the
+            // binding within the arm that reads it.
+            slot = this.cg.flow.temp_slot(vty, "match.bind");
+            if (!slot.is_valid()) { return; }
+            this.cg.builder.build_store(minfo.subject_ptr, slot);
+        }
+        this.cg.values.set(binding.binding_sym, slot);
     }
 
 
@@ -398,7 +522,9 @@ type struct PatternEmitter {
 
     /// Emit the comparison chain for one match arm into the current block.
     /// Handles OR-patterns (`a | b | c => ...`): every pattern is tested in
-    /// turn, each branching to `arm_bb` on a hit; a miss falls through to the
+    /// turn, each branching on a hit to `arm_bb`, through the alternative's
+    /// own entry when the alternatives bind names (`alternative_entry`); a
+    /// miss falls through to the
     /// next pattern's test, and the final miss falls through to `next_bb`.
     /// A wildcard pattern branches unconditionally (later OR alternatives are
     /// dead).  `name_prefix` namespaces the synthesised intermediate blocks
@@ -411,8 +537,7 @@ type struct PatternEmitter {
     /// reposition to `next_bb` for the following arm.
     emit_match_arm_comparison(mut &this, visitor: mut IRGeneratorVisitor*, arm: MatchArmNode*,
             arm_bb: LBasicBlock, next_bb: LBasicBlock,
-            minfo: MatchSubjectInfo, is_string_subj: boolean,
-            subject: LValue, current_fn: LValue,
+            minfo: MatchSubjectInfo, subject: LValue, current_fn: LValue,
             name_prefix_text: string) -> void {
         const name_prefix: string = name_prefix_text;
         const npat: i64 = arm.patterns.length();
@@ -430,16 +555,18 @@ type struct PatternEmitter {
                 miss_bb = LBasicBlock::append(current_fn,
                     fmt::format("%s.or", name_prefix).into_raw());
             }
+            const hit_bb: LBasicBlock = this.alternative_entry(arm, p, arm_bb, minfo, current_fn,
+                                                               name_prefix_text);
 
             if (pat.is_irrefutable()) {
                 // Wildcard and bare-identifier bindings match unconditionally
                 // (an identifier binds the whole subject, like `_` but named);
                 // branch straight to the arm body. Any later OR alternatives
                 // are unreachable. The binding itself is materialized by
-                // `bind_arm_value_bindings` in the arm/guard block. A name the
+                // `bind_arm` in the arm/guard block. A name the
                 // resolver found to be a constant's is a `Constant` pattern,
                 // compared below.
-                this.cg.builder.build_br(arm_bb);
+                this.cg.builder.build_br(hit_bb);
                 return;
             }
 
@@ -453,42 +580,24 @@ type struct PatternEmitter {
                 PatternKind::Literal(lit) => {
                     // A pattern the type check gave a test of its own (a
                     // string pattern against a subject of another type) is
-                    // taken by that test.  For string subjects, build the
-                    // pattern as a global string pointer and compare via
-                    // strcmp; `lower_scalar_literal` lowers every literal to
-                    // an integer and would compare pointer bits, not content.
+                    // taken by that test.
                     if (lit.equals != null) {
                         cmp = this.literal_pattern_test(visitor, lit, minfo, subject);
-                    } else if (is_string_subj) {
-                        const pat_text: string = this.cg.resolve(lit.value);
-                        const pat_val: LValue = this.cg.str_cache.get_or_create(
-                            pat_text, pat_text.length() as i64, &this.cg.llvm_module);
-                        cmp = this.cg.expr_ops.codegen_string_compare(subject, pat_val,
-                            TokenType::EqualEqual);
                     } else {
-                        const pat_val: LValue = this.lower_scalar_literal(
-                            this.cg.get_intern().resolve(lit.value), lit.suffix, lit.literal_kind,
-                            minfo.subject_ty);
-                        if (pat_val.is_valid()) {
-                            const pat_val_coerced: LValue =
-                                this.cg.expr_ops.coerce_icmp_operands(subject, pat_val,
-                                                     minfo.subject_ty);
-                            cmp = this.cg.builder.build_icmp(LIntPredicate::EQ,
-                                subject, pat_val_coerced,
-                                fmt::format("%s.cmp", name_prefix).into_raw());
-                        }
+                        cmp = this.scalar_pattern_test(pat, subject, minfo.subject_ty, name_prefix_text);
                     }
                 }
-                PatternKind::Constant(constant) => {
-                    cmp = this.constant_pattern_test(subject, constant, minfo.subject_ty,
-                        fmt::format("%s.cmp", name_prefix).into_raw());
+                PatternKind::Constant(_) | PatternKind::Range(_) => {
+                    cmp = this.scalar_pattern_test(pat, subject, minfo.subject_ty, name_prefix_text);
                 }
-                PatternKind::Range(range) => {
-                    // Inclusive `lo..hi` range: `lo <= subject && subject <= hi`.
-                    // String subjects can't form a range (sema rejects them), so
-                    // this always operates on the integer/char subject directly.
-                    cmp = this.codegen_range_compare(range, minfo.subject_ty,
-                                                     subject, name_prefix_text);
+                PatternKind::Tuple(tuple) => {
+                    // A tuple pattern testing an element; one that tests
+                    // none branched above.
+                    if (minfo.tuple_llvm.is_valid()) {
+                        this.emit_tuple_pattern_test(tuple, minfo.subject_ty, minfo.tuple_llvm,
+                            minfo.subject_ptr, hit_bb, miss_bb, current_fn, name_prefix_text);
+                        handled = true;
+                    }
                 }
                 PatternKind::Enum(epat) => {
                     if (minfo.enum_type != null
@@ -496,10 +605,10 @@ type struct PatternEmitter {
                         // Payload literals (`Some(5)`) or nested sub-patterns
                         // (`Some(Some(n))`) need value/tag checks beyond the
                         // outer tag. Emit the full recursive test, which
-                        // terminates the block by branching to arm_bb (full
+                        // terminates the block by branching to hit_bb (full
                         // match) / miss_bb.
                         this.emit_enum_pattern_test(epat, minfo.enum_type,
-                            minfo.enum_llvm, minfo.subject_ptr, arm_bb, miss_bb,
+                            minfo.enum_llvm, minfo.subject_ptr, hit_bb, miss_bb,
                             current_fn, name_prefix_text);
                         handled = true;
                     } else if (minfo.enum_type != null && minfo.tag_val.is_valid()) {
@@ -526,7 +635,7 @@ type struct PatternEmitter {
             if (handled) {
                 // The pattern emitted its own terminating branches.
             } else if (cmp.is_valid()) {
-                this.cg.builder.build_cond_br(cmp, arm_bb, miss_bb);
+                this.cg.builder.build_cond_br(cmp, hit_bb, miss_bb);
             } else {
                 // The pattern produced no comparison.  Sema refuses a
                 // pattern whose kind is not the subject's type, so reaching
@@ -668,7 +777,7 @@ type struct PatternEmitter {
             const need: boolean = match (epat.elements[i]) {
                 PatternElement::LiteralInt(_)    => { true }
                 PatternElement::LiteralFloat(_)  => { true }
-                PatternElement::Sub(_)           => { true }
+                PatternElement::Sub(ps)          => { ps.pattern != null && !ps.pattern.is_irrefutable() }
                 _                                => { false }
             };
             if (need) { return true; }
@@ -718,7 +827,7 @@ type struct PatternEmitter {
             const needs: boolean = match (epat.elements[pos]) {
                 PatternElement::LiteralInt(_)   => { true }
                 PatternElement::LiteralFloat(_) => { true }
-                PatternElement::Sub(_)          => { true }
+                PatternElement::Sub(ps)         => { ps.pattern != null && !ps.pattern.is_irrefutable() }
                 _                               => { false }
             };
             if (needs) { checks.push(pos); }
@@ -765,32 +874,8 @@ type struct PatternEmitter {
                     this.cg.builder.build_cond_br(c, success_bb, miss_bb);
                 }
                 PatternElement::Sub(ps) => {
-                    const constant: ConstantPattern* = if (ps.pattern != null) {
-                        match (ps.pattern.kind) {
-                            PatternKind::Constant(k) => { k }
-                            _                        => { null }
-                        }
-                    } else { null };
-                    const sub: EnumPattern* = if (ps.pattern != null) {
-                        ps.pattern.enum_payload()
-                    } else { null };
-                    const nested_ty: EnumType* = if (sub != null) {
-                        this.payload_enum_type(field_ref)
-                    } else { null };
-                    if (constant != null) {
-                        // The payload is compared against the constant as a
-                        // whole subject of the payload's type would be.
-                        const lv: LValue = this.cg.builder.build_load(field_llvm, field_ptr, "pat.fld");
-                        const c: LValue = this.constant_pattern_test(lv, constant, field_ref, "pat.eq");
-                        if (!c.is_valid()) { this.cg.builder.build_br(miss_bb); return; }
-                        this.cg.builder.build_cond_br(c, success_bb, miss_bb);
-                    } else if (nested_ty != null) {
-                        this.emit_enum_pattern_test(sub,
-                            nested_ty, field_llvm, field_ptr, success_bb, miss_bb,
-                            current_fn, name_prefix_text);
-                    } else {
-                        this.cg.builder.build_br(success_bb);
-                    }
+                    this.emit_nested_pattern_test(ps.pattern, field_ref, field_llvm, field_ptr,
+                        success_bb, miss_bb, current_fn, name_prefix_text);
                 }
                 _ => { this.cg.builder.build_br(success_bb); }
             }
@@ -798,6 +883,129 @@ type struct PatternEmitter {
             if (!is_last) {
                 this.cg.builder.position_at_end(success_bb);
             }
+        }
+    }
+
+    /// Emit the test of the tuple pattern `tuple` against the tuple of type
+    /// `tuple_ref` (LLVM type `tuple_llvm`) at `tuple_ptr`: each element
+    /// whose pattern tests it, in order, by `emit_nested_pattern_test`.  On a
+    /// full match branch to `match_bb`; on any mismatch to `miss_bb`.
+    emit_tuple_pattern_test(mut &this, tuple: TuplePattern*, tuple_ref: TypeRef, tuple_llvm: LType,
+                            tuple_ptr: LValue, match_bb: LBasicBlock, miss_bb: LBasicBlock,
+                            current_fn: LValue, name_prefix_text: string) -> void {
+        const elements: [TypeRef] = this.cg.get_arena().tuple_element_types(tuple_ref);
+        mut checks: [i64] = [];
+        for (mut pos: i64 = 0; pos < tuple.elements.length() && pos < elements.length(); pos++) {
+            const sub: Pattern* = tuple.sub_at(pos);
+            if (sub != null && !sub.is_irrefutable()) { checks.push(pos); }
+        }
+        if (checks.length() == 0) {
+            this.cg.builder.build_br(match_bb);
+            return;
+        }
+        if (!tuple_ptr.is_valid()) {
+            this.cg.builder.build_br(miss_bb);
+            return;
+        }
+        for (mut ci: i64 = 0; ci < checks.length(); ci++) {
+            const pos: i64 = checks[ci];
+            const is_last: boolean = ci + 1 >= checks.length();
+            const success_bb: LBasicBlock = if (is_last) {
+                match_bb
+            } else {
+                LBasicBlock::append(current_fn, fmt::format("%s.tchk", name_prefix_text).into_raw())
+            };
+            const element_llvm: LType = this.cg.type_mapper.map_type(elements[pos]);
+            const element_ptr: LValue = if (element_llvm.is_valid()) {
+                this.cg.builder.build_struct_gep(tuple_llvm, tuple_ptr, pos as u32, "tuple.element.ptr")
+            } else { LValue::null() };
+            this.emit_nested_pattern_test(tuple.sub_at(pos), elements[pos], element_llvm, element_ptr,
+                success_bb, miss_bb, current_fn, name_prefix_text);
+            if (!is_last) {
+                this.cg.builder.position_at_end(success_bb);
+            }
+        }
+    }
+
+    /// Emit the test of `pat`, an element of an enum or tuple pattern,
+    /// against the value of type `value_ref` (LLVM type `value_llvm`) at
+    /// `value_ptr`: an enum or tuple pattern tests it level by level, and a
+    /// literal, range or constant pattern compares it as it would a whole
+    /// subject of that type (`scalar_pattern_test`).  On a match branch to
+    /// `match_bb`, otherwise to `miss_bb`.  A comparison that cannot be
+    /// emitted is reported and taken as a miss.
+    emit_nested_pattern_test(mut &this, pat: Pattern*, value_ref: TypeRef, value_llvm: LType,
+                             value_ptr: LValue, match_bb: LBasicBlock, miss_bb: LBasicBlock,
+                             current_fn: LValue, name_prefix_text: string) -> void {
+        if (pat == null || pat.is_irrefutable()) {
+            this.cg.builder.build_br(match_bb);
+            return;
+        }
+        if (!value_ptr.is_valid() || !value_llvm.is_valid()) {
+            this.cg.builder.build_br(miss_bb);
+            return;
+        }
+        const nested_tuple: TuplePattern* = pat.tuple_payload();
+        if (nested_tuple != null) {
+            this.emit_tuple_pattern_test(nested_tuple, value_ref, value_llvm, value_ptr,
+                match_bb, miss_bb, current_fn, name_prefix_text);
+            return;
+        }
+        const nested_enum: EnumPattern* = pat.enum_payload();
+        if (nested_enum != null) {
+            const nested_ty: EnumType* = this.payload_enum_type(value_ref);
+            if (nested_ty == null) {
+                this.cg.builder.build_br(match_bb);
+                return;
+            }
+            this.emit_enum_pattern_test(nested_enum, nested_ty, value_llvm, value_ptr,
+                match_bb, miss_bb, current_fn, name_prefix_text);
+            return;
+        }
+        const value: LValue = this.cg.builder.build_load(value_llvm, value_ptr, "pat.fld");
+        const test: LValue = this.scalar_pattern_test(pat, value, value_ref, name_prefix_text);
+        if (!test.is_valid()) {
+            this.cg.diag.emit_error_at_span(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
+                "codegen: a nested pattern produced no comparison against its value", pat.span);
+            this.cg.builder.build_br(miss_bb);
+            return;
+        }
+        this.cg.builder.build_cond_br(test, match_bb, miss_bb);
+    }
+
+    /// The test that `value`, of type `value_type`, matches the literal,
+    /// range or constant pattern `pat`, the match's subject or an element of
+    /// it.  A string literal compares by content: `lower_scalar_literal`
+    /// lowers every literal to an integer and would compare pointer bits.  A
+    /// string pattern the type check gave a test of its own is not taken
+    /// here.  Null for any other pattern.
+    scalar_pattern_test(mut &this, pat: Pattern*, value: LValue, value_type: TypeRef,
+                        name_prefix_text: string) -> LValue {
+        const compare_name: string = fmt::format("%s.cmp", name_prefix_text).into_raw();
+        match (pat.kind) {
+            PatternKind::Literal(lit) => {
+                const t: Type* = this.cg.arena_type(value_type);
+                if (t != null && t.kind == TypeKind::String) {
+                    const pat_text: string = this.cg.resolve(lit.value);
+                    const text_value: LValue = this.cg.str_cache.get_or_create(
+                        pat_text, pat_text.length() as i64, &this.cg.llvm_module);
+                    return this.cg.expr_ops.codegen_string_compare(value, text_value, TokenType::EqualEqual);
+                }
+                const pat_val: LValue = this.lower_scalar_literal(
+                    this.cg.get_intern().resolve(lit.value), lit.suffix, lit.literal_kind, value_type);
+                if (!pat_val.is_valid()) { return LValue::null(); }
+                return this.cg.builder.build_icmp(LIntPredicate::EQ, value,
+                    this.cg.expr_ops.coerce_icmp_operands(value, pat_val, value_type), compare_name);
+            }
+            PatternKind::Constant(constant) => {
+                return this.constant_pattern_test(value, constant, value_type, compare_name);
+            }
+            // Inclusive `lo..hi`: `lo <= value && value <= hi`.  The type
+            // check refuses a range over a string.
+            PatternKind::Range(range) => {
+                return this.codegen_range_compare(range, value_type, value, name_prefix_text);
+            }
+            _ => { return LValue::null(); }
         }
     }
 

@@ -821,6 +821,56 @@ that).
 > **Note:** a leading `[` in a type starts an array type, `[T]` or `[T; N]`,
 > so `[T, U]` is refused (E0104). Write `(T, U)`.
 
+#### Tuple patterns
+
+A `const`/`mut` declaration may take a tuple apart with a **tuple pattern**,
+which names each element in order. Patterns nest, an element may be `_`, and the
+type may be written after the pattern or left to the initializer, as a local's
+may:
+
+```cryo
+const (code, name) = (42, "answer");          // code: i32, name: string
+mut (count, (low, _)): (i64, (i32, i32)) = (3, (1, 9));
+const (only,) = (7,);                          // one element: trailing comma
+```
+
+The value is moved apart: each name owns its element as a local of its own, an
+element a name gives away is not released again, and every other element is
+released when its name goes out of scope. A `_` element is moved out too, into a
+binding no name reaches, and released at the end of the scope with the others.
+In a `mut` declaration every name is writable; in a `const` one, an element
+written `mut name` is.
+
+A name the scope never uses is warned about as an unused local is (`W0001`),
+with `_` in its place as the fix; a name that begins with `_` is not.
+
+A pattern is checked against the value's type. A value that is not a tuple is
+refused (`E0361`, "cannot take apart `i32` with a tuple pattern: it is not a
+tuple"), a pointer to a tuple among them: a pattern takes the elements apart by
+value, so a loop over `iterate_references()` is refused, with help naming the
+loops that hand out each tuple by value, `iterate()` (which moves it out) and
+`.iter()` (which copies it). So is a pattern with fewer or more elements than the tuple
+(`E0362`, "a tuple pattern of 2 elements cannot take apart `(i32, i32, i32)`,
+which has 3"); for too few, the fix that discards the rest is suggested:
+
+```
+error[E0362]: a tuple pattern of 2 elements cannot take apart `(i32, i32, i32)`, which has 3
+ suggestion [machine-applicable]: discard the remaining element with `_`
+   |
+ 7 |     const (a, b, _) = triple;
+   |               +++
+```
+
+An element is a name, `mut` and a name, `_`, or a tuple pattern; anything else
+is refused where it is written (`E0113`), as are `()` and one element without a
+trailing comma, `(a)`. A declaration takes every value apart, so a literal,
+which can fail to match, is refused as an element with that reason. A name
+bound twice in one pattern is `E0205`. The same patterns are a `for` loop's
+binding ([section 6.3](#63-for-loops)), and a `match` arm's pattern or an
+element of a variant's payload pattern, where they bind each element in place
+and an element may also be a literal that tests it
+([section 7.6](#76-tuple-patterns)).
+
 ### 2.7 The Unit Type
 
 The unit type `()` represents "a value that carries no information." It is distinct from `void`:
@@ -1672,6 +1722,35 @@ for (name in names.iterate_references()) { fmt::println(f"{*name}"); }  // borro
 for (name in names) { fmt::println(f"{name}"); }  // consumes: `names` is moved
 ```
 
+A loop variable the body never reads is warned about as an unused local is (`W0001`), with `_` in its place as the fix: `for (_ in 0..3) { ... }` runs the body three times and names nothing. A name that begins with `_` is not warned about.
+
+The binding may be a tuple pattern instead of a name, taking each item apart as a tuple destructuring declaration does ([section 2.6](#tuple-patterns)): patterns nest, an element may be `_`, and the item must be a tuple of as many elements as the pattern writes (`E0361`, `E0362`). The loop's arm binds the item to a hidden local, and the body's block begins `mut <pattern> = item;`, so each name owns its element for one iteration: an element the body gives away is not released again, and every other element, a `_` one included, is released at the end of the iteration, after `continue` and `break` too. As with a name, every name the pattern binds is writable.
+
+```cryo
+mut pairs: Array<(i32, String)> = Array::new();
+pairs.push((1, String::from("one")));
+for ((number, word) in pairs) {          // each item is moved apart
+    fmt::println(f"{number}: {word}");
+}
+
+mut rows: Array<(i64, (f64, f64))> = Array::new();
+mut total: f64 = 0.0;
+for ((id, (x, _)) in rows) { total = total + x; }   // nested; the second coordinate is discarded
+```
+
+An iterator's `enumerate()` yields each element with its index, as the tuple `(index, element)`, the index an `i64` counting from 0, so a loop that wants the index takes it apart:
+
+```cryo
+mut names: Array<String> = Array::new();
+names.push(String::from("ada"));
+names.push(String::from("grace"));
+for ((i, name) in names.iterate().enumerate()) {
+    fmt::println(f"{i}: {name}");          // 0: ada, then 1: grace
+}
+```
+
+`zip` walks two iterators side by side, yielding the tuple `(a, b)` until either runs out: `for ((name, score) in names.iterate().zip(scores.iterate())) { ... }`.
+
 Range literals are ordinary expressions and may appear anywhere, not only in a `for` header: `const r: Range<i32> = 2..7;`. `..` binds looser than the arithmetic operators, so `a..b + 1` parses as `a..(b + 1)`.
 
 ### 6.4 Loop
@@ -1881,6 +1960,7 @@ A pattern describes the shape of a value. When a value matches, any variables in
 | Enum (unit)         | `Color::Red`                   | That variant, no payload.               |
 | Enum (with payload) | `Shape::Circle(r)`             | That variant; binds the payload to `r`. |
 | Range               | `'0'..'9'`                     | Any value in the range (inclusive).     |
+| Tuple               | `(a, _, (b, c))`, `(0, x)`, `(LIMIT, x)` | A tuple of that arity whose tested elements match; binds its elements. |
 | Or                  | `pat \| pat \| pat`            | Any of the listed patterns.             |
 
 A name in a pattern - on its own or in a payload position - is a constant pattern when it names a constant where the pattern is written, wherever the constant is declared: in the same module, brought in by an import, or reached through a module path (`codes::NOT_FOUND`, `C::NOT_FOUND` through `import codes as C;`). It compares the subject against the constant. Any other name, including a local spelled like a constant, binds. A path naming a function or a `mut` global is refused (`E0113`), and a constant the writer cannot reach is refused as it is anywhere else (`E0353`).
@@ -1955,9 +2035,20 @@ match (v) {
 }
 ```
 
-If you don't need a payload, use `_`: `Option::Some(_) => { ... }`.
+If you don't need a payload, use `_`: `Option::Some(_) => { ... }`. A name an arm's pattern binds - a payload's, a tuple element's, or the whole subject's - that neither the arm nor its guard reads is warned about as an unused local is (`W0001`), with `_` in its place as the fix, in every alternative of the arm; a name written `mut` is renamed `_name` instead. A name that begins with `_` is not warned about.
 
-The alternatives of an or-pattern bind **one** variable per name, whichever alternative matched, so every alternative must bind the same names, each at the same type and each written `mut` alike; otherwise the arm is refused (`E0407`):
+**An arm that gives away a value its pattern bound takes the subject apart.** A payload that is not `Copy` lies in the subject, so when an arm moves one out - passes it to a function that takes it by value, returns it, stores it - the subject is moved there, and using it afterwards is refused (`E0452`). The arm then owns every element its pattern reaches: each one it does not give away, whether a name binds it or a `_` stands for it, nested patterns included, is released when the arm ends, on whichever path it ends by, in element order, as the subject's own release would release it. An arm that only reads what it bound leaves the subject whole, released where it goes out of scope. A value whose type implements `Drop` is never taken apart, as a field is never moved out of a struct whose type does: its `drop` runs over the whole value, so giving away a name a pattern bound inside such a value, at any depth the pattern reaches, is refused (`E0453`). Read the payload where it lies, clone it, or match on a borrow (`match (&value)`); a name that binds the whole value may still be given away.
+
+```cryo
+match (make_pair()) {
+    Two::Both(first, _) => { consume(first); }   // the second element is released here
+    Two::Neither => { }
+}
+```
+
+An arm with alternatives does not know, where it ends, which alternative matched, so it cannot give a value away while a `_` in one of them stands for an element that needs releasing (`E0463`); write each alternative as an arm of its own.
+
+The alternatives of an or-pattern bind **one** variable per name, whichever alternative matched, so every alternative must bind the same names, each at the same type and each written `mut` alike; otherwise the arm is refused (`E0407`). Each alternative binds a name from the place it names, so `Shape::Left(_, v) | Shape::Right(v, _)` reads the second payload of a `Left` and the first of a `Right`, and `(0, x) | (x, 1)` reads whichever element its matching alternative names:
 
 ```cryo
 match (s) {
@@ -2004,6 +2095,39 @@ The parentheses around the condition are required. A guarded arm does **not** co
 ### 7.5 Exhaustiveness
 
 The compiler checks that every possible value of the matched type is covered. Forgetting a variant of an enum is an error. The wildcard `_` is the explicit way to opt in to a default arm.
+
+### 7.6 Tuple Patterns
+
+The tuple patterns of [section 2.6](#26-tuple-types) are also a `match` arm's pattern and an element of a variant's payload pattern. Each element is a name, `mut` and a name, `_`, a literal or range, a constant or a variant, or a nested tuple pattern. A name is a constant pattern or a binding by the rule a payload's name follows ([section 7.1](#71-pattern-forms)): one that names a constant where the pattern is written compares the element against it, and any other name, a local spelled like a constant included, binds. A path names a type's constant (`u32::MAX`), a qualified constant or a variant, as it does at the top of an arm. A literal, range, constant or variant element tests its element as that pattern tests a whole subject of the element's type: a literal's kind and a constant's type must be the element's own type (`E0200`), a constant must be of a type a pattern compares by value (`E0113`), a string element compares by content, and a string literal is never converted to another element type as it is to a whole subject. An arm matches when every element it tests matches, testing them in order; one that misses goes on to the next arm with the subject whole. A tuple pattern whose elements test nothing matches every tuple of its arity, so an unguarded arm of one covers the subject, or its variant's payload, as `_` would, and an arm after it is unreachable (`W0009`); one that tests an element covers only what it tests, as a literal pattern does: a `match` whose arms all test an element stops the program at run time when none matches, so the last arm is usually one that tests nothing. The subject or payload must be a tuple (`E0361`) of the pattern's arity (`E0362`); a pattern with fewer elements is offered the `, _` it lacks.
+
+```cryo
+match (lookup(key)) {
+    Option::Some((count, total)) if (total > 0) => { count * 100 / total }
+    Option::Some((_, _))                        => { 0 }
+    Option::None                                => { -1 }
+}
+
+match (make_pair()) {
+    (first, (second, _)) => { first + second }
+}
+
+match (move_of(piece)) {
+    (0, 0)       => { "stays" }
+    (0, 1..8)    => { "along a file" }
+    (_, 0)       => { "along a rank" }
+    (_, _)       => { "elsewhere" }
+}
+
+const EDGE: i32 = 7;
+
+match (square) {
+    (EDGE, row)        => { row }        // compares the first element with EDGE
+    (i32::MAX, _)      => { -1 }
+    (column, _)        => { column }     // not a constant: binds
+}
+```
+
+The names bind in place as a variant's payload does ([section 7.2](#72-enum-destructuring)), each one on its own: a `Copy` element bound by a name not written `mut` is a copy taken when the arm is entered, and any other names the element where it lies in the subject. An arm that gives away an element it bound takes the subject apart, and the elements it does not give away, `_` included, are released when the arm ends, in element order.
 
 ---
 
@@ -2127,7 +2251,7 @@ A method is reached only by calling it.  `r.area` with no call, where `area` is 
 
 #### Struct-destructuring bindings
 
-A `const`/`mut` binding may use a **destructuring pattern** - `{ field, field, ... }` with a type annotation naming the struct - to move a struct's fields out into individually named locals. Each field is moved into a like-named local (field order need not match the declaration). This is the idiomatic companion to a consuming (`this`) receiver: binding the fields marks the receiver as *fully consumed*, so its automatic drop is suppressed and the fields can be handed off without a double free. Any bound field you don't move onward is dropped normally at the end of scope.
+A `const`/`mut` binding may use a **destructuring pattern** - `{ field, field, ... }` with a type annotation naming the struct - to move a struct's fields out into individually named locals. Each field is moved into a like-named local (field order need not match the declaration). This is the idiomatic companion to a consuming (`this`) receiver: binding the fields marks the receiver as *fully consumed*, so its automatic drop is suppressed and the fields can be handed off without a double free. Any bound field you don't move onward is dropped normally at the end of scope. A pattern binds every field, so a field the code does not use is bound to a name that begins with `_` (`alloc: _alloc`); a destructured local that is never used, under any other name, is warned about as any unused local is (`W0001`), with that rename as the fix. A tuple is taken apart the same way with a tuple pattern, `const (a, b) = pair;` ([section 2.6](#tuple-patterns)).
 
 ```cryo
 type struct Box<T, A = GlobalAllocator> {
@@ -2136,10 +2260,10 @@ type struct Box<T, A = GlobalAllocator> {
 
     // Consume the Box and return its raw pointer, transferring ownership
     // to the caller. Destructuring `this` moves both fields out, so the
-    // Box itself is not dropped (that would free `ptr`); `alloc` is dropped
+    // Box itself is not dropped (that would free `ptr`); `_alloc` is dropped
     // at function end (a no-op for GlobalAllocator).
     into_raw(mut this) -> T* {
-        const { ptr, alloc }: Box<T, A> = this;
+        const { ptr, alloc: _alloc }: Box<T, A> = this;
         return ptr;
     }
 }
@@ -3501,7 +3625,7 @@ where T: Display {
 }
 ```
 
-**Statement and expression position both work.** As an expression, every arm's body yields the value of its final expression, the one before the body's `}`, which alone may go without its `;` (a closure's body follows the same rule, and `return` always ends with `;`); and all arms must agree on a type — as in the `try_append` example above, where each arm yields `Result<(), AllocationError>`.
+**Statement and expression position both work.** As an expression, every arm's body yields the value of its final expression, the one before the body's `}`, which alone may go without its `;` (`return` always ends with `;`); and all arms must agree on a type — as in the `try_append` example above, where each arm yields `Result<(), AllocationError>`. A closure's body is not an arm: it returns its value with `return`, as a function's body does, and never yields its final expression ([section 2.5](#25-function-types)).
 
 **Every arm is checked, each against its own type.** The arms are type-checked on the generic body, before monomorphisation, so a broken arm is an error even if no instantiation selects it:
 
@@ -4029,7 +4153,20 @@ delete p;
 delete o;
 ```
 
-`new T { .. }` places a struct literal on the heap and yields a `T*`; `new E::V(args)` does the same for an enum variant.  Parentheses after the name build only a variant: `new Point(1, 2)` is refused (`E0117`).
+`new T { .. }` places a struct literal on the heap and yields a `T*`; `new E::V` does the same for a unit variant.
+
+**Placing a call's value (`new Path(args)`).** `new` followed by a call places the value the call returns and yields a pointer to it:
+
+```cryo
+const defs: mut DefTable* = new DefTable::new(intern);   // a static method's value
+const cell: Cell<i32>* = new Cell<i32>::make(5);         // a generic type's, its arguments on the type
+const some: Option<i64>* = new Option<i64>::Some(41);    // a variant's
+const pair: (i32, i32)* = new make_pair(3, 4);           // a function's
+const p: geo::Point* = new geo::Point::origin();         // through a module path
+delete defs;
+```
+
+One rule places every value: the call may return a value of any type - a struct, an enum, a tuple or a primitive - and `new` places it the same way, yielding a pointer to that type. The call is the call `Path(args)` written anywhere else: its path is resolved, its arguments checked and moved, and an argument left to inference inferred against the expected pointer's pointee, as for any call. Generic arguments written on a segment before the last are its scope's (`Cell<i32>::make`). The call runs first, then the storage is taken - from the value type's own `Allocate`, if it has one, else from the global allocator - and the value is moved into it. Nothing releases it where the `new` is written: `delete` releases it, its `Drop` first. A struct is not a function, so `new Point(1, 2)` is refused as `Point(1, 2)` is (`E0231`); a call that returns no value leaves nothing to place (`E0200`). A path naming a variant without parentheses names it in an enum only: `new Table::new` after a struct is refused (`E0640`).
 
 **Array allocation (`new T[n]`):**
 
@@ -4048,7 +4185,7 @@ type trait Allocate {
 }
 ```
 
-`new T { ... }` of a struct that implements `Allocate` takes its storage from `T::allocate(size, align)`, with `T`'s size and alignment 16; the literal is then stored into it as for any `new`. `new T[n]` of such an element type takes the block from the same `allocate`. A type with no implementation uses the global allocator, unchanged.
+`new T { ... }` of a struct that implements `Allocate`, and `new Path(args)` whose value is one, takes its storage from `T::allocate(size, align)`, with `T`'s size and alignment 16; the literal or the value is then stored into it as for any `new`. `new T[n]` of such an element type takes the block from the same `allocate`. A type with no implementation uses the global allocator, unchanged.
 
 **When there is no memory.** `new`, `new T[n]`, a boxed enum variant and the heap storage of an array literal store into the storage their allocator returns without checking it, so no allocator that serves them returns null. The global allocator does not: when it has no memory it writes `out of memory allocating <size> bytes` to stderr and ends the process with exit code 101. It does not unwind, under either panic strategy, since an unwind runs drops and a drop may need memory; no `catch_unwind` sees it. A type's own `allocate` keeps the same contract: with no memory left it ends the program itself (a panic) rather than returning null. A program that can recover from running out allocates through an `Allocator` (`GlobalAllocator::allocate`, `Box::try_new`), which returns the error instead.
 
@@ -4325,6 +4462,8 @@ for (pair in source) {
 ```
 
 A `return`, `break` or `continue` before the move releases the whole local, and one after it releases what is left.  The loop's own binding (`pair`) is a pattern binding, which is never taken apart.  The refusal names the local and the field ("cannot move field 'a' out of `h` on only some paths"); a field moved out of a value whose type implements `Drop` is refused as owning a destructor, and one out of any other value the partial move does not track (a tuple, a pattern binding, a field of a field) as a value that drops it at scope exit.
+- **A `match` subject used after its payload was given away** (`E0452`) - a payload binding lies in the subject, so an arm that gives one away moves the subject there ([section 7.2](#72-enum-destructuring)): passing the subject on, returning it or matching it again afterwards would release that payload a second time.  An arm with alternatives that gives a value away while a `_` in one of them stands for an element that needs releasing is refused (`E0463`): where the arm ends, which alternative matched is not known, so neither is what is left to release.
+- **A payload given away out of a value with a destructor** (`E0453`) - giving away a name a `match` pattern bound takes the subject apart, and a value whose type implements `Drop` is never taken apart: its `drop` runs over the whole value.  The rule holds for every value the pattern reaches on its way to the name, so `Plain::Holds(Guarded::Both(_, second))` refuses giving `second` away when `Guarded` implements `Drop`.  Reading the payload, copying a `Copy` one and matching on a borrow are accepted; where the payload's type implements `Clone`, the refusal suggests moving `.clone()` instead.
 - **A reference to a value with a field moved out** (`E0452`) - a reference names the whole value, and a store through it releases what it displaces, so `&p`, `p` passed where a reference is taken, and a method called on `p` are refused once a field has been moved out of `p`, until that field is given a new value.  The fields that remain may still be read and borrowed (`&p.b`).
 - **A field moved out of a value no binding owns** (`E0453` with a destructor) - `const n: String = make().name;` moves `name` out of the call's result, and the result's other fields are released, each once, when the statement ends; the same holds through fields of fields (`make().inner.name`) and for a tuple's element (`pair().1`).  Read only as a borrow (`make().name.length()`, `&make().name`), the field is released with the rest of the value then.  A value with a destructor is never taken apart: when the value, or any value the field is read out of, has a type that implements `Drop`, moving the field out is refused ("cannot move field `inner` out of a value that owns a destructor"), and borrowing it is allowed - the destructor runs over the whole value when the statement ends.
 - **An owning array read by value through a pointer or reference** (`E0453`) - `const xs: [T] = p.items;` or `xs = p.items;`, with `p` a pointer or reference, copies the array's handle while the struct `p` names still owns the same buffer, so the buffer is released twice.  `[T]` and `[T; N]` alike; borrow the field (`&p.items`) or clone it.  A take that is sound - the old value is meant to leave - swaps it out with `mem::swap`.
@@ -4883,6 +5022,8 @@ extern function exit(code: int) -> void;
 
 It is the programmer's responsibility to ensure the Cryo signature matches the C signature; the compiler cannot verify this across the language boundary.
 
+Two extern blocks may declare one C symbol; a call binds the declaration its name reaches. When they give it different Cryo signatures, at most one can match the C definition, so each such declaration in the package being built is warned about (`W0011`), with the help naming another declaration of the symbol that differs. The clash is judged once every module's declarations are known, so the same declarations are reported, in the order they are written, whatever order the modules are compiled in. Two identical declarations say nothing.
+
 C's `long` and `unsigned long` are 64 bits on Linux and 32 on Windows, so no fixed-width integer spells them on both. `std::ffi::libc` declares `CLong` and `CUnsignedLong`, a type alias per target, and writes every binding whose C header says `long` with them: `libc::lround(value: f64) -> CLong`. A result is an `i32` on Windows and an `i64` on Linux, and widens implicitly into an `i64`.
 
 A function declared in an `extern` block is a top-level declaration of the
@@ -5437,7 +5578,7 @@ Several standard library types implement the operator traits (§10.6):
 
 | Module            | Highlights                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **`core`**        | The language foundations. `Option<T>` and `Result<T, E>` with their combinators - beyond `map` / `and_then` / `or_else`, `filter`, `map_or`, `map_or_else`, `and`, `or`, `xor` and `zip` (a `Pair` of both values), `unwrap_or_default`, `is_some_and` / `is_none_or` (`is_ok_and` / `is_err_and`), `inspect` (`inspect_err`), `expect_err`, and `flatten` on an `Option<Option<T>>` alone; a combinator that discards a value or an error releases it. `Slice<T>`, `NonNull<T>`, `Range<T>`, `RangeInclusive<T>`, `Ordering`. `Pair<A, B>`, two owned values as `first` and `second`, is the library's one form of a two-value result: a map's entries, `zip` and `enumerate`, `overflowing_add` and its kin, `u64::parse_radix_prefix`, `Futures::join` and `try_join`, `UdpSocket.receive_from`. Traits: `Copy`, `Drop`, `Clone`, `Default`, `Eq`, `Ord`, `Hash` (a reference hashes as what it refers to), `Borrow<Q>` (a value read as another form of itself that compares and hashes as it does, what a keyed collection's lookup takes: every type borrows as a reference to itself, and a `String` as its `Str`), `Iterator<Item>` (beyond the lazy adapters, `collect` builds any `FromIterator<T>` - an `Array`, a `HashMap` from `Pair`s, a `HashSet`, a `String` from `char`s - as the type wanted where it stands, `sum` adds into any `Sum` number, `reverse` reverses a `DoubleEndedIterator` such as a range or a slice's iterator, `peekable` returns a `Peekable<T>`, an iterator that reads ahead with `peek`, `flat_map` yields each element's iterator in turn and `flatten` the elements of an iterator of iterators; `take_while` and `skip_while` stop or start at the first element a test refuses, testing no further, `step_by(n)` yields the first element and every `n`-th after it (a step below 1 panics), and `filter_map` yields the values inside the `Some`s its function returns; among the consumers, `last`, `nth(n)` (from 0, taking the elements it passes), `position` (the index of the first match), `min_by` / `max_by` with a comparison and `min_by_key` / `max_by_key` with a key - ties going to the first for a minimum and the last for a maximum, as for `min` and `max` - and `product`, which multiplies into any `Product` number, one for an empty iterator), `From`/`Into`/`TryFrom`/`TryInto`, `Step`, and `error::Error` (supertraits `Display` and `Debug`; `source()` names the error this one was caused by, `None` by default), which every standard library error implements - `IoError`, `Utf8Error`, `JsonError`, `FormatError`, `AllocationError`, `ConversionError`, `RandomError`, `DecodeError`, `ValueDecodeError`, `UrlError`, `YamlError`, `TomlError`, `DateTimeError`, `ArgumentError`, `LogSpecificationError`, `SpawnError`, `JoinError`, `SendError<T>`, `TrySendError<T>`, `ReceiveError`, `TryReceiveError`, `ReceiveTimeoutError` and `TestError`; `ErrorReport::from_error(&error)` keeps the text of any `Error` and of each source - `message()`, `causes()` - and prints them joined by `: ` (through `Debug`, each cause on a line of its own). Every `Error` converts into its `ErrorReport` through `From`, so `?` in a function returning `Result<T, ErrorReport>` passes any standard error on as a report; `BoxedError` owns the error itself instead of its text - any `Error`, a program's own included, moved to the heap and reached through its `Error` table (`error()` gives the `virtual &Error`, its `source` chain included) - and every `Error` converts into one through `From`, so `?` in a function returning `Result<T, BoxedError>` passes errors of any types on, each dropped with its carrier; it prints the error's `Display` text, and through `Debug` that text and each cause on a line of its own. Neither carrier is an `Error` itself, so its `From` and `From<T> for T` never both convert one type. `Error` is a prelude name; `ErrorReport` and `BoxedError` are imported (`import std::core::{ BoxedError };`); generic `cmp::min` / `cmp::max` (`where T: Ord`). Memory utilities (`copy`, `zero`, `swap`, `transmute`). Hashing (`Hasher`; `FnvHasher`, FNV-1a, fixed and reproducible across runs, for digests and for maps whose keys are trusted; `SipHasher`, keyed SipHash - `with_keys_1_3` and `with_keys_2_4` - for a hash whose input an adversary chooses; a default `SipHasher` is SipHash-1-3 under a key drawn per hasher from a per-process random seed).                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| **`core`**        | The language foundations. `Option<T>` and `Result<T, E>` with their combinators - beyond `map` / `and_then` / `or_else`, `filter`, `map_or`, `map_or_else`, `and`, `or`, `xor` and `zip` (both values as the tuple `(a, b)`), `unwrap_or_default`, `is_some_and` / `is_none_or` (`is_ok_and` / `is_err_and`), `inspect` (`inspect_err`), `expect_err`, and `flatten` on an `Option<Option<T>>` alone; a combinator that discards a value or an error releases it. `Slice<T>`, `NonNull<T>`, `Range<T>`, `RangeInclusive<T>`, `Ordering`. `Pair<A, B>`, two owned values as `first` and `second`, is the library's form of a two-value result with named members: a map's entries, `overflowing_add` and its kin, `u64::parse_radix_prefix`, `Futures::join` and `try_join`, `UdpSocket.receive_from`. Traits: `Copy`, `Drop`, `Clone`, `Default`, `Eq`, `Ord`, `Hash` (a reference hashes as what it refers to), `Borrow<Q>` (a value read as another form of itself that compares and hashes as it does, what a keyed collection's lookup takes: every type borrows as a reference to itself, and a `String` as its `Str`), `Iterator<Item>` (beyond the lazy adapters, `collect` builds any `FromIterator<T>` - an `Array`, a `HashMap` from `Pair`s, a `HashSet`, a `String` from `char`s - as the type wanted where it stands, `sum` adds into any `Sum` number, `reverse` reverses a `DoubleEndedIterator` such as a range or a slice's iterator, `peekable` returns a `Peekable<T>`, an iterator that reads ahead with `peek`, `enumerate` yields each element with its index as the tuple `(index, element)`, the index an `i64` from 0, `zip` yields the tuple `(a, b)` of two iterators' elements until either runs out, `flat_map` yields each element's iterator in turn and `flatten` the elements of an iterator of iterators; `take_while` and `skip_while` stop or start at the first element a test refuses, testing no further, `step_by(n)` yields the first element and every `n`-th after it (a step below 1 panics), and `filter_map` yields the values inside the `Some`s its function returns; among the consumers, `last`, `nth(n)` (from 0, taking the elements it passes), `position` (the index of the first match), `min_by` / `max_by` with a comparison and `min_by_key` / `max_by_key` with a key - ties going to the first for a minimum and the last for a maximum, as for `min` and `max` - and `product`, which multiplies into any `Product` number, one for an empty iterator), `From`/`Into`/`TryFrom`/`TryInto`, `Step`, and `error::Error` (supertraits `Display` and `Debug`; `source()` names the error this one was caused by, `None` by default), which every standard library error implements - `IoError`, `Utf8Error`, `JsonError`, `FormatError`, `AllocationError`, `ConversionError`, `RandomError`, `DecodeError`, `ValueDecodeError`, `UrlError`, `YamlError`, `TomlError`, `DateTimeError`, `ArgumentError`, `LogSpecificationError`, `SpawnError`, `JoinError`, `SendError<T>`, `TrySendError<T>`, `ReceiveError`, `TryReceiveError`, `ReceiveTimeoutError` and `TestError`; `ErrorReport::from_error(&error)` keeps the text of any `Error` and of each source - `message()`, `causes()` - and prints them joined by `: ` (through `Debug`, each cause on a line of its own). Every `Error` converts into its `ErrorReport` through `From`, so `?` in a function returning `Result<T, ErrorReport>` passes any standard error on as a report; `BoxedError` owns the error itself instead of its text - any `Error`, a program's own included, moved to the heap and reached through its `Error` table (`error()` gives the `virtual &Error`, its `source` chain included) - and every `Error` converts into one through `From`, so `?` in a function returning `Result<T, BoxedError>` passes errors of any types on, each dropped with its carrier; it prints the error's `Display` text, and through `Debug` that text and each cause on a line of its own. Neither carrier is an `Error` itself, so its `From` and `From<T> for T` never both convert one type. `Error` is a prelude name; `ErrorReport` and `BoxedError` are imported (`import std::core::{ BoxedError };`); generic `cmp::min` / `cmp::max` (`where T: Ord`). Memory utilities (`copy`, `zero`, `swap`, `transmute`). Hashing (`Hasher`; `FnvHasher`, FNV-1a, fixed and reproducible across runs, for digests and for maps whose keys are trusted; `SipHasher`, keyed SipHash - `with_keys_1_3` and `with_keys_2_4` - for a hash whose input an adversary chooses; a default `SipHasher` is SipHash-1-3 under a key drawn per hasher from a per-process random seed).                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | **`alloc`**       | `Layout`, `Allocator` trait, `GlobalAllocator`, `Box<T>`, `Arena` (bump allocator with reset), `Pool` (fixed-slot slab), `Rc<T>` (single-threaded reference counting), `Arc<T>` (atomic reference counting for cross-thread sharing).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | **`collections`** | `Array<T, A>` (growable contiguous), `Str` (borrowed length-typed UTF-8 view; `chars()` yields each `char` it decodes and `char_indices()` each with its byte offset, as `Read::read_char` reads one `char` from a stream; `split`, `split_nonempty`, `split_whitespace` and `lines` iterate borrowed pieces, the separator `join`s an iterator of pieces - `Str::new(", ").join(words.split_whitespace())` - and `repeat`, `char_count` and `is_char_boundary` round it out; `text.parse::<T>()` reads the text as any `T` with a `TryFrom<Str>` - an integer in decimal, a float when the whole text is one decimal or scientific number, its point `.` under any numeric locale, with no blank before or after it, no hexadecimal form and no `inf`, `infinity` or `nan`, `boolean` from exactly `true` or `false`, `char` from exactly one character - and answers `Result<T, ConversionError>`), `String<A>` (owned UTF-8; `String::from(x)` holds any `Display` value's text; `a + b` with a `String` or `Str` on the left and a `Str`, `string`, `String` or (after a `String`) a `char` on the right is a new `String` of both texts, leaving both sides as they were, and `+=` replaces the left side with that sum, so a loop adding piece by piece `append`s instead; it holds a `Str` view of its text and dereferences to it, so every `Str` method reads a `String` - `s.trim()`, `s.split(...)` - and the string adds only what changes or owns text: `append` (any `Display` value's text, returning the string so calls chain), `push` (one `char`) and their kin, `insert`, `remove` and `pop` working a scalar at a time at char boundaries, `truncate`, `reserve`; once it has storage the byte after its text is always a NUL outside its length, so `as_c_string` reads it as a C string allocating nothing, and a string with no storage reads as the static `""`), `HashMap<K, V, A, H>` (separate-chaining; keys hashed by `H`, by default a `SipHasher` keyed per map, so which keys share a bucket cannot be worked out by whoever chooses them; `HashMap<K, V, GlobalAllocator, FnvHasher>` names the faster unkeyed hasher, and `with_hasher` builds a map around a given hasher; `get`, `get_reference`, `get_mutable`, `contains_key` and `remove` take the key in any form it borrows as, `Borrow<Q>`: a reference to it, `map.get(&key)`, or for a `String` key a `Str` or a bare string literal, `map.get("ada")`, so no `String` is made to ask; a `string`, a `Str` and a `String` of the same text hash alike - the length, then the bytes - which a `String`'s `Borrow<string>` relies on, and a `String` holding a NUL of its own borrows as a `string` only up to it, so it is asked by its `Str`; a form the key does not borrow as is refused (`E0306`)), `HashSet<T, A, H>` (the same hasher parameter, and `contains` and `remove` take a borrowed form as a map's lookups do), `BTreeMap<K, V, A>` and `BTreeSet<T, A>` (a B-tree kept in `Ord` order: O(log n) lookup, insert and remove, `first`/`last` and `pop_first`/`pop_last`, iterators that run in ascending order from either end, and `range`, which walks the entries whose keys a `RangeBounds` holds, `map.range(low..high)`, finding its two ends in O(log n)), `Deque<T, A>` and `BinaryHeap<T, A>`. All allocator-generic with `GlobalAllocator` default.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | **`io`**          | `Read` / `Write` traits with rich defaults (`read_byte`, `read_until`, `read_to_end`, `read_to_string`, `write_all`, `write_str`, `write_line`); `read`, `read_all` and `read_exact` fill a `mut &Slice<u8>` (`file.read(&chunk)`), as `write_some` takes a `&Slice<u8>`, and `BufferedReader` / `BufferedWriter` / `LineWriter` borrow their source by reference (`BufferedReader::new(&file)`). `Stdin`, `Stdout`, `Stderr` handles with `is_terminal()`/`as_file_descriptor()`. On a Windows console, standard output and standard error - these handles and the `fmt` print family alike - are written as UTF-16 through the console's own write call, so UTF-8 text shows as written whatever the console's code page, and a character split across two writes still shows whole; a pipe or a file gets exactly the bytes written, each line feed as one byte, since a program's standard output and standard error are put in binary mode before `main` runs. `Stdin` reads a Windows console through its UTF-16 read, so typed text arrives as UTF-8 whatever the code page, each CR LF as one LF, and a Ctrl-Z ends the input there (a line that begins with one is the end of input); a piped or redirected standard input is read in binary mode, so its bytes arrive exactly as sent - a CR LF stays two bytes and a Ctrl-Z byte is data. `io::terminal` styles text: `Style::new().foreground(Color::Red).bold().paint(value)` prints `value` between the escape sequence for the style and a reset (a `Style` that sets nothing writes the value alone), and `Terminal::supports_color(StandardStream::Error)` says whether a stream takes colour - it is a terminal, `NO_COLOR` is unset or empty and `TERM` is not `dumb`; on Windows it also turns on the console's escape-sequence processing. `BufferedWriter<W>` / `LineWriter<W>` / `BufferedReader<R>` (each over a `mut` pointer to its source or sink; `BufferedReader.lines()` yields owned, UTF-8-checked lines without their endings). POSIX flag constants and an `IoError` / `IoErrorKind` mapping `errno` and Windows error codes; an `IoError` carries the operation that failed (`IoOperation`) and the path it named, and prints as `could not open config.toml: not found`; a kind's `label` (`not_found`) and `description` (`not found`) and an operation's `verb` (`open`) are `Str` views of static text. `IoErrorKind`, `IoOperation` and the standard library's other fieldless kind and error enums implement `Eq` and `Clone`, so `error.kind == IoErrorKind::NotFound` holds wrapped too, as an `Option<IoErrorKind>` or in a `Result`. `read_to_string` refuses bytes that are not UTF-8.                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
