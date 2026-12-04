@@ -28,7 +28,8 @@
 #             libstdc++-dev + the static C++ runtime; gcompat to run the pin.)
 #   windows: x86_64-w64-mingw32-gcc + binutils, the fetched .toolchains (run
 #            scripts/fetch-windows-llvm.sh first; llvm-mingw's clang.exe
-#            drives the smoke link under wine), wine, zip.
+#            drives the smoke link under wine and its llvm-ar.exe bundles
+#            the stdlib archive), wine, zip.
 #
 # WINDOWS is NOT static (no official static windows-gnu libLLVM): the zip
 # ships cryo.exe next to LLVM-C.dll (its runtime dep).
@@ -117,7 +118,8 @@ stage_runtime() {
 
 smoke_stage() {
     # $1 = staging dir, $2 = exe name, $3 = 1 when the artifact is foreign here,
-    # $4 = the link driver a foreign compiler runs, when it needs one.
+    # $4 = the link driver a foreign compiler runs, when it needs one, and
+    # $5 = the archiver it bundles the stdlib archive with.
     #
     # Nothing executed a release artifact before it was published: the tag
     # workflow builds the archive, uploads it and attaches it, and the verify
@@ -127,18 +129,23 @@ smoke_stage() {
     #
     # This compiles a hello-world with the staged tree and runs it, before the
     # archive is packaged, so a tree that cannot compile is never wrapped up.
-    local stage="$1" exe="$2" foreign="$3" driver="${4:-}"
+    local stage="$1" exe="$2" foreign="$3" driver="${4:-}" archiver="${5:-}"
     local runner=() smoke_env=()
     if [ "$foreign" = 1 ]; then
         if command -v wine >/dev/null 2>&1; then
             runner=(wine)
             # The staged cryo.exe builds as a Windows host, whose link driver
-            # is `cc`, and wine has none.  A Windows program has to drive the
-            # link: the compiler launches it through `cmd /c`, so its path is
-            # spelled as wine's Z: drive sees the host filesystem.
+            # is `cc` and archiver `ar`, and wine has neither.  Windows
+            # programs have to do both: the compiler launches them through
+            # `cmd /c`, so their paths are spelled as wine's Z: drive sees the
+            # host filesystem.
             if [ -n "$driver" ]; then
                 [ -f "$driver" ] || { echo "error: link driver ${driver} missing - run scripts/fetch-windows-llvm.sh first" >&2; exit 1; }
-                smoke_env=("CRYO_CC=Z:$(printf '%s' "$driver" | tr '/' '\\')")
+                smoke_env+=("CRYO_CC=Z:$(printf '%s' "$driver" | tr '/' '\\')")
+            fi
+            if [ -n "$archiver" ]; then
+                [ -f "$archiver" ] || { echo "error: archiver ${archiver} missing - run scripts/fetch-windows-llvm.sh first" >&2; exit 1; }
+                smoke_env+=("CRYO_AR=Z:$(printf '%s' "$archiver" | tr '/' '\\')")
             fi
         elif [ "$ALLOW_UNSMOKED" = 1 ]; then
             echo "[build-release] NOT SMOKED: ${exe} cannot run on this host and"                  "no wine is installed (--allow-unsmoked).  The archive is being"                  "packaged without ever having compiled anything." >&2
@@ -397,7 +404,8 @@ build_windows() {
     if host_is windows; then
         smoke_stage "$stage" "cryo.exe" 0
     else
-        smoke_stage "$stage" "cryo.exe" 1 "${ROOT}/.toolchains/llvm-mingw/bin/clang.exe"
+        smoke_stage "$stage" "cryo.exe" 1 "${ROOT}/.toolchains/llvm-mingw/bin/clang.exe" \
+            "${ROOT}/.toolchains/llvm-mingw/bin/llvm-ar.exe"
     fi
 
     local archive="${DIST}/cryo-${VER}-windows-x86_64.zip"
