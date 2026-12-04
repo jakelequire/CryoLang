@@ -137,13 +137,10 @@ function __cryo_entry() -> never {
 ///   - `__main` runs the C global constructors. It is idempotent (it guards on a
 ///     static flag), so calling it here is safe alongside the `call __main` the
 ///     mingw backend emits into `main`'s own prologue.
-///   - `_gnu_exception_handler` is the unhandled-exception filter mingw's startup
-///     installs, keeping the filter it replaces in `__mingw_oldexcpt_handler`
-///     and chaining to it for any exception that is not its own. It lets a GCC
-///     exception that no frame handles return from its raise, which is how an
-///     uncaught panic's `_Unwind_RaiseException` comes back to `__cryo_panic`
-///     to report it. Without it the uncaught raise ends the process with the
-///     exception's own status and no report.
+///
+/// The unhandled-exception filter mingw's startup installs is not taken from
+/// the crt: its name and what accompanies it differ between mingw-w64 releases,
+/// so the runtime installs its own (`unhandled_exception_filter`).
 ///
 /// Nothing here reaches for the CRT's environment block. `__p__environ` exists
 /// only in UCRT and the MSVC-runtime import libraries; `_environ` only in
@@ -156,9 +153,34 @@ function __cryo_entry() -> never {
 extern "C" {
     function _pei386_runtime_relocator() -> void;
     function __main() -> void;
-    function _gnu_exception_handler(exception_pointers: i64) -> i32;
-    function SetUnhandledExceptionFilter(filter: (i64) -> i32) -> i64;
-    mut __mingw_oldexcpt_handler: i64;
+    function SetUnhandledExceptionFilter(filter: (u64) -> i32) -> u64;
+}
+
+/// The process's unhandled-exception filter. libgcc raises a GCC exception
+/// (`STATUS_GCC_THROW`, `STATUS_GCC_FORCED`) as continuable; when no frame
+/// handles it, continuing execution returns the raise to its caller. That is
+/// how an uncaught panic's `_Unwind_RaiseException` comes back to
+/// `__cryo_panic` to report it; without it the raise ends the process with the
+/// exception's own status and no report. Any other exception is left to the
+/// system's default handling.
+///
+/// `exception_pointers` is an `EXCEPTION_POINTERS*`, whose first field points
+/// at the `EXCEPTION_RECORD`: `ExceptionCode` at offset 0, `ExceptionFlags` at 4.
+![config(not(no_runtime))] ![config(windows)]
+function unhandled_exception_filter(exception_pointers: u64) -> i32 {
+    const GCC_EXCEPTION_CODE: u32 = 0x20474343;
+    const GCC_EXCEPTION_CODE_MASK: u32 = 0x20FFFFFF;
+    const EXCEPTION_NONCONTINUABLE: u32 = 1;
+    const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+    const record: u32* = load64(exception_pointers) as u32*;
+    const code: u32 = record[0];
+    const flags: u32 = record[1];
+    if ((code & GCC_EXCEPTION_CODE_MASK) == GCC_EXCEPTION_CODE
+            && (flags & EXCEPTION_NONCONTINUABLE) == 0) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 /// ntdll process-heap allocation, used to size the argv vector to the actual
@@ -582,7 +604,7 @@ function run_static_ctors(argc: i32, argv: mut i8**, envp: mut i8**) -> void {
 ![no_mangle] ![config(not(no_runtime))] ![config(windows)]
 function __cryo_hosted_start(argc: i64, argv: mut i8**) -> never {
     run_image_fixups();
-    __mingw_oldexcpt_handler = SetUnhandledExceptionFilter(_gnu_exception_handler);
+    SetUnhandledExceptionFilter(unhandled_exception_filter);
     capture_os_args(argc, argv);
     const envp: mut i8** = capture_os_envp(g_argc, g_argv);
     run_static_ctors(g_argc as i32, g_argv, envp);
