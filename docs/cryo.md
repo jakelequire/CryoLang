@@ -863,10 +863,13 @@ error[E0362]: a tuple pattern of 2 elements cannot take apart `(i32, i32, i32)`,
 
 An element is a name, `mut` and a name, `_`, or a tuple pattern; anything else
 is refused where it is written (`E0113`), as are `()` and one element without a
-trailing comma, `(a)`. A name bound twice in one pattern is `E0205`. The same
-patterns are a `for` loop's binding ([section 6.3](#63-for-loops)), and a `match`
-arm's pattern or an element of a variant's payload pattern, where they bind
-each element in place ([section 7.6](#76-tuple-patterns)).
+trailing comma, `(a)`. A declaration takes every value apart, so a literal,
+which can fail to match, is refused as an element with that reason. A name
+bound twice in one pattern is `E0205`. The same patterns are a `for` loop's
+binding ([section 6.3](#63-for-loops)), and a `match` arm's pattern or an
+element of a variant's payload pattern, where they bind each element in place
+and an element may also be a literal that tests it
+([section 7.6](#76-tuple-patterns)).
 
 ### 2.7 The Unit Type
 
@@ -1955,7 +1958,7 @@ A pattern describes the shape of a value. When a value matches, any variables in
 | Enum (unit)         | `Color::Red`                   | That variant, no payload.               |
 | Enum (with payload) | `Shape::Circle(r)`             | That variant; binds the payload to `r`. |
 | Range               | `'0'..'9'`                     | Any value in the range (inclusive).     |
-| Tuple               | `(a, _, (b, c))`               | Any tuple of that arity; binds its elements. |
+| Tuple               | `(a, _, (b, c))`, `(0, x)`     | A tuple of that arity whose literal elements match; binds its elements. |
 | Or                  | `pat \| pat \| pat`            | Any of the listed patterns.             |
 
 A name in a pattern - on its own or in a payload position - is a constant pattern when it names a constant where the pattern is written, wherever the constant is declared: in the same module, brought in by an import, or reached through a module path (`codes::NOT_FOUND`, `C::NOT_FOUND` through `import codes as C;`). It compares the subject against the constant. Any other name, including a local spelled like a constant, binds. A path naming a function or a `mut` global is refused (`E0113`), and a constant the writer cannot reach is refused as it is anywhere else (`E0353`).
@@ -2093,7 +2096,7 @@ The compiler checks that every possible value of the matched type is covered. Fo
 
 ### 7.6 Tuple Patterns
 
-The tuple patterns of [section 2.6](#26-tuple-types) are also a `match` arm's pattern and an element of a variant's payload pattern. Each element is a name, `mut` and a name, `_`, or a nested tuple pattern; a literal, a constant or a variant in an element is refused (`E0113`), so a tuple pattern matches every tuple of its arity and an unguarded arm of one covers the subject, or its variant's payload, as `_` would. The subject or payload must be a tuple (`E0361`) of the pattern's arity (`E0362`); a pattern with fewer elements is offered the `, _` it lacks. Every element name binds, even one spelled like a constant.
+The tuple patterns of [section 2.6](#26-tuple-types) are also a `match` arm's pattern and an element of a variant's payload pattern. Each element is a name, `mut` and a name, `_`, a literal or range, or a nested tuple pattern; a constant or a variant in an element is refused (`E0113`). A literal or range element tests its element as a literal or range pattern tests a whole subject of the element's type ([section 7.1](#71-pattern-forms)): its kind must be the element's own type (`E0200`), a string element by content, and a string literal is never converted to another element type as it is to a whole subject. An arm matches when every element it tests matches, testing them in order; one that misses goes on to the next arm with the subject whole. A tuple pattern with no literal or range in it matches every tuple of its arity, so an unguarded arm of one covers the subject, or its variant's payload, as `_` would, and an arm after it is unreachable (`W0009`); one that tests an element covers only what it tests, as a literal pattern does: a `match` whose arms all test an element stops the program at run time when none matches, so the last arm is usually one that tests nothing. The subject or payload must be a tuple (`E0361`) of the pattern's arity (`E0362`); a pattern with fewer elements is offered the `, _` it lacks. Every element name binds, even one spelled like a constant.
 
 ```cryo
 match (lookup(key)) {
@@ -2104,6 +2107,13 @@ match (lookup(key)) {
 
 match (make_pair()) {
     (first, (second, _)) => { first + second }
+}
+
+match (move_of(piece)) {
+    (0, 0)       => { "stays" }
+    (0, 1..8)    => { "along a file" }
+    (_, 0)       => { "along a rank" }
+    (_, _)       => { "elsewhere" }
 }
 ```
 

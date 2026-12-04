@@ -2395,12 +2395,9 @@ implement struct Parser {
             return this.parse_tuple_pattern_internal();
         }
 
-        // Literal pattern (number, string, char, bool)
-        if (this.current().kind == TokenType::NumericConstant ||
-            this.current().kind == TokenType::StringLiteral ||
-            this.current().kind == TokenType::CharConstant ||
-            this.current().kind == TokenType::KwTrue ||
-            this.current().kind == TokenType::KwFalse) {
+        // Literal pattern (number, negative number, string, char, bool)
+        if (this.at_literal_pattern()) {
+            const negative: boolean = this.match_tok(TokenType::Minus);
             const lit_tok: Token = this.advance();
             // Record which kind of literal this is.  Codegen cannot recover
             // it from the interned text alone; `0` and `'0'` both intern
@@ -2414,19 +2411,9 @@ implement struct Parser {
                 TokenType::KwFalse         => { LiteralKind::Boolean }
                 _                          => { LiteralKind::Integer }
             };
+            const text: SymbolStr = if (negative) { this.ctx.intern("-" + lit_tok.lexeme) } else { this.intern_lexeme(lit_tok) };
             return this.finish_range_pattern(
-                Pattern::literal(this.intern_lexeme(lit_tok), lk, lit_tok.numeric_suffix,
-                                 this.span_from(start)));
-        }
-
-        // Negative number literal: -123
-        if (this.check(TokenType::Minus) && this.peek_at(1).kind == TokenType::NumericConstant) {
-            this.advance(); // consume '-'
-            const lit_tok: Token = this.advance();
-            const neg_value: string = "-" + lit_tok.lexeme;
-            return this.finish_range_pattern(Pattern::literal(
-                this.ctx.intern(neg_value), LiteralKind::Integer, lit_tok.numeric_suffix,
-                this.span_from(start)));
+                Pattern::literal(text, lk, lit_tok.numeric_suffix, this.span_from(start)));
         }
 
         // Identifier pattern (binding)
@@ -2438,6 +2425,15 @@ implement struct Parser {
         this.report_error(ErrorCode::E0113_INVALID_PATTERN,
             fmt::format("expected pattern, found `%s`", this.current().lexeme));
         return null;
+    }
+
+    /// Whether a literal pattern starts here: a number, optionally after a
+    /// `-`, a string, a character, `true` or `false`.
+    at_literal_pattern(&this) -> boolean {
+        const kind: TokenType = this.current().kind;
+        return kind == TokenType::NumericConstant || kind == TokenType::StringLiteral
+            || kind == TokenType::CharConstant || kind == TokenType::KwTrue || kind == TokenType::KwFalse
+            || (kind == TokenType::Minus && this.peek_at(1).kind == TokenType::NumericConstant);
     }
 
     /// Whether a path pattern starts here: a name or a primitive type
@@ -2635,9 +2631,10 @@ implement struct Parser {
         return node;
     }
 
-    /// Parse a tuple pattern: `(a, mut b, _, (c, d))`.  Each element is a
-    /// name, `mut` and a name, `_`, or a tuple pattern of its own, as in a
-    /// tuple destructure, and a pattern of one element is written with a
+    /// Parse a tuple pattern: `(0, mut b, _, (c, d))`.  Each element is a
+    /// name, `mut` and a name, `_`, a literal or range pattern, which tests
+    /// the element as a whole subject of its type is tested, or a tuple
+    /// pattern of its own, and a pattern of one element is written with a
     /// trailing comma.
     parse_tuple_pattern_internal(mut &this) -> mut Pattern* {
         const start: Token = this.consume(TokenType::LParen, "`(`");
@@ -2645,14 +2642,14 @@ implement struct Parser {
         mut trailing_comma: boolean = false;
         mut refused: boolean = false;
         while (!this.check(TokenType::RParen) && !this.is_at_end()) {
-            if (this.check(TokenType::LParen)) {
-                const sub: mut Pattern* = this.parse_tuple_pattern_internal();
+            if (this.check(TokenType::LParen) || this.at_literal_pattern()) {
+                const sub: mut Pattern* = this.parse_pattern_internal();
                 tuple.add_element(PatternElement::Sub(new PatternSub { pattern: sub, span: sub.span }));
             } else {
                 const element_mut: boolean = this.match_tok(TokenType::KwMut);
                 const name_tok: Token = this.current();
                 if (name_tok.kind != TokenType::Identifier && !name_tok.kind.is_keyword()) {
-                    this.refuse_tuple_pattern_element(name_tok);
+                    this.refuse_tuple_pattern_element(name_tok, true);
                     refused = true;
                     break;
                 }

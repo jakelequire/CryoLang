@@ -505,15 +505,23 @@ Pattern            ::= "_"
                      | RangeBound ".." RangeBound         (* range, both bounds
                                                              same kind: char or
                                                              integer literal *)
-                     | TuplePattern                       (* tuple, irrefutable *)
+                     | MatchTuplePattern                  (* tuple *)
 RangeBound         ::= CharLit | "-"? IntLit
+(* A `match` arm's tuple pattern is a TuplePattern whose elements may also
+   be literals and ranges, each testing its element; one with none matches
+   every tuple of its arity.                                             *)
+MatchTuplePattern  ::= "(" MatchTupleElement "," ")"
+                     | "(" MatchTupleElement ("," MatchTupleElement)+ ","? ")"
+MatchTupleElement  ::= "mut"? BindingName | "_" | Literal
+                     | RangeBound ".." RangeBound
+                     | MatchTuplePattern
 (* A PatElem may itself be a (qualified) enum pattern or a tuple pattern,
    giving nested destructuring: `Some(Some(n))`, `Branch(Leaf(x), r)`,
    `Some((k, v))`.                                                       *)
 PatElem            ::= "_" | "mut"? Ident | Literal
                      | QualName ("(" PatElem ("," PatElem)* ")")?  (* nested *)
                      | Primitive "::" Ident
-                     | TuplePattern
+                     | MatchTuplePattern
 
 
 (*  Types & Literals =========================================== *)
