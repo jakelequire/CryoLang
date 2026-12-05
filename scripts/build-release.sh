@@ -4,9 +4,11 @@
 #
 #   scripts/build-release.sh linux     # static cryo + stdlib  -> dist/cryo-<ver>-linux-x86_64.tar.gz
 #   scripts/build-release.sh windows   # cross cryo.exe + DLL   -> dist/cryo-<ver>-windows-x86_64.zip
+#   scripts/build-release.sh extension # VS Code extension      -> dist/cryo-analyzer-<ver>.vsix
 #
 # Produces the archive AND a sibling `.sha256` under dist/.  The version is
-# read from compiler/src/main.cryo (the single source of truth).
+# read from compiler/src/compiler/utils/build_stamp.cryo (the single source
+# of truth, which the compiler and the language server report).
 #
 # LINUX: builds the shipped `cryo` with `--release-static`, i.e. statically
 # linked against libLLVM, libclang and the C++ runtime, so the binary has no
@@ -63,23 +65,23 @@ for arg in "$@"; do
 done
 
 case "$PLATFORM" in
-    linux|windows) ;;
-    *) echo "usage: build-release.sh <linux|windows> [--allow-unsmoked] [--dynamic]" >&2; exit 1 ;;
+    linux|windows|extension) ;;
+    *) echo "usage: build-release.sh <linux|windows|extension> [--allow-unsmoked] [--dynamic]" >&2; exit 1 ;;
 esac
 
 . "${ROOT}/scripts/llvm-version.env"
 
-# The version every artifact is named by, from compiler/src/main.cryo:
-# VERSION, and while PRERELEASE is set, `-<PRERELEASE>.<commits>`, the count
-# of commits in HEAD's history - the number `cryo stamp` records and `cryo
-# version` prints, which orders the pre-releases as main's history does.  A
+# The version every artifact is named by, from BuildStamp's VERSION, and
+# while PRERELEASE is set, `-<PRERELEASE>.<commits>`, the count of commits
+# in HEAD's history - the number `cryo stamp` records and `cryo version`
+# prints, which orders the pre-releases as main's history does.  A
 # shallow clone counts only what it fetched, so it is refused.
 read_constant() {
     grep -oE "const $1:[[:space:]]*string[[:space:]]*=[[:space:]]*\"[^\"]*\"" \
-        "${ROOT}/compiler/src/main.cryo" | sed -E 's/.*"([^"]*)".*/\1/'
+        "${ROOT}/compiler/src/compiler/utils/build_stamp.cryo" | sed -E 's/.*"([^"]*)".*/\1/'
 }
 VER="$(read_constant VERSION)"
-[ -n "$VER" ] || { echo "error: could not read VERSION from compiler/src/main.cryo" >&2; exit 1; }
+[ -n "$VER" ] || { echo "error: could not read VERSION from compiler/src/compiler/utils/build_stamp.cryo" >&2; exit 1; }
 PRERELEASE="$(read_constant PRERELEASE)"
 if [ -n "$PRERELEASE" ]; then
     [ "$(git -C "$ROOT" rev-parse --is-shallow-repository)" = false ] \
@@ -87,7 +89,7 @@ if [ -n "$PRERELEASE" ]; then
     VER="${VER}-${PRERELEASE}.$(git -C "$ROOT" rev-list --count HEAD)"
 fi
 
-echo "[build-release] cryo v${VER} -> ${PLATFORM}-x86_64"
+echo "[build-release] cryo v${VER} -> ${PLATFORM}"
 mkdir -p "$DIST"
 
 stage_common() {
@@ -232,9 +234,10 @@ trim_stdlib_archives() {
     rm -rf "${stage}"/stdlib/.bin/*/toolchain
 }
 
-stamp_compiler() {
-    # $1 = the staged compiler.  Stamped with the checkout it was built
-    # from, for `cryo version`, by the compiler this tree built: its stamp
+stamp_binary() {
+    # $1 = the staged compiler or language server.  Stamped with the
+    # checkout it was built from, for `cryo version` and the server's
+    # `serverInfo.version`, by the compiler this tree built: its stamp
     # holds every field the shipped compiler reads, where the pin, an older
     # compiler, writes only those it knows.  Stamped after stripping: the
     # stamp records the size and digest of the bytes that ship, which the
@@ -326,10 +329,11 @@ build_linux() {
     [ -x "$out" ] || { echo "error: static cryo not produced at $out" >&2; exit 1; }
     cp "$out" "${stage}/bin/cryo"
     strip "${stage}/bin/cryo" 2>/dev/null || true
-    stamp_compiler "${stage}/bin/cryo"
+    stamp_binary "${stage}/bin/cryo"
 
     stage_lsp "$stage" "${ROOT}/compiler/build/cryo" cryolsp "${link[@]}"
     strip "${stage}/bin/cryolsp" 2>/dev/null || true
+    stamp_binary "${stage}/bin/cryolsp"
 
     # Confirm both really are fully static: no libLLVM runtime dep, and no
     # dynamic loader at all (glibc ldd: "not a dynamic executable";
@@ -380,17 +384,18 @@ build_windows() {
         make -C "$ROOT" cryo >/dev/null
         [ -f "$exe" ] || { echo "error: cryo.exe not produced at $exe" >&2; exit 1; }
         cp "$exe" "${stage}/bin/cryo.exe"
-        stamp_compiler "${stage}/bin/cryo.exe"
+        stamp_binary "${stage}/bin/cryo.exe"
         stage_lsp "$stage" "$exe" cryolsp.exe
     else
         echo "[build-release] cross-building cryo.exe"
         make -C "$ROOT" cryo-exe >/dev/null
         [ -f "$exe" ] || { echo "error: cryo.exe not produced at $exe" >&2; exit 1; }
         cp "$exe" "${stage}/bin/cryo.exe"
-        stamp_compiler "${stage}/bin/cryo.exe"
+        stamp_binary "${stage}/bin/cryo.exe"
         CRYO_CC="clang-20 --target=x86_64-w64-mingw32 -fuse-ld=lld" \
             stage_lsp "$stage" "${ROOT}/compiler/build/cryo" cryolsp.exe --target=x86_64-pc-windows-gnu
     fi
+    stamp_binary "${stage}/bin/cryolsp.exe"
     cp "$dll" "${stage}/bin/LLVM-C.dll"
     # libclang.dll: runtime dep of the C-import engine (Compiler::Bindgen).
     cp "$clang_dll" "${stage}/bin/libclang.dll"
@@ -416,7 +421,27 @@ build_windows() {
     echo "[build-release] wrote ${archive#$ROOT/}"
 }
 
+build_extension() {
+    # The VS Code extension, packaged at this release's version (its
+    # package.json keeps the bare release number).  The bundle is built from
+    # the packages package-lock.json pins: `npm ci` installs them where
+    # node_modules is missing.  vsce runs the bundle's production build
+    # (`vscode:prepublish`) and packs only what .vscodeignore leaves.
+    local source="${ROOT}/tools/CryoAnalyzer"
+    command -v npm >/dev/null 2>&1 \
+        || { echo "error: npm is needed to package the extension" >&2; exit 1; }
+    if [ ! -d "${source}/node_modules" ]; then ( cd "$source" && npm ci ); fi
+    local archive="${DIST}/cryo-analyzer-${VER}.vsix"
+    rm -f "$archive"
+    ( cd "$source" && npx vsce package "$VER" --no-update-package-json --no-git-tag-version \
+        --no-dependencies --out "$archive" )
+    [ -f "$archive" ] || { echo "error: ${archive} not produced" >&2; exit 1; }
+    ( cd "$DIST" && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256" )
+    echo "[build-release] wrote ${archive#$ROOT/}"
+}
+
 case "$PLATFORM" in
-    linux)   build_linux ;;
-    windows) build_windows ;;
+    linux)     build_linux ;;
+    windows)   build_windows ;;
+    extension) build_extension ;;
 esac

@@ -21,9 +21,12 @@
 ///! project ever opened or touched on disk.
 ///!
 ///! An analysis runs when a project's first file is opened, when one of its
-///! files is saved, and when a `.cryo` file of it changes on disk.  Edits between
-///! saves change only the buffers; positions are carried between a buffer
-///! and the text its analysis read by `docs::Document`.  Every analysis
+///! files is saved, and when a `.cryo` file of it changes on disk.  An edit
+///! analyses the project again once typing pauses, when the project
+///! analyses within the typing limit (`Projects::typing_limit_milliseconds`);
+///! a larger project's edits change only the buffers until a save.
+///! Positions are carried between a buffer and the text its analysis read
+///! by `docs::Document`.  Every analysis
 ///! reads every open buffer in place of its file.  While one runs, the
 ///! compiler calls the server's hook before each file and module, and
 ///! requests waiting then are answered from the last analysis
@@ -48,6 +51,9 @@ import std::collections::hashmap::{ HashMap };
 import std::io::stdio;
 
 import std::alloc::arena;
+import std::time::clock::{ Instant };
+
+import compiler::utils::log::{ Log, LogArea };
 
 import compiler::compilation_context::{ SourceOverride, YieldHook };
 import compiler::module_graph::{ ModuleGraph, ModuleOrigin, ModulePath };
@@ -76,9 +82,11 @@ type struct Analysis {
     keep:  Array<String>;
     /// How many path/text pairs open `keep`.
     overlays: i64;
+    /// Every stage ran: no error stopped the analysis early.
+    finished: boolean;
 
     static none() -> Analysis {
-        return Analysis { ctx: null, arena: null, keep: Array::<String>::new(), overlays: 0 };
+        return Analysis { ctx: null, arena: null, keep: Array::<String>::new(), overlays: 0, finished: false };
     }
 
     /// The text this analysis read for the open buffer of file `path`.
@@ -132,6 +140,13 @@ type struct Project {
     current: Analysis;
     /// An open or a save made an analysis owed.
     owed:    boolean;
+    /// A buffer of the project was edited since its last analysis began:
+    /// one is owed once typing pauses (`Projects::owe_edited`).
+    edited:  boolean;
+    /// How long the project takes to analyse, in milliseconds: the last
+    /// analysis that ran every stage, or a longer one an error stopped; 0
+    /// until a whole tree has parsed.
+    analysis_milliseconds: u64;
     /// An analysis has run, whether or not it parsed.
     analysed: boolean;
     /// When the last analysis ran, as the number of analyses run before it
@@ -158,6 +173,8 @@ type struct Project {
             layout:      layout,
             current:     Analysis::none(),
             owed:        false,
+            edited:      false,
+            analysis_milliseconds: 0,
             analysed:    false,
             analysed_at: 0,
             unpublished: false,
@@ -217,6 +234,7 @@ type struct Project {
         node_arena::cryo_alloc_arena_set_active(false);
         this.building = null;
         a.ctx = build.ctx;
+        a.finished = build.result.success;
         mem::drop(overlay_paths);
         mem::drop(overlay_texts);
         return a;
@@ -226,13 +244,22 @@ type struct Project {
     /// is kept for publishing; it becomes the one that answers when its
     /// whole tree parsed, and then each open buffer's text is what it read.
     refresh(mut &this, docs: mut &docs::Docs, hook: virtual YieldHook*) -> void {
-        // Owed no longer: a save while this one runs owes the next.
+        // Owed no longer: a save or an edit while this one runs owes the next.
         this.owed = false;
+        this.edited = false;
+        const started: Instant = Instant::now();
         mut a: Analysis = this.analyse(docs, hook);
+        const milliseconds: u64 = started.elapsed().as_milliseconds();
+        Log::info(LogArea::Lsp, f"analysed {this.key.as_str()} in {milliseconds} ms");
         this.analysed = true;
         this.unpublished = true;
         this.last.release();
         if (a.ctx != null && a.ctx.frontend_complete) {
+            // An analysis an error stopped early is quicker than the
+            // project: it can show the project slower, never quicker.
+            if (a.finished || milliseconds > this.analysis_milliseconds) {
+                this.analysis_milliseconds = milliseconds;
+            }
             this.current.release();
             mem::swap(&this.current, &a);
             // A buffer edited while the analysis ran has moved on from the
@@ -452,10 +479,25 @@ type struct Projects {
     /// A document was closed: a project may now answer no open document,
     /// and is owed its release (`release_unanswering`).
     release_owed: boolean;
+    /// A project whose analysis takes at most this many milliseconds is
+    /// analysed again each time typing pauses; a slower one only when a
+    /// file of it is saved; 0 analyses every project only on save.
+    typing_limit_milliseconds: u64;
+
+    /// A project that analyses in at most this many milliseconds is
+    /// analysed while typing, unless the editor sets another limit.
+    /// Measured on a 12-thread host: most example programs and a library
+    /// of a few dozen modules analyse in 2 to 2.5 seconds, the HTTP server
+    /// example in 3.5 to 4, the test generator in 4.5 to 5, and a project
+    /// linking the compiler in 6 to 20 with 1 to 3 GB for each analysis.
+    /// Above 3 seconds an analysis describes text the user has typed past,
+    /// and keeps a core busy for every pause.
+    const TYPING_LIMIT_MILLISECONDS: u64 = 3000;
 
     static new() -> Projects {
         return Projects { by_key: HashMap::<String, Project>::new(), yield_hook: null,
-                          analysing: false, analyses: 0, release_owed: false };
+                          analysing: false, analyses: 0, release_owed: false,
+                          typing_limit_milliseconds: Projects::TYPING_LIMIT_MILLISECONDS };
     }
 
     /// Run project `p`'s owed analysis, unless one is already running.
@@ -597,6 +639,32 @@ type struct Projects {
             return;
         }
         Projects::owe(p, path);
+    }
+
+    /// A buffer was edited: its project is analysed again once typing
+    /// pauses (`owe_edited`) when it analyses within the typing limit, and
+    /// otherwise when it is saved.  A project never analysed yet is owed
+    /// its first analysis by the open already.
+    note_changed(mut &this, path: str::Str) -> void {
+        const p: mut Project* = this.existing_project_for(path);
+        if (p == null || !p.analysed || this.typing_limit_milliseconds == 0
+                || p.analysis_milliseconds > this.typing_limit_milliseconds) { return; }
+        p.edited = true;
+        if (!p.holds_library(path)) { p.set_focus(path); }
+    }
+
+    /// Typing paused: every edited project is owed its analysis.
+    owe_edited(mut &this) -> void {
+        for (p in this.by_key.values_mutable()) {
+            if (p.edited) { p.owed = true; }
+        }
+    }
+
+    has_edited(&this) -> boolean {
+        for (p in this.by_key.value_references()) {
+            if (p.edited) { return true; }
+        }
+        return false;
     }
 
     static owe(p: mut Project*, path: str::Str) -> void {

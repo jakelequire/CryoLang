@@ -211,7 +211,9 @@ type struct Server {
     /// more input before running it, so a burst of notifications (the
     /// editor opening several files, a save-all) becomes one analysis.  A
     /// request that needs the analysis runs it at once
-    /// (`Projects::analysis_for`).
+    /// (`Projects::analysis_for`).  An edit owes one only after
+    /// `TYPING_PAUSE_MS` with no input, and a request does not run it: a
+    /// request while typing is answered from the last analysis.
     run(mut &this) -> i32 {
         this.projects.yield_hook = &this as Server*;
         loop {
@@ -225,6 +227,12 @@ type struct Server {
                 }
                 // Input is ready - fall through and read it, deferring the
                 // flush so a still-arriving burst keeps coalescing.
+            } else if (this.projects.has_edited()) {
+                if (!Server::poll_stdin_readable(TYPING_PAUSE_MS)) {
+                    this.projects.owe_edited();
+                    this.guarded(Work::Flush);
+                    continue;
+                }
             }
 
             match (this.read_message()) {
@@ -326,6 +334,10 @@ type struct Server {
                         lifecycle::handle_initialize(&this.state, &req.params);
                     this.docs.utf8 = this.state.utf8_positions;
                     this.outbound.refresh_supported = this.state.semantic_tokens_refresh;
+                    match (this.state.typing_limit_milliseconds) {
+                        Option::Some(limit) => { this.projects.typing_limit_milliseconds = limit; }
+                        Option::None        => { }
+                    }
                     this.reply_ok(&req.id, result);
                     return;
                 }
@@ -501,7 +513,7 @@ type struct Server {
                     return;
                 }
                 if (method.equals(&str::Str::from("textDocument/didChange"))) {
-                    text_sync::did_change(&this.docs, &notif.params);
+                    text_sync::did_change(&this.docs, &this.projects, &notif.params);
                     return;
                 }
                 if (method.equals(&str::Str::from("textDocument/didSave"))) {
@@ -649,3 +661,8 @@ implement trait YieldHook for struct Server {
 /// Debounce window in milliseconds: how long an owed analysis waits for
 /// more input, so a burst of opens or a save-all becomes one analysis.
 const DEBOUNCE_MS: i32 = 40 as i32;
+
+/// How long the input stays quiet after an edit before its project is
+/// analysed again: longer than the gap between keystrokes, so a word typed
+/// is one analysis.
+const TYPING_PAUSE_MS: i32 = 400 as i32;

@@ -82,6 +82,7 @@ Each release also ships:
 
 - **Debian / Ubuntu:** `cryo_<version>-1_amd64.deb`. `sudo apt install ./cryo_<version>-1_amd64.deb` installs it into `/usr/lib/cryo` with `cryo` and `cryolsp` in `/usr/bin`, and pulls in `gcc` and the C library headers.
 - **Windows:** `cryo-<version>-windows-x86_64.msi`, a per-user install with a setup wizard: the license, the install location (`%USERPROFILE%\.cryo` unless you pick another), whether to install llvm-mingw if no C toolchain is found, and a last page that says whether the computer can link programs and, if not, why. It adds its `bin` to your `PATH`.
+- **VS Code:** `cryo-analyzer-<version>.vsix`, the editor extension (`code --install-extension cryo-analyzer-<version>.vsix`). It runs the `cryolsp` an install puts on your `PATH`; see [its README](./tools/CryoAnalyzer/README.md).
 
 Open a new shell, then `cryo version --verbose`: it names the binary that runs and the standard library it uses, which tells you which install is on your `PATH`.
 
@@ -500,7 +501,7 @@ make release           # dist/cryo-<ver>-linux-x86_64.tar.gz   (static cryo, --r
 make release-windows   # dist/cryo-<ver>-windows-x86_64.zip    (cryo.exe + LLVM-C.dll)
 ```
 
-Each archive gets a sibling `.sha256`. The Linux build needs `libpolly-20-dev` alongside `llvm-20-dev` (the static Polly libs `llvm-config --link-static` references); the Windows build needs the mingw-w64 cross-toolchain plus `scripts/fetch-windows-llvm.sh`. Pushing a `v<ver>` tag runs [`.github/workflows/release.yml`](./.github/workflows/release.yml), which builds both and publishes them to a GitHub Release (the tag must match `VERSION` in `compiler/src/main.cryo`).
+Each archive gets a sibling `.sha256`. The Linux build needs `libpolly-20-dev` alongside `llvm-20-dev` (the static Polly libs `llvm-config --link-static` references); the Windows build needs the mingw-w64 cross-toolchain plus `scripts/fetch-windows-llvm.sh`. Pushing a `v<ver>` tag runs [`.github/workflows/release.yml`](./.github/workflows/release.yml), which builds both and publishes them to a GitHub Release (the tag must match `VERSION` in `compiler/src/compiler/utils/build_stamp.cryo`).
 
 ---
 

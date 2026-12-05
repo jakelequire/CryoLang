@@ -203,7 +203,7 @@ EXT_VSIX      := $(EXT_DIR)/cryo-analyzer.vsix
 .DEFAULT_GOAL := help
 .PHONY: help cryo cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check check-fast lsp-check cross-check vendor-check deps-flow api-index api-index-check doc-coverage-check doc-coverage-update examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
         pin-impl pin-linux-impl pin-windows-impl _pin-windows-do verify-pin verify-pin-clean incremental-check \
-        install uninstall clean lsp install-lsp cryogate cryosmith cryosmith-selftest smith-corpus-pin smith-coverage release release-linux release-windows install-check
+        install uninstall clean lsp install-lsp cryogate cryosmith cryosmith-selftest smith-corpus-pin smith-coverage release release-linux release-windows release-extension install-check
 
 # The help text is printed by make itself (`$(info)`), not by a shell, so it
 # reads the same under cmd and sh.  A target added to this Makefile is added
@@ -356,6 +356,8 @@ Pins and release
   make release-linux     dist/ tarball with a static, stamped cryo (Linux host).
   make release-windows   dist/ zip (cross-built on a POSIX host; Git Bash
                          builds it natively on Windows).
+  make release-extension dist/ .vsix of tools/CryoAnalyzer at the release's
+                         version (needs npm).
   make install-check ARCHIVE=<file>
                          The host OS's installer over a release archive, in a
                          scratch home: install, build and run a two-module
@@ -1164,6 +1166,12 @@ release-linux:
 release-windows:
 	@./scripts/build-release.sh windows
 endif
+
+# The VS Code extension, at the release's version, on either host: what
+# release.yml attaches to a release and what is published to the
+# Marketplace.
+release-extension:
+	@sh ./scripts/build-release.sh extension
 
 # A release archive of this host's OS put in place by this checkout's
 # installer and used, upgraded and removed in a scratch home (`cryogate
