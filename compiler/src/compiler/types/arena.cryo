@@ -27,7 +27,6 @@ import std::collections::hashmap::{ HashMap };
 import std::core::hash::{ FnvHasher, Hasher };
 import std::fmt;
 import compiler::resolver::intern_table::{ InternTable };
-import compiler::resolver::qualified_name::{ QualifiedName };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::decl_name::{ DeclName };
 import compiler::resolver::symbol_id::{ SymbolID, SymbolKey };
@@ -841,19 +840,6 @@ public:
         }
     }
 
-    /// A trait's name `shown` with the arguments given it, `Conv<i64>`; the
-    /// name alone when it takes none, or when any of them is left unbound.
-    display_with_arguments(&this, shown: string, args: &[TypeRef]) -> string {
-        if (args.length() == 0) { return shown; }
-        mut written: string = "";
-        for (mut i: i64 = 0; i < args.length(); i++) {
-            const arg_t: Type* = this.lookup(args[i]);
-            if (arg_t == null) { return shown; }
-            written = written + (if (i > 0) { ", " } else { "" }) + this.format_display(arg_t);
-        }
-        return shown + "<" + written + ">";
-    }
-
     /// Whether `ty` names the `This` placeholder anywhere but as the base of
     /// an associated-type projection (`This::Item`), which a trait object's
     /// type arguments bind.
@@ -1497,20 +1483,22 @@ public:
     /// through: `t` itself when it is one, else the object it reaches
     /// through references and pointers (`&virtual &Shape`, `virtual &Shape*`,
     /// `virtual Shape**`, any number of levels), which code generation
-    /// loads through as many levels; null when `t` reaches no object.
-    object_behind_receiver(&this, t: TypeRef) -> Type* {
-        mut ty: Type* = this.lookup(t);
+    /// loads through as many levels; invalid when `t` reaches no object.
+    object_behind_receiver(&this, t: TypeRef) -> TypeRef {
+        mut at: TypeRef = t;
+        mut ty: Type* = this.lookup(at);
         while (ty != null) {
-            if (ty.kind == TypeKind::Object) { return ty; }
+            if (ty.kind == TypeKind::Object) { return at; }
             if (ty.kind == TypeKind::Reference) {
-                ty = this.lookup(ty.as_reference().referent);
+                at = ty.as_reference().referent;
             } else if (ty.kind == TypeKind::Pointer) {
-                ty = this.lookup(ty.as_pointer().pointee);
+                at = ty.as_pointer().pointee;
             } else {
-                return null;
+                return TypeRef::invalid();
             }
+            ty = this.lookup(at);
         }
-        return null;
+        return TypeRef::invalid();
     }
 
     /// True if `ty` (or a type nested inside it) is an instantiation of the
@@ -1685,7 +1673,7 @@ public:
                 const o: OptionalType* = ty.as_optional();
                 return this.resolve_display_name(o.wrapped) + "?";
             }
-            TypeKind::Object => { return this.object_spelled(ty.as_object(), false); }
+            TypeKind::Object => { return this.object_spelled(ty.as_object()); }
             TypeKind::Function => {
                 const f: FunctionType* = ty.as_function();
                 mut result: string = "(";
@@ -1789,32 +1777,14 @@ public:
         return DeclName::of(this.intern_table.intern(this.format_display(inst)));
     }
 
-    /// Same as `resolve_display_name` but strips namespace prefixes
-    /// from leaf type names: `std::collections::str::Str` becomes
-    /// `Str`, `std::core::option::Option<std::collections::str::Str>`
-    /// becomes `Option<Str>`.  For diagnostic text only: it shortens the
-    /// display's text and so cannot say whether the short name names the
-    /// same type where it is read.
-    /// Composite kinds (pointer/reference/array/optional/function/
-    /// tuple/instantiated) recurse through this method so every leaf
-    /// is shortened.
-    resolve_display_name_short(&this, ty: TypeRef) -> string {
-        const t: Type* = this.lookup(ty);
-        if (t == null) { return "?"; }
-        return this.format_display_short(t);
-    }
-
-    /// A trait object's spelling, `virtual &Conv<i64>`, its names qualified
-    /// unless `short`.
-    object_spelled(&this, obj: ObjectType*, short: boolean) -> string {
-        mut inner: string = if (short) { this.resolve_display_name_short(obj.trait_type) } else {
-            this.resolve_display_name(obj.trait_type) };
+    /// A trait object's spelling, `virtual &Conv<i64>`.
+    object_spelled(&this, obj: ObjectType*) -> string {
+        mut inner: string = this.resolve_display_name(obj.trait_type);
         if (obj.args.length() > 0) {
             inner += "<";
             for (mut i: i64 = 0; i < obj.args.length(); i++) {
                 if (i > 0) { inner += ", "; }
-                inner += if (short) { this.resolve_display_name_short(obj.args[i]) } else {
-                    this.resolve_display_name(obj.args[i]) };
+                inner += this.resolve_display_name(obj.args[i]);
             }
             inner += ">";
         }
@@ -1836,96 +1806,6 @@ public:
         }
         if (pointee_is_borrow || (inner != null && inner.kind == TypeKind::Pointer)) { return "mut (" + pointee + ")*"; }
         return "mut " + pointee + "*";
-    }
-
-    format_display_short(&this, ty: Type*) -> string {
-        if (ty == null) { return "?"; }
-
-        match (ty.kind) {
-            TypeKind::Pointer => {
-                const p: PointerType* = ty.as_pointer();
-                return this.spell_pointer(p, this.resolve_display_name_short(p.pointee));
-            }
-            TypeKind::Reference => {
-                const r: ReferenceType* = ty.as_reference();
-                const inner: string = this.resolve_display_name_short(r.referent);
-                // Cryo spells a mutable reference `mut &T`, not `&mut T`.
-                if (r.is_mutable()) { return "mut &" + inner; }
-                return "&" + inner;
-            }
-            TypeKind::Array => {
-                const a: ArrayType* = ty.as_array();
-                return a.spelled(this.resolve_display_name_short(a.element));
-            }
-            TypeKind::Optional => {
-                const o: OptionalType* = ty.as_optional();
-                return this.resolve_display_name_short(o.wrapped) + "?";
-            }
-            TypeKind::Object => { return this.object_spelled(ty.as_object(), true); }
-            TypeKind::Function => {
-                const f: FunctionType* = ty.as_function();
-                mut result: string = "(";
-                for (mut i: i64 = 0; i < f.param_types.length(); i++) {
-                    if (i > 0) { result += ", "; }
-                    result += this.resolve_display_name_short(f.param_types[i]);
-                }
-                if (f.is_variadic) {
-                    if (f.param_types.length() > 0) { result += ", "; }
-                    result += "...";
-                }
-                return result + ") -> "
-                    + this.resolve_display_name_short(f.return_type);
-            }
-            TypeKind::Tuple => {
-                const t: TupleType* = ty.as_tuple();
-                mut result: string = "(";
-                for (mut i: i64 = 0; i < t.elements.length(); i++) {
-                    if (i > 0) { result += ", "; }
-                    result += this.resolve_display_name_short(t.elements[i]);
-                }
-                return result + ")";
-            }
-            TypeKind::InstantiatedType => {
-                const array_elem: TypeRef = this.default_array_element_of(ty);
-                if (array_elem.is_valid()) { return "[" + this.resolve_display_name_short(array_elem) + "]"; }
-                const inst: InstantiatedType* = ty.as_instantiated();
-                mut result: string = this.resolve_display_name_short(inst.generic_base) + "<";
-                for (mut i: i64 = 0; i < inst.type_args.length(); i++) {
-                    if (i > 0) { result += ", "; }
-                    result += this.resolve_display_name_short(inst.type_args[i]);
-                }
-                return result + ">";
-            }
-            TypeKind::GenericParam => {
-                return this.format_generic_param(ty.as_generic_param());
-            }
-            TypeKind::AssocProjection => {
-                // `Base::Member` (e.g. `This::Item`) - see the long-form
-                // `format_display` for why this can't live on the type's
-                // `display_name`.  Base is shortened too so a qualified
-                // concrete base renders `Range<i32>::Item`, not the path.
-                const proj: AssocProjectionType* = ty.as_assoc_projection();
-                if (proj.resolved_type.is_valid()) {
-                    return this.resolve_display_name_short(proj.resolved_type);
-                }
-                return this.resolve_display_name_short(proj.base) + "::"
-                    + this.intern_table.resolve(proj.member);
-            }
-            _ => { }
-        }
-
-        const array_elem: TypeRef = this.default_array_element_of(ty);
-        if (array_elem.is_valid()) { return "[" + this.resolve_display_name_short(array_elem) + "]"; }
-
-        // Leaf user-defined types: strip qualified prefixes.
-        // `QualifiedName::shorten_paths` walks the display string and
-        // shortens *every* `::`-path, including those nested inside
-        // a `<...>` from the monomorphizer's `custom_display`
-        // (`Array<u8, std::alloc::allocator::GlobalAllocator>` ->
-        // `Array<u8, GlobalAllocator>`).  Plain QualifiedName::leaf_of
-        // would chop the whole thing at the inner `::` and produce
-        // `GlobalAllocator>`: wrong, scary, and fielded by users.
-        return QualifiedName::shorten_paths(ty.display_name());
     }
 
     debug_dump(&this) -> void {
