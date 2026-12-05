@@ -28,7 +28,8 @@ import compiler::const_table::{ ConstantTable, ConstantValue, ConstEval, FoldedI
 import compiler::module_graph::{ ModuleGraph };
 import compiler::utils::log::{ Log, LogArea, LogLevel };
 import compiler::resolver::scope::{ ScopeID };
-import compiler::resolver::res::{ DefId, Res, ResBase, ResSlot };
+import compiler::resolver::res::{ DefId, DefKind, Res, ResBase, ResSlot };
+import compiler::resolver::decl_name::{ DeclName };
 import compiler::types::compound::{
     ArrayType, FunctionType, ObjectType, OptionalType, PointerType, ReferenceType, TupleType
 };
@@ -2318,6 +2319,124 @@ type struct TypeResolver {
         return this.generic_registry.instantiate(this.arena.dynamic_array_base, &args);
     }
 
+    /// `ty` as a message writes it.  A declared type is written by its own
+    /// name when it is the only type the compilation declares under that
+    /// name, and by its path otherwise; an instance leaves out the trailing
+    /// arguments equal to the defaults its template declares, so
+    /// `String<GlobalAllocator>` is written `String`.  Primitives, type
+    /// parameters and every other kind are spelled as the arena spells them.
+    message_display(&this, ty: TypeRef) -> string {
+        const t: Type* = this.arena.lookup(ty);
+        if (t == null) { return "?"; }
+        match (t.kind) {
+            TypeKind::Pointer => {
+                const p: PointerType* = t.as_pointer();
+                return this.arena.spell_pointer(p, this.message_display(p.pointee));
+            }
+            TypeKind::Reference => {
+                const r: ReferenceType* = t.as_reference();
+                const inner: string = this.message_display(r.referent);
+                if (r.is_mutable()) { return "mut &" + inner; }
+                return "&" + inner;
+            }
+            TypeKind::Array => {
+                const a: ArrayType* = t.as_array();
+                return a.spelled(this.message_display(a.element));
+            }
+            TypeKind::Optional => { return this.message_display(t.as_optional().wrapped) + "?"; }
+            TypeKind::Object => {
+                const obj: ObjectType* = t.as_object();
+                return obj.form.spell(this.trait_message_display(obj.trait_type, &obj.args));
+            }
+            TypeKind::Function => {
+                const f: FunctionType* = t.as_function();
+                mut result: string = "(";
+                for (mut i: i64 = 0; i < f.param_types.length(); i++) {
+                    if (i > 0) { result += ", "; }
+                    result += this.message_display(f.param_types[i]);
+                }
+                if (f.is_variadic) {
+                    if (f.param_types.length() > 0) { result += ", "; }
+                    result += "...";
+                }
+                return result + ") -> " + this.message_display(f.return_type);
+            }
+            TypeKind::Tuple => {
+                const tuple_type: TupleType* = t.as_tuple();
+                mut result: string = "(";
+                for (mut i: i64 = 0; i < tuple_type.elements.length(); i++) {
+                    if (i > 0) { result += ", "; }
+                    result += this.message_display(tuple_type.elements[i]);
+                }
+                return result + ")";
+            }
+            TypeKind::AssocProjection => {
+                const projection: AssocProjectionType* = t.as_assoc_projection();
+                if (projection.resolved_type.is_valid()) { return this.message_display(projection.resolved_type); }
+                return this.message_display(projection.base) + "::"
+                    + this.intern_table.resolve(projection.member);
+            }
+            _ => { }
+        }
+        const array_element: TypeRef = this.arena.default_array_element(ty);
+        if (array_element.is_valid()) { return "[" + this.message_display(array_element) + "]"; }
+        const d: DefId = this.decl_index.def_of(ty, this.arena);
+        if (!d.is_valid() || this.decl_index.defs.kind_of(d) != DefKind::Type) {
+            return this.arena.format_display(t);
+        }
+        const leaf: DeclName = this.decl_index.defs.leaf_of(d);
+        mut result: string = if (this.decl_index.defs.types_declared_under(leaf) == 1) {
+            this.intern_table.shown(leaf)
+        } else {
+            this.intern_table.shown(this.decl_index.defs.path_of(d))
+        };
+        const base: TypeRef = this.arena.inst_generic_base(ty);
+        if (!base.is_valid()) { return result; }
+        const shown: i64 = this.arguments_shown(ty, base);
+        if (shown == 0) { return result; }
+        result += "<";
+        for (mut i: i64 = 0; i < shown; i++) {
+            if (i > 0) { result += ", "; }
+            result += this.message_display(this.arena.inst_type_arg_at(ty, i));
+        }
+        return result + ">";
+    }
+
+    /// The trait `trait_type` with the arguments `args` given it, as a
+    /// message writes it: `Conv<i64>`; the trait alone when it takes none,
+    /// or when any of them is not a type.
+    trait_message_display(&this, trait_type: TypeRef, args: &[TypeRef]) -> string {
+        const shown: string = this.message_display(trait_type);
+        if (args.length() == 0) { return shown; }
+        mut written: string = "";
+        for (mut i: i64 = 0; i < args.length(); i++) {
+            if (this.arena.lookup(args[i]) == null) { return shown; }
+            written = written + (if (i > 0) { ", " } else { "" }) + this.message_display(args[i]);
+        }
+        return shown + "<" + written + ">";
+    }
+
+    /// How many of instance `ty`'s arguments are written: all of them, less
+    /// the trailing ones equal to the default its template `base` declares
+    /// given the arguments before them.
+    arguments_shown(&this, ty: TypeRef, base: TypeRef) -> i64 {
+        const count: i64 = this.arena.inst_type_arg_count(ty);
+        const entry: const TemplateEntry* = this.generic_registry.template_of_type(base);
+        if (entry == null) { return count; }
+        mut kept: i64 = count;
+        while (kept > 0) {
+            mut prefix: [TypeRef] = [];
+            for (mut i: i64 = 0; i < kept - 1; i++) { prefix.push(this.arena.inst_type_arg_at(ty, i)); }
+            mut context: ResolutionContext = ResolutionContext::new("");
+            context.symbolic_no_demand = true;
+            const filled: [TypeRef] = this.expand_default_type_args(entry, prefix, &context);
+            if (filled.length() < kept) { break; }
+            if (!filled[kept - 1].equals(this.arena.inst_type_arg_at(ty, kept - 1))) { break; }
+            kept = kept - 1;
+        }
+        return kept;
+    }
+
 private:
     // Dispatch helpers
 
@@ -2513,9 +2632,8 @@ private:
         const tref: const TraitRef* = checker.unsatisfied_trait_ref(bounds, &subst, false, &concrete);
         if (tref == null) { return true; }
         const trait_str: string = this.intern_table.resolve(tref.path[tref.path.length() - 1]);
-        const concrete_t: Type* = this.arena.lookup(concrete);
-        const concrete_str: string = if (concrete_t != null) { this.arena.format_display(concrete_t) } else { "?" };
-        const tmpl_str: string = entry.display_name(this.intern_table);
+        const concrete_str: string = this.message_display(concrete);
+        const tmpl_str: string = this.message_display(entry.base_type);
         mut diag: Diagnostic = Diagnostic::error(
             ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
             fmt::format("the trait bound `%s: %s` is not satisfied", concrete_str, trait_str));
