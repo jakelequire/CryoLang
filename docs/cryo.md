@@ -9,7 +9,9 @@ Cryo is a statically-typed, compiled systems language. It targets native machine
 
 2. **One toolchain.** Build, run, test, fetch, init, and check are subcommands of a single `cryo` binary. The package manager, the test runner, and the dependency resolver ship with the compiler.
 
-3. **Memory safety without lifetime annotations.** A program that writes no `unsafe` cannot read freed, dangling or uninitialised memory, release a value twice, or race on data. Cryo tracks ownership statically - `Copy` and `Drop` are inferred structurally, destructors are synthesised at every scope exit, and using a value after it has moved is a hard error - and tracks borrows with a small set of rules that need no annotations: a reference is a *view*, kept only by locals, parameters, return values and other views; a returned reference borrows from every reference the call was given; and while a borrow of a place is in use the place is neither released, moved, reassigned nor written, and a writable borrow excludes every other use. There is no garbage collector. Raw pointers, `extern` calls and the other unchecked operations are allowed only inside `unsafe`, where the program, not the compiler, keeps them sound ([section 15.5](#155-memory-safety)).
+3. **Memory safety without lifetime annotations.** The design goal: a program that writes no `unsafe` cannot read freed, dangling or uninitialised memory, release a value twice, or race on data. Cryo tracks ownership statically - `Copy` and `Drop` are inferred structurally, destructors are synthesised at every scope exit, and using a value after it has moved is a hard error - and its borrows follow a small set of rules that need no annotations: a reference is a *view*, kept only by locals, parameters, return values and other views; a returned reference borrows from every reference the call was given; and while a borrow of a place is in use the place is neither released, moved, reassigned nor written, and a writable borrow excludes every other use. There is no garbage collector. Raw pointers, `extern` calls and the other unchecked operations belong inside `unsafe`, where the program, not the compiler, keeps them sound.
+
+   **1.0 enforces:** ownership, moves and destructors are checked at compile time; borrowing is designed and documented, and its enforcement arrives in 1.x. Until it does, a program 1.0 accepts can keep a reference past its owner, change a place while a reference to it is read, and use a raw pointer outside `unsafe`; [section 15.5](#155-memory-safety) lists what 1.0 checks and what it leaves to the program's author.
 
 The rest of this document is organised by feature area. Examples are runnable against the current compiler; anything aspirational is marked.
 
@@ -4383,25 +4385,25 @@ implement trait Drop for Session {
 }
 ```
 
-> **A `drop` implementation must be idempotent.** Releasing an
-> already-released value must be a no-op, not a second release. Null the handle
-> you free and guard on it:
+> **A value is released exactly once.** Whichever way a value leaves - the end
+> of its scope, an assignment over it, a move into a call, a `match` that takes
+> its payload, a partial move, a `break` or a `return` - the compiler runs its
+> `drop` once, so a `drop` need not guard against running twice:
 >
 > ```cryo
 > import std::core::intrinsics::{ free };
 >
 > implement trait Drop for Buffer {
 >     drop(mut &this) -> void {
->         if (this.data != null) { free(this.data); }
->         this.data = null;                   // REQUIRED, not defensive style
+>         free(this.data);
 >     }
 > }
 > ```
 >
-> The compiler does not check this. A `drop` that calls `free(this.data)` and
-> leaves the pointer dangling is a double-free the moment the value is released
-> along two paths, and both the field-glue rule above and the drop of a
-> partially-consumed aggregate depend on the no-op behaviour.
+> A destructor runs on every value it is given, though. In the swap above, the
+> `None` swapped into the field is a value of its own, and the field glue
+> releases it when the body returns; swap in a value whose release does
+> nothing.
 
 **Do not call `drop` by hand.** A call that names a `Drop` implementation's
 `drop`, `x.drop()`, is refused (`E0453`): the compiler releases the value

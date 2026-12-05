@@ -1,0 +1,213 @@
+///! The compiler releases each value exactly once, so a `drop` need not
+///! guard against running twice.  `Once` keeps no state of its own: its
+///! destructor records its id in `g_released`, and a second release of the
+///! same id in `g_twice`.  Every test names the ids it expects released and
+///! asserts that none was released twice, over the paths a value can leave
+///! by: scope end, assignment over it, field glue under a destructor,
+///! a partial move, a conditional move, a payload moved out by `match`, an
+///! `Option` assigned over, a `Box`, an element of a growing array, a return
+///! out of a loop moving an array's elements out one by one, a `break` out of
+///! a loop, `mem::drop`, and the swap a destructor uses to release a field
+///! early.
+
+![config(testing)]
+namespace CryoTests::Tests::Lang::DropRunsOncePerValue;
+
+import std::core::result::{ Result };
+import std::core::option::{ Option };
+import std::core::mem;
+import std::alloc::box::{ Box };
+import std::test::error::{ TestError };
+import std::test::assert::{ expect_equal };
+
+mut g_released: i64 = 0;
+mut g_twice:    i64 = 0;
+
+function reset() -> void { g_released = 0; g_twice = 0; }
+
+function released_once(expected: i64) -> Result<(), TestError> {
+    expect_equal(g_twice, 0)?;
+    return expect_equal(g_released, expected);
+}
+
+type struct Once {
+    id: i64;
+}
+
+implement trait Drop for struct Once {
+    drop(mut &this) -> void {
+        const bit: i64 = 1 << this.id;
+        if ((g_released & bit) != 0) { g_twice = g_twice | bit; }
+        g_released = g_released | bit;
+    }
+}
+
+type struct Pair { left: Once; right: Once; }
+
+type struct Guarded {
+    inner: Once;
+    spare: Once;
+}
+
+implement trait Drop for struct Guarded {
+    drop(mut &this) -> void {
+        g_released = g_released | (1 << 20);
+    }
+}
+
+type struct EarlyRelease {
+    held: Option<Once>;
+}
+
+implement trait Drop for struct EarlyRelease {
+    drop(mut &this) -> void {
+        mut closing: Option<Once> = Option::None;
+        mem::swap(&closing, &this.held);
+        mem::drop(closing);
+    }
+}
+
+type enum Slot {
+    Full(Once);
+    Empty;
+}
+
+function consume(value: Once) -> void { }
+
+function first_id(values: [Once]) -> i64 {
+    for (value in values.iterate()) {
+        if (value.id >= 0) { return value.id; }
+    }
+    return -1;
+}
+
+![test]
+function scope_end_releases_once() -> Result<(), TestError> {
+    reset();
+    { const _a: Once = Once { id: 0 }; const _b: Once = Once { id: 1 }; }
+    return released_once(0b11);
+}
+
+![test]
+function assignment_releases_the_displaced_value_once() -> Result<(), TestError> {
+    reset();
+    {
+        mut a: Once = Once { id: 0 };
+        a = Once { id: 1 };
+        a = Once { id: 2 };
+        consume(a);
+    }
+    return released_once(0b111);
+}
+
+![test]
+function field_glue_under_a_destructor_releases_each_field_once() -> Result<(), TestError> {
+    reset();
+    { const _g: Guarded = Guarded { inner: Once { id: 0 }, spare: Once { id: 1 } }; }
+    return released_once((1 << 20) | 0b11);
+}
+
+![test]
+function partial_move_releases_the_rest_once() -> Result<(), TestError> {
+    reset();
+    {
+        const pair: Pair = Pair { left: Once { id: 0 }, right: Once { id: 1 } };
+        consume(pair.left);
+    }
+    return released_once(0b11);
+}
+
+![test]
+function conditional_move_releases_once_on_either_path() -> Result<(), TestError> {
+    reset();
+    for (mut i: i64 = 0; i < 2; i++) {
+        const value: Once = Once { id: i };
+        if (i == 0) { consume(value); }
+    }
+    return released_once(0b11);
+}
+
+![test]
+function match_moving_a_payload_out_releases_it_once() -> Result<(), TestError> {
+    reset();
+    {
+        const slot: Slot = Slot::Full(Once { id: 3 });
+        match (slot) {
+            Slot::Full(inner) => { consume(inner); }
+            Slot::Empty => { }
+        }
+    }
+    return released_once(1 << 3);
+}
+
+![test]
+function option_assigned_over_releases_its_value_once() -> Result<(), TestError> {
+    reset();
+    {
+        mut maybe: Option<Once> = Option::Some(Once { id: 0 });
+        maybe = Option::None;
+        maybe = Option::Some(Once { id: 1 });
+        maybe = Option::Some(Once { id: 2 });
+    }
+    return released_once(0b111);
+}
+
+![test]
+function boxed_value_releases_once() -> Result<(), TestError> {
+    reset();
+    {
+        const boxed: Box<Once> = Box::new(Once { id: 4 });
+        const _moved: Box<Once> = boxed;
+    }
+    return released_once(1 << 4);
+}
+
+![test]
+function growing_array_releases_each_element_once() -> Result<(), TestError> {
+    reset();
+    {
+        mut values: [Once] = [];
+        for (mut i: i64 = 0; i < 12; i++) { values.push(Once { id: i }); }
+    }
+    return released_once(0b111111111111);
+}
+
+![test]
+function early_return_from_a_loop_releases_once() -> Result<(), TestError> {
+    reset();
+    mut values: [Once] = [];
+    values.push(Once { id: 5 });
+    values.push(Once { id: 6 });
+    const found: i64 = first_id(values);
+    expect_equal(found, 5)?;
+    return released_once(0b1100000);
+}
+
+![test]
+function break_out_of_a_loop_releases_once() -> Result<(), TestError> {
+    reset();
+    for (mut i: i64 = 0; i < 8; i++) {
+        const value: Once = Once { id: i };
+        if (i == 3) { break; }
+        if (value.id < 0) { consume(value); }
+    }
+    return released_once(0b1111);
+}
+
+![test]
+function mem_drop_releases_once() -> Result<(), TestError> {
+    reset();
+    {
+        const value: Once = Once { id: 7 };
+        mem::drop(value);
+        expect_equal(g_released, 1 << 7)?;
+    }
+    return released_once(1 << 7);
+}
+
+![test]
+function a_destructor_releasing_a_field_early_releases_it_once() -> Result<(), TestError> {
+    reset();
+    { const _e: EarlyRelease = EarlyRelease { held: Option::Some(Once { id: 8 }) }; }
+    return released_once(1 << 8);
+}
