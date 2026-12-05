@@ -537,6 +537,33 @@ implement struct Parser {
             return declaration;
         }
 
+        // `fn name(...)` or `func name(...)`: a function written with a word
+        // Cryo does not declare one with.  The function meant is parsed, and
+        // `function` offered in the word's place once the rest parsed.
+        if (tok.kind == TokenType::Identifier && (tok.lexeme == "fn" || tok.lexeme == "func")
+                && this.peek_at(1).kind == TokenType::Identifier
+                && (this.peek_at(2).kind == TokenType::LParen || this.peek_at(2).kind == TokenType::LAngle)) {
+            this.advance();
+            const errors_before: int = this.error_count;
+            const func_decl: mut DeclarationNode* = this.parse_function_declaration(visibility, false);
+            const rest_parsed: boolean = this.error_count == errors_before;
+            const word_span: SourceSpan = this.span_from_token(tok);
+            this.error_count += 1;
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN,
+                fmt::format("a function is declared with `function`, not `%s`", tok.lexeme));
+            diag = diag.at_with_label(word_span, "declares nothing in Cryo");
+            if (rest_parsed) {
+                diag = diag.suggest(Suggestion::machine_applicable(word_span, "function", "write `function`"));
+            } else {
+                diag = diag.help("a function is declared with `function name(parameters) -> ReturnType { ... }`");
+            }
+            this.ctx.emit_diagnostic(diag);
+            if (func_decl != null && doc != "") {
+                func_decl.set_documentation(doc_text);
+            }
+            return Parser::declared(func_decl, directives, modifier);
+        }
+
         // Type declarations: type struct/enum/trait/alias
         if (tok.kind == TokenType::KwType) {
             const next: Token = this.peek_at(1);
@@ -1865,6 +1892,11 @@ implement struct Parser {
 
         this.consume(TokenType::LBrace, "`{`");
 
+        // Variants separated by `,` are read as if each ended with `;`, and
+        // reported once for the whole body: the edits that end each variant
+        // with `;` instead.
+        mut separator_fixes: [SuggestionPart] = [];
+        mut first_comma: SourceSpan = SourceSpan::none();
         while (!this.check(TokenType::RBrace) && !this.is_at_end()) {
             const before_pos: i64 = this.pos;
             this.collect_doc_comments();
@@ -1876,13 +1908,32 @@ implement struct Parser {
                 if (doc != "") { variant.set_documentation(doc); }
                 en.variants.push(variant);
             }
+            if (this.check(TokenType::Comma)) {
+                const comma: Token = this.advance();
+                if (!first_comma.has_location()) { first_comma = this.span_from_token(comma); }
+                separator_fixes.push(SuggestionPart::new(this.span_from_token(comma), ";"));
+            } else if (separator_fixes.length() > 0 && variant != null && this.check(TokenType::RBrace)) {
+                // The last variant of a `,`-separated list has no separator.
+                separator_fixes.push(SuggestionPart::new(variant.span.end_point(), ";"));
+            } else {
+                this.consume(TokenType::Semicolon, "`;`");
+            }
 
             // Progress guard: parse_enum_variant recovers via non-advancing
-            // consume(), so a stray separator (e.g. a `,` between
-            // variants, where Cryo expects `;`) parks the cursor on the
-            // offending token and the loop would spin forever.  Skip it so
-            // the error is reported once and parsing continues.
+            // consume(), so a stray token parks the cursor on the offending
+            // token and the loop would spin forever.  Skip it so the error is
+            // reported once and parsing continues.
             if (this.pos == before_pos) { this.advance(); }
+        }
+        if (first_comma.has_location()) {
+            this.error_count += 1;
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN,
+                "enum variants are separated by `;`, not `,`");
+            diag = diag.at_with_label(first_comma, "expected `;`");
+            diag = diag.with_note("each variant of an enum ends with `;`, the last one too: `type enum Color { Red; Green; }`");
+            diag = diag.suggest(Suggestion::multipart(separator_fixes,
+                "end each variant with `;`", Applicability::MachineApplicable));
+            this.ctx.emit_diagnostic(diag);
         }
 
         this.consume(TokenType::RBrace, "`}`");
@@ -1920,7 +1971,6 @@ implement struct Parser {
             variant.discriminant = this.parse_expression();
         }
 
-        this.consume(TokenType::Semicolon, "`;`");
         const d: mut DeclarationNode* = DeclarationNode::of(DeclKind::Variant(variant), this.span_from(start));
         d.set_name_span(this.span_from_token(name_tok));
         return d;
@@ -3585,6 +3635,26 @@ implement struct Parser {
                 }
                 return null;
             }
+            const var_decl: DeclarationNode* = this.parse_variable_declaration();
+            if (var_decl != null) {
+                return Stmt::decl_stmt(var_decl, var_decl.span);
+            }
+            return null;
+        }
+
+        // `let x` or `var x`: a binding written with a word Cryo does not
+        // declare one with.  Reported, then read as `const x` so the rest of
+        // the statement is checked as the declaration it means.
+        if (tok.kind == TokenType::Identifier && this.peek_at(1).kind == TokenType::Identifier
+                && (tok.lexeme == "let" || tok.lexeme == "var")) {
+            this.error_count += 1;
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN,
+                fmt::format("a variable is declared with `const` or `mut`, not `%s`", tok.lexeme));
+            diag = diag.at_with_label(this.span_from_token(tok), "declares nothing in Cryo");
+            diag = diag.help_with_example(
+                "`const` binds a value that is never assigned again, `mut` one that is; either is followed by the name and its type",
+                "const count: i32 = 3;\nmut total: i32 = 0;");
+            this.ctx.emit_diagnostic(diag);
             const var_decl: DeclarationNode* = this.parse_variable_declaration();
             if (var_decl != null) {
                 return Stmt::decl_stmt(var_decl, var_decl.span);
