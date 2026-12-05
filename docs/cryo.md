@@ -4321,7 +4321,7 @@ Auto-drop covers `const x: T = ...` and `mut x: T = ...` declarations, and membe
 
 #### What assignment releases
 
-Assignment releases the destination **only where the compiler can establish that it holds a live value**. That means a place carved out of a local's own storage - the local itself, or a chain of field projections and constant indices over it - or a place reached through a reference: `*r = v`, `r.f = v`, **including `this.f = v` and `*this = v`** in a `&this` / `mut &this` method, and a chain of field projections and constant indices below the reference. A reference always refers to a live value, so what it overwrites is released.
+Assignment releases the destination **only where the compiler can establish that it holds a live value**. That means a place carved out of a local's own storage - the local itself, or a chain of field projections and constant indices over it - or a place reached through a reference: `*r = v`, `r.f = v`, **including `this.f = v` and `*this = v`** in a `&this` / `mut &this` method, and a chain of field projections and constant indices below the reference. A place reached through the reference a method call returns is one too: `xs[i] = v` on a collection is `*(xs.index_mutable(i)) = v`, and releases the element it replaces, as `*xs.slot(i) = v` and `xs[i].f = v` release what they replace. The call is made once, before the right-hand side runs. A reference always refers to a live value, so what it overwrites is released.
 
 Where a place is reached through several dereferences, the **nearest** one decides: `this.buffer.f = v` with `buffer` a raw pointer field is a store through the pointer, and releases nothing, though `this` is a reference.
 
@@ -4332,14 +4332,14 @@ The destinations below do *not* release what they overwrite, because nothing vis
 | `*p = v` where `p` is a raw pointer | `p` may address storage that has been reserved but never written |
 | `p[i] = v` where `p` is a pointer | the same - this is exactly how a collection fills fresh capacity |
 | `p.f = v` where `p` is a raw pointer | the same: whatever `p` addresses may not have been initialised |
-| `xs[i] = v` with a run-time `i` | no single member for the compiler to track |
+| `xs[i] = v` with a run-time `i`, `xs` a fixed-size array | no single member for the compiler to track |
 | a module-level global | globals are never auto-dropped |
 
 A local whose value the assignment's own right-hand side takes holds nothing to release: `t = takes_it(t)` releases nothing, and `t = if (c) { t } else { make() }` releases the old value exactly when `c` is false, the branch that left it in place.
 
 What is released is what the destination holds once the right-hand side has run. A right-hand side may change the destination through a reference first - `v = D { f: set(&v) }`, where `set` assigns a member of what it is given - and the assignment then releases the value `set` left there, not the one `v` held before the statement began.
 
-A store through a reference also releases nothing when the function moved a value out from behind the same binding earlier, or the store's own right-hand side does (`this.f = wrap(pointer::read(&this.f))`): the place still holds the bits of a value its new owner releases. `pointer::write(p, v)` is that store written out: it puts `v` in the storage `p` addresses and releases nothing the storage held, whatever `p` is - the take's counterpart, as in `mem::swap`'s `const temp: T = pointer::read(a); pointer::write(a, pointer::read(b)); pointer::write(b, temp);`.
+A store through a reference also releases nothing when the function moved a value out from behind the same binding earlier, or the store's own right-hand side does (`this.f = wrap(pointer::read(&this.f))`): the place still holds the bits of a value its new owner releases. A place reached through the reference a method call returns belongs to the binding the call's receiver is rooted at: after `pointer::read(&xs[i])`, no store into `xs` releases anything. `pointer::write(p, v)` is that store written out: it puts `v` in the storage `p` addresses and releases nothing the storage held, whatever `p` is - the take's counterpart, as in `mem::swap`'s `const temp: T = pointer::read(a); pointer::write(a, pointer::read(b)); pointer::write(b, temp);`.
 
 A local or by-value parameter of an `async function` is a local for these rules even when it is carried in a field of the generated future: reassigning it releases the displaced value, and it is released at its scope's exits, exactly as in a function that never suspends (see [section 18.4](#184-how-an-async-function-is-compiled)).
 

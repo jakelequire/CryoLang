@@ -1,0 +1,171 @@
+// `xs[i] = v` stores through the reference `index_mutable` returns, and a
+// reference always refers to a live value, so the element it replaces is
+// released, once, whatever the index and whatever the element's type. The
+// call is made once. A value taken out of the element first
+// (`pointer::read(&xs[i])`) is not released again by a later store into the
+// collection. Every case counts destructor runs.
+![config(testing)]
+namespace CryoTests::Tests::Lang::IndexAssignmentReleasesTheDisplacedElement;
+
+import std::alloc::box::{ Box };
+import std::collections::array::{ Array };
+import std::collections::deque::{ Deque };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::ops::{ Index, IndexMutable };
+import std::core::pointer;
+import std::core::result::{ Result };
+import std::test::assert::{ expect_equal };
+import std::test::error::{ TestError };
+
+mut RELEASED: i64 = 0;
+
+type struct Counted {
+    id: i64;
+}
+
+implement trait Drop for struct Counted {
+    drop(mut &this) -> void {
+        RELEASED = RELEASED + 1;
+    }
+}
+
+type struct Holder {
+    label: String;
+    counted: Counted;
+}
+
+/// A collection whose `[]` is written by hand, counting its calls.
+type struct Shelf {
+    items: Array<Counted>;
+    calls: i64;
+}
+
+implement trait Index<i64> for struct Shelf {
+    type Output = Counted;
+    index(&this, at: i64) -> &Counted { return &this.items[at]; }
+}
+
+implement trait IndexMutable<i64> for struct Shelf {
+    index_mutable(mut &this, at: i64) -> mut &Counted {
+        this.calls = this.calls + 1;
+        return &this.items[at];
+    }
+}
+
+function counted_array(length: i64) -> Array<Counted> {
+    mut items: Array<Counted> = Array::<Counted>::new();
+    for (mut i: i64 = 0; i < length; i++) { items.push(Counted { id: i }); }
+    return items;
+}
+
+![test]
+function a_store_at_a_runtime_index_releases_the_element_it_replaces() -> Result<(), TestError> {
+    RELEASED = 0;
+    {
+        mut items: Array<Counted> = counted_array(3);
+        for (mut i: i64 = 0; i < 3; i++) {
+            items[i] = Counted { id: 10 + i };
+        }
+        expect_equal(RELEASED, 3)?;
+        expect_equal(items[2].id, 12)?;
+    }
+    return expect_equal(RELEASED, 6);
+}
+
+![test]
+function a_store_at_a_constant_index_releases_the_element_it_replaces() -> Result<(), TestError> {
+    RELEASED = 0;
+    {
+        mut items: Array<Counted> = counted_array(2);
+        items[0] = Counted { id: 5 };
+        expect_equal(RELEASED, 1)?;
+    }
+    return expect_equal(RELEASED, 3);
+}
+
+![test]
+function a_store_into_an_element_field_releases_the_field() -> Result<(), TestError> {
+    RELEASED = 0;
+    {
+        mut holders: Array<Holder> = Array::<Holder>::new();
+        holders.push(Holder { label: String::from_str(Str::new("a")), counted: Counted { id: 1 } });
+        const at: i64 = 0;
+        holders[at].counted = Counted { id: 2 };
+        expect_equal(RELEASED, 1)?;
+        holders[at].label = String::from_str(Str::new("b"));
+        expect_equal(holders[at].label.as_str(), Str::new("b"))?;
+    }
+    return expect_equal(RELEASED, 2);
+}
+
+![test]
+function boxed_optional_and_nested_elements_are_released() -> Result<(), TestError> {
+    RELEASED = 0;
+    {
+        mut boxes: Array<Box<Counted>> = Array::<Box<Counted>>::new();
+        boxes.push(Box::new(Counted { id: 1 }));
+        mut options: Array<Option<Counted>> = Array::<Option<Counted>>::new();
+        options.push(Option::Some(Counted { id: 2 }));
+        mut nested: Array<Array<Counted>> = Array::<Array<Counted>>::new();
+        nested.push(counted_array(3));
+        mut texts: Array<String> = Array::<String>::new();
+        texts.push(String::from_str(Str::new("old")));
+        const at: i64 = 0;
+        boxes[at] = Box::new(Counted { id: 3 });
+        options[at] = Option::None;
+        nested[at] = counted_array(1);
+        texts[at] = String::from_str(Str::new("new"));
+        expect_equal(RELEASED, 5)?;
+        expect_equal(texts[at].as_str(), Str::new("new"))?;
+    }
+    return expect_equal(RELEASED, 7);
+}
+
+![test]
+function a_deque_and_a_hand_written_index_release_too() -> Result<(), TestError> {
+    RELEASED = 0;
+    mut calls: i64 = 0;
+    {
+        mut queue: Deque<Counted> = Deque::<Counted>::new();
+        queue.push_back(Counted { id: 1 });
+        queue.push_front(Counted { id: 0 });
+        const back: i64 = 1;
+        queue[back] = Counted { id: 2 };
+        expect_equal(RELEASED, 1)?;
+        mut shelf: Shelf = Shelf { items: counted_array(2), calls: 0 };
+        const slot: i64 = 1;
+        shelf[slot] = Counted { id: 9 };
+        expect_equal(RELEASED, 2)?;
+        calls = shelf.calls;
+    }
+    expect_equal(calls, 1)?;
+    return expect_equal(RELEASED, 6);
+}
+
+![test]
+function a_store_after_a_take_releases_nothing_twice() -> Result<(), TestError> {
+    RELEASED = 0;
+    {
+        mut items: Array<Counted> = counted_array(1);
+        const at: i64 = 0;
+        mut taken: Counted = Counted { id: 0 };
+        unsafe { taken = pointer::read(&items[at]); }
+        expect_equal(RELEASED, 1)?;
+        items[at] = Counted { id: 4 };
+        expect_equal(RELEASED, 1)?;
+        expect_equal(taken.id, 0)?;
+    }
+    return expect_equal(RELEASED, 3);
+}
+
+![test]
+function a_compound_store_of_a_copy_element_is_unchanged() -> Result<(), TestError> {
+    mut values: Array<i64> = Array::<i64>::new();
+    values.push(2);
+    const at: i64 = 0;
+    values[at] += 5;
+    values[at] = values[at] * 3;
+    return expect_equal(values[at], 21);
+}
