@@ -133,6 +133,21 @@ Decisions Jake made in plain text on questions the rules above leave open.
 Each is stated as the behaviour it requires; whether the compiler has it
 yet is recorded with the change that builds it, not here.
 
+### 2026-12-04
+
+742. **The collections, the smart pointers and `Option`/`Result` hand out
+     references.**  An accessor or iterator that gives access to a value
+     without moving it returns `&T` or `mut &T`: `get_reference`,
+     `first`, `last`, `front`, `back`, `peek`, `iterate_references`,
+     `key_references`, `value_references` and `entries` read-only;
+     `get_mutable`, `values_mutable` and `get_or_insert` writable;
+     `Option::as_reference` gives `Option<&T>` and `as_mutable_reference`
+     `Option<mut &T>`, and `Result`'s give `Result<&T, &E>` and
+     `Result<mut &T, mut &E>`.  An operation whose purpose is an address
+     (`as_pointer`, `as_mutable_pointer`) keeps returning a pointer.
+     Supersedes the pointer signatures of 669 and 683.  (Jake, the v1
+     freeze)
+
 ### 2026-12-02
 
 741. **A plain method may not name a parameter of its implementation.**
