@@ -502,7 +502,8 @@ Pattern            ::= "_"
                      | QualName ("(" PatElem ("," PatElem)* ")")?  (* enum *)
                      | Primitive "::" Ident               (* a primitive's
                                                              constant, `u32::MAX` *)
-                     | RangeBound ".." RangeBound         (* range, both bounds
+                     | RangeBound "..=" RangeBound        (* range, both bounds
+                                                             included and the
                                                              same kind: char or
                                                              integer literal *)
                      | MatchTuplePattern                  (* tuple *)
@@ -514,7 +515,7 @@ RangeBound         ::= CharLit | "-"? IntLit
 MatchTuplePattern  ::= "(" MatchTupleElement "," ")"
                      | "(" MatchTupleElement ("," MatchTupleElement)+ ","? ")"
 MatchTupleElement  ::= "mut"? BindingName | "_" | Literal
-                     | RangeBound ".." RangeBound
+                     | RangeBound "..=" RangeBound
                      | QualName ("(" PatElem ("," PatElem)* ")")?
                      | Primitive "::" Ident
                      | MatchTuplePattern

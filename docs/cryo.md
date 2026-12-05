@@ -83,7 +83,7 @@ A member position is never a declaration or an operator, so the keyword is unamb
 
 The exceptions are the keywords a member position reads *first*: `public`, `internal` and `private` open a visibility label, `static` and `async` are member modifiers, and `protected`, `virtual` and `override` are read there to be refused (`E0117`). A field with one of those eight names cannot be declared, and a C struct carrying one still needs a `![repr(C)]` shadow struct.
 
-A **binding** is the other way round. A statement that begins with a keyword opening a declaration is parsed as that declaration, so a local named by one could never be assigned or called through: `module = q;` is not an assignment. The 20 keywords that open a declaration - `function`, `const`, `mut`, `type`, `struct`, `class`, `enum`, `trait`, `import`, `module`, `extern`, `implement`, `public`, `internal`, `private`, `protected`, `namespace`, `intrinsic`, `static`, `async` - therefore cannot name a variable, a parameter, a pattern binding or a destructured local (`E0100`): a keyword is never an identifier. The same holds for the 23 keywords a statement or an expression begins with - `if`, `while`, `do`, `loop`, `for`, `match`, `return`, `break`, `continue`, `unsafe`, `asm`, `true`, `false`, `null`, `this`, `new`, `sizeof`, `alignof`, `typeof`, `delete`, `await`, `yield`, `move` - since every bare use of such a name reads as the keyword: `delete()` is the delete operator and `match;` the head of a match. A **free function** is named bare too, so neither group names one; a method, reached only after `.` or `::`, may take any of them (`Router.delete`). `this` stays a parameter name: it is the by-value receiver. A scalar type's name - `i8` through `i128`, `u8` through `u128`, `isize`, `usize`, `f32`, `f64`, `char`, `boolean` - names no variable, parameter, pattern binding or destructured local either (`E0100`): such a value would stand in front of the type wherever the type is written bare, so `i8::MIN` would look its path up in the value, and a type's name always means the type. Keywords that open nothing (`default`, `string`) remain legal names, and so do the alias keywords (`int`, `float`, ...), which also name modules; a destructuring shorthand over a field named by one of these keywords needs a rename: `const { type: t }: S = s;`.
+A **binding** is the other way round. A statement that begins with a keyword opening a declaration is parsed as that declaration, so a local named by one could never be assigned or called through: `module = q;` is not an assignment. The 20 keywords that open a declaration - `function`, `const`, `mut`, `type`, `struct`, `class`, `enum`, `trait`, `import`, `module`, `extern`, `implement`, `public`, `internal`, `private`, `protected`, `namespace`, `intrinsic`, `static`, `async` - therefore cannot name a variable, a parameter, a pattern binding or a destructured local (`E0100`): a keyword is never an identifier. The same holds for the 23 keywords a statement or an expression begins with - `if`, `while`, `do`, `loop`, `for`, `match`, `return`, `break`, `continue`, `unsafe`, `asm`, `true`, `false`, `null`, `this`, `new`, `sizeof`, `alignof`, `typeof`, `delete`, `await`, `yield`, `move` - since every bare use of such a name reads as the keyword: `delete()` is the delete operator and `match;` the head of a match. A **free function** is named bare too, so neither group names one; a method, reached only after `.` or `::`, may take any of them (`Router.delete`). `this` stays a parameter name: it is the by-value receiver. A scalar type's name - `i8` through `i128`, `u8` through `u128`, `isize`, `usize`, `f32`, `f64`, `char`, `boolean` - names no variable, parameter, pattern binding or destructured local either (`E0100`): such a value would stand in front of the type wherever the type is written bare, so `i8::MIN` would look its path up in the value, and a type's name always means the type. The 5 words reserved for future use - `auto`, `unsigned`, `tuple`, `optional`, `macro` - name nothing either (`E0100`): a program that named something by one would change meaning when the form it is kept for arrives. Keywords that open nothing and are kept for nothing (`default`, `string`) remain legal names, and so do the alias keywords (`int`, `float`, ...), which also name modules; a destructuring shorthand over a field named by one of these keywords needs a rename: `const { type: t }: S = s;`.
 
 ```cryo
 const module: i32 = 42;                  // E0100: expected a variable name, found `module`, which is a reserved word
@@ -100,7 +100,7 @@ router.delete(Str::new("/items"), on_delete);   // a method: named after `.`
 | `match`      | `struct`        | `implement` | `static`    | `sizeof`          | `null`         | `unsigned`              |
 | `while`      | `enum`          | `intrinsic` | `public`    | `alignof`         | `this`         | `tuple`                 |
 | `for`        | `trait`         | `where`     | `internal`  | `typeof`          | `This`         | `optional`              |
-|              |                 |             | `private`   |                   |                |                         |
+|              |                 |             | `private`   |                   |                | `macro`                 |
 | `loop`       | `type`          | `extern`    | `protected` | `in`              |                |                         |
 | `do`         | `namespace`     | `with`      | `virtual`   | `as`              |                |                         |
 | `break`      | `module`        |             | `override`  | `await`           |                |                         |
@@ -120,7 +120,7 @@ refused where it is written (`E0117`) rather than misread.
 
 `async` marks a function, method, or trait method whose body is compiled into a state machine and whose call returns a future; `await` suspends the enclosing `async` body until a future completes (see [section 18](#18-asynchronous-programming)).
 
-Reserved-for-future-use keywords are recognised by the lexer; the parser may accept them in places that have no semantic implementation. See [section 21](#21-reserved-syntax).
+Reserved-for-future-use keywords are recognised by the lexer and open no form: none names a variable, a parameter, a pattern binding, a destructured local or a free function (`E0100`), and `yield`, which the parser reads as an expression, has no meaning. See [section 21](#21-reserved-syntax).
 
 ### 1.3 Comments
 
@@ -210,6 +210,8 @@ An octal escape is one to three digits `0`-`7`, read as C reads them: the escape
 In a string, `\u{...}` is the code point's UTF-8 bytes, so `"\u{e9}"` is the two bytes `C3 A9`; in a character it is the code point itself, so `'\u{42}'` is `'B'`. A `char` is 32 bits wide, so it holds every code point up to `10FFFF`: `'\u{1F600}'` is the code point U+1F600. A surrogate, `\u{D800}` to `\u{DFFF}`, is no scalar value - no character holds one and UTF-8 has no encoding of one - so it is refused in a string and in a character (`E0006`); a code point above `FFFF` is written whole, never as a pair of surrogates. A malformed `\u` (no braces, no digit, or past `10FFFF`), a `\x` with no hex digit, and an escape this table does not name (`\q`) are kept as written in a string; in a character, an escape the table does not name is the character after the backslash.
 
 A string literal keeps every byte it spells, a NUL among them: the constant the compiler emits for `"a\0b"` is `a`, NUL, `b` and the terminating NUL. A `string` is read up to its first NUL by what measures it, so `"a\0b".length()` is 1 while the bytes after the NUL are still there to be read through a pointer.
+
+A string literal is a `string`, the C string, wherever no other type is asked of it: `const s = "hello";` declares a `string`. Where a `Str` is asked for - a `Str` binding, parameter or field - it is a `Str` ([section 16.1.1](#1611-implicit-converters)). `string` has no text methods, so `s.trim()` or `"x".contains("x")` is refused (`E0358`), and the help names `Str`, which declares the method: `Str::new(s).trim()`, or `const s: Str = "hello";`.
 
 Raw strings (`r"..."`) are reserved but not yet implemented - see [section 21](#21-reserved-syntax).
 
@@ -1959,7 +1961,7 @@ A pattern describes the shape of a value. When a value matches, any variables in
 | Wildcard            | `_`                            | Any value; discards it.                 |
 | Enum (unit)         | `Color::Red`                   | That variant, no payload.               |
 | Enum (with payload) | `Shape::Circle(r)`             | That variant; binds the payload to `r`. |
-| Range               | `'0'..'9'`                     | Any value in the range (inclusive).     |
+| Range               | `'0'..='9'`                    | Any value in the range, both bounds included. |
 | Tuple               | `(a, _, (b, c))`, `(0, x)`, `(LIMIT, x)` | A tuple of that arity whose tested elements match; binds its elements. |
 | Or                  | `pat \| pat \| pat`            | Any of the listed patterns.             |
 
@@ -2059,15 +2061,17 @@ match (s) {
 
 ### 7.3 Range Patterns
 
-Range patterns match values within an inclusive range. They are most useful for character classification. Both spellings - `a..b` and the explicit `a..=b` - are **inclusive** in pattern position (note this differs from a range *expression*, where `a..b` is half-open). Bounds must be integer or char literals of the same kind.
+A range pattern `a..=b` matches every value from `a` to `b`, both included. They are most useful for character classification. Bounds must be integer or char literals of the same kind.
+
+A pattern is never written `a..b`: the range *expression* `a..b` stops before `b`, so a pattern spelled that way would read as excluding a value it matches. It is refused (`E0113`), and the fix writes `a..=b`.
 
 ```cryo
 import std::fmt::{ println };
 
 match (ch) {
-    '0'..='9'                   => { println("digit"); }
-    'a'..'z' | 'A'..'Z' | '_'   => { println("ident-start"); }
-    _                           => { println("other"); }
+    '0'..='9'                       => { println("digit"); }
+    'a'..='z' | 'A'..='Z' | '_'     => { println("ident-start"); }
+    _                               => { println("other"); }
 }
 ```
 
@@ -5758,7 +5762,7 @@ The lexer and grammar reserve the following forms because the language plans to 
 | Raw strings `r"..."`                          | Reserved. Will treat backslashes literally (no escape processing). Today an `r` prefix lexes as a separate identifier followed by an ordinary string literal.                                                                                                                                    |
 | `yield`                                       | Parser accepts a `yield` expression; no generator semantics exist. `async` / `await` are fully implemented - see [section 18](#18-asynchronous-programming).                                                                                                                                     |
 | Spread `...` in calls / literals              | The token exists for variadic parameter declarations only.                                                                                                                                                                                                                                       |
-| Macros                                        | No macro system exists, and `macro` is **not** currently a reserved word (it lexes as an ordinary identifier). A future hygienic macro system may introduce one.                                                                                                                                 |
+| Macros                                        | No macro system exists. `macro` is a reserved word, kept for one, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)).                                                                                                              |
 | `![pure]`                                     | Reserved. Will assert the function has no observable side effects (enabling aggressive folding). Parsed as an unknown directive today (warning + no semantics).                                                                                                                                  |
 | `![const]`                                    | Reserved. Will mark a function as evaluable at compile time.                                                                                                                                                                                                                                     |
 | `![noreturn]`                                 | Reserved. Will declare a function that never returns normally.                                                                                                                                                                                                                                   |
