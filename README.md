@@ -171,7 +171,9 @@ cryo run
 `cryo build` compiles to `build/hello` (the final binary is hoisted to the
 build root; intermediates live under `build/target/<profile>/`, grouped per
 package: `std/`, `local/`, and one subtree per dependency). `cryo run` builds
-and executes.
+and executes. Both build the `debug` profile (no optimisation, debug info,
+overflow checks) unless told otherwise; `--release` builds the optimised
+`release` profile.
 
 ---
 
@@ -355,7 +357,8 @@ Run with `cryo test`. See [`docs/cryo.md` section 20](./docs/cryo.md#20-testing)
 | Command                    | Description                                                       |
 | -------------------------- | ----------------------------------------------------------------- |
 | `cryo init [dir]`          | Scaffold a new project (`cryoconfig` + `src/main.cryo`).          |
-| `cryo build`               | Build the project in the current directory.                       |
+| `cryo build`               | Build the project in the current directory (`debug` profile).     |
+| `cryo build --release`     | Build the optimised `release` profile.                            |
 | `cryo build --opt-level=N` | Override the optimization level (`0`-`3`) for this build.         |
 | `cryo build -g`            | Emit DWARF debug info (source file/line) for gdb/lldb backtraces. |
 | `cryo run`                 | Build and execute.                                                |
@@ -387,7 +390,7 @@ entry_point  = "src/main.cryo"
 
 [compiler]
 debug     = false
-optimize  = "O2"                       # O0 (debuggable) .. O3; default O2
+optimize  = "O2"                       # O0 (debuggable) .. O3; default: the profile's
 
 [link]
 system = ["sqlite3"]                   # system libs (-l); see `cryo help config`
@@ -568,7 +571,7 @@ for the full 1.0 release notes.
 
 - Self-hosted compiler with byte-identical 3-round selfhost check.
 - Trait system with `where`-bound generics, monomorphisation, and trait impls on primitives.
-- Algebraic enums with exhaustive pattern matching (literal, identifier, wildcard, enum-destructure, exclusive range, or-patterns, and guard clauses `pattern if (cond) =>`).
+- Algebraic enums with exhaustive pattern matching (literal, identifier, wildcard, enum-destructure, inclusive range `a..=b`, or-patterns, and guard clauses `pattern if (cond) =>`).
 - Lambdas and capturing closures (let-bound, inline, multi-capture, nested, closure-as-fn-arg).
 - Automatic drop synthesis at scope exit; explicit `delete` for heap pointees.
 - Allocator-generic standard library: `Array`, `String`, `HashMap`, `HashSet`, `Box`, `Arena`, `Pool`, `Rc`, `Arc`.

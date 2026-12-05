@@ -266,7 +266,7 @@ stage_lsp() {
     echo "[build-release] building ${name}"
     rm -rf "${ROOT}/tools/CryoLSP/build/release"
     ( cd "${ROOT}/tools/CryoLSP" && CRYO_STDLIB="${ROOT}/stdlib" \
-        "$compiler" build --no-incremental --build-dir=build/release "$@" )
+        "$compiler" build --release --no-incremental --build-dir=build/release "$@" )
     [ -f "${ROOT}/tools/CryoLSP/build/release/${name}" ] \
         || { echo "error: ${name} not produced at tools/CryoLSP/build/release" >&2; exit 1; }
     cp "${ROOT}/tools/CryoLSP/build/release/${name}" "${stage}/bin/${name}"
