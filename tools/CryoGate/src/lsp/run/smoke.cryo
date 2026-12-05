@@ -2,7 +2,8 @@
 ///!
 ///! Two kinds of check.  Protocol checks, written here: the lifecycle and
 ///! the version the server reports, the error replies, its logging flags,
-///! requests behind one that starts an analysis, a file
+///! requests behind one that starts an analysis, an unsaved edit analysed
+///! or left for the save by the project's size, a file
 ///! outside any project typed one character at a time, an analysis released
 ///! with its project's last open document, and a jump into the
 ///! standard library followed the way an editor follows it (twice: with the
@@ -122,6 +123,7 @@ public type struct Smoke {
             run.protocol_errors(&tally);
             run.logging(&tally);
             run.during_analysis(&tally);
+            run.while_typing(&tally);
             run.outside_project(&tally);
             run.retention(&tally);
             const jump: PathBuf = fixtures.as_path().join(Str::new("stdlib_jump"));
@@ -376,6 +378,62 @@ public type struct Smoke {
                     f"{label}: --debug and --log-file write an analysis's log to the file, not the error stream".as_str(),
                     f"published {published}, {written.length()} bytes in {log.as_path().as_str()}, {server.errors.length()} error-stream lines".as_str());
         Smoke::report_errors(&server, tally, failed_before);
+    }
+
+    /// An unsaved edit that makes an error, in a file under no cryoconfig,
+    /// twice: with a typing limit no analysis reaches, the edit is analysed
+    /// once typing pauses; with a limit every analysis passes, it waits for
+    /// the save.  The second waits for a publish twice as long as the
+    /// file's first analysis took, and a second more.
+    private while_typing(&this, tally: mut &Tally) -> void {
+        const label: Str = Str::new("while typing");
+        tally.say(String::from_str(label));
+        const failed_before: i64 = tally.failed;
+        const scratch: TemporaryDirectory = match (TemporaryDirectory::create()) {
+            Result::Ok(directory) => { directory }
+            Result::Err(error)    => { tally.check(false, f"{label}: a scratch directory".as_str(), error.describe()); return; }
+        };
+        const path: PathBuf = scratch.path().join(Str::new("typed.cryo"));
+        const body: Str = Str::new("\nfunction main() -> i32 {\n    return 0;\n}\n");
+        const broken: Str = Str::new("\nfunction main() -> i32 {\n    return not_declared;\n}\n");
+        match (File::write_text(path.as_path(), body)) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { tally.check(false, f"{label}: the file is written".as_str(), error.describe()); return; }
+        }
+        const uri: String = Locations::uri_for(path.as_path().as_str());
+        for (limit in Str::new("600000 1").split(" ")) {
+            const within: boolean = limit == Str::new("600000");
+            mut server: Server = match (this.start(tally, scratch.path().as_str(), this.stdlib.as_str(), Option::None)) {
+                Option::Some(server) => { server }
+                Option::None         => { return; }
+            };
+            const _: Value = Smoke::initialize_with(&server, scratch.path().as_str(), f"{{\"analyseWhileTypingLimit\":{limit}}}".as_str(), tally, label);
+            const opened: Instant = Instant::now();
+            Smoke::open_document(&server, uri.as_str(), body);
+            const first: Option<i64> = Smoke::wait_published(&server, uri.as_str(), Smoke::COLD_SECONDS);
+            const analysis_milliseconds: i64 = opened.elapsed().as_milliseconds() as i64;
+            const before: i64 = first.unwrap_or(-1);
+            Smoke::change(&server, uri.as_str(), 2, broken, false);
+            if (within) {
+                const edited: Option<i64> = Smoke::wait_published_after(&server, uri.as_str(), before, Smoke::COLD_SECONDS * 1000);
+                tally.check(first.is_some() && Smoke::published_any(&server, edited),
+                            f"{label}: an unsaved edit of a project within the typing limit is analysed".as_str(),
+                            f"got {Smoke::notification_shown(&server, edited).as_str()}".as_str());
+            } else {
+                const edited: Option<i64> = Smoke::wait_published_after(&server, uri.as_str(), before, 2 * analysis_milliseconds + 1000);
+                tally.check(first.is_some() && edited.is_none(),
+                            f"{label}: an unsaved edit of a project over the typing limit is not analysed".as_str(),
+                            f"got {Smoke::notification_shown(&server, edited).as_str()} within {2 * analysis_milliseconds + 1000} ms".as_str());
+                server.notify(Str::new("textDocument/didSave"), Smoke::document(uri.as_str()).as_str());
+                const saved: Option<i64> = Smoke::wait_published_after(&server, uri.as_str(), before, Smoke::COLD_SECONDS * 1000);
+                tally.check(Smoke::published_any(&server, saved),
+                            f"{label}: its save is analysed".as_str(),
+                            f"got {Smoke::notification_shown(&server, saved).as_str()}".as_str());
+            }
+            Smoke::shutdown(&server, tally, label);
+            server.stop();
+            Smoke::report_errors(&server, tally, failed_before);
+        }
     }
 
     /// Requests sent behind one that starts an analysis.  The analysis stops
@@ -1063,7 +1121,13 @@ public type struct Smoke {
     /// `initialize` and `initialized`; what the server answered: its
     /// `capabilities` and its `serverInfo`.
     private static initialize(server: mut &Server, root: Str, tally: mut &Tally, label: Str) -> Value {
-        const params: String = f"{{\"processId\":null,\"rootUri\":{Frames::quoted(Locations::uri_for(root).as_str()).as_str()},\"capabilities\":{{\"general\":{{\"positionEncodings\":[\"utf-16\"]}}}}}}";
+        return Smoke::initialize_with(server, root, Str::new("null"), tally, label);
+    }
+
+    /// `initialize` with the `initializationOptions` an editor sends, as
+    /// JSON text.
+    private static initialize_with(server: mut &Server, root: Str, options: Str, tally: mut &Tally, label: Str) -> Value {
+        const params: String = f"{{\"processId\":null,\"rootUri\":{Frames::quoted(Locations::uri_for(root).as_str()).as_str()},\"initializationOptions\":{options},\"capabilities\":{{\"general\":{{\"positionEncodings\":[\"utf-16\"]}}}}}}";
         const answer: Option<Value> = server.request(Str::new("initialize"), params.as_str(), Smoke::COLD_SECONDS);
         tally.check(Smoke::has_result(&answer), f"{label}: initialize returns a result".as_str(), Str::new(""));
         server.notify(Str::new("initialized"), Str::new("{}"));
@@ -1232,6 +1296,29 @@ public type struct Smoke {
 
     private static wait_published(server: mut &Server, uri: Str, seconds: i64) -> Option<i64> {
         return Smoke::wait_notification(server, Str::new("textDocument/publishDiagnostics"), uri, seconds);
+    }
+
+    /// The first diagnostics published about `uri` after the notification
+    /// at index `after`, waiting up to `milliseconds` for them.
+    private static wait_published_after(server: mut &Server, uri: Str, after: i64, milliseconds: i64) -> Option<i64> {
+        const started: Instant = Instant::now();
+        loop {
+            server.take_waiting();
+            for (mut index: i64 = after + 1; index < server.notifications.length(); index++) {
+                const message: Value* = server.notifications.get_reference(index).unwrap();
+                if (Reading::text(message, Str::new("method")) == Str::new("textDocument/publishDiagnostics")
+                        && Locations::same_uri(Reading::text(message, Str::new("params.uri")), uri)) { return Option::Some(index); }
+            }
+            if (server.ended() || !server.receive_before(&started, milliseconds)) { return Option::None; }
+        }
+    }
+
+    /// Whether the diagnostics published at `index` hold any.
+    private static published_any(server: &Server, index: Option<i64>) -> boolean {
+        return match (index) {
+            Option::Some(at) => { !Reading::elements(Reading::at(server.notifications.get_reference(at).unwrap(), Str::new("params")).unwrap(), Str::new("diagnostics")).is_empty() }
+            Option::None     => { false }
+        };
     }
 
     /// Whether the regions notification at `index` dims `line`.

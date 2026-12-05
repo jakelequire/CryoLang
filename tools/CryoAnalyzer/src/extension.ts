@@ -212,6 +212,9 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
     // Build client options
     const clientOptions: LanguageClientOptions = {
         documentSelector: [{ scheme: 'file', language: 'cryo' }],
+        initializationOptions: config.analyseWhileTypingLimit === null
+            ? {}
+            : { analyseWhileTypingLimit: config.analyseWhileTypingLimit },
         synchronize: {
             fileEvents: vscode.workspace.createFileSystemWatcher('**/*.cryo'),
         },

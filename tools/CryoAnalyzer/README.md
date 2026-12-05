@@ -41,11 +41,15 @@ compiler builds it. A project is the nearest `cryoconfig` above a file; a
 file under none is analysed on its own.
 
 Each project is analysed when its first file is opened and again whenever
-one of its files is saved or changes on disk. A small project is also
-analysed while you type, once you pause; a large one only when you save,
-since analysing it takes longer than a pause in typing. Until an analysis
-finishes, questions are answered from the last one, with positions carried
-over to the text you have typed since.
+one of its files is saved or changes on disk. A project whose analysis
+takes at most 3 seconds is also analysed while you type, each time you
+pause for 0.4 seconds; a slower one only when you save, since its analysis
+would describe text you have already typed past. Example programs and
+libraries of a few dozen modules analyse in one to two seconds; a project
+that links the compiler takes over ten. The server times each analysis
+that runs to the end, so a project's mode follows how long it takes on
+your machine. Until an analysis finishes, questions are answered from the
+last one, with positions carried over to the text you have typed since.
 
 ## Settings
 
@@ -55,6 +59,7 @@ over to the text you have typed since.
 | `cryo.languageServer.path` | `""` | The `cryolsp` binary to run, when it is not the one found on `PATH` or in `$CRYO_HOME/bin`. |
 | `cryo.languageServer.debug` | `false` | Log the compiler's work at debug level, to the "CryoLSP" output channel or the log file. |
 | `cryo.languageServer.logFile` | `""` | Write the server's log to this file instead of the output channel. |
+| `cryo.languageServer.analyseWhileTypingLimit` | empty (3000) | Analyse a project while you type when its analysis takes at most this many milliseconds; `0` analyses only on save. |
 
 ## Commands
 

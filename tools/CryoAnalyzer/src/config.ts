@@ -7,6 +7,8 @@ export interface CryoConfig {
     serverPath: string;
     debug: boolean;
     logFile: string;
+    /** Milliseconds; null leaves the server's own limit. */
+    analyseWhileTypingLimit: number | null;
 }
 
 export function getConfig(): CryoConfig {
@@ -16,6 +18,7 @@ export function getConfig(): CryoConfig {
         serverPath: config.get<string>('path', ''),
         debug: config.get<boolean>('debug', false),
         logFile: config.get<string>('logFile', ''),
+        analyseWhileTypingLimit: config.get<number | null>('analyseWhileTypingLimit', null),
     };
 }
 
