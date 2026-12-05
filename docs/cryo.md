@@ -2912,11 +2912,11 @@ implement trait Get<boolean> for struct Table { type Out = boolean; get(&this, k
 
 function flag<T>(t: &T) -> T::Out where T: Get<boolean> { return t.get(true); }   // `boolean` for a Table
 
-type trait Reader<Idx> { type Output; read(&this, i: Idx) -> const This::Output*; }
-type trait Writer<Idx> : Reader<Idx> { write(mut &this, i: Idx) -> This::Output*; }   // Reader<Idx>'s Output
+type trait Reader<Idx> { type Output; read(&this, i: Idx) -> &This::Output; }
+type trait Writer<Idx> : Reader<Idx> { write(mut &this, i: Idx) -> mut &This::Output; }   // Reader<Idx>'s Output
 
-implement<T> trait Reader<i64> for struct Pair<T> { type Output = T; read(&this, i: i64) -> const T* { ... } }
-implement<T> trait Writer<i64> for struct Pair<T> { write(mut &this, i: i64) -> T* { ... } }   // This::Output is T
+implement<T> trait Reader<i64> for struct Pair<T> { type Output = T; read(&this, i: i64) -> &T { ... } }
+implement<T> trait Writer<i64> for struct Pair<T> { write(mut &this, i: i64) -> mut &T { ... } }   // This::Output is T
 ```
 
 A parameter bounded by the same trait twice has two such types, so the
@@ -3123,9 +3123,9 @@ refused (E0312), and an `index_mutable` returning another element than that
 `Output` is refused too (E0312), so reading and writing `a[i]` always reach
 the same element type.  A bound may write the `Output` it needs after the
 index type, `where C: Index<u64, i32>`.
-`index(&this, i)` returns a **read-only pointer** (`const Output*`), so a read
+`index(&this, i)` returns a **reference** to the element (`&Output`), so a read
 `v = a[i]` is `*(a.index(i))`.  `index_mutable(mut &this, i)` returns a
-writable one (`Output*`), and `a[i]` is `*(a.index_mutable(i))` wherever it is
+writable one (`mut &Output`), and `a[i]` is `*(a.index_mutable(i))` wherever it is
 written: assigned (`a[i] = v`), given a compound assignment (`a[i] += v`, one
 call), made the receiver of a `mut &this` method (`a[i].push(x)`), or holding
 a member that is (`a[i].x = v`).  Writing calls a `mut &this` method on `a`,
@@ -3160,10 +3160,10 @@ concrete one is, and a type parameter is written through `[]` only under an
 type struct Grid { cells: [i32; 9]; }
 implement trait Index<u64> for struct Grid {
     type Output = i32;
-    index(&this, i: u64) -> const i32* { return &this.cells[i]; }
+    index(&this, i: u64) -> &i32 { return &this.cells[i]; }
 }
 implement trait IndexMutable<u64> for struct Grid {
-    index_mutable(mut &this, i: u64) -> i32* { return &this.cells[i]; }
+    index_mutable(mut &this, i: u64) -> mut &i32 { return &this.cells[i]; }
 }
 mut g: Grid = ...;
 const first: i32 = g[0];  // *(g.index(0))
@@ -3235,8 +3235,8 @@ const tail: Str = text[3..];            // "llo"; text[0..2] panics
 associated type `Target` is the pointee, and written through `DerefMutable`
 (supertrait `Deref`, so a type written through `*` is read through it, as
 the same `Target`; E0312 otherwise), by the same rule:
-`deref(&this)` returns `const Target*` and a read `*b` is `*(b.deref())`;
-`deref_mutable(mut &this)` returns `Target*` and a written `*b` is
+`deref(&this)` returns `&Target` and a read `*b` is `*(b.deref())`;
+`deref_mutable(mut &this)` returns `mut &Target` and a written `*b` is
 `*(b.deref_mutable())`.  Member access **coerces** through them too: when a
 receiver lacks a field or method but implements `Deref`, `b.field` /
 `b.method()` retry on the pointee (transitively), inserting the `.deref()`
@@ -3254,10 +3254,10 @@ where it has none.
 type struct Boxed<T> { value: T; }
 implement<T> trait Deref for struct Boxed<T> {
     type Target = T;
-    deref(&this) -> const T* { return &this.value; }
+    deref(&this) -> &T { return &this.value; }
 }
 implement<T> trait DerefMutable for struct Boxed<T> {
-    deref_mutable(mut &this) -> T* { return &this.value; }
+    deref_mutable(mut &this) -> mut &T { return &this.value; }
 }
 mut b: Boxed<Vec2> = Boxed::<Vec2> { value: Vec2 { x: 1, y: 2 } };
 const v: Vec2 = *b;   // *(b.deref())
