@@ -82,6 +82,7 @@ Each release also ships:
 
 - **Debian / Ubuntu:** `cryo_<version>-1_amd64.deb`. `sudo apt install ./cryo_<version>-1_amd64.deb` installs it into `/usr/lib/cryo` with `cryo` and `cryolsp` in `/usr/bin`, and pulls in `gcc` and the C library headers.
 - **Windows:** `cryo-<version>-windows-x86_64.msi`, a per-user install with a setup wizard: the license, the install location (`%USERPROFILE%\.cryo` unless you pick another), whether to install llvm-mingw if no C toolchain is found, and a last page that says whether the computer can link programs and, if not, why. It adds its `bin` to your `PATH`.
+- **VS Code:** `cryo-analyzer-<version>.vsix`, the editor extension (`code --install-extension cryo-analyzer-<version>.vsix`). It runs the `cryolsp` an install puts on your `PATH`; see [its README](./tools/CryoAnalyzer/README.md).
 
 Open a new shell, then `cryo version --verbose`: it names the binary that runs and the standard library it uses, which tells you which install is on your `PATH`.
 
@@ -171,7 +172,9 @@ cryo run
 `cryo build` compiles to `build/hello` (the final binary is hoisted to the
 build root; intermediates live under `build/target/<profile>/`, grouped per
 package: `std/`, `local/`, and one subtree per dependency). `cryo run` builds
-and executes.
+and executes. Both build the `debug` profile (no optimisation, debug info,
+overflow checks) unless told otherwise; `--release` builds the optimised
+`release` profile.
 
 ---
 
@@ -355,7 +358,8 @@ Run with `cryo test`. See [`docs/cryo.md` section 20](./docs/cryo.md#20-testing)
 | Command                    | Description                                                       |
 | -------------------------- | ----------------------------------------------------------------- |
 | `cryo init [dir]`          | Scaffold a new project (`cryoconfig` + `src/main.cryo`).          |
-| `cryo build`               | Build the project in the current directory.                       |
+| `cryo build`               | Build the project in the current directory (`debug` profile).     |
+| `cryo build --release`     | Build the optimised `release` profile.                            |
 | `cryo build --opt-level=N` | Override the optimization level (`0`-`3`) for this build.         |
 | `cryo build -g`            | Emit DWARF debug info (source file/line) for gdb/lldb backtraces. |
 | `cryo run`                 | Build and execute.                                                |
@@ -387,7 +391,7 @@ entry_point  = "src/main.cryo"
 
 [compiler]
 debug     = false
-optimize  = "O2"                       # O0 (debuggable) .. O3; default O2
+optimize  = "O2"                       # O0 (debuggable) .. O3; default: the profile's
 
 [link]
 system = ["sqlite3"]                   # system libs (-l); see `cryo help config`
@@ -497,7 +501,7 @@ make release           # dist/cryo-<ver>-linux-x86_64.tar.gz   (static cryo, --r
 make release-windows   # dist/cryo-<ver>-windows-x86_64.zip    (cryo.exe + LLVM-C.dll)
 ```
 
-Each archive gets a sibling `.sha256`. The Linux build needs `libpolly-20-dev` alongside `llvm-20-dev` (the static Polly libs `llvm-config --link-static` references); the Windows build needs the mingw-w64 cross-toolchain plus `scripts/fetch-windows-llvm.sh`. Pushing a `v<ver>` tag runs [`.github/workflows/release.yml`](./.github/workflows/release.yml), which builds both and publishes them to a GitHub Release (the tag must match `VERSION` in `compiler/src/main.cryo`).
+Each archive gets a sibling `.sha256`. The Linux build needs `libpolly-20-dev` alongside `llvm-20-dev` (the static Polly libs `llvm-config --link-static` references); the Windows build needs the mingw-w64 cross-toolchain plus `scripts/fetch-windows-llvm.sh`. Pushing a `v<ver>` tag runs [`.github/workflows/release.yml`](./.github/workflows/release.yml), which builds both and publishes them to a GitHub Release (the tag must match `VERSION` in `compiler/src/compiler/utils/build_stamp.cryo`).
 
 ---
 
@@ -568,7 +572,7 @@ for the full 1.0 release notes.
 
 - Self-hosted compiler with byte-identical 3-round selfhost check.
 - Trait system with `where`-bound generics, monomorphisation, and trait impls on primitives.
-- Algebraic enums with exhaustive pattern matching (literal, identifier, wildcard, enum-destructure, exclusive range, or-patterns, and guard clauses `pattern if (cond) =>`).
+- Algebraic enums with exhaustive pattern matching (literal, identifier, wildcard, enum-destructure, inclusive range `a..=b`, or-patterns, and guard clauses `pattern if (cond) =>`).
 - Lambdas and capturing closures (let-bound, inline, multi-capture, nested, closure-as-fn-arg).
 - Automatic drop synthesis at scope exit; explicit `delete` for heap pointees.
 - Allocator-generic standard library: `Array`, `String`, `HashMap`, `HashSet`, `Box`, `Arena`, `Pool`, `Rc`, `Arc`.

@@ -9,7 +9,9 @@ Cryo is a statically-typed, compiled systems language. It targets native machine
 
 2. **One toolchain.** Build, run, test, fetch, init, and check are subcommands of a single `cryo` binary. The package manager, the test runner, and the dependency resolver ship with the compiler.
 
-3. **Memory safety without lifetime annotations.** A program that writes no `unsafe` cannot read freed, dangling or uninitialised memory, release a value twice, or race on data. Cryo tracks ownership statically - `Copy` and `Drop` are inferred structurally, destructors are synthesised at every scope exit, and using a value after it has moved is a hard error - and tracks borrows with a small set of rules that need no annotations: a reference is a *view*, kept only by locals, parameters, return values and other views; a returned reference borrows from every reference the call was given; and while a borrow of a place is in use the place is neither released, moved, reassigned nor written, and a writable borrow excludes every other use. There is no garbage collector. Raw pointers, `extern` calls and the other unchecked operations are allowed only inside `unsafe`, where the program, not the compiler, keeps them sound ([section 15.5](#155-memory-safety)).
+3. **Memory safety without lifetime annotations.** The design goal: a program that writes no `unsafe` cannot read freed, dangling or uninitialised memory, release a value twice, or race on data. Cryo tracks ownership statically - `Copy` and `Drop` are inferred structurally, destructors are synthesised at every scope exit, and using a value after it has moved is a hard error - and its borrows follow a small set of rules that need no annotations: a reference is a *view*, kept only by locals, parameters, return values and other views; a returned reference borrows from every reference the call was given; and while a borrow of a place is in use the place is neither released, moved, reassigned nor written, and a writable borrow excludes every other use. There is no garbage collector. Raw pointers, `extern` calls and the other unchecked operations belong inside `unsafe`, where the program, not the compiler, keeps them sound.
+
+   **1.0 enforces:** ownership, moves and destructors are checked at compile time; borrowing is designed and documented, and its enforcement arrives in 1.x. Until it does, a program 1.0 accepts can keep a reference past its owner, change a place while a reference to it is read, and use a raw pointer outside `unsafe`; [section 15.5](#155-memory-safety) lists what 1.0 checks and what it leaves to the program's author.
 
 The rest of this document is organised by feature area. Examples are runnable against the current compiler; anything aspirational is marked.
 
@@ -41,6 +43,7 @@ The rest of this document is organised by feature area. Examples are runnable ag
 - [22. Grammar Summary](#22-grammar-summary)
 - [23. Project Configuration (cryoconfig)](#23-project-configuration-cryoconfig)
 - [24. Command-Line Interface](#24-command-line-interface)
+- [25. Stability](#25-stability)
 
 ---
 
@@ -83,7 +86,7 @@ A member position is never a declaration or an operator, so the keyword is unamb
 
 The exceptions are the keywords a member position reads *first*: `public`, `internal` and `private` open a visibility label, `static` and `async` are member modifiers, and `protected`, `virtual` and `override` are read there to be refused (`E0117`). A field with one of those eight names cannot be declared, and a C struct carrying one still needs a `![repr(C)]` shadow struct.
 
-A **binding** is the other way round. A statement that begins with a keyword opening a declaration is parsed as that declaration, so a local named by one could never be assigned or called through: `module = q;` is not an assignment. The 20 keywords that open a declaration - `function`, `const`, `mut`, `type`, `struct`, `class`, `enum`, `trait`, `import`, `module`, `extern`, `implement`, `public`, `internal`, `private`, `protected`, `namespace`, `intrinsic`, `static`, `async` - therefore cannot name a variable, a parameter, a pattern binding or a destructured local (`E0100`): a keyword is never an identifier. The same holds for the 23 keywords a statement or an expression begins with - `if`, `while`, `do`, `loop`, `for`, `match`, `return`, `break`, `continue`, `unsafe`, `asm`, `true`, `false`, `null`, `this`, `new`, `sizeof`, `alignof`, `typeof`, `delete`, `await`, `yield`, `move` - since every bare use of such a name reads as the keyword: `delete()` is the delete operator and `match;` the head of a match. A **free function** is named bare too, so neither group names one; a method, reached only after `.` or `::`, may take any of them (`Router.delete`). `this` stays a parameter name: it is the by-value receiver. A scalar type's name - `i8` through `i128`, `u8` through `u128`, `isize`, `usize`, `f32`, `f64`, `char`, `boolean` - names no variable, parameter, pattern binding or destructured local either (`E0100`): such a value would stand in front of the type wherever the type is written bare, so `i8::MIN` would look its path up in the value, and a type's name always means the type. Keywords that open nothing (`default`, `string`) remain legal names, and so do the alias keywords (`int`, `float`, ...), which also name modules; a destructuring shorthand over a field named by one of these keywords needs a rename: `const { type: t }: S = s;`.
+A **binding** is the other way round. A statement that begins with a keyword opening a declaration is parsed as that declaration, so a local named by one could never be assigned or called through: `module = q;` is not an assignment. The 20 keywords that open a declaration - `function`, `const`, `mut`, `type`, `struct`, `class`, `enum`, `trait`, `import`, `module`, `extern`, `implement`, `public`, `internal`, `private`, `protected`, `namespace`, `intrinsic`, `static`, `async` - therefore cannot name a variable, a parameter, a pattern binding or a destructured local (`E0100`): a keyword is never an identifier. The same holds for the 23 keywords a statement or an expression begins with - `if`, `while`, `do`, `loop`, `for`, `match`, `return`, `break`, `continue`, `unsafe`, `asm`, `true`, `false`, `null`, `this`, `new`, `sizeof`, `alignof`, `typeof`, `delete`, `await`, `yield`, `move` - since every bare use of such a name reads as the keyword: `delete()` is the delete operator and `match;` the head of a match. A **free function** is named bare too, so neither group names one; a method, reached only after `.` or `::`, may take any of them (`Router.delete`). `this` stays a parameter name: it is the by-value receiver. A scalar type's name - `i8` through `i128`, `u8` through `u128`, `isize`, `usize`, `f32`, `f64`, `char`, `boolean` - names no variable, parameter, pattern binding or destructured local either (`E0100`): such a value would stand in front of the type wherever the type is written bare, so `i8::MIN` would look its path up in the value, and a type's name always means the type. The 5 words reserved for future use - `auto`, `unsigned`, `tuple`, `optional`, `macro` - name nothing either (`E0100`): a program that named something by one would change meaning when the form it is kept for arrives. Keywords that open nothing and are kept for nothing (`default`, `string`) remain legal names, and so do the alias keywords (`int`, `float`, ...), which also name modules; a destructuring shorthand over a field named by one of these keywords needs a rename: `const { type: t }: S = s;`.
 
 ```cryo
 const module: i32 = 42;                  // E0100: expected a variable name, found `module`, which is a reserved word
@@ -100,7 +103,7 @@ router.delete(Str::new("/items"), on_delete);   // a method: named after `.`
 | `match`      | `struct`        | `implement` | `static`    | `sizeof`          | `null`         | `unsigned`              |
 | `while`      | `enum`          | `intrinsic` | `public`    | `alignof`         | `this`         | `tuple`                 |
 | `for`        | `trait`         | `where`     | `internal`  | `typeof`          | `This`         | `optional`              |
-|              |                 |             | `private`   |                   |                |                         |
+|              |                 |             | `private`   |                   |                | `macro`                 |
 | `loop`       | `type`          | `extern`    | `protected` | `in`              |                |                         |
 | `do`         | `namespace`     | `with`      | `virtual`   | `as`              |                |                         |
 | `break`      | `module`        |             | `override`  | `await`           |                |                         |
@@ -120,7 +123,7 @@ refused where it is written (`E0117`) rather than misread.
 
 `async` marks a function, method, or trait method whose body is compiled into a state machine and whose call returns a future; `await` suspends the enclosing `async` body until a future completes (see [section 18](#18-asynchronous-programming)).
 
-Reserved-for-future-use keywords are recognised by the lexer; the parser may accept them in places that have no semantic implementation. See [section 21](#21-reserved-syntax).
+Reserved-for-future-use keywords are recognised by the lexer and open no form: none names a variable, a parameter, a pattern binding, a destructured local or a free function (`E0100`), and `yield`, which the parser reads as an expression, has no meaning. See [section 21](#21-reserved-syntax).
 
 ### 1.3 Comments
 
@@ -210,6 +213,8 @@ An octal escape is one to three digits `0`-`7`, read as C reads them: the escape
 In a string, `\u{...}` is the code point's UTF-8 bytes, so `"\u{e9}"` is the two bytes `C3 A9`; in a character it is the code point itself, so `'\u{42}'` is `'B'`. A `char` is 32 bits wide, so it holds every code point up to `10FFFF`: `'\u{1F600}'` is the code point U+1F600. A surrogate, `\u{D800}` to `\u{DFFF}`, is no scalar value - no character holds one and UTF-8 has no encoding of one - so it is refused in a string and in a character (`E0006`); a code point above `FFFF` is written whole, never as a pair of surrogates. A malformed `\u` (no braces, no digit, or past `10FFFF`), a `\x` with no hex digit, and an escape this table does not name (`\q`) are kept as written in a string; in a character, an escape the table does not name is the character after the backslash.
 
 A string literal keeps every byte it spells, a NUL among them: the constant the compiler emits for `"a\0b"` is `a`, NUL, `b` and the terminating NUL. A `string` is read up to its first NUL by what measures it, so `"a\0b".length()` is 1 while the bytes after the NUL are still there to be read through a pointer.
+
+A string literal is a `string`, the C string, wherever no other type is asked of it: `const s = "hello";` declares a `string`. Where a `Str` is asked for - a `Str` binding, parameter or field - it is a `Str` ([section 16.1.1](#1611-implicit-converters)). `string` has no text methods, so `s.trim()` or `"x".contains("x")` is refused (`E0358`), and the help names `Str`, which declares the method: `Str::new(s).trim()`, or `const s: Str = "hello";`.
 
 Raw strings (`r"..."`) are reserved but not yet implemented - see [section 21](#21-reserved-syntax).
 
@@ -1869,7 +1874,7 @@ function fill(count: u64) -> u8 {
 
 **`unsafe` relaxes nothing else.** Every other check stays in force inside the block - use after a move, a value released twice, a reference outliving what it names, the borrow rules, bounds, initialisation. An operation that is refused outside `unsafe` for any reason but being unsafe is refused inside it too, so wrapping code in `unsafe` never silences a diagnostic it did not name. Making a raw pointer, copying one and comparing one are safe and need no block; so is `null` as a value.
 
-An unsafe operation outside `unsafe` is reported as a warning (`W0019`) while existing code moves its operations into blocks, and becomes an error (`E0462`) when the standard library, the compiler and the tools build with none. *Not yet enforced, and `unsafe function` and `unsafe implement` are not yet accepted; see the rollout in [section 15.5](#155-memory-safety).*
+An unsafe operation outside `unsafe` is reported as a warning (`W0019`) while existing code moves its operations into blocks, and becomes an error (`E0462`) at 2.0. *Not yet enforced, and `unsafe function` and `unsafe implement` are not yet accepted; see the rollout in [section 15.5](#155-memory-safety).*
 
 ### 6.12 Inline Assembly
 
@@ -1959,7 +1964,7 @@ A pattern describes the shape of a value. When a value matches, any variables in
 | Wildcard            | `_`                            | Any value; discards it.                 |
 | Enum (unit)         | `Color::Red`                   | That variant, no payload.               |
 | Enum (with payload) | `Shape::Circle(r)`             | That variant; binds the payload to `r`. |
-| Range               | `'0'..'9'`                     | Any value in the range (inclusive).     |
+| Range               | `'0'..='9'`                    | Any value in the range, both bounds included. |
 | Tuple               | `(a, _, (b, c))`, `(0, x)`, `(LIMIT, x)` | A tuple of that arity whose tested elements match; binds its elements. |
 | Or                  | `pat \| pat \| pat`            | Any of the listed patterns.             |
 
@@ -2059,15 +2064,17 @@ match (s) {
 
 ### 7.3 Range Patterns
 
-Range patterns match values within an inclusive range. They are most useful for character classification. Both spellings - `a..b` and the explicit `a..=b` - are **inclusive** in pattern position (note this differs from a range *expression*, where `a..b` is half-open). Bounds must be integer or char literals of the same kind.
+A range pattern `a..=b` matches every value from `a` to `b`, both included. They are most useful for character classification. Bounds must be integer or char literals of the same kind.
+
+A pattern is never written `a..b`: the range *expression* `a..b` stops before `b`, so a pattern spelled that way would read as excluding a value it matches. It is refused (`E0113`), and the fix writes `a..=b`.
 
 ```cryo
 import std::fmt::{ println };
 
 match (ch) {
-    '0'..='9'                   => { println("digit"); }
-    'a'..'z' | 'A'..'Z' | '_'   => { println("ident-start"); }
-    _                           => { println("other"); }
+    '0'..='9'                       => { println("digit"); }
+    'a'..='z' | 'A'..='Z' | '_'     => { println("ident-start"); }
+    _                               => { println("other"); }
 }
 ```
 
@@ -4381,25 +4388,25 @@ implement trait Drop for Session {
 }
 ```
 
-> **A `drop` implementation must be idempotent.** Releasing an
-> already-released value must be a no-op, not a second release. Null the handle
-> you free and guard on it:
+> **A value is released exactly once.** Whichever way a value leaves - the end
+> of its scope, an assignment over it, a move into a call, a `match` that takes
+> its payload, a partial move, a `break` or a `return` - the compiler runs its
+> `drop` once, so a `drop` need not guard against running twice:
 >
 > ```cryo
 > import std::core::intrinsics::{ free };
 >
 > implement trait Drop for Buffer {
 >     drop(mut &this) -> void {
->         if (this.data != null) { free(this.data); }
->         this.data = null;                   // REQUIRED, not defensive style
+>         free(this.data);
 >     }
 > }
 > ```
 >
-> The compiler does not check this. A `drop` that calls `free(this.data)` and
-> leaves the pointer dangling is a double-free the moment the value is released
-> along two paths, and both the field-glue rule above and the drop of a
-> partially-consumed aggregate depend on the no-op behaviour.
+> A destructor runs on every value it is given, though. In the swap above, the
+> `None` swapped into the field is a value of its own, and the field glue
+> releases it when the body returns; swap in a value whose release does
+> nothing.
 
 **Do not call `drop` by hand.** A call that names a `Drop` implementation's
 `drop`, `x.drop()`, is refused (`E0453`): the compiler releases the value
@@ -4707,14 +4714,14 @@ before borrowing those arguments for writing. Types that refer to themselves are
 built with raw pointers inside `unsafe`.
 
 **The rollout.** These rules arrive in phases, and each new refusal arrives first as a
-warning, so that existing code can move to them, and becomes an error once the
-standard library, the compiler and the tools build with none:
+warning, so that existing code can move to them, and becomes an error at 2.0
+([section 25.1](#251-the-language)):
 
 | phase | rules | today |
 |---|---|---|
 | 1 | initialisation of every local (rule 2: `E0219`); a reference carried out of its function through a local, a by-value parameter or a by-value receiver (rule 4, `E0455`); generic bodies checked once against their own type parameters; the shift check; `unsafe` no longer accepting the reads of [section 15.3](#153-move-checking) that release a value twice | initialisation enforced, for a local of every type; a reference carried out of its function enforced; `unsafe` accepting none of those reads enforced, a take written `pointer::read`; generic bodies checked once enforced; the shift check enforced (`E0464` for a constant amount) |
 | 2 | unsafe operations (rule 7): warning `W0019`, then `E0462` | not yet |
-| 3 | views (rule 3): warning `W0020`, then `E0461`; collections hand out `&T` instead of `T*` | not yet |
+| 3 | views (rule 3): warning `W0020`, then `E0461` | not yet |
 | 4 | loans and shared-or-writable (rules 5 and 6): warnings `W0021` and `W0022`, then `E0450` and `E0451` | not yet |
 | 5 | threads (rule 8) | not yet |
 | 6 | the collections' change counters (rule 9) | not yet |
@@ -5650,7 +5657,8 @@ generator.shuffle(&cards);
 
 ### 19.5 Stability
 
-What 1.0 promises about the standard library, by tier:
+What 1.0 promises about the standard library, by tier (the promises about the
+language and the tools are in [section 25](#25-stability)):
 
 - **Stable**: every module not named below. A stable declaration keeps its name, its signature and its behaviour through every 1.x release; additions are made beside it. Networking's foundations are stable: the address types (`net::address`: IP and socket addresses, `Url`), DNS resolution and the TCP and UDP sockets.
 - **Preview**: `net::http`, `net::http2`, `net::ws` and `net::tls`. They work and are tested, and they may change shape in a 1.x release: a handler is a plain function, a body is read and written whole, and every failure is an `IoError`, each of which is expected to change.
@@ -5760,7 +5768,7 @@ The lexer and grammar reserve the following forms because the language plans to 
 | Raw strings `r"..."`                          | Reserved. Will treat backslashes literally (no escape processing). Today an `r` prefix lexes as a separate identifier followed by an ordinary string literal.                                                                                                                                    |
 | `yield`                                       | Parser accepts a `yield` expression; no generator semantics exist. `async` / `await` are fully implemented - see [section 18](#18-asynchronous-programming).                                                                                                                                     |
 | Spread `...` in calls / literals              | The token exists for variadic parameter declarations only.                                                                                                                                                                                                                                       |
-| Macros                                        | No macro system exists, and `macro` is **not** currently a reserved word (it lexes as an ordinary identifier). A future hygienic macro system may introduce one.                                                                                                                                 |
+| Macros                                        | No macro system exists. `macro` is a reserved word, kept for one, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)).                                                                                                              |
 | `![pure]`                                     | Reserved. Will assert the function has no observable side effects (enabling aggressive folding). Parsed as an unknown directive today (warning + no semantics).                                                                                                                                  |
 | `![const]`                                    | Reserved. Will mark a function as evaluable at compile time.                                                                                                                                                                                                                                     |
 | `![noreturn]`                                 | Reserved. Will declare a function that never returns normally.                                                                                                                                                                                                                                   |
@@ -5873,7 +5881,7 @@ Code-generation knobs.
 ```ini
 [compiler]
 debug      = false                  # compiler logging, as --log=debug
-optimize   = "O2"                   # O0 | O1 | O2 | O3 (default O2)
+optimize   = "O2"                   # O0 | O1 | O2 | O3 (default: the profile's)
 emit_llvm  = false                  # also write LLVM IR (.ll) beside the object
 no_std     = false                  # build without linking the standard library
 no_runtime = false                  # freestanding: no crt0 / libc; the runtime's own entry
@@ -6003,20 +6011,21 @@ Under `unwind`:
   the catch is reported and unwound as any other.
 
 **Build profiles.** A build runs under a named *profile* that supplies a
-default optimization level and debug-info setting and names the per-profile
-cache subtree. Two are built in:
+default optimization level, debug-info setting and overflow checking, and
+names the per-profile cache subtree. Two are built in:
 
-| Profile             | Optimization | Debug info   |
-| ------------------- | ------------ | ------------ |
-| `release` (default) | `O2`         | off          |
-| `debug`             | `O0`         | DWARF (`-g`) |
+| Profile           | Optimization | Debug info   | Overflow checks |
+| ----------------- | ------------ | ------------ | --------------- |
+| `debug` (default) | `O0`         | DWARF (`-g`) | on              |
+| `release`         | `O2`         | off          | off             |
 
-Set the default in cryoconfig, or pick one per build with `--release` / `--dev`
-(`--dev` = the `debug` profile) / `--profile=NAME`:
+A build that names no profile is a `debug` build. Set another default in
+cryoconfig, or pick one per build with `--release` / `--dev` (`--dev` = the
+`debug` profile) / `--profile=NAME`:
 
 ```ini
 [profile]
-default = "release"                 # release | debug
+default = "release"                 # debug | release
 ```
 
 An explicit `[compiler] optimize` overrides the level of the profile the
@@ -6071,8 +6080,8 @@ compiler builds one first, with itself.  Where the stdlib lives is no part
 of the key: a program names a stdlib file `stdlib/` followed by its path
 below the stdlib's root, in a panic's location and in debug info, so an
 archive is the same bytes whichever copy of the stdlib it was built from, and
-a release ships the archives of the default profiles (release and `--dev`)
-built.  A build on the
+a release ships the archives of the two built-in profiles (`--dev` and
+`--release`) built.  A build on the
 native heap (`native_alloc`), and a `[lib]` built on its own, compile the
 stdlib modules they reach.
 
@@ -6160,7 +6169,7 @@ edge     = { git = "https://example.com/edge.git", branch = "next" }
 exact    = { git = "https://example.com/exact.git", rev = "4f1c0d2e9a7b3c5d6e8f0a1b2c3d4e5f6a7b8c9d" }
 ```
 
-A dependency is a library: its `cryoconfig` has a `[lib]` section, and the namespace its `lib.cryo` declares is the one a program imports it by. **A library's version is the `version` key of its `[lib]`** - `MAJOR.MINOR.PATCH`, optionally with a pre-release (`1.0.0-rc.1`) and build metadata after `+` - and nothing else: no git tag, branch name or lock entry says what version a library is. A cryoconfig whose `[lib] version` is not a version is refused when it is read. `cryo init --type=library` writes `version = "0.1.0"`, and a library's build names its version (`Building regex 0.1.0 [release]`).
+A dependency is a library: its `cryoconfig` has a `[lib]` section, and the namespace its `lib.cryo` declares is the one a program imports it by. **A library's version is the `version` key of its `[lib]`** - `MAJOR.MINOR.PATCH`, optionally with a pre-release (`1.0.0-rc.1`) and build metadata after `+` - and nothing else: no git tag, branch name or lock entry says what version a library is. A cryoconfig whose `[lib] version` is not a version is refused when it is read. `cryo init --type=library` writes `version = "0.1.0"`, and a library's build names its version (`Building regex 0.1.0 [debug]`).
 
 A git dependency names a commit by at most one of `tag`, `branch` or `rev` (a commit id); with none, it is the head of the repository's default branch. It may set `subdir` (the path to the dependency's `cryoconfig` inside the repo). Tags are never required, and Cryo never searches a repository's history or tags for a version. The name on the left is local to the cryoconfig that writes it: it labels the dependency in messages and names its output folder, and nothing else.
 
@@ -6247,7 +6256,7 @@ Running `cryo <file.cryo>` with no command compiles that file directly.
 
 **Source layout.** `cryo fmt`, and the language server's Format Document, decide where each line starts and nothing else inside a line, so columns lined up by hand stay lined up. A line that starts a statement, declaration, field, variant, match arm or list entry inside a `{ }` block - one whose `{` ends its line - is indented four spaces past the line that opened the block, and the block's `}` and an access label (`public:`) line up with that line. A `{` that ends a function's return type, `where` clause or `else` written on a line of its own belongs to the line that statement started on, and so does one that ends a wrapped parameter list or condition. Every other line continues the line above it and keeps its offset from the most recent line indented by that rule, which is how a wrapped argument list, a hand-aligned struct literal, or a block opened inside an expression (`= if (...) {`) keeps its shape while moving with its statement. A comment-only line indented past a line ending in a comment continues that comment, and comment-only lines directly above a `}` at its indentation stay with the `}`. The interior lines of a block comment move with its first line; the interior lines of a string literal, and the trailing spaces of a line a string continues past, are never changed. Trailing whitespace is removed, tabs that indent become spaces, blank lines at the start and end of the file are removed and a run of more than two becomes two, each line keeps its own terminator (`\n` or `\r\n`), and the file ends with one. A file that does not lex, or whose brackets do not balance, is left as it is and reported; before a result is written it is lexed again and must give the same tokens, comments compared without their whitespace.
 
-**The version string.** `cryo -v`, `cryo version` and the banner `cryo` prints with no arguments give the release number, its pre-release label numbered by the count of commits in the history of the commit the compiler was built from, and after a `+` the build: the first eight hex digits of that commit, with `-dirty` when tracked files differed from it (`cryo version 1.0.0-alpha.4073+3f9c2a1b`). Pre-releases order the way the release number reads (`1.0.0-alpha.4073` comes before `1.0.0-alpha.4074`, and both before `1.0.0`); the build part identifies a binary and does not order it. A release (no label) carries no count. The release number and the label are `VERSION` and `PRERELEASE` in `compiler/src/main.cryo`; the count is recorded by `cryo stamp`, and a binary stamped by a `cryo stamp` that does not record it prints the label unnumbered. Every release artifact is named by the version without its build part (`cryo-1.0.0-alpha.4073-linux-x86_64.tar.gz`), and is published from `main` as a pre-release while `PRERELEASE` is set.
+**The version string.** `cryo -v`, `cryo version` and the banner `cryo` prints with no arguments give the release number, its pre-release label numbered by the count of commits in the history of the commit the compiler was built from, and after a `+` the build: the first eight hex digits of that commit, with `-dirty` when tracked files differed from it (`cryo version 1.0.0-alpha.4073+3f9c2a1b`). Pre-releases order the way the release number reads (`1.0.0-alpha.4073` comes before `1.0.0-alpha.4074`, and both before `1.0.0`); the build part identifies a binary and does not order it. A release (no label) carries no count. The release number and the label are `VERSION` and `PRERELEASE` in `compiler/src/compiler/utils/build_stamp.cryo`; the count is recorded by `cryo stamp`, and a binary stamped by a `cryo stamp` that does not record it prints the label unnumbered. The language server reports the same version string as its `serverInfo.version`. Every release artifact is named by the version without its build part (`cryo-1.0.0-alpha.4073-linux-x86_64.tar.gz`), and is published from `main` as a pre-release while `PRERELEASE` is set.
 
 The build part is not compiled in. A compiler binary holds a reserved region that `cryo stamp <binary>` rewrites after linking, from the git checkout in the current directory, so stamping changes no code and nothing the compiler emits; `make cryo`, `make cryo-exe` and the release build stamp the compilers they link, with the pinned compiler. An unstamped binary, or one built outside a git checkout, prints `+unknown`. `cryo stamp` is not listed in `cryo help`; `cryo help stamp` describes it. `cryo version --verbose` prints, beneath the version line, the binary's path and size, the full commit, its date, the branch, `git describe`, whether the tree was dirty, the build profile (all from the stamp), and the LLVM version, the default target triple and the stdlib root a build would use. A compiler's build cache key reads the region as zeros, so restamping a compiler does not invalidate what it built. `cryo stamp` also records that key, the digest of the binary with its region read as zeros, and the binary's size, inside or outside a checkout; a build reads the recorded key instead of hashing the compiler while the binary still has that size, and hashes it otherwise.
 
@@ -6271,9 +6280,9 @@ Accepted by `build` / `run` / `test` / `check` as noted; run `cryo help flags` o
 | `--target=TRIPLE`     | Cross-compile for an LLVM target triple. `x86_64-pc-windows-gnu` links to a `.exe` via mingw-w64; other x86-64 triples emit object files only; another architecture is `E0647`. |
 | `--opt-level=N`       | Optimization level `0`..`3`; overrides the profile and `[compiler] optimize`.                                                           |
 | `-g`, `--debug-info`  | Emit DWARF debug info.                                                                                                                  |
-| `--release`           | Build with the `release` profile (O2, no debug info).                                                                                   |
+| `--release`           | Build with the `release` profile (O2, no debug info, no overflow checks).                                                               |
 | `--release-static`    | Static-link libLLVM + the C++ runtime into a self-contained binary for distribution, with `[link.release-static]` in place of `[link.unix]` (Linux host only; implies `--release`). |
-| `--dev`               | Build with the `debug` profile (O0 + DWARF).                                                                                            |
+| `--dev`               | Build with the `debug` profile (O0 + DWARF + overflow checks), the default when nothing selects a profile.                              |
 | `--profile=NAME`      | Build with a named profile (cache under `build/target/NAME/`).                                                                          |
 | `--no-incremental`    | Force a full build: skip the up-to-date short-circuit and the manifest/fingerprint write.                                               |
 | `--no-link`           | `cryo build` only: compile every module to its object and stop before the link, for any target. A library's archive is still made.     |
@@ -6303,3 +6312,89 @@ The compiler resolves the stdlib root from the first source that matches:
 Most installs need none of these: the binary-relative default (4) finds the stdlib shipped alongside `cryo`. Projects living outside the Cryo repo pin a specific stdlib with `[project] stdlib_root`.
 
 The root found is used as its canonical absolute path - `..` and `.` resolved, and on Windows its separators written `/` - however the source spelled it, so every stdlib file has one spelling in diagnostics, panic locations, debug information and the language server.
+
+---
+
+## 25. Stability
+
+Cryo is versioned `MAJOR.MINOR.PATCH`. This section says what version 1.0 promises
+for the whole 1.x series, and what it does not. Where a promise and the compiler
+disagree, the compiler is wrong, and a 1.x release fixes the compiler.
+
+### 25.1 The language
+
+**A program 1.0 accepts keeps compiling, with the same meaning, under every 1.x
+compiler.** Its syntax is accepted, its names resolve to the same declarations,
+its types are the same and it computes the same results. A 1.x release adds
+syntax, directives, library items and checks beside what exists; it does not take
+any of them away.
+
+The promise has these limits, each stated here so that none of them surprises:
+
+- **Bugs.** A program the specification refuses but the compiler accepted by
+  mistake may be refused by the release that fixes the mistake; where it can, the
+  refusal arrives first as a warning. A program whose behaviour the specification
+  leaves undefined (a read through a dangling pointer, a data race) has no meaning
+  to keep.
+- **Memory safety.** Phases 2 to 4 of [section 15.5](#155-memory-safety)
+  arrive in 1.x releases as warnings and become errors at 2.0. A 1.x release
+  never turns a program 1.0 accepts into a refused one for those rules.
+- **Warnings.** A 1.x release may add warnings, and may warn where it did not.
+  A warning never stops a build that does not ask for it; a build with `-Werror`
+  asks for it, and may stop.
+- **String literals.** An unannotated string literal is a `string` in 1.0
+  ([section 1.4](#14-literals)). A 1.x release may infer it as `Str` instead; a
+  literal whose type is written or asked for keeps that type.
+- **Reserved words.** The words reserved for future use (`macro`, `yield`,
+  `auto`, `unsigned`, `tuple`, `optional`; [section 1.2](#12-keywords) and
+  [section 21](#21-reserved-syntax)) and the reserved forms of section 21 may
+  gain a meaning in a 1.x release. No other word becomes a keyword before 2.0.
+
+### 25.2 The standard library
+
+The library's tiers are in [section 19.5](#195-stability): a Stable declaration
+keeps its name, its signature and its behaviour through 1.x, a Preview one may
+change shape, and an Unstable one may change in any release.
+
+**The collections hand out references.** Every accessor and iterator of `Array`,
+`Slice`, `Deque`, `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet` and `BinaryHeap`
+that gives access to an element without moving it (`first`, `last`, `front`,
+`back`, `peek`, `get_reference`, `get_mutable`, `get_or_insert`,
+`iterate_references`, `key_references`, `value_references`, `values_mutable`,
+`entries`, `range`, the `index` and `index_mutable` behind `xs[i]`, and their
+kin) returns a reference, `&T` or `mut &T`, and those signatures are Stable. The
+operations whose purpose is a raw address (`as_pointer`, `as_mutable_pointer`)
+keep returning pointers.
+
+### 25.3 The tools
+
+- **Commands and flags.** The commands of [section 24.1](#241-commands) and the
+  flags of [section 24.2](#242-build-flags) keep their names and their meaning.
+  A build that names no profile builds `debug`
+  ([section 23.2](#232-compiler)), through every 1.x release.
+- **Exit codes.** `cryo build`, `cryo check` and `cryo test` exit 0 when they
+  succeed and non-zero when they do not; `cryo run` exits with its program's
+  status, and a program exits 101 when it panics.
+- **cryoconfig.** Every key of [section 23](#23-project-configuration-cryoconfig)
+  keeps its meaning. A 1.x release may add keys and sections.
+- **`cryoconfig.lock`.** A 1.x compiler builds from a lock any earlier 1.x
+  compiler wrote. It may write a newer schema, which an older compiler then
+  refuses by name.
+- **Not promised:** the text of the compiler's messages (an error's code keeps
+  its meaning; its wording, notes, help and suggestions may change), the layout
+  `cryo fmt` writes, the build directory's layout below `target/`, the cache and
+  archive formats, `cryo interpret` and anything else a section marks as
+  experimental.
+
+### 25.4 What 1.0 does not promise
+
+- **No stable ABI.** The layout of a type, the way a function is called and the
+  names a function's symbol is given may change in any release, patch releases
+  included. Objects and archives built by different compiler versions are not
+  linked together; a build rebuilds everything a different compiler built. Only
+  `extern "C"` functions ([section 17](#17-foreign-function-interface)) and
+  `![repr(C)]` types ([section 16.3.2](#1632-reprc)) keep the C platform's ABI.
+- **Generated code.** Optimisation, compile times, the size of a program and
+  the order of its symbols may change in any release.
+- **Undocumented behaviour.** What this specification does not say is not
+  promised, even where every 1.0 compiler happens to agree.

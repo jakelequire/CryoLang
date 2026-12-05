@@ -1,0 +1,72 @@
+# Cryo Analyzer
+
+Language support for [Cryo](https://github.com/jakelequire/CryoLang) in
+Visual Studio Code: syntax highlighting, and the Cryo language server
+(`cryolsp`) for diagnostics, navigation and editing.
+
+## Requirements
+
+The extension runs the language server that ships with Cryo. Install Cryo
+first:
+
+- Linux: `curl -fsSL https://cryolang.org/install.sh | bash`
+- Windows (PowerShell): `irm https://cryolang.org/install.ps1 | iex`
+
+or download an archive from the
+[releases](https://github.com/jakelequire/CryoLang/releases). The installers
+put `cryo` and `cryolsp` on your `PATH`, which is where the extension finds
+the server. Use a server from the same release as the extension: the
+extension warns when the two differ.
+
+## Features
+
+- **Diagnostics** as you type, with the compiler's full report one click
+  away (the "Show full diagnostic" lens and quick fix).
+- **Hover** with types and documentation. On a type, `Shift+Alt+M` lists
+  its method signatures too.
+- **Go to definition**, **find references**, **highlight** of a name's uses,
+  including into and inside the standard library.
+- **Rename** of locals, functions, types, fields and methods.
+- **Completion** of names, members and import paths, and **signature help**.
+- **Inlay hints** for inferred types, **semantic highlighting**, and
+  **document and workspace symbols**.
+- **Format Document**: the layout `cryo fmt` gives a file.
+- Code under a `![target(...)]` for another OS is dimmed.
+- Cryo code blocks are highlighted in the Markdown preview.
+
+## How analysis runs
+
+The server analyses a whole project, standard library included, the way the
+compiler builds it. A project is the nearest `cryoconfig` above a file; a
+file under none is analysed on its own.
+
+Each project is analysed when its first file is opened and again whenever
+one of its files is saved or changes on disk. A project whose analysis
+takes at most 3 seconds is also analysed while you type, each time you
+pause for 0.4 seconds; a slower one only when you save, since its analysis
+would describe text you have already typed past. Most example programs and
+libraries of a few dozen modules analyse in about two seconds; a project
+that links the compiler takes six seconds or more. The server times each analysis
+that runs to the end, so a project's mode follows how long it takes on
+your machine. Until an analysis finishes, questions are answered from the
+last one, with positions carried over to the text you have typed since.
+
+## Settings
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `cryo.languageServer.enabled` | `true` | Run the language server. |
+| `cryo.languageServer.path` | `""` | The `cryolsp` binary to run, when it is not the one found on `PATH` or in `$CRYO_HOME/bin`. |
+| `cryo.languageServer.debug` | `false` | Log the compiler's work at debug level, to the "CryoLSP" output channel or the log file. |
+| `cryo.languageServer.logFile` | `""` | Write the server's log to this file instead of the output channel. |
+| `cryo.languageServer.analyseWhileTypingLimit` | empty (3000) | Analyse a project while you type when its analysis takes at most this many milliseconds; `0` analyses only on save. |
+
+## Commands
+
+- **Cryo: Restart Language Server**, **Cryo: Shutdown Language Server**
+- **Cryo: Show Output**: the server's log.
+- **Cryo: Toggle Method Signatures in Hover** (`Shift+Alt+M`)
+
+## Licence
+
+Apache License 2.0, the same as Cryo. See `LICENSE`.

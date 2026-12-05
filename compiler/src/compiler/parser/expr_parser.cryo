@@ -2443,14 +2443,15 @@ implement struct Parser {
             && this.peek_at(1).kind == TokenType::ColonColon;
     }
 
-    /// If the next token is `..` or `..=`, extend a just-parsed literal
-    /// pattern into an inclusive range pattern (matching `lo <= x <= hi`).
-    /// Both spellings are accepted and both are inclusive in pattern
-    /// position (`..=` is the explicit inclusive form; `..` is inclusive
-    /// here too, unlike a range *expression* where `..` is exclusive).  The
-    /// low bound is the literal `pat` already is; this consumes the operator
-    /// and the high-bound literal and makes `pat` a `Range` over both.
-    /// Returns `pat` unchanged when there is no range operator.
+    /// If the next token is `..=`, extend a just-parsed literal pattern into
+    /// an inclusive range pattern (matching `lo <= x <= hi`).  The low bound
+    /// is the literal `pat` already is; this consumes the operator and the
+    /// high-bound literal and makes `pat` a `Range` over both.  Returns `pat`
+    /// unchanged when there is no range operator.
+    ///
+    /// A pattern written with `..` is refused (`refuse_exclusive_range_pattern`)
+    /// and parsed as the inclusive range its fix writes, so nothing after it
+    /// cascades.
     ///
     /// Only integer and char literals form a range, and both ends must be
     /// the same kind: the two bounds share a single `literal_kind`, so a
@@ -2471,6 +2472,7 @@ implement struct Parser {
             return pat;
         }
 
+        if (this.check(TokenType::DotDot)) { this.refuse_exclusive_range_pattern(); }
         this.advance(); // consume '..' or '..='
 
         // High bound: an optional leading '-' then a numeric / char literal.
@@ -2511,6 +2513,22 @@ implement struct Parser {
             RangePattern::new(lit.value, lit.suffix, this.ctx.intern(hi_text), hi_tok.numeric_suffix,
                               lit.literal_kind));
         return pat;
+    }
+
+    /// `a..b` in a pattern, at the `..`: a range expression `a..b` stops
+    /// before `b`, so a pattern spelled the same way would read as excluding
+    /// it while matching it.  A range pattern includes its upper bound and
+    /// says so, `a..=b`; the fix writes that, which matches exactly what the
+    /// `..` spelling matched.
+    refuse_exclusive_range_pattern(mut &this) -> void {
+        const operator_span: SourceSpan = this.span_from_token(this.current());
+        this.error_count += 1;
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN,
+            "a range pattern is written `a..=b`");
+        diag = diag.at_with_label(operator_span, "write `..=`");
+        diag = diag.with_note("a range pattern includes its upper bound; the range expression `a..b` stops before `b`");
+        diag = diag.suggest(Suggestion::machine_applicable(operator_span, "..=", "write the range as `..=`"));
+        this.ctx.emit_diagnostic(diag);
     }
 
     /// Parse an enum pattern: EnumName::Variant or EnumName::Variant(bindings)
@@ -2639,13 +2657,13 @@ implement struct Parser {
     /// a binding or a constant by the rule a variant's payload name follows.
     parse_tuple_pattern_internal(mut &this) -> mut Pattern* {
         const start: Token = this.consume(TokenType::LParen, "`(`");
-        mut tuple: mut TuplePattern* = TuplePattern::new();
+        mut tuple_pattern: mut TuplePattern* = TuplePattern::new();
         mut trailing_comma: boolean = false;
         mut refused: boolean = false;
         while (!this.check(TokenType::RParen) && !this.is_at_end()) {
             if (this.check(TokenType::LParen) || this.at_literal_pattern() || this.at_path_pattern()) {
                 const sub: mut Pattern* = this.parse_pattern_internal();
-                tuple.add_element(PatternElement::Sub(new PatternSub { pattern: sub, span: sub.span }));
+                tuple_pattern.add_element(PatternElement::Sub(new PatternSub { pattern: sub, span: sub.span }));
             } else {
                 const element_mut: boolean = this.match_tok(TokenType::KwMut);
                 const name_tok: Token = this.current();
@@ -2657,11 +2675,11 @@ implement struct Parser {
                 const name_span: SourceSpan = this.span_from_token(name_tok);
                 if (name_tok.kind == TokenType::Identifier && name_tok.lexeme == "_") {
                     this.advance();
-                    tuple.add_element(PatternElement::Wildcard(new PatternWildcard { span: name_span }));
+                    tuple_pattern.add_element(PatternElement::Wildcard(new PatternWildcard { span: name_span }));
                 } else {
                     this.refuse_value_name(name_tok, "a binding name");
                     this.advance();
-                    tuple.add_element(PatternElement::Binding(new PatternBinding {
+                    tuple_pattern.add_element(PatternElement::Binding(new PatternBinding {
                         name: this.intern_lexeme(name_tok), span: name_span, sym_id: SymbolID::invalid(),
                         resolved_type: TypeRef::invalid(), written_mut: element_mut, aliases_caller: false,
                         generated: false
@@ -2673,8 +2691,8 @@ implement struct Parser {
         }
         this.consume(TokenType::RParen, "`)`");
         const span: SourceSpan = this.span_from(start);
-        if (!refused) { this.check_tuple_pattern_arity(tuple.elements.length(), trailing_comma, span); }
-        return Pattern::of(PatternKind::Tuple(tuple), span);
+        if (!refused) { this.check_tuple_pattern_arity(tuple_pattern.elements.length(), trailing_comma, span); }
+        return Pattern::of(PatternKind::Tuple(tuple_pattern), span);
     }
 
 
