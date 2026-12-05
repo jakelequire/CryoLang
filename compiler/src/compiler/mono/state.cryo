@@ -21,9 +21,12 @@ import compiler::ast;
 import compiler::types::{
     generic, user_defined, compound, type_base, arena, type_ref, resolver, generic_registry, TypeKind
 };
-import compiler::diag::source_span::{ SourceSpan };
 import compiler::resolver::{ intern_table, symbol_str, res };
 import compiler::decl_index::{ OverloadId };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::sink::{ DiagnosticSink };
+import compiler::diag::source_span::{ SourceSpan };
 import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
 import compiler::ast::declaration::{ DeclarationNode, ImplBlock };
@@ -47,6 +50,11 @@ import std::core::cmp::{ Eq };
 import std::core::hash::{ FnvHasher };
 import std::alloc::allocator::{ GlobalAllocator };
 
+/// The most copies one chain of instantiations may hold: a copy asked for
+/// by a copy's body or type is one deeper than it (`MonomorphRequest.depth`).
+/// A chain without repeats grows its type arguments at every step, so it has
+/// no end; this is where it is refused (E0323).
+const INSTANTIATION_DEPTH_LIMIT: i64 = 128;
 
 /// The key of an owner's instances of a method definition: the owner type
 /// and the definition.  Made only by `MonoState::instance_key`.
@@ -75,7 +83,12 @@ type struct MonomorphRequest {
     generic_type: TypeRef;          // The InstantiatedType
     type_args:    [TypeRef];        // Concrete type arguments
     base_type:    TypeRef;          // The generic base type
-    span:         SourceSpan;
+    /// How many copies the chain that asked for it holds, itself included:
+    /// 1 when no copy's body or type asked for it, one more than the copy's
+    /// when one did.
+    depth:        i64;
+    /// The template whose copy asked for it; invalid at depth 1.
+    asked_by:     TypeRef;
 }
 
 /// A deep copy.  `type_args` is a heap array of Copy `TypeRef` handles, so the
@@ -93,7 +106,8 @@ implement trait Clone for struct MonomorphRequest {
             generic_type: this.generic_type,
             type_args:    args_copy,
             base_type:    this.base_type,
-            span:         this.span,
+            depth:        this.depth,
+            asked_by:     this.asked_by,
         };
     }
 }
@@ -237,6 +251,15 @@ type struct MonoState {
     // added no entry to `spec_entries`.
     method_instance_count: i64;
 
+    // The depth of the copy whose body or type is being walked for the
+    // instances it asks for (`MonomorphRequest.depth`); 0 outside a copy.
+    walking_depth: i64;
+    // The template of that copy; invalid outside a copy.
+    walking_template: TypeRef;
+
+    // Whether a request past `INSTANTIATION_DEPTH_LIMIT` has been reported.
+    depth_limit_reported: boolean;
+
     // The conversions to trait objects a generic body's type check left to
     // each copy, settled as the copies were walked: the table each one
     // names, for the compilation context to register with the ones sema
@@ -259,6 +282,9 @@ type struct MonoState {
             instance_keys:    HashMap::<InstanceKey, [i64], GlobalAllocator, FnvHasher>::new(),
             materialized_insts: HashMap::<TypeKey, boolean, GlobalAllocator, FnvHasher>::new(),
             method_instance_count: 0,
+            walking_depth:    0,
+            walking_template: TypeRef::invalid(),
+            depth_limit_reported: false,
             settled_objects:  [],
         };
     }
@@ -447,9 +473,25 @@ type struct MonoState {
             generic_type: ty,
             type_args:    args,
             base_type:    inst.generic_base,
-            span:         SourceSpan::none(),
+            depth:        this.walking_depth + 1,
+            asked_by:     this.walking_template,
         };
         this.pending.push(request);
+    }
+
+    /// Refuse a copy one past `INSTANTIATION_DEPTH_LIMIT`: `asked` is the
+    /// generic it would copy, asked for by a copy of `asking`, declared at
+    /// `at`.  The first refusal is reported; the later ones are its
+    /// consequences.
+    refuse_past_depth_limit(mut &this, sink: mut DiagnosticSink*, asking: string, asked: string, at: SourceSpan) -> void {
+        if (this.depth_limit_reported) { return; }
+        this.depth_limit_reported = true;
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0323_INSTANTIATION_TOO_DEEP,
+            f"`{asking}` asks for copies without end: instantiating `{asked}` from it reached the instantiation depth limit of {INSTANTIATION_DEPTH_LIMIT}");
+        if (at.has_location()) { d = d.at(at); }
+        d = d.with_note(f"each copy of a generic asks for the next with type arguments built from its own, so the chain of copies reached {INSTANTIATION_DEPTH_LIMIT} without repeating one");
+        d = d.help("a generic function that calls itself, or a generic type that holds itself, at type arguments that grow at each level (`nest(Wrap { inner: value })` inside `nest<T>`) has no last copy; make the recursive use name the type arguments it was itself given");
+        sink.emit(d);
     }
 
     /// Walk a type recursively, enqueuing any unmonomorphized InstantiatedTypes.
