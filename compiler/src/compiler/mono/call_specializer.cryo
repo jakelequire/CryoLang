@@ -55,10 +55,11 @@ import compiler::ast::statement::{ Stmt, StmtKind };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::sink::{ DiagnosticSink };
 import compiler::mono::ast_resolver::{ MonoAstResolver };
-import compiler::mono::state::{ MonoState, SettledObjectConversion, SpecializationEntry };
+import compiler::mono::state::{ INSTANTIATION_DEPTH_LIMIT, MonoState, SettledObjectConversion, SpecializationEntry };
 import compiler::mono::trait_specializer::{ MonoTraitSpecializer };
 import compiler::sema::call_resolver::{ CallResolver };
 import compiler::sema::sema::{ SemaVisitor };
+import compiler::resolver::decl_name::{ DeclName };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::res::{ FamilyOwner, Res, ResBase, ResSlot };
 import compiler::decl_index::{ OverloadId };
@@ -1137,6 +1138,15 @@ type struct MonoCallSpecializer {
         const def_slot: DefKey = this.decl_index.defs.table_key(def_of);
         const made: OverloadId = this.state.method_instance(recv_type, def_slot, &bindings);
         if (made.is_valid()) { return made; }
+        // A new instance walked from a copy is one deeper than it, as a
+        // queued copy is (`MonomorphRequest.depth`).
+        if (this.state.walking_depth + 1 > INSTANTIATION_DEPTH_LIMIT) {
+            const owner: DeclName = this.arena.get_qualified_name(recv_type);
+            const owner_text: string = if (owner.is_valid()) { f"{this.intern_table.shown(owner)}::".into_raw() } else { "" };
+            const method_name: string = f"{owner_text}{this.intern_table.resolve(orig_func.name)}".into_raw();
+            this.state.refuse_past_depth_limit(this.diagnostics, method_name, method_name, orig_method_decl.span);
+            return OverloadId::invalid();
+        }
 
         mut copy_subst: mut TypeSubstitution* = null;
         const spec_method_decl: DeclarationNode* = this.specialize_method(
@@ -1265,7 +1275,9 @@ type struct MonoCallSpecializer {
         // `implement<A, B> .. for Pair<A, B>`), which are not the owner's.
         if (spec_method.func != null && DeclarationNode::fn_of(spec_method.func).body != null) {
             mut rw_ctx: ResolutionContext = ResolutionContext::new("");
+            this.state.walking_depth += 1;
             this.walk_body(spec_method.func, &rw_ctx, copy_subst);
+            this.state.walking_depth -= 1;
         }
         return DeclarationNode::fn_of(spec_method.func).overload_entry;
     }
