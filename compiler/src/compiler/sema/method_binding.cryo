@@ -85,9 +85,14 @@ type struct BoundDirection {
     /// when it writes none, or when the trait is noted more than once and
     /// the arguments no longer say which of its implementations is meant.
     args:      [TypeRef];
+    /// The type a projection bound in a copy of a trait default answered
+    /// on: what the projection denotes, which may be a reference or a
+    /// pointer (`&T` for `This::Item`) where every other bound answers on
+    /// the receiver behind all its references.  Invalid for those.
+    subject:   TypeRef;
 
     static none() -> BoundDirection {
-        return BoundDirection { trait_def: DefId::invalid(), tied: false, args: [] };
+        return BoundDirection { trait_def: DefId::invalid(), tied: false, args: [], subject: TypeRef::invalid() };
     }
 
     note(mut &this, d: DefId) -> void {
@@ -330,8 +335,13 @@ type struct MethodBinding {
             return this.lookup_method_through_projection_bounds(
                 t.as_assoc_projection(), walk, method_name, dir);
         }
+        // In an implement block's copy of a trait default, a parameter of the
+        // block is what a projection the default bounds denotes; that bound
+        // is asked of the receiver as written, before its peeling.
         if (t.kind == TypeKind::GenericParam) {
-            return this.lookup_method_through_bounds(walk, method_name, dir);
+            const bound_ret: TypeRef = this.lookup_method_through_bounds(walk, method_name, dir);
+            const copy_ret: TypeRef = this.default_copy_bound_return(recv_type, method_name, dir);
+            return if (bound_ret.is_valid()) { bound_ret } else { copy_ret };
         }
         // A generic owner instantiated at a still-abstract argument (`H<S>` built
         // inside a generic function) is "unresolved" only in its ARGUMENTS: the
@@ -345,7 +355,9 @@ type struct MethodBinding {
         // Wrapper<T>: Describe`) answers first, as a parameter's bound does.
         if (t.kind == TypeKind::InstantiatedType) {
             const bound_ret: TypeRef = this.lookup_method_through_bounds(walk, method_name, dir);
+            const copy_ret: TypeRef = this.default_copy_bound_return(recv_type, method_name, dir);
             if (bound_ret.is_valid()) { return bound_ret; }
+            if (copy_ret.is_valid()) { return copy_ret; }
             return this.resolve_method_return_via_template(walk, method_name, chosen_decl);
         }
         return TypeRef::invalid();
@@ -389,10 +401,6 @@ type struct MethodBinding {
                 TypeRef::invalid(), !out.is_valid(), dir);
             if (!out.is_valid()) { out = r; }
         }
-        // In an implement block's copy of a trait default, a parameter of the
-        // block is what a projection the default bounds denotes.
-        const r: TypeRef = this.default_copy_bound_return(recv, method_name, dir);
-        if (!out.is_valid()) { out = r; }
         return out;
     }
 
@@ -818,19 +826,22 @@ type struct MethodBinding {
         const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
         if (func == null || !func.is_synth_default || func.trait_bounds.length() == 0) { return TypeRef::invalid(); }
         if (!this.state.this_type.is_valid()) { return TypeRef::invalid(); }
-        const recv: TypeRef = this.peel_all_indirection(recv_type);
         mut out: TypeRef = TypeRef::invalid();
         mut ctx: ResolutionContext = ResolutionContext::new("");
         ctx.set_this_type(this.state.this_type);
         for (mut bi: i64 = 0; bi < func.trait_bounds.length(); bi++) {
             const b: TraitBound* = &func.trait_bounds[bi];
             if (!b.has_projection_subject()) { continue; }
-            // The default's receiver is the projection itself, which carries
-            // no indirection to peel; in the copy the projection is a type
-            // that may (`T*`), and the receiver's peeling went through it.
-            const subject: TypeRef = this.peel_all_indirection(this.reduce_assoc_projections(
-                this.ctx.type_resolver.resolve(b.subject, &ctx)));
-            if (!subject.is_valid() || !subject.equals(recv)) { continue; }
+            // In the copy the projection is the type it denotes, which may be
+            // a pointer or a reference itself (`T*`, `&T`).  The receiver
+            // steps through its indirection as a call's receiver does, and
+            // the bound answers at the step that is that type: a bound on
+            // `&T` gives `T` nothing.
+            const subject: TypeRef = this.reduce_assoc_projections(this.ctx.type_resolver.resolve(b.subject, &ctx));
+            if (!subject.is_valid()) { continue; }
+            mut step: TypeRef = recv_type;
+            while (step.is_valid() && !step.equals(subject)) { step = this.types.peel_indirection(step); }
+            if (!step.is_valid()) { continue; }
             for (mut ti: i64 = 0; ti < b.trait_refs.length(); ti++) {
                 const tr: const TraitRef* = &b.trait_refs[ti];
                 if (tr.path.length() == 0 || tr.refused) { continue; }
@@ -839,7 +850,8 @@ type struct MethodBinding {
                 if (!answered.is_valid()) { continue; }
                 dir.note(answered);
                 if (out.is_valid()) { continue; }
-                out = this.subst_this_in_trait_return(this.subst_bound_declaring_args(ret, tr, answered, recv), recv_type);
+                out = this.subst_this_in_trait_return(this.subst_bound_declaring_args(ret, tr, answered, subject), recv_type);
+                dir.subject = subject;
             }
         }
         return out;
