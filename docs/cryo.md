@@ -5632,7 +5632,7 @@ const key: u64 = random::value::<u64>();        // any integer width, boolean, f
 
 mut cards: [i32; 5] = [1, 2, 3, 4, 5];
 random::shuffle(&cards);                         // in place, every order equally likely
-const drawn: i32 = match (random::choose(&cards)) {   // Option<T*>: None for an empty slice
+const drawn: i32 = match (random::choose(&cards)) {   // Option<&T>: None for an empty slice
     Option::Some(card) => { *card }
     Option::None => { 0 }
 };
