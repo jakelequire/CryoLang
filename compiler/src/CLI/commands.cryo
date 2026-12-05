@@ -2,7 +2,7 @@ namespace cli::commands;
 
 import std::fmt;
 import std::env;
-import std::fs::file::{ File };
+import std::fs::file::{ File, OpenOptions };
 import std::fs::directory::{ Directory, DirectoryEntries };
 import std::io::error::{ IoError };
 import compiler::deps::cache::{ Cache };
@@ -26,10 +26,11 @@ import std::fs::file;
 import std::fs::path;
 import std::fs::metadata;
 import std::core::mem;
-import std::process::command::{ Command };
+import std::process::command::{ Command, Stdio };
 import std::process::child::{ Child };
 import std::process;
 import std::thread;
+import std::time::clock::{ Instant };
 import std::time::duration::{ Duration };
 import std::sync::atomic::{ Atomic, MemoryOrder };
 import std::encoding::json;
@@ -211,12 +212,8 @@ type struct ProjSpec {
     /// test.json `time_limit`: the seconds each command the project runs (a
     /// step, the fixture's own command) may take before it is stopped with
     /// every process it started, which fails the project.
+    /// `ProgramRun::TIME_LIMIT_SECONDS` when the test.json writes none.
     time_limit: u64;
-
-    /// The time limit of a project whose test.json writes none: far above
-    /// what any project's build and run takes, far below a build that does
-    /// not end.
-    const TIME_LIMIT_SECONDS: u64 = 1200;
 
     static empty() -> ProjSpec {
         return ProjSpec {
@@ -227,7 +224,7 @@ type struct ProjSpec {
             file: String::new(), file_contains: [], file_excludes: [],
             applied: false, applied_exit_code: 0,
             rebuild: false, rebuild_files: [], rebuild_sources: [], rebuild_arguments: [],
-            rebuild_sets_arguments: false, time_limit: ProjSpec::TIME_LIMIT_SECONDS
+            rebuild_sets_arguments: false, time_limit: ProgramRun::TIME_LIMIT_SECONDS
         };
     }
 
@@ -283,46 +280,151 @@ type struct ProjStep {
     refused: boolean;
 }
 
-/// One action of a suite job, run in order until one fails: a shell
-/// command, or a file the runner writes itself between two of them.
+/// One action of a suite job, run in order until one fails: a program the
+/// runner starts, or a file the runner writes itself between two of them.
 type enum SuiteAction {
-    Shell(ShellRun);
+    Run(ProgramRun);
     Write(StepWrite);
 }
 
-/// A shell command a suite job runs, and the seconds it may take; 0 for no
-/// limit.
-type struct ShellRun {
-    command: String;
+/// How a suite job's last performed action ended.
+type enum ActionEnd {
+    /// It exited with this status, as a POSIX shell reports it
+    /// (`ExitStatus.shell_status`); -1 when it could not be started.
+    Exited(i32);
+    /// It ran past its time limit, in seconds, and was stopped with every
+    /// process it started.
+    TimedOut(u64);
+    /// It held more memory than its cap, in bytes, and was stopped the same
+    /// way.
+    OverMemory(u64);
+}
+
+implement enum ActionEnd {
+    /// Whether the action exited with status 0.
+    succeeded(&this) -> boolean {
+        return match (this) {
+            ActionEnd::Exited(status) => { status == 0 }
+            _                         => { false }
+        };
+    }
+
+    /// Why a stopped action fails its job whatever the job expects, since
+    /// what it printed is cut short; empty for an action that exited.
+    stopped_reason(&this) -> String {
+        return match (this) {
+            ActionEnd::Exited(_)         => { String::new() }
+            ActionEnd::TimedOut(seconds) => { f"stopped after {seconds} s, its time limit" }
+            ActionEnd::OverMemory(bytes) => { f"stopped holding more than {bytes / 1048576} MiB, its memory cap" }
+        };
+    }
+}
+
+/// A program a suite job runs, where its streams go, and the time it may
+/// take.  It is started directly, not through a shell, so the process the
+/// runner watches is the program itself: past its time limit, or holding
+/// more than `MEMORY_CAP_BYTES`, it is stopped with every process it
+/// started, and only its own job fails.
+type struct ProgramRun {
+    program:   String;
+    arguments: [String];
+    /// The directory it runs in, empty for this process's own.  A run names
+    /// its own rather than change this process's, which every worker shares.
+    directory: String;
+    /// `NAME=value` settings added to its environment.
+    environment: [String];
+    /// The file its output stream goes to, added to when `appends`, else
+    /// written anew.
+    output:  String;
+    appends: boolean;
+    /// The file its error stream goes to, written anew; empty for the
+    /// output's file.
+    errors:  String;
     seconds: u64;
 
-    /// Run the command; its exit status, or `SuiteAction::TIMED_OUT` when it
-    /// ran past its limit and was stopped with every process it started, or
-    /// -1 when the shell could not be started.
-    perform(&this) -> i32 {
-        mut shell: Command = Command::shell_command(this.command.as_str());
-        if (this.seconds == 0) {
-            return match (shell.status()) {
-                Result::Ok(status) => { status.shell_status() }
-                Result::Err(_)     => { -1 }
-            };
-        }
-        shell.group_descendants();
-        mut child: Child = match (shell.spawn()) {
-            Result::Ok(child) => { child }
-            Result::Err(_)    => { return -1; }
-        };
-        match (child.wait_timeout(Duration::from_seconds(this.seconds))) {
-            Result::Ok(Option::Some(status)) => { return status.shell_status(); }
-            Result::Ok(Option::None) => {
-                // The verdict is decided; the kill and the reap report
-                // nothing it needs.
-                mem::drop(child.kill_tree());
-                mem::drop(child.wait());
-                return SuiteAction::TIMED_OUT;
+    /// The most memory one program may hold, in bytes, as
+    /// `Child.memory_bytes` reads it.  Far above what any test's compile
+    /// holds, far below what parallel jobs can hold at once without
+    /// exhausting the machine.
+    const MEMORY_CAP_BYTES: u64 = 8589934592;
+
+    /// The seconds a program may run when nothing sets its limit: far
+    /// above what any test's build and run takes, far below a build that
+    /// does not end.
+    const TIME_LIMIT_SECONDS: u64 = 300;
+
+    /// How often a running program's time and memory are read.
+    const POLL_MILLISECONDS: u64 = 100;
+
+    /// Run the program to its end, or stop it at its time limit or memory
+    /// cap.
+    perform(&this) -> ActionEnd {
+        mut command: Command = Command::new(this.program.as_str());
+        for (argument in this.arguments.iterate_references()) { command.argument(argument.as_str()); }
+        if (this.directory.length() > 0) { command.current_directory(this.directory.as_str()); }
+        for (setting in this.environment.iterate_references()) {
+            match (setting.as_str().split_once(Str::new("="))) {
+                Option::Some(parts) => { command.env(parts.first, parts.second); }
+                // `parse_test_json` accepts only settings that name a value.
+                Option::None        => { }
             }
-            Result::Err(_) => { return -1; }
         }
+        match (ProgramRun::open_stream(this.output.as_str(), this.appends)) {
+            Result::Ok(descriptor) => { command.stdout(Stdio::Fd(descriptor)); }
+            Result::Err(_)         => { return ActionEnd::Exited(-1); }
+        }
+        if (this.errors.length() == 0) {
+            command.stderr(Stdio::SameAsStdout);
+        } else {
+            match (ProgramRun::open_stream(this.errors.as_str(), false)) {
+                Result::Ok(descriptor) => { command.stderr(Stdio::Fd(descriptor)); }
+                Result::Err(_)         => { return ActionEnd::Exited(-1); }
+            }
+        }
+        command.group_descendants();
+        mut child: Child = match (command.spawn()) {
+            Result::Ok(child) => { child }
+            Result::Err(_)    => { return ActionEnd::Exited(-1); }
+        };
+        const started: Instant = Instant::now();
+        const limit: Duration = Duration::from_seconds(this.seconds);
+        loop {
+            match (child.wait_timeout(Duration::from_milliseconds(ProgramRun::POLL_MILLISECONDS))) {
+                Result::Ok(Option::Some(status)) => { return ActionEnd::Exited(status.shell_status()); }
+                Result::Ok(Option::None)         => { }
+                Result::Err(_)                   => { return ProgramRun::stop(&child, ActionEnd::Exited(-1)); }
+            }
+            if (started.elapsed() >= limit) {
+                return ProgramRun::stop(&child, ActionEnd::TimedOut(this.seconds));
+            }
+            match (child.memory_bytes()) {
+                Result::Ok(bytes) => {
+                    if (bytes > ProgramRun::MEMORY_CAP_BYTES) {
+                        return ProgramRun::stop(&child, ActionEnd::OverMemory(ProgramRun::MEMORY_CAP_BYTES));
+                    }
+                }
+                // Read again at the next poll; the time limit still ends it.
+                Result::Err(_) => { }
+            }
+        }
+    }
+
+    /// Open the file a stream goes to; its descriptor, which the spawn takes.
+    static open_stream(file_path: Str, appends: boolean) -> Result<i32, IoError> {
+        mut options: OpenOptions = OpenOptions::new();
+        options = options.write(true).create(true).share(true, true, true);
+        options = if (appends) { options.append(true) } else { options.truncate(true) };
+        mut opened: File = options.open(path::Path::from(file_path))?;
+        return Result::Ok(opened.into_descriptor());
+    }
+
+    /// Stop `child` with every process it started, and reap it.  `end` is
+    /// the verdict, already decided, so the kill and the reap report
+    /// nothing it needs.
+    static stop(child: mut &Child, end: ActionEnd) -> ActionEnd {
+        mem::drop(child.kill_tree());
+        mem::drop(child.wait());
+        return end;
     }
 }
 
@@ -336,27 +438,20 @@ type struct StepWrite {
 }
 
 implement enum SuiteAction {
-    /// Perform `actions` in order until one fails; the status of the last
-    /// performed, 0 when every one succeeded.
-    static perform_all(actions: &[SuiteAction]) -> i32 {
-        mut code: i32 = 0;
-        for (mut a: i64 = 0; code == 0 && a < actions.length(); a++) {
-            code = actions[a].perform();
+    /// Perform `actions` in order until one fails; how the last performed
+    /// ended, `Exited(0)` when every one succeeded.
+    static perform_all(actions: &[SuiteAction]) -> ActionEnd {
+        mut end: ActionEnd = ActionEnd::Exited(0);
+        for (mut a: i64 = 0; end.succeeded() && a < actions.length(); a++) {
+            end = actions[a].perform();
         }
-        return code;
+        return end;
     }
 
-    /// The status of a shell command stopped at its time limit.  A POSIX
-    /// exit is 0 to 255; a Windows exit may be any 32 bits, but no status
-    /// the system reports for a crashed process is `0x80000000`, and the
-    /// compiler and the programs it builds exit with small codes.
-    const TIMED_OUT: i32 = i32::MIN;
-
-    /// Perform the action; its status, 0 on success.  A write step's
-    /// failure says why in its log.
-    perform(&this) -> i32 {
+    /// Perform the action.  A write step's failure says why in its log.
+    perform(&this) -> ActionEnd {
         match (this) {
-            SuiteAction::Shell(run) => { return run.perform(); }
+            SuiteAction::Run(run) => { return run.perform(); }
             SuiteAction::Write(step) => {
                 const target: path::Path = path::Path::from(step.path.as_str());
                 match (target.parent()) {
@@ -365,7 +460,7 @@ implement enum SuiteAction {
                     Option::None         => { }
                 }
                 const written: Result<(), IoError> = File::write_text(target, step.text.as_str());
-                if (written.is_ok() != step.refused) { return 0; }
+                if (written.is_ok() != step.refused) { return ActionEnd::Exited(0); }
                 mut log: String = Executor::read_file_or_empty(path::Path::from(step.log.as_str()));
                 match (written) {
                     Result::Ok(_)      => { log.append(f"step: writing {step.path} succeeded; the step expects it refused\n"); }
@@ -374,7 +469,7 @@ implement enum SuiteAction {
                 // The step fails either way; a log that cannot be written
                 // loses only its explanation.
                 mem::drop(File::write_text(path::Path::from(step.log.as_str()), log.as_str()));
-                return 1;
+                return ActionEnd::Exited(1);
             }
         }
     }
@@ -458,47 +553,19 @@ function host_os_name() -> string {
     return "macos";
 }
 
-// The platform shell's spelling of "run `cmd` with `dir` as its working
-// directory".  A suite job sets its directory inside its own shell because
-// the process working directory is one value shared by every thread here.
-// The directory is quoted by the shell's own rules, so no character of its
-// name is read as shell syntax.
-![target(windows)]
-function shell_in_dir(dir: Str, cmd: Str) -> String {
-    return f"cd /d {CodegenPasses::link_quote(dir)} && {cmd}";
-}
-
-![target(unix)]
-function shell_in_dir(dir: Str, cmd: Str) -> String {
-    return f"cd {CodegenPasses::link_quote(dir)} && {cmd}";
-}
-
-// The platform shell's spelling of "set `NAME=value` for the commands after
-// this one", written in front of a suite job's command.  The variable is set
-// in that job's own shell, never in this process, which every job shares.
-![target(windows)]
-function shell_set_environment(setting: Str) -> String {
-    return f"set \"{setting}\" && ";
-}
-
-![target(unix)]
-function shell_set_environment(setting: Str) -> String {
-    return f"export \"{setting}\" && ";
-}
-
 /// One batch of jobs for a suite's worker pool, copied into each worker;
 /// a job is its actions, run in order until one fails.  The pointers
 /// alias arrays the suite owns and keeps alive until its scope has joined
 /// every worker.  A worker takes the next index off `cursor`, runs that
-/// job, stores the status of its last action, and only then publishes
+/// job, stores how its last action ended, and only then publishes
 /// `done` for it (release); the suite reads a result only after seeing
 /// `done` (acquire), and reads them strictly in index order, so what it
 /// prints does not depend on which worker finished first.
-type struct ShellJobs {
+type struct SuiteJobs {
     cursor: Atomic<u64>*;
     jobs:   [SuiteAction]*;
     n:      u64;
-    status: mut i32*;
+    ends:   mut ActionEnd*;
     done:   Atomic<u32>*;
 
     /// A pool worker's body: run jobs off the cursor until none is left.
@@ -506,7 +573,7 @@ type struct ShellJobs {
         loop {
             const k: u64 = (*this.cursor).fetch_add(1, MemoryOrder::Relaxed);
             if (k >= this.n) { break; }
-            this.status[k] = SuiteAction::perform_all(&this.jobs[k]);
+            this.ends[k] = SuiteAction::perform_all(&this.jobs[k]);
             this.done[k].store(1, MemoryOrder::Release);
         }
     }
@@ -2229,13 +2296,12 @@ type struct Executor {
         // since a project may assert the warnings it reports.
         if (runs_projects) {
             const promoted_names: string = args.get_value("Werror");
-            const promoted: String = if (args.has_arg("Werror")) {
-                f" -Werror={promoted_names}"
-            } else { String::new() };
+            mut promoted: [String] = [];
+            if (args.has_arg("Werror")) { promoted.push(f"-Werror={promoted_names}"); }
             const proj_dir: path::PathBuf = path::Path::from(proj_root).join("tests/projects");
             const proj_res: NegSuiteResult =
                 Executor::run_projects_suite(self_exe.as_str(), stdlib_abs, proj_dir.as_path(),
-                                             &patterns, fmt_choice, col_choice, jobs, promoted.as_str());
+                                             &patterns, fmt_choice, col_choice, jobs, &promoted);
             proj_ran      = proj_res.ran;
             proj_failures = proj_res.failures;
             if (proj_failures > 0 && exit_code == 0) {
@@ -2708,10 +2774,13 @@ type struct Executor {
             } else {
                 const out_path: String = Executor::job_tmp_path(tmp.as_path(), cmds.length() as u64);
                 job_of.push(cmds.length() as i64);
-                mut command: String = f"{self_exe} check {full.as_path().as_str()}";
-                if (stdlib_abs.length() > 0) { command.append(f" --stdlib={stdlib_abs}"); }
-                command.append(f" > {out_path} 2>&1");
-                cmds.push([SuiteAction::Shell(ShellRun { command: command, seconds: 0 })]);
+                mut arguments: [String] = [String::from_str(Str::new("check")), String::from_str(full.as_path().as_str())];
+                if (stdlib_abs.length() > 0) { arguments.push(f"--stdlib={stdlib_abs}"); }
+                cmds.push([SuiteAction::Run(ProgramRun {
+                    program: String::from_str(self_exe), arguments: arguments, directory: String::new(),
+                    environment: [], output: out_path, appends: false, errors: String::new(),
+                    seconds: ProgramRun::TIME_LIMIT_SECONDS,
+                })]);
             }
             contents.push(content);
             expects.push(expected);
@@ -2738,19 +2807,19 @@ type struct Executor {
         }
 
         const n_jobs: u64 = cmds.length() as u64;
-        mut status: [i32] = [];
+        mut ends: [ActionEnd] = [];
         mut done: [Atomic<u32>] = [];
         for (mut k: u64 = 0; k < n_jobs; k++) {
-            status.push(0);
+            ends.push(ActionEnd::Exited(0));
             done.push(Atomic::<u32>::new(0));
         }
         const cursor: Atomic<u64> = Atomic::<u64>::new(0);
         libc::fflush(null);
         // The workers share the job table through `batch`; `thread::scope`
         // joins them after the last verdict is read.
-        const batch: ShellJobs = ShellJobs {
+        const batch: SuiteJobs = SuiteJobs {
             cursor: &cursor, jobs: cmds.as_pointer(), n: n_jobs,
-            status: status.as_mutable_pointer(), done: done.as_pointer()
+            ends: ends.as_mutable_pointer(), done: done.as_pointer()
         };
         const tally: NegSuiteResult = thread::scope((scope: mut &thread::Scope) -> NegSuiteResult {
             mut failures: i32 = 0;
@@ -2797,12 +2866,22 @@ type struct Executor {
                 // rendered marker, not the exit status.
                 const anns: [NegExpect] = Executor::parse_neg_expectations(content);
                 const want: String = Executor::neg_expected_marker(expected, &anns);
-                mut passed: boolean = out.contains(want.as_str());
+                // A check stopped at its limit fails whatever it printed; one
+                // without the marker says how it exited, since a crash prints
+                // nothing it could be told by.
+                mut passed: boolean = false;
+                mut detail: String = String::new();
+                match (ends[k as i64]) {
+                    ActionEnd::Exited(status) => {
+                        passed = out.contains(want.as_str());
+                        if (!passed) { detail = f"expected {want}; `cryo check` exited {status}"; }
+                    }
+                    _ => { detail = ends[k as i64].stopped_reason(); }
+                }
                 // When the file carries `//~` annotations, ALSO assert each one's
                 // message text and source line, and that every diagnostic anchored in
                 // the file is annotated (so an unexpected cascade fails).  Files with
                 // no annotations keep the code-presence-only behavior.
-                mut detail: String = if (passed) { String::new() } else { f"expected {want}" };
                 if (passed && anns.length() > 0) {
                     detail = Executor::check_annotations(&anns, out.as_str(), name);
                     if (detail.length() > 0) { passed = false; }
@@ -3267,12 +3346,12 @@ type struct Executor {
     /// This is the `cryo test` META-RUNNER: it `chdir`s into each
     /// project and drives this very compiler (`self_exe`) as a subprocess,
     /// mirroring how `run_negative_suite` drives `cryo check`. Absent or empty
-    /// `projects_dir` is a clean no-op (returns {0,0}).  `build_flags` is
+    /// `projects_dir` is a clean no-op (returns {0,0}).  `build_flags` are
     /// written into every project's command after its verb.
     static run_projects_suite(self_exe: Str, stdlib_abs: Str,
                               projects_dir: path::Path, patterns: &[String],
                               fmt_choice: string, col_choice: string,
-                              jobs: u32, build_flags: str::Str)
+                              jobs: u32, build_flags: &[String])
             -> NegSuiteResult {
         // Decide every project in directory order first: its test.json, its
         // requirements, and - for the ones that run - its command.  Only the
@@ -3435,19 +3514,19 @@ type struct Executor {
         }
 
         const n_jobs: u64 = cmds.length() as u64;
-        mut status: [i32] = [];
+        mut ends: [ActionEnd] = [];
         mut done: [Atomic<u32>] = [];
         for (mut k: u64 = 0; k < n_jobs; k++) {
-            status.push(0);
+            ends.push(ActionEnd::Exited(0));
             done.push(Atomic::<u32>::new(0));
         }
         const cursor: Atomic<u64> = Atomic::<u64>::new(0);
         libc::fflush(null);
         // The workers share the job table through `batch`; `thread::scope`
         // joins them after the last verdict is read.
-        const batch: ShellJobs = ShellJobs {
+        const batch: SuiteJobs = SuiteJobs {
             cursor: &cursor, jobs: cmds.as_pointer(), n: n_jobs,
-            status: status.as_mutable_pointer(), done: done.as_pointer()
+            ends: ends.as_mutable_pointer(), done: done.as_pointer()
         };
         const tally: NegSuiteResult = thread::scope((scope: mut &thread::Scope) -> NegSuiteResult {
             mut failures: i32 = 0;
@@ -3514,7 +3593,7 @@ type struct Executor {
                 Executor::wait_job(done.as_pointer(), k);
                 const out_path: String = Executor::job_tmp_path(tmp.as_path(), k);
                 const proj_dir: path::PathBuf = if (copy_text.length() > 0) { path::PathBuf::from(copy_text) } else { projects_dir.join(name) };
-                mut res: ProjOutcome = Executor::project_outcome(&specs[i], status[k as i64], out_path.as_str(), proj_dir.as_path());
+                mut res: ProjOutcome = Executor::project_outcome(&specs[i], &ends[k as i64], out_path.as_str(), proj_dir.as_path());
                 const steps_output: String = Executor::steps_path(out_path.as_str());
                 if (specs[i].steps.length() > 0 && !path::Path::from(out_path.as_str()).exists()) {
                     res = ProjOutcome { passed: false,
@@ -3539,7 +3618,7 @@ type struct Executor {
                     const copy_text: String = f"{tmp.as_path().as_str()}.applied.{applied_job}";
                     const copy_dir: path::Path = path::Path::from(copy_text.as_str());
                     const applied_spec: ProjSpec = specs[i].applied_run();
-                    const applied: ProjOutcome = Executor::project_outcome(&applied_spec, status[applied_job],
+                    const applied: ProjOutcome = Executor::project_outcome(&applied_spec, &ends[applied_job],
                         applied_out.as_str(), copy_dir);
                     if (res.passed && !applied.passed) {
                         res = ProjOutcome { passed: false,
@@ -3677,25 +3756,21 @@ type struct Executor {
         if (outcome == 1) { return "build"; }
         if (outcome == 2) { return "run"; }
         if (outcome == 3) { return "interpret"; }
-        return "test --format=plain";
+        return "test";
     }
 
     /// The actions that drive one project to its declared outcome: its steps,
     /// then this compiler run in the project directory, its output captured
-    /// in `tmp`.  The directory is set inside each command's own shell, never
-    /// by `chdir`, because projects run concurrently and the process working
-    /// directory is shared.  All paths handed to the subprocess (`self_exe`,
-    /// `stdlib_abs`, `tmp`) are absolute so the changed cwd doesn't break them.
+    /// in `tmp`.  Every run names the project directory as its own, since
+    /// projects run concurrently and this process's working directory is
+    /// shared.  All paths handed to the subprocess (`self_exe`, `stdlib_abs`,
+    /// `tmp`) are absolute so the changed directory doesn't break them.
     static project_command(self_exe: Str, stdlib_abs: Str, proj_dir: path::Path,
-                           spec: &ProjSpec, tmp: Str, build_flags: str::Str) -> [SuiteAction] {
+                           spec: &ProjSpec, tmp: Str, build_flags: &[String]) -> [SuiteAction] {
         // FIXTURE build (`cryo build`), run (`cryo run`), interpret (`cryo
         // interpret`), the `command` given, or collect (the project's own
         // `cryo test`).  Stdout and stderr are captured apart so the
         // ASSERTIONS in `project_outcome` can tell the streams apart.
-        mut environment: String = String::new();
-        for (mut i: i64 = 0; i < spec.environment.length(); i++) {
-            environment.append(shell_set_environment(spec.environment[i].as_str()));
-        }
         // Each step runs only once the one before it succeeded, and the
         // fixture's command only once every step has.
         mut actions: [SuiteAction] = [];
@@ -3709,38 +3784,42 @@ type struct Executor {
                 }));
                 continue;
             }
-            mut step: String = environment.clone();
-            step.append(self_exe);
-            for (mut a: i64 = 0; a < spec.steps[s].arguments.length(); a++) {
-                step.append(f" \"{spec.steps[s].arguments[a]}\"");
-            }
-            if (stdlib_abs.length() > 0) { step.append(f" --stdlib={stdlib_abs}"); }
-            step.append(f" >> {steps_output} 2>&1");
-            actions.push(SuiteAction::Shell(ShellRun { command: shell_in_dir(proj_dir.as_str(), step.as_str()), seconds: spec.time_limit }));
+            mut arguments: [String] = [];
+            for (argument in spec.steps[s].arguments.iterate_references()) { arguments.push(argument.clone()); }
+            if (stdlib_abs.length() > 0) { arguments.push(f"--stdlib={stdlib_abs}"); }
+            actions.push(SuiteAction::Run(Executor::project_run(self_exe, proj_dir, spec, arguments,
+                steps_output.clone(), true, String::new())));
         }
-        mut command: String = environment;
+        mut arguments: [String] = [];
         // A `command` project's command is a step's, judged as the fixture:
         // its own arguments and the suite's `--stdlib`, none of the build's
         // flags.
         if (spec.outcome == 4) {
-            command.append(self_exe);
-            for (mut a: i64 = 0; a < spec.command.length(); a++) {
-                command.append(f" \"{spec.command[a]}\"");
-            }
-            if (stdlib_abs.length() > 0) { command.append(f" --stdlib={stdlib_abs}"); }
+            for (argument in spec.command.iterate_references()) { arguments.push(argument.clone()); }
+            if (stdlib_abs.length() > 0) { arguments.push(f"--stdlib={stdlib_abs}"); }
         } else {
-            const verb: string = Executor::fixture_verb(spec.outcome);
-            command.append(f"{self_exe} {verb}");
-            if (stdlib_abs.length() > 0) { command.append(f" --stdlib={stdlib_abs}"); }
-            command.append(build_flags);
+            arguments.push(String::from_string(Executor::fixture_verb(spec.outcome)));
+            if (spec.outcome == 0) { arguments.push(String::from_str(Str::new("--format=plain"))); }
+            if (stdlib_abs.length() > 0) { arguments.push(f"--stdlib={stdlib_abs}"); }
+            for (flag in build_flags.iterate_references()) { arguments.push(flag.clone()); }
         }
-        for (mut i: i64 = 0; i < spec.arguments.length(); i++) {
-            command.append(f" \"{spec.arguments[i]}\"");
-        }
-        command.append(f" > {tmp} 2> ");
-        command.append(Executor::stderr_path(tmp));
-        actions.push(SuiteAction::Shell(ShellRun { command: shell_in_dir(proj_dir.as_str(), command.as_str()), seconds: spec.time_limit }));
+        for (argument in spec.arguments.iterate_references()) { arguments.push(argument.clone()); }
+        actions.push(SuiteAction::Run(Executor::project_run(self_exe, proj_dir, spec, arguments,
+            String::from_str(tmp), false, Executor::stderr_path(tmp))));
         return actions;
+    }
+
+    /// One run of this compiler for a project: in its directory, with its
+    /// environment and time limit.
+    static project_run(self_exe: Str, proj_dir: path::Path, spec: &ProjSpec, arguments: [String],
+                       output: String, appends: boolean, errors: String) -> ProgramRun {
+        mut environment: [String] = [];
+        for (setting in spec.environment.iterate_references()) { environment.push(setting.clone()); }
+        return ProgramRun {
+            program: String::from_str(self_exe), arguments: arguments,
+            directory: String::from_str(proj_dir.as_str()), environment: environment,
+            output: output, appends: appends, errors: errors, seconds: spec.time_limit,
+        };
     }
 
     /// A `rebuild` project's first build, in a fresh copy of it at
@@ -3749,7 +3828,7 @@ type struct Executor {
     /// for the second build, else why it is not.  The first build runs here,
     /// before the worker pool starts, since the second must follow it.
     static build_first(self_exe: Str, stdlib_abs: Str, proj_dir: path::Path, copy_dir: path::Path,
-                       spec: &ProjSpec, build_flags: str::Str) -> String {
+                       spec: &ProjSpec, build_flags: &[String]) -> String {
         const fresh: boolean = !copy_dir.exists() || Directory::remove_all(copy_dir).is_ok();
         if (!fresh || Directory::copy_all(proj_dir, copy_dir).is_err()) {
             return String::from_str(str::Str::new("the project could not be copied to build it twice"));
@@ -3760,9 +3839,9 @@ type struct Executor {
         }
         const first: ProjSpec = spec.first_build();
         const capture: String = f"{copy_dir.as_str()}.first";
-        const status: i32 = SuiteAction::perform_all(&Executor::project_command(self_exe, stdlib_abs, copy_dir, &first,
+        const end: ActionEnd = SuiteAction::perform_all(&Executor::project_command(self_exe, stdlib_abs, copy_dir, &first,
             capture.as_str(), build_flags));
-        const outcome: ProjOutcome = Executor::project_outcome(&first, status, capture.as_str(), copy_dir);
+        const outcome: ProjOutcome = Executor::project_outcome(&first, &end, capture.as_str(), copy_dir);
         const capture_error: String = Executor::stderr_path(capture.as_str());
         Executor::remove_capture(path::Path::from(capture.as_str()));
         Executor::remove_capture(path::Path::from(capture_error.as_str()));
@@ -4007,9 +4086,9 @@ type struct Executor {
         return str::Str::new("");
     }
 
-    /// Judge one project from its command's exit status `st` and the output
+    /// Judge one project from how its last command ended and the output
     /// captured in `tmp`.
-    static project_outcome(spec: &ProjSpec, st: i32, tmp: Str, proj_dir: path::Path) -> ProjOutcome {
+    static project_outcome(spec: &ProjSpec, end: &ActionEnd, tmp: Str, proj_dir: path::Path) -> ProjOutcome {
         mut passed: boolean = false;
         mut detail: String = String::new();
         const standard_output: String = Executor::read_file_or_empty(path::Path::from(tmp));
@@ -4032,12 +4111,12 @@ type struct Executor {
         const verb: string = if (spec.outcome == 0) { "project tests" } else {
             if (spec.outcome == 4) { "the command" } else { Executor::fixture_verb(spec.outcome) }
         };
-        const ec: i64 = st as i64;
-        // A command stopped at the limit fails the project whatever it
+        // A command stopped at a limit fails the project whatever it
         // expects: what it printed is cut short.
-        if (st == SuiteAction::TIMED_OUT) {
-            return ProjOutcome { passed: false, detail: f"stopped after {spec.time_limit} s, its time limit" };
-        }
+        const ec: i64 = match (end) {
+            ActionEnd::Exited(status) => { status as i64 }
+            _ => { return ProjOutcome { passed: false, detail: end.stopped_reason() }; }
+        };
         if (spec.fails) {
             passed = ec != 0;
             if (!passed) { detail = fmt::format("expected %s to fail (exit non-zero)", verb); }
@@ -4167,7 +4246,6 @@ type struct Executor {
             fmt::eprintf("Error: No input file specified.\nUsage: cryo check <file> [flags]\n");
             return 1;
         }
-
         mut config: instance::CompilerConfig = instance::CompilerConfig::default();
         if (args.has_flag("ast")) {
             config.show_ast = true;
