@@ -335,7 +335,15 @@ files are intentionally malformed), then compiles each file on its own via
 Results appear in the normal `cryo test` output under `compile-fail result:`.
 
 A case fails the suite - honestly, as a red test - if the file compiles
-cleanly or emits a different code. Name each file after the code it asserts
+cleanly or emits a different code.  Each check runs under the same limits
+as a project's commands (below): 300 seconds and 8192 MiB.  A check that
+reaches one is stopped and fails its file alone.  A check whose output lacks
+the code names how it exited, so a crash is told from a check that found
+nothing:
+
+```
+test (negative) E0452_x.cryo ... FAILED (expected error[E0452]; `cryo check` exited 0)
+``` Name each file after the code it asserts
 (`E0214_free_function.cryo`) and use collision-proof identifiers (e.g. a `cf_`
 prefix) so a snippet can't shadow a stdlib symbol.
 
@@ -398,17 +406,23 @@ for any package: `[link]`, `[dependencies]`, target type), and `test.json` is
 | `"ignore"` | `true` skips the project (reported as ignored) |
 | `"expect"` | per-outcome assertions (below) |
 | `"steps"` | commands of the compiler, and files the runner writes, before the outcome's own command (below) |
-| `"time_limit"` | the seconds each command the project runs (a step, the outcome's own command) may take; default 1200 |
+| `"time_limit"` | the seconds each command the project runs (a step, the outcome's own command) may take; default 300 |
 
-A command past its project's time limit is stopped with every process it
-started, and the project fails, whatever it expects:
+The runner starts each command itself, with no shell between, and watches
+it.  A command past its project's time limit, or one holding more than 8192
+MiB, is stopped with every process it started.  The project then fails,
+whatever it expects:
 
 ```
 test (project) p ... FAILED (stopped after 30 s, its time limit)
+test (project) q ... FAILED (stopped holding more than 8192 MiB, its memory cap)
 ```
 
-A build or a program that never ends would otherwise hold the whole run
-open with no verdict.
+Without these limits, a build or program that never ends would hold the
+whole run open with no verdict, and one whose memory grows without end
+would exhaust the machine for every other job.  The memory read is the
+command's own, as `Child.memory_bytes` gives it; a program that `cryo run`
+starts is held to the time limit only.
 
 A key written with a value of the wrong shape - `stdout_contains` as a list,
 `output_contains` as one string, `exit_code` as text, an `outcome` that
