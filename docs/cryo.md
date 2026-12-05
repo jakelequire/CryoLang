@@ -5662,7 +5662,7 @@ language and the tools are in [section 25](#25-stability)):
 
 - **Stable**: every module not named below. A stable declaration keeps its name, its signature and its behaviour through every 1.x release; additions are made beside it. Networking's foundations are stable: the address types (`net::address`: IP and socket addresses, `Url`), DNS resolution and the TCP and UDP sockets.
 - **Preview**: `net::http`, `net::http2`, `net::ws` and `net::tls`. They work and are tested, and they may change shape in a 1.x release: a handler is a plain function, a body is read and written whole, and every failure is an `IoError`, each of which is expected to change.
-- **Unstable**: `ffi` (the libc and OpenSSL bindings) and `sys` (raw system calls). They bind the platform's own interface as it is and follow it; their signatures may change in any release.
+- **Unstable**: `ffi` (the libc and OpenSSL bindings), `sys` (raw system calls) and `core::intrinsics` (C's allocation functions and the operations the compiler lowers directly). They bind the platform's or the compiler's own interface as it is and follow it; their signatures may change in any release.
 
 Two rules hold across every tier:
 
