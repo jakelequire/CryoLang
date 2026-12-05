@@ -76,18 +76,21 @@ type struct TraitChecker {
         };
     }
 
-    /// Whether a bound question about `trait_name` asked at `depth` (see
-    /// `step_depth`) is past `BOUND_STEP_BUDGET`, reported when it is: a
-    /// chain of implementations and where-clauses that repeats a question
-    /// or grows its type has no answer, and the build stops there.  No span
-    /// reaches here; the trait names the chain.
-    budget_spent(&this, trait_name: DefId, depth: i32) -> boolean {
-        if (depth < BOUND_STEP_BUDGET) { return false; }
-        const tn: string = this.intern_table.shown(this.arena.defs.path_of(trait_name));
-        this.diagnostics.emit(Diagnostic::error(
-            ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-            fmt::format("trait-bound resolution exceeded the recursion limit (%d steps to a type no smaller than the one before) while checking `%s`; the impl or where-clause chain may be cyclic",
-                BOUND_STEP_BUDGET, tn)));
+    /// Whether the question the where-clause `bound` asks at `step` (see
+    /// `step_depth`) is past `BOUND_STEP_BUDGET`, reported at
+    /// the bound when it is.  Only such a step makes a question deeper, so a
+    /// chain of implementations and where-clauses that repeats a question or
+    /// grows its type is stopped here, at the clause that grows it, and has
+    /// no answer.
+    bound_step_spent(&this, bound: const TraitBound*, step: i32) -> boolean {
+        if (step < BOUND_STEP_BUDGET) { return false; }
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0324_BOUND_CHAIN_WITHOUT_END,
+            "this where-clause asks for its bound at a type no smaller than the one it was asked for, without end");
+        d = d.at_with_label(bound.span, "checking this bound asks it again at a type that does not shrink");
+        d = d.with_note(fmt::format("checking stopped after %d such steps, each about a type at least as large as the one before",
+            BOUND_STEP_BUDGET));
+        d = d.help("a where-clause can ask about a part of the implementing type, or about another type; asking about a type that contains the implementing type repeats the question forever");
+        this.diagnostics.emit(d);
         return true;
     }
 
@@ -103,9 +106,10 @@ type struct TraitChecker {
     /// type the subject is made of is a smaller question and is not counted,
     /// so a chain as long as its type is deep (a wrapper per piece of an
     /// interpolated string) is answered, while a cycle - the same question
-    /// again, or one about an ever larger type - spends the budget and
-    /// stops.  A spent budget returns false so an unsatisfiable bound never
-    /// enables body specialization.
+    /// again, or one about an ever larger type - spends the budget at the
+    /// where-clause that takes the step (`bound_step_spent`) and stops.  A
+    /// spent budget answers false so an unsatisfiable bound never enables
+    /// body specialization.
     /// `trait_name` is the trait's IDENTITY (`TraitRef::identity()`, a
     /// stamped annotation, or `GenericRegistry::wellknown`), never a written
     /// leaf: the marker comparisons below are identity comparisons, and a leaf
@@ -114,8 +118,6 @@ type struct TraitChecker {
     /// The trait-impl registry is keyed by that identity too, so one name
     /// asks both questions.
     type_implements_trait(&this, ty: TypeRef, trait_name: DefId, depth: i32) -> boolean {
-        if (this.budget_spent(trait_name, depth)) { return false; }
-
         // `Copy` is a structural marker: bound satisfaction is computed
         // by walking the type rather than searching the trait-impl
         // registry. The marker trait declared in core/marker.cryo
@@ -1202,6 +1204,10 @@ type struct TraitChecker {
         for (mut bi: i64 = 0; bi < bounds.length(); bi++) {
             const written: TypeRef = this.written_bound_subject(&bounds[bi], subst);
             const step: i32 = this.step_depth(asking, written, depth);
+            if (written.is_valid() && !this.arena.contains_generic_param(written)
+                    && this.bound_step_spent(&bounds[bi], step)) {
+                return false;
+            }
             if (this.unmet_written_trait(&bounds[bi], subst, step, &unmet_subject) != null) { return false; }
         }
         if (subst == null || subst.replacements.length() == 0) { return true; }
@@ -1217,9 +1223,9 @@ type struct TraitChecker {
             // target alone - is decided by the copy that binds it.
             const concrete: TypeRef = this.lookup_subst_for_param(bound.subject_param(), subst);
             if (!concrete.is_valid()) { continue; }
-            if (this.unmet_parameter_trait(bound, concrete, subst, this.step_depth(asking, concrete, depth)) != null) {
-                return false;
-            }
+            const step: i32 = this.step_depth(asking, concrete, depth);
+            if (this.bound_step_spent(bound, step)) { return false; }
+            if (this.unmet_parameter_trait(bound, concrete, subst, step) != null) { return false; }
         }
         return true;
     }
