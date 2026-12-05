@@ -2292,8 +2292,10 @@ type struct SemaVisitor {
         if (expr.has_resolved_type()) {
             return expr.resolved_type;
         }
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         const result: TypeRef = this.resolve_expr_shape(expr);
         if (result.is_valid()) { expr.set_resolved_type(result); }
+        if (this.ctx.diagnostics.errors_since(before) > 0) { expr.has_error = true; }
         return result;
     }
 
@@ -4787,7 +4789,10 @@ type struct SemaVisitor {
     /// object names, to a slice reference through the slice traits, and to
     /// any other type through `Deref` when `to` is the value's `Copy`
     /// target.
+    /// A value whose own checking reported an error is not converted or
+    /// judged: a conversion it fails is that error's consequence.
     convert_through_trait(mut &this, expr: mut ExpressionNode*, from: TypeRef, to: TypeRef) -> TraitConversionOutcome {
+        if (expr != null && expr.has_error) { return TraitConversionOutcome::Refused; }
         const target: Type* = this.arena.lookup(to);
         if (target != null && target.is_wide_reference()) {
             return this.convert_to_slice_reference(expr, from, to);
@@ -5376,13 +5381,21 @@ type struct SemaVisitor {
             d = d.at_with_label(e.span, "no conversion makes this value");
             this.ctx.emit_diagnostic(d);
         } else if (from_ty.is_valid() && to_ty.is_valid()
+            && this.diag.kind_or_void(to_ty) == TypeKind::Bool
+            && this.calls.mismatch_judgeable(from_ty)
+            && !this.checker.can_assign(from_ty, to_ty)) {
+            this.ctx.emit_error_at(ErrorCode::E0208_INVALID_CAST,
+                fmt::format("cannot cast `%s` to `boolean`: nothing converts to `boolean`; %s",
+                    this.types.type_display_name(from_ty), this.diag.truth_test_hint(from_ty)),
+                e.span);
+        } else if (from_ty.is_valid() && to_ty.is_valid()
             && !this.cast_operand_is_byref_receiver(cast.expression)
             && this.types.arg_type_names_one_type(from_ty) && this.types.arg_type_names_one_type(to_ty)
             && this.is_aggregate_scalar_cast(from_ty, to_ty)) {
             mut d: Diagnostic = Diagnostic::error(ErrorCode::E0208_INVALID_CAST,
-                "invalid cast between an aggregate type (struct/tuple/array) and a scalar or pointer: there is no valid representation for this conversion");
+                "invalid cast between an aggregate type (struct/tuple/array/enum with data) and a scalar or pointer: there is no valid representation for this conversion");
             d = d.at(e.span);
-            if (this.cast_shape_kind(to_ty) == TypeKind::Pointer && this.cast_shape_kind(from_ty).is_aggregate_value()) {
+            if (this.cast_shape_kind(to_ty) == TypeKind::Pointer && this.cast_shape_is_aggregate(from_ty)) {
                 d = d.help(fmt::format("a `%s` value is not an address; to point at its storage, cast its address",
                     this.arena.resolve_display_name_short(from_ty)));
                 // Only a place has an address to take.
@@ -5402,15 +5415,6 @@ type struct SemaVisitor {
                     this.types.type_display_name(from_ty), to_name));
             d = d.at_with_label(e.span, "no conversion makes this value");
             this.ctx.emit_diagnostic(d);
-        }
-        if (from_ty.is_valid() && to_ty.is_valid()
-            && this.diag.kind_or_void(to_ty) == TypeKind::Bool
-            && this.calls.mismatch_judgeable(from_ty)
-            && !this.checker.can_assign(from_ty, to_ty)) {
-            this.ctx.emit_error_at(ErrorCode::E0208_INVALID_CAST,
-                fmt::format("cannot cast `%s` to `boolean`: nothing converts to `boolean`; %s",
-                    this.types.type_display_name(from_ty), this.diag.truth_test_hint(from_ty)),
-                e.span);
         }
         if (from_ty.is_valid() && to_ty.is_valid() && this.diag.kind_or_void(to_ty) == TypeKind::Char) {
             this.refuse_constant_beyond_char(e, cast.expression);
@@ -5490,29 +5494,47 @@ type struct SemaVisitor {
         return inst.resolved_type;
     }
 
-    /// True when a cast crosses between a struct, tuple or array value and a
-    /// scalar/pointer type (no valid LLVM lowering).  A by-reference `this`
-    /// is an address already and is not asked here
-    /// (`cast_operand_is_byref_receiver`).  An aggregate as the TARGET is
-    /// `is_cast_into_other_aggregate`'s.
+    /// True when a cast crosses between an aggregate value
+    /// (`cast_shape_is_aggregate`) and a scalar/pointer type (no valid LLVM
+    /// lowering).  A by-reference `this` is an address already and is not
+    /// asked here (`cast_operand_is_byref_receiver`).  An aggregate as the
+    /// TARGET is `is_cast_into_other_aggregate`'s.
     is_aggregate_scalar_cast(&this, from: TypeRef, to: TypeRef) -> boolean {
-        const f: TypeKind = this.cast_shape_kind(from);
-        const t: TypeKind = this.cast_shape_kind(to);
-        return (f.is_aggregate_value() && t.is_scalar_value()) || (f.is_scalar_value() && t.is_aggregate_value());
+        const from_aggregate: boolean = this.cast_shape_is_aggregate(from);
+        const to_aggregate: boolean = this.cast_shape_is_aggregate(to);
+        if (from_aggregate == to_aggregate) { return false; }
+        if (from_aggregate) { return this.cast_shape_kind(to).is_scalar_value(); }
+        return this.cast_shape_kind(from).is_scalar_value();
     }
 
-    /// The kind of value `ty` is laid out as: an instantiation's is the
-    /// type it resolved to, or before it has, its template's - a `String`
-    /// is a struct value whether or not its shape has been produced yet.
-    /// `Error` for a type that cannot be looked up.
+    /// Whether a value of `ty` is laid out in memory rather than held as one
+    /// scalar: a struct, tuple or array, or an enum a variant of which
+    /// carries data, laid out as its tag beside its payload.  An enum with no
+    /// data is its tag and casts as an integer.
+    cast_shape_is_aggregate(&this, ty: TypeRef) -> boolean {
+        const shape: Type* = this.cast_shape(ty);
+        if (shape == null) { return false; }
+        if (shape.kind == TypeKind::Enum) { return !shape.as_enum().is_simple_enum(); }
+        return shape.kind.is_aggregate_value();
+    }
+
+    /// The kind of value `ty` is laid out as (`cast_shape`); `Error` for a
+    /// type that cannot be looked up.
     cast_shape_kind(&this, ty: TypeRef) -> TypeKind {
-        const t: Type* = this.arena.lookup(ty);
-        if (t == null) { return TypeKind::Error; }
-        if (t.kind != TypeKind::InstantiatedType) { return t.kind; }
-        const inst: InstantiatedType* = t.as_instantiated();
-        const shape: Type* = this.arena.lookup(if (inst.has_resolved_type()) { inst.resolved_type } else { inst.generic_base });
+        const shape: Type* = this.cast_shape(ty);
         if (shape == null) { return TypeKind::Error; }
         return shape.kind;
+    }
+
+    /// The type `ty`'s value is laid out as: an instantiation's is the type
+    /// it resolved to, or before it has, its template's - a `String` is a
+    /// struct value whether or not its shape has been produced yet.  Null for
+    /// a type that cannot be looked up.
+    cast_shape(&this, ty: TypeRef) -> Type* {
+        const t: Type* = this.arena.lookup(ty);
+        if (t == null || t.kind != TypeKind::InstantiatedType) { return t; }
+        const inst: InstantiatedType* = t.as_instantiated();
+        return this.arena.lookup(if (inst.has_resolved_type()) { inst.resolved_type } else { inst.generic_base });
     }
 
     /// Arms of a value-producing branch have to agree on a type: they are the
