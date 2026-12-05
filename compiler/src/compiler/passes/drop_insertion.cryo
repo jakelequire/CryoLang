@@ -472,6 +472,10 @@ type struct DropInserter {
     pend_assign_base_ty: TypeRef;
     pend_assign_kind:    [u8];
     pend_assign_key:     [u32];
+    /// The method call whose returned reference the destination is reached
+    /// through (`xs[i] = v`, which is `*(xs.index_mutable(i)) = v`), or null.
+    /// It is evaluated once, into the hidden local the place is rebuilt from.
+    pend_assign_reference_call: mut ExpressionNode*;
 
     /// Bindings a value was moved out of from behind a reference earlier in
     /// the function (`const old: T = this.f;`): the place still holds the
@@ -580,6 +584,7 @@ type struct DropInserter {
             pend_assign_base_ty: TypeRef::invalid(),
             pend_assign_kind:    [],
             pend_assign_key:     [],
+            pend_assign_reference_call: null,
             reference_moved_roots: [],
             assign_seq:      0,
             stmt_move_snap:  0,
@@ -2319,7 +2324,7 @@ type struct DropInserter {
     /// runs once the arm's value is computed.  A missing `else` is the
     /// implicit arm that moves nothing.
     walk_conditional(mut &this, span: SourceSpan, condition: ExpressionNode*,
-                     then_arm: ExpressionNode*, else_arm: ExpressionNode*,
+                     then_arm: mut ExpressionNode*, else_arm: mut ExpressionNode*,
                      then_writes: mut [Stmt*]*, else_writes: mut [Stmt*]*,
                      moved: boolean) -> void {
         if (condition != null) { this.walk_expr_read(condition); }
@@ -2330,7 +2335,7 @@ type struct DropInserter {
         mut log: ArmMoveLog = ArmMoveLog::new();
         for (mut a: i64 = 0; a < 2; a++) {
             log.begin_arm();
-            const arm: ExpressionNode* = if (a == 0) { then_arm } else { else_arm };
+            const arm: mut ExpressionNode* = if (a == 0) { then_arm } else { else_arm };
             if (arm != null && moved) { this.walk_expr_move(arm); }
             if (arm != null && !moved) { this.walk_expr_read(arm); }
             for (mut i: i64 = snap; i < this.moved_keys.length(); i++) {
@@ -2865,6 +2870,7 @@ type struct DropInserter {
     record_assign_drop(mut &this, e: ExpressionNode*, b: BinaryExpr*) -> void {
         this.pend_assign_node = null;
         this.pend_assign_guard_moved = false;
+        this.pend_assign_reference_call = null;
         if (b == null || b.left == null) { return; }
         // The destination must be storage this frame owns.  The chain is read
         // syntactically and then typed from the BINDING down (`place_type_of`),
@@ -2872,12 +2878,17 @@ type struct DropInserter {
         // rebuilds the bodies this pass sees and leaves those annotations
         // invalid, which silently answered "nothing to release" for every
         // assignment inside a lowered `poll`.  A place reached through a
-        // dereference is decided by `record_reference_store`; a run-time index
-        // fails to type here.
+        // dereference is decided by `record_reference_store`, and one reached
+        // through the reference a method call returns by
+        // `record_returned_reference_store`; a run-time index fails to type
+        // here.
         mut kind: [u8]  = [];
         mut key:  [u32] = [];
         const root: SymbolID = ExpressionNode::place_chain(b.left, &kind, &key);
-        if (!root.is_valid()) { return; }
+        if (!root.is_valid()) {
+            this.record_returned_reference_store(e, b.left);
+            return;
+        }
         const slot: i64 = this.innermost_binding_slot(root);
         mut root_ty: TypeRef = this.lookup_type(root);
         if (slot >= 0) { root_ty = this.binding_types[slot]; }
@@ -3016,15 +3027,130 @@ type struct DropInserter {
         return true;
     }
 
+    /// Decide the release for a store whose place is reached through the
+    /// reference a method call returns - `xs[i] = v`, which is
+    /// `*(xs.index_mutable(i)) = v`, or `*xs.slot(i) = v` - as
+    /// `record_reference_store` decides one through a reference a binding
+    /// holds: the nearest dereference decides, and a store rooted at a
+    /// binding something was moved out of from behind a reference declines.
+    /// The binding is the one the call's receiver is rooted at.  The call
+    /// is evaluated once, into the hidden local the place is rebuilt from
+    /// (`emit_assign_drop`).
+    record_returned_reference_store(mut &this, e: ExpressionNode*, place: mut ExpressionNode*) -> void {
+        mut kind: [u8]  = [];
+        mut key:  [u32] = [];
+        const call: mut ExpressionNode* = this.returned_reference_place(place, &kind, &key);
+        if (call == null) { return; }
+        const owner: SymbolID = this.call_owner(call);
+        if (!owner.is_valid()) { return; }
+        for (mut i: i64 = 0; i < this.reference_moved_roots.length(); i++) {
+            if (this.reference_moved_roots[i] == owner.key()) { return; }
+        }
+        const call_ty: TypeRef = call.resolved_type;
+        if (!call_ty.is_valid() || !this.is_reference(call_ty)) { return; }
+        mut steps_kind: [u8]  = [];
+        mut steps_key:  [u32] = [];
+        mut hop: u8 = 0;
+        const cur: TypeRef = this.dereferencing_place_type(
+            call_ty, &kind, &key, &steps_kind, &steps_key, &hop);
+        if (!cur.is_valid() || hop != (1 as u8) || !this.type_needs_drop(cur)) { return; }
+        this.pend_assign_node    = e;
+        this.pend_assign_guard   = PassLocal::none();
+        this.pend_assign_ty      = cur;
+        this.pend_assign_base    = PassLocal::none();
+        this.pend_assign_base_ty = call_ty;
+        this.pend_assign_kind    = steps_kind;
+        this.pend_assign_key     = steps_key;
+        this.pend_assign_reference_call = call;
+    }
+
+    /// The method call whose returned value a place is reached through,
+    /// with the steps below it appended root-first to `out_kind`/`out_key`
+    /// as `ExpressionNode::place_chain` appends them (a written dereference
+    /// of the call's result first): `xs[i].f` is `(*(xs.index_mutable(i))).f`.
+    /// Null for a place that is no such chain over a method call.
+    returned_reference_place(&this, place: mut ExpressionNode*, out_kind: mut [u8]*,
+                             out_key: mut [u32]*) -> mut ExpressionNode* {
+        if (place == null) { return null; }
+        const call: CallExpr* = ExpressionNode::call_of(place);
+        if (call != null) {
+            if (ExpressionNode::member_access_of(call.callee) == null) { return null; }
+            return place;
+        }
+        const aa: ArrayAccessExpr* = ExpressionNode::array_access_of(place);
+        if (aa != null) {
+            if (aa.desugared_call != null) {
+                return this.returned_reference_place(aa.desugared_call, out_kind, out_key);
+            }
+            const index: i64 = ExpressionNode::constant_index_of(aa.index);
+            if (index < 0) { return null; }
+            const below: mut ExpressionNode* = this.returned_reference_place(aa.array, out_kind, out_key);
+            if (below == null) { return null; }
+            out_kind.push(1 as u8);
+            out_key.push(index as u32);
+            return below;
+        }
+        const ma: MemberAccessExpr* = ExpressionNode::member_access_of(place);
+        if (ma != null) {
+            const below: mut ExpressionNode* = this.returned_reference_place(ma.object, out_kind, out_key);
+            if (below == null) { return null; }
+            out_kind.push(0 as u8);
+            out_key.push(ma.member.id);
+            return below;
+        }
+        const deref: UnaryExpr* = ExpressionNode::unary_of(place);
+        if (deref != null && deref.op.kind == TokenType::Star && deref.desugared_call == null) {
+            const below: mut ExpressionNode* = this.returned_reference_place(deref.operand, out_kind, out_key);
+            if (below == null) { return null; }
+            out_kind.push(2 as u8);
+            out_key.push(0);
+            return below;
+        }
+        return null;
+    }
+
+    /// The binding a method call's receiver is rooted at, through fields,
+    /// constant indices, dereferences and what other method calls return;
+    /// invalid when the receiver is rooted at none.
+    call_owner(&this, call_node: ExpressionNode*) -> SymbolID {
+        const call: CallExpr* = ExpressionNode::call_of(call_node);
+        if (call == null) { return SymbolID::invalid(); }
+        const callee: MemberAccessExpr* = ExpressionNode::member_access_of(call.callee);
+        if (callee == null) { return SymbolID::invalid(); }
+        mut kind: [u8]  = [];
+        mut key:  [u32] = [];
+        const root: SymbolID = ExpressionNode::place_chain(callee.object, &kind, &key);
+        if (root.is_valid()) { return root; }
+        const inner: ExpressionNode* = this.returned_reference_place(callee.object, &kind, &key);
+        if (inner == null) { return SymbolID::invalid(); }
+        return this.call_owner(inner);
+    }
+
     /// Note a move out of a place reached through a dereference: the
     /// binding it is rooted at no longer owns what the place holds (see
     /// `record_reference_store`).  Read syntactically and typed from the
-    /// binding, as every place here is.
-    note_reference_move(mut &this, expr: ExpressionNode*) -> void {
+    /// binding, as every place here is.  A place reached through the
+    /// reference a method call returns (`pointer::read(&xs[i])`) is rooted
+    /// at the binding the call's receiver is.
+    note_reference_move(mut &this, expr: mut ExpressionNode*) -> void {
         mut kind: [u8]  = [];
         mut key:  [u32] = [];
         const root: SymbolID = ExpressionNode::place_chain(expr, &kind, &key);
-        if (!root.is_valid() || kind.length() == 0) { return; }
+        if (!root.is_valid()) {
+            const call: ExpressionNode* = this.returned_reference_place(expr, &kind, &key);
+            if (call == null) { return; }
+            const owner: SymbolID = this.call_owner(call);
+            if (!owner.is_valid()) { return; }
+            mut returned_kind: [u8]  = [];
+            mut returned_key:  [u32] = [];
+            mut returned_hop: u8 = 0;
+            const taken_ty: TypeRef = this.dereferencing_place_type(
+                call.resolved_type, &kind, &key, &returned_kind, &returned_key, &returned_hop);
+            if (taken_ty.is_valid() && (returned_hop == (0 as u8) || !this.type_needs_drop(taken_ty))) { return; }
+            this.reference_moved_roots.push(owner.key());
+            return;
+        }
+        if (kind.length() == 0) { return; }
         mut steps_kind: [u8]  = [];
         mut steps_key:  [u32] = [];
         mut hop: u8 = 0;
@@ -3172,11 +3298,29 @@ type struct DropInserter {
         const span: SourceSpan = stmt.span;
         const ty: TypeRef = this.pend_assign_ty;
         const assignment: mut BinaryExpr* = ExpressionNode::binary_of(this.pend_assign_node);
+        const reference_call: mut ExpressionNode* = this.pend_assign_reference_call;
+        if (reference_call != null) {
+            this.pend_assign_base = this.mint_local(this.intern.intern(
+                fmt::format("__assign_reference%lld", this.assign_seq).as_str()));
+        }
         const place: mut ExpressionNode* = this.build_place_expr(
             this.pend_assign_base, this.pend_assign_base_ty,
             &this.pend_assign_kind, &this.pend_assign_key,
             0, this.pend_assign_kind.length(), span);
         if (place == null || assignment == null) { out.push(stmt); return; }
+        // The store's own place is evaluated before its right-hand side, so
+        // the reference is taken first, and the store is rewritten to go
+        // through it rather than call again.
+        if (reference_call != null) {
+            const destination: mut ExpressionNode* = this.build_place_expr(
+                this.pend_assign_base, this.pend_assign_base_ty,
+                &this.pend_assign_kind, &this.pend_assign_key,
+                0, this.pend_assign_kind.length(), span);
+            if (destination == null) { out.push(stmt); return; }
+            out.push(this.hidden_local_declaration(
+                this.pend_assign_base, this.pend_assign_base_ty, reference_call, span));
+            assignment.left = destination;
+        }
         const fresh: PassLocal = this.mint_local(this.intern.intern(
             fmt::format("__assign_new%lld", this.assign_seq).as_str()));
         const old: PassLocal = this.mint_local(this.intern.intern(
@@ -4291,7 +4435,7 @@ type struct DropInserter {
     // ---- expression walks (move tracking on identifiers) -----------------
 
     /// Move-context: bare identifiers of non-Copy types get marked moved.
-    walk_expr_move(mut &this, expr: ExpressionNode*) -> void {
+    walk_expr_move(mut &this, expr: mut ExpressionNode*) -> void {
         if (expr == null) { return; }
         // A field-move-out (`p.field`) at a real-move site: record it in the
         // partial-move set if it qualifies, so scope-exit drops skip it.  This
@@ -4444,7 +4588,7 @@ type struct DropInserter {
     /// report whether it transferred.  Shared by call and `new` arguments so
     /// the two cannot drift.  The pending-arg bookkeeping stays with the caller
     /// because only `read_call` opens a pending-arg frame to record onto.
-    walk_argument(mut &this, arg: ExpressionNode*) -> boolean {
+    walk_argument(mut &this, arg: mut ExpressionNode*) -> boolean {
         if (arg == null) { return false; }
         if (!this.arg_transfers_value(arg)) {
             this.walk_expr_read(arg);
