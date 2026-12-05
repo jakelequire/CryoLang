@@ -47,7 +47,7 @@ import compiler::mono::ast_resolver::{ MonoAstResolver };
 import compiler::mono::call_specializer::{ MonoCallSpecializer };
 import compiler::sema::sema::{ SemaVisitor };
 import compiler::mono::specializer::{ ASTSpecializer, SpecializationResult };
-import compiler::mono::state::{ MonomorphRequest, MonoState, SpecializationEntry };
+import compiler::mono::state::{ INSTANTIATION_DEPTH_LIMIT, MonomorphRequest, MonoState, SpecializationEntry };
 import compiler::mono::trait_specializer::{ MonoTraitSpecializer };
 import compiler::mono::type_populator::{ MonoTypePopulator };
 import compiler::resolver::decl_name::{ DeclName };
@@ -219,28 +219,10 @@ type struct Monomorphizer {
             this.state.enqueue_from_type_ref(unprocessed[i]);
         }
 
-        // Worklist-iteration ceiling.  A genuine instantiation cycle is
-        // collapsed by the `is_cached` check below (a re-requested key resolves
-        // to its cached concrete type).  What that does NOT bound is a
-        // *type-growing* template - one whose field/arg type gains a level of
-        // nesting at each instantiation (`Wrap<T> { f: Wrap<Wrap<T>> }`) - which
-        // mints a fresh, ever-larger key every level and would loop until the
-        // process exhausts memory.  Bound the loop to a generous multiple of the
-        // program's type count (far above any legitimate instantiation set) and
-        // report E0900 on exceed instead of hanging / OOMing with no diagnostic.
-        const max_iterations: i64 = 100000 + this.arena.type_count() * 100;
-        mut iterations: i64 = 0;
-
-        // Process worklist until empty
+        // Process worklist until empty.  A re-requested key resolves to its
+        // cached copy, and a chain of copies each asking for a new one ends at
+        // the instantiation depth limit (`specialize_request`), so it empties.
         while (this.state.pending_cursor < this.state.pending.length()) {
-            iterations += 1;
-            if (iterations > max_iterations) {
-                this.diagnostics.emit(Diagnostic::error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-                    fmt::format("monomorphization exceeded %lld instantiations - a generic type that grows its type arguments at each level (e.g. `Wrap<T> { f: Wrap<Wrap<T>> }`) instantiates without bound",
-                        max_iterations)));
-                this.state.error_count += 1;
-                break;
-            }
             const request: MonomorphRequest = this.state.pending[this.state.pending_cursor].clone();
             this.state.pending_cursor += 1;
 
@@ -281,19 +263,7 @@ type struct Monomorphizer {
     /// `specialize_calls_in_module` queues new instantiations.  Returns true on success.
     drain_pending_worklist(mut &this) -> boolean {
         mut errors: i64 = 0;
-        // Same type-growing-instantiation ceiling as `process_all` (without a cap
-        // on this drain path an unbounded tower hangs hard here).
-        const max_iterations: i64 = 100000 + this.arena.type_count() * 100;
-        mut drain_iters: i64 = 0;
         while (this.state.pending_cursor < this.state.pending.length()) {
-            drain_iters += 1;
-            if (drain_iters > max_iterations) {
-                this.diagnostics.emit(Diagnostic::error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-                    fmt::format("monomorphization exceeded %lld instantiations (type-growing generic that grows its type arguments at each level)",
-                        max_iterations)));
-                this.state.error_count += 1;
-                break;
-            }
             const request: MonomorphRequest = this.state.pending[this.state.pending_cursor].clone();
             this.state.pending_cursor += 1;
             const key: TypeKey = this.make_key(request);
@@ -329,8 +299,27 @@ type struct Monomorphizer {
                 fmt::format("no template found for type ID %llu", request.base_type.key())));
             return false;
         }
+        if (request.depth > INSTANTIATION_DEPTH_LIMIT) {
+            // Reported at the generic whose copy asked: the one written to
+            // ask for a larger copy.
+            const asker: const TemplateEntry* = if (request.asked_by.is_valid()) {
+                this.generic_registry.template_of_type(request.asked_by)
+            } else { entry };
+            const at: const TemplateEntry* = if (asker != null) { asker } else { entry };
+            this.state.refuse_past_depth_limit(this.diagnostics, this.intern_table.shown(at.qualified_name),
+                this.intern_table.shown(entry.qualified_name),
+                if (at.ast_node != null) { at.ast_node.span } else { SourceSpan::none() });
+            return false;
+        }
 
-        return this.specialize_with_entry(request, key, entry);
+        const outer_depth: i64 = this.state.walking_depth;
+        const outer_template: TypeRef = this.state.walking_template;
+        this.state.walking_depth = request.depth;
+        this.state.walking_template = request.base_type;
+        const done: boolean = this.specialize_with_entry(request, key, entry);
+        this.state.walking_depth = outer_depth;
+        this.state.walking_template = outer_template;
+        return done;
     }
 
     // `request` is BORROWED, not taken by value: it carries an owning
