@@ -43,6 +43,7 @@ The rest of this document is organised by feature area. Examples are runnable ag
 - [22. Grammar Summary](#22-grammar-summary)
 - [23. Project Configuration (cryoconfig)](#23-project-configuration-cryoconfig)
 - [24. Command-Line Interface](#24-command-line-interface)
+- [25. Stability](#25-stability)
 
 ---
 
@@ -1873,7 +1874,7 @@ function fill(count: u64) -> u8 {
 
 **`unsafe` relaxes nothing else.** Every other check stays in force inside the block - use after a move, a value released twice, a reference outliving what it names, the borrow rules, bounds, initialisation. An operation that is refused outside `unsafe` for any reason but being unsafe is refused inside it too, so wrapping code in `unsafe` never silences a diagnostic it did not name. Making a raw pointer, copying one and comparing one are safe and need no block; so is `null` as a value.
 
-An unsafe operation outside `unsafe` is reported as a warning (`W0019`) while existing code moves its operations into blocks, and becomes an error (`E0462`) when the standard library, the compiler and the tools build with none. *Not yet enforced, and `unsafe function` and `unsafe implement` are not yet accepted; see the rollout in [section 15.5](#155-memory-safety).*
+An unsafe operation outside `unsafe` is reported as a warning (`W0019`) while existing code moves its operations into blocks, and becomes an error (`E0462`) at 2.0. *Not yet enforced, and `unsafe function` and `unsafe implement` are not yet accepted; see the rollout in [section 15.5](#155-memory-safety).*
 
 ### 6.12 Inline Assembly
 
@@ -4711,14 +4712,14 @@ before borrowing those arguments for writing. Types that refer to themselves are
 built with raw pointers inside `unsafe`.
 
 **The rollout.** These rules arrive in phases, and each new refusal arrives first as a
-warning, so that existing code can move to them, and becomes an error once the
-standard library, the compiler and the tools build with none:
+warning, so that existing code can move to them, and becomes an error at 2.0
+([section 25.1](#251-the-language)):
 
 | phase | rules | today |
 |---|---|---|
 | 1 | initialisation of every local (rule 2: `E0219`); a reference carried out of its function through a local, a by-value parameter or a by-value receiver (rule 4, `E0455`); generic bodies checked once against their own type parameters; the shift check; `unsafe` no longer accepting the reads of [section 15.3](#153-move-checking) that release a value twice | initialisation enforced, for a local of every type; a reference carried out of its function enforced; `unsafe` accepting none of those reads enforced, a take written `pointer::read`; generic bodies checked once enforced; the shift check enforced (`E0464` for a constant amount) |
 | 2 | unsafe operations (rule 7): warning `W0019`, then `E0462` | not yet |
-| 3 | views (rule 3): warning `W0020`, then `E0461`; collections hand out `&T` instead of `T*` | not yet |
+| 3 | views (rule 3): warning `W0020`, then `E0461` | not yet |
 | 4 | loans and shared-or-writable (rules 5 and 6): warnings `W0021` and `W0022`, then `E0450` and `E0451` | not yet |
 | 5 | threads (rule 8) | not yet |
 | 6 | the collections' change counters (rule 9) | not yet |
@@ -5654,7 +5655,8 @@ generator.shuffle(&cards);
 
 ### 19.5 Stability
 
-What 1.0 promises about the standard library, by tier:
+What 1.0 promises about the standard library, by tier (the promises about the
+language and the tools are in [section 25](#25-stability)):
 
 - **Stable**: every module not named below. A stable declaration keeps its name, its signature and its behaviour through every 1.x release; additions are made beside it. Networking's foundations are stable: the address types (`net::address`: IP and socket addresses, `Url`), DNS resolution and the TCP and UDP sockets.
 - **Preview**: `net::http`, `net::http2`, `net::ws` and `net::tls`. They work and are tested, and they may change shape in a 1.x release: a handler is a plain function, a body is read and written whole, and every failure is an `IoError`, each of which is expected to change.
@@ -5877,7 +5879,7 @@ Code-generation knobs.
 ```ini
 [compiler]
 debug      = false                  # compiler logging, as --log=debug
-optimize   = "O2"                   # O0 | O1 | O2 | O3 (default O2)
+optimize   = "O2"                   # O0 | O1 | O2 | O3 (default: the profile's)
 emit_llvm  = false                  # also write LLVM IR (.ll) beside the object
 no_std     = false                  # build without linking the standard library
 no_runtime = false                  # freestanding: no crt0 / libc; the runtime's own entry
@@ -6007,20 +6009,21 @@ Under `unwind`:
   the catch is reported and unwound as any other.
 
 **Build profiles.** A build runs under a named *profile* that supplies a
-default optimization level and debug-info setting and names the per-profile
-cache subtree. Two are built in:
+default optimization level, debug-info setting and overflow checking, and
+names the per-profile cache subtree. Two are built in:
 
-| Profile             | Optimization | Debug info   |
-| ------------------- | ------------ | ------------ |
-| `release` (default) | `O2`         | off          |
-| `debug`             | `O0`         | DWARF (`-g`) |
+| Profile           | Optimization | Debug info   | Overflow checks |
+| ----------------- | ------------ | ------------ | --------------- |
+| `debug` (default) | `O0`         | DWARF (`-g`) | on              |
+| `release`         | `O2`         | off          | off             |
 
-Set the default in cryoconfig, or pick one per build with `--release` / `--dev`
-(`--dev` = the `debug` profile) / `--profile=NAME`:
+A build that names no profile is a `debug` build. Set another default in
+cryoconfig, or pick one per build with `--release` / `--dev` (`--dev` = the
+`debug` profile) / `--profile=NAME`:
 
 ```ini
 [profile]
-default = "release"                 # release | debug
+default = "release"                 # debug | release
 ```
 
 An explicit `[compiler] optimize` overrides the level of the profile the
@@ -6075,8 +6078,8 @@ compiler builds one first, with itself.  Where the stdlib lives is no part
 of the key: a program names a stdlib file `stdlib/` followed by its path
 below the stdlib's root, in a panic's location and in debug info, so an
 archive is the same bytes whichever copy of the stdlib it was built from, and
-a release ships the archives of the default profiles (release and `--dev`)
-built.  A build on the
+a release ships the archives of the two built-in profiles (`--dev` and
+`--release`) built.  A build on the
 native heap (`native_alloc`), and a `[lib]` built on its own, compile the
 stdlib modules they reach.
 
@@ -6164,7 +6167,7 @@ edge     = { git = "https://example.com/edge.git", branch = "next" }
 exact    = { git = "https://example.com/exact.git", rev = "4f1c0d2e9a7b3c5d6e8f0a1b2c3d4e5f6a7b8c9d" }
 ```
 
-A dependency is a library: its `cryoconfig` has a `[lib]` section, and the namespace its `lib.cryo` declares is the one a program imports it by. **A library's version is the `version` key of its `[lib]`** - `MAJOR.MINOR.PATCH`, optionally with a pre-release (`1.0.0-rc.1`) and build metadata after `+` - and nothing else: no git tag, branch name or lock entry says what version a library is. A cryoconfig whose `[lib] version` is not a version is refused when it is read. `cryo init --type=library` writes `version = "0.1.0"`, and a library's build names its version (`Building regex 0.1.0 [release]`).
+A dependency is a library: its `cryoconfig` has a `[lib]` section, and the namespace its `lib.cryo` declares is the one a program imports it by. **A library's version is the `version` key of its `[lib]`** - `MAJOR.MINOR.PATCH`, optionally with a pre-release (`1.0.0-rc.1`) and build metadata after `+` - and nothing else: no git tag, branch name or lock entry says what version a library is. A cryoconfig whose `[lib] version` is not a version is refused when it is read. `cryo init --type=library` writes `version = "0.1.0"`, and a library's build names its version (`Building regex 0.1.0 [debug]`).
 
 A git dependency names a commit by at most one of `tag`, `branch` or `rev` (a commit id); with none, it is the head of the repository's default branch. It may set `subdir` (the path to the dependency's `cryoconfig` inside the repo). Tags are never required, and Cryo never searches a repository's history or tags for a version. The name on the left is local to the cryoconfig that writes it: it labels the dependency in messages and names its output folder, and nothing else.
 
@@ -6275,9 +6278,9 @@ Accepted by `build` / `run` / `test` / `check` as noted; run `cryo help flags` o
 | `--target=TRIPLE`     | Cross-compile for an LLVM target triple. `x86_64-pc-windows-gnu` links to a `.exe` via mingw-w64; other x86-64 triples emit object files only; another architecture is `E0647`. |
 | `--opt-level=N`       | Optimization level `0`..`3`; overrides the profile and `[compiler] optimize`.                                                           |
 | `-g`, `--debug-info`  | Emit DWARF debug info.                                                                                                                  |
-| `--release`           | Build with the `release` profile (O2, no debug info).                                                                                   |
+| `--release`           | Build with the `release` profile (O2, no debug info, no overflow checks).                                                               |
 | `--release-static`    | Static-link libLLVM + the C++ runtime into a self-contained binary for distribution, with `[link.release-static]` in place of `[link.unix]` (Linux host only; implies `--release`). |
-| `--dev`               | Build with the `debug` profile (O0 + DWARF).                                                                                            |
+| `--dev`               | Build with the `debug` profile (O0 + DWARF + overflow checks), the default when nothing selects a profile.                              |
 | `--profile=NAME`      | Build with a named profile (cache under `build/target/NAME/`).                                                                          |
 | `--no-incremental`    | Force a full build: skip the up-to-date short-circuit and the manifest/fingerprint write.                                               |
 | `--no-link`           | `cryo build` only: compile every module to its object and stop before the link, for any target. A library's archive is still made.     |
@@ -6307,3 +6310,89 @@ The compiler resolves the stdlib root from the first source that matches:
 Most installs need none of these: the binary-relative default (4) finds the stdlib shipped alongside `cryo`. Projects living outside the Cryo repo pin a specific stdlib with `[project] stdlib_root`.
 
 The root found is used as its canonical absolute path - `..` and `.` resolved, and on Windows its separators written `/` - however the source spelled it, so every stdlib file has one spelling in diagnostics, panic locations, debug information and the language server.
+
+---
+
+## 25. Stability
+
+Cryo is versioned `MAJOR.MINOR.PATCH`. This section says what version 1.0 promises
+for the whole 1.x series, and what it does not. Where a promise and the compiler
+disagree, the compiler is wrong, and a 1.x release fixes the compiler.
+
+### 25.1 The language
+
+**A program 1.0 accepts keeps compiling, with the same meaning, under every 1.x
+compiler.** Its syntax is accepted, its names resolve to the same declarations,
+its types are the same and it computes the same results. A 1.x release adds
+syntax, directives, library items and checks beside what exists; it does not take
+any of them away.
+
+The promise has these limits, each stated here so that none of them surprises:
+
+- **Bugs.** A program the specification refuses but the compiler accepted by
+  mistake may be refused by the release that fixes the mistake; where it can, the
+  refusal arrives first as a warning. A program whose behaviour the specification
+  leaves undefined (a read through a dangling pointer, a data race) has no meaning
+  to keep.
+- **Memory safety.** Phases 2 to 4 of [section 15.5](#155-memory-safety)
+  arrive in 1.x releases as warnings and become errors at 2.0. A 1.x release
+  never turns a program 1.0 accepts into a refused one for those rules.
+- **Warnings.** A 1.x release may add warnings, and may warn where it did not.
+  A warning never stops a build that does not ask for it; a build with `-Werror`
+  asks for it, and may stop.
+- **String literals.** An unannotated string literal is a `string` in 1.0
+  ([section 1.4](#14-literals)). A 1.x release may infer it as `Str` instead; a
+  literal whose type is written or asked for keeps that type.
+- **Reserved words.** The words reserved for future use (`macro`, `yield`,
+  `auto`, `unsigned`, `tuple`, `optional`; [section 1.2](#12-keywords) and
+  [section 21](#21-reserved-syntax)) and the reserved forms of section 21 may
+  gain a meaning in a 1.x release. No other word becomes a keyword before 2.0.
+
+### 25.2 The standard library
+
+The library's tiers are in [section 19.5](#195-stability): a Stable declaration
+keeps its name, its signature and its behaviour through 1.x, a Preview one may
+change shape, and an Unstable one may change in any release.
+
+**The collections hand out references.** Every accessor and iterator of `Array`,
+`Slice`, `Deque`, `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet` and `BinaryHeap`
+that gives access to an element without moving it (`first`, `last`, `front`,
+`back`, `peek`, `get_reference`, `get_mutable`, `get_or_insert`,
+`iterate_references`, `key_references`, `value_references`, `values_mutable`,
+`entries`, `range`, the `index` and `index_mutable` behind `xs[i]`, and their
+kin) returns a reference, `&T` or `mut &T`, and those signatures are Stable. The
+operations whose purpose is a raw address (`as_pointer`, `as_mutable_pointer`)
+keep returning pointers.
+
+### 25.3 The tools
+
+- **Commands and flags.** The commands of [section 24.1](#241-commands) and the
+  flags of [section 24.2](#242-build-flags) keep their names and their meaning.
+  A build that names no profile builds `debug`
+  ([section 23.2](#232-compiler)), through every 1.x release.
+- **Exit codes.** `cryo build`, `cryo check` and `cryo test` exit 0 when they
+  succeed and non-zero when they do not; `cryo run` exits with its program's
+  status, and a program exits 101 when it panics.
+- **cryoconfig.** Every key of [section 23](#23-project-configuration-cryoconfig)
+  keeps its meaning. A 1.x release may add keys and sections.
+- **`cryoconfig.lock`.** A 1.x compiler builds from a lock any earlier 1.x
+  compiler wrote. It may write a newer schema, which an older compiler then
+  refuses by name.
+- **Not promised:** the text of the compiler's messages (an error's code keeps
+  its meaning; its wording, notes, help and suggestions may change), the layout
+  `cryo fmt` writes, the build directory's layout below `target/`, the cache and
+  archive formats, `cryo interpret` and anything else a section marks as
+  experimental.
+
+### 25.4 What 1.0 does not promise
+
+- **No stable ABI.** The layout of a type, the way a function is called and the
+  names a function's symbol is given may change in any release, patch releases
+  included. Objects and archives built by different compiler versions are not
+  linked together; a build rebuilds everything a different compiler built. Only
+  `extern "C"` functions ([section 17](#17-foreign-function-interface)) and
+  `![repr(C)]` types ([section 16.3.2](#1632-reprc)) keep the C platform's ABI.
+- **Generated code.** Optimisation, compile times, the size of a program and
+  the order of its symbols may change in any release.
+- **Undocumented behaviour.** What this specification does not say is not
+  promised, even where every 1.0 compiler happens to agree.

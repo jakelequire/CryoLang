@@ -171,7 +171,9 @@ cryo run
 `cryo build` compiles to `build/hello` (the final binary is hoisted to the
 build root; intermediates live under `build/target/<profile>/`, grouped per
 package: `std/`, `local/`, and one subtree per dependency). `cryo run` builds
-and executes.
+and executes. Both build the `debug` profile (no optimisation, debug info,
+overflow checks) unless told otherwise; `--release` builds the optimised
+`release` profile.
 
 ---
 
@@ -355,7 +357,8 @@ Run with `cryo test`. See [`docs/cryo.md` section 20](./docs/cryo.md#20-testing)
 | Command                    | Description                                                       |
 | -------------------------- | ----------------------------------------------------------------- |
 | `cryo init [dir]`          | Scaffold a new project (`cryoconfig` + `src/main.cryo`).          |
-| `cryo build`               | Build the project in the current directory.                       |
+| `cryo build`               | Build the project in the current directory (`debug` profile).     |
+| `cryo build --release`     | Build the optimised `release` profile.                            |
 | `cryo build --opt-level=N` | Override the optimization level (`0`-`3`) for this build.         |
 | `cryo build -g`            | Emit DWARF debug info (source file/line) for gdb/lldb backtraces. |
 | `cryo run`                 | Build and execute.                                                |
@@ -387,7 +390,7 @@ entry_point  = "src/main.cryo"
 
 [compiler]
 debug     = false
-optimize  = "O2"                       # O0 (debuggable) .. O3; default O2
+optimize  = "O2"                       # O0 (debuggable) .. O3; default: the profile's
 
 [link]
 system = ["sqlite3"]                   # system libs (-l); see `cryo help config`
