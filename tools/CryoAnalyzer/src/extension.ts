@@ -185,10 +185,15 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
     outputChannel.appendLine(`Starting CryoLSP: ${serverPath}`);
     updateStatus('starting');
 
-    // Build server options
+    // The server's logging flags: `--debug` logs every area at debug level
+    // to its error stream, which is this extension's output channel, or to
+    // the file `--log-file` names.
     const args: string[] = [];
     if (config.debug) {
         args.push('--debug');
+    }
+    if (config.logFile) {
+        args.push('--log-file', config.logFile);
     }
 
     const serverOptions: ServerOptions = {
@@ -364,7 +369,11 @@ function reportServerVersion(
         `CryoLSP version ${serverInfo.version} (extension ${clientVersion})`
     );
 
-    if (serverInfo.version !== clientVersion) {
+    // The server reports `cryo version`'s string (`1.0.0-alpha.4073+3f9c2a1b`)
+    // and the extension is packaged at the release's number, so the two are
+    // compared by the release number before any `-` or `+`.
+    const releaseNumber = (version: string): string => version.split(/[-+]/)[0];
+    if (releaseNumber(serverInfo.version) !== releaseNumber(clientVersion)) {
         const hint =
             `CryoLSP version mismatch: server ${serverInfo.version} at ` +
             `${serverPath}, extension ${clientVersion}. Rebuild the server ` +

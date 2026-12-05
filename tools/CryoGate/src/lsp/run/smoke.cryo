@@ -1,7 +1,8 @@
 ///! The language server's behavioural checks, run against one built server.
 ///!
-///! Two kinds of check.  Protocol checks, written here: the lifecycle, the
-///! error replies, requests behind one that starts an analysis, a file
+///! Two kinds of check.  Protocol checks, written here: the lifecycle and
+///! the version the server reports, the error replies, its logging flags,
+///! requests behind one that starts an analysis, a file
 ///! outside any project typed one character at a time, an analysis released
 ///! with its project's last open document, and a jump into the
 ///! standard library followed the way an editor follows it (twice: with the
@@ -119,6 +120,7 @@ public type struct Smoke {
         if (only.is_none()) {
             run.protocol(&tally);
             run.protocol_errors(&tally);
+            run.logging(&tally);
             run.during_analysis(&tally);
             run.outside_project(&tally);
             run.retention(&tally);
@@ -170,7 +172,12 @@ public type struct Smoke {
     const COLD_SECONDS: i64 = 180;
 
     private start(&this, tally: mut &Tally, directory: Str, stdlib: Str, home: Option<Str>) -> Option<Server> {
-        return match (Server::start(Path::from(this.repository.as_str()), this.program.as_str(), directory, stdlib, home)) {
+        const no_arguments: Array<String> = Array::<String>::new();
+        return this.start_with(tally, &no_arguments, directory, stdlib, home);
+    }
+
+    private start_with(&this, tally: mut &Tally, arguments: &Array<String>, directory: Str, stdlib: Str, home: Option<Str>) -> Option<Server> {
+        return match (Server::start(Path::from(this.repository.as_str()), this.program.as_str(), arguments, directory, stdlib, home)) {
             Result::Ok(server)  => { Option::Some(server) }
             Result::Err(reason) => { tally.check(false, Str::new("the server starts"), reason.as_str()); Option::None }
         };
@@ -187,13 +194,50 @@ public type struct Smoke {
             Option::Some(server) => { server }
             Option::None         => { return; }
         };
-        const capabilities: Value = Smoke::initialize(&server, root.as_path().as_str(), tally, Str::new("protocol"));
+        const initialized: Value = Smoke::initialize(&server, root.as_path().as_str(), tally, Str::new("protocol"));
         for (name in Str::new("hoverProvider completionProvider definitionProvider semanticTokensProvider").split(" ")) {
-            tally.check(Reading::at(&capabilities, name).is_some(), f"protocol: advertises {name}".as_str(), Str::new(""));
+            tally.check(Reading::at(&initialized, f"capabilities.{name}".as_str()).is_some(), f"protocol: advertises {name}".as_str(), Str::new(""));
         }
-        const triggers: Array<String> = Reading::texts(&capabilities, Str::new("completionProvider.triggerCharacters"));
+        const triggers: Array<String> = Reading::texts(&initialized, Str::new("capabilities.completionProvider.triggerCharacters"));
         tally.check(Judges::holds(&triggers, Str::new(".")) && Judges::holds(&triggers, Str::new(":")) && Judges::holds(&triggers, Str::new("{")),
                     Str::new("protocol: completion is triggered by `.`, `:` and an import's `{`"), f"got {Judges::listed(&triggers).as_str()}".as_str());
+
+        // The version is what `cryo version` prints for this tree: VERSION,
+        // `-PRERELEASE` while there is one, numbered when the binary was
+        // stamped, then `+` and the build (`unknown` when unstamped).
+        const reported: Str = Reading::text(&initialized, Str::new("serverInfo.version"));
+        const stamp: PathBuf = Path::from(this.repository.as_str()).join(Str::new("compiler/src/compiler/utils/build_stamp.cryo"));
+        const stamp_text: String = File::read_text(stamp.as_path()).unwrap_or(String::new());
+        mut release: String = String::new();
+        for (name in Str::new("VERSION PRERELEASE").split(" ")) {
+            const opening: String = f"const {name}: string = \"";
+            const value: Str = match (stamp_text.as_str().split_once(opening.as_str())) {
+                Option::Some(parts) => {
+                    match (parts.second.split_once("\"")) {
+                        Option::Some(quoted) => { quoted.first }
+                        Option::None         => { Str::new("") }
+                    }
+                }
+                Option::None => { Str::new("") }
+            };
+            if (value.is_empty()) { continue; }
+            if (!release.is_empty()) { release.append("-"); }
+            release.append(value);
+        }
+        mut built: boolean = false;
+        match (reported.strip_prefix(release.as_str())) {
+            Option::Some(rest) => {
+                match (rest.split_once("+")) {
+                    Option::Some(parts) => {
+                        built = !parts.second.is_empty() && (parts.first.is_empty() || parts.first.starts_with("."));
+                    }
+                    Option::None => { }
+                }
+            }
+            Option::None => { }
+        }
+        tally.check(!release.is_empty() && built, Str::new("protocol: serverInfo.version is this tree's version and the build"),
+                    f"got '{reported}', this tree's release {release.as_str()}".as_str());
 
         const main: PathBuf = root.as_path().join(Str::new("src/main.cryo"));
         const text: String = File::read_text(main.as_path()).unwrap_or(String::new());
@@ -296,6 +340,41 @@ public type struct Smoke {
         server.notify(Str::new("exit"), Str::new("{}"));
         Smoke::exits_zero(&server, tally, Str::new("protocol errors"));
         server.stop();
+        Smoke::report_errors(&server, tally, failed_before);
+    }
+
+    /// The compiler's logging flags, passed as the editor extension passes
+    /// them, after the `--stdio` an editor adds: `--debug` with `--log-file`
+    /// writes the log of an analysis to the file, and nothing to the
+    /// server's error stream.
+    private logging(&this, tally: mut &Tally) -> void {
+        const label: Str = Str::new("logging");
+        tally.say(String::from_str(label));
+        const failed_before: i64 = tally.failed;
+        const scratch: TemporaryDirectory = match (TemporaryDirectory::create()) {
+            Result::Ok(directory) => { directory }
+            Result::Err(error)    => { tally.check(false, f"{label}: a scratch directory".as_str(), error.describe()); return; }
+        };
+        const log: PathBuf = scratch.path().join(Str::new("cryolsp.log"));
+        mut arguments: Array<String> = Array::<String>::new();
+        for (argument in Str::new("--stdio --debug --log-file").split(" ")) { arguments.push(String::from_str(argument)); }
+        arguments.push(String::from_str(log.as_path().as_str()));
+        const root: PathBuf = Path::from(this.fixtures.as_str()).join(Str::new("two_modules"));
+        mut server: Server = match (this.start_with(tally, &arguments, root.as_path().as_str(), this.stdlib.as_str(), Option::None)) {
+            Option::Some(server) => { server }
+            Option::None         => { return; }
+        };
+        const _: Value = Smoke::initialize(&server, root.as_path().as_str(), tally, label);
+        const main: PathBuf = root.as_path().join(Str::new("src/main.cryo"));
+        const uri: String = Locations::uri_for(main.as_path().as_str());
+        Smoke::open_document(&server, uri.as_str(), File::read_text(main.as_path()).unwrap_or(String::new()).as_str());
+        const published: boolean = Smoke::wait_published(&server, uri.as_str(), Smoke::COLD_SECONDS).is_some();
+        Smoke::shutdown(&server, tally, label);
+        server.stop();
+        const written: String = File::read_text(log.as_path()).unwrap_or(String::new());
+        tally.check(published && !written.is_empty() && server.errors.is_empty(),
+                    f"{label}: --debug and --log-file write an analysis's log to the file, not the error stream".as_str(),
+                    f"published {published}, {written.length()} bytes in {log.as_path().as_str()}, {server.errors.length()} error-stream lines".as_str());
         Smoke::report_errors(&server, tally, failed_before);
     }
 
@@ -688,9 +767,9 @@ public type struct Smoke {
             Option::Some(server) => { server }
             Option::None         => { return; }
         };
-        const capabilities: Value = Smoke::initialize(&server, fixture.root.as_str(), tally, fixture.name.as_str());
-        fixture.token_types = Reading::texts(&capabilities, Str::new("semanticTokensProvider.legend.tokenTypes"));
-        fixture.token_modifiers = Reading::texts(&capabilities, Str::new("semanticTokensProvider.legend.tokenModifiers"));
+        const initialized: Value = Smoke::initialize(&server, fixture.root.as_str(), tally, fixture.name.as_str());
+        fixture.token_types = Reading::texts(&initialized, Str::new("capabilities.semanticTokensProvider.legend.tokenTypes"));
+        fixture.token_modifiers = Reading::texts(&initialized, Str::new("capabilities.semanticTokensProvider.legend.tokenModifiers"));
         Smoke::open_fixture_documents(&server, &fixture);
         mut version: i64 = 1;
         const checks: Array<Value*> = Reading::elements(&fixture.specification, Str::new("checks"));
@@ -981,16 +1060,17 @@ public type struct Smoke {
 
     // ---- the lifecycle ------------------------------------------------------
 
-    /// `initialize` and `initialized`; the capabilities the server declared.
+    /// `initialize` and `initialized`; what the server answered: its
+    /// `capabilities` and its `serverInfo`.
     private static initialize(server: mut &Server, root: Str, tally: mut &Tally, label: Str) -> Value {
         const params: String = f"{{\"processId\":null,\"rootUri\":{Frames::quoted(Locations::uri_for(root).as_str()).as_str()},\"capabilities\":{{\"general\":{{\"positionEncodings\":[\"utf-16\"]}}}}}}";
         const answer: Option<Value> = server.request(Str::new("initialize"), params.as_str(), Smoke::COLD_SECONDS);
         tally.check(Smoke::has_result(&answer), f"{label}: initialize returns a result".as_str(), Str::new(""));
         server.notify(Str::new("initialized"), Str::new("{}"));
-        // The capabilities outlive the answer they arrived in, as a copy.
+        // The result outlives the answer it arrived in, as a copy.
         const text: String = match (&answer) {
             Option::Some(response) => {
-                match (Reading::at(&response, Str::new("result.capabilities"))) {
+                match (Reading::at(&response, Str::new("result"))) {
                     Option::Some(found) => { json::Json::to_text(found) }
                     Option::None        => { String::from_str(Str::new("{}")) }
                 }
@@ -998,7 +1078,7 @@ public type struct Smoke {
             Option::None => { String::from_str(Str::new("{}")) }
         };
         return match (json::Json::parse(text.as_str())) {
-            Result::Ok(capabilities) => { capabilities }
+            Result::Ok(result) => { result }
             Result::Err(_)           => { Value::Null }
         };
     }
