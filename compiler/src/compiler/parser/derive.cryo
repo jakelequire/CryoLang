@@ -82,10 +82,12 @@ type struct DeriveClause {
     text:    string;
     /// The clause with the space before it: what deleting it removes.
     removal: SourceSpan;
+    /// The errors reading the clause and the `where` after it reported.
+    errors:  int;
 
     static none() -> DeriveClause {
         return DeriveClause { written: false, span: SourceSpan::none(), entries: [], text: "",
-                              removal: SourceSpan::none() };
+                              removal: SourceSpan::none(), errors: 0 };
     }
 }
 
@@ -292,6 +294,7 @@ implement struct Parser {
     /// after the `where` is refused, and still read, so the implementations
     /// it asks for do not go missing as well.
     parse_derive_and_where(mut &this, header_from: i64, where_bounds: mut &[TraitBound]) -> DeriveClause {
+        const errors_before: int = this.error_count;
         mut clause: DeriveClause = DeriveClause::none();
         if (this.check(TokenType::KwWith)) { clause = this.parse_derive_clause(); }
         mut where_from: i64 = -1;
@@ -330,6 +333,7 @@ implement struct Parser {
                 for (mut i: i64 = 0; i < late.entries.length(); i++) { clause.entries.push(late.entries[i]); }
             }
         }
+        clause.errors = this.error_count - errors_before;
         return clause;
     }
 
@@ -371,13 +375,17 @@ implement struct Parser {
         }
         return DeriveClause { written: true, span: span, entries: entries,
                               text: this.tokens_text(clause_from, this.last_consumed_index() + 1),
-                              removal: removal };
+                              removal: removal, errors: 0 };
     }
 
     /// Generate the implementations `clause` asks of the type `decl`, just
     /// parsed, for the program to list beside it; or refuse the clause.
-    derive_implementations(mut &this, decl: DeclarationNode*, clause: &DeriveClause) -> void {
+    /// `errors_at_start` is the error count before the declaration was read:
+    /// a declaration whose own parse reported an error is only what recovery
+    /// made of it, and derives nothing.
+    derive_implementations(mut &this, decl: DeclarationNode*, clause: &DeriveClause, errors_at_start: int) -> void {
         if (!clause.written || decl == null) { return; }
+        if (this.error_count - errors_at_start > clause.errors) { return; }
         if (clause.entries.length() == 0) {
             this.refuse_derive(clause.span, "a `with` clause lists no traits",
                 "list the traits to implement, `with [Eq, Clone]`, or remove the clause",
@@ -477,7 +485,42 @@ implement struct Parser {
                                 "a derived JSON form writes an enum as its variant's name, which says nothing of the values a variant carries; implement it by hand",
                                 entry.removal, f"remove `{entry.text}` from the `with` clause, and implement it by hand");
                         } else {
-                            this.generate_implementation(decl, &shape, &entry, asked, i);
+                            // `Default` and `FromValue` reach each field's
+                            // implementation by `(Trait for Type)::member`,
+                            // whose type is written as an impl head's target
+                            // is: by name, with arguments, or a primitive
+                            // (`[T]` as the array type).  A field of another
+                            // shape cannot be named there.
+                            mut nameable: boolean = true;
+                            if (trait_item == LangItem::Default || trait_item == LangItem::FromValue) {
+                                for (mut f: i64 = 0; f < shape.fields.length(); f++) {
+                                    const field_type: TypeAnnotation* = shape.fields[f].type_annotation;
+                                    if (field_type == null) { continue; }
+                                    const named: boolean = match (*field_type) {
+                                        TypeAnnotation::Named(_)     => { true }
+                                        TypeAnnotation::Primitive(_) => { true }
+                                        TypeAnnotation::Generic(g)   => {
+                                            match (*g.base) {
+                                                TypeAnnotation::Named(_) => { true }
+                                                _                        => { false }
+                                            }
+                                        }
+                                        TypeAnnotation::Array(a)     => { a.size == ArrayAnnotation::heap_dynamic_size() }
+                                        _                            => { false }
+                                    };
+                                    if (named) { continue; }
+                                    const field_name: string = this.ctx.resolve_str(shape.fields[f].name);
+                                    const written: string = this.written_text_of(annotation_span(field_type));
+                                    // The entry's removal is offered once.
+                                    this.refuse_derive(annotation_span(field_type),
+                                        f"`{shape.type_name}` cannot derive `{entry.text}`: field `{field_name}` has type `{written}`, which the derived code cannot name",
+                                        f"a derived `{entry.text}` names each field's type as an implementation is written for it - by name, with type arguments, or a primitive - so a field of type `{written}` needs `{entry.text}` for `{shape.type_name}` written by hand".into_raw(),
+                                        if (nameable) { entry.removal } else { SourceSpan::none() },
+                                        f"remove `{entry.text}` from the `with` clause, and implement it by hand");
+                                    nameable = false;
+                                }
+                            }
+                            if (nameable) { this.generate_implementation(decl, &shape, &entry, asked, i); }
                         }
                     }
                 }
@@ -853,7 +896,7 @@ implement struct Parser {
                 const name: string = this.ctx.resolve_str(shape.fields[i].name);
                 const options: JsonFieldOptions = JsonFieldOptions::of(shape.field_nodes[i], name);
                 if (options.skip) { continue; }
-                const key: string = "\"" + options.key + "\"";
+                const key: string = f"{Str::new(options.key):?}".into_raw();
                 if (options.skip_none) {
                     const local: string = "written_" + fmt::format("%lld", i).into_raw();
                     written.push("const " + local + ": __derived_Value = this." + name + ".__derived_to_value(); "
@@ -901,7 +944,7 @@ implement struct Parser {
                 const options: JsonFieldOptions = JsonFieldOptions::of(shape.field_nodes[i], name);
                 const type_text: string = this.defaulted_type_text(field.type_annotation);
                 const local: string = "read_" + fmt::format("%lld", i).into_raw();
-                const key: string = "__derived_Str::new(\"" + options.key + "\")";
+                const key: string = f"__derived_Str::new({Str::new(options.key):?})".into_raw();
                 const by_default: string = "(__derived_Default for " + type_text + ")::default()";
                 const from_value: string = "(__derived_FromValue for " + type_text + ")::from_value";
                 if (options.skip) {
