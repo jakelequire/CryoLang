@@ -5,6 +5,7 @@
 #   scripts/build-release.sh linux     # static cryo + stdlib  -> dist/cryo-<ver>-linux-x86_64.tar.gz
 #   scripts/build-release.sh windows   # cross cryo.exe + DLL   -> dist/cryo-<ver>-windows-x86_64.zip
 #   scripts/build-release.sh extension # VS Code extension      -> dist/cryo-analyzer-<ver>.vsix
+#   scripts/build-release.sh version   # prints <ver>, the version every artifact is named by
 #
 # Produces the archive AND a sibling `.sha256` under dist/.  The version is
 # read from compiler/src/compiler/utils/build_stamp.cryo (the single source
@@ -65,8 +66,8 @@ for arg in "$@"; do
 done
 
 case "$PLATFORM" in
-    linux|windows|extension) ;;
-    *) echo "usage: build-release.sh <linux|windows|extension> [--allow-unsmoked] [--dynamic]" >&2; exit 1 ;;
+    linux|windows|extension|version) ;;
+    *) echo "usage: build-release.sh <linux|windows|extension|version> [--allow-unsmoked] [--dynamic]" >&2; exit 1 ;;
 esac
 
 . "${ROOT}/scripts/llvm-version.env"
@@ -74,8 +75,10 @@ esac
 # The version every artifact is named by, from BuildStamp's VERSION, and
 # while PRERELEASE is set, `-<PRERELEASE>.<commits>`, the count of commits
 # in HEAD's history - the number `cryo stamp` records and `cryo version`
-# prints, which orders the pre-releases as main's history does.  A
-# shallow clone counts only what it fetched, so it is refused.
+# prints, which orders the pre-releases as main's history does.  A label
+# whose last dot-separated part is a number (`rc.1`) names its pre-release
+# itself and gets no count.  A shallow clone counts only what it fetched,
+# so it cannot number one.
 read_constant() {
     grep -oE "const $1:[[:space:]]*string[[:space:]]*=[[:space:]]*\"[^\"]*\"" \
         "${ROOT}/compiler/src/compiler/utils/build_stamp.cryo" | sed -E 's/.*"([^"]*)".*/\1/'
@@ -84,11 +87,16 @@ VER="$(read_constant VERSION)"
 [ -n "$VER" ] || { echo "error: could not read VERSION from compiler/src/compiler/utils/build_stamp.cryo" >&2; exit 1; }
 PRERELEASE="$(read_constant PRERELEASE)"
 if [ -n "$PRERELEASE" ]; then
-    [ "$(git -C "$ROOT" rev-parse --is-shallow-repository)" = false ] \
-        || { echo "error: a shallow clone cannot number a pre-release; fetch the whole history (git fetch --unshallow)" >&2; exit 1; }
-    VER="${VER}-${PRERELEASE}.$(git -C "$ROOT" rev-list --count HEAD)"
+    VER="${VER}-${PRERELEASE}"
+    case "${PRERELEASE##*.}" in
+        ''|*[!0-9]*)
+            [ "$(git -C "$ROOT" rev-parse --is-shallow-repository)" = false ] \
+                || { echo "error: a shallow clone cannot number a pre-release; fetch the whole history (git fetch --unshallow)" >&2; exit 1; }
+            VER="${VER}.$(git -C "$ROOT" rev-list --count HEAD)" ;;
+    esac
 fi
 
+if [ "$PLATFORM" = version ]; then echo "$VER"; exit 0; fi
 echo "[build-release] cryo v${VER} -> ${PLATFORM}"
 mkdir -p "$DIST"
 
