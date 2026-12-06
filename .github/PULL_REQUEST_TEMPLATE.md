@@ -4,8 +4,8 @@
 
 ## Test plan
 
-- [ ] `make cryo` succeeds
-- [ ] `make selfhost-check` succeeds (required for changes in `compiler/` or `stdlib/`)
+- [ ] `make check-fast` and `make test-census` pass
+- [ ] `make verify` and `make selfhost-check` pass (required for changes in `compiler/`, `stdlib/` or `runtime/`)
 - [ ] Manually verified: <!-- describe what you ran and what you saw -->
 
 ## Notes for reviewers

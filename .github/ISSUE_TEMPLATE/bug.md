@@ -25,10 +25,10 @@ If it's a build-chain issue, the exact `make` invocation.
 
 ## Environment
 
-- Cryo: `cryo --version`
+- Cryo: `cryo version --verbose`
 - OS:
-- LLVM/Clang: `llvm-config-20 --version`, `clang++-20 --version`
+- How Cryo was installed (installer, .deb, .msi, archive, from source):
 
 ## Additional context
 
-<!-- Logs, IR dumps (--ir), AST dumps (--ast), anything else relevant. -->
+<!-- Logs, LLVM IR (--emit-llvm), AST dumps (--ast), anything else relevant. -->

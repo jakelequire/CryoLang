@@ -18,4 +18,4 @@ labels: enhancement
 
 ## Additional context
 
-<!-- Prior art in other languages, related issues, etc. -->
+<!-- Related issues, prior art, anything else relevant. -->

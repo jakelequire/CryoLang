@@ -1,7 +1,7 @@
 # Contributing to Cryo
 
-Thanks for your interest in Cryo. Releases follow semver from 1.0.0 onward;
-expect ongoing development on top of a stable surface.
+Thanks for your interest in Cryo. Releases follow semantic versioning;
+section 25 of `docs/cryo.md` says what a 1.x release keeps stable.
 
 ## Repository layout
 
@@ -16,13 +16,17 @@ expect ongoing development on top of a stable surface.
 ## Building
 
 ```bash
-make cryo                # ~15 s; builds the self-hosted compiler via bin/cryo
-make selfhost-check      # ~50 s; 6-stage byte-identity gate (3 rounds)
-make test                # runs the test suite via the freshly-built compiler
+make cryo                # build the compiler (compiler/build/cryo) with bin/cryo
+make test-census         # the unit, compile-fail and project suites, counts checked
+make check-fast          # the test tools' own tests and the pins' integrity
+make verify              # every gate at once; with a baseline, proves what a change moved
+make selfhost-check      # the compiler rebuilds itself to identical bytes, Linux and Windows
+make help                # every target, and everything each one changes
 ```
 
-To run the resulting compiler from anywhere on your `PATH`, run
-`./install.sh` after `make cryo`.
+`make install` (`./install.sh --dev`) links the repository's compiler and
+standard library into your `PATH`. `docs/testing.md` says how to add a test
+and what each gate proves.
 
 ### Pinned binary (`bin/cryo`)
 
@@ -77,44 +81,43 @@ ar p runtime/.bin/x86_64-pc-linux-gnu/hosted-unwind/<key>/libcryort.a Sys.o | fi
 
 Use the GitHub issue tracker. The bug-report template asks for:
 
-- `cryo --version` output.
-- Your OS and the LLVM/Clang version you have installed.
-- The smallest reproducer you can produce.
+- `cryo version --verbose` output.
+- Your OS, and how you installed Cryo.
+- The smallest program that shows the problem.
 
 ## Submitting changes
 
 1. Fork the repo and branch off `main`.
-2. Make your change. **Don't touch `legacy/bootstrap/`** - it's retired.
-3. Run `make selfhost-check` locally - your change must preserve the
-   stage-3 / stage-4 byte-identical fixed point.
-4. Open a PR using the provided template; explain *why* in the description.
+2. Make your change. **Don't touch `legacy/bootstrap/`**: it is retired and
+   does not build against the current language.
+3. Run `make check-fast` and `make test-census`. For a change to the
+   compiler, the standard library or the runtime, run `make verify` and
+   `make selfhost-check` too: the compiler must still rebuild itself to
+   identical bytes. CI runs only on `main`, so these local runs are the
+   checks a branch gets.
+4. Open a pull request using the template, and explain *why* in the
+   description.
 
 ## Style
 
-A few conventions worth knowing:
+- Fix the root cause, not the symptom.
+- A struct's methods go in its body; `implement` blocks are for traits, for
+  enum methods, and for a type split across files.
+- Names are written out in full: `declaration`, not `decl`.
+- If the compiler needs a feature the committed `bin/cryo` lacks, land the
+  compiler change first, refresh the pin with `make pin`, then use the
+  feature.
 
-- Prefer fixes at the root cause over workarounds.
-- Don't add backwards-compatibility shims for code that's never shipped.
-- If a change in `compiler/` exposes a bug in the pinned binary
-  (`bin/cryo` rejects or miscompiles new source), work around it in
-  `compiler/` or `stdlib/` until you can refresh the pin from the
-  fixed compiler in a follow-up.
-- New compiler-side helpers belong in `CodegenContext` /
-  `DeclarationIndex` / `InternTable` - not as inline string manipulation
-  inside codegen.
+## Limitations worth knowing
 
-## Known limitations
-
-- Stdlib resolution looks at `$CRYO_HOME/stdlib` (set by `install.sh`) or
-  the `stdlib_root` key in `cryoconfig`, with `<repo>/stdlib` as the
-  in-tree fallback. There is no system package path.
-- Async / await / coroutines parse but do not lower.
-- No package registry. Dependencies resolve via git URL with a lockfile
-  and content-addressed cache.
-- Cross-compilation is limited to Linux -> x86_64 Windows via mingw-w64
-  (`--target=x86_64-pc-windows-gnu`); otherwise the host toolchain is the target.
-- `process::Command` is POSIX-first (`fork` + `execve`); a partial Windows
-  (`CreateProcessA`) path exists with known gaps (`Stdio::Null` / `Fd` fall back
-  to inherit, env/cwd not fully applied).
-- The shipped tooling is `tools/CryoLSP` (the LSP server, `make lsp`) and
-  `tools/CryoAnalyzer` (the VS Code extension, `make install-lsp`).
+- The standard library is found by `--stdlib`, `$CRYO_STDLIB`,
+  `$CRYO_HOME/stdlib`, the directory beside the binary, the project's
+  `stdlib_root`, then `<project>/../stdlib`, in that order
+  (`cryo help stdlib`).
+- No package registry: dependencies come from git, with a lock file and a
+  content-addressed cache.
+- Cross-compilation is between x86-64 Linux and x86-64 Windows only.
+  Either host compiles for the other with `--target=<triple>`; linking a
+  Windows program on Linux needs mingw-w64.
+- On Windows, `process::Command` cannot deliver signals other than `kill`
+  and, to a process group, `interrupt`.
