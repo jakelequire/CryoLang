@@ -58,11 +58,11 @@ A test is a `![test]` function returning `Result<(), TestError>`:
 | Helper | Checks |
 | --- | --- |
 | `expect(cond, msg)` | `cond` is true |
-| `expect_true(cond)` / `expect_false(cond)` | boolean |
+| `expect_true(cond, msg)` / `expect_false(cond, msg)` | boolean |
 | `expect_equal(a, b)` / `expect_not_equal(a, b)` | equality |
 | `expect_close_f64(a, b, eps)` | float within tolerance |
-| `expect_some(opt)` / `expect_none(opt)` | `Option` shape |
-| `expect_ok(res)` / `expect_error(res)` | `Result` shape |
+| `expect_some(&opt, msg)` / `expect_none(&opt, msg)` | `Option` shape |
+| `expect_ok(&res, msg)` / `expect_error(&res, msg)` | `Result` shape |
 | `bail(msg)` / `bail_other(msg)` | fail immediately |
 
 Each assertion returns a `Result<(), TestError>`; propagate failures with the
@@ -77,6 +77,12 @@ Each assertion returns a `Result<(), TestError>`; propagate failures with the
   by name (see "Test children" below).
 
 ```cryo
+![config(testing)]
+namespace MyApp::Tests::Panics;
+
+import std::core::intrinsics;
+import std::test::*;
+
 ![test]
 ![should_panic]
 function rejects_out_of_range() -> Result<(), TestError> {
@@ -103,6 +109,13 @@ exit when it panics. The per-test timeout applies to the child as well. A
 name no test child has makes the child print an error and exit 2.
 
 ```cryo
+![config(testing)]
+namespace MyApp::Tests::TestChildren;
+
+import std::fmt;
+import std::process::command::{ Command, Output };
+import std::test::*;
+
 ![test_child]
 function prints_ready() -> Result<(), TestError> {
     fmt::print("ready");
@@ -111,7 +124,7 @@ function prints_ready() -> Result<(), TestError> {
 
 ![test]
 function a_test_child_runs_by_name_and_exits_zero() -> Result<(), TestError> {
-    const command: Command = TestChild::command(Str::new("CryoTests::Tests::TestChildren::prints_ready"))?;
+    const command: Command = TestChild::command(Str::new("MyApp::Tests::TestChildren::prints_ready"))?;
     const output: Output = command.output()?;
     return expect_equal(output.status().exit_code(), Option::Some(0));
 }
@@ -124,6 +137,8 @@ seeded RNG, a probe allocator, a socket. The `Fixture` trait standardizes the
 setup half; the value's `Drop` impl is the teardown:
 
 ```cryo
+import std::test::error::{ TestError };
+
 type trait Fixture {
     static setup() -> Result<This, TestError>;
 }
@@ -139,37 +154,38 @@ test killed for its time limit - is the one path `Drop` cannot cover; there the
 OS reclaims everything.
 
 ```cryo
-type struct TmpDir { path: String; }
+![config(testing)]
+namespace MyApp::Tests::Files;
 
-// Define setup() ONCE, in the Fixture impl. A second inherent setup() that
-// called TmpDir::setup() would resolve to the trait static and recurse.
-implement trait Fixture for struct TmpDir {
-    static setup() -> Result<TmpDir, TestError> {
-        return Result::Ok(TmpDir { path: make_temp_dir() });
-    }
+import std::fs::file::{ File };
+import std::fs::temporary::{ TemporaryDirectory };
+import std::test::*;
+
+type struct Workspace {
+    directory: TemporaryDirectory;
 }
-implement trait Drop for struct TmpDir {
-    drop(mut &this) -> void { remove_dir_all(this.path.as_str()); this.path.drop(); }
+
+implement trait Fixture for struct Workspace {
+    static setup() -> Result<Workspace, TestError> {
+        const directory: TemporaryDirectory = TemporaryDirectory::create()?;
+        return Result::Ok(Workspace { directory: directory });
+    }
 }
 
 ![test]
 function writes_then_reads() -> Result<(), TestError> {
-    mut dir: TmpDir = match (TmpDir::setup()) {
-        Result::Ok(v)  => { v }
-        Result::Err(e) => { return Result::Err(e); }
-    };
-    // `dir` is torn down on EVERY path below, including the failing `?`.
-    write_file(dir.path.as_str(), Str::new("hi"))?;
-    return expect_equal(read_file(dir.path.as_str()), Str::new("hi"));
+    const workspace: Workspace = Workspace::setup()?;
+    // The directory is removed on every path below, the failing `?` included.
+    File::write_text(workspace.directory.path().join("note.txt").as_path(), "hi")?;
+    const text: String = File::read_text(workspace.directory.path().join("note.txt").as_path())?;
+    return expect_equal(text.as_str(), Str::new("hi"));
 }
 ```
 
-This is plain RAII - no closures - so the body calls `expect_*` directly. Cryo
-v1.0 does not provide a `with_fixture(|f| ...)` closure combinator: a closure
-passed to a generic helper cannot call the generic `expect_*` assertions, which
-would make such a combinator unusable for real tests. The trait still earns its
-place - it names the convention and is the dispatch point a future
-`![test(fixture = T)]` directive would call.
+`Workspace` needs no `Drop` of its own: dropping it drops its
+`TemporaryDirectory`, whose `Drop` removes the directory. This is plain RAII, so
+the body calls `expect_*` directly. There is no combinator that hands a fixture
+to a closure; the trait names the convention.
 
 > The `Fixture` *trait* (a code-level setup/teardown concept) is unrelated to the
 > repo's `tests/fixtures/` directory, which holds static **test-data assets**
@@ -182,7 +198,10 @@ per-row failure with `prefix_case(index, e)` so the message names the offending
 row (`case [2]: ...`):
 
 ```cryo
-import std::test::table;
+![config(testing)]
+namespace MyApp::Tests::Doubling;
+
+import std::test::*;
 
 type struct Case { input: i32; want: i32; }
 
