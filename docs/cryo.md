@@ -748,7 +748,7 @@ argument is never written:
 ```cryo
 type struct Cell<T> {
     value: T;
-    map<U, F>(&this, f: F) -> U where F: (T) -> U { return f(this.value); }
+    map<U, F>(&this, f: F) -> U where F: (T) -> U, T: Copy { return f(this.value); }
 }
 
 function main() -> i32 {
