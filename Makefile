@@ -201,7 +201,7 @@ EXT_ID        := cryolang.cryo-analyzer
 EXT_VSIX      := $(EXT_DIR)/cryo-analyzer.vsix
 
 .DEFAULT_GOAL := help
-.PHONY: help cryo cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check check-fast lsp-check cross-check vendor-check deps-flow api-index api-index-check doc-coverage-check doc-coverage-update doc-snippets-check examplesexamples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
+.PHONY: help cryo cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check check-fast lsp-check cross-check vendor-check deps-flow api-index api-index-check doc-coverage-check doc-coverage-update doc-snippets-check examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
         pin-impl pin-linux-impl pin-windows-impl _pin-windows-do verify-pin verify-pin-clean incremental-check \
         install uninstall clean lsp install-lsp cryogate cryosmith cryosmith-selftest smith-corpus-pin smith-coverage release release-linux release-windows release-extension install-check
 
