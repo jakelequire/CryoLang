@@ -107,6 +107,7 @@ DirectiveArg       ::= StringLit | Ident | NumLit | BoolLit
 (*  Declarations =============================================== *)
 
 VarDecl            ::= ("const" | "mut") BindingName ":" Type ("=" Expr)? ";"
+                     | ("const" | "mut") BindingName "=" Expr ";"
                      | ("const" | "mut") StructDestructure ":" Type "=" Expr ";"
                      | ("const" | "mut") TuplePattern (":" Type)? "=" Expr ";"
 (*  Struct-destructuring binding: moves each named field of a struct value
@@ -322,6 +323,7 @@ ImplBlock          ::= "implement" ( Generics | "<" ">" )?
                        (* the kind of the type named after it; any
                           other is refused (E0319) *)
                        TargetType
+                       ("where" WhereClause)?
                        "{" MethodImpl* "}"
 TargetType         ::= QualName GenericArgs?
                        (* a QualName naming an alias names its target,
@@ -419,6 +421,9 @@ Primary            ::= Literal
                      | "await"  Expr           (* only inside an `async` body; see cryo.md section 18 *)
                      | "yield"  Expr?          (* parsed; no generator semantics yet (cryo.md section 21) *)
                      | "(" Expr ")"
+                     | "(" Expr "," ")"                   (* a one-element tuple *)
+                     | "(" Expr ("," Expr)+ ","? ")"      (* a tuple *)
+                     | "()"                               (* the unit value *)
                      | ImplQualPath
 
 ImplQualPath       ::= "(" Type "for" Type ")" "::" MemberName TurbofishArgs?
@@ -584,6 +589,9 @@ Primitive          ::= "void" | "boolean" | "char" | "string"
                      | "uint" | "u8" | "u16" | "u32" | "u64" | "u128"
                      | "float" | "f32" | "f64" | "double"
                      | "usize" | "isize"
+                     | "never"                           (* the type of an expression that
+                                                          does not finish: a call to a
+                                                          `-> never` function *)
 
 Literal            ::= NumLit | StringLit | CharLit | BoolLit
 NumLit             ::= IntLit | FloatLit
@@ -594,8 +602,8 @@ BinLit             ::= /* 0[bB][01][01_]*                       */
 OctLit             ::= /* 0[oO][0-7][0-7_]*                     */
 FloatLit           ::= /* [0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9]+)? */
                        FloatSuffix?
-TypeSuffix         ::= "u8" | "u16" | "u32" | "u64"
-                     | "i8" | "i16" | "i32" | "i64"
+TypeSuffix         ::= "u8" | "u16" | "u32" | "u64" | "u128"
+                     | "i8" | "i16" | "i32" | "i64" | "i128"
                      | "usize" | "isize" | FloatSuffix
 FloatSuffix        ::= "f32" | "f64"
 StringLit          ::= /* "..."  with implemented escapes; an f-prefix  */

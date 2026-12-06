@@ -1,7 +1,7 @@
 # The Cryo Language Reference
 
-> **Version:** 1.0.0 \
-> **Last revised:** October 2026
+> **Version:** 1.0.0-rc.1 \
+> **Last revised:** December 2026
 
 Cryo is a statically-typed, compiled systems language. It targets native machine code through LLVM 20, has a self-hosted compiler, and ships a standard library written entirely in itself. Three principles shape the language:
 
@@ -13,7 +13,7 @@ Cryo is a statically-typed, compiled systems language. It targets native machine
 
    **1.0 enforces:** ownership, moves and destructors are checked at compile time; borrowing is designed and documented, and its enforcement arrives in 1.x. Until it does, a program 1.0 accepts can keep a reference past its owner, change a place while a reference to it is read, and use a raw pointer outside `unsafe`; [section 15.5](#155-memory-safety) lists what 1.0 checks and what it leaves to the program's author.
 
-The rest of this document is organised by feature area. Examples are runnable against the current compiler; anything aspirational is marked.
+The rest of this document is organised by feature area. An example with a `main` is a complete program that builds and runs as written; a shorter one shows only the declarations or statements its rule is about. A rule the compiler does not enforce yet says so where it is stated.
 
 ---
 
@@ -1046,8 +1046,8 @@ function sum<I>(mut it: I) -> i32 where I: Iterator<i32> { ... }
 **One concrete type per site.** An opaque return names a single underlying
 type - every `return` in the body must produce the same one. Two iterators of
 different concrete types cannot be returned from one `implement Trait`
-function (that would require a dynamically-dispatched trait object, which Cryo
-does not provide).
+function; choosing among types at run time is what a trait object does
+([section 10.7](#107-trait-objects)).
 
 The trait argument carries the trait's associated item: `Iterator<i32>` is
 sugar for `Iterator<Item = i32>`, so a binding annotated `implement
@@ -1299,6 +1299,8 @@ function main() -> i32 {
 Inside a function marked `![caller_location]`, `location()` is instead the place of the call to that function: every call passes the address of its own `Location` as a hidden trailing argument, and a call made from inside another `![caller_location]` function passes on the one it was given, so a chain of them reports the first call outside the chain - its file, line, column and function. A lambda written in such a body is a function of its own and not `![caller_location]`: a place made in it is its own.  The standard library's index bounds check is marked this way, so an out-of-range `xs[i]` reports the line of the `xs[i]`, and so are `Option`'s `unwrap`, `unwrap_pointer` and `expect` and `Result`'s `unwrap`, `expect`, `unwrap_err` and `expect_err`, so their panic names the line that called them.  So is every other public function and method of the standard library that panics on an argument it was given - an index, a range or a position out of bounds, a zero size, step or capacity, an alignment that is not a power of two, a range whose low end is not below its high end, or arithmetic on a `Duration` or an `Instant` that leaves its range: `Array`'s `insert` and `remove`, `Layout::new`, `cmp::clamp`, `Iterator`'s `step_by`, `RandomSource`'s `next_range` and `d1 + d2` among them, though not an `async` one, where the directive is refused.  Such a function cannot be taken as a value (E0151), by its name, its path, or a static method's path: a call through the value would have no location to pass.  The type check refuses it, so `cryo check` and the editor report it.  The directive is refused on a variadic function or method (E0151): the hidden argument follows the written ones, and a variadic call's written arguments have no fixed end.  It is refused on an `async` function or method, and on a trait's `async` default body (E0151): the body runs when the future is polled, where no caller's location is passed.  On a trait method it marks the default body: each implementation that takes the default takes its caller's location with it, and one that writes the method itself marks its own method or does not.  A trait method with no default body has no body to mark, so the directive is refused there (E0151).
 
 ```cryo
+import std::core::intrinsics;
+
 ![caller_location]
 function expect_positive(n: i64) -> i64 {
     if (n <= 0) {
@@ -1623,9 +1625,14 @@ function note(digit: u64) -> u64 {
     return digit;
 }
 
+function combine(first: u64, second: u64) -> u64 {
+    return first + second;
+}
+
 function main() -> i32 {
     const s: u64 = note(1) + note(2) * note(3);   // trace is 123
     const c: u64 = combine(note(4), note(5));     // trace is 12345
+    if (s != 7 || c != 9 || trace != 12345) { return 1; }
     return 0;
 }
 ```
@@ -1856,7 +1863,7 @@ function add(a: int, b: int) -> int {
 - calling an `extern` function, or a function declared `unsafe function` - one whose contract its caller keeps, such as `Slice::from_raw` (a length the pointer's storage really has) and `pointer::read` (a value taken out of storage that will not release it again);
 - inline `asm`.
 
-`unsafe` is written in two more places, each a keyword before the declaration whose promise the program keeps, as `async` is written before a function. `unsafe function name(...)` declares a function whose caller keeps its contract, so a call to it is an unsafe operation; its body is checked as any other, and the unsafe operations it performs are each written in an `unsafe { }` block of their own. `unsafe implement trait Send for struct Box<T> where T: Send { }` declares that a type built on raw pointers may be moved to another thread (`Sync`: shared with one), which the compiler cannot see from its fields ([section 15.4](#154-the-send-and-sync-traits)); `Send` and `Sync` are implemented only so.
+`unsafe` is written in two more places, each a keyword before the declaration whose promise the program keeps, as `async` is written before a function. `unsafe function name(...)` declares a function whose caller keeps its contract, so a call to it is an unsafe operation; its body is checked as any other, and the unsafe operations it performs are each written in an `unsafe { }` block of their own. `unsafe implement<T> trait Send for struct Box<T> where T: Send { }` declares that a type built on raw pointers may be moved to another thread (`Sync`: shared with one), which the compiler cannot see from its fields ([section 15.4](#154-the-send-and-sync-traits)); `Send` and `Sync` are implemented only so.
 
 ```cryo
 import std::core::intrinsics::{ malloc, free };
@@ -4092,12 +4099,28 @@ A bare name is looked up through three tiers, innermost first:
 An inner tier shadows an outer one silently. A local named like an imported function is not a diagnostic, and an imported type named like a prelude type replaces it in that file:
 
 ```cryo
+// src/shapes.cryo
+namespace Shapes;
+
+type struct Option {
+    n: i32;
+}
+
+function twice(value: i32) -> i32 {
+    return value * 2;
+}
+```
+
+```cryo
+// src/main.cryo
+namespace Main;
+
 import Shapes::{ Option, twice };     // Shapes's own `Option` struct
 
 function main() -> i32 {
     const o: Option = Option { n: 3 };   // Shapes::Option, not the prelude's
     const twice: i32 = 4;                // a local; `twice` is that local below
-    return twice - 4;
+    return o.n + twice - 7;
 }
 ```
 
@@ -4113,7 +4136,8 @@ function u16() -> i32 { return 7; }
 function main() -> i32 {
     const top: u16 = u16::MAX;            // the primitive's constant
     const next: u16 = u16::wrapping_add(top, 2);
-    return u16();                         // the function
+    if (next != 1) { return 1; }
+    return u16() - 7;                     // the function, which returns 7
 }
 ```
 
@@ -4440,7 +4464,7 @@ Non-`Copy` bindings are tracked by a flow-sensitive analysis ([`passes/move_chec
 - binding a non-`Copy` value to a new name (`const b: T = a;`),
 - assigning a non-`Copy` value into a slot (`x = a;`),
 - placing a non-`Copy` value into an aggregate literal,
-- passing a non-`Copy` value to a function or method parameter that is **not** a reference type (`fn f(t: T)` moves; `fn f(t: &T)` borrows), and
+- passing a non-`Copy` value to a function or method parameter that is **not** a reference type (`function f(t: T)` moves; `function f(t: &T)` borrows), and
 - calling `binding.drop()` or any method whose receiver is taken by value (`this` or `mut this`).
 
 A branching expression's value is the value of the branch that ran, so where an `if` expression, a `?:` or a `match` expression is itself at a move site, the value each branch yields is moved there: `const c: T = if (f) { a } else { make() };` moves `a` when `f` holds, and only then. A binding moved on some branches only, by yielding it or inside the branch (`if (f) { take(a) } else { 0 }`), is possibly moved after the expression, so a later use is refused (`E0452`) as after an `if` statement that moves it in one branch; at scope exit it is released on exactly the paths that kept it.
@@ -4620,7 +4644,7 @@ What the rule does **not** do is make `Send` a safety guarantee:
   type built on raw pointers that shares them soundly - `Box`, `Arc`, `Array`,
   `String`, `channel::Sender` - says so by implementing the marker traits, an
   unsafe declaration ([section 6.11](#611-unsafe-blocks)) with an empty body:
-  `unsafe implement trait Send for struct Array<T> where T: Send { }`. The
+  `unsafe implement<T> trait Send for struct Array<T> where T: Send { }`. The
   type's own `unsafe` code is what keeps the promise, and the bound limits it to
   the instances whose parts keep it too. Written without `unsafe`, an
   implementation of `Send` or `Sync` is refused. The structural rule then
@@ -4820,12 +4844,15 @@ A method declared in a trait body takes `![language]` and no other directive (`E
 A converter lets text be written where a `Str` or a `String` is declared, without spelling the constructor each time:
 
 ```cryo
+import std::fmt;
+
 const GREETING: Str = "Hello, world!";       // Str::new("Hello, world!")
 
 function main() -> int {
     const local: Str = "local";               // Str::new("local")
-    mut owned: String = "owned";              // String::from_string("owned")
+    const owned: String = "owned";            // String::from_string("owned")
     print_view("argument");                   // print_view(Str::new("argument"))
+    fmt::println(f"{GREETING} {local} {owned}");
     return 0;
 }
 
@@ -5091,19 +5118,27 @@ imported function does: `private mut gv_counter: i32;` keeps it to its module.
 
 For larger C libraries, transcribing every signature by hand is error-prone. Cryo can import a C header directly. The compiler drives **libclang** (Clang's stable C API), which parses the header and generates Cryo declarations for the functions **and the structs, unions, enums, and typedefs** it finds.
 
+```c
+// src/my_header.h
+typedef struct Point { int x; int y; } Point;
+```
+
 ```cryo
+// src/main.cryo
+namespace Main;
+
+import std::fmt;
+
 extern module c := "C" {
-    #include <stdio.h>       // angle: system include search path
-    #include <stdlib.h>
+    #include <ctype.h>       // angle: system include search path
     #include "./my_header.h" // quoted: relative to this source file
 }
 
 function main() -> int {
-    c::printf("Value: %d\n", 42);
-    const buf: void* = c::malloc(256);
-    c::free(buf);
+    const upper: i32 = c::toupper(97);
     // Imported C types are reached through the alias too:
     const p: c::Point = c::Point { x: 1 as i32, y: 2 as i32 };
+    fmt::println(f"{upper as char} {p.x + p.y}");
     return 0;
 }
 ```
@@ -5407,9 +5442,13 @@ The owned-value rewrite is always available, and it is the idiom the standard li
 ```cryo
 import std::future;
 
+async function answer() -> i32 {
+    return 42;
+}
+
 async function main() -> i32 {
-    const body: Str = await fetch("example.com");
-    return body.length() as i32;
+    const value: i32 = await answer();
+    return value - 42;
 }
 ```
 
@@ -5450,14 +5489,19 @@ const b: Result<i64, JoinError> = h2.join();
 Inside a task - an `async function main`, or any future an executor drives - `Task::spawn` starts another future on the executor polling the caller, and the task awaits the handle rather than blocking a worker on `join`. Each worker records its executor for the thread, which is where `Task::spawn` finds it; on any other thread there is no executor to find, and the call panics at its own place.
 
 ```cryo
+import std::future;
 import std::future::{ JoinHandle, Task };
+
+async function work(n: i64) -> i64 {
+    return n * 10;
+}
 
 async function main() -> i32 {
     const first: JoinHandle<i64> = Task::spawn(work(1));
     const second: JoinHandle<i64> = Task::spawn(work(2));
     const a: i64 = (await first).unwrap();
     const b: i64 = (await second).unwrap();
-    return (a + b) as i32;
+    return (a + b - 30) as i32;
 }
 ```
 
@@ -5580,7 +5624,7 @@ Each module of the standard library offers its common names one level up, from i
 Several standard library types implement the operator traits (§10.6):
 
 - `Duration`: `a + b`, `a - b`, `d * n` and `d / n` (`n: u64`). Each panics where its `checked_*` method answers `None`: a sum or product past the largest span, a difference below zero, a division by zero.
-- `Instant`: `later - earlier` is the `Duration` between them, saturating at zero as `duration_since` does; `instant + duration` and `instant - duration` panic where `checked_add` and `checked_subtract` answer `None`.
+- `Instant`: `later - earlier` is the `Duration` between them, saturating at zero as `saturating_duration_since` does; `instant + duration` and `instant - duration` panic where `checked_add` and `checked_subtract` answer `None`.
 - `HashSet` and `BTreeSet`: `a | b` (union), `a & b` (intersection), `a - b` (difference) and `a ^ b` (symmetric difference) build a new set of clones, leaving both operands as they were.
 - `Path` and `PathBuf`: `path / segment` is `path.join(segment)`, so `project / "src" / "main.cryo"` builds a `PathBuf`. A segment carrying a root of its own replaces the path: `path / "/etc"` is `/etc`.
 ### 19.2 Module Map
