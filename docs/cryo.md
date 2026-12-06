@@ -1982,13 +1982,30 @@ A name in a pattern - on its own or in a payload position - is a constant patter
 A payload-less path whose leading segments name a type means what the same path means as a value. A constant the type declares (`u32::MAX`, `Limits::TOP`, an enum's own constant, one reached through an alias of the type) is a constant pattern; a variant of an enum stays that variant. A type cannot declare a constant and another member by one name, so the two never compete. Through a type that is not an enum, a leaf naming no constant is refused: a method is not a constant (`E0113`), and a leaf the type does not declare names nothing (`E0201`).
 
 ```cryo
+// src/errors.cryo
+namespace errors;
+
+const NOT_FOUND: u32 = 404;
+const DENIED: u32 = 403;
+```
+
+```cryo
+// src/main.cryo
+namespace Main;
+
 import errors::{ NOT_FOUND };
 
-match (code) {
-    NOT_FOUND           => { 1 }   // compares against errors::NOT_FOUND
-    errors::DENIED      => { 2 }   // a qualified constant
-    u32::MAX            => { 4 }   // a constant the type declares
-    other               => { 3 }   // not a constant: binds the subject
+function classify(code: u32) -> i32 {
+    return match (code) {
+        NOT_FOUND           => { 1 }   // compares against errors::NOT_FOUND
+        errors::DENIED      => { 2 }   // a qualified constant
+        u32::MAX            => { 4 }   // a constant the type declares
+        other               => { 3 }   // not a constant: binds the subject
+    };
+}
+
+function main() -> i32 {
+    return classify(404) - 1;
 }
 ```
 
@@ -2035,17 +2052,23 @@ In each arm, the variables are introduced for the payload of that variant. The c
 **A binding of a `Copy` value is a copy taken when the arm is entered.** In a `match` on a variable by value, a binding not written `mut` whose payload is `Copy` holds the payload as it was when the arm was chosen: assigning the variable inside the arm does not change the binding, and writing the binding (where the variable is writable) does not change the variable. A name binding the whole subject (`whole => ..`) is the same. A binding written `mut`, and a binding of a payload that is not `Copy`, names the payload where it lies in the variable: a write to it writes the variable, and assigning the variable is seen through it. A `match` through a borrow or a pointer (`match (&x)`, `match (&this)`, `match (p)` with `p: T*`) binds every name inside the value it reaches, so `&value` of a binding points into that value.
 
 ```cryo
-mut v: Outer = Outer::X(7, Inner::A(11, 13));
-match (v) {
-    Outer::X(a, b) => {
-        v = Outer::Y(1);
-        // `a` is still 7 and `b` still Inner::A(11, 13)
+type enum Inner { A(i32, i32); B; }
+type enum Outer { X(i32, Inner); Y(i32); }
+
+function main() -> i32 {
+    mut v: Outer = Outer::X(7, Inner::A(11, 13));
+    match (v) {
+        Outer::X(a, b) => {
+            v = Outer::Y(1);
+            // `a` is still 7 and `b` still Inner::A(11, 13)
+        }
+        Outer::Y(_) => { }
     }
-    Outer::Y(_) => { }
-}
-match (v) {
-    Outer::Y(mut n) => { n = 5; }   // writes v: it is now Outer::Y(5)
-    Outer::X(_, _) => { }
+    match (v) {
+        Outer::Y(mut n) => { n = 5; }   // writes v: it is now Outer::Y(5)
+        Outer::X(_, _) => { }
+    }
+    return 0;
 }
 ```
 
@@ -2054,9 +2077,19 @@ If you don't need a payload, use `_`: `Option::Some(_) => { ... }`. A name an ar
 **An arm that gives away a value its pattern bound takes the subject apart.** A payload that is not `Copy` lies in the subject, so when an arm moves one out - passes it to a function that takes it by value, returns it, stores it - the subject is moved there, and using it afterwards is refused (`E0452`). The arm then owns every element its pattern reaches: each one it does not give away, whether a name binds it or a `_` stands for it, nested patterns included, is released when the arm ends, on whichever path it ends by, in element order, as the subject's own release would release it. An arm that only reads what it bound leaves the subject whole, released where it goes out of scope. A value whose type implements `Drop` is never taken apart, as a field is never moved out of a struct whose type does: its `drop` runs over the whole value, so giving away a name a pattern bound inside such a value, at any depth the pattern reaches, is refused (`E0453`). Read the payload where it lies, clone it, or match on a borrow (`match (&value)`); a name that binds the whole value may still be given away.
 
 ```cryo
-match (make_pair()) {
-    Two::Both(first, _) => { consume(first); }   // the second element is released here
-    Two::Neither => { }
+import std::collections::string::{ String };
+
+type enum Two { Both(String, String); Neither; }
+
+function make_pair() -> Two { return Two::Both(String::from("a"), String::from("b")); }
+function consume(text: String) -> void { }
+
+function main() -> i32 {
+    match (make_pair()) {
+        Two::Both(first, _) => { consume(first); }   // the second element is released here
+        Two::Neither => { }
+    }
+    return 0;
 }
 ```
 
@@ -2065,9 +2098,13 @@ An arm with alternatives does not know, where it ends, which alternative matched
 The alternatives of an or-pattern bind **one** variable per name, whichever alternative matched, so every alternative must bind the same names, each at the same type and each written `mut` alike; otherwise the arm is refused (`E0407`). Each alternative binds a name from the place it names, so `Shape::Left(_, v) | Shape::Right(v, _)` reads the second payload of a `Left` and the first of a `Right`, and `(0, x) | (x, 1)` reads whichever element its matching alternative names:
 
 ```cryo
-match (s) {
-    Shape::Circle(r) | Shape::Rectangle(r, _) => { r }   // one `r`, an f64 either way
-    Shape::Rectangle(w, h) | Shape::Circle(w) => { w }   // E0407: `h` is not bound in the second alternative
+type enum Shape { Circle(f64); Rectangle(f64, f64); }
+
+function size(s: Shape) -> f64 {
+    return match (s) {
+        Shape::Circle(r) | Shape::Rectangle(r, _) => { r }   // one `r`, an f64 either way
+        Shape::Rectangle(w, h) | Shape::Circle(w) => { w }   // error[E0407]: `h` is not bound in the second alternative
+    };
 }
 ```
 
@@ -2080,10 +2117,12 @@ A pattern is never written `a..b`: the range *expression* `a..b` stops before `b
 ```cryo
 import std::fmt::{ println };
 
-match (ch) {
-    '0'..='9'                       => { println("digit"); }
-    'a'..='z' | 'A'..='Z' | '_'     => { println("ident-start"); }
-    _                               => { println("other"); }
+function classify(ch: char) -> void {
+    match (ch) {
+        '0'..='9'                       => { println("digit"); }
+        'a'..='z' | 'A'..='Z' | '_'     => { println("ident-start"); }
+        _                               => { println("other"); }
+    }
 }
 ```
 
@@ -2092,17 +2131,21 @@ match (ch) {
 An arm may carry a **guard**: a boolean condition written `if (cond)` between the pattern and the `=>`. The guard is evaluated only after the pattern matches; if it is false, matching falls through to the next arm. Any bindings introduced by the pattern are in scope inside the guard.
 
 ```cryo
-match (n) {
-    x if (x > 100) => { 3 }
-    x if (x > 10)  => { 2 }
-    x if (x > 0)   => { 1 }
-    _              => { 0 }
+function size_class(n: i32) -> i32 {
+    return match (n) {
+        x if (x > 100) => { 3 }
+        x if (x > 10)  => { 2 }
+        x if (x > 0)   => { 1 }
+        _              => { 0 }
+    };
 }
 
-match (o) {
-    Option::Some(v) if (v > 5) => { v * 10; }
-    Option::Some(v)            => { v; }
-    Option::None               => { -1; }
+function scaled(o: Option<i32>) -> i32 {
+    return match (o) {
+        Option::Some(v) if (v > 5) => { v * 10 }
+        Option::Some(v)            => { v }
+        Option::None               => { -1 }
+    };
 }
 ```
 
@@ -2117,29 +2160,37 @@ The compiler checks that every possible value of the matched type is covered. Fo
 The tuple patterns of [section 2.6](#26-tuple-types) are also a `match` arm's pattern and an element of a variant's payload pattern. Each element is a name, `mut` and a name, `_`, a literal or range, a constant or a variant, or a nested tuple pattern. A name is a constant pattern or a binding by the rule a payload's name follows ([section 7.1](#71-pattern-forms)): one that names a constant where the pattern is written compares the element against it, and any other name, a local spelled like a constant included, binds. A path names a type's constant (`u32::MAX`), a qualified constant or a variant, as it does at the top of an arm. A literal, range, constant or variant element tests its element as that pattern tests a whole subject of the element's type: a literal's kind and a constant's type must be the element's own type (`E0200`), a constant must be of a type a pattern compares by value (`E0113`), a string element compares by content, and a string literal is never converted to another element type as it is to a whole subject. An arm matches when every element it tests matches, testing them in order; one that misses goes on to the next arm with the subject whole. A tuple pattern whose elements test nothing matches every tuple of its arity, so an unguarded arm of one covers the subject, or its variant's payload, as `_` would, and an arm after it is unreachable (`W0009`); one that tests an element covers only what it tests, as a literal pattern does: a `match` whose arms all test an element stops the program at run time when none matches, so the last arm is usually one that tests nothing. The subject or payload must be a tuple (`E0361`) of the pattern's arity (`E0362`); a pattern with fewer elements is offered the `, _` it lacks.
 
 ```cryo
-match (lookup(key)) {
-    Option::Some((count, total)) if (total > 0) => { count * 100 / total }
-    Option::Some((_, _))                        => { 0 }
-    Option::None                                => { -1 }
+function percent(found: Option<(i32, i32)>) -> i32 {
+    return match (found) {
+        Option::Some((count, total)) if (total > 0) => { count * 100 / total }
+        Option::Some((_, _))                        => { 0 }
+        Option::None                                => { -1 }
+    };
 }
 
-match (make_pair()) {
-    (first, (second, _)) => { first + second }
+function sum_of(pair: (i32, (i32, i32))) -> i32 {
+    return match (pair) {
+        (first, (second, _)) => { first + second }
+    };
 }
 
-match (move_of(piece)) {
-    (0, 0)       => { "stays" }
-    (0, 1..8)    => { "along a file" }
-    (_, 0)       => { "along a rank" }
-    (_, _)       => { "elsewhere" }
+function direction(step: (i32, i32)) -> string {
+    return match (step) {
+        (0, 0)       => { "stays" }
+        (0, 1..=7)   => { "along a file" }
+        (_, 0)       => { "along a rank" }
+        (_, _)       => { "elsewhere" }
+    };
 }
 
 const EDGE: i32 = 7;
 
-match (square) {
-    (EDGE, row)        => { row }        // compares the first element with EDGE
-    (i32::MAX, _)      => { -1 }
-    (column, _)        => { column }     // not a constant: binds
+function column_of(square: (i32, i32)) -> i32 {
+    return match (square) {
+        (EDGE, row)        => { row }        // compares the first element with EDGE
+        (i32::MAX, _)      => { -1 }
+        (column, _)        => { column }     // not a constant: binds
+    };
 }
 ```
 
@@ -2270,6 +2321,8 @@ A method is reached only by calling it.  `r.area` with no call, where `area` is 
 A `const`/`mut` binding may use a **destructuring pattern** - `{ field, field, ... }` with a type annotation naming the struct - to move a struct's fields out into individually named locals. Each field is moved into a like-named local (field order need not match the declaration). This is the idiomatic companion to a consuming (`this`) receiver: binding the fields marks the receiver as *fully consumed*, so its automatic drop is suppressed and the fields can be handed off without a double free. Any bound field you don't move onward is dropped normally at the end of scope. A pattern binds every field, so a field the code does not use is bound to a name that begins with `_` (`alloc: _alloc`); a destructured local that is never used, under any other name, is warned about as any unused local is (`W0001`), with that rename as the fix. A tuple is taken apart the same way with a tuple pattern, `const (a, b) = pair;` ([section 2.6](#tuple-patterns)).
 
 ```cryo
+import std::alloc::allocator::{ GlobalAllocator };
+
 type struct Box<T, A = GlobalAllocator> {
     ptr:   T*;
     alloc: A;
@@ -2315,7 +2368,9 @@ A static method takes no receiver, so it is never called through a value: `p.ori
 A struct literal names each field inside braces. Field order does not need to match declaration order, but every non-defaulted field must be specified.
 
 ```cryo
-const p: Point = Point { x: 10, y: 20 };
+type struct Point { x: int; y: int; }
+
+const p: Point = Point { y: 20, x: 10 };
 ```
 
 ### 8.6 Generic Structs
@@ -2329,7 +2384,7 @@ type struct Pair<T> {
         return Pair { first: a, second: b };
     }
 
-    swap(mut &this) -> void {
+    swap(mut &this) -> void where T: Copy {
         const temp: T = this.first;
         this.first  = this.second;
         this.second = temp;
@@ -2363,9 +2418,14 @@ type union Value {
 Here `sizeof(Value) == 8` - the size of the largest member (`i64`/`f64`), not their sum. Writing one member and reading another *reinterprets* the shared bytes:
 
 ```cryo
-mut v: Value = Value { i: 0 };
-v.f = 1.5;          // writes the 8-byte storage as an f64
-const bits: i64 = v.i;   // reads the same bytes back as an i64
+type union Value { i: i64; f: f64; bytes: u8; }
+
+function main() -> i32 {
+    mut v: Value = Value { i: 0 };
+    v.f = 1.5;               // writes the 8-byte storage as an f64
+    const bits: i64 = v.i;   // reads the same bytes back as an i64
+    return 0;
+}
 ```
 
 A union is **untagged**: it carries no discriminant recording which member is active, so reading a member other than the one last written is the programmer's responsibility (the reinterpretation is well-defined; whether it's *meaningful* is not checked). When you want a tagged, exhaustively-checked sum type, use [`type enum`](#9-enums) instead.
@@ -2373,6 +2433,8 @@ A union is **untagged**: it carries no discriminant recording which member is ac
 **Literals.** A union literal initialises **exactly one** field; naming zero or more than one is a compile error (`E0363`):
 
 ```cryo
+type union Value { i: i64; f: f64; bytes: u8; }
+
 const ok:  Value = Value { i: 42 };       // OK
 // const bad: Value = Value { i: 1, f: 2.0 };  // error E0363: exactly one field
 ```
@@ -2549,18 +2611,25 @@ A variant constructs one instantiation, and something must say which: type argum
 Enums cannot declare methods inline. Methods are added via an `implement` block, which is also how the standard library gives `Option` and `Result` their rich API, and where an enum's constants are declared ([section 8.8](#88-constants)):
 
 ```cryo
-implement enum Option<T> {
+import std::core::intrinsics;
+
+type enum Maybe<T> {
+    Some(T);
+    None;
+}
+
+implement enum Maybe<T> {
     is_some(&this) -> boolean {
         match (this) {
-            Option::Some(_) => { return true; }
-            Option::None    => { return false; }
+            Maybe::Some(_) => { return true; }
+            Maybe::None    => { return false; }
         }
     }
 
-    unwrap(&this) -> T {
+    unwrap(&this) -> T where T: Copy {
         match (this) {
-            Option::Some(value) => { return value; }
-            Option::None        => {
+            Maybe::Some(value) => { return value; }
+            Maybe::None        => {
                 panic("unwrap on None", intrinsics::location());
             }
         }
@@ -2590,12 +2659,23 @@ type trait Shape {
 Inside the trait body, `This` refers to the implementing type. Methods may have default bodies:
 
 ```cryo
+import std::collections::array::{ Array };
+import std::io::error::{ IoError };
+
 type trait Read {
     read(mut &this, buf: mut u8*, len: i64) -> Result<i64, IoError>;
 
     /// Default: keep reading until end-of-stream or error.
     read_all(mut &this, out: mut &Array<u8>) -> Result<i64, IoError> {
-        // ... default implementation calls self.read in a loop ...
+        mut chunk: [u8; 64] = [0; 64];
+        mut total: i64 = 0;
+        mut count: i64 = this.read(&chunk[0], 64)?;
+        while (count > 0) {
+            for (i in 0..count) { out.push(chunk[i]); }
+            total = total + count;
+            count = this.read(&chunk[0], 64)?;
+        }
+        return Result::Ok(total);
     }
 }
 ```
@@ -2622,9 +2702,18 @@ type trait Same<Rhs = This> {
 }
 type trait Close : Same { }                                     // Close : Same<This>
 
-implement trait Same for struct Meters { /* ... */ }            // Same<Meters>
-implement trait Same<Feet> for struct Meters { /* ... */ }      // a second implementation
-function both<T>(a: &T, b: &T) -> boolean where T: Same { /* ... */ }   // T: Same<T>
+type struct Meters { value: i64; }
+type struct Feet { value: i64; }
+
+implement trait Same for struct Meters {                        // Same<Meters>
+    same(&this, other: &Meters) -> boolean { return this.value == other.value; }
+}
+implement trait Same<Feet> for struct Meters {                  // a second implementation
+    same(&this, other: &Feet) -> boolean { return this.value * 3 == other.value; }
+}
+function both<T>(a: &T, b: &T) -> boolean where T: Same {       // T: Same<T>
+    return a.same(b);
+}
 ```
 
 The default is answered where the trait is declared, not where it is used: its names mean what they mean in the trait's own scope, `This` is the type the trait is used on (the type an implementation is for, a bound's subject, the type implementing the subtrait, or the subject of a bound naming the subtrait: `where T: Close` gives `T: Same`, which is `T: Same<T>`), and a default may name the parameters ahead of it (`type trait Mix<A, B = A>`). A diagnostic spells a trait as a use would write it, leaving out each trailing argument its default gives (`E0306`, "the trait bound `U: Same` is not satisfied"). A type implementing the trait at the default and at a written argument has two implementations, told apart by the argument: with `Meters` above, `both(&m, &n)` takes the first and `m.same(&feet)` the second, and a type implementing only `Same<Feet>` does not meet `where T: Same` (`E0306`, "the trait bound `Meters: Same` is not satisfied"). An implementation head may leave out only parameters that have a default, and one leaving out a parameter without one is refused where the trait is written (`E0317`, "`Mix` takes at least 1 type argument in an implementation, and 0 are written"). An object type writes every parameter and associated type of its trait ([section 10.7](#107-trait-objects)); a default does not fill one there.
@@ -2645,16 +2734,20 @@ function area_of(p: virtual &Shape) -> i32 { ... }             // a trait object
 `implement trait <Trait> for <Type> { ... }` provides the method bodies for a concrete type.
 
 ```cryo
-implement trait Eq for i32 {
-    equals(&this, other: &i32) -> boolean {
-        return this == *other;
+import std::core::cmp::{ Ordering };
+
+type struct Celsius { degrees: i32; }
+
+implement trait Eq for Celsius {
+    equals(&this, other: &Celsius) -> boolean {
+        return this.degrees == other.degrees;
     }
 }
 
-implement trait Ord for i32 {
-    compare(&this, other: &i32) -> Ordering {
-        if (this < *other) { return Ordering::Less;    }
-        if (this > *other) { return Ordering::Greater; }
+implement trait Ord for Celsius {
+    compare(&this, other: &Celsius) -> Ordering {
+        if (this.degrees < other.degrees) { return Ordering::Less;    }
+        if (this.degrees > other.degrees) { return Ordering::Greater; }
         return Ordering::Equal;
     }
 }
@@ -2711,19 +2804,28 @@ function smallest<T>(xs: &Array<T>) -> Option<T>
 Multiple bounds on the same parameter are joined with `+`. Multiple constrained parameters are separated with `,`:
 
 ```cryo
-where T: Hash + Eq, V: Clone
+import std::core::hash::{ Hash };
+
+function keep<T, V>(key: T, value: V) -> T where T: Hash + Eq, V: Clone { return key; }
 ```
 
 A bound on a parameter may also be written where the parameter is declared: `<T: Ord + Copy>` means exactly `where T: Ord + Copy`. The two forms merge, so `type struct Pair<T: Clone> where T: Default` gives `T` both traits, and each is checked and assumed as the other is. The inline form is accepted wherever a `where` clause is, and nowhere else: a trait or a type alias takes neither, and a bound on one of their parameters is refused (E0101).
 
 ```cryo
-function largest<T: Ord>(items: &[T]) -> &T { ... }
-implement<T: Display> trait Describe for struct Holder<T> { ... }
+import std::fmt::display::{ Display };
+
+type trait Describe { describe(&this) -> i32; }
+type struct Holder<T> { inner: T; }
+
+function largest<T: Ord>(items: &[T]) -> &T { return items.get_reference(0).unwrap(); }
+implement<T: Display> trait Describe for struct Holder<T> { describe(&this) -> i32 { return 1; } }
 ```
 
 A `where` clause is written on functions and methods, on `implement` blocks, and on type declarations — a struct, union or enum — after the parameter list and before the body:
 
 ```cryo
+type trait Tagged { tag(&this) -> i32; }
+
 type struct Holder<T> where T: Tagged {
     inner: T;
     label(&this) -> i32 { return this.inner.tag(); }   // reached through the bound
@@ -2749,6 +2851,17 @@ A type's bound is checked once per instantiation: `Holder<Plain>` with a `Plain`
 A function's or method's bound may be written on any type, not only on a parameter: a named type (`where HighError: From<E>`) or an instantiation (`where Wrapper<T>: Describe`). Inside the body the bound is an assumption, as a parameter's is: a path through the type (`HighError::from(e)`) whose arguments are the ones the bound's trait takes at the bound's arguments calls that trait's member, a `?` converts through it, and a method call on a value of the type (`w.describe()`) reaches the bound's trait. The type's own methods still outrank the trait's ([section 12.4](#124-which-method-a-call-names)): when `HighError` declares a `from` of its own that takes `e`, `HighError::from(e)` calls it, and the impl-qualified path `(From<E> for HighError)::from(e)` names the bound's. A `?` always converts through `From`. Each instantiation calls the implementation its own types select - `lift::<LowError>` the `From<LowError>` implementation, `lift::<MiddleError>` the `From<MiddleError>` one - and a call whose types select none is refused where it is written (E0306), naming the trait with its arguments: "the trait bound `HighError: From<OtherError>` is not satisfied". A path whose arguments the bound's trait does not take is the type's own, as without the bound.
 
 ```cryo
+import std::core::convert::{ From };
+
+type struct LowError { code: i32; }
+type struct HighError { code: i32; }
+implement trait From<LowError> for HighError {
+    static from(value: LowError) -> HighError { return HighError { code: value.code }; }
+}
+
+type trait Describe { describe(&this) -> i32; }
+type struct Wrapper<T> { value: T; }
+
 function lift<E>(r: Result<i32, E>) -> Result<i32, HighError> where HighError: From<E> {
     const n: i32 = r?;                 // Err(HighError::from(e)), through the bound
     return Result::Ok(n);
@@ -2762,6 +2875,17 @@ function describe_it<T>(w: &Wrapper<T>) -> i32 where Wrapper<T>: Describe {
 Such a bound may be written on a type declaration or an `implement` block as well, and means the same there. In the declaration's methods it is an assumption, as a function's is. On a type declaration it is checked for every instantiation: `Converter<OtherError>` below is refused (E0306), naming the bound and the trait with its arguments. On an `implement` block it is a condition on the implementation applying: `Holder<E>` implements `Describe` for exactly the `E` that `HighError` converts from, so a call needing `Holder<OtherError>: Describe` is refused, and a non-generic block (`implement trait Describe for Plain where HighError: From<LowError>`) applies when its bound holds as written. A condition that asks for the trait again at a type no smaller than the one implemented (`implement<T> trait Grows for struct Layer<T> where Layer<Layer<T>>: Grows`) asks without end: after 16 such steps the question is stopped and the build refused (E0900), where the bound is asked - a copy's bound, or a call in a generic body, whether or not anything instantiates the body.
 
 ```cryo
+import std::core::convert::{ From };
+
+type struct LowError { code: i32; }
+type struct HighError { code: i32; }
+implement trait From<LowError> for HighError {
+    static from(value: LowError) -> HighError { return HighError { code: value.code }; }
+}
+
+type trait Describe { describe(&this) -> i32; }
+type struct Holder<E> { tag: i32; error: E; }
+
 type struct Converter<E> where HighError: From<E> {
     tag: i32;
     static convert(error: E) -> HighError { return HighError::from(error); }
@@ -2892,15 +3016,19 @@ A projection may be the subject of a bound itself: `where C: Source, C::Item: Pu
 A trait's default method may bound one of the trait's own associated types: `Iterator`'s `min` and `max` are written `where This::Item: Ord`. Such a default is a method of exactly the implementations whose binding has the trait, and of no other: its body is copied into, and checked for, only those, so an implementation whose binding lacks the trait is accepted and has no such method. A reference has the traits an implementation for references gives it, not its referent's. The standard library gives `&T` and `mut &T` the `Eq` and `Ord` of their `T`, comparing the values they refer to, so an iterator of `&i64` or of `&Slice<u8>` has `min` and `max`, which answer a reference to the smallest or largest value. An iterator of `&Plain`, whose `Plain` implements no `Ord`, has neither, and a call of one is refused where it is written (E0358), with the bound and the binding that fails it:
 
 ```cryo
+import std::core::iter::{ Iterator };
+
 type struct Plain { value: i64; }
 type struct Each { values: &Slice<Plain>; position: i64; }
 
 implement trait Iterator<&Plain> for struct Each {        // fine: no `min` or `max` here
-    next(mut &this) -> Option<&Plain> { ... }
+    next(mut &this) -> Option<&Plain> { return Option::None; }
 }
 
-each.min();                                              // error[E0358]: no method named `min` found on type `Each`
+function smallest(each: mut &Each) -> void {
+    each.min();                                          // error[E0358]: no method named `min` found on type `Each`
                                                          // help: implement `Ord` for `Plain`
+}
 ```
 
 Since the body is checked as it is copied, a call in it on a value of the associated type is written to name that type's own method whatever it is: `min` compares with `(&value).compare(&best)`, whose receiver steps to `Item` itself, where `value.compare(&best)` with `Item` a `&i64` would step to `i64`'s `compare` ([section 12.4](#124-which-method-a-call-names)).
@@ -2916,16 +3044,18 @@ supertrait at the arguments the trait writes on that supertrait:
 ```cryo
 type trait Get<K> { type Out; get(&this, k: K) -> This::Out; }
 
-implement trait Get<i64> for struct Table { type Out = i32;     get(&this, k: i64) -> i32 { ... } }
-implement trait Get<boolean> for struct Table { type Out = boolean; get(&this, k: boolean) -> boolean { ... } }
+type struct Table { size: i32; }
+implement trait Get<i64> for struct Table { type Out = i32;     get(&this, k: i64) -> i32 { return this.size; } }
+implement trait Get<boolean> for struct Table { type Out = boolean; get(&this, k: boolean) -> boolean { return k; } }
 
 function flag<T>(t: &T) -> T::Out where T: Get<boolean> { return t.get(true); }   // `boolean` for a Table
 
 type trait Reader<Idx> { type Output; read(&this, i: Idx) -> &This::Output; }
 type trait Writer<Idx> : Reader<Idx> { write(mut &this, i: Idx) -> mut &This::Output; }   // Reader<Idx>'s Output
 
-implement<T> trait Reader<i64> for struct Pair<T> { type Output = T; read(&this, i: i64) -> &T { ... } }
-implement<T> trait Writer<i64> for struct Pair<T> { write(mut &this, i: i64) -> mut &T { ... } }   // This::Output is T
+type struct Pair<T> { a: T; b: T; }
+implement<T> trait Reader<i64> for struct Pair<T> { type Output = T; read(&this, i: i64) -> &T { return &this.a; } }
+implement<T> trait Writer<i64> for struct Pair<T> { write(mut &this, i: i64) -> mut &T { return &this.a; } }   // This::Output is T
 ```
 
 A parameter bounded by the same trait twice has two such types, so the
@@ -2940,15 +3070,22 @@ function both<T>(t: &T) -> T::Out where T: Get<i64>, T: Get<boolean> { ... }   /
 in one of two ways:
 
 ```cryo
+import std::core::iter::{ Iterator };
+
+type struct Counter { n: i32; }
+type struct Steps { n: i32; }
+
 // 1. Positional sugar - `Iterator<i32>` == `Iterator<Item = i32>`. Available
 //    only when the trait has no generic params of its own (Iterator's case).
-implement trait Iterator<i32> for struct Counter { ... }
+implement trait Iterator<i32> for struct Counter {
+    next(mut &this) -> Option<i32> { this.n = this.n + 1; return Option::Some(this.n); }
+}
 
 // 2. Explicit body form - always available, and required when a value
 //    expression rather than sugar is clearer.
-implement trait Iterator for struct Counter {
+implement trait Iterator for struct Steps {
     type Item = i32;
-    ...
+    next(mut &this) -> Option<i32> { this.n = this.n + 2; return Option::Some(this.n); }
 }
 ```
 
@@ -3008,8 +3145,15 @@ it is refused the same way.
 impl whose `Item` does not satisfy the bound is rejected with `E0306`:
 
 ```cryo
+import std::collections::string::{ String };
+
+type struct NotCopy { name: String; }
+type struct Holder { count: i32; }
+
 type trait Seq { type Item: Copy; next_one(&this) -> i32; }
-implement trait Seq<NotCopy> for struct Holder { ... }   // E0306: Item not Copy
+implement trait Seq<NotCopy> for struct Holder {             // error[E0306]: Item not Copy
+    next_one(&this) -> i32 { return this.count; }
+}
 ```
 
 **Diagnostics.** Three errors guard the rules:
@@ -3096,6 +3240,10 @@ const e: Vec2 = -a;         // Vec2 { -1, -2 }
 through the `Ordering` predicates:
 
 ```cryo
+import std::core::cmp::{ Ordering };
+
+type struct Vec2 { x: i64; y: i64; }
+
 implement trait Eq for struct Vec2 {
     equals(&this, other: &Vec2) -> boolean { return this.x == other.x && this.y == other.y; }
 }
@@ -3105,8 +3253,15 @@ implement trait Ord for struct Vec2 {
         return this.y.compare(&other.y);
     }
 }
-const eq: boolean = a == b;   // a.equals(&b)      -> false
-const lt: boolean = a < b;    // a.compare(&b).is_less() -> true
+
+function main() -> i32 {
+    const a: Vec2 = Vec2 { x: 1, y: 2 };
+    const b: Vec2 = Vec2 { x: 3, y: 4 };
+    const eq: boolean = a == b;   // a.equals(&b)      -> false
+    const lt: boolean = a < b;    // a.compare(&b).is_less() -> true
+    if (eq || !lt) { return 1; }
+    return 0;
+}
 ```
 
 `Eq` takes the right-hand type as a parameter that defaults to the type itself (`type trait Eq<Rhs = This>`, [section 10.1](#101-declaring-a-trait)), so `implement trait Eq for Vec2` compares two `Vec2`s and a type may also equal values of another type, as `+` adds one: `a == b` calls the `equals` of the implementation of `Eq<B>` for `A`, `A` and `B` the operands' types, and neither operand is converted. The standard library's text types compare across each other this way: a `Str` with a `string` and with a `String`, and a `String` with a `string` and with a `Str` (`view == "abc"`, `owned == view`), each comparing the bytes, a `string` read up to its NUL. A `string` on the left compares only with a `string`: its `==` is a primitive's. `Ord` stays one type on both sides (`Ord : Eq` is `Eq<This>`).
@@ -3174,10 +3329,14 @@ implement trait Index<u64> for struct Grid {
 implement trait IndexMutable<u64> for struct Grid {
     index_mutable(mut &this, i: u64) -> mut &i32 { return &this.cells[i]; }
 }
-mut g: Grid = ...;
-const first: i32 = g[0];  // *(g.index(0))
-g[0] = 42;                // *(g.index_mutable(0)) = 42
-g[0] += 1;                // index_mutable called once
+
+function main() -> i32 {
+    mut g: Grid = Grid { cells: [0; 9] };
+    const first: i32 = g[0];  // *(g.index(0))
+    g[0] = 42;                // *(g.index_mutable(0)) = 42
+    g[0] += 1;                // index_mutable called once
+    return g[0] - 43;
+}
 ```
 
 **Views.** `a[r]` is a *view* - a value standing for part of `a`, not one
@@ -3390,6 +3549,7 @@ The table's layout and the object's calling convention are in `compiler/docs/abi
 A struct or enum header may list standard traits after `with`, in square brackets; the compiler writes one implementation of each, field by field:
 
 ```cryo
+import std::core::default::{ Default };
 import std::core::hash::{ Hash };
 import std::fmt::display::{ Debug };
 
@@ -3495,7 +3655,7 @@ type struct Box<T> {
 implement<T> trait Drop for Box<T> {
     drop(mut &this) -> void {
         pointer::drop_in_place::<T>(this.ptr);   // release the boxed value
-        free(this.ptr);                      // then its storage
+        free(this.ptr as mut u8*);           // then its storage
     }
 }
 ```
@@ -3859,7 +4019,7 @@ implement enum Color {
 type struct Wrap<T> { value: T; }
 
 implement<T> struct Wrap<Wrap<T>> {
-    inner(&this) -> T { return this.value.value; }
+    inner(&this) -> T where T: Copy { return this.value.value; }
 }
 
 function main() -> i32 {
