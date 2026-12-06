@@ -31,7 +31,8 @@ normative text):
   stable: the address types, DNS and the TCP and UDP sockets.
 - **Preview**: `net::http`, `net::http2`, `net::ws` and `net::tls`. They may
   change shape in a 1.x release.
-- **Unstable**: `ffi` and `sys`, which bind the platform's interface as it is.
+- **Unstable**: `ffi`, `sys` and `core::intrinsics`, which bind the platform's
+  or the compiler's interface as it is.
 
 A standard-library enum may gain variants (`Option`, `Result`, `Ordering` and
 `Bound` excepted), so a `match` over one keeps a `_` arm. `printf`, `eprintf`
