@@ -430,8 +430,9 @@ function main() -> i32 {
     const x: int = 7;
     const p:  int*  = &x;          // pointer to int
     const pp: int** = &p;          // pointer to pointer
-    const v:  void* = malloc(64);  // type-erased
-    free(v);
+    const bytes: mut u8* = malloc(64);
+    const v:  void* = bytes;       // type-erased
+    free(bytes);
     return 0;
 }
 ```
@@ -485,9 +486,16 @@ An array type is written in brackets: `[T]` is a dynamic array and `[T; N]` a fi
 An array is never written after its element: a type followed by `[` is refused (E0104, "array types are written `[T]`: write `[i64]`"), and the diagnostic carries the bracketed spelling as a fix that an editor can apply.  The fix writes nested lengths outside-in, so `u64[2][3]` becomes `[[u64; 2]; 3]`, and drops parentheses the brackets make unnecessary, so `(&Node)[]` becomes `[&Node]`.  `new u8[n]` is not an array type but an allocation yielding a pointer ([section 14](#14-pointers-and-memory)), and keeps its spelling.
 
 ```cryo
-const buf: [int; 16];   // fixed: 16 ints held in place
-mut   v:   [int];       // dynamic: `Array<int>`, growable, heap-backed
-mut   w:   Array<int>;  // the same type as `v`, written out
+import std::collections::array::{ Array };
+
+function main() -> i32 {
+    const buf: [int; 16] = [0; 16];      // fixed: 16 ints held in place
+    mut   v:   [int] = [];               // dynamic: `Array<int>`, growable, heap-backed
+    mut   w:   Array<int> = Array::new();  // the same type as `v`, written out
+    v.push(buf[0]);
+    w.push(1);
+    return 0;
+}
 ```
 
 A fixed array does not convert to a dynamic one: `const d: [int] = buf;` is refused (E0200).  A dynamic array has `Array`'s methods, iterates with `for` as `Array` does, and is indexed through `Array`'s `Index` and `IndexMutable` implementations: a read `xs[i]` is `*(xs.index(i))` and a written one `*(xs.index_mutable(i))` ([section 10.6](#106-operator-overloading)), for an index of any integer type, in a generic body as anywhere else.  An index out of range panics, and the report names the `xs[i]` that wrote it (`![caller_location]`, [section 4.5](#45-intrinsic-functions)).
@@ -525,9 +533,11 @@ const cells: [boolean; CAPACITY] = [false; CAPACITY];
 Functions are first-class values. A function type names its parameter types and its return type.
 
 ```cryo
-(int, int) -> int
-(T) -> U
-() -> void
+type struct Callbacks<T, U> {
+    combine: (int, int) -> int;
+    convert: (T) -> U;
+    notify:  () -> void;
+}
 ```
 
 Function types appear most often as parameter types for higher-order combinators:
@@ -549,11 +559,16 @@ not `void` returns on every path through its body, as a function does; one
 that can reach the end of its body is refused (`E0403`).
 
 ```cryo
-const inc: (int) -> int       = (n: int) -> int { return n + 1; };
-const add: (int, int) -> int  = (a: int, b: int) -> int { return a + b; };
+function apply(f: (int) -> int, x: int) -> int { return f(x); }
 
-apply(inc, 41);                                   // 42 (named-as-value)
-apply((n: int) -> int { return n * 2; }, 21);     // 42 (inline)
+function main() -> i32 {
+    const inc: (int) -> int       = (n: int) -> int { return n + 1; };
+    const add: (int, int) -> int  = (a: int, b: int) -> int { return a + b; };
+
+    const first: int = apply(inc, 41);                                // 42 (named-as-value)
+    const second: int = apply((n: int) -> int { return n * 2; }, 21);  // 42 (inline)
+    return first - second + add(0, 0);
+}
 ```
 
 A lambda that references a binding from the enclosing scope **captures** it,
@@ -581,17 +596,22 @@ body that borrows `name` borrows the same place, however deeply the closures
 nest. A `Copy` capture is the closure's own copy.
 
 ```cryo
-const bias: i32 = 10;
-const add_bias = (x: i32) -> i32 { return x + bias; };  // copies `bias`
-add_bias(32);                                            // 42
+import std::collections::string::{ String };
 
-const name: String = String::from("cryo");
-const size = () -> i64 { return name.length() as i64; };        // borrows `name`
-size();                                                          // 4
-name.length();                                                   // `name` is still usable
+function main() -> i32 {
+    const bias: i32 = 10;
+    const add_bias = (x: i32) -> i32 { return x + bias; };  // copies `bias`
+    add_bias(32);                                            // 42
 
-const owned = move () -> i64 { return name.length() as i64; };  // takes `name`
-name.length();          // error[E0452]: use of moved value `name`
+    const name: String = String::from("cryo");
+    const size = () -> i64 { return name.length() as i64; };        // borrows `name`
+    size();                                                          // 4
+    name.length();                                                   // `name` is still usable
+
+    const owned = move () -> i64 { return name.length() as i64; };  // takes `name`
+    name.length();          // error[E0452]: use of moved value `name`
+    return 0;
+}
 ```
 
 A borrowing closure must not outlive what it borrows, so the places where it
@@ -605,10 +625,17 @@ could are refused, each with the fix that writes `move`:
 | Holding it across an `await`                                                                             | E0455      |
 
 ```cryo
-const name: String = String::from("cryo");
-const size = () -> i64 { return name.length() as i64; };
-consume(name);   // error[E0457]: cannot move `name` while a closure borrows it
-size();
+import std::collections::string::{ String };
+
+function consume(text: String) -> void { }
+
+function main() -> i32 {
+    const name: String = String::from("cryo");
+    const size = () -> i64 { return name.length() as i64; };
+    consume(name);   // error[E0457]: cannot move `name` while a closure borrows it
+    size();
+    return 0;
+}
 ```
 
 A closure's body may not move a captured value out (**E0453**), nor a field
@@ -636,11 +663,15 @@ parameter as bare function pointers, with no overhead change:
 
 ```cryo
 function apply(f: (i32) -> i32, x: i32) -> i32 { return f(x); }
+function tentimes(x: i32) -> i32 { return x * 10; }
 
-const bias: i32 = 10;
-apply((x: i32) -> i32 { return x + bias; }, 32);  // 42 - capturing closure
-apply((x: i32) -> i32 { return x * 2; }, 21);     // 42 - non-capturing lambda
-apply(tentimes, 4);                               // 40 - named function pointer
+function main() -> i32 {
+    const bias: i32 = 10;
+    const a: i32 = apply((x: i32) -> i32 { return x + bias; }, 32);  // 42 - capturing closure
+    const b: i32 = apply((x: i32) -> i32 { return x * 2; }, 21);     // 42 - non-capturing lambda
+    const c: i32 = apply(tentimes, 4);                               // 40 - named function pointer
+    return a + b + c - 124;
+}
 ```
 
 **Naming a function as a value.** A named function used without a call is a
@@ -698,10 +729,14 @@ copy, which calls through the pointer.
 
 ```cryo
 function apply<F>(f: F, x: i32) -> i32 where F: (i32) -> i32 { return f(x); }
+function tentimes(x: i32) -> i32 { return x * 10; }
 
-const bias: i32 = 10;
-apply((x: i32) -> i32 { return x + bias; }, 1);   // 11 - capturing closure
-apply(tentimes, 4);                               // 40 - named function
+function main() -> i32 {
+    const bias: i32 = 10;
+    const a: i32 = apply((x: i32) -> i32 { return x + bias; }, 1);   // 11 - capturing closure
+    const b: i32 = apply(tentimes, 4);                               // 40 - named function
+    return a + b - 51;
+}
 ```
 
 The bound works in every callee shape - a free function in any module, a
@@ -716,19 +751,31 @@ type struct Cell<T> {
     map<U, F>(&this, f: F) -> U where F: (T) -> U { return f(this.value); }
 }
 
-const c: Cell<i32> = Cell::<i32> { value: 5 };
-const wide: i64 = c.map((x: i32) -> i64 { return (x + bias) as i64; });   // U = i64
+function main() -> i32 {
+    const bias: i32 = 10;
+    const c: Cell<i32> = Cell::<i32> { value: 5 };
+    const wide: i64 = c.map((x: i32) -> i64 { return (x + bias) as i64; });   // U = i64
+    return (wide - 15) as i32;
+}
 ```
 
 A type that keeps a callable holds it through a callable-bounded parameter, and
 a field of that type is called as a function-typed field is:
 
 ```cryo
+import std::core::iter::{ Iterator };
+
 type struct Mapped<I, F, O> where I: Iterator, F: (I::Item) -> O {
     inner: I;
     f: F;
+
+    next_mapped(mut &this) -> Option<O> {
+        match (this.inner.next()) {
+            Option::Some(value) => { return Option::Some(this.f(value)); }
+            Option::None        => { return Option::None; }
+        }
+    }
 }
-// ... in its `next`:  Option::Some(this.f(value))
 ```
 
 Outside the type's generic body the field holds the closure itself, and is
@@ -787,9 +834,12 @@ meets them (**E0458**). A variable with no annotation takes the closure's own
 type and holds it, which the variable's fix applies:
 
 ```cryo
-const bias: i32 = 40;
-const f = (x: i32) -> i32 { return x + bias; };              // ok: the closure's own type
-const g: (i32) -> i32 = (x: i32) -> i32 { return x + bias; }; // error[E0458]: a capturing closure cannot be held by a variable of function type `(i32) -> i32`
+function main() -> i32 {
+    const bias: i32 = 40;
+    const f = (x: i32) -> i32 { return x + bias; };              // ok: the closure's own type
+    const g: (i32) -> i32 = (x: i32) -> i32 { return x + bias; }; // error[E0458]: a capturing closure cannot be held by a variable of function type `(i32) -> i32`
+    return f(2) - 42;
+}
 ```
 
 The distinction is *capture*, not syntax. A lambda that captures nothing is an
@@ -802,6 +852,8 @@ its parameters, its return type and its body may all mention them. Each copy
 of the body has its own closure type, with the copy's arguments:
 
 ```cryo
+type trait Valued { value(&this) -> i64; }
+
 function apply<F>(f: F, x: i64) -> i64 where F: (i64) -> i64 { return f(x); }
 
 function plus_value<T>(t: T) -> i64 where T: Valued {
@@ -832,14 +884,17 @@ from the callback's signature, and `F` is the callback's own type, so the type
 arguments may be omitted:
 
 ```cryo
-const some: Option<int> = Option::Some(5);
-const out:  Option<int> = some.map((n: int) -> int { return n * 10; });  // U = int, inferred
-
 function tentimes(n: int) -> int { return n * 10; }
-const out2: Option<int> = some.map(tentimes);                            // U = int, inferred
 
-const factor: int = 3;
-const out3: Option<int> = some.map((n: int) -> int { return n * factor; }); // a capturing closure
+function main() -> i32 {
+    const some: Option<int> = Option::Some(5);
+    const out:  Option<int> = some.map((n: int) -> int { return n * 10; });  // U = int, inferred
+    const out2: Option<int> = some.map(tentimes);                            // U = int, inferred
+
+    const factor: int = 3;
+    const out3: Option<int> = some.map((n: int) -> int { return n * factor; }); // a capturing closure
+    return 0;
+}
 ```
 
 The explicit form writes every type argument, `_` for the callback's type
@@ -886,9 +941,12 @@ type may be written after the pattern or left to the initializer, as a local's
 may:
 
 ```cryo
-const (code, name) = (42, "answer");          // code: i32, name: string
-mut (count, (low, _)): (i64, (i32, i32)) = (3, (1, 9));
-const (only,) = (7,);                          // one element: trailing comma
+function main() -> i32 {
+    const (code, name) = (42, "answer");          // code: i32, name: string
+    mut (count, (low, _)): (i64, (i32, i32)) = (3, (1, 9));
+    const (only,) = (7,);                          // one element: trailing comma
+    return code - 42 + low - 1 + only - 7;
+}
 ```
 
 The value is moved apart: each name owns its element as a local of its own, an
@@ -978,9 +1036,13 @@ Two numeric operands of different types compute in the one that holds every valu
 To convert in any other way, use the `as` keyword. The compiler does not insert range checks for narrowing casts; this is a deliberate choice that keeps the conversion's cost visible.
 
 ```cryo
-const a: i64 = 42;
-const b: i32 = a as i32;          // narrowing: programmer's responsibility
-const p: u8* = some_string as u8*; // pointer reinterpretation
+function main() -> i32 {
+    const a: i64 = 42;
+    const b: i32 = a as i32;          // narrowing: programmer's responsibility
+    const text: string = "cryo";
+    const p: u8* = text as u8*;       // pointer reinterpretation
+    return b - 42;
+}
 ```
 
 A cast to a struct, tuple or array **value** is a cast from a value of that same type, and nothing else: `p as Point` with `p` a pointer, or one aggregate cast to another, is refused (`E0208`); `*p` reads the value a pointer points at.
@@ -1022,14 +1084,34 @@ compiler infers the real type and uses it everywhere; you simply do not have
 to write it.
 
 ```cryo
-// The concrete iterator (`SliceIterator<T>`) never appears in the signature.
-iter(&this) -> implement Iterator<T> where T: Copy {
-    return SliceIterator::<T> { ptr: this.ptr, remaining: this.length() };
+import std::core::iter::{ Iterator };
+
+type struct Countdown { left: i32; }
+
+implement trait Iterator<i32> for struct Countdown {
+    next(mut &this) -> Option<i32> {
+        if (this.left == 0) { return Option::None; }
+        this.left = this.left - 1;
+        return Option::Some(this.left);
+    }
 }
 
-// A caller binds the result without naming the concrete type either.
-mut it: implement Iterator<i32> = arr.iter();
-const n: i64 = it.count();          // trait methods are available
+type struct Timer {
+    start: i32;
+
+    // The concrete iterator (`Countdown`) never appears in the signature.
+    ticks(&this) -> implement Iterator<i32> {
+        return Countdown { left: this.start };
+    }
+}
+
+function main() -> i32 {
+    const timer: Timer = Timer { start: 3 };
+    // A caller binds the result without naming the concrete type either.
+    mut it: implement Iterator<i32> = timer.ticks();
+    const n: i64 = it.count();          // trait methods are available
+    return (n - 3) as i32;
+}
 ```
 
 Because Cryo monomorphises, this is a purely static, zero-cost construct: an
@@ -1065,7 +1147,13 @@ declaration* it introduces an implement block - the two never overlap.)
   the named trait; a mismatch is `E0200`:
 
   ```cryo
-  mut it: implement Iterator<i32> = some_non_iterator;  // E0200
+  import std::core::iter::{ Iterator };
+
+  function main() -> i32 {
+      const some_non_iterator: i32 = 4;
+      mut it: implement Iterator<i32> = some_non_iterator;  // error[E0200]
+      return 0;
+  }
   ```
 
   When the initialiser is a **concrete static constructor**
@@ -1090,7 +1178,13 @@ To accept *any* iterator as a **parameter**, use a generic with a trait bound
 instead - that is the tool for the input side:
 
 ```cryo
-function sum<I>(mut it: I) -> i32 where I: Iterator<i32> { ... }
+import std::core::iter::{ Iterator };
+
+function sum<I>(mut it: I) -> i32 where I: Iterator<i32> {
+    mut total: i32 = 0;
+    for (x in it) { total = total + x; }
+    return total;
+}
 ```
 
 **Multiple bounds** combine with `+`: `implement Iterator<i32> + Clone`.
@@ -1118,50 +1212,84 @@ or differ only in representation (`String` vs `String<GlobalAllocator>`).
 Every variable declaration in Cryo has three parts: a mutability qualifier (`const` or `mut`), a name with an **optional** type annotation, and an optional initialiser. When the annotation is omitted, the binding's type is inferred from its initialiser.
 
 ```cryo
-const name: string = "Cryo";   // immutable binding
-mut counter: int   = 0;        // mutable binding
-counter = counter + 1;         // reassignment requires `mut`
+function main() -> i32 {
+    const name: string = "Cryo";   // immutable binding
+    mut counter: int   = 0;        // mutable binding
+    counter = counter + 1;         // reassignment requires `mut`
 
-const greeting = "hello";      // inferred: string
-mut total      = 3 + 4;        // inferred: i32
-mut it         = arr.iter();   // inferred: the concrete iterator type
+    const greeting = "hello";      // inferred: string
+    mut total      = 3 + 4;        // inferred: i32
+    const arr: [i32] = [1, 2, 3];
+    mut it         = arr.iter();   // inferred: the concrete iterator type
+    return counter - 1;
+}
 ```
 
 **Immutable by default.** A `const` binding cannot be reassigned after initialisation. Mutability is opt-in via `mut`, which makes mutation visible at the declaration site.
 
 ```cryo
-mut y: int;                     // declared without an initialiser; assigned later
+function main() -> i32 {
+    mut y: int;                     // declared without an initialiser; assigned later
+    y = 3;
+    return y - 3;
+}
 ```
 
 **A value before every use.** A local declared without an initialiser holds nothing until it is given a value: by an assignment to the whole local, or by an assignment to each of its fields - each slot, for a fixed-size array - outside any branch or loop. Storing to a member is not a use. Until every path to a use has given it one, the use is refused (`E0219`) - reading it, calling a method on it, and borrowing it with `&` alike, since a reference always names a value and a store through one releases what it displaces. The one exception is `&x` taken where a raw pointer (`T*`) is wanted: a pointer may address storage that holds nothing yet, which is how a function is handed a place to fill, and the local is taken to hold a value from there on. The rule holds for a local of every type - a number, a `Copy` struct, a reference and a pointer as much as an owning value - since reading storage that was never written reads whatever the stack held, and a reference or pointer read that way points anywhere. A buffer that is filled slot by slot at run-time positions is not followed slot by slot: give it a value where it is declared (`mut digits: [u8; 20] = [0; 20];`).
 
 ```cryo
-mut count: i64;
-if (ready) { count = 1; }
-print(count);                   // E0219: not given a value when `ready` is false
+type struct Buffer {
+    size: i64;
 
-mut owned: Buffer;
-if (ready) { owned = Buffer::new(); }
-use(&owned);                    // E0219: not given a value when `ready` is false
+    static new() -> Buffer { return Buffer { size: 0 }; }
+}
 
-mut filled: Buffer;
-fill_into(&filled);             // fill_into(place: mut Buffer*): allowed
-use(&filled);
+function show(count: i64) -> void { }
+function inspect(buffer: &Buffer) -> void { }
+function fill_into(place: mut Buffer*) -> void { unsafe { *place = Buffer::new(); } }
+
+function run(ready: boolean) -> void {
+    mut count: i64;
+    if (ready) { count = 1; }
+    show(count);                    // error[E0219]: not given a value when `ready` is false
+
+    mut owned: Buffer;
+    if (ready) { owned = Buffer::new(); }
+    inspect(&owned);                // error[E0219]: not given a value when `ready` is false
+
+    mut filled: Buffer;
+    fill_into(&filled);             // fill_into(place: mut Buffer*): allowed
+    inspect(&filled);
+}
 ```
 
 **One name per scope; `_` is no name.** Declaring a local whose name the same block already declares is a redeclaration (`E0205`); a nested block may shadow it. A local named `_` declares no name: it holds its value to the end of its block and is released there like any other local, but no expression can read it (`E0201`), so a block may declare any number of them.
 
 ```cryo
-const _ = open_log();           // kept until the block ends
-const _ = open_lock();          // a second `_` in the same block
+import std::collections::string::{ String };
+
+function open_log() -> String { return String::from("log"); }
+function open_lock() -> String { return String::from("lock"); }
+
+function main() -> i32 {
+    const _ = open_log();           // kept until the block ends
+    const _ = open_lock();          // a second `_` in the same block
+    return 0;
+}
 ```
 
 **Globals.** Module-level `const` declares an immutable global; module-level `mut` declares mutable global state. Use the latter sparingly. An initializer that is a constant expression is folded into the program: a number, a `null` or string literal, an array literal of those, and a struct literal writing every field with one of those; array and struct literals nest in each other. Any other - a call, another global's value - is computed once, before `main` runs, a module's globals after those of the modules it imports, in the order they are declared. The standard library's are computed before any of the program's, its modules in one order whichever of them a program reaches: the order of the standard library's own build. A folded integer constant's value is its initializer's wrapped to the declared type, the value the program reads at run time: with `const B: u8 = 100;`, `const A: u8 = B + 200;` is 44 wherever it is used - an array size, a `static_assert`, another constant's initializer - never 300. Read as a value, an integer of any width, boolean, `char` or float constant whose initializer folds is compiled as that value itself rather than as a read of its global; the global remains, and `&NAME` is its address. A `![thread_local]` global gets its folded initializer in every thread's copy, so its initializer must fold: one that would be computed would reach the main thread's copy only, and is refused (`E0646`).
 
 ```cryo
+function twice(value: i32) -> i32 { return value * 2; }
+
 const VERSION:    string = "1.0.0";
 mut   g_counter:  u64    = 0;
-const LIMIT:      i32    = Json::twice(3);   // 6, computed before `main`
+const LIMIT:      i32    = twice(3);   // 6, computed before `main`
+
+function main() -> i32 {
+    return LIMIT - 6;
+}
 ```
 
 > **Local type inference.** The type annotation may be omitted when an initialiser is present; the binding adopts the initialiser's *concrete* type (`const x = 10;` infers `i32`, `mut p = Point { ... };` infers `Point`). Because the inferred type is the concrete one the initialiser produces - not an erased `implement Trait` - methods on it stay callable, so `mut it = arr.iter(); it.take(3)...` works without naming the iterator type. Inference is purely local: it reads only the initialiser of the same statement, never later uses. A binding with no initialiser therefore still needs an annotation (`mut y: int;`), and an initialiser that yields no value (`void`) cannot be inferred (both are `E0104`). An inferred binding has no declared type, so no implicit conversion applies to its initialiser ([section 16.1.1](#1611-implicit-converters)), and there is no flow- or program-level inference.
@@ -1202,7 +1330,7 @@ function identity<T>(x: T) -> T {
     return x;
 }
 
-function swap<T>(a: T*, b: T*) -> void {
+function swap<T>(a: mut T*, b: mut T*) -> void where T: Copy {
     const temp: T = *a;
     *a = *b;
     *b = temp;
@@ -1212,8 +1340,13 @@ function swap<T>(a: T*, b: T*) -> void {
 At the call site, supply the concrete type after `::` - the *turbofish*:
 
 ```cryo
-const n: int    = identity::<int>(42);
-const s: string = identity::<string>("hello");
+function identity<T>(x: T) -> T { return x; }
+
+function main() -> i32 {
+    const n: int    = identity::<int>(42);
+    const s: string = identity::<string>("hello");
+    return n - 42;
+}
 ```
 
 The `::` is required: in an expression `<` after a name compares, so `identity<int>(42)` parses as `(identity < int) > (42)`. Where the name between the angle brackets is a type and no value, a name, path or member followed by `<Type>(arguments)` is read as the call it was meant to be and refused at its `<` (`E0111`, "type arguments in an expression are written with `::<`"), with nothing reported against the comparisons; the fix inserting the `::` is offered when that call is otherwise accepted. Values on both sides, `a < b > (c)`, stay comparisons. A written list holds at least one type: an empty `::<>`, or `<>` after a type's name, is refused (`E0104`), with the fix that deletes it.
@@ -1223,10 +1356,15 @@ A call with type arguments written takes the arguments its instance's parameters
 A call writes **all** of its type arguments or **none** of them. A type argument it leaves to inference is written `_`, which is inferred exactly as an unwritten list's arguments are, with the written ones beside it already bound:
 
 ```cryo
-function convert<T, F>(value: F) -> T { ... }
+import std::core::convert::{ From };
 
-const a: i64 = convert::<i64, _>(7);   // T written, F inferred from the argument
-const b: i64 = convert::<_, _>(7);     // the same as writing none
+function convert<T, F>(value: F) -> T where T: From<F> { return T::from(value); }
+
+function main() -> i32 {
+    const a: i64 = convert::<i64, _>(7);   // T written, F inferred from the argument
+    const b: i64 = convert::<_, _>(7);     // the same as writing none
+    return (a - b) as i32;
+}
 ```
 
 `_` stands for a whole type argument wherever a call or a path writes type arguments - a free function, a method (`some.map::<int, _>(f)`), a static method, an owner's arguments on a path (`Cell::<_>::wrap(11)`), a struct literal (`Two::<u8, _> { ... }`), a variant (`Result::Ok::<_, i64>(16)`) and a generic function or method taken as a value (`second::<i64, _>`, bound by the expected function type). A list writing fewer arguments than the callee has type parameters without a default is refused for the count (`E0307`, "`pick` has 2 type parameters, and 1 type argument is written"), with the fix that writes `, _` for each one missing. A list writing more arguments than there are type parameters is refused for the count too, and so is any list written on a function or method that has none (`plain::<i64>()`, `ns::plain::<i64>()`, `s.area::<i32>()`: "`plain` has 0 type parameters, and 1 type argument is written"). A written argument binds its parameter, so an argument of another type conflicts with it (`E0214`). A `_` that nothing infers - in a call with no arguments whose parameter its result's expected type does not name either - is refused at the `_` (`E0307`, "cannot infer the type argument `T` for `make_default`"), and so is the same call written with no type arguments at all. `_` names no type of its own: written in a declared type, a parameter's type, an impl head, a bound, or inside a type argument (`Array<_>`), it is refused where it is written (`E0307`, "the type placeholder `_` is not allowed here").
@@ -1312,6 +1450,8 @@ See [section 17](#17-foreign-function-interface) for full FFI semantics, includi
 `intrinsic function` declares a function that the compiler lowers directly to LLVM IR rather than emitting a real call. The standard library uses intrinsics for primitives such as pointer reads and writes, bit operations, atomics, float operations, and the panic mechanism. An intrinsic is claimed by the name it is declared under, from a table the compiler fixes; a name the table does not hold is refused where it is declared (`E0367`), since a function defined in C is declared in an `extern "C"` block.
 
 ```cryo
+import std::core::intrinsics::{ Location };
+
 intrinsic function ptr_diff(a: void*, b: void*) -> i64;
 intrinsic function popcount64(value: u64) -> u32;
 intrinsic function sqrt64(value: f64) -> f64;
