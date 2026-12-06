@@ -1,0 +1,103 @@
+/// A program that crashes keeps what it printed before the crash when its
+/// stdout is a file, which the C library buffers whole: a panic, a stack
+/// overflow and an access violation each end the process only after the
+/// buffer is written.  The program runs itself once per crash, its stdout
+/// sent to a file, and prints what the file holds.
+namespace CrashKeepsPrintedOutput::Main;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::intrinsics;
+import std::core::mem;
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::core::slice::{ Slice };
+import std::env;
+import std::fmt;
+import std::fs::file::{ File };
+import std::fs::path::{ Path };
+import std::process::command::{ Command, Stdio };
+
+/// Recurses until the stack is used up.
+function deeper(depth: i64) -> i64 {
+    if (depth == 0) { return 0; }
+    return deeper(depth + 1) + 1;
+}
+
+/// As a child: print a line, then crash the way `how` names.  The depth and
+/// the address come from the argument count, so nothing knows them before
+/// the run.
+function crash(how: Str) -> int {
+    fmt::println("written before the crash");
+    const count: i64 = env::args().length();
+    if (how == Str::new("panic")) {
+        intrinsics::panic("the child panics", intrinsics::location());
+    }
+    if (how == Str::new("overflow")) {
+        return deeper(count - 2) as int;
+    }
+    const target: mut i32* = (count - 3) as mut i32*;
+    target[0] = 1;
+    return 0;
+}
+
+/// Run this program again as a child that crashes the way `how` names, its
+/// stdout sent to a file, and print what the file holds.
+function run_child(executable: Str, how: Str) -> void {
+    const path: Path = Path::from(Str::new("crash_keeps_printed_output.tmp"));
+    mut descriptor: i32 = -1;
+    match (File::create(path)) {
+        Result::Ok(created) => {
+            mut file: File = created;
+            descriptor = file.into_descriptor();
+        }
+        Result::Err(_) => {
+            fmt::println("the output file could not be created");
+            return;
+        }
+    }
+    mut command: Command = Command::new(executable);
+    command.argument(Str::new("crash"));
+    command.argument(how);
+    command.stdout(Stdio::Fd(descriptor));
+    match (command.status()) {
+        Result::Ok(_) => { }
+        Result::Err(_) => { fmt::println(f"{how}: the child did not start"); }
+    }
+    mem::drop(command);
+    mut buffer: [u8; 128] = [0; 128];
+    mut length: i64 = 0;
+    match (File::open(path)) {
+        Result::Ok(opened) => {
+            mut file: File = opened;
+            match (file.read_all(&buffer)) {
+                Result::Ok(read) => { length = read; }
+                Result::Err(_) => { }
+            }
+        }
+        Result::Err(_) => { }
+    }
+    match (File::remove(path)) { Result::Ok(_) => { } Result::Err(_) => { } }
+    const kept: &Slice<u8> = Slice::from_raw(&buffer[0], length);
+    match (Str::from_utf8(kept)) {
+        Result::Ok(text) => { fmt::println(f"{how} kept: [{text.trim()}]"); }
+        Result::Err(_) => { fmt::println(f"{how} kept bytes that are not text"); }
+    }
+}
+
+function main() -> int {
+    const arguments: Array<String> = env::args();
+    if (arguments.length() == 3 && arguments[1].as_str() == Str::new("crash")) {
+        return crash(arguments[2].as_str());
+    }
+    match (env::current_executable()) {
+        Option::Some(executable) => {
+            run_child(executable.as_str(), Str::new("panic"));
+            run_child(executable.as_str(), Str::new("overflow"));
+            run_child(executable.as_str(), Str::new("access"));
+        }
+        Option::None => { fmt::println("no executable path"); }
+    }
+    return 0;
+}

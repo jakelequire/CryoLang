@@ -1361,18 +1361,23 @@ type struct DirectiveProcessingPasses {
     }
 
     /// Mark `fn` as taking its caller's location, or refuse the directive
-    /// when `fn` is variadic: the hidden `(file, line)` pair follows the
+    /// when `fn` is variadic - the hidden `(file, line)` pair follows the
     /// written arguments, and a variadic call's written arguments have no
-    /// fixed end for the pair to follow.
+    /// fixed end for the pair to follow - or `async`, whose body runs in its
+    /// future's `poll`, where no caller's location is passed.
     static apply_caller_location(ctx: mut CompilationContext*, dir: DirectiveNode*,
                                  fn_decl: DeclarationNode*) -> void {
         const fn: mut FunctionDecl* = DeclarationNode::fn_of(fn_decl);
-        if (!fn.is_variadic) {
+        if (!fn.is_variadic && !fn.is_async) {
             fn.is_caller_located = true;
             return;
         }
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED,
-            "`![caller_location]` cannot be applied to a variadic function: its caller's location would be passed among the variadic arguments");
+        const message: string = if (fn.is_variadic) {
+            "`![caller_location]` cannot be applied to a variadic function: its caller's location would be passed among the variadic arguments"
+        } else {
+            "`![caller_location]` cannot be applied to an async function: its body runs when its future is polled, where no caller's location is passed"
+        };
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED, message);
         diag = diag.at(dir.span);
         diag = diag.suggest(Suggestion::machine_applicable(
             dir.span, "",
@@ -1515,8 +1520,8 @@ type struct DirectiveProcessingPasses {
             // top-level loop above only sees the container; per-method
             // directives like `![inline]` live on each MethodDecl
             // and must be validated + applied here.  Methods on traits
-            // are [DeclarationNode*] (no MethodDecl wrapper) and don't
-            // currently carry directives; if that changes, fold them in.
+            // are [DeclarationNode*] (no MethodDecl wrapper), walked after
+            // these.
             // Borrow the decl's method array - aliasing it into an owning local
             // would free the decl node's buffer when the local drops.
             const empty_methods: [DeclarationNode*] = [];
@@ -1535,6 +1540,21 @@ type struct DirectiveProcessingPasses {
                 const m_decl: DeclarationNode* = method_list[mi];
                 const m: MethodDecl* = DeclarationNode::method_of(m_decl);
                 if (m == null) { continue; }
+                // A trait's default body copied into this block was copied
+                // with the body's directives, before this pass: the copy
+                // takes the effect `![caller_location]` has on that body.
+                // The trait's own walk below validates and reports it.
+                if (m.func != null) {
+                    const m_fn: mut FunctionDecl* = DeclarationNode::fn_of(m.func);
+                    if (m_fn.is_synth_default && !m_fn.is_variadic && !m_fn.is_async) {
+                        for (mut fj: i64 = 0; fj < m.func.attached_directives.length(); fj++) {
+                            const fd: DirectiveNode* = m.func.attached_directives[fj];
+                            if (fd != null && fd.directive_kind.as_string().eq("caller_location")) {
+                                m_fn.is_caller_located = true;
+                            }
+                        }
+                    }
+                }
                 const m_count: i64 = m_decl.attached_directives.length();
                 if (m_count == 0) { continue; }
                 for (mut mj: i64 = 0; mj < m_count; mj++) {
@@ -1559,26 +1579,43 @@ type struct DirectiveProcessingPasses {
                 }
             }
 
-            // A trait's methods take `![language]` alone: no other directive's
-            // effect is applied to a trait's method, so one is refused rather
-            // than recorded with no effect.
+            // A trait's methods take `![language]`, and a default body takes
+            // `![caller_location]`, which each implementation's copy of the
+            // body carries.  No other directive's effect is applied to a
+            // trait's method, so one is refused rather than recorded with no
+            // effect.
             const trait_decl: TraitDecl* = DeclarationNode::trait_of(decl);
             if (trait_decl != null) {
                 for (mut ti: i64 = 0; ti < trait_decl.methods.length(); ti++) {
                     const t_decl: DeclarationNode* = trait_decl.methods[ti];
                     if (t_decl == null) { continue; }
+                    const t_fn: FunctionDecl* = DeclarationNode::fn_of(t_decl);
+                    const has_default_body: boolean = t_fn != null && t_fn.has_body();
                     for (mut tj: i64 = 0; tj < t_decl.attached_directives.length(); tj++) {
                         const tdir: DirectiveNode* = t_decl.attached_directives[tj];
                         if (tdir == null) { continue; }
-                        if (!tdir.directive_kind.as_string().eq("language")) {
-                            mut tdiag: Diagnostic = Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED,
-                                fmt::format("directive `![%s]` does not apply to a trait method; a trait's methods take only `![language]`",
-                                    tdir.directive_kind.as_string()));
+                        const t_name: string = tdir.directive_kind.as_string();
+                        if (t_name.eq("caller_location") && has_default_body) {
+                            if (tdir.args.length() != 0) {
+                                DirectiveProcessingPasses::emit_arity_error(ctx, tdir, tdir.directive_kind, 0, tdir.args.length());
+                            }
+                            DirectiveProcessingPasses::apply_caller_location(ctx, tdir, t_decl);
+                        } else if (t_name.eq("language")) {
+                            DirectiveProcessingPasses::validate_builtin(ctx, tdir, DirectiveTarget::TraitMethod);
+                        } else {
+                            mut t_message: String = fmt::format(
+                                "directive `![%s]` does not apply to a trait method; a trait's methods take only `![language]`, and a default body `![caller_location]`",
+                                t_name);
+                            if (t_name.eq("caller_location")) {
+                                t_message = String::from("`![caller_location]` on a trait method needs a default body: it marks that body, and an implementation's own method takes the directive itself");
+                            }
+                            mut tdiag: Diagnostic = Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED, t_message);
                             tdiag = tdiag.at(tdir.span);
+                            tdiag = tdiag.suggest(Suggestion::machine_applicable(
+                                tdir.span, "", f"remove the misplaced `![{t_name}]` directive"));
                             ctx.emit_diagnostic(tdiag);
                             continue;
                         }
-                        DirectiveProcessingPasses::validate_builtin(ctx, tdir, DirectiveTarget::TraitMethod);
                         const t_rec: DirectiveRecord = DirectiveRecord {
                             kind: tdir.directive_kind,
                             node: tdir,
