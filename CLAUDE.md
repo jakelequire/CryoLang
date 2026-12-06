@@ -309,10 +309,10 @@ done; grep -a "^verify\|^  [a-z]\|JOB_EXIT" .verify/run.out
 | document | governs |
 |---|---|
 | `docs/cryo.md` | the language |
-| `docs/resolution-rules.md` | the five rules resolution is done by, and the doors - the only functions a spelling may be looked up through; its appendix holds the rulings |
-| `docs/roadmap.md` | the work planned for after the merge, and the open questions |
-| `docs/cryo-mangling-spec.md` | symbol mangling |
-| `docs/abi.md` | calling convention, layout |
+| `compiler/docs/resolution-rules.md` | the five rules resolution is done by, and the doors - the only functions a spelling may be looked up through; its appendix holds the rulings |
+| `compiler/docs/roadmap.md` | the work planned for after the merge, and the open questions |
+| `compiler/docs/cryo-mangling-spec.md` | symbol mangling |
+| `compiler/docs/abi.md` | calling convention, layout |
 | `docs/grammar.md` | syntax |
 | `docs/testing.md` | how to add tests |
 
@@ -576,7 +576,7 @@ error / missing check / cosmetic / infrastructure) and where it came from.
 - A bug found and not fixed gets a file, with its repro in the file - not
   only in a scratch directory that is about to be deleted.
 - **A bug's file is deleted when its fix lands.**
-- Features and plans go in `docs/roadmap.md`, not here.
+- Features and plans go in `compiler/docs/roadmap.md`, not here.
 
 ---
 
@@ -613,8 +613,8 @@ error / missing check / cosmetic / infrastructure) and where it came from.
 ## Commits
 
 **A change's docs commit with its code.** A ruling recorded in
-`docs/resolution-rules.md`, a rule written into `docs/cryo.md`, an item moved
-in `docs/roadmap.md` - each lands in the commit that builds it. A doc change
+`compiler/docs/resolution-rules.md`, a rule written into `docs/cryo.md`, an item moved
+in `compiler/docs/roadmap.md` - each lands in the commit that builds it. A doc change
 that lands apart from its code turns a behaviour change into two half-records:
 the commit says what moved without saying why, and the doc claims a behaviour
 with no diff to check it against.

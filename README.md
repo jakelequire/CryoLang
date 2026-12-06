@@ -660,7 +660,8 @@ rebuilding the compiler also needs `llvm-20-dev`, and a release build
 too. `make` and a C toolchain are needed in every case. On Windows,
 `bin/cryo.exe` needs `LLVM-C.dll` and `libclang.dll` beside it, which
 `scripts/fetch-windows-llvm.sh` downloads, and a mingw `gcc` for the link.
-[`CONTRIBUTING.md`](./CONTRIBUTING.md) has the details.
+[`CONTRIBUTING.md`](./CONTRIBUTING.md) has the details. To report a security issue, see
+[`SECURITY.md`](./SECURITY.md).
 
 `make release` builds the release archives into `dist/`: the static Linux
 tarball on Linux, the Windows zip on Windows; `make release-extension` packages
@@ -678,6 +679,7 @@ as a GitHub release.
 CryoLang/
 +-- bin/            the committed compiler (Linux and Windows) that builds everything else
 +-- compiler/       the compiler, written in Cryo
+|   +-- docs/             its design notes: ABI, mangling, name resolution, async, roadmap
 +-- stdlib/         the standard library
 +-- runtime/        the runtime library every program links: entry, panics, checks
 +-- tools/
@@ -686,11 +688,10 @@ CryoLang/
 |   +-- CryoGate/         the repository's test and release gates
 |   +-- CryoSmith/        a generator of random valid programs, and an interpreter
 |   +-- CryoDocCoverage/  the standard library's documentation check
-+-- docs/           the language reference, grammar, ABI and mangling specifications
++-- docs/           the language reference, grammar, testing guide and stdlib index
 +-- examples/       nineteen example projects
 +-- tests/          unit, compile-fail and project tests
 +-- scripts/        release and toolchain scripts (scripts/README.md)
-+-- legacy/         the retired C++ bootstrap compiler, kept for reference
 ```
 
 ---
@@ -713,7 +714,7 @@ Not in 1.0:
 - `unsafe function` and `unsafe implement`.
 - A package registry: dependencies come from git.
 
-[`docs/roadmap.md`](./docs/roadmap.md) holds the work planned after 1.0.
+[`compiler/docs/roadmap.md`](./compiler/docs/roadmap.md) holds the work planned after 1.0.
 
 ---
 

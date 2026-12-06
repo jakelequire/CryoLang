@@ -11,7 +11,6 @@ section 25 of `docs/cryo.md` says what a 1.x release keeps stable.
 | `stdlib/` | Standard library (written in Cryo). **Active.** |
 | `tools/CryoLSP/` | Language Server Protocol implementation. Built via `make lsp`. **Active.** |
 | `tools/CryoAnalyzer/` | VS Code extension front-end for `cryolsp`. Built and installed via `make install-lsp`. **Active.** |
-| `legacy/bootstrap/` | Retired C++23 bootstrap, kept in the tree for historical reference only. **Do not modify.** It will not build against the current language. |
 
 ## Building
 
@@ -88,8 +87,7 @@ Use the GitHub issue tracker. The bug-report template asks for:
 ## Submitting changes
 
 1. Fork the repo and branch off `main`.
-2. Make your change. **Don't touch `legacy/bootstrap/`**: it is retired and
-   does not build against the current language.
+2. Make your change.
 3. Run `make check-fast` and `make test-census`. For a change to the
    compiler, the standard library or the runtime, run `make verify` and
    `make selfhost-check` too: the compiler must still rebuild itself to

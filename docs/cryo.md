@@ -3355,7 +3355,7 @@ const n: i32 = total([&sq, &r]);                 // 10
 
 **`null` and comparison.** `null` is a `virtual Shape*` where one is expected, both words null. A `virtual Shape*` compares with the `null` literal by `==` and `!=`, testing the value's address; it compares with nothing else, and a borrowed object does not compare at all (`E0229`).
 
-The table's layout and the object's calling convention are in `docs/abi.md`; the symbols of a table and of an object type in `docs/cryo-mangling-spec.md`.
+The table's layout and the object's calling convention are in `compiler/docs/abi.md`; the symbols of a table and of an object type in `compiler/docs/cryo-mangling-spec.md`.
 
 ### 10.8 Derived Implementations: `with [...]`
 
@@ -5176,7 +5176,7 @@ An aliased import block holds **only** `#include` directives, never Cryo declara
 
 ### 17.3 Calling Cryo from C
 
-Cryo emits each declaration under its [mangled symbol name](cryo-mangling-spec.md). To make a function callable from C, apply **`![no_mangle]`** to its definition: it then ships under its bare declared identifier, which your C header declares directly.
+Cryo emits each declaration under its [mangled symbol name](../compiler/docs/cryo-mangling-spec.md). To make a function callable from C, apply **`![no_mangle]`** to its definition: it then ships under its bare declared identifier, which your C header declares directly.
 
 ```cryo
 function cryo_add(a: i32, b: i32) -> i32 { return a + b; } ![no_mangle]
@@ -5243,7 +5243,7 @@ Cryo supports `async` / `await` as a first-class language feature. An `async` fu
 
 The model is **stackless**. A future is an ordinary struct with no hidden heap allocation, no separate stack, and no runtime machinery of its own - `async` is a compile-time transformation, and the executor that drives futures is an ordinary library (`std::future`), not part of the language.
 
-This section describes the surface. For how the lowering and the runtime are built - and why futures are never pinned - see [`docs/async-internals.md`](./async-internals.md).
+This section describes the surface. For how the lowering and the runtime are built - and why futures are never pinned - see [`compiler/docs/async-internals.md`](../compiler/docs/async-internals.md).
 
 ### 18.1 Async Functions
 
