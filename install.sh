@@ -220,10 +220,13 @@ prod_install() {
         source="${url}"
     fi
 
+    prod_refuse_foreign "$INSTALL_ROOT"
+    prod_refuse_foreign "${INSTALL_ROOT}.old"
+
     echo "This installer will:"
     echo "  • install ${source}"
     echo "  • verify its sha256 checksum"
-    echo "  • replace anything at ${INSTALL_ROOT} with it"
+    echo "  • replace the Cryo install at ${INSTALL_ROOT} with it, if there is one"
     echo "  • add ${INSTALL_ROOT}/bin to PATH via your shell rc"
     echo "  • check that this machine links programs, and offer to install a C compiler if not"
     echo
@@ -319,7 +322,22 @@ prod_cache_archives() {
     fi
 }
 
+# The installer replaces and removes whole directories, so it touches only
+# one that holds nothing of anyone else's: none there, an empty directory, or
+# a Cryo install (its VERSION and bin/cryo).  A prefix naming a directory with
+# other files in it is refused before anything is changed.
+prod_refuse_foreign() {
+    local directory="$1"
+    [ -e "$directory" ] || return 0
+    if [ -d "$directory" ]; then
+        [ -z "$(ls -A "$directory")" ] && return 0
+        [ -f "${directory}/VERSION" ] && [ -f "${directory}/bin/cryo" ] && return 0
+    fi
+    die "${directory} is not a Cryo install (it has no VERSION and bin/cryo), so the installer will not replace or remove it. Name a new or empty directory with --prefix=<dir>, or the directory Cryo is installed in."
+}
+
 prod_uninstall() {
+    prod_refuse_foreign "$INSTALL_ROOT"
     if [ -e "$INSTALL_ROOT" ]; then
         rm -rf "$INSTALL_ROOT"
         log_ok "removed ${INSTALL_ROOT}"
