@@ -18,11 +18,13 @@ builds and executes it.
 | 10 | [10-expr-interpreter](10-expr-interpreter/) | Lexer + recursive-descent parser + evaluator over arithmetic.            |
 | 11 | [11-http-server](11-http-server/)      | `std::net::http` Router, four routes (a preview module).                      |
 | 12 | [12-guessing-game](12-guessing-game/)  | Stdin reads (`stdin().line()`), `random::range`.                              |
-| 13 | [13-closures](13-closures/)            | Capturing closures over `Copy` values, passed through `(Args) -> Ret` slots. |
+| 13 | [13-closures](13-closures/)            | Capturing closures: copied, borrowed and `move` captures; function-typed and callable-bounded parameters. |
 | 14 | [14-threads](14-threads/)              | Native threads: `thread::spawn`/`join` (move data in & out), `sync::channel` channels, scoped fork-join over a borrowed atomic. |
 | 15 | [15-files](15-files/)                  | `File::read_text` and friends, `BufferedReader.lines()`, directories, `TemporaryDirectory`, errors naming their path. |
 | 16 | [16-echo-server](16-echo-server/)      | `async main`, `TcpListener::bind` + `await accept()`, `TcpStream::connect`, `read_some`/`write_all`, two tasks joined by `Futures::join`, one `BoxedError`. |
 | 17 | [17-http-get](17-http-get/)            | `Client::new()` + `await client.get(url)` (HTTP or HTTPS), `Url::parse`, `[link] system = ["ssl", "crypto"]`; reaches the network. |
+| 18 | [18-shelf](18-shelf/)                  | A project of several files: a generic container, an iterator chain, trait objects (`[virtual &Item]`), and tests run by `cryo test`. |
+| 19 | [19-c-header](19-c-header/)            | `extern module c := "C"`: a C library function and a project's own header's struct and enum, bound under `c::`. |
 
 ## Running
 

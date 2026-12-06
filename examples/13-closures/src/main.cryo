@@ -1,73 +1,57 @@
-///! Capturing closures - lambdas that capture `Copy` bindings from
-///! the enclosing scope, then can be called directly or passed to a
-///! `(Args) -> Ret`-typed parameter.
+///! Capturing closures - lambdas that use bindings from the enclosing
+///! scope, called directly or passed to a parameter that takes a callable.
 ///!
-///! Cryo lowers a capturing lambda to an anonymous closure struct
-///! holding the captured values, with a synthesised `__call__` method
-///! whose body is the lambda body.  Closures bound to a fn-typed
-///! parameter are delivered via per-call-site receiver specialisation,
-///! so the call stays a direct call even when the callee is a generic-
-///! looking `(Args) -> Ret` slot.  No heap allocation, no indirect
-///! call overhead.
+///! A closure copies a `Copy` capture and borrows any other, so the
+///! captured binding stays usable after the closure is made.  A `move`
+///! closure takes ownership of what it captures instead (14-threads moves
+///! a `String` into a thread that way).
+///!
+///! A capturing closure goes to a callable-bounded parameter
+///! (`F: (i32) -> i32`) of any function, or to a `(i32) -> i32` parameter
+///! of a non-generic function in the same module.  Any other slot of
+///! function type holds a plain function, and a capturing closure there is
+///! refused at compile time (E0458).
 ///!
 ///! Run with:  cryo run
-///!
-///! v1.0 scope: captures must be `Copy` (i32 / u64 / bool / char /
-///! references / any struct whose fields are all `Copy`); the closure is called
-///! through a free-function parameter slot.  Passing a capturing
-///! closure to a generic-method's fn-typed parameter (`some.map(...)`)
-///! is deferred.
 
 namespace Main;
 
+import std::collections::string::{ String };
 import std::fmt;
 
-/// Higher-order helper: takes any `(i32) -> i32` callable and applies
-/// it to `x`.  Named functions, non-capturing lambdas, and capturing
-/// closures all bind to this parameter shape.
+/// Takes any `(i32) -> i32` callable and applies it to `x`.  Named
+/// functions, non-capturing lambdas and capturing closures all bind to
+/// this parameter.
 function apply(f: (i32) -> i32, x: i32) -> i32 {
     return f(x);
 }
 
-/// Compose two `(i32) -> i32` callables: apply `g` then `f`.
+/// Compose two `(i32) -> i32` callables: apply `g`, then `f`.
 function compose(f: (i32) -> i32, g: (i32) -> i32, x: i32) -> i32 {
     return f(g(x));
 }
 
-/// Apply `f` `n` times.  Demonstrates a closure being called repeatedly
-/// inside the same receiver-spec instance.
-function repeat(f: (i32) -> i32, n: i32, x: i32) -> i32 {
-    mut v: i32 = x;
-    mut i: i32 = 0;
-    while (i < n) {
-        v = f(v);
-        i = i + 1;
+/// Apply `f` `count` times.  A callable bound makes this generic over the
+/// closure's type, so it takes a capturing closure from any module.
+function repeat<F>(f: F, count: i32, x: i32) -> i32 where F: (i32) -> i32 {
+    mut value: i32 = x;
+    for (_ in 0..count) {
+        value = f(value);
     }
-    return v;
+    return value;
 }
 
-/// Named function used to show that the same `apply` signature still
-/// accepts ordinary function pointers - closures are additive, not a
-/// replacement.
-function tentimes(n: i32) -> i32 { return n * 10; }
+/// A named function, passed where a closure is.
+function ten_times(n: i32) -> i32 { return n * 10; }
 
 function main() -> int {
-    // Capture two locals into a closure.  The body references `scale`
-    // and `bias`, so the compiler synthesises an anonymous struct
-    // holding both and a `__call__` method whose body is the lambda
-    // body.  The closure value is the struct instance.
+    // `scale` and `bias` are `Copy`, so the closure holds its own copies.
     const scale: i32 = 3;
-    const bias:  i32 = 4;
+    const bias: i32 = 4;
     const linear = (x: i32) -> i32 { return x * scale + bias; };
 
-    // Direct call through the local binding.
     fmt::println(f"linear(10) = {linear(10)} (expected 34)");
     fmt::println(f"linear(20) = {linear(20)} (expected 64)");
-
-    // Pass the closure to a `(i32) -> i32`-typed parameter.  The
-    // compiler specialises `apply` for this concrete closure type, so
-    // the call inside the spec still dispatches directly through
-    // `__call__`.  No indirection.
     fmt::println(f"apply(linear, 5) = {apply(linear, 5)} (expected 19)");
 
     // An inline capturing closure works the same way.
@@ -75,26 +59,32 @@ function main() -> int {
     const shifted: i32 = apply((n: i32) -> i32 { return n + offset; }, 7);
     fmt::println(f"apply(inline +offset, 7) = {shifted} (expected 107)");
 
-    // Same `apply` accepts a named function pointer - closures and
-    // function pointers coexist on the same parameter shape.
-    fmt::println(f"apply(tentimes, 6) = {apply(tentimes, 6)} (expected 60)");
+    // The same parameter takes a named function.
+    fmt::println(f"apply(ten_times, 6) = {apply(ten_times, 6)} (expected 60)");
 
-    // Multiple closures composed.  Each closure captures its own
-    // copies of the outer locals; `compose` is specialised once per
-    // (f-type, g-type) pair.
-    const inc: i32 = 1;
-    const r: i32 = compose(
+    const increment: i32 = 1;
+    const composed: i32 = compose(
         (a: i32) -> i32 { return a * scale; },
-        (a: i32) -> i32 { return a + inc; },
+        (a: i32) -> i32 { return a + increment; },
         10);
-    fmt::println(f"compose(*scale, +inc)(10) = {r} (expected 33)");
+    fmt::println(f"compose(*scale, +increment)(10) = {composed} (expected 33)");
 
-    // The closure is called repeatedly inside `repeat`.  Each call
-    // re-reads `bias` from the closure struct - captures live for the
-    // closure's lifetime, not just the first call.
     const step: i32 = 2;
     const repeated: i32 = repeat((x: i32) -> i32 { return x + step; }, 5, 32);
     fmt::println(f"repeat(+step, 5, 32) = {repeated} (expected 42)");
+
+    // `name` is a `String`, not `Copy`: this closure borrows it, and
+    // `name` is still usable afterwards.
+    const name: String = String::from("cryo");
+    const name_length = () -> i64 { return name.length(); };
+    fmt::println(f"name_length() = {name_length()} (expected 4)");
+    fmt::println(f"name is still {name}");
+
+    // A `move` closure owns `greeting`; using `greeting` after this line
+    // would be refused (E0452).
+    const greeting: String = String::from("hello");
+    const shout = move () -> i64 { return greeting.length() * 2; };
+    fmt::println(f"shout() = {shout()} (expected 10)");
 
     return 0;
 }

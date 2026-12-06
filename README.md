@@ -687,7 +687,7 @@ CryoLang/
 |   +-- CryoSmith/        a generator of random valid programs, and an interpreter
 |   +-- CryoDocCoverage/  the standard library's documentation check
 +-- docs/           the language reference, grammar, ABI and mangling specifications
-+-- examples/       seventeen example projects
++-- examples/       nineteen example projects
 +-- tests/          unit, compile-fail and project tests
 +-- scripts/        release and toolchain scripts (scripts/README.md)
 +-- legacy/         the retired C++ bootstrap compiler, kept for reference
