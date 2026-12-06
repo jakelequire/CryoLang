@@ -255,13 +255,65 @@ jobs:
         run: make examples-golden
 
   # ---------------------------------------------------------------------------
+  # Install - the Linux archives as a user gets them.  build-release.sh smokes
+  # the staged tree before it is packed; this installs the packed tarball
+  # with install.sh into a scratch home and uses it (`cryogate
+  # install-check`: a foreign prefix refused, version, build, run, test, an
+  # upgrade, uninstall), then installs the .deb with apt and builds and runs
+  # a program with the /usr/bin/cryo it puts on PATH.
+  # ---------------------------------------------------------------------------
+  install:
+    name: install the linux archives and use them
+    runs-on: ubuntu-24.04
+    needs: [linux]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # The pin that builds cryogate links the shared LLVM.
+      - name: Restore the LLVM toolchain cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/cryo-ci
+          key: llvm-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/llvm-version.env', 'scripts/ci/install-llvm.sh') }}
+
+      - name: Install the LLVM toolchain (apt.llvm.org on cache miss)
+        run: ./scripts/ci/install-llvm.sh
+
+      - name: Download the linux archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux
+          path: dist
+
+      - name: Install the tarball with install.sh and use it
+        run: make install-check ARCHIVE="$(ls dist/cryo-*-linux-x86_64.tar.gz)"
+
+      - name: Install the .deb with apt and use it
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ./dist/cryo_*_amd64.deb
+          FULL="$(./scripts/build-release.sh version)"
+          case "$(cryo --version)" in
+            "cryo version ${FULL}+"*) ;;
+            *) echo "::error::the installed cryo reports $(cryo --version), not ${FULL}"; exit 1 ;;
+          esac
+          mkdir -p /tmp/hello/src
+          printf '[project]\nproject_name = "hello"\noutput_dir = "build"\ntarget_type = "executable"\nsource_dir = "src"\nentry_point = "src/main.cryo"\n' > /tmp/hello/cryoconfig
+          printf 'namespace hello;\n\nimport std::fmt;\n\nfunction main() -> int {\n    fmt::println("hello from the deb");\n    return 0;\n}\n' > /tmp/hello/src/main.cryo
+          cd /tmp/hello && cryo run | grep -qx 'hello from the deb' \
+            || { echo "::error::a program built with the .deb's cryo did not print its greeting"; exit 1; }
+
+  # ---------------------------------------------------------------------------
   # Publish - verify both platforms' archives, then attach them to the GH
   # Release with a curated body (CHANGELOG section + platform matrix).
   # ---------------------------------------------------------------------------
   publish:
     name: publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [linux, windows, extension, test]
+    needs: [linux, windows, extension, test, install]
     permissions:
       contents: write   # create the GitHub Release + upload assets
     steps:
@@ -344,14 +396,16 @@ jobs:
           # would otherwise only surface at user install time; assert the
           # expected layout here, mirroring the windows zip check below.
           for f in bin/cryo bin/cryolsp stdlib/lib.cryo stdlib/.bin/shipped runtime/lib.cryo \
-                   runtime/.bin/shipped install-dependencies.sh VERSION LICENSE; do
+                   runtime/.bin/shipped install-dependencies.sh VERSION LICENSE \
+                   THIRD_PARTY_LICENSES/LLVM-LICENSE.txt THIRD_PARTY_LICENSES/libc6-dev.txt; do
             test -e /tmp/relcheck/cryo-*/"$f" \
               || { echo "::error::linux tarball is missing $f"; exit 1; }
           done
 
           unzip -q -d /tmp/relcheck-win cryo-*-windows-x86_64.zip
           for f in bin/cryo.exe bin/cryolsp.exe bin/LLVM-C.dll bin/libclang.dll stdlib/lib.cryo \
-                   stdlib/.bin/shipped runtime/lib.cryo runtime/.bin/shipped install-dependencies.ps1 user-setup.ps1 VERSION; do
+                   stdlib/.bin/shipped runtime/lib.cryo runtime/.bin/shipped install-dependencies.ps1 user-setup.ps1 VERSION \
+                   LICENSE THIRD_PARTY_LICENSES/LLVM-LICENSE.txt; do
             test -e /tmp/relcheck-win/cryo-*/"$f" \
               || { echo "::error::windows zip is missing $f"; exit 1; }
           done

@@ -165,13 +165,13 @@ itself cannot be checked object-for-object against `main`; compare against
 
 **Known red or unexercised.**
 - The release smoke runs the STAGED tree, not the archive, and the Windows
-  tree under wine with llvm-mingw's `clang.exe` driving the link; nothing
-  runs the zip on a Windows host with the mingw `gcc` an installed
-  `cryo.exe` finds there.  That stays so for now; a test of the zip on a
-  real Windows host is added before the first tagged release (ruling 323).
-- `make release`, `install` and `uninstall` are POSIX recipes with no
-  Windows branch; on a Windows host they fail with a cmd parse error rather
-  than a refusal.
+  tree under wine with llvm-mingw's `clang.exe` driving the link.  The
+  release workflow installs the Linux tarball and the .deb and uses them;
+  nothing in CI installs the Windows zip on a Windows host.  `make
+  install-check ARCHIVE=<zip>` does, by hand, with the mingw `gcc` an
+  installed `cryo.exe` finds there.
+- On a Windows host `make release` runs `sh`, which a default Git for
+  Windows install does not put on PowerShell's PATH; from Git Bash it works.
 - `ProcessAsync::two_children_join_concurrently` flakes under load on
   Windows: it compares two wall-clock measurements, and process start-up
   under the suite's load can stretch one past the other.  `CRYO_TEST_JOBS=4`
@@ -332,10 +332,6 @@ normalised before the comparison.
 - **`scripts/` is restructured** into `gates/`, `pin/`, `release/`,
   `toolchain/` and `dev/` (ruling 273: the restructure happens after the
   merge).  Renames only, with every caller updated in the same commit.
-- **The Windows release zip is tested on a real Windows host before the
-  first tagged release** (ruling 323): unpacked, and a hello-world built and
-  run with the mingw `gcc` an installed `cryo.exe` finds there.  Until then
-  the release smoke stays the staged tree under wine.
 - **The language server reports the stamped version** (`serverInfo`) that
   `cryo version` prints, with the matching change in the VS Code extension
   (ruling 343).

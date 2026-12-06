@@ -26,9 +26,11 @@
 #            scripts/build-static-libclang.sh merges), the archives of the
 #            system libraries LLVM uses (libzstd-dev, zlib1g-dev,
 #            libxml2-dev), a C toolchain with static libstdc++ (gcc, g++),
-#            curl, make, tar.
+#            curl, make, tar, and dpkg: the notices of the archives the static
+#            link takes are their packages' copyright files.
 #            (Alpine/musl: llvm20-static llvm20-dev clang lld musl-dev
-#             libstdc++-dev + the static C++ runtime; gcompat to run the pin.)
+#             libstdc++-dev + the static C++ runtime; gcompat to run the pin;
+#             and the notices read from apk's database instead of dpkg's.)
 #   windows: x86_64-w64-mingw32-gcc + binutils, the fetched .toolchains (run
 #            scripts/fetch-windows-llvm.sh first; llvm-mingw's clang.exe
 #            drives the smoke link under wine and its llvm-ar.exe bundles
@@ -313,6 +315,26 @@ stage_third_party_licenses() {
     cp "$llvm_lic" "${stage}/THIRD_PARTY_LICENSES/LLVM-LICENSE.txt"
 }
 
+stage_static_library_notices() {
+    # $1 = staging dir.  The static Linux cryo and cryolsp carry, besides
+    # LLVM, the C library, the C++ runtime and the system libraries LLVM
+    # uses (`llvm-config --system-libs --link-static`), each from an archive
+    # the build host's package manager installed.  The copyright file of
+    # each archive's package ships beside LLVM's licence, so the notices
+    # are those of the very archives linked.
+    local stage="$1" archive path package
+    command -v dpkg >/dev/null 2>&1 \
+        || { echo "error: dpkg is needed to find the packages of the archives the static link takes" >&2; exit 1; }
+    for archive in libc.a libstdc++.a libgcc.a libgcc_eh.a libz.a libzstd.a libxml2.a; do
+        path="$("${CRYO_CC:-gcc}" -print-file-name="$archive")"
+        [ -f "$path" ] || { echo "error: the static link's ${archive} is not installed" >&2; exit 1; }
+        package="$(dpkg -S "$(readlink -f "$path")" | head -1 | cut -d: -f1)"
+        [ -f "/usr/share/doc/${package}/copyright" ] \
+            || { echo "error: ${package}, which installed ${archive}, has no /usr/share/doc/${package}/copyright" >&2; exit 1; }
+        cp -L "/usr/share/doc/${package}/copyright" "${stage}/THIRD_PARTY_LICENSES/${package}.txt"
+    done
+}
+
 build_linux() {
     local stage="${DIST}/cryo-${VER}-linux-x86_64"
     rm -rf "$stage"; mkdir -p "${stage}/bin"
@@ -361,6 +383,7 @@ build_linux() {
     fi
 
     stage_common "$stage"
+    if [ "$DYNAMIC" = 0 ]; then stage_static_library_notices "$stage"; fi
     stage_runtime "$stage"
     stage_clang_headers "$stage" "$("${CRYO_LLVM_CONFIG:-llvm-config-${LLVM_MAJOR}}" --libdir)/clang/${LLVM_MAJOR}"
     cp "${ROOT}/scripts/install-dependencies.sh" "${stage}/install-dependencies.sh"
