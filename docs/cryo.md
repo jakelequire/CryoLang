@@ -78,8 +78,11 @@ type struct VkDescriptorPoolSize {
     count: u32;
 }
 
-mut p: VkDescriptorPoolSize = VkDescriptorPoolSize { type: 1, count: 4 };
-p.type = 2;
+function main() -> i32 {
+    mut p: VkDescriptorPoolSize = VkDescriptorPoolSize { type: 1, count: 4 };
+    p.type = 2;
+    return 0;
+}
 ```
 
 A member position is never a declaration or an operator, so the keyword is unambiguous there: what follows the name says which member it is — `(` or `<` a method, `:` a field — and after `.` or `::` a token can only be a member name. This exists because a bound C struct's field names are not Cryo's to choose; a binding generator cannot rename `type` without breaking the ABI it exists to preserve.
@@ -89,11 +92,25 @@ The exceptions are the keywords a member position reads *first*: `public`, `inte
 A **binding** is the other way round. A statement that begins with a keyword opening a declaration is parsed as that declaration, so a local named by one could never be assigned or called through: `module = q;` is not an assignment. The 20 keywords that open a declaration - `function`, `const`, `mut`, `type`, `struct`, `class`, `enum`, `trait`, `import`, `module`, `extern`, `implement`, `public`, `internal`, `private`, `protected`, `namespace`, `intrinsic`, `static`, `async` - therefore cannot name a variable, a parameter, a pattern binding or a destructured local (`E0100`): a keyword is never an identifier. The same holds for the 23 keywords a statement or an expression begins with - `if`, `while`, `do`, `loop`, `for`, `match`, `return`, `break`, `continue`, `unsafe`, `asm`, `true`, `false`, `null`, `this`, `new`, `sizeof`, `alignof`, `typeof`, `delete`, `await`, `yield`, `move` - since every bare use of such a name reads as the keyword: `delete()` is the delete operator and `match;` the head of a match. A **free function** is named bare too, so neither group names one; a method, reached only after `.` or `::`, may take any of them (`Router.delete`). `this` stays a parameter name: it is the by-value receiver. A scalar type's name - `i8` through `i128`, `u8` through `u128`, `isize`, `usize`, `f32`, `f64`, `char`, `boolean` - names no variable, parameter, pattern binding or destructured local either (`E0100`): such a value would stand in front of the type wherever the type is written bare, so `i8::MIN` would look its path up in the value, and a type's name always means the type. The 5 words reserved for future use - `auto`, `unsigned`, `tuple`, `optional`, `macro` - name nothing either (`E0100`): a program that named something by one would change meaning when the form it is kept for arrives. Keywords that open nothing and are kept for nothing (`default`, `string`) remain legal names, and so do the alias keywords (`int`, `float`, ...), which also name modules; a destructuring shorthand over a field named by one of these keywords needs a rename: `const { type: t }: S = s;`.
 
 ```cryo
-const module: i32 = 42;                  // E0100: expected a variable name, found `module`, which is a reserved word
-match (r) { R::D(static) => { .. } }     // E0100: expected a binding name
-function delete() -> i32 { .. }          // E0100: expected a function name, found `delete`, which is a reserved word
-mut i8: i16 = 3;                         // E0100: expected a variable name, found `i8`, which names a primitive type
-router.delete(Str::new("/items"), on_delete);   // a method: named after `.`
+const module: i32 = 42;                  // error[E0100]: expected a variable name, found `module`, which is a reserved word
+function delete() -> i32 { return 0; }   // error[E0100]: expected a function name, found `delete`, which is a reserved word
+mut i8: i16 = 3;                         // error[E0100]: expected a variable name, found `i8`, which names a primitive type
+```
+
+A method may take any of these names, since it is named after `.` or `::`:
+
+```cryo
+type struct Router {
+    routes: i32;
+
+    delete(mut &this, path: string) -> void { this.routes = this.routes - 1; }
+}
+
+function main() -> i32 {
+    mut router: Router = Router { routes: 1 };
+    router.delete("/items");   // a method: named after `.`
+    return router.routes;
+}
 ```
 
 | Control flow | Declarations    |             | Modifiers   | Operator keywords | Special values | Reserved for future use |
@@ -150,17 +167,17 @@ Cryo recognises four comment styles. Documentation comments are semantically mea
 Integer literals support four bases. Underscores are visual separators that the compiler ignores. A type suffix pins the literal to a width; without one, the type is inferred from context (defaulting to `i32` for integers and `f64` for floats).
 
 ```cryo
-42                // decimal
-1_000_000         // separators: identical to 1000000
-0xFF              // hex
-0b1010            // binary
-0o755             // octal
-42u64             // typed: unsigned 64-bit
-42i8              // typed: signed 8-bit
-3.14              // float (defaults to f64)
-3.14f32           // explicit 32-bit float
-1.0e10            // scientific notation
-2.5e-3f64         // scientific with explicit type
+const DECIMAL: i32     = 42;           // decimal
+const SEPARATED: i32   = 1_000_000;    // separators: identical to 1000000
+const HEX: i32         = 0xFF;         // hex
+const BINARY: i32      = 0b1010;       // binary
+const OCTAL: i32       = 0o755;        // octal
+const WIDE: u64        = 42u64;        // typed: unsigned 64-bit
+const NARROW: i8       = 42i8;         // typed: signed 8-bit
+const RATIO: f64       = 3.14;         // float (defaults to f64)
+const SINGLE: f32      = 3.14f32;      // explicit 32-bit float
+const SCIENTIFIC: f64  = 1.0e10;       // scientific notation
+const SMALL: f64       = 2.5e-3f64;    // scientific with explicit type
 ```
 
 **Type suffixes:** `u8` `u16` `u32` `u64` `u128` `i8` `i16` `i32` `i64` `i128` `usize` `isize` `f32` `f64`
@@ -169,7 +186,7 @@ A literal stored where an integer of a written type is - a constant's or a varia
 
 ```cryo
 const a: u8 = 100 + 100;   // 200: held
-const b: u8 = 200 + 100;   // error: 300 does not fit `u8`, and would silently truncate
+const b: u8 = 200 + 100;   // error[E0010]: 300 does not fit `u8`, and would silently truncate
 const c: i8 = 0 - 128;     // -128: held
 ```
 
@@ -190,11 +207,11 @@ The standard library reads a literal's digits the same way: `u128::parse_literal
 Strings are enclosed in double quotes; characters in single quotes. Both share the same set of escape sequences.
 
 ```cryo
-"Hello, world!"
-"line one\nline two"
-'A'
-'\n'
-'\x41'                     // hex byte: equivalent to 'A'
+const GREETING: string = "Hello, world!";
+const TWO_LINES: string = "line one\nline two";
+const LETTER: char = 'A';
+const NEWLINE: char = '\n';
+const HEX_LETTER: char = '\x41';    // hex byte: equivalent to 'A'
 ```
 
 **Escape sequences:**
@@ -224,9 +241,14 @@ An f-string, prefixed with `f`, builds an owned `String` by interpolating
 expressions written inside `{...}`:
 
 ```cryo
-const x: i32 = 42;
-const opt: Option<i32> = Option::Some(7);
-const s: String = f"x = {x}, opt = {opt:?}";   // "x = 42, opt = Some(7)"
+import std::collections::string::{ String };
+
+function main() -> i32 {
+    const x: i32 = 42;
+    const opt: Option<i32> = Option::Some(7);
+    const s: String = f"x = {x}, opt = {opt:?}";   // "x = 42, opt = Some(7)"
+    return 0;
+}
 ```
 
 - `{expr}` formats `expr` through the `Display` trait; `{expr:?}` formats it
@@ -240,7 +262,11 @@ const s: String = f"x = {x}, opt = {opt:?}";   // "x = 42, opt = Some(7)"
   own literal, and its quotes and braces are not f-string syntax:
 
   ```cryo
-  f"panel {if (shown) { "shown" } else { "hidden" }}"
+  import std::collections::string::{ String };
+
+  function panel(shown: boolean) -> String {
+      return f"panel {if (shown) { "shown" } else { "hidden" }}";
+  }
   ```
 
   Only a `"` outside every `{...}` closes the f-string.
@@ -296,9 +322,24 @@ const s: String = f"x = {x}, opt = {opt:?}";   // "x = 42, opt = Some(7)"
   destination when it is written:
 
   ```cryo
-  mut out: String = String::new();
-  out.write(f"{name}: {code:04x}")?;   // FormatWrite.write, every sink has it
-  f.write(f"{secs}.{millis:03}s")?;    // Formatter.write, inside a Display
+  import std::collections::string::{ String };
+  import std::fmt::display::{ Display, Formatter };
+  import std::fmt::error::{ FormatError };
+
+  function label(name: string, code: i32) -> Result<String, FormatError> {
+      mut out: String = String::new();
+      out.write(f"{name}: {code:04x}")?;   // FormatWrite.write, every sink has it
+      return Result::Ok(out);
+  }
+
+  type struct Elapsed { secs: i64; millis: i64; }
+
+  implement trait Display for Elapsed {
+      fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+          f.write(f"{this.secs}.{this.millis:03}s")?;    // Formatter.write, inside a Display
+          return Result::Ok(());
+      }
+  }
   ```
 
   Only that position changes an f-string. Bound to a variable, returned,
@@ -326,17 +367,23 @@ string with trailing values.
 #### Boolean and Null Literals
 
 ```cryo
-true
-false
-null            // null pointer; valid in any pointer context
+const YES: boolean = true;
+const NO: boolean = false;
+const NOWHERE: i32* = null;   // null pointer; valid in any pointer context
 ```
 
 Booleans are strict. Nothing converts to `boolean`, implicitly or with `as`: no integer, `char`, float, pointer, enum, `Option` or `Result` has a truth value. Every place that wants a truth value requires exactly `boolean`: an `if`, `while`, `do`/`while` or `for` condition, a match guard, an `if` expression, the operands of `&&`, `||` and `!`, and any value assigned, passed or returned as a `boolean`. A test is written as the comparison it means:
 
 ```cryo
-if (n != 0) { ... }            // not `if (n)`; `n as boolean` is refused too
-while (p != null) { ... }      // not `while (p)`
-if (c == Color::Red) { ... }   // not `if (c)`, for any enum
+type enum Color with [Eq] { Red; Green; }
+
+function count(n: i32, p: i32*, c: Color) -> i32 {
+    mut tests: i32 = 0;
+    if (n != 0) { tests = tests + 1; }            // not `if (n)`; `n as boolean` is refused too
+    while (p != null) { return tests; }           // not `while (p)`
+    if (c == Color::Red) { tests = tests + 1; }   // not `if (c)`, for any enum
+    return tests;
+}
 ```
 
 The other direction stays: `boolean as` an integer type is `1` for `true` and `0` for `false`.
@@ -377,11 +424,16 @@ In performance-sensitive or cross-platform code, prefer the explicit-width forms
 A pointer holds a memory address. Pointer types are written by suffixing the pointee with `*`, mirroring the C convention.
 
 ```cryo
-import std::core::intrinsics::{ malloc };
+import std::core::intrinsics::{ malloc, free };
 
-const p:  int*  = &x;          // pointer to int
-const pp: int** = &p;          // pointer to pointer
-const v:  void* = malloc(64);  // type-erased
+function main() -> i32 {
+    const x: int = 7;
+    const p:  int*  = &x;          // pointer to int
+    const pp: int** = &p;          // pointer to pointer
+    const v:  void* = malloc(64);  // type-erased
+    free(v);
+    return 0;
+}
 ```
 
 **A pointer is read-only unless it is written `mut`.** A `T*` points at a `T` that is only read through it; `mut T*` points at a `T` that is written through it, a distinct type with the same representation. `const T*` is the same type as `T*`, accepted for code that names the read-only form, and nothing writes `const` for style. A mark (`mut` or `const`) marks the pointee of the first `*` after it, so in a run of pointers it reaches only the innermost: `mut u8**` is a read-only pointer to writable pointers to `u8`. A writable level above another pointer groups that pointer in parentheses: `mut (u8*)*` points at writable pointers to read-only bytes, and `mut (mut u8*)*` - C's `char**` - at writable pointers to writable bytes; `const (u8*)*` groups the same way and is `u8**`. The parentheses group exactly one pointer type and are themselves pointed at; `mut (u8)*` and `const (u8)*` are refused (E0104), since a pointer to anything else is written without them, and `mut (u8*)` with no `*` after it is refused (E0100), since a mark says what a pointer points at and Cryo has no marked pointer value. A borrow is grouped the same way, because `&` takes every suffix to its right: `mut (&Foo)*` is a writable pointer to a `&Foo` and `(&Foo)*` a read-only one, while `&Foo*` is a borrow of a `Foo*`. A mark is written in front of an array type as in front of a named one: `mut [u8]*` writes the array it points at, and `[i64]*` only reads it. Types are printed the same way in diagnostics - a read-only pointer bare, a writable one with `mut`, a pointer to a borrow with the borrow grouped (`(&Foo)*`) - and bindings generated from a C header write each level the header marks `const` read-only and every other level `mut` (`char**` is `mut (mut i8*)*`). The standard library's own C bindings mark `mut` every pointer the C function writes through - the buffer `read` and `fgets` fill, the record `stat` fills, the lock `pthread_mutex_lock` takes, every out-parameter - and leave read-only what C only reads, so a read-only pointer is refused where C would write through it.
@@ -395,9 +447,9 @@ Raw pointers are unchecked: the compiler does not know what a `T*` points at, wh
 References use `&`. They appear principally as method receivers (`&this` for shared access, `mut &this` for exclusive, mutating access) and as function parameter types.
 
 ```cryo
-&int               // shared reference to int
-mut &int           // exclusive reference to int
-const &int         // the same type as &int
+function read(value: &int) -> int { return *value; }        // shared reference to int
+function bump(value: mut &int) -> void { *value += 1; }     // exclusive reference to int
+function peek(value: const &int) -> int { return *value; }  // the same type as &int
 ```
 
 `const &T` is `&T` and `const &this` is `&this`, written with the keyword that marks a read-only pointer.
@@ -1372,8 +1424,9 @@ Integer division truncates toward zero. The prefix forms `++x`, `--x` evaluate t
 - **Wrapping** (`overflow_checks = false`, the `release` profile's default and every other profile's): the result is the true result reduced modulo 2<sup>N</sup> for an N-bit type, two's complement. This is a defined result, never undefined behavior.
 
 ```cryo
-mut x: i32 = i32::MAX;
-x = x + 1;   // debug: panics "attempt to add with overflow"; release: -2147483648
+function next_after(x: i32) -> i32 {
+    return x + 1;   // with x == i32::MAX - debug: a panic, "attempt to add with overflow"; release: -2147483648
+}
 ```
 
 The optimization level has no part in it: a profile names its own setting in its table, and the command line's `--overflow-checks=on` or `--overflow-checks=off` overrides the profile for one build.
@@ -1391,7 +1444,7 @@ Code that means to wrap says so, and wraps in every profile: each integer type h
 
 ```cryo
 const SMALL: u8 = 200;
-const SUM: u8 = SMALL + 100;      // E0465: its value is 300, which `u8` does not hold
+const SUM: u8 = SMALL + 100;      // error[E0465]: its value is 300, which `u8` does not hold
 const WIDE: u16 = (SMALL as u16) + 100;
 const WRAPPED: u8 = SMALL.wrapping_add(100);
 ```
@@ -1524,13 +1577,26 @@ Only `mut` bindings can be assigned to.
 **Pipeline (`|>`, `<|`).** The pipeline operators thread a value into a call. `x |> f` is `f(x)`; with an argument list the piped value is **prepended** - `x |> f(a, b)` is `f(x, a, b)`. The backward form **appends** instead - `f(a, b) <| x` is `f(a, b, x)`. Pipes are left-associative, so `x |> f |> g` is `g(f(x))`. They are a compile-time rewrite to an ordinary call, with no runtime cost.
 
 ```cryo
-const out: int = data |> parse |> validate(strict);   // validate(parse(data), strict)
+function parse(text: string) -> int { return 1; }
+function validate(value: int, strict: boolean) -> int { return value; }
+
+function checked(data: string, strict: boolean) -> int {
+    const out: int = data |> parse |> validate(strict);   // validate(parse(data), strict)
+    return out;
+}
 ```
 
 **Null-coalescing (`??`).** `opt ?? fallback` unwraps an `Option<T>` to its `T`, substituting `fallback` when it is `None`. The left operand is evaluated once and `fallback` only when needed. `??` is right-associative and binds looser than the pipes, so a chain reads as `a ?? (b ?? c)`: every operand but the last is an `Option<T>`, and the final `c` is the bare `T`.
 
 ```cryo
-const port: u16 = config_port() ?? env_port() ?? 8080;
+function config_port() -> Option<u16> { return Option::None; }
+function env_port() -> Option<u16> { return Option::Some(3000); }
+
+function main() -> i32 {
+    const port: u16 = config_port() ?? env_port() ?? 8080;
+    if (port != 3000) { return 1; }
+    return 0;
+}
 ```
 
 **Error propagation (`?`).** A postfix `?` on a `Result<T, E>` evaluates to `T` when the value is `Ok`, and otherwise returns the error from the enclosing function; on an `Option<T>` it yields `T` for `Some` and returns `None`. It applies to any value whose type implements `std::core::ops::Try` (`E0234` otherwise), in a function whose return type implements `FromResidual` of the operand's `Residual` (`E0235` otherwise): a `Result` or an `Option` returns into a matching `Result` / `Option`, and a program's own `Try` type into whatever return type it implements `FromResidual` for. That implementation's where-clause is read at the residual, and a `?` it does not hold for is refused (`E0306`). When the function returns `Result<U, F>` and `F` is not `E`, the error is converted through `From`: the function returns `Err(F::from(e))`, and `?` is refused (`E0214`) when no `From<E>` for `F` exists - in a generic function, when no `where F: From<E>` bound gives it.
@@ -1542,12 +1608,18 @@ A `?` written against its operand, with no space or comment between them, is thi
 When the function returns `Result<U, F>` and `F` cannot hold an `E` as it is, the error is converted on the way out: `?` returns `Err(F::from(e))`, through `F`'s implementation of `std::core::convert::From<E>`. An `E` that `F` already holds is returned unchanged. With no `From<E>` for `F`, the `?` is refused (`E0214`); convert the error with `map_err` first, or implement the conversion.
 
 ```cryo
-implement trait From<AllocationError> for struct IoError {
-    static from(err: AllocationError) -> IoError { return IoError::new(IoErrorKind::OutOfMemory, 0); }
+import std::alloc::allocator::{ AllocationError };
+import std::collections::array::{ Array };
+import std::core::convert::{ From };
+
+type struct StoreError { code: i32; }
+
+implement trait From<AllocationError> for struct StoreError {
+    static from(err: AllocationError) -> StoreError { return StoreError { code: 1 }; }
 }
 
-function fill(out: mut &Array<u8>, bytes: Slice<u8>) -> Result<(), IoError> {
-    out.try_append(bytes)?;          // an AllocationError leaves as an IoError
+function fill(out: mut &Array<u8>, bytes: &Slice<u8>) -> Result<(), StoreError> {
+    out.try_append(bytes)?;          // an AllocationError leaves as a StoreError
     return Result::Ok(());
 }
 ```
@@ -1555,6 +1627,8 @@ function fill(out: mut &Array<u8>, bytes: Slice<u8>) -> Result<(), IoError> {
 In a generic function, a conversion that involves a type parameter is the one a bound gives the function's error type: a parameter `F` with `where F: From<E>`, or the error type as written, `where IoError: From<E>` ([section 10.3](#103-trait-bounds-with-where)), and each instantiation calls the `from` of the implementation its own types select. A body is typed by its bounds, so without such a bound - none, or one naming another argument - the `?` is refused where it is written (`E0214`), whether or not anything instantiates the function.
 
 ```cryo
+import std::core::convert::{ From };
+
 function lift<E, F>(r: Result<i32, E>) -> Result<i32, F> where F: From<E> {
     const n: i32 = r?;               // Err(F::from(e)) in every instance
     return Result::Ok(n + 1);
@@ -1562,8 +1636,17 @@ function lift<E, F>(r: Result<i32, E>) -> Result<i32, F> where F: From<E> {
 ```
 
 ```cryo
+import std::collections::string::{ String };
+import std::fs::file::{ File };
+import std::fs::path::{ Path };
+import std::io::error::{ IoError };
+
+type struct Config { size: i64; }
+
+function parse_config(text: String) -> Config { return Config { size: text.length() }; }
+
 function load(path: string) -> Result<Config, IoError> {
-    const text: String = File::read_text(path)?;     // returns Err(e) on failure
+    const text: String = File::read_text(Path::new(path))?;     // returns Err(e) on failure
     return Result::Ok(parse_config(text));
 }
 ```
@@ -1571,11 +1654,16 @@ function load(path: string) -> Result<Config, IoError> {
 **Type-of (`typeof`).** `typeof(expr)` resolves to the static type of `expr` and is used **in type position** - anywhere a type annotation is expected: variable bindings, pointer/array/optional wrappers, generic arguments, and `as` cast targets. It is a compile-time construct that names a type, not a value, so it cannot appear where a value is expected. `expr` is only type-checked, never evaluated.
 
 ```cryo
-const x: i32 = read_count();
-const y: typeof(x) = 0;        // y : i32
-const p: typeof(x)* = &x;      // p : i32*
-const n: i64 = 5;
-const back = n as typeof(x);   // back : i32
+function read_count() -> i32 { return 3; }
+
+function main() -> i32 {
+    const x: i32 = read_count();
+    const y: typeof(x) = 0;        // y : i32
+    const p: typeof(x)* = &x;      // p : i32*
+    const n: i64 = 5;
+    const back = n as typeof(x);   // back : i32
+    return back - 5;
+}
 ```
 
 ### 5.7 Operator Precedence
@@ -1650,25 +1738,33 @@ Conditions are parenthesised and bodies are always braced; there is no single-st
 ```cryo
 import std::fmt::{ println };
 
-if (x > 0) {
-    println("positive");
-} else if (x < 0) {
-    println("negative");
-} else {
-    println("zero");
+function describe(x: i32) -> void {
+    if (x > 0) {
+        println("positive");
+    } else if (x < 0) {
+        println("negative");
+    } else {
+        println("zero");
+    }
 }
 ```
 
 `if` may also be used as an **expression** that evaluates to the value of the chosen branch. When used this way, both arms are required and must produce the same type. Arms of which one converts to the other implicitly and not back (`u32` and `u64`) produce the wider: the expression has that type, whichever arm it is in, and the narrower arm's value is widened. Arms of which neither converts to the other implicitly - `i32` and `u32`, which convert each way only by a cast, as well as unrelated types - are refused (E0238), since either arm's type would reinterpret the other's value; the help is the cast, which the program writes on the arm it means to convert. An arm that is `null` beside a reference arm is refused the same way, since `null` converts to a pointer and not to a reference. An arm that is a numeric constant - `1`, `-1`, `1 << 40` - beside an arm that is not one takes that arm's type, by the rule a constant operand takes the other operand's type in `a + 1`: whichever arm comes first, and whatever is expected where the expression stands. So `(if (c) { 1 } else { wide }) as u64` with `wide: u64` is a `u64` and never narrows `wide`, and `const x: u32 = if (c) { 1 } else { wide };` is a `u64` too and is refused (E0200), as `wide` alone would be. As beside an operand, a bare literal the other arm's type does not hold is refused there (`if (c) { 300 } else { byte }` with `byte: u8` is E0010), and a constant written with an operator that the type does not hold keeps its own type, so `if (c) { -1 } else { wide }` is refused (E0238). Two arms that are both constants take the type expected where the expression stands. An arm that is `null` converts to any pointer, so the expression has the other arm's type, whichever arm the `null` is in: `if (c) { null } else { b }` is a `B*` for `b: B*`, and is refused where an unrelated pointer type is declared. Likewise, an arm that constructs a variant of a generic enum without naming its instance, `Option::None` or a `Result::Ok(x)` whose payload binds only some of the enum's parameters, takes the instance of that enum another arm has, so `if (c) { Option::None } else { Option::Some(4) }` is an `Option<i32>` where no type is expected of it. An arm of another type names no instance for it, and a variant no arm, payload or expected type names one for is refused (E0307). The conditional form `c ? x : y` follows the same rules, and so do the arms of a `match` expression.
 
 ```cryo
-const is_even: boolean = if (n % 2 == 0) { true } else { false };
+function is_even(n: i32) -> boolean {
+    const even: boolean = if (n % 2 == 0) { true } else { false };
+    return even;
+}
 ```
 
 The expression form has exactly two arms and no `else if` chain: `if (a) { 1 } else if (b) { 2 } else { 3 }` is a parse error in expression position. Nest the second `if` inside the `else` arm's braces, or use a `match`:
 
 ```cryo
-const sign: i32 = if (n > 0) { 1 } else { if (n < 0) { -1 } else { 0 } };
+function sign_of(n: i32) -> i32 {
+    const sign: i32 = if (n > 0) { 1 } else { if (n < 0) { -1 } else { 0 } };
+    return sign;
+}
 ```
 
 `else if` is fine in the statement form above.
@@ -1678,10 +1774,13 @@ const sign: i32 = if (n > 0) { 1 } else { if (n < 0) { -1 } else { 0 } };
 ```cryo
 import std::fmt::{ printf };
 
-mut i: int = 0;
-while (i < 10) {
-    printf("%d\n", i);
-    i = i + 1;
+function main() -> i32 {
+    mut i: int = 0;
+    while (i < 10) {
+        printf("%d\n", i);
+        i = i + 1;
+    }
+    return 0;
 }
 ```
 
@@ -1692,8 +1791,11 @@ A C-style `for` with three components: declare-initialiser, condition, post-upda
 ```cryo
 import std::fmt::{ printf };
 
-for (mut i: int = 0; i < 10; i++) {
-    printf("%d\n", i);
+function main() -> i32 {
+    for (mut i: int = 0; i < 10; i++) {
+        printf("%d\n", i);
+    }
+    return 0;
 }
 ```
 
@@ -1719,21 +1821,28 @@ An iterable whose implementation's where-clause the type does not meet - a `Hash
 In a generic body, a loop over a parameter whose bounds make it `Iterable` and not an `Iterator` is not supported: the loop would drive the iterator its `iterate` returns, `C::Iteration`, and the body is refused once, where it is written, whether or not anything calls it and whatever bound is written on `C::Iteration` (`E0306`, "`C` cannot be looped over in a generic body: a loop over a parameter bounded by `Iterable` is not supported"). A parameter bounded by `Iterator` is looped over in a generic body, so the loop takes the iterator: `where I: Iterator`, called with `numbers.iterate()`.
 
 ```cryo
-mut sum: i32 = 0;
-for (i in 0..5) {            // range literal; 0,1,2,3,4
-    sum = sum + i;
-}
-// sum == 10
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::fmt;
 
-const xs: [i32; 3] = [7, 8, 9];
-for (x in xs) {              // fixed-size array
-    sum = sum + x;
-}
+function main() -> i32 {
+    mut sum: i32 = 0;
+    for (i in 0..5) {            // range literal; 0,1,2,3,4
+        sum = sum + i;
+    }
+    // sum == 10
 
-mut names: Array<String> = Array::new();
-names.push(String::from("ada"));
-for (name in names.iterate_references()) { fmt::println(f"{*name}"); }  // borrows
-for (name in names) { fmt::println(f"{name}"); }  // consumes: `names` is moved
+    const xs: [i32; 3] = [7, 8, 9];
+    for (x in xs) {              // fixed-size array
+        sum = sum + x;
+    }
+
+    mut names: Array<String> = Array::new();
+    names.push(String::from("ada"));
+    for (name in names.iterate_references()) { fmt::println(f"{*name}"); }  // borrows
+    for (name in names) { fmt::println(f"{name}"); }  // consumes: `names` is moved
+    return 0;
+}
 ```
 
 A loop variable the body never reads is warned about as an unused local is (`W0001`), with `_` in its place as the fix: `for (_ in 0..3) { ... }` runs the body three times and names nothing. A name that begins with `_` is not warned about.
@@ -1741,25 +1850,39 @@ A loop variable the body never reads is warned about as an unused local is (`W00
 The binding may be a tuple pattern instead of a name, taking each item apart as a tuple destructuring declaration does ([section 2.6](#tuple-patterns)): patterns nest, an element may be `_`, and the item must be a tuple of as many elements as the pattern writes (`E0361`, `E0362`). The loop's arm binds the item to a hidden local, and the body's block begins `mut <pattern> = item;`, so each name owns its element for one iteration: an element the body gives away is not released again, and every other element, a `_` one included, is released at the end of the iteration, after `continue` and `break` too. As with a name, every name the pattern binds is writable.
 
 ```cryo
-mut pairs: Array<(i32, String)> = Array::new();
-pairs.push((1, String::from("one")));
-for ((number, word) in pairs) {          // each item is moved apart
-    fmt::println(f"{number}: {word}");
-}
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::fmt;
 
-mut rows: Array<(i64, (f64, f64))> = Array::new();
-mut total: f64 = 0.0;
-for ((id, (x, _)) in rows) { total = total + x; }   // nested; the second coordinate is discarded
+function main() -> i32 {
+    mut pairs: Array<(i32, String)> = Array::new();
+    pairs.push((1, String::from("one")));
+    for ((number, word) in pairs) {          // each item is moved apart
+        fmt::println(f"{number}: {word}");
+    }
+
+    mut rows: Array<(i64, (f64, f64))> = Array::new();
+    mut total: f64 = 0.0;
+    for ((_id, (x, _)) in rows) { total = total + x; }   // nested; the second coordinate is discarded
+    return 0;
+}
 ```
 
 An iterator's `enumerate()` yields each element with its index, as the tuple `(index, element)`, the index an `i64` counting from 0, so a loop that wants the index takes it apart:
 
 ```cryo
-mut names: Array<String> = Array::new();
-names.push(String::from("ada"));
-names.push(String::from("grace"));
-for ((i, name) in names.iterate().enumerate()) {
-    fmt::println(f"{i}: {name}");          // 0: ada, then 1: grace
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::fmt;
+
+function main() -> i32 {
+    mut names: Array<String> = Array::new();
+    names.push(String::from("ada"));
+    names.push(String::from("grace"));
+    for ((i, name) in names.iterate().enumerate()) {
+        fmt::println(f"{i}: {name}");          // 0: ada, then 1: grace
+    }
+    return 0;
 }
 ```
 
@@ -1774,20 +1897,27 @@ Range literals are ordinary expressions and may appear anywhere, not only in a `
 ```cryo
 import std::fmt::{ printf };
 
-mut count: int = 0;
-loop {
-    if (count >= 5) { break; }
-    printf("%d\n", count);
-    count = count + 1;
+function main() -> i32 {
+    mut count: int = 0;
+    loop {
+        if (count >= 5) { break; }
+        printf("%d\n", count);
+        count = count + 1;
+    }
+    return 0;
 }
 ```
 
 ### 6.5 Do-While
 
 ```cryo
-do {
-    body();
-} while (condition);
+function main() -> i32 {
+    mut tries: i32 = 0;
+    do {
+        tries = tries + 1;
+    } while (tries < 3);
+    return tries - 3;
+}
 ```
 
 The body executes at least once, then the condition is checked.
@@ -1799,10 +1929,13 @@ The body executes at least once, then the condition is checked.
 ```cryo
 import std::fmt::{ printf };
 
-for (mut i: int = 0; i < 20; i++) {
-    if (i % 2 == 0) { continue; }
-    if (i > 10)     { break; }
-    printf("%d\n", i);
+function main() -> i32 {
+    for (mut i: int = 0; i < 20; i++) {
+        if (i % 2 == 0) { continue; }
+        if (i > 10)     { break; }
+        printf("%d\n", i);
+    }
+    return 0;
 }
 ```
 
@@ -1813,10 +1946,14 @@ for (mut i: int = 0; i < 20; i++) {
 ```cryo
 import std::fmt::{ println };
 
-match (color) {
-    Color::Red   => { println("red"); }
-    Color::Green => { println("green"); }
-    Color::Blue  => { println("blue"); }
+type enum Color { Red; Green; Blue; }
+
+function show(color: Color) -> void {
+    match (color) {
+        Color::Red   => { println("red"); }
+        Color::Green => { println("green"); }
+        Color::Blue  => { println("blue"); }
+    }
 }
 ```
 
@@ -1827,17 +1964,23 @@ There is no fallthrough between arms. See [section 7](#7-pattern-matching) for t
 Used as an expression, `match` evaluates to the value of the matching arm. All arms must produce the same type, and that type is the expression's: its arms are unified as an `if` expression's branches are. The type expected where the `match` stands - an initializer's, an argument's parameter, a return's - reaches each arm's value as it reaches an `if` expression's branches, so where every arm is a literal each takes it (`take_u64(match (e) { E::A => { 4000000000 } _ => { 1 } })` passes `u64`s), and a numeric constant arm beside arms that are not takes the type they agree on, as an `if` expression's arm does; it never types the `match` itself, which then converts where it stands as any value does. The subject is matched as the value it is: nothing is expected of it, so a `match` as another's subject is typed by its own arms.
 
 ```cryo
-const name: string = match (n) {
-    1 => { "one" }
-    2 => { "two" }
-    _ => { "other" }
-};
+function name_of(n: i32) -> string {
+    const name: string = match (n) {
+        1 => { "one" }
+        2 => { "two" }
+        _ => { "other" }
+    };
+    return name;
+}
 ```
 
 ### 6.9 Ternary
 
 ```cryo
-const abs: int = x >= 0 ? x : -x;
+function absolute(x: int) -> int {
+    const abs: int = x >= 0 ? x : -x;
+    return abs;
+}
 ```
 
 The ternary is right-associative: `a ? b : c ? d : e` parses as `a ? b : (c ? d : e)`.
@@ -1892,9 +2035,13 @@ An unsafe operation outside `unsafe` is reported as a warning (`W0019`) while ex
 A mandatory `![arch(<arch>, <dialect>)]` directive must appear immediately above the block. It names the target architecture (which *gates* the block - see below) and the assembly dialect (`intel` or `att`):
 
 ```cryo
-![arch(x86_64, intel)]
-asm {
-    mov ${=out}, ${in}
+function copy_value(value: u64) -> u64 {
+    mut out: u64 = 0;
+    ![arch(x86_64, intel)]
+    asm {
+        mov ${=out}, ${value}
+    }
+    return out;
 }
 ```
 
@@ -1914,12 +2061,16 @@ Referencing the same variable more than once collapses to a single operand, and 
 **Clobbers.** Registers, `flags`, or `memory` that the block overwrites but doesn't name as operands are declared with `![clobber(...)]`, so the compiler doesn't assume their values survive the block:
 
 ```cryo
-![arch(x86_64, intel)]
-![clobber(rcx, r11, flags, memory)]
-asm {
-    mov rax, ${v}
-    add rax, rax
-    mov ${=out}, rax
+function double(v: u64) -> u64 {
+    mut out: u64 = 0;
+    ![arch(x86_64, intel)]
+    ![clobber(rax, flags)]
+    asm {
+        mov rax, ${v}
+        add rax, rax
+        mov ${=out}, rax
+    }
+    return out;
 }
 ```
 
@@ -1944,14 +2095,16 @@ asm { svc #0 }
 A `write` system call on x86_64 Linux, pulling the buffer and length in as operands:
 
 ```cryo
-![arch(x86_64, att)]
-![clobber(rcx, r11, memory)]
-asm {
-    movq $1, %rax        // SYS_write
-    movq $1, %rdi        // fd = stdout
-    movq ${buf}, %rsi    // buffer pointer
-    movq ${len}, %rdx    // length
-    syscall
+function write_stdout(buf: u8*, len: u64) -> void {
+    ![arch(x86_64, att)]
+    ![clobber(rax, rdi, rsi, rdx, rcx, r11, memory)]
+    asm {
+        movq $1, %rax        // SYS_write
+        movq $1, %rdi        // fd = stdout
+        movq ${buf}, %rsi    // buffer pointer
+        movq ${len}, %rdx    // length
+        syscall
+    }
 }
 ```
 
