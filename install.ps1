@@ -95,6 +95,22 @@ if ($msiInstall) {
          "(https://github.com/$RepoSlug/releases), which replaces this install in place, and remove it from Settings > Apps.")
 }
 
+# The installer replaces and removes whole directories, so it touches only
+# one that holds nothing of anyone else's: none there, an empty directory, or
+# a Cryo install (its VERSION and bin\cryo.exe).  A prefix naming a directory
+# with other files in it is refused before anything is changed.
+function Assert-NotForeign($directory) {
+    if (-not (Test-Path -LiteralPath $directory)) { return }
+    if (Test-Path -LiteralPath $directory -PathType Container) {
+        if (-not (Get-ChildItem -LiteralPath $directory -Force | Select-Object -First 1)) { return }
+        if ((Test-Path -LiteralPath (Join-Path $directory "VERSION") -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $directory "bin\cryo.exe") -PathType Leaf)) { return }
+    }
+    Die ("$directory is not a Cryo install (it has no VERSION and bin\cryo.exe), so the installer will not " +
+         "replace or remove it. Name a new or empty directory with -Prefix <dir>, or the directory Cryo is installed in.")
+}
+Assert-NotForeign $Prefix
+
 # The install's changes outside its tree (the PATH entry, the archives it
 # builds in the user's cache) are made and undone by the user-setup.ps1 it
 # ships, the script the MSI runs too.
@@ -194,6 +210,8 @@ try {
     New-Item -ItemType Directory -Path (Split-Path $Prefix) -Force | Out-Null
     $incoming = "$Prefix.new"
     $outgoing = "$Prefix.old"
+    Assert-NotForeign $incoming
+    Assert-NotForeign $outgoing
     if (Test-Path $incoming) { Remove-Item -Recurse -Force $incoming }
     if (Test-Path $outgoing) { Remove-Item -Recurse -Force $outgoing }
     Move-Item -Path $top.FullName -Destination $incoming

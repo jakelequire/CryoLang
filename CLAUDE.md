@@ -208,7 +208,10 @@ not done. The remaining limits are here so nobody rediscovers them:
   verify job exercises a different binary by a different link (`make cryo`
   is not `--release-static`).  The Windows tree is smoked under wine with
   llvm-mingw's `clang.exe` driving the link, not on a Windows host with the
-  mingw `gcc` an installed `cryo.exe` finds there.
+  mingw `gcc` an installed `cryo.exe` finds there.  The release workflow's
+  `install` job installs the packed Linux tarball and the .deb and uses
+  them; the Windows zip is installed and used on a Windows host only by
+  `make install-check ARCHIVE=<zip>`, run by hand.
 - **A tag off `main` gets `release.yml`'s verify job and nothing else** - CI
   fires only on `main` or a manual dispatch. That job is the last gate before
   a published artifact; keep it in step with what the archive ships.

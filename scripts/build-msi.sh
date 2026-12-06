@@ -12,11 +12,15 @@
 #
 # An MSI's version is three numbers (major and minor up to 255, build up to
 # 65535) compared in order, and an upgrade must find the newer one larger.
-# A release X.Y.Z is itself.  A pre-release of X.Y.0, `X.Y.0-<label>.N`,
-# must sort below X.Y.0 and above the pre-releases numbered below N, so it
-# takes the place just below X.Y.0: X.(Y-1).N, or (X-1).255.N when Y is 0
-# (1.0.0-alpha.4081 -> 0.255.4081).  A pre-release of a patch release has
-# no such place and is refused.
+# A release X.Y.Z is itself.  A pre-release of X.Y.0 must sort below X.Y.0
+# and above every pre-release built before it, whatever its label: an
+# `rc.1` comes after `alpha.4081`, which its own number cannot say.  So it
+# is numbered N, the count of commits in the history of the checkout it is
+# built from, and takes the place just below X.Y.0: X.(Y-1).N, or
+# (X-1).255.N when Y is 0 (1.0.0-alpha.4081 -> 0.255.4081, a 1.0.0-rc.1
+# built at commit 4610 -> 0.255.4610).  The zip must be this checkout's
+# version, so the count is the history it was built from.  A pre-release
+# of a patch release has no place below it and is refused.
 #
 # Needs wixl, wixl-heat and unzip (Debian/Ubuntu: wixl, unzip); run on Linux.
 
@@ -46,10 +50,14 @@ IFS=. read -r major minor patch <<< "$core"
 if [ "$core" = "$release" ]; then
     product_version="$core"
 else
-    number="${release##*.}"
-    case "$number" in ''|*[!0-9]*) echo "error: the pre-release ${release} is not numbered (<label>.<N>)" >&2; exit 1 ;; esac
+    checkout="$("${ROOT}/scripts/build-release.sh" version)"
+    [ "$checkout" = "$release" ] \
+        || { echo "error: the zip holds ${release}, and this checkout builds ${checkout}" >&2; exit 1; }
+    [ "$(git -C "$ROOT" rev-parse --is-shallow-repository)" = false ] \
+        || { echo "error: a shallow clone cannot number a pre-release's MSI; fetch the whole history (git fetch --unshallow)" >&2; exit 1; }
+    number="$(git -C "$ROOT" rev-list --count HEAD)"
     [ "$patch" -eq 0 ] || { echo "error: ${release} is a pre-release of a patch release, which has no MSI version below ${core}" >&2; exit 1; }
-    [ "$number" -le 65535 ] || { echo "error: ${release} is numbered past an MSI version's 65535" >&2; exit 1; }
+    [ "$number" -le 65535 ] || { echo "error: ${release} is numbered ${number}, past an MSI version's 65535" >&2; exit 1; }
     if [ "$minor" -gt 0 ]; then
         product_version="${major}.$((minor - 1)).${number}"
     else

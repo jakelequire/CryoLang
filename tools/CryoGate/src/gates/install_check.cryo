@@ -8,6 +8,9 @@
 ///! the checkout unless `--installer` names another, and is never allowed to
 ///! change PATH outside the scratch home.  In order:
 ///!
+///!   foreign    with a file of the user's at the prefix and no Cryo install
+///!              there, the install and the uninstall are both refused and
+///!              the file is left as it was
 ///!   install    the installer exits 0, its own dependency step included,
 ///!              the install holds every file an install must, and its
 ///!              files are the archive's, byte for byte
@@ -18,12 +21,15 @@
 ///!              as an installer's environment is not the user's: the step
 ///!              reads the PATH a new terminal gets, so it links a program
 ///!              wherever the install step did
-///!   version   `cryo version --verbose` names the installed compiler
+///!   version    `cryo version --verbose` names the installed compiler, and
+///!              `cryo --version` the install's VERSION
 ///!   program    a two-module program builds from outside any project and
 ///!              runs, printing what it should and exiting 7; one module
 ///!              binds C's `strlen` through a header import and takes its
 ///!              `size_t` result as a `u64`, which needs clang's builtin
 ///!              headers from the install
+///!   run, test  `cryo run` builds and runs it the same, and `cryo test`
+///!              passes its one unit test
 ///!   shipped    a build under a profile whose archives the install does
 ///!              not ship builds them in the user's cache, and the install's
 ///!              files are still the archive's
@@ -117,7 +123,7 @@ public type struct InstallCheck {
         return match (check.steps(logs)) {
             Result::Ok(_) => {
                 fmt::println(Str::new(
-                    "install-check: OK -- installed, built and ran a program, kept the install read-only, refused a build with no toolchain, upgraded and uninstalled"));
+                    "install-check: OK -- refused a prefix that was not an install, installed, built, ran and tested a program, kept the install read-only, refused a build with no toolchain, upgraded and uninstalled"));
                 0
             }
             Result::Err(reason) => { InstallCheck::fail(reason) }
@@ -133,13 +139,35 @@ public type struct InstallCheck {
             && Directory::create_all(Path::from(this.program.as_str()).join(Str::new("src")).as_path()).is_ok()
             && File::write_text(Path::from(this.program.as_str()).join(Str::new("cryoconfig")).as_path(), InstallLayout::configuration()).is_ok()
             && File::write_text(Path::from(this.program.as_str()).join(Str::new("src/main.cryo")).as_path(), InstallLayout::main_source()).is_ok()
-            && File::write_text(Path::from(this.program.as_str()).join(Str::new("src/greeting.cryo")).as_path(), InstallLayout::greeting_source()).is_ok();
+            && File::write_text(Path::from(this.program.as_str()).join(Str::new("src/greeting.cryo")).as_path(), InstallLayout::greeting_source()).is_ok()
+            && Directory::create_all(Path::from(this.program.as_str()).join(Str::new("tests")).as_path()).is_ok()
+            && File::write_text(Path::from(this.program.as_str()).join(Str::new("tests/greeting_test.cryo")).as_path(), InstallLayout::test_source()).is_ok();
         if (!written) { return Result::Err(f"cannot set up the scratch home and program below {this.home.as_str()}"); }
         // The archive's own files are what the install must hold, and hold
         // still: the installer's dependency step already builds with the
         // installed compiler, so a snapshot taken after it would take in
         // anything that build wrote.
         const shipped: Array<Pair<String, String>> = this.archive_listing(logs)?;
+
+        // foreign
+        const foreign: PathBuf = Path::from(this.prefix.as_str()).join(InstallLayout::foreign_file());
+        if (!(Directory::create_all(Path::from(this.prefix.as_str())).is_ok()
+              && File::write_text(foreign.as_path(), Str::new("the user's own\n")).is_ok())) {
+            return Result::Err(f"cannot put a file of the user's at {foreign.as_path().as_str()}");
+        }
+        if (this.install(logs, Str::new("foreign-install")).is_ok()) {
+            return Result::Err(f"the installer replaced {this.prefix.as_str()}, a directory with the user's files in it and no Cryo install");
+        }
+        if (this.ran(logs, this.removal_job(), Str::new("foreign-uninstall")).outcome.succeeded()) {
+            return Result::Err(f"the uninstall did not refuse {this.prefix.as_str()}, a directory with the user's files in it and no Cryo install");
+        }
+        if (InstallCheck::read(foreign.as_path())? != String::from_str(Str::new("the user's own\n"))) {
+            return Result::Err(f"the installer changed {foreign.as_path().as_str()}, a file of the user's");
+        }
+        if (Directory::remove_all(Path::from(this.prefix.as_str())).is_err()) {
+            return Result::Err(f"cannot remove {this.prefix.as_str()}");
+        }
+        fmt::println("install-check: foreign ok -- a prefix holding the user's files was refused, by the install and the uninstall, and left as it was");
 
         // install
         this.install(logs,Str::new("install"))?;
@@ -195,11 +223,36 @@ public type struct InstallCheck {
         if (!InstallLayout::names_root(reported.output().as_str(), this.prefix.as_str(), Host::os())) {
             return Result::Err(f"`cryo version --verbose` does not name the install at {this.prefix.as_str()}");
         }
-        fmt::println("install-check: version ok");
+        const release: String = InstallCheck::read(Path::from(this.prefix.as_str()).join(Str::new("VERSION")).as_path())?;
+        const announced: String = f"cryo version {release.as_str().trim()}+";
+        mut short_version: Job = this.compiler_job();
+        short_version.argument(Str::new("--version"));
+        const printed: Completion = this.ran(logs, short_version, Str::new("version-short"));
+        if (!printed.outcome.succeeded() || !printed.output().as_str().trim().starts_with(announced.as_str())) {
+            return Result::Err(f"`cryo --version` does not begin `{announced.as_str()}`, the install's VERSION; its log: {printed.log.as_str()}");
+        }
+        fmt::println(f"install-check: version ok -- {printed.output().as_str().trim()}");
 
         // program
         this.build_and_run(logs,Str::new("program"), Option::None)?;
         fmt::println("install-check: program ok -- two modules built from outside any project, ran, exited 7");
+
+        // run and test
+        mut running: Job = this.compiler_job();
+        running.argument(Str::new("run"));
+        running.directory(this.program.as_str());
+        const ran: Completion = this.ran(logs, running, Str::new("run"));
+        if (!ran.output().as_str().contains(InstallLayout::greeting()) || ran.outcome.exit_code().unwrap_or(-1) != 7) {
+            return Result::Err(f"`cryo run` did not print `{InstallLayout::greeting()}` and exit 7 ({ran.outcome.describe().as_str()}); its log: {ran.log.as_str()}");
+        }
+        mut testing: Job = this.compiler_job();
+        testing.argument(Str::new("test"));
+        testing.directory(this.program.as_str());
+        const tested: Completion = this.ran(logs, testing, Str::new("test"));
+        if (!tested.outcome.succeeded() || !tested.output().as_str().contains(InstallLayout::test_name())) {
+            return Result::Err(f"`cryo test` did not pass, naming `{InstallLayout::test_name()}` ({tested.outcome.describe().as_str()}); its log: {tested.log.as_str()}");
+        }
+        fmt::println("install-check: run and test ok -- `cryo run` ran the program, `cryo test` passed its unit test");
 
         // shipped
         this.build_and_run(logs,Str::new("shipped"), Option::Some(Str::new("--panic=abort")))?;
@@ -230,17 +283,7 @@ public type struct InstallCheck {
         fmt::println("install-check: upgrade ok -- the install replaced, the cache kept");
 
         // uninstall
-        mut removal: Job = this.installer_job();
-        if (Host::os() == Str::new("windows")) {
-            removal.argument(Str::new("-Uninstall"));
-            removal.argument(Str::new("-Prefix"));
-            removal.argument(this.prefix.as_str());
-            removal.argument(Str::new("-NoModifyPath"));
-        } else {
-            removal.argument(Str::new("--uninstall"));
-            removal.argument(f"--prefix={this.prefix.as_str()}".as_str());
-        }
-        if (!this.ran(logs,removal, Str::new("uninstall")).outcome.succeeded()) { return Result::Err(String::from_str(Str::new("the uninstall failed"))); }
+        if (!this.ran(logs, this.removal_job(), Str::new("uninstall")).outcome.succeeded()) { return Result::Err(String::from_str(Str::new("the uninstall failed"))); }
         if (Path::from(this.prefix.as_str()).exists()) { return Result::Err(String::from_str(Str::new("the uninstall left the install in place"))); }
         if (this.archives().as_path().exists()) { return Result::Err(String::from_str(Str::new("the uninstall left the archives in the user's cache"))); }
         if (InstallCheck::read(this.rc_file().as_path())? != rc_before) {
@@ -302,6 +345,21 @@ public type struct InstallCheck {
         const compiler: PathBuf = Path::from(this.prefix.as_str()).join(Str::new("bin")).as_path()
             .join(Host::executable_name(Str::new("cryo")).as_str());
         return this.isolated(Job::new(compiler.as_path().as_str()));
+    }
+
+    /// A job running the installer's uninstall of the prefix.
+    private removal_job(&this) -> Job {
+        mut removal: Job = this.installer_job();
+        if (Host::os() == Str::new("windows")) {
+            removal.argument(Str::new("-Uninstall"));
+            removal.argument(Str::new("-Prefix"));
+            removal.argument(this.prefix.as_str());
+            removal.argument(Str::new("-NoModifyPath"));
+        } else {
+            removal.argument(Str::new("--uninstall"));
+            removal.argument(f"--prefix={this.prefix.as_str()}".as_str());
+        }
+        return removal;
     }
 
     /// A job running the installer, with nothing to answer its questions.

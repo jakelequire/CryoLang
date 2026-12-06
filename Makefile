@@ -360,8 +360,10 @@ Pins and release
                          version (needs npm).
   make install-check ARCHIVE=<file>
                          The host OS's installer over a release archive, in a
-                         scratch home: install, build and run a two-module
-                         program, the install's files the archive's byte for
+                         scratch home: a prefix holding someone else's files
+                         refused, install, `cryo --version`, build, run and
+                         test a two-module program, the install's files the
+                         archive's byte for
                          byte after the installer, after builds (one needing
                          archives it does not ship) and after an upgrade, a
                          build with no C toolchain refused with E0705,
