@@ -11,6 +11,7 @@ import std::fmt;
 import compiler::module_graph::{ ModuleGraph };
 import compiler::resolver::{ symbol_id, symbol_str, intern_table, symbol, scope, resolution_map };
 import compiler::resolver::res::{ DefId, Res, ResBase, DefTable, DefKind };
+import compiler::resolver::decl_name::{ DeclName };
 import compiler::resolver::namespace_kind::{ Namespace };
 import compiler::diag;
 import compiler::diag::source_span::{ SourceSpan };
@@ -1427,6 +1428,67 @@ type struct Resolver {
         // this is the only place that knows which namespace was asked and from
         // where.
         return Res::Err;
+    }
+
+    /// Every type definition under `leaf` a file of module `m` can reach,
+    /// each once, for a message to decide whether a type's leaf is enough
+    /// to name it there: the result flows only into message text.
+    ///
+    /// The tiers are the ones a written type name walks
+    /// (`type_res_in_scope`): outward from the module's own scope, the first
+    /// rib that binds the leaf answers with the type it binds there - an
+    /// import with the type it names, and two imports that tie with both
+    /// modules' - and the prelude answers a leaf no rib binds, with every
+    /// prelude module's type under it.  Each module the file imports adds
+    /// its own public type under the leaf, which the file writes through
+    /// the module (`Shapes::Marker`).  Empty when nothing there reaches a
+    /// type by the leaf.
+    types_reachable_by_leaf(&this, leaf: DeclName, m: ModulePath) -> [DefId] {
+        const name: SymbolStr = leaf.spelling();
+        const ns: Namespace = Namespace::Type;
+        mut bindings: [SymbolID] = [];
+        mut scope_id: ScopeID = ScopeID { id: this.find_module_scope(m) };
+        while (scope_id.is_valid()) {
+            const sc: const Scope* = this.get_scope(scope_id);
+            const bound: [SymbolID] = sc.get_overloads(name);
+            for (mut i: i64 = 0; i < bound.length(); i++) {
+                const sym: Symbol = this.get_symbol(bound[i]);
+                const target: SymbolID =
+                    if (sym.kind == SymbolKind::Import) { this.import_target(&sym, ns) } else { bound[i] };
+                if (target.is_valid() && ns.accepts(this.get_symbol(target).kind)) { bindings.push(target); }
+            }
+            if (bindings.length() > 0) {
+                const tied: [ModulePath] = sc.get_ambiguous_modules(name, ns);
+                for (mut i: i64 = 0; i < tied.length(); i++) {
+                    const offered: SymbolID = this.export_in(tied[i], name, ns);
+                    if (offered.is_valid()) { bindings.push(offered); }
+                }
+                break;
+            }
+            scope_id = sc.parent_id;
+        }
+        if (bindings.length() == 0) {
+            for (mut i: i64 = 0; i < this.prelude_modules.length(); i++) {
+                const offered: SymbolID = this.export_in(this.prelude_modules[i], name, ns);
+                if (offered.is_valid()) { bindings.push(offered); }
+            }
+        }
+        const imported: [ModulePath] = if (this.graph != null) { this.graph.imported_modules(m) } else { [] };
+        for (mut i: i64 = 0; i < imported.length(); i++) {
+            const offered: SymbolID = this.export_in(imported[i], name, ns);
+            if (offered.is_valid()) { bindings.push(offered); }
+        }
+        mut found: [DefId] = [];
+        for (mut i: i64 = 0; i < bindings.length(); i++) {
+            const d: DefId = this.get_symbol(bindings[i]).def;
+            if (!d.is_valid() || this.defs.kind_of(d) != DefKind::Type) { continue; }
+            mut seen: boolean = false;
+            for (mut j: i64 = 0; j < found.length(); j++) {
+                if (found[j].equals(d)) { seen = true; }
+            }
+            if (!seen) { found.push(d); }
+        }
+        return found;
     }
 
     /// The answer a binding `type_res_in_scope` found produces.  Every tier

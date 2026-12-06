@@ -118,6 +118,7 @@ or reads the store by identity.  Locked so far:
 | `intern` | `InternTable::intern` | `compiler/src/compiler/resolver/intern_table.cryo` | text to `SymbolStr` |
 | `suggestion` | `find_best_candidate` | `compiler/src/compiler/diag/edit_distance.cryo` | "did you mean": result flows only into message text |
 | `suggestion` | `Diagnostics::find_shadowed_type_candidates` | `compiler/src/compiler/sema/diagnostics.cryo` | "import the type you meant": the paths, as text, of the types whose last segment is a refused access's type spelling and which own its member; result flows only into message text |
+| `suggestion` | `Resolver::types_reachable_by_leaf` | `compiler/src/compiler/resolver/resolver.cryo` | a type's short name in a message: every type a file can reach under a leaf - its own declarations, its imports and the prelude, by the same outward walk as `scope-type`, and each imported module's public type under the leaf - so a message writes the leaf alone only when it names one type there; result flows only into message text |
 <!-- /doors -->
 
 What this table does not say: that the tree obeys rule three. Other
