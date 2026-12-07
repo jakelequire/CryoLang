@@ -41,6 +41,13 @@ The section of a version is the body of its GitHub release.
   unit, so two headers that reach the same declaration - `<stdio.h>` and
   `<stdlib.h>` on Windows, or two project headers that include a third -
   bind it once instead of being refused with E0207.
+- Under the unwinding strategy, a panic raised inside an `Index`
+  implementation (`xs[i]` on an `Array`) or a `Deref` one drops the locals
+  of the function the index or `*` is written in, as a panic from any other
+  call does.
+- The locals declared in a lambda that captures nothing are dropped when it
+  returns and when a panic leaves it; a thread body written as such a
+  lambda included. They used to be leaked on both paths.
 
 ## [1.0.0-rc.1] - 2026-12-07
 

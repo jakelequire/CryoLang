@@ -7034,8 +7034,8 @@ name). What happens next is the build's panic strategy, `panic = "unwind"` or
 takes precedence:
 
 - **`unwind`**, the default for a hosted build: the panic unwinds the stack and
-  each frame's destructors run on the way out, except in the two cases
-  [section 26.3](#263-panics) lists. `catch_unwind` stops it and
+  each frame's destructors run on the way out ([section 26.3](#263-panics) lists
+  what is not cleaned up). `catch_unwind` stops it and
   returns `Err(PanicInfo)`. A panic no `catch_unwind` stops reaches the catch
   the compiler wraps `main` in, which writes the report and exits with code
   101. The `main` that `cryo test` makes for a test program is wrapped the
@@ -7709,10 +7709,6 @@ the first ends the process and the others write their reports and wait for it.
   the process exits with 101 at once.
 - Memory a raw pointer owns (`new` without a matching `delete`) is not freed; the
   system reclaims it with the process.
-- Two cases skip destructors today. When `xs[i]` panics, the locals of the function
-  the index is written in are not dropped, and the locals declared inside a lambda's
-  body are not dropped when a panic leaves it (a thread body written as a lambda
-  included). The frames around them are unwound as usual.
 
 Under `abort`, nothing is dropped.
 

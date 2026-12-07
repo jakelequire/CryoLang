@@ -352,6 +352,13 @@ type struct DropInserter {
     /// place (see `assign_drop_for_target`) rather than needing its own flag.
     pw_whole:  [u64];
 
+    /// The non-capturing lambdas met in the function being walked.  Each is
+    /// emitted as a function of its own, straight from its body, so its body
+    /// is walked as one once the enclosing function is done.  A capturing
+    /// lambda's body is its closure struct's `__call__`, walked with the
+    /// struct's methods.
+    lambdas: [LambdaExpr*];
+
     /// The loops being walked, innermost last.  Without a frame's boundary,
     /// a break would drop bindings declared OUTSIDE the loop, which are
     /// still live after the loop exits.
@@ -574,6 +581,7 @@ type struct DropInserter {
             pw_proj_kind:    [],
             pw_proj_key:     [],
             pw_whole:        [],
+            lambdas:         [],
             binding_definit: [],
             binding_depths:  [],
             pend_assign_node:  null,
@@ -1023,10 +1031,24 @@ type struct DropInserter {
         }
     }
 
+    /// Walk a function's body, then the body of each non-capturing lambda
+    /// written in it (and in those), each as a function of its own.
     walk_function(mut &this, func_decl: DeclarationNode*) -> void {
         const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
         if (func == null || func.body == null) { return; }
         if (func.is_generic()) { return; }
+        this.lambdas = [];
+        this.walk_function_body(&func.parameters, func.body);
+        while (this.lambdas.length() > 0) {
+            const lambda: LambdaExpr* = this.lambdas[this.lambdas.length() - 1];
+            this.lambdas.pop();
+            this.walk_function_body(&lambda.parameters, lambda.body);
+        }
+    }
+
+    /// Walk one function's body with fresh per-function state, its by-value
+    /// owning parameters dropped at its exit.
+    walk_function_body(mut &this, parameters: &[DeclarationNode*], body: Stmt*) -> void {
         // Reset per-function state.
         this.held_for_return = [];
         this.types_keys      = [];
@@ -1072,7 +1094,7 @@ type struct DropInserter {
         // whole binding, a set of members, or nothing this pass can observe
         // (a taken address).  attach_init_flag and attach_member_flags read
         // the answer.
-        this.collect_init_disqualifiers(func.body);
+        this.collect_init_disqualifiers(body);
         this.reduce_init_places();
 
         this.push_scope();
@@ -1089,8 +1111,8 @@ type struct DropInserter {
         // Copy and non-droppable params fall out via the same `type_needs_drop`
         // gate, exactly like locals. Params are registered before body locals,
         // so reverse-order scope-exit drops them last (after the locals).
-        for (mut i: i64 = 0; i < func.parameters.length(); i++) {
-            const p_decl: DeclarationNode* = func.parameters[i];
+        for (mut i: i64 = 0; i < parameters.length(); i++) {
+            const p_decl: DeclarationNode* = parameters[i];
             const p: VarDecl* = DeclarationNode::var_of(p_decl);
             if (p == null) { continue; }
             this.register_param_type(p.name, p.sym_id, p.resolved_type, p_decl.span);
@@ -1111,7 +1133,7 @@ type struct DropInserter {
                 this.binding_depths.push(this.branch_depth);
             }
         }
-        this.walk_block_body(func.body);
+        this.walk_block_body(body);
         this.pop_scope();
     }
 
@@ -4554,9 +4576,13 @@ type struct DropInserter {
     /// its construction site - mirrors move_check::read_lambda so both
     /// passes agree on the move-set and the outer scope's auto-drop is
     /// suppressed for the consumed binding.  Non-`move` lambdas don't
-    /// trigger this path (Copy captures don't drop anyway).
+    /// trigger this path (Copy captures don't drop anyway).  A non-capturing
+    /// lambda's body is queued, to be walked as a function of its own.
     read_lambda(mut &this, lam: LambdaExpr*) -> void {
         if (lam == null) { return; }
+        if (lam.captured_names.length() == 0 && lam.body != null && lam.body.as_block() != null) {
+            this.lambdas.push(lam);
+        }
         if (!lam.is_move) { return; }
         for (mut i: i64 = 0; i < lam.capture_values.length(); i++) {
             const cap_ty: TypeRef = lam.captured_types[i];
@@ -4726,6 +4752,9 @@ type struct DropInserter {
     read_unary(mut &this, u: mut UnaryExpr*) -> void {
         if (u == null) { return; }
         if (u.operand != null) { this.walk_expr_read(u.operand); }
+        if (this.ctx.options.unwinds() && u.desugared_call != null && u.op.kind == TokenType::Star) {
+            this.snapshot_desugared_call(u.desugared_call);
+        }
         // With overflow checks a `-`, `++` or `--` raises through
         // `__cryo_panic` on overflow; snapshot the frame's live-local drops
         // for its cleanup landing pad.
@@ -4746,11 +4775,35 @@ type struct DropInserter {
         if (aa.index != null) { this.walk_expr_read(aa.index); }
         // `--panic=unwind`: a fat/fixed-array index emits a bounds check that
         // raises through `__cryo_panic`; snapshot the frame's live-local drops
-        // for its cleanup landing pad.  Operator-overloaded indexing
-        // (desugared_call set) lowers to an ordinary call with its own schedule;
-        // pointer/tuple indexing carry an unused (harmless) schedule.
-        if (this.ctx.options.unwinds() && aa.desugared_call == null) {
-            this.snapshot_unwind_cleanup(&aa.unwind_cleanup);
+        // for its cleanup landing pad.  Pointer/tuple indexing carry an unused
+        // (harmless) schedule.  Indexing through a trait lowers to the
+        // desugar's call, which this walk never reaches as a call of its own,
+        // so the call is given the schedule here.
+        if (this.ctx.options.unwinds()) {
+            if (aa.desugared_call == null) {
+                this.snapshot_unwind_cleanup(&aa.unwind_cleanup);
+            } else {
+                this.snapshot_desugared_call(aa.desugared_call);
+            }
+        }
+    }
+
+    /// Give the call a trait desugar lowers to - `a.view(r)`, or the one under
+    /// the `*` of `*(a.index(i))` / `*(a.deref())` - the frame's cleanup
+    /// schedule, so a panic inside it drops this frame's live locals.  The
+    /// desugar's receiver and arguments are the operands, already walked with
+    /// the ownership effect the operator gives them, so the schedule is the
+    /// one an ordinary call at this point would carry.
+    snapshot_desugared_call(mut &this, desugared: ExpressionNode*) -> void {
+        if (desugared == null) { return; }
+        match (desugared.kind) {
+            ExprKind::Call(c) => { this.populate_unwind_cleanup(c); }
+            ExprKind::Unary(u) => {
+                if (u.desugared_call == null && u.op.kind == TokenType::Star) {
+                    this.snapshot_desugared_call(u.operand);
+                }
+            }
+            _ => {}
         }
     }
 
