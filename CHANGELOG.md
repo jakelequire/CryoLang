@@ -8,6 +8,15 @@ The section of a version is the body of its GitHub release.
 
 ## [Unreleased]
 
+### Added
+
+- Each Linux release also publishes
+  `cryo-<version>-linux-x86_64-relink.tar.gz`: the static `cryo` and
+  `cryolsp` linked with everything but glibc, and the link line that
+  finishes them, so they can be linked against another glibc, as its
+  licence (LGPL-2.1) provides. `THIRD_PARTY_LICENSES/RELINKING.txt` in the
+  tarball points to it.
+
 ### Changed
 
 - `unreachable()` and `todo()` report the file and line that called them

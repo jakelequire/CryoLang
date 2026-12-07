@@ -3,6 +3,7 @@
 # build-release - build + package one platform's distributable Cryo toolchain.
 #
 #   scripts/build-release.sh linux     # static cryo + stdlib  -> dist/cryo-<ver>-linux-x86_64.tar.gz
+#                                      # and its glibc relink kit -> dist/cryo-<ver>-linux-x86_64-relink.tar.gz
 #   scripts/build-release.sh windows   # cross cryo.exe + DLL   -> dist/cryo-<ver>-windows-x86_64.zip
 #   scripts/build-release.sh extension # VS Code extension      -> dist/cryo-analyzer-<ver>.vsix
 #   scripts/build-release.sh version   # prints <ver>, the version every artifact is named by
@@ -58,6 +59,9 @@ ALLOW_UNSMOKED=0
 # release ever ships it; `make install-check` builds one to test the
 # installers with.
 DYNAMIC=0
+# The environment the shipped binaries are linked in: the relink capture's,
+# for the static Linux build (build_linux), and nothing otherwise.
+LINK_ENV=()
 shift || true
 for arg in "$@"; do
     case "$arg" in
@@ -273,12 +277,13 @@ stage_clang_headers() {
 stage_lsp() {
     # $1 = staging dir, $2 = the compiler that builds it, $3 = the binary's
     # name, then the build's own options.  The language server ships beside
-    # the compiler, built by the compiler that ships, from the same tree.
+    # the compiler, built by the compiler that ships, from the same tree,
+    # through the same link driver (LINK_ENV).
     local stage="$1" compiler="$2" name="$3"
     shift 3
     echo "[build-release] building ${name}"
     rm -rf "${ROOT}/tools/CryoLSP/build/release"
-    ( cd "${ROOT}/tools/CryoLSP" && CRYO_STDLIB="${ROOT}/stdlib" \
+    ( cd "${ROOT}/tools/CryoLSP" && env "${LINK_ENV[@]}" CRYO_STDLIB="${ROOT}/stdlib" \
         "$compiler" build --release --no-incremental --build-dir=build/release "$@" )
     [ -f "${ROOT}/tools/CryoLSP/build/release/${name}" ] \
         || { echo "error: ${name} not produced at tools/CryoLSP/build/release" >&2; exit 1; }
@@ -333,6 +338,67 @@ stage_static_library_notices() {
             || { echo "error: ${package}, which installed ${archive}, has no /usr/share/doc/${package}/copyright" >&2; exit 1; }
         cp -L "/usr/share/doc/${package}/copyright" "${stage}/THIRD_PARTY_LICENSES/${package}.txt"
     done
+    cat > "${stage}/THIRD_PARTY_LICENSES/RELINKING.txt" <<EOF
+bin/cryo and bin/cryolsp are linked statically against the GNU C Library
+(glibc), which is licensed under the GNU Lesser General Public License,
+version 2.1 (libc6-dev.txt).  To let you link them against a different or
+modified glibc, every Linux release also publishes
+cryo-${VER}-linux-x86_64-relink.tar.gz: both programs linked with everything
+but the C library, as relocatable objects, and the script holding the link
+line that finishes them.  Its README says how to use it.
+EOF
+}
+
+stage_relink_kit() {
+    # $1 = staging dir, $2 = the capture relink-capture.sh wrote while the
+    # static cryo and cryolsp were linked.  glibc is LGPL-2.1, and both
+    # programs hold it: whoever receives them may link them against another
+    # glibc.  The kit ships beside the tarball with what that takes - each
+    # program's link without the C library (`<name>.o`, debug information
+    # stripped), and `relink.sh`, the link line that finishes it - and is
+    # proven here: the programs it links must pass the release smoke.
+    local stage="$1" capture="$2" name libraries
+    local kit="${DIST}/cryo-${VER}-linux-x86_64-relink"
+    rm -rf "$kit"; mkdir -p "$kit"
+    {
+        echo '#!/bin/sh'
+        echo '# Link cryo and cryolsp from the objects beside this script, into the'
+        echo '# directory named (default: the current one).  CC names the C driver'
+        echo '# (default: cc); LDFLAGS reaches it ahead of the objects, to point it at'
+        echo '# another glibc.  See README.'
+        echo 'set -eu'
+        echo 'here="$(cd "$(dirname "$0")" && pwd)"'
+        echo 'out="${1:-.}"'
+        echo 'mkdir -p "$out"'
+    } > "${kit}/relink.sh"
+    for name in cryo cryolsp; do
+        [ -f "${capture}/${name}.o" ] && [ -f "${capture}/${name}.libs" ] \
+            || { echo "error: the link of ${name} was not captured in ${capture}" >&2; exit 1; }
+        cp "${capture}/${name}.o" "${kit}/${name}.o"
+        strip --strip-debug "${kit}/${name}.o"
+        libraries="$(cat "${capture}/${name}.libs")"
+        echo "\"\${CC:-cc}\" \${LDFLAGS:-} -static -o \"\$out/${name}\" \"\$here/${name}.o\" ${libraries}" >> "${kit}/relink.sh"
+    done
+    chmod +x "${kit}/relink.sh"
+    cp "${ROOT}/scripts/relink-README.md" "${kit}/README.md"
+    sed -i "s/@VERSION@/${VER}/g" "${kit}/README.md"
+    cp "${stage}/LICENSE" "${kit}/LICENSE"
+    cp -R "${stage}/THIRD_PARTY_LICENSES" "${kit}/THIRD_PARTY_LICENSES"
+
+    echo "[build-release] checking that the relink kit links a working cryo"
+    local relinked="${stage}.relinked" home="${stage}.relinked-home"
+    rm -rf "$relinked" "$home"
+    cp -R "$stage" "$relinked"
+    mkdir -p "$home"
+    "${kit}/relink.sh" "${relinked}/bin"
+    CRYO_HOME="$home" "${ROOT}/tools/CryoGate/build/cryogate" release-smoke "$relinked" cryo
+    rm -rf "$relinked" "$home"
+
+    local archive="${kit}.tar.gz"
+    ( cd "$DIST" && tar -czf "$archive" "$(basename "$kit")" )
+    ( cd "$DIST" && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256" )
+    rm -rf "$kit"
+    echo "[build-release] wrote ${archive#$ROOT/}"
 }
 
 build_linux() {
@@ -343,15 +409,20 @@ build_linux() {
     make -C "$ROOT" cryo >/dev/null
 
     local link=(--release-static) name="cryo-${VER}-linux-x86_64"
+    local capture="${DIST}/relink-capture"
     if [ "$DYNAMIC" = 1 ]; then
         link=(--profile=release); name="${name}-dynamic"
     else
         # The static libclang `[link.release-static]` names.
         "${ROOT}/scripts/build-static-libclang.sh"
+        rm -rf "$capture"
+        LINK_ENV=("CRYO_CC=${ROOT}/scripts/relink-capture.sh"
+                  "CRYO_RELINK_DRIVER=${CRYO_CC:-cc}"
+                  "CRYO_RELINK_KIT=${capture}")
     fi
     echo "[build-release] linking cryo (${link[*]})"
     rm -rf "${ROOT}/compiler/build/release-static"
-    ( cd "${ROOT}/compiler" && CRYO_STDLIB="${ROOT}/stdlib" \
+    ( cd "${ROOT}/compiler" && env "${LINK_ENV[@]}" CRYO_STDLIB="${ROOT}/stdlib" \
         ./build/cryo build "${link[@]}" --no-incremental \
         --build-dir=build/release-static )
 
@@ -390,6 +461,8 @@ build_linux() {
     chmod +x "${stage}/install-dependencies.sh"
 
     if host_is linux; then smoke_stage "$stage" "cryo" 0; else smoke_stage "$stage" "cryo" 1; fi
+
+    if [ "$DYNAMIC" = 0 ]; then stage_relink_kit "$stage" "$capture"; rm -rf "$capture"; fi
 
     local archive="${DIST}/${name}.tar.gz"
     ( cd "$DIST" && tar -czf "$archive" "cryo-${VER}-linux-x86_64" )
