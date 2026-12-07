@@ -17,6 +17,10 @@ The section of a version is the body of its GitHub release.
 - A statement written at file level, outside every function, is refused with
   E0101 ("expected a declaration, found a statement") where it is written.
   It used to pass `cryo check` and then fail in code generation.
+- The headers of one `extern module` block are read as one C translation
+  unit, so two headers that reach the same declaration - `<stdio.h>` and
+  `<stdlib.h>` on Windows, or two project headers that include a third -
+  bind it once instead of being refused with E0207.
 
 ## [1.0.0-rc.1] - 2026-12-07
 
