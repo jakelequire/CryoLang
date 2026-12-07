@@ -55,14 +55,15 @@ install and build instructions.
 - [Building from source](#building-from-source)
 - [Repository layout](#repository-layout)
 - [Status](#status)
+- [Getting help](#getting-help)
 - [License](#license)
 
 ---
 
 ## Installing
 
-Cryo runs on **x86-64 Linux** and **x86-64 Windows**. There is no macOS or
-ARM64 build.
+Cryo runs on **x86-64 Linux** and **x86-64 Windows** only. There is no macOS
+or ARM64 build yet.
 
 The installers download a release from GitHub; while only pre-releases exist,
 they take the newest pre-release. They install `cryo`, the `cryolsp` language
@@ -79,8 +80,10 @@ curl -fsSL https://cryolang.org/install.sh | bash
 irm https://cryolang.org/install.ps1 | iex
 ```
 
-The Windows binaries are not code-signed, so SmartScreen may warn before the
-MSI or the installer script runs.
+The Windows binaries are not code-signed, so Windows SmartScreen may stop the
+MSI or a downloaded `cryo.exe` with "Windows protected your PC". To run it
+anyway, choose **More info**, then **Run anyway**. A browser may also flag
+the download as uncommon; keep it from the browser's download list.
 
 A compiled program is linked by a C toolchain. The installer builds and runs a
 test program with the installed compiler, and if that fails it offers to
@@ -139,9 +142,11 @@ cd hello
 cryo run
 ```
 
-`cryo init` asks for the project name, source directory, output directory and
-target type; Enter accepts each default. It writes `hello/cryoconfig` and
-`hello/src/main.cryo`, and `cryo run` builds and runs it:
+`cryo init` asks nothing. It creates `hello/` and writes `hello/cryoconfig`,
+`hello/src/main.cryo` and a `.gitignore`, naming the project after the
+directory (`--name <name>` names it yourself). `cryo init` with no directory
+scaffolds the current one, and `cryo init --library` scaffolds a library
+instead. `cryo run` builds and runs it:
 
 ```
 Building hello [debug]: 1 local, 74 std module(s)
@@ -161,7 +166,7 @@ To learn the language, take the tour at [cryolang.org/learn](https://cryolang.or
 
 | Command | What it does |
 | --- | --- |
-| `cryo init [dir]` | Create a project: `cryoconfig` and `src/main.cryo`. |
+| `cryo init [dir]` | Create a project in `dir` (default: the current directory): `cryoconfig`, `src/main.cryo` and `.gitignore`. `--library` makes a library; `--name` names it. |
 | `cryo build [file\|dir]` | Build a project (the `debug` profile) or a single file. |
 | `cryo build --release` | Build the optimised `release` profile. |
 | `cryo build --opt-level=N` | Build at optimisation level `0` to `3`. |
@@ -334,6 +339,15 @@ Not in 1.0:
 - A package registry: dependencies come from git.
 
 [`compiler/docs/roadmap.md`](./compiler/docs/roadmap.md) holds the work planned after 1.0.
+
+---
+
+## Getting help
+
+Ask a question, or report something that does not work, in the
+[issue tracker](https://github.com/jakelequire/CryoLang/issues).
+[CONTRIBUTING.md](./CONTRIBUTING.md) says how to work on Cryo, and
+[CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) is how we treat each other here.
 
 ---
 

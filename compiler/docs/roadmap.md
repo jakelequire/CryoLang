@@ -4,7 +4,7 @@ The work planned since `naming-impl` was merged into `main`.  Each item
 says what it is, and what of it is built and still open.  The rulings
 that constrain an item are in the appendix of `compiler/docs/resolution-rules.md`,
 and the language as it stands is `docs/cryo.md`.  Known bugs are not here:
-they are in the local bug log, `.bug-report/` (see `CLAUDE.md`).
+they are in the local bug log, `.bug-report/`.
 
 ## Order to v1.0
 
@@ -182,7 +182,7 @@ the scratch directories are deleted after an inventory), the one-off
 codemods are deleted (ruling 268: a codemod goes in the commit after the
 one that ran it), and `scripts/README.md` names every remaining script and
 its caller.  `make clean` removes every build output and gate state the
-targets write.  The untracked plans in `docs/` and `.todo/` are not part of
+targets write.  The untracked plans in `docs/` are not part of
 the branch.
 
 ## The language server

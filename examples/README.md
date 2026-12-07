@@ -71,7 +71,6 @@ I/O, parsing, threads and a real network server.
 
 ## Adding a new example
 
-1. `cryo init <name>` from this directory (or copy an existing
-   example's layout).
-2. Set `project_name` in `cryoconfig` to match the directory.
-3. Add an entry to the table above.
+1. `cryo init <name>` from this directory, which names the project after
+   its directory (or copy an existing example's layout).
+2. Add an entry to the table above.

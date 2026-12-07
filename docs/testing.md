@@ -533,8 +533,8 @@ row, printed whatever the count.
   ```json
   {
     "outcome": "command",
-    "steps": [["init", "build/twice", "--name=first", "--type=library"]],
-    "command": ["init", "build/twice", "--name=second", "--type=library"],
+    "steps": [["init", "build/twice", "--library", "--name=first"]],
+    "command": ["init", "build/twice", "--name=second"],
     "expect": { "fails": true, "stderr_contains": ["already exists"] }
   }
   ```
@@ -615,7 +615,7 @@ read:
 ```json
 {
   "outcome": "run",
-  "steps": [["init", "build/tally", "--name=tally-lib", "--type=library"]],
+  "steps": [["init", "build/tally", "--library", "--name=tally-lib"]],
   "expect": { "exit_code": 0 }
 }
 ```

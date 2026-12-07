@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The section of a version is the body of its GitHub release.
 
-## [1.0.0-rc.1] - 2026-12-05
+## [1.0.0-rc.1] - 2026-12-07
 
 The first release candidate for Cryo 1.0, and the first published release.
 Everything below is new.
@@ -106,6 +106,11 @@ status 101.
 - One `cryo` command: `init`, `build`, `run`, `test`, `check`, `fmt`,
   `fetch`, `update`, `vendor`, `interpret` (experimental), `demangle`,
   `version`.
+- `cryo init [dir]` scaffolds a project without asking anything: `dir`
+  defaults to the current directory and is created if missing, the project
+  is named after it (or by `--name <name>`), `--library` makes a library,
+  and a `.gitignore` is written. It never overwrites a project's files.
+  `cryo <command> --help` prints the same help as `cryo help <command>`.
 - Builds default to the `debug` profile (no optimisation, debug
   information, overflow checks); `--release` builds optimised. A project
   sets its own default with `[profile] default` in `cryoconfig`.
@@ -131,7 +136,10 @@ status 101.
 - A `.deb` for Debian and Ubuntu, and a per-user `.msi` for Windows.
 - The Linux compiler is one static binary; the release ships the licence
   notices of the libraries linked into it.
-- The Windows binaries are not code-signed.
+- The Windows binaries are not code-signed, so SmartScreen warns before the
+  MSI or a downloaded `cryo.exe` runs: choose **More info**, then **Run
+  anyway**. The README and the install page say so, and say that there is
+  no macOS or ARM64 build yet.
 
 ### Fixed in this candidate
 
@@ -148,6 +156,8 @@ status 101.
   enums (`<ctype.h>` on Windows, for one) binds those prototypes through
   the types' C layouts; it used to stop with an internal compiler error
   (E0900).
+- `cryo interpret --step-limit=N` works as `cryo help interpret` describes;
+  it used to be refused as an unknown flag.
 
 ### Not in 1.0
 
