@@ -144,6 +144,10 @@ status 101.
 - `extern function f(...);` and `extern "C" function f(...);` declare one C
   function on their own, as the grammar and the reference describe; the
   parser used to accept only the `extern "C" { ... }` block.
+- `![functions_only]` over a header whose prototypes name its records or
+  enums (`<ctype.h>` on Windows, for one) binds those prototypes through
+  the types' C layouts; it used to stop with an internal compiler error
+  (E0900).
 
 ### Not in 1.0
 

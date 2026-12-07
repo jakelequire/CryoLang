@@ -6080,6 +6080,8 @@ function main() -> i32 {
 }
 ```
 
+A prototype that names one of the skipped types is still bound, through the type's C layout: a pointer to a record as `void*`, a record by value as storage of its size and alignment, an enum as the integer type C gives it.
+
 An aliased import block holds **only** `#include` directives, never Cryo declarations; conversely, a plain `extern "C"` block (section 17.1) holds **only** hand-written Cryo signatures, never `#include`. Don't also hand-declare a symbol that an imported header already defines (e.g. `puts` from `<stdio.h>`) - reach it through the alias (`c::puts`) instead.
 
 ### 17.3 Calling Cryo from C
