@@ -642,94 +642,279 @@ type struct PatternResolver {
     }
 
 
-    // -- Refutability / exhaustiveness --
+    // -- Exhaustiveness --
 
-    /// True when an enum arm's payload is irrefutable (no payload, or every
-    /// element is a binding, wildcard or tuple pattern).  `None`/`Some(x)`/
-    /// `Some(_)`/`Some((a, b))` yes; `Some(5)` no.
-    arm_payload_irrefutable(&this, epat: EnumPattern*) -> boolean {
-        for (mut i: i64 = 0; i < epat.elements.length(); i++) {
-            const ok: boolean = match (epat.elements[i]) {
-                PatternElement::Binding(_)  => { true }
-                PatternElement::Wildcard(_) => { true }
-                PatternElement::Sub(ps)     => { ps.pattern != null && ps.pattern.is_irrefutable() }
-                _                           => { false }
-            };
-            if (!ok) { return false; }
-        }
-        return true;
-    }
+    /// The most missing patterns one check reports.
+    const MISSING_LIMIT: i64 = 16;
 
-    /// Do the alternative patterns `pats` exhaustively cover `value_type`?  Recurses
-    /// into nested enum sub-patterns; conservative for non-enum slots and multi-
-    /// position narrowing.  `depth` guards pathologically deep recursive types.
-    patterns_cover(mut &this, pats: &[Pattern*], value_type: TypeRef, depth: i32) -> boolean {
-        if (depth > 16) { return false; }
-        for (mut i: i64 = 0; i < pats.length(); i++) {
-            const p: Pattern* = pats[i];
-            if (p == null) { continue; }
-            if (p.is_irrefutable()) { return true; }
-        }
+    /// The enum a value of `value_type` is, through references, pointers
+    /// and instantiations, or null.  An instantiation not yet monomorphized
+    /// answers with its template, whose variants are the instance's.
+    column_enum(&this, value_type: TypeRef) -> EnumType* {
         mut enum_ty: Type* = this.types.unwrap_to_enum(value_type);
-        // Pre-mono: an unresolved Result/Option instantiation -> generic base enum
-        // (variant NAMES are all coverage analysis needs).
         if (enum_ty == null) {
             const inst: InstantiatedType* = this.types.peel_to_instantiation(value_type);
             if (inst != null && !inst.has_resolved_type()) {
                 enum_ty = this.types.unwrap_to_enum(inst.generic_base);
             }
         }
-        if (enum_ty == null || enum_ty.kind != TypeKind::Enum) { return false; }
-        const et: EnumType* = enum_ty.as_enum();
-        if (et.variants.length() == 0) { return false; }
-        for (mut vi: i64 = 0; vi < et.variants.length(); vi++) {
-            mut v_arms: [mut EnumPattern*] = [];
-            for (mut i: i64 = 0; i < pats.length(); i++) {
-                const p: Pattern* = pats[i];
-                const ep: mut EnumPattern* = if (p != null) { p.enum_payload() } else { null };
-                if (ep != null && et.variant_index(ep.variant_name) == vi) { v_arms.push(ep); }
-            }
-            if (v_arms.length() == 0) { return false; }
-            if (!this.variant_covered(&v_arms, value_type, depth)) { return false; }
-        }
-        return true;
+        if (enum_ty == null || enum_ty.kind != TypeKind::Enum) { return null; }
+        return enum_ty.as_enum();
     }
 
-    /// Is a variant fully covered by the enum-pattern arms `v_arms` (all the same
-    /// variant) against a value of `parent_value_type`?
-    variant_covered(mut &this, v_arms: &[mut EnumPattern*],
-                    parent_value_type: TypeRef, depth: i32) -> boolean {
-        for (mut i: i64 = 0; i < v_arms.length(); i++) {
-            if (this.arm_payload_irrefutable(v_arms[i])) { return true; }
-        }
-        // All arms narrow the payload; only single-position narrowing is analysed.
-        const payload_types: [TypeRef] =
-            this.resolve_variant_payload_types(parent_value_type, v_arms[0]);
-        if (payload_types.length() != 1) { return false; }
-        mut sub_alts: [Pattern*] = [];
-        for (mut i: i64 = 0; i < v_arms.length(); i++) {
-            const ep: EnumPattern* = v_arms[i];
-            if (ep.elements.length() < 1) { continue; }
-            const sub: Pattern* = ep.sub_at(0);
-            if (sub != null) { sub_alts.push(sub); }
-        }
-        return this.patterns_cover(&sub_alts, payload_types[0], depth + 1);
-    }
-
-    /// Whether `arms` exhaustively cover `subject`'s value universe (used by
-    /// expression-match to decide whether a `_` arm is required).
-    match_is_exhaustive(mut &this, subject: ExpressionNode*, arms: &[mut MatchArmNode*]) -> boolean {
-        if (subject == null) { return false; }
-        mut top_pats: [Pattern*] = [];
+    /// The patterns no unguarded arm of `arms` matches, for a subject of
+    /// `subject_type`, each written as an arm would write it, `_` standing
+    /// for any value; empty when the arms cover every value.  At most
+    /// `MISSING_LIMIT` of them.
+    missing_patterns(mut &this, subject_type: TypeRef, arms: &[mut MatchArmNode*]) -> [string] {
+        mut rows: [[CoverageCell]] = [];
         for (mut i: i64 = 0; i < arms.length(); i++) {
             const arm: MatchArmNode* = arms[i];
             if (arm == null || arm.guard != null) { continue; }
             for (mut j: i64 = 0; j < arm.patterns.length(); j++) {
-                const pat: Pattern* = arm.patterns[j];
-                if (pat != null) { top_pats.push(pat); }
+                if (arm.patterns[j] == null) { continue; }
+                mut row: [CoverageCell] = [];
+                row.push(CoverageCell::of(arm.patterns[j]));
+                rows.push(row);
             }
         }
-        return this.patterns_cover(&top_pats, subject.resolved_type, 0);
+        mut columns: [TypeRef] = [];
+        columns.push(subject_type);
+        const missing: [[string]] = this.uncovered(&rows, &columns);
+        mut patterns: [string] = [];
+        for (mut i: i64 = 0; i < missing.length(); i++) { patterns.push(missing[i][0]); }
+        return patterns;
+    }
+
+    /// The values no row of `rows` matches, one pattern text per column,
+    /// where `columns` holds each column's type.  A row matches a value when
+    /// each of its cells matches that column's part of it.
+    ///
+    /// A column's constructors are an enum's variants, a tuple's one shape,
+    /// or `true` and `false`, read from the first head that writes one.  Each
+    /// is checked by taking apart the rows whose head is that constructor or
+    /// accepts any value, its payloads becoming columns of their own; a
+    /// constructor no head writes is missing wherever the rows accepting any
+    /// value miss something, written with `_` for each payload.  A column
+    /// whose heads write no constructor - integers, strings, literals - is
+    /// covered only by those rows, and what they miss is written `_`.  Only
+    /// constructors a pattern writes are taken apart, so the recursion is as
+    /// deep as the patterns, whatever the types.
+    uncovered(mut &this, rows: &[[CoverageCell]], columns: &[TypeRef]) -> [[string]] {
+        mut found: [[string]] = [];
+        if (columns.length() == 0) {
+            if (rows.length() == 0) {
+                mut nothing: [string] = [];
+                found.push(nothing);
+            }
+            return found;
+        }
+        const value_type: TypeRef = columns[0];
+        mut rest: [TypeRef] = [];
+        for (mut k: i64 = 1; k < columns.length(); k++) { rest.push(columns[k]); }
+
+        mut accepting: [[CoverageCell]] = [];
+        mut head: Pattern* = null;
+        for (mut i: i64 = 0; i < rows.length(); i++) {
+            match (rows[i][0]) {
+                CoverageCell::Anything   => {
+                    mut tail: [CoverageCell] = [];
+                    for (mut k: i64 = 1; k < rows[i].length(); k++) { tail.push(rows[i][k]); }
+                    accepting.push(tail);
+                }
+                CoverageCell::Written(p) => { if (head == null) { head = p; } }
+                CoverageCell::Tested     => { }
+            }
+        }
+
+        mut enum_type: EnumType* = null;
+        mut written_enum: string = "";
+        mut constructors: i64 = 0;
+        if (head != null) {
+            match (head.kind) {
+                PatternKind::Enum(e)  => {
+                    enum_type = this.column_enum(value_type);
+                    if (enum_type != null) {
+                        constructors = enum_type.variants.length();
+                        written_enum = this.intern.resolve(e.enum_name);
+                    }
+                }
+                PatternKind::Tuple(_) => { constructors = 1; }
+                _                     => { constructors = 2; }
+            }
+        }
+        if (constructors == 0) {
+            const rest_missing: [[string]] = this.uncovered(&accepting, &rest);
+            for (mut m: i64 = 0; m < rest_missing.length(); m++) {
+                mut row: [string] = [];
+                row.push("_");
+                for (mut k: i64 = 0; k < rest_missing[m].length(); k++) { row.push(rest_missing[m][k]); }
+                found.push(row);
+            }
+            return found;
+        }
+
+        mut accepting_missing: [[string]] = [];
+        mut accepting_checked: boolean = false;
+        for (mut c: i64 = 0; c < constructors && found.length() < PatternResolver::MISSING_LIMIT; c++) {
+            mut written: Pattern* = null;
+            mut taken: [[CoverageCell]] = [];
+            mut arity: i64 = 0;
+            mut shape: string = "";
+            match (head.kind) {
+                PatternKind::Enum(_)  => {
+                    arity = enum_type.variants[c].payload_types.length();
+                    shape = fmt::format("%s::%s", written_enum,
+                        enum_type.variants[c].display_name(this.intern)).into_raw();
+                }
+                PatternKind::Tuple(t) => { arity = t.elements.length(); }
+                _                     => { shape = if (c == 0) { "true" } else { "false" }; }
+            }
+            const parenthesised: boolean = arity > 0 || head.tuple_payload() != null;
+            for (mut i: i64 = 0; i < rows.length(); i++) {
+                mut row: [CoverageCell] = [];
+                mut taken_apart: boolean = false;
+                match (rows[i][0]) {
+                    CoverageCell::Anything   => {
+                        for (mut j: i64 = 0; j < arity; j++) { row.push(CoverageCell::Anything); }
+                        taken_apart = true;
+                    }
+                    CoverageCell::Written(p) => {
+                        taken_apart = match (p.kind) {
+                            PatternKind::Enum(e)    => { enum_type.variant_index(e.variant_name) == c }
+                            PatternKind::Tuple(_)   => { true }
+                            // A boolean literal's text is `true` or `false`.
+                            PatternKind::Literal(l) => { (this.intern.resolve(l.value)[0] == 't') == (c == 0) }
+                            _                       => { false }
+                        };
+                        if (taken_apart && written == null) { written = p; }
+                        for (mut j: i64 = 0; taken_apart && j < arity; j++) { row.push(CoverageCell::element(p, j)); }
+                    }
+                    CoverageCell::Tested     => { }
+                }
+                if (!taken_apart) { continue; }
+                for (mut k: i64 = 1; k < rows[i].length(); k++) { row.push(rows[i][k]); }
+                taken.push(row);
+            }
+
+            if (written == null) {
+                if (!accepting_checked) {
+                    accepting_missing = this.uncovered(&accepting, &rest);
+                    accepting_checked = true;
+                }
+                for (mut m: i64 = 0; m < accepting_missing.length(); m++) {
+                    mut text: string = shape;
+                    if (parenthesised) {
+                        mut payloads: string = "_";
+                        for (mut j: i64 = 1; j < arity; j++) { payloads = fmt::format("%s, _", payloads).into_raw(); }
+                        text = fmt::format("%s(%s)", shape, payloads).into_raw();
+                    }
+                    mut row: [string] = [];
+                    row.push(text);
+                    for (mut k: i64 = 0; k < accepting_missing[m].length(); k++) { row.push(accepting_missing[m][k]); }
+                    found.push(row);
+                }
+                continue;
+            }
+
+            mut payload_columns: [TypeRef] = [];
+            match (written.kind) {
+                PatternKind::Enum(e)  => { payload_columns = this.resolve_variant_payload_types(value_type, e); }
+                PatternKind::Tuple(t) => {
+                    for (mut j: i64 = 0; j < arity; j++) {
+                        payload_columns.push(this.tuple_element_type(t.resolved_type, j));
+                    }
+                }
+                _                     => { }
+            }
+            mut sub_columns: [TypeRef] = [];
+            for (mut j: i64 = 0; j < arity; j++) {
+                sub_columns.push(if (j < payload_columns.length()) { payload_columns[j] } else { TypeRef::invalid() });
+            }
+            for (mut k: i64 = 0; k < rest.length(); k++) { sub_columns.push(rest[k]); }
+            const payload_missing: [[string]] = this.uncovered(&taken, &sub_columns);
+            for (mut m: i64 = 0; m < payload_missing.length(); m++) {
+                mut text: string = shape;
+                if (parenthesised) {
+                    mut payloads: string = "";
+                    for (mut j: i64 = 0; j < arity; j++) {
+                        payloads = if (j == 0) { payload_missing[m][j] } else { fmt::format("%s, %s", payloads, payload_missing[m][j]).into_raw() };
+                    }
+                    text = fmt::format("%s(%s)", shape, payloads).into_raw();
+                }
+                mut row: [string] = [];
+                row.push(text);
+                for (mut k: i64 = arity; k < payload_missing[m].length(); k++) { row.push(payload_missing[m][k]); }
+                found.push(row);
+            }
+        }
+        return found;
+    }
+
+    /// Whether `arms` cover every value of `subject` (used by
+    /// expression-match to decide whether a `_` arm is required).
+    match_is_exhaustive(mut &this, subject: ExpressionNode*, arms: &[mut MatchArmNode*]) -> boolean {
+        if (subject == null) { return false; }
+        return this.missing_patterns(subject.resolved_type, arms).length() == 0;
+    }
+
+    /// Refuse a match on an enum that leaves a value no unguarded arm
+    /// matches (E0405), naming each missing pattern at any depth and
+    /// suggesting an arm for each.  A subject of another type is not held to
+    /// coverage here.
+    check_match_exhaustive(mut &this, subject: ExpressionNode*, subject_type: TypeRef,
+                           arms: &[mut MatchArmNode*], match_span: SourceSpan) -> void {
+        if (!subject_type.is_valid()) { return; }
+        const et: EnumType* = this.column_enum(subject_type);
+        if (et == null || et.variants.length() == 0) { return; }
+        const missing: [string] = this.missing_patterns(subject_type, arms);
+        if (missing.length() == 0) { return; }
+
+        const shown: i64 = if (missing.length() < 4) { missing.length() } else { 4 };
+        mut listed: string = "";
+        for (mut i: i64 = 0; i < shown; i++) {
+            if (i == 0) { listed = fmt::format("`%s`", missing[i]).into_raw(); }
+            else if (i == missing.length() - 1) { listed = fmt::format("%s and `%s`", listed, missing[i]).into_raw(); }
+            else { listed = fmt::format("%s, `%s`", listed, missing[i]).into_raw(); }
+        }
+        if (missing.length() >= PatternResolver::MISSING_LIMIT) {
+            listed = fmt::format("%s and more", listed).into_raw();
+        } else if (missing.length() > shown) {
+            listed = fmt::format("%s and %lld more", listed, missing.length() - shown).into_raw();
+        }
+        mut diag: Diagnostic = Diagnostic::error(
+            ErrorCode::E0405_NON_EXHAUSTIVE_MATCH,
+            fmt::format("non-exhaustive match: %s %s not covered", listed,
+                if (missing.length() == 1) { "is" } else { "are" }));
+        diag = diag.at(match_span);
+        if (subject != null) {
+            diag = diag.also_at(subject.span, fmt::format("no arm below matches every value of `%s`",
+                this.ctx.type_resolver.message_display(subject_type)));
+        }
+        diag = diag.with_note("add an arm for each missing pattern, or `_ => { ... }` to catch the rest");
+
+        mut last_arm: MatchArmNode* = null;
+        for (mut k: i64 = arms.length() - 1; k >= 0; k -= 1) {
+            if (arms[k] != null && arms[k].span.has_location()) { last_arm = arms[k]; break; }
+        }
+        if (last_arm != null) {
+            const anchor: SourceSpan = SourceSpan::new(
+                last_arm.span.file,
+                last_arm.span.end_line, last_arm.span.end_col,
+                last_arm.span.end_line, last_arm.span.end_col);
+            mut arms_text: string = "";
+            for (mut i: i64 = 0; i < missing.length(); i++) {
+                arms_text = fmt::format("%s\n%s => { }", arms_text, missing[i]).into_raw();
+            }
+            const message: string = if (missing.length() == 1) {
+                "add an arm for the missing pattern"
+            } else {
+                "add arms for the missing patterns"
+            };
+            diag = diag.suggest(Suggestion::single(anchor, arms_text, message, Applicability::HasPlaceholders));
+        }
+
+        this.ctx.diagnostics.emit(diag);
     }
 
     /// A match may have at most one unconditional wildcard arm; a second is dead
@@ -900,98 +1085,63 @@ type struct PatternResolver {
                 this.ctx.type_resolver.message_display(subject_type)),
             pat.span);
     }
+}
 
-    /// Check that an enum match covers every variant of the subject (or has an
-    /// irrefutable catch-all).  Emits E0405 with a missing-variants list + a
-    /// has-placeholders quickfix.  No-op for non-enum subjects.
-    check_match_exhaustive(mut &this, subject: ExpressionNode*, subject_type: TypeRef,
-                           arms: &[mut MatchArmNode*], match_span: SourceSpan) -> void {
-        if (!subject_type.is_valid()) { return; }
-        const enum_ty: Type* = this.types.unwrap_to_enum(subject_type);
-        if (enum_ty == null || enum_ty.kind != TypeKind::Enum) { return; }
-        const et: EnumType* = enum_ty.as_enum();
-        if (et.variants.length() == 0) { return; }
+/// What one pattern position asks of the value there, for the coverage
+/// check (`PatternResolver::uncovered`).
+type enum CoverageCell {
+    /// Any value: `_`, a name, or a position the pattern leaves out.
+    Anything;
+    /// An enum, tuple or boolean pattern, which takes the value apart by
+    /// its constructor.
+    Written(Pattern*);
+    /// A test only some values of an open set pass: an integer, char,
+    /// string or float literal, a range, a constant.
+    Tested;
+}
 
-        // Gather unguarded top-level patterns; an unguarded `_`/binding catches all.
-        mut top_pats: [Pattern*] = [];
-        mut has_wildcard: boolean = false;
-        for (mut i: i64 = 0; i < arms.length(); i++) {
-            const arm: MatchArmNode* = arms[i];
-            if (arm == null || arm.guard != null) { continue; }
-            for (mut j: i64 = 0; j < arm.patterns.length(); j++) {
-                const pat: Pattern* = arm.patterns[j];
-                if (pat == null) { continue; }
-                if (pat.is_irrefutable()) { has_wildcard = true; }
-                top_pats.push(pat);
+implement enum CoverageCell {
+    /// The cell `pattern` makes.
+    static of(pattern: Pattern*) -> CoverageCell {
+        if (pattern == null) { return CoverageCell::Anything; }
+        match (pattern.kind) {
+            PatternKind::Wildcard   => { return CoverageCell::Anything; }
+            PatternKind::Binding(_) => { return CoverageCell::Anything; }
+            PatternKind::Enum(_)    => { return CoverageCell::Written(pattern); }
+            PatternKind::Tuple(_)   => { return CoverageCell::Written(pattern); }
+            PatternKind::Literal(l) => {
+                if (l.literal_kind == LiteralKind::Boolean) { return CoverageCell::Written(pattern); }
             }
+            _                       => { }
         }
-        if (has_wildcard) { return; }
+        return CoverageCell::Tested;
+    }
 
-        mut missing_names: [string] = [];
-        for (mut i: i64 = 0; i < et.variants.length(); i++) {
-            mut v_arms: [mut EnumPattern*] = [];
-            for (mut k: i64 = 0; k < top_pats.length(); k++) {
-                const p: Pattern* = top_pats[k];
-                const ep: mut EnumPattern* = if (p != null) { p.enum_payload() } else { null };
-                if (ep != null && et.variant_index(ep.variant_name) == i) { v_arms.push(ep); }
+    /// The cell element `position` of the enum or tuple pattern `pattern`
+    /// makes; a position it does not write accepts any value.
+    static element(pattern: Pattern*, position: i64) -> CoverageCell {
+        mut element: PatternElement = PatternElement::Sub(null);
+        match (pattern.kind) {
+            PatternKind::Enum(e)  => {
+                if (position >= e.elements.length()) { return CoverageCell::Anything; }
+                element = e.elements[position];
             }
-            if (v_arms.length() == 0 || !this.variant_covered(&v_arms, subject_type, 0)) {
-                missing_names.push(et.variants[i].display_name(this.intern));
+            PatternKind::Tuple(t) => {
+                if (position >= t.elements.length()) { return CoverageCell::Anything; }
+                element = t.elements[position];
             }
+            _                     => { return CoverageCell::Anything; }
         }
-        if (missing_names.length() == 0) { return; }
-
-        const enum_name: string = this.intern.shown(et.qualified_name);
-        mut names_str: string = "";
-        const cap: i64 = if (missing_names.length() < 4) { missing_names.length() } else { 4 };
-        for (mut i: i64 = 0; i < cap; i++) {
-            const n: string = missing_names[i];
-            if (i == 0) { names_str = fmt::format("`%s`", n).into_raw(); }
-            else { names_str = fmt::format("%s, `%s`", names_str, n).into_raw(); }
-        }
-        if (missing_names.length() > cap) {
-            names_str = fmt::format("%s, and %lld more", names_str, missing_names.length() - cap).into_raw();
-        }
-        mut diag: Diagnostic = Diagnostic::error(
-            ErrorCode::E0405_NON_EXHAUSTIVE_MATCH,
-            fmt::format("non-exhaustive match: not all variants of `%s` are covered", enum_name));
-        diag = diag.at(match_span);
-        if (subject != null) {
-            diag = diag.also_at(subject.span, "this subject's enum type has variants not handled below");
-        }
-        diag = diag.with_note(fmt::format("missing %s",
-            if (missing_names.length() == 1) {
-                fmt::format("variant: %s", names_str).into_raw()
-            } else {
-                fmt::format("variants: %s", names_str).into_raw()
-            }));
-        diag = diag.with_note("add explicit arms for the missing variants, or use `_ => { ... }` to catch the rest");
-
-        if (arms.length() > 0) {
-            mut last_arm: MatchArmNode* = null;
-            for (mut k: i64 = arms.length() - 1; k >= 0; k -= 1) {
-                if (arms[k] != null && arms[k].span.has_location()) { last_arm = arms[k]; break; }
+        match (element) {
+            PatternElement::Binding(_)  => { return CoverageCell::Anything; }
+            PatternElement::Wildcard(_) => { return CoverageCell::Anything; }
+            PatternElement::Sub(sub)    => {
+                if (sub == null) { return CoverageCell::Anything; }
+                return CoverageCell::of(sub.pattern);
             }
-            if (last_arm != null) {
-                const anchor: SourceSpan = SourceSpan::new(
-                    last_arm.span.file,
-                    last_arm.span.end_line, last_arm.span.end_col,
-                    last_arm.span.end_line, last_arm.span.end_col);
-                const short_enum: string = this.ctx.type_resolver.message_display(subject_type);
-                mut repl: string = "";
-                for (mut i: i64 = 0; i < missing_names.length(); i++) {
-                    const vn: string = missing_names[i];
-                    repl = fmt::format("%s\n%s::%s => { }", repl, short_enum, vn).into_raw();
-                }
-                const sug_msg: string = if (missing_names.length() == 1) {
-                    "add an arm for the missing variant"
-                } else {
-                    "add arms for the missing variants"
-                };
-                diag = diag.suggest(Suggestion::single(anchor, repl, sug_msg, Applicability::HasPlaceholders));
-            }
+            _                           => { }
         }
-
-        this.ctx.diagnostics.emit(diag);
+        return CoverageCell::Tested;
     }
 }
+
