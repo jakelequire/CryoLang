@@ -44,6 +44,7 @@ The rest of this document is organised by feature area. An example with a `main`
 - [23. Project Configuration (cryoconfig)](#23-project-configuration-cryoconfig)
 - [24. Command-Line Interface](#24-command-line-interface)
 - [25. Stability](#25-stability)
+- [26. The Runtime](#26-the-runtime)
 
 ---
 
@@ -6998,7 +6999,9 @@ program's own `__cryo_alloc` keeps the same contract: `new` stores into what it
 returns unchecked, so it must not return null; with no memory to give it
 reports that itself, or calls the runtime's
 `__cryo_out_of_memory(size: u64) -> never`, which writes the report and ends
-the process.
+the process.  On Windows the replacement links only while nothing names
+`__cryo_out_of_memory`: a reference to it brings the runtime's allocator into
+the link, and the two definitions collide ([section 26.5](#265-memory)).
 
 `![config(no_runtime)]` / `![config(not(no_runtime))]` gate a declaration on the
 freestanding build flag, exactly like the OS atoms (`![config(linux)]`, …), and
@@ -7031,7 +7034,8 @@ name). What happens next is the build's panic strategy, `panic = "unwind"` or
 takes precedence:
 
 - **`unwind`**, the default for a hosted build: the panic unwinds the stack and
-  each frame's destructors run on the way out. `catch_unwind` stops it and
+  each frame's destructors run on the way out, except in the two cases
+  [section 26.3](#263-panics) lists. `catch_unwind` stops it and
   returns `Err(PanicInfo)`. A panic no `catch_unwind` stops reaches the catch
   the compiler wraps `main` in, which writes the report and exits with code
   101. The `main` that `cryo test` makes for a test program is wrapped the
@@ -7472,3 +7476,420 @@ keep returning pointers.
   the order of its symbols may change in any release.
 - **Undocumented behaviour.** What this specification does not say is not
   promised, even where every 1.0 compiler happens to agree.
+
+---
+
+## 26. The Runtime
+
+Every Cryo program links the Cryo runtime: a small library, written in Cryo, that
+holds what a running program needs and the language does not define itself. It
+starts the program and ends it, reports panics, holds the allocator of a program
+built without the standard library, and on Windows reports a stack overflow. This
+section describes what a program sees of it. The build options that choose its
+configuration are in [section 23.2](#232-compiler).
+
+Cryo runs on x86-64 Linux and x86-64 Windows. Where the two differ, the
+difference is stated where it applies and collected in
+[section 26.8](#268-platform-notes).
+
+### 26.1 Program Startup
+
+A program starts at the `main` its entry file declares:
+
+```cryo
+import std::env;
+import std::fmt::{ println };
+
+function main() -> i32 {
+    const arguments: Array<String> = env::args();
+    println(f"{arguments.length()} arguments, the program's own path first:");
+    for (argument in arguments.iterate_references()) {
+        println(f"  {argument}");
+    }
+    return 0;
+}
+```
+
+`main` takes no parameters and returns `i32` (or `int`, its alias). It may also be
+an [`async function main`](#188-async-function-main). The command-line arguments
+are read through `std::env::args()`, an `Array<String>` whose first element is the
+program as it was started, and the environment through `std::env::var` and
+`std::env::vars`.
+
+The compiler does not check `main`'s signature yet. A `main` declared with
+parameters builds, but `std::env::args()` and `std::env::vars()` are then empty; one
+that returns nothing, or a type other than `i32`, builds, and the exit code it
+leaves is undefined.
+
+Before `main` runs:
+
+- **The arguments and the environment are captured.** On Linux they are the bytes
+  the system passed. On Windows the runtime reads the command line itself, as
+  UTF-16, splits it by the quoting rules of the Windows C runtime (a quoted
+  argument may hold spaces; `\"` is a literal quote), and converts each argument
+  to UTF-8, a lone surrogate becoming U+FFFD. The environment is converted the
+  same way, and the per-drive working-directory entries Windows keeps in it
+  (`=C:=C:\work`) are left out.
+- **Module-level values are computed.** A global whose initializer is not a
+  constant expression is computed once, before `main`
+  ([section 3](#3-variables-and-constants)), the standard library's first. A
+  panic there has no catch around it: it writes its report and the process exits
+  with 101.
+- **On Windows, crash handling is installed** (section 26.4) for the main thread.
+
+### 26.2 Program Exit
+
+The value `main` returns is the process's exit code:
+
+```cryo
+import std::env;
+import std::fmt::{ println };
+
+function main() -> i32 {
+    if (env::args().length() > 2) {
+        println("usage: greet [name]");
+        return 2;
+    }
+    return 0;
+}
+```
+
+On Linux the system keeps the low 8 bits of the code, so a parent sees 0 to 255
+(`return 300;` is seen as 44, `return -1;` as 255). On Windows the parent sees the
+whole 32-bit value.
+
+When `main` returns, its locals are dropped as at any scope exit, and the runtime
+then ends the process through the C library's `exit`: `atexit` handlers run, and
+the C output streams are flushed, so everything `println` and `print` wrote
+reaches its file or pipe. Module-level values are never dropped. Threads still
+running end with the process, without unwinding.
+
+```cryo
+import std::fmt::{ println };
+
+type struct Session { name: string; }
+
+implement trait Drop for Session {
+    drop(mut &this) -> void {
+        println(f"closing {this.name}");
+    }
+}
+
+const SHARED: Session = Session { name: "shared" };
+
+function main() -> i32 {
+    const session: Session = Session { name: "local" };
+    println(f"using {session.name} and {SHARED.name}");
+    return 0;   // prints "closing local"; SHARED is never dropped
+}
+```
+
+`std::sys::exit(code)` ends the process at once, from anywhere: no destructor of a
+live value runs. On Windows it goes through the C library's `exit`, so the C output
+streams are flushed. On Linux it is the system's `exit_group`, so output still
+buffered is lost: when standard output is a file or a pipe, that is everything
+`println` wrote since the buffer was last flushed. Returning from `main` loses
+nothing on either system.
+
+### 26.3 Panics
+
+A panic - `panic`, a failed `unwrap`, `expect` or `assert`, `unreachable()`,
+`todo()`, or a failed check the compiler inserts (an index out of bounds, a
+division by zero, a `match` no arm takes) - writes one line to standard error:
+
+```text
+panicked at <file>:<line>:<column> in <function>: <message>
+```
+
+```cryo
+import std::fmt::{ println };
+
+function main() -> i32 {
+    const configured: Option<i32> = Option::None;
+    println("reading the port");
+    const port: i32 = configured.expect("no port configured");   // panics
+    return port;
+}
+```
+
+Built from `main.cryo`, this program prints `reading the port` on standard output
+and, on standard error:
+
+```text
+panicked at main.cryo:6:23 in main::main: no port configured
+```
+
+The place is where the panic was asked for. A standard-library function that
+panics because of what its caller passed - `unwrap`, `expect`, `assert`,
+`unreachable`, `todo`, an index `xs[i]`, and every function that rejects an
+argument out of its range - names the line of the call, not a line of its own
+([section 4.5](#45-intrinsic-functions)). The column is left out where it is not
+known, and `in <function>` where the place has no function. The line is written
+straight to the standard-error descriptor, not through a buffer, in one write, so
+two threads panicking at once do not interleave their reports; a report longer
+than 2047 bytes is cut short.
+
+A panic ends the process with **exit code 101**, on both systems, unless a catch
+stops it. What happens between the report and the exit is the build's panic
+strategy ([section 23.2](#232-compiler), Panic strategies):
+
+- **`unwind`**, the default for a hosted build: the panic unwinds the stack and
+  drops the locals of every frame it leaves. `catch_unwind` stops it and returns
+  `Err(PanicInfo)`; a panic nothing stops reaches the catch the compiler wraps
+  `main` in, which writes the report after the destructors have run and exits
+  with 101.
+- **`abort`**: the report is written and the process exits with 101 at once. No
+  destructor runs, and `catch_unwind` does not compile.
+- A freestanding build always aborts.
+
+Under both strategies the process ends through the C library's `exit`, so the C
+output streams are flushed and `atexit` handlers run.
+
+```cryo
+import std::fmt::{ println };
+import std::core::panic_unwind::{ catch_unwind, PanicInfo };
+
+type struct Lock { name: string; }
+
+implement trait Drop for Lock {
+    drop(mut &this) -> void {
+        println(f"released {this.name}");
+    }
+}
+
+function update() -> i32 {
+    const held: Lock = Lock { name: "settings" };
+    println(f"holding {held.name}");
+    const missing: Option<i32> = Option::None;
+    return missing.unwrap();   // unwinds: "released settings" is printed
+}
+
+function main() -> i32 {
+    const outcome: Result<i32, PanicInfo> = catch_unwind(update);
+    match (outcome) {
+        Result::Ok(value) => { println(f"updated to {value}"); }
+        Result::Err(info) => { println(f"update failed: {info.msg}"); }
+    }
+    return 0;
+}
+```
+
+**Panics in spawned threads.** Under `unwind` a panic in a thread started with
+`thread::spawn` ends that thread, not the process: the thread drops what its frames
+hold, writes the report, and `join` returns `Err` with the panic's message and
+place ([section 15.4](#154-the-send-and-sync-traits)). The other threads go on. Under `abort` a
+panic on any thread ends the whole process with 101.
+
+```cryo
+import std::fmt::{ println };
+import std::thread;
+
+function main() -> i32 {
+    const worker: thread::JoinHandle<i32> = thread::spawn(() -> i32 {
+        const limit: Option<i32> = Option::None;
+        return limit.unwrap();
+    });
+    match (worker.join()) {
+        Result::Ok(value) => { println(f"worker returned {value}"); }
+        Result::Err(info) => { println(f"worker panicked: {info.msg}"); }
+    }
+    return 0;
+}
+```
+
+The process ends once: when panics on several threads reach their exit together,
+the first ends the process and the others write their reports and wait for it.
+
+**What a panic does not clean up.** Under `unwind`:
+
+- Module-level values are not dropped, and a panic while they are computed,
+  before `main`, drops nothing.
+- A panic raised by a destructor while an unwind is running it is not unwound: both
+  panics are reported, the second as `panicked again while unwinding, at ...`, and
+  the process exits with 101 at once.
+- Memory a raw pointer owns (`new` without a matching `delete`) is not freed; the
+  system reclaims it with the process.
+- Two cases skip destructors today. When `xs[i]` panics, the locals of the function
+  the index is written in are not dropped, and the locals declared inside a lambda's
+  body are not dropped when a panic leaves it (a thread body written as a lambda
+  included). The frames around them are unwound as usual.
+
+Under `abort`, nothing is dropped.
+
+Running out of memory is not a panic. When the global allocator has no memory for
+`new`, a boxed value or a collection's storage, it writes `out of memory allocating
+<size> bytes` and ends the process with 101, without unwinding under either
+strategy ([section 14.2](#142-heap-allocation)).
+
+### 26.4 Stack Overflow and Crashes
+
+A crash is a fault the program cannot recover from: running past the end of its
+stack, or reading or writing memory it does not own (through a null or dangling
+pointer, inside `unsafe`). A crash is not a panic: nothing unwinds and no
+`catch_unwind` sees it.
+
+```cryo
+function count_up(reached: u64) -> u64 {
+    return count_up(reached + 1) + 1;   // never ends: the thread runs out of stack
+}
+```
+
+**On Windows**, a stack overflow on any thread the program runs - the main thread
+or one started with `thread::spawn` - writes this line to standard error:
+
+```text
+stack overflow: the thread used up its stack, most often through recursion that does not end
+```
+
+and the process ends with the system's status for it, `0xC00000FD` (3221225725;
+PowerShell shows `-1073741571`). Each of those threads keeps the last 20 KiB of its
+stack back for writing the report, so a thread has that much less stack for its
+own frames. A thread that foreign code started keeps no such room. Any other crash
+- an access violation is `0xC0000005` (3221225477, `-1073741819`) - is not reported:
+the process ends with the system's status for it. In every case the C output
+streams are flushed first, so what the program printed before the crash reaches its
+file or pipe.
+
+**On Linux**, a crash is not reported today. A stack overflow and an invalid memory
+access both end the process with the signal `SIGSEGV` and nothing written; a shell
+shows status 139 (128 + 11), as does `cryo run`. Output still buffered when the
+signal arrives is lost: when standard output is a file or a pipe, that is
+everything `println` wrote since the buffer was last flushed. A report and a flush
+on Linux are on the [roadmap](../compiler/docs/roadmap.md#runtime-and-diagnostics).
+
+A freestanding program reports no crash on either system.
+
+### 26.5 Memory
+
+`new`, `delete`, a boxed enum variant and the storage of the standard library's
+collections allocate through the global allocator:
+
+- **With the standard library**, the global allocator is `std::alloc`'s
+  `GlobalAllocator`, which takes memory from the C library's heap
+  (`aligned_alloc`). `native_alloc = true` in the project's `[low_level]` section
+  makes it take memory from the system's own mappings instead.
+- **Without the standard library** (`no_std`), `new` and `delete` call the
+  runtime's `__cryo_alloc(size: u64, align: u64)` and `__cryo_dealloc(pointer,
+  size, align)`. A hosted build takes the memory from the C library's `malloc`; a
+  freestanding one maps a region from the system for each allocation (`mmap` on
+  Linux, `VirtualAlloc` on Windows).
+
+Either way the global allocator never returns null to `new`: with no memory to
+give, it writes `out of memory allocating <size> bytes` to standard error and ends
+the process with 101. A program that wants to recover from running out allocates
+through an `Allocator` (`GlobalAllocator::allocate`, `Box::try_new`), which returns
+the error instead ([section 14.2](#142-heap-allocation)). A collection takes its
+allocator as a type parameter, so an arena or a pool can serve one collection
+without replacing the global allocator.
+
+A program built without the standard library can supply the global allocator
+itself: `__cryo_alloc` and `__cryo_dealloc` are weak, and a program that defines
+them with `![no_mangle]` replaces the runtime's. Its `__cryo_alloc` must not return
+null, since `new` stores into what it returns unchecked; with no memory to give it
+reports that itself, or calls the runtime's `__cryo_out_of_memory(size: u64) ->
+never`. On Windows the replacement links only while nothing names
+`__cryo_out_of_memory`: a reference to it brings the runtime's own allocator into
+the link, and the two definitions collide (`multiple definition of
+__cryo_alloc`). A program built with the standard library cannot replace its
+global allocator.
+
+### 26.6 Exit Codes
+
+| How the program ended                         | Linux                                  | Windows                                       |
+| --------------------------------------------- | -------------------------------------- | --------------------------------------------- |
+| `main` returned `n`                           | `n` modulo 256                         | `n`                                           |
+| `std::sys::exit(n)`                           | `n` modulo 256                         | `n`                                           |
+| A panic, a failed check, out of memory        | 101                                    | 101                                           |
+| Stack overflow                                | signal `SIGSEGV`, no report (139)      | `0xC00000FD`, reported                        |
+| Invalid memory access                         | signal `SIGSEGV`, no report (139)      | `0xC0000005`, not reported                    |
+
+A status in parentheses is what a shell and `cryo run` show for a signal. The
+runtime defines no other code. `ExitStatus.shell_status()` in `std::process`
+gives a child's status in the shell's form.
+
+### 26.7 Freestanding Programs
+
+The runtime is one library built in three configurations, each the first time a
+program needs it:
+
+| Configuration  | Chosen by                                 | Links beside                     |
+| -------------- | ----------------------------------------- | -------------------------------- |
+| hosted, unwind | the default; `panic = "unwind"`           | the C library                    |
+| hosted, abort  | `panic = "abort"`                         | the C library                    |
+| freestanding   | `no_runtime = true` (with `no_std = true`) | nothing (Linux `-static -nostdlib`; Windows `kernel32` and `ntdll` only) |
+
+A freestanding program is built with both options in its cryoconfig, or with
+`--no-std --no-runtime` on the command line:
+
+```ini
+[project]
+project_name = "bare"
+
+[[bin]]
+name = "bare"
+entry_point = "src/main.cryo"
+
+[compiler]
+no_std = true
+no_runtime = true
+```
+
+```cryo
+type struct Point { x: i64; y: i64; }
+
+function main() -> i32 {
+    const point: Point* = new Point { x: 3, y: 4 };
+    mut squares: [i64; 4] = [0; 4];
+    mut index: i64 = 0;
+    while (index < 4) {
+        squares[index] = index * index;
+        index = index + 1;
+    }
+    const total: i64 = point.x + point.y + squares[3];
+    delete point;
+    return if (total == 16) { 0 } else { 1 };
+}
+```
+
+A freestanding program gets:
+
+- the runtime's entry, `_start`, which captures the arguments, calls `main` and ends
+  the process with its result through the system call itself;
+- the arguments through `__cryo_argc() -> i64` and `__cryo_argv() -> i8**`,
+  declared in an `extern "C"` block: the count, argument 0 included, and a vector of
+  NUL-terminated strings ending in a null slot;
+- `new` and `delete`, through the allocator of section 26.5;
+- panics and failed checks, reported as in section 26.3 and ending the process with
+  101 (always the abort strategy);
+- `__cryo_backtrace()`, which writes `stack backtrace:` and one raw return address
+  per frame to standard error;
+- `memcpy`, `memmove`, `memset` and `memcmp` (weak, so the program may define its
+  own), and on Windows the stack probe a large frame calls.
+
+It does not get the standard library (no `println`, `String`, collections or
+threads), the C library, unwinding or `catch_unwind`, the crash handling of section
+26.4, or `std::env`. It writes output through the system itself: a `syscall` in
+inline assembly on Linux ([section 6.12](#612-inline-assembly)), or an `extern "C"`
+declaration of a `kernel32` function on Windows. A freestanding program runs no
+code before `main`, so a module-level value whose initializer is not a constant
+expression is never computed: it reads as zero, and nothing warns.
+
+The runtime itself is built this way. It never imports the standard library, in
+any configuration (its cryoconfig sets `no_std`), so a hosted program's panic path
+cannot pull the standard library in, and a freestanding program links without it.
+
+### 26.8 Platform Notes
+
+Cryo targets x86-64 only: Linux (ELF, linked against glibc by `cc`, or statically
+for a freestanding program) and Windows (`x86_64-pc-windows-gnu`, linked by the
+mingw-w64 toolchain). Where the runtime's behaviour differs:
+
+| Behaviour                          | Linux                                                  | Windows                                                       |
+| ---------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------- |
+| Arguments and environment          | the bytes the system passed                            | read as UTF-16 and converted to UTF-8; hidden `=C:` entries left out |
+| Exit code a parent sees            | the low 8 bits                                         | all 32 bits                                                   |
+| Stack overflow                     | `SIGSEGV`, no report, buffered output lost             | reported on every Cryo thread, output flushed, `0xC00000FD`   |
+| Invalid memory access              | `SIGSEGV`, no report, buffered output lost             | not reported, output flushed, `0xC0000005`                    |
+| `std::sys::exit`                   | `exit_group`: buffered output lost                     | C library `exit`: output flushed                              |
+| Own `__cryo_alloc` without the standard library | always replaces the runtime's             | replaces it only while nothing names `__cryo_out_of_memory`   |
+| Stack kept back on each thread     | none                                                   | 20 KiB, for the overflow report                               |
