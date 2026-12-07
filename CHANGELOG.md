@@ -200,7 +200,6 @@ status 101.
 - Borrow checking (above), `unsafe function` and `unsafe implement`.
 - Owning trait objects; storing or returning a capturing closure as a
   function type.
-- `if let`, labelled `break`, and struct patterns in `match`.
 - Backtraces on panic, and debug information beyond function-level line
   tables. A stack overflow is reported on Windows; on Linux a crash
   (a segmentation fault, a stack overflow) ends the program without a
