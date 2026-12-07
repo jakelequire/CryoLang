@@ -62,8 +62,8 @@ install and build instructions.
 
 ## Installing
 
-Cryo runs on **x86-64 Linux** and **x86-64 Windows**. There is no macOS or
-ARM64 build.
+Cryo runs on **x86-64 Linux** and **x86-64 Windows** only. There is no macOS
+or ARM64 build yet.
 
 The installers download a release from GitHub; while only pre-releases exist,
 they take the newest pre-release. They install `cryo`, the `cryolsp` language
@@ -80,8 +80,10 @@ curl -fsSL https://cryolang.org/install.sh | bash
 irm https://cryolang.org/install.ps1 | iex
 ```
 
-The Windows binaries are not code-signed, so SmartScreen may warn before the
-MSI or the installer script runs.
+The Windows binaries are not code-signed, so Windows SmartScreen may stop the
+MSI or a downloaded `cryo.exe` with "Windows protected your PC". To run it
+anyway, choose **More info**, then **Run anyway**. A browser may also flag
+the download as uncommon; keep it from the browser's download list.
 
 A compiled program is linked by a C toolchain. The installer builds and runs a
 test program with the installed compiler, and if that fails it offers to

@@ -136,7 +136,10 @@ status 101.
 - A `.deb` for Debian and Ubuntu, and a per-user `.msi` for Windows.
 - The Linux compiler is one static binary; the release ships the licence
   notices of the libraries linked into it.
-- The Windows binaries are not code-signed.
+- The Windows binaries are not code-signed, so SmartScreen warns before the
+  MSI or a downloaded `cryo.exe` runs: choose **More info**, then **Run
+  anyway**. The README and the install page say so, and say that there is
+  no macOS or ARM64 build yet.
 
 ### Fixed in this candidate
 
