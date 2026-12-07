@@ -8,6 +8,12 @@ The section of a version is the body of its GitHub release.
 
 ## [Unreleased]
 
+### Changed
+
+- `unreachable()` and `todo()` report the file and line that called them
+  when they panic, as `assert` does, instead of a line in the standard
+  library.
+
 ### Fixed
 
 - A `for` loop in a generic function over a value that is neither an
