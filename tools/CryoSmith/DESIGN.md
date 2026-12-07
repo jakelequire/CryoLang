@@ -1958,21 +1958,17 @@ generator never reads through an `Rc`.
     [--mutations J] [--jobs N] [--smith <cryosmith>] [--stdlib
     <directory>] [--build-limit S] [--run-limit S] [--reduce-limit S]
     [--memory-cap M] [-- <generation options>...]`. One host; a farm of
-    several machines is after 1.0 and not designed here. The nightly run is
-    `scripts/smith-farm-nightly.ps1` with the settings of
-    `tools/CryoSmith/farm/nightly.psd1` (swarm seeds - the farm is where
-    swarm programs run; verify checks only the default corpus - the
-    interpreter, the formatter's configuration, the pin as a reference, the Linux arm, six
-    hours from 01:00); its scheduled task is registered by hand
-    (`scripts/README.md`). The Linux arm is the stage-3 compiler and the
-    stdlib of the copy of the checkout that selfhost-check's Linux arm runs
-    from inside WSL (`$HOME/.cache/cryo-selfhost/<key>`, the key twelve hex
-    digits of the sha256 of the checkout's path): no Linux compiler is
-    built anywhere else on a Windows host. It is the compiler as the last
+    several machines is after 1.0 and not designed here. A long run takes
+    swarm seeds (the farm is where swarm programs run; verify checks only
+    the default corpus), the interpreter, the formatter's configuration,
+    the pin as a reference and a Linux arm. On a Windows host the Linux arm
+    can be the stage-3 compiler and the stdlib of the copy of the checkout
+    that selfhost-check's Linux arm runs from inside WSL
+    (`$HOME/.cache/cryo-selfhost/<key>`, the key twelve hex digits of the
+    sha256 of the checkout's path): no Linux compiler is built anywhere
+    else on a Windows host. It is the compiler as the last
     `make selfhost-check` in that checkout built it, which may be older
-    than the compiler under test the farm has just built; the script names
-    it and its version in the night's transcript, and refuses to start when
-    it does not run.
+    than the compiler under test the farm has just built.
     - **Batches are the commands themselves.** The seeds A to B are taken
       in batches of four times `--jobs` (default: a quarter of the
       scheduler's CPU count, as the test-infrastructure decisions in

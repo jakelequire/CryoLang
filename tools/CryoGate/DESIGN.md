@@ -1,9 +1,7 @@
 # CryoGate: how the code is laid out
 
 `cryogate` is the repository's gate runner: every gate a change must pass
-before it merges is a `cryogate` subcommand. `PLAN.md` is the porting plan
-(which Python gate becomes which subcommand, and in what order) and is
-deleted with the last Python gate; this file is the architecture, and stays.
+before it merges is a `cryogate` subcommand. This file is the architecture.
 
 ## The rule the layout serves
 
@@ -86,8 +84,7 @@ The test files under `tests/` import whichever layer they test.
 2. Add `gates/<name>.cryo` with a `public type struct` whose
    `public static run(repository, logs, arguments, first) -> i32` parses
    the command line with `core::options`, runs children with `core::child`
-   (or `core::schedule` for several at once), and prints the verdict line
-   its Python predecessor printed, spelled the same.
+   (or `core::schedule` for several at once), and prints one verdict line.
 3. List the file in `gates/_module.cryo`, and dispatch to it from
    `main.cryo`.
 4. A gate that runs a heavy job takes the heavy-run lock itself
@@ -99,6 +96,4 @@ The test files under `tests/` import whichever layer they test.
    have, or `Running::DRAIN_MILLISECONDS` after the child ended, whichever
    comes first: a process the child leaves running with the pipe is
    reported, not waited for.
-6. Wire the Makefile target to `$(CRYOGATE_COMMAND) <name> ...`, and
-   delete the script it replaces in the same commit, once the port's
-   side-by-side proof (PLAN.md section 9) is done.
+6. Wire the Makefile target to `$(CRYOGATE_COMMAND) <name> ...`.
