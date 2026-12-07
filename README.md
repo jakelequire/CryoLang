@@ -346,8 +346,7 @@ Not in 1.0:
 
 Ask a question, or report something that does not work, in the
 [issue tracker](https://github.com/jakelequire/CryoLang/issues).
-[CONTRIBUTING.md](./CONTRIBUTING.md) says how to work on Cryo, and
-[CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) is how we treat each other here.
+[CONTRIBUTING.md](./CONTRIBUTING.md) says how to work on Cryo.
 
 ---
 
