@@ -19,6 +19,11 @@ The section of a version is the body of its GitHub release.
 
 ### Changed
 
+- Building from source takes the pinned compiler (`bin/cryo`,
+  `bin/cryo.exe`) from a local cache or downloads it from the repository's
+  `pins` release, checked against the sha256 its committed sidecar names,
+  when the one in `bin/` is missing or is not that pin. A clone made with
+  `git clone --filter=blob:none` leaves the history's old pins behind.
 - `unreachable()` and `todo()` report the file and line that called them
   when they panic, as `assert` does, instead of a line in the standard
   library.

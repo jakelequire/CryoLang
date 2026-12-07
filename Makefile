@@ -426,12 +426,18 @@ help:
 	$(info Detected host: $(HOST_OS) ($(UNAME_S)))
 	$(NOOP)
 
-# ---- guard: pin must exist --------------------------------------------
-$(PIN):
-	@echo "ERROR: $(PIN) does not exist."
-	@echo "       Every build target drives off the committed pin."
-	@echo "       Check out a revision that has bin/cryo committed."
-	@exit 1
+# ---- the pins -----------------------------------------------------------
+# Each pin's sidecar is its manifest: its sha256 names the pin.  A pin that
+# is missing, or older than its sidecar, is put in place by fetch-pin, from
+# the pin already there when its sha256 matches, the local pin cache, or the
+# pin's asset of the `pins` release (scripts/fetch-pin.sh says how).
+ifeq ($(HOST_OS),windows)
+$(PIN) $(PIN_EXE): %: %.pin.txt
+	@powershell -NoProfile -ExecutionPolicy Bypass -File "$(subst /,\,$(ROOT)/scripts/fetch-pin.ps1)" "$(subst /,\,$@)"
+else
+$(PIN) $(PIN_EXE): %: %.pin.txt
+	@sh "$(ROOT)/scripts/fetch-pin.sh" "$@"
+endif
 
 # ---- self-hosted compiler via the pin ---------------------------------
 # The pin links the compiler against the stdlib archive and the runtime
@@ -792,10 +798,10 @@ selfhost-check: $(PIN) $(CRYOGATE)
 #   verify-pin        integrity (sha256 and stamped commit == sidecar)
 #   verify-pin-clean  ALSO require a clean-worktree pin - the release gate
 #                     (a pin built from a dirty tree isn't reproducible).
-verify-pin: $(CRYOGATE)
+verify-pin: $(CRYOGATE) $(PIN) $(PIN_EXE)
 	@$(CRYOGATE_COMMAND) verify-pin
 
-verify-pin-clean: $(CRYOGATE)
+verify-pin-clean: $(CRYOGATE) $(PIN) $(PIN_EXE)
 	@$(CRYOGATE_COMMAND) verify-pin --require-clean
 
 # ---- incremental-build soundness --------------------------------------
