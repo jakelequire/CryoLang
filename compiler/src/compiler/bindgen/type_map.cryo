@@ -9,8 +9,9 @@
 /// NAMED Cryo type the importer emits, qualified under the import's alias
 /// namespace (`probe::Point`); a function-pointer pointee maps to a Cryo
 /// `(Args) -> Ret` type; fixed C arrays map to Cryo fixed-array fields.  A
-/// record the bindings do not emit (a system-header or nested record) maps to
-/// a layout-faithful blob or an opaque `void*`.
+/// record the bindings do not emit (a system-header or nested record, or any
+/// under `![functions_only]`) maps to a layout-faithful blob or an opaque
+/// `void*`, and such an enum to its C integer type.
 ///
 /// State (the compilation context + the import's alias namespace) lives on the
 /// `CTypeMapper` object rather than being threaded through every call: build one
@@ -71,9 +72,12 @@ type struct CTypeMapper {
     /// includes.  Empty for every other import.  A system header included
     /// any deeper stays filtered.
     bound_system_headers: [void*];
+    /// Whether the import emits the records and enums its headers declare;
+    /// `![functions_only]` emits none, so nothing can name one.
+    emits_types: boolean;
 
-    static new(ctx: mut CompilationContext*, alias: ModulePath) -> CTypeMapper {
-        return CTypeMapper { ctx: ctx, alias: alias, bound_system_headers: [] };
+    static new(ctx: mut CompilationContext*, alias: ModulePath, emits_types: boolean) -> CTypeMapper {
+        return CTypeMapper { ctx: ctx, alias: alias, bound_system_headers: [], emits_types: emits_types };
     }
 
     /// True when `file` is one of the system headers this import binds.
@@ -92,6 +96,14 @@ type struct CTypeMapper {
     is_bound_declaration(&this, declaration: CXCursor) -> boolean {
         if (!declaration.is_in_system_header()) { return true; }
         return this.is_bound_system_header(declaration.file());
+    }
+
+    /// True when the import emits the top-level record or enum `declaration`
+    /// declares, so a reference can name it: the import emits types, and
+    /// the declaration is in a header it binds.  A type it does not emit is
+    /// bound through its C layout instead.
+    emits(&this, declaration: CXCursor) -> boolean {
+        return this.emits_types && this.is_bound_declaration(declaration);
     }
 
     /// Heap-allocate a PrimitiveAnnotation wrapped in a TypeAnnotation.
@@ -251,12 +263,13 @@ type struct CTypeMapper {
             if (pc.kind == clang::TK_Record) {
                 const pdecl: CXCursor = clang::clang_getTypeDeclaration(pc);
                 // A pointer to a record that won't be emitted top-level - one in
-                // a system header the import does not bind (`FILE`) or one
+                // a system header the import does not bind (`FILE`), one
                 // nested inside another record (sqlite3's
-                // `sqlite3_index_constraint_usage`) - would name a dangling
-                // type, so use opaque `void*` (the right shape for an opaque C
-                // handle anyway).
-                if (!this.is_bound_declaration(pdecl) || pdecl.is_nested_in_record()) {
+                // `sqlite3_index_constraint_usage`), or any under
+                // `![functions_only]` - would name a dangling type, so use
+                // opaque `void*` (the right shape for an opaque C handle
+                // anyway).
+                if (!this.emits(pdecl) || pdecl.is_nested_in_record()) {
                     return this.ptr(this.prim("void"), is_const);
                 }
             }
@@ -292,14 +305,14 @@ type struct CTypeMapper {
                 if (sz > 0) { return this.aligned_blob(sz, al); }
                 return this.ptr(this.prim("void"), false);
             }
-            // A named record declared in a system header the import does not
-            // bind is filtered out (like `FILE`), so a named reference would
-            // dangle.  Treat
+            // A named record the import does not emit (one in a system header
+            // it does not bind, like `FILE`, or any under `![functions_only]`)
+            // would dangle as a named reference.  Treat
             // it as opaque: a layout-faithful blob when sized (keeps an enclosing
             // struct's size right), else an opaque pointer.  (The common
-            // pointer-to-system-record case is handled as `void*` above.)
+            // pointer-to-record case is handled as `void*` above.)
             const rdecl: CXCursor = clang::clang_getTypeDeclaration(c);
-            if (!this.is_bound_declaration(rdecl) || rdecl.is_nested_in_record()) {
+            if (!this.emits(rdecl) || rdecl.is_nested_in_record()) {
                 const sz: i64 = clang::clang_Type_getSizeOf(c);
                 const al: i64 = clang::clang_Type_getAlignOf(c);
                 if (sz > 0) { return this.aligned_blob(sz, al); }
@@ -314,6 +327,12 @@ type struct CTypeMapper {
         }
 
         if (k == clang::TK_Enum) {
+            // An enum the import does not emit is passed as the integer type
+            // C gives it.
+            const edecl: CXCursor = clang::clang_getTypeDeclaration(c);
+            if (!this.emits(edecl)) {
+                return this.map(clang::clang_getEnumDeclIntegerType(edecl));
+            }
             const tag: SymbolStr = this.tag_name(c);
             if (!tag.is_empty()) {
                 return this.named(tag);

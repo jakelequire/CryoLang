@@ -69,7 +69,7 @@ interpreter itself reports exits with a code of its own (section 7).
 
 Everything the interpreter knows about a name comes from the resolver and
 the type checker, through the doors they already expose
-(docs/resolution-rules.md). It never looks a spelling up, never adds a
+(compiler/docs/resolution-rules.md). It never looks a spelling up, never adds a
 finder, and never branches on a name.
 
 | question | answered by |
@@ -150,7 +150,7 @@ to a cell, and for an address into an array or a heap block an element
 index that pointer arithmetic moves. A heap block is typed by its first
 store: a block written as `T*` holds elements of `T`, as many as its byte
 size holds at the size the interpreter computes for `T` from the layout
-rules (docs/abi.md); a later access as another type is refused rather than
+rules (compiler/docs/abi.md); a later access as another type is refused rather than
 reinterpreted, except for reading any element as bytes when the element
 type is `u8`.
 
@@ -187,7 +187,7 @@ bytes and placed past the end of the one before with a gap of at least 4096
 bytes, and never reused, even after an allocation ends. The integer of an
 address is its allocation's base plus its byte offset: the offsets of the
 members on its path and its element index times the element's size, by the
-layout rules (docs/abi.md). Null is 0. The numbering is a function of the
+layout rules (compiler/docs/abi.md). Null is 0. The numbering is a function of the
 program's own evaluation order and of nothing on the host, so it is the
 same on every run and on both hosts.
 

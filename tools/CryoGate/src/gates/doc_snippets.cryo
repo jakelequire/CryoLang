@@ -1,0 +1,386 @@
+///! `cryogate doc-snippets --cryo <compiler> [--stdlib DIR] [--jobs N]`:
+///! every Cryo code block of the user documentation - README.md,
+///! docs/cryo.md and docs/testing.md - builds, and does what its text says.
+///! A block is read by what it holds:
+///!
+///! - a block whose first line is `// src/<path>` is one file of a project,
+///!   in any fence language; the blocks before it belong to the same
+///!   project, and the `// src/main.cryo` block ends it, which is then
+///!   built and run, exiting 0, or refused when its blocks write
+///!   `error[E....]` as below;
+///! - a block whose first line is `![config(testing)]` is a test file:
+///!   a document's test files are one project, a
+///!   `![config(negative, <CODE>)]` one under tests/negative/, and
+///!   `cryo test` must pass there;
+///! - a block writing `error[E....]` in a comment shows a refusal: building
+///!   it fails, with every code it writes among the errors;
+///! - a block declaring `function main(` is a program: it is built and run
+///!   and exits 0, or with a panic's 101 when a comment says `// panics`;
+///! - any other `cryo` block is a fragment, built with an empty `main`
+///!   after it.
+///!
+///! Each builds as a project of its own under the run's log directory,
+///! `--jobs` at once.  The sweep refuses to report success when it found
+///! fewer blocks than the documents held when `SHIPPED` was last raised.
+
+namespace cryogate::gates::doc_snippets;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::pair::{ Pair };
+import std::core::result::{ Result };
+import std::fmt;
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::time::duration::{ Duration };
+
+import cryogate::core::child::{ Completion, Job };
+import cryogate::core::host::{ Host };
+import cryogate::core::log::{ RunLogs };
+import cryogate::core::options::{ Options, Parsed };
+import cryogate::core::schedule::{ Cost, Scheduler };
+import cryogate::core::text::{ Text };
+
+/// What a block's build must come to.
+type enum Expectation {
+    /// It builds.
+    Builds;
+    /// It builds, and its program exits with this code.
+    Exits(i32);
+    /// Its build fails with each of these error codes.
+    Refused(Array<String>);
+    /// `cryo test` passes in its project.
+    Passes;
+}
+
+/// One project the sweep builds: the block (or blocks) it was made from,
+/// its directory and what must come of it.
+type struct Case {
+    origin: String;
+    directory: PathBuf;
+    expectation: Expectation;
+}
+
+public type struct DocSnippets {
+    public static run(repository: Path, logs: &RunLogs, arguments: &Array<String>, first: i64) -> i32 {
+        mut options: Options = Options::new(Str::new("cryogate doc-snippets --cryo <compiler> [--stdlib DIR] [--jobs N]"));
+        options.valued(Str::new("--cryo"));
+        options.valued(Str::new("--stdlib"));
+        options.valued(Str::new("--jobs"));
+        const parsed: Parsed = match (options.parse(arguments, first)) {
+            Result::Ok(parsed)  => { parsed }
+            Result::Err(reason) => { fmt::eprintln(f"cryogate doc-snippets: {reason.as_str()}"); return 2; }
+        };
+        if (!parsed.positionals().is_empty() || parsed.separated()) {
+            fmt::eprintln(f"cryogate doc-snippets: usage: {options.usage()}");
+            return 2;
+        }
+        const compiler: String = match (parsed.value(Str::new("--cryo"))) {
+            Option::Some(path) => { Host::absolute(path) }
+            Option::None       => { fmt::eprintln(f"cryogate doc-snippets: --cryo is required; usage: {options.usage()}"); return 2; }
+        };
+        const stdlib: String = match (parsed.value(Str::new("--stdlib"))) {
+            Option::Some(directory) => { Host::stdlib_spelling(directory) }
+            Option::None            => { Host::stdlib_directory(repository) }
+        };
+        const jobs: i64 = match (parsed.value(Str::new("--jobs"))) {
+            Option::Some(text) => {
+                match (i64::try_from(text)) {
+                    Result::Ok(count) => { count }
+                    Result::Err(_)    => { fmt::eprintln(f"cryogate doc-snippets: `--jobs` takes a whole number, not `{text}`"); return 2; }
+                }
+            }
+            Option::None => { 0 }
+        };
+        if (!Path::from(compiler.as_str()).is_file()) {
+            fmt::println(f"doc-snippets: FAIL -- compiler binary not found: {compiler.as_str()}");
+            fmt::println("doc-snippets: refusing to report success without building anything");
+            return 2;
+        }
+
+        const work: PathBuf = logs.directory().join(Str::new("doc-snippets"));
+        mut cases: Array<Case> = Array::<Case>::new();
+        mut blocks: i64 = 0;
+        const documents: Array<Str> = [Str::new("README.md"), Str::new("docs/cryo.md"), Str::new("docs/testing.md")];
+        for (document in documents.iterate_references()) {
+            match (DocSnippets::lay_out(repository, *document, work.as_path(), &cases)) {
+                Result::Ok(count)   => { blocks = blocks + count; }
+                Result::Err(reason) => {
+                    fmt::println(f"doc-snippets: FAIL -- {reason.as_str()}");
+                    return 2;
+                }
+            }
+        }
+        if (blocks < DocSnippets::SHIPPED) {
+            fmt::println(f"doc-snippets: FAIL -- found {blocks} block(s), expected at least {DocSnippets::SHIPPED}");
+            fmt::println("doc-snippets: refusing to report success without building enough");
+            return 2;
+        }
+
+        mut builds: Scheduler = Scheduler::new();
+        builds.set_slots(jobs);
+        for (item in cases.iterate_references()) {
+            mut job: Job = Job::new(compiler.as_str());
+            match (&item.expectation) {
+                Expectation::Passes => { job.argument(Str::new("test")); }
+                _                   => { job.argument(Str::new("build")); }
+            }
+            job.directory(item.directory.as_path().as_str());
+            job.set_variable(Str::new("CRYO_STDLIB"), stdlib.as_str());
+            job.default_c_compiler();
+            job.log_to(item.directory.join(Str::new("build.log")).as_path().as_str());
+            builds.add(job, Cost::Compile);
+        }
+        const built: Array<Completion> = builds.run();
+
+        mut runs: Scheduler = Scheduler::new();
+        runs.set_slots(jobs);
+        mut running: Array<i64> = Array::<i64>::new();
+        mut index: i64 = 0;
+        for (item in cases.iterate_references()) {
+            match (&item.expectation) {
+                Expectation::Exits(_) => {
+                    if (built.get_reference(index).unwrap().outcome.succeeded()) {
+                        const program: PathBuf = item.directory.join(Str::new("build")).as_path().join(Host::executable_name(Str::new("snippet")).as_str());
+                        mut job: Job = Job::new(program.as_path().as_str());
+                        job.directory(item.directory.as_path().as_str());
+                        job.log_to(item.directory.join(Str::new("run.log")).as_path().as_str());
+                        job.limit(Duration::from_seconds(DocSnippets::RUN_SECONDS));
+                        runs.add(job, Cost::Light);
+                        running.push(index);
+                    }
+                }
+                _ => { }
+            }
+            index++;
+        }
+        const ran: Array<Completion> = runs.run();
+
+        mut failed: Array<String> = Array::<String>::new();
+        mut run_index: i64 = 0;
+        index = 0;
+        for (item in cases.iterate_references()) {
+            const build: &Completion = built.get_reference(index).unwrap();
+            mut verdict: Result<(), String> = Result::Ok(());
+            match (&item.expectation) {
+                Expectation::Refused(codes) => {
+                    const output: String = build.output();
+                    const found: Array<String> = Text::error_codes(output.as_str());
+                    mut missing: Array<String> = Array::<String>::new();
+                    for (code in codes.iterate_references()) {
+                        if (!found.contains(code)) { missing.push(code.clone()); }
+                    }
+                    if (build.outcome.succeeded()) {
+                        verdict = Result::Err(f"built, but its comments say it is refused with {Text::joined(codes, Str::new(", ")).as_str()}");
+                    } else if (!missing.is_empty()) {
+                        verdict = Result::Err(f"refused without {Text::joined(&missing, Str::new(", ")).as_str()}:\n{output.as_str()}");
+                    }
+                }
+                Expectation::Exits(code) => {
+                    if (!build.outcome.succeeded()) {
+                        verdict = Result::Err(build.output());
+                    } else {
+                        const done: &Completion = ran.get_reference(run_index).unwrap();
+                        run_index++;
+                        match (done.outcome.exit_code()) {
+                            Option::Some(exit) => {
+                                if (exit != code) { verdict = Result::Err(f"ran with exit {exit}, not {code}:\n{done.output().as_str()}"); }
+                            }
+                            Option::None => { verdict = Result::Err(f"ran: {done.outcome.describe().as_str()}"); }
+                        }
+                    }
+                }
+                _ => {
+                    if (!build.outcome.succeeded()) { verdict = Result::Err(build.output()); }
+                }
+            }
+            index++;
+            match (verdict) {
+                Result::Ok(_) => { fmt::println(f"  ok    {item.origin.as_str()}"); }
+                Result::Err(reason) => {
+                    fmt::println(f"  FAIL  {item.origin.as_str()} ({item.directory.as_path().as_str()})");
+                    const lines: Array<String> = Text::lines(reason.as_str());
+                    mut printed: i64 = 0;
+                    for (line in lines.iterate_references()) {
+                        if (printed >= DocSnippets::TAIL_LINES) { break; }
+                        fmt::println(f"        | {line.as_str()}");
+                        printed++;
+                    }
+                    failed.push(item.origin.clone());
+                }
+            }
+        }
+        if (!failed.is_empty()) {
+            fmt::println(f"doc-snippets: FAIL -- {failed.length()} of {cases.length()} build(s) did not do what their block says: {Text::joined(&failed, Str::new(" ")).as_str()}");
+            return 1;
+        }
+        fmt::println(f"doc-snippets: OK -- {blocks} block(s) of {documents.length()} documents, {cases.length()} build(s), each as its block says");
+        return 0;
+    }
+
+    /// Read the Cryo blocks of `document` (relative to `repository`) and
+    /// lay each build they make out under `work`, adding it to `cases`;
+    /// the number of blocks read.
+    private static lay_out(repository: Path, document: Str, work: Path, cases: mut &Array<Case>) -> Result<i64, String> {
+        const text: String = match (File::read_text(repository.join(document).as_path())) {
+            Result::Ok(text)   => { text }
+            Result::Err(error) => { return Result::Err(f"cannot read {document}: {error.describe()}"); }
+        };
+        const lines: Array<String> = Text::lines(text.as_str());
+        mut parts: Array<Pair<String, String>> = Array::<Pair<String, String>>::new();
+        mut tests: Array<String> = Array::<String>::new();
+        mut test_lines: Array<String> = Array::<String>::new();
+        mut blocks: i64 = 0;
+        mut position: i64 = 0;
+        while (position < lines.length()) {
+            const opening: Str = lines.get_reference(position).unwrap().as_str();
+            position++;
+            const trimmed: Str = opening.trim_start();
+            if (!trimmed.starts_with("```")) { continue; }
+            const language: Str = trimmed.byte_substring(3, trimmed.length()).trim();
+            const indent: i64 = opening.length() - trimmed.length();
+            const start: i64 = position;
+            mut body: String = String::new();
+            while (position < lines.length() && lines.get_reference(position).unwrap().as_str().trim() != Str::new("```")) {
+                const line: Str = lines.get_reference(position).unwrap().as_str();
+                body.append(if (line.length() >= indent) { line.byte_substring(indent, line.length()) } else { line.trim_start() });
+                body.append("\n");
+                position++;
+            }
+            position++;
+            const source: Str = body.as_str();
+            const origin: String = f"{document}:{start}";
+            const header: Str = match (source.split_once("\n")) {
+                Option::Some(split) => { split.first.trim() }
+                Option::None        => { source.trim() }
+            };
+            match (header.strip_prefix("// src/")) {
+                Option::Some(relative) => {
+                    blocks++;
+                    parts.push(Pair::new(f"src/{relative}", String::from_str(source)));
+                    if (relative != Str::new("main.cryo")) { continue; }
+                    const directory: PathBuf = work.join(f"{cases.length()}".as_str());
+                    mut codes: Array<String> = Array::<String>::new();
+                    for (part in parts.iterate_references()) {
+                        match (DocSnippets::write(directory.as_path(), part.first.as_str(), part.second.as_str())) {
+                            Result::Ok(_)       => { }
+                            Result::Err(reason) => { return Result::Err(reason); }
+                        }
+                        for (code in Text::error_codes(part.second.as_str()).iterate_references()) { codes.push(code.clone()); }
+                    }
+                    parts = Array::<Pair<String, String>>::new();
+                    match (DocSnippets::configure(directory.as_path())) {
+                        Result::Ok(_)       => { }
+                        Result::Err(reason) => { return Result::Err(reason); }
+                    }
+                    mut expectation: Expectation = Expectation::Exits(0);
+                    if (!codes.is_empty()) { expectation = Expectation::Refused(codes); }
+                    cases.push(Case { origin: origin, directory: directory, expectation: expectation });
+                    continue;
+                }
+                Option::None => { }
+            }
+            if (language != Str::new("cryo")) { continue; }
+            blocks++;
+            if (header == Str::new("![config(testing)]")) {
+                tests.push(String::from_str(source));
+                test_lines.push(f"{start}");
+                continue;
+            }
+            const codes: Array<String> = Text::error_codes(source);
+            const program: boolean = source.contains("function main(");
+            mut expectation: Expectation = Expectation::Builds;
+            if (!codes.is_empty()) {
+                expectation = Expectation::Refused(codes);
+            } else if (program && source.contains("// panics")) {
+                expectation = Expectation::Exits(DocSnippets::PANIC_EXIT);
+            } else if (program) {
+                expectation = Expectation::Exits(0);
+            }
+            mut whole: String = String::from_str(source);
+            if (!program) { whole.append("\nfunction main() -> i32 { return 0; }\n"); }
+            const directory: PathBuf = work.join(f"{cases.length()}".as_str());
+            match (DocSnippets::write(directory.as_path(), Str::new("src/main.cryo"), whole.as_str())) {
+                Result::Ok(_)       => { }
+                Result::Err(reason) => { return Result::Err(reason); }
+            }
+            match (DocSnippets::configure(directory.as_path())) {
+                Result::Ok(_)       => { }
+                Result::Err(reason) => { return Result::Err(reason); }
+            }
+            cases.push(Case { origin: origin, directory: directory, expectation: expectation });
+        }
+        if (!parts.is_empty()) {
+            return Result::Err(f"{document} ends with `// src/` blocks that no `// src/main.cryo` block follows");
+        }
+        if (tests.is_empty()) { return Result::Ok(blocks); }
+
+        const directory: PathBuf = work.join(f"{cases.length()}".as_str());
+        match (DocSnippets::write(directory.as_path(), Str::new("src/main.cryo"), Str::new("function main() -> i32 { return 0; }\n"))) {
+            Result::Ok(_)       => { }
+            Result::Err(reason) => { return Result::Err(reason); }
+        }
+        mut number: i64 = 0;
+        for (test in tests.iterate_references()) {
+            const source: Str = test.as_str();
+            const relative: String = match (source.split_once("![config(negative, ")) {
+                Option::Some(split) => {
+                    match (split.second.split_once(")")) {
+                        Option::Some(code) => { f"tests/negative/{code.first}_block{number}.cryo" }
+                        Option::None       => { f"tests/block{number}.cryo" }
+                    }
+                }
+                Option::None => { f"tests/block{number}.cryo" }
+            };
+            match (DocSnippets::write(directory.as_path(), relative.as_str(), source)) {
+                Result::Ok(_)       => { }
+                Result::Err(reason) => { return Result::Err(reason); }
+            }
+            number++;
+        }
+        match (DocSnippets::configure(directory.as_path())) {
+            Result::Ok(_)       => { }
+            Result::Err(reason) => { return Result::Err(reason); }
+        }
+        cases.push(Case { origin: f"{document}:{Text::joined(&test_lines, Str::new(","))} (test files)", directory: directory, expectation: Expectation::Passes });
+        return Result::Ok(blocks);
+    }
+
+    /// Write `text` to `relative` below `directory`, making the directories
+    /// on the way.
+    private static write(directory: Path, relative: Str, text: Str) -> Result<(), String> {
+        const path: PathBuf = directory.join(relative);
+        match (Directory::create_all(path.as_path().parent().unwrap())) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { return Result::Err(f"cannot make the directory of {path.as_path().as_str()}: {error.describe()}"); }
+        }
+        return match (File::write_text(path.as_path(), text)) {
+            Result::Ok(_)      => { Result::Ok(()) }
+            Result::Err(error) => { Result::Err(f"cannot write {path.as_path().as_str()}: {error.describe()}") }
+        };
+    }
+
+    /// Write the cryoconfig of an executable project `snippet` in
+    /// `directory`, its entry point src/main.cryo.
+    private static configure(directory: Path) -> Result<(), String> {
+        return DocSnippets::write(directory, Str::new("cryoconfig"), Str::new(
+            "[project]\n"
+            "project_name = \"snippet\"\n"
+            "output_dir = \"build\"\n"
+            "target_type = \"executable\"\n"
+            "source_dir = \"src\"\n"
+            "entry_point = \"src/main.cryo\"\n"));
+    }
+
+    /// The number of blocks the documents hold; raise it when one is added.
+    const SHIPPED: i64 = 297;
+    /// The exit code of a program that panicked.
+    const PANIC_EXIT: i32 = 101;
+    /// The lines of a failure's output that are printed.
+    const TAIL_LINES: i64 = 25;
+    /// How long a block's program may run before it is killed and failed.
+    const RUN_SECONDS: u64 = 60;
+}

@@ -201,7 +201,7 @@ EXT_ID        := cryolang.cryo-analyzer
 EXT_VSIX      := $(EXT_DIR)/cryo-analyzer.vsix
 
 .DEFAULT_GOAL := help
-.PHONY: help cryo cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check check-fast lsp-check cross-check vendor-check deps-flow api-index api-index-check doc-coverage-check doc-coverage-update examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
+.PHONY: help cryo cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check check-fast lsp-check cross-check vendor-check deps-flow api-index api-index-check doc-coverage-check doc-coverage-update doc-snippets-check examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
         pin-impl pin-linux-impl pin-windows-impl _pin-windows-do verify-pin verify-pin-clean incremental-check \
         install uninstall clean lsp install-lsp cryogate cryosmith cryosmith-selftest smith-corpus-pin smith-coverage release release-linux release-windows release-extension install-check
 
@@ -342,6 +342,9 @@ Tests and gates
                          built with the compiler under test into build-logs/,
                          after its own self-test).
   make doc-coverage-update Rewrite docs/doc-coverage.txt to the current set.
+  make doc-snippets-check  Every Cryo block of README.md, docs/cryo.md and
+                         docs/testing.md builds, and runs or is refused as
+                         its text says (`cryogate doc-snippets`).
 
 Pins and release
   make pin               Refresh bin/cryo and bin/cryo.exe and their sidecars
@@ -1071,6 +1074,16 @@ doc-coverage-check doc-coverage-update: $(STAGE2)
 endif
 	@"$(DOC_COVERAGE)" self-test tools/CryoDocCoverage/tests/fixture tools/CryoDocCoverage/tests/fixture-golden.txt
 	@"$(DOC_COVERAGE)" $(if $(filter doc-coverage-update,$@),update,check) stdlib docs/doc-coverage.txt
+
+# ---- documentation code blocks ----------------------------------------
+# Every Cryo block of the README, the language reference and the testing
+# guide built as a project of its own: a program also run (exit 0, or a
+# panic's 101 where a comment says `// panics`), a block writing
+# `error[E....]` refused with those codes, test files run by `cryo test`, a
+# fragment built with an empty `main` after it.  Heavy: some 280 builds,
+# under the heavy-run lock.
+doc-snippets-check: $(STAGE2_FILE) $(CRYOGATE)
+	@$(CRYOGATE_HEAVY) $(CRYOGATE_COMMAND) doc-snippets --cryo "$(STAGE2_FILE)"
 
 # ---- examples smoke build ---------------------------------------------
 # Compile every examples/*/ project with the freshly-built stage-2 compiler

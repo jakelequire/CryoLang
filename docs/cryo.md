@@ -78,8 +78,11 @@ type struct VkDescriptorPoolSize {
     count: u32;
 }
 
-mut p: VkDescriptorPoolSize = VkDescriptorPoolSize { type: 1, count: 4 };
-p.type = 2;
+function main() -> i32 {
+    mut p: VkDescriptorPoolSize = VkDescriptorPoolSize { type: 1, count: 4 };
+    p.type = 2;
+    return 0;
+}
 ```
 
 A member position is never a declaration or an operator, so the keyword is unambiguous there: what follows the name says which member it is — `(` or `<` a method, `:` a field — and after `.` or `::` a token can only be a member name. This exists because a bound C struct's field names are not Cryo's to choose; a binding generator cannot rename `type` without breaking the ABI it exists to preserve.
@@ -89,11 +92,25 @@ The exceptions are the keywords a member position reads *first*: `public`, `inte
 A **binding** is the other way round. A statement that begins with a keyword opening a declaration is parsed as that declaration, so a local named by one could never be assigned or called through: `module = q;` is not an assignment. The 20 keywords that open a declaration - `function`, `const`, `mut`, `type`, `struct`, `class`, `enum`, `trait`, `import`, `module`, `extern`, `implement`, `public`, `internal`, `private`, `protected`, `namespace`, `intrinsic`, `static`, `async` - therefore cannot name a variable, a parameter, a pattern binding or a destructured local (`E0100`): a keyword is never an identifier. The same holds for the 23 keywords a statement or an expression begins with - `if`, `while`, `do`, `loop`, `for`, `match`, `return`, `break`, `continue`, `unsafe`, `asm`, `true`, `false`, `null`, `this`, `new`, `sizeof`, `alignof`, `typeof`, `delete`, `await`, `yield`, `move` - since every bare use of such a name reads as the keyword: `delete()` is the delete operator and `match;` the head of a match. A **free function** is named bare too, so neither group names one; a method, reached only after `.` or `::`, may take any of them (`Router.delete`). `this` stays a parameter name: it is the by-value receiver. A scalar type's name - `i8` through `i128`, `u8` through `u128`, `isize`, `usize`, `f32`, `f64`, `char`, `boolean` - names no variable, parameter, pattern binding or destructured local either (`E0100`): such a value would stand in front of the type wherever the type is written bare, so `i8::MIN` would look its path up in the value, and a type's name always means the type. The 5 words reserved for future use - `auto`, `unsigned`, `tuple`, `optional`, `macro` - name nothing either (`E0100`): a program that named something by one would change meaning when the form it is kept for arrives. Keywords that open nothing and are kept for nothing (`default`, `string`) remain legal names, and so do the alias keywords (`int`, `float`, ...), which also name modules; a destructuring shorthand over a field named by one of these keywords needs a rename: `const { type: t }: S = s;`.
 
 ```cryo
-const module: i32 = 42;                  // E0100: expected a variable name, found `module`, which is a reserved word
-match (r) { R::D(static) => { .. } }     // E0100: expected a binding name
-function delete() -> i32 { .. }          // E0100: expected a function name, found `delete`, which is a reserved word
-mut i8: i16 = 3;                         // E0100: expected a variable name, found `i8`, which names a primitive type
-router.delete(Str::new("/items"), on_delete);   // a method: named after `.`
+const module: i32 = 42;                  // error[E0100]: expected a variable name, found `module`, which is a reserved word
+function delete() -> i32 { return 0; }   // error[E0100]: expected a function name, found `delete`, which is a reserved word
+mut i8: i16 = 3;                         // error[E0100]: expected a variable name, found `i8`, which names a primitive type
+```
+
+A method may take any of these names, since it is named after `.` or `::`:
+
+```cryo
+type struct Router {
+    routes: i32;
+
+    delete(mut &this, path: string) -> void { this.routes = this.routes - 1; }
+}
+
+function main() -> i32 {
+    mut router: Router = Router { routes: 1 };
+    router.delete("/items");   // a method: named after `.`
+    return router.routes;
+}
 ```
 
 | Control flow | Declarations    |             | Modifiers   | Operator keywords | Special values | Reserved for future use |
@@ -150,17 +167,17 @@ Cryo recognises four comment styles. Documentation comments are semantically mea
 Integer literals support four bases. Underscores are visual separators that the compiler ignores. A type suffix pins the literal to a width; without one, the type is inferred from context (defaulting to `i32` for integers and `f64` for floats).
 
 ```cryo
-42                // decimal
-1_000_000         // separators: identical to 1000000
-0xFF              // hex
-0b1010            // binary
-0o755             // octal
-42u64             // typed: unsigned 64-bit
-42i8              // typed: signed 8-bit
-3.14              // float (defaults to f64)
-3.14f32           // explicit 32-bit float
-1.0e10            // scientific notation
-2.5e-3f64         // scientific with explicit type
+const DECIMAL: i32     = 42;           // decimal
+const SEPARATED: i32   = 1_000_000;    // separators: identical to 1000000
+const HEX: i32         = 0xFF;         // hex
+const BINARY: i32      = 0b1010;       // binary
+const OCTAL: i32       = 0o755;        // octal
+const WIDE: u64        = 42u64;        // typed: unsigned 64-bit
+const NARROW: i8       = 42i8;         // typed: signed 8-bit
+const RATIO: f64       = 3.14;         // float (defaults to f64)
+const SINGLE: f32      = 3.14f32;      // explicit 32-bit float
+const SCIENTIFIC: f64  = 1.0e10;       // scientific notation
+const SMALL: f64       = 2.5e-3f64;    // scientific with explicit type
 ```
 
 **Type suffixes:** `u8` `u16` `u32` `u64` `u128` `i8` `i16` `i32` `i64` `i128` `usize` `isize` `f32` `f64`
@@ -169,7 +186,7 @@ A literal stored where an integer of a written type is - a constant's or a varia
 
 ```cryo
 const a: u8 = 100 + 100;   // 200: held
-const b: u8 = 200 + 100;   // error: 300 does not fit `u8`, and would silently truncate
+const b: u8 = 200 + 100;   // error[E0010]: 300 does not fit `u8`, and would silently truncate
 const c: i8 = 0 - 128;     // -128: held
 ```
 
@@ -190,11 +207,11 @@ The standard library reads a literal's digits the same way: `u128::parse_literal
 Strings are enclosed in double quotes; characters in single quotes. Both share the same set of escape sequences.
 
 ```cryo
-"Hello, world!"
-"line one\nline two"
-'A'
-'\n'
-'\x41'                     // hex byte: equivalent to 'A'
+const GREETING: string = "Hello, world!";
+const TWO_LINES: string = "line one\nline two";
+const LETTER: char = 'A';
+const NEWLINE: char = '\n';
+const HEX_LETTER: char = '\x41';    // hex byte: equivalent to 'A'
 ```
 
 **Escape sequences:**
@@ -224,9 +241,14 @@ An f-string, prefixed with `f`, builds an owned `String` by interpolating
 expressions written inside `{...}`:
 
 ```cryo
-const x: i32 = 42;
-const opt: Option<i32> = Option::Some(7);
-const s: String = f"x = {x}, opt = {opt:?}";   // "x = 42, opt = Some(7)"
+import std::collections::string::{ String };
+
+function main() -> i32 {
+    const x: i32 = 42;
+    const opt: Option<i32> = Option::Some(7);
+    const s: String = f"x = {x}, opt = {opt:?}";   // "x = 42, opt = Some(7)"
+    return 0;
+}
 ```
 
 - `{expr}` formats `expr` through the `Display` trait; `{expr:?}` formats it
@@ -240,7 +262,11 @@ const s: String = f"x = {x}, opt = {opt:?}";   // "x = 42, opt = Some(7)"
   own literal, and its quotes and braces are not f-string syntax:
 
   ```cryo
-  f"panel {if (shown) { "shown" } else { "hidden" }}"
+  import std::collections::string::{ String };
+
+  function panel(shown: boolean) -> String {
+      return f"panel {if (shown) { "shown" } else { "hidden" }}";
+  }
   ```
 
   Only a `"` outside every `{...}` closes the f-string.
@@ -296,9 +322,24 @@ const s: String = f"x = {x}, opt = {opt:?}";   // "x = 42, opt = Some(7)"
   destination when it is written:
 
   ```cryo
-  mut out: String = String::new();
-  out.write(f"{name}: {code:04x}")?;   // FormatWrite.write, every sink has it
-  f.write(f"{secs}.{millis:03}s")?;    // Formatter.write, inside a Display
+  import std::collections::string::{ String };
+  import std::fmt::display::{ Display, Formatter };
+  import std::fmt::error::{ FormatError };
+
+  function label(name: string, code: i32) -> Result<String, FormatError> {
+      mut out: String = String::new();
+      out.write(f"{name}: {code:04x}")?;   // FormatWrite.write, every sink has it
+      return Result::Ok(out);
+  }
+
+  type struct Elapsed { secs: i64; millis: i64; }
+
+  implement trait Display for Elapsed {
+      fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+          f.write(f"{this.secs}.{this.millis:03}s")?;    // Formatter.write, inside a Display
+          return Result::Ok(());
+      }
+  }
   ```
 
   Only that position changes an f-string. Bound to a variable, returned,
@@ -326,17 +367,23 @@ string with trailing values.
 #### Boolean and Null Literals
 
 ```cryo
-true
-false
-null            // null pointer; valid in any pointer context
+const YES: boolean = true;
+const NO: boolean = false;
+const NOWHERE: i32* = null;   // null pointer; valid in any pointer context
 ```
 
 Booleans are strict. Nothing converts to `boolean`, implicitly or with `as`: no integer, `char`, float, pointer, enum, `Option` or `Result` has a truth value. Every place that wants a truth value requires exactly `boolean`: an `if`, `while`, `do`/`while` or `for` condition, a match guard, an `if` expression, the operands of `&&`, `||` and `!`, and any value assigned, passed or returned as a `boolean`. A test is written as the comparison it means:
 
 ```cryo
-if (n != 0) { ... }            // not `if (n)`; `n as boolean` is refused too
-while (p != null) { ... }      // not `while (p)`
-if (c == Color::Red) { ... }   // not `if (c)`, for any enum
+type enum Color with [Eq] { Red; Green; }
+
+function count(n: i32, p: i32*, c: Color) -> i32 {
+    mut tests: i32 = 0;
+    if (n != 0) { tests = tests + 1; }            // not `if (n)`; `n as boolean` is refused too
+    while (p != null) { return tests; }           // not `while (p)`
+    if (c == Color::Red) { tests = tests + 1; }   // not `if (c)`, for any enum
+    return tests;
+}
 ```
 
 The other direction stays: `boolean as` an integer type is `1` for `true` and `0` for `false`.
@@ -377,11 +424,17 @@ In performance-sensitive or cross-platform code, prefer the explicit-width forms
 A pointer holds a memory address. Pointer types are written by suffixing the pointee with `*`, mirroring the C convention.
 
 ```cryo
-import std::core::intrinsics::{ malloc };
+import std::core::intrinsics::{ malloc, free };
 
-const p:  int*  = &x;          // pointer to int
-const pp: int** = &p;          // pointer to pointer
-const v:  void* = malloc(64);  // type-erased
+function main() -> i32 {
+    const x: int = 7;
+    const p:  int*  = &x;          // pointer to int
+    const pp: int** = &p;          // pointer to pointer
+    const bytes: mut u8* = malloc(64);
+    const v:  void* = bytes;       // type-erased
+    free(bytes);
+    return 0;
+}
 ```
 
 **A pointer is read-only unless it is written `mut`.** A `T*` points at a `T` that is only read through it; `mut T*` points at a `T` that is written through it, a distinct type with the same representation. `const T*` is the same type as `T*`, accepted for code that names the read-only form, and nothing writes `const` for style. A mark (`mut` or `const`) marks the pointee of the first `*` after it, so in a run of pointers it reaches only the innermost: `mut u8**` is a read-only pointer to writable pointers to `u8`. A writable level above another pointer groups that pointer in parentheses: `mut (u8*)*` points at writable pointers to read-only bytes, and `mut (mut u8*)*` - C's `char**` - at writable pointers to writable bytes; `const (u8*)*` groups the same way and is `u8**`. The parentheses group exactly one pointer type and are themselves pointed at; `mut (u8)*` and `const (u8)*` are refused (E0104), since a pointer to anything else is written without them, and `mut (u8*)` with no `*` after it is refused (E0100), since a mark says what a pointer points at and Cryo has no marked pointer value. A borrow is grouped the same way, because `&` takes every suffix to its right: `mut (&Foo)*` is a writable pointer to a `&Foo` and `(&Foo)*` a read-only one, while `&Foo*` is a borrow of a `Foo*`. A mark is written in front of an array type as in front of a named one: `mut [u8]*` writes the array it points at, and `[i64]*` only reads it. Types are printed the same way in diagnostics - a read-only pointer bare, a writable one with `mut`, a pointer to a borrow with the borrow grouped (`(&Foo)*`) - and bindings generated from a C header write each level the header marks `const` read-only and every other level `mut` (`char**` is `mut (mut i8*)*`). The standard library's own C bindings mark `mut` every pointer the C function writes through - the buffer `read` and `fgets` fill, the record `stat` fills, the lock `pthread_mutex_lock` takes, every out-parameter - and leave read-only what C only reads, so a read-only pointer is refused where C would write through it.
@@ -395,9 +448,9 @@ Raw pointers are unchecked: the compiler does not know what a `T*` points at, wh
 References use `&`. They appear principally as method receivers (`&this` for shared access, `mut &this` for exclusive, mutating access) and as function parameter types.
 
 ```cryo
-&int               // shared reference to int
-mut &int           // exclusive reference to int
-const &int         // the same type as &int
+function read(value: &int) -> int { return *value; }        // shared reference to int
+function bump(value: mut &int) -> void { *value += 1; }     // exclusive reference to int
+function peek(value: const &int) -> int { return *value; }  // the same type as &int
 ```
 
 `const &T` is `&T` and `const &this` is `&this`, written with the keyword that marks a read-only pointer.
@@ -433,9 +486,16 @@ An array type is written in brackets: `[T]` is a dynamic array and `[T; N]` a fi
 An array is never written after its element: a type followed by `[` is refused (E0104, "array types are written `[T]`: write `[i64]`"), and the diagnostic carries the bracketed spelling as a fix that an editor can apply.  The fix writes nested lengths outside-in, so `u64[2][3]` becomes `[[u64; 2]; 3]`, and drops parentheses the brackets make unnecessary, so `(&Node)[]` becomes `[&Node]`.  `new u8[n]` is not an array type but an allocation yielding a pointer ([section 14](#14-pointers-and-memory)), and keeps its spelling.
 
 ```cryo
-const buf: [int; 16];   // fixed: 16 ints held in place
-mut   v:   [int];       // dynamic: `Array<int>`, growable, heap-backed
-mut   w:   Array<int>;  // the same type as `v`, written out
+import std::collections::array::{ Array };
+
+function main() -> i32 {
+    const buf: [int; 16] = [0; 16];      // fixed: 16 ints held in place
+    mut   v:   [int] = [];               // dynamic: `Array<int>`, growable, heap-backed
+    mut   w:   Array<int> = Array::new();  // the same type as `v`, written out
+    v.push(buf[0]);
+    w.push(1);
+    return 0;
+}
 ```
 
 A fixed array does not convert to a dynamic one: `const d: [int] = buf;` is refused (E0200).  A dynamic array has `Array`'s methods, iterates with `for` as `Array` does, and is indexed through `Array`'s `Index` and `IndexMutable` implementations: a read `xs[i]` is `*(xs.index(i))` and a written one `*(xs.index_mutable(i))` ([section 10.6](#106-operator-overloading)), for an index of any integer type, in a generic body as anywhere else.  An index out of range panics, and the report names the `xs[i]` that wrote it (`![caller_location]`, [section 4.5](#45-intrinsic-functions)).
@@ -473,9 +533,11 @@ const cells: [boolean; CAPACITY] = [false; CAPACITY];
 Functions are first-class values. A function type names its parameter types and its return type.
 
 ```cryo
-(int, int) -> int
-(T) -> U
-() -> void
+type struct Callbacks<T, U> {
+    combine: (int, int) -> int;
+    convert: (T) -> U;
+    notify:  () -> void;
+}
 ```
 
 Function types appear most often as parameter types for higher-order combinators:
@@ -497,11 +559,16 @@ not `void` returns on every path through its body, as a function does; one
 that can reach the end of its body is refused (`E0403`).
 
 ```cryo
-const inc: (int) -> int       = (n: int) -> int { return n + 1; };
-const add: (int, int) -> int  = (a: int, b: int) -> int { return a + b; };
+function apply(f: (int) -> int, x: int) -> int { return f(x); }
 
-apply(inc, 41);                                   // 42 (named-as-value)
-apply((n: int) -> int { return n * 2; }, 21);     // 42 (inline)
+function main() -> i32 {
+    const inc: (int) -> int       = (n: int) -> int { return n + 1; };
+    const add: (int, int) -> int  = (a: int, b: int) -> int { return a + b; };
+
+    const first: int = apply(inc, 41);                                // 42 (named-as-value)
+    const second: int = apply((n: int) -> int { return n * 2; }, 21);  // 42 (inline)
+    return first - second + add(0, 0);
+}
 ```
 
 A lambda that references a binding from the enclosing scope **captures** it,
@@ -529,17 +596,22 @@ body that borrows `name` borrows the same place, however deeply the closures
 nest. A `Copy` capture is the closure's own copy.
 
 ```cryo
-const bias: i32 = 10;
-const add_bias = (x: i32) -> i32 { return x + bias; };  // copies `bias`
-add_bias(32);                                            // 42
+import std::collections::string::{ String };
 
-const name: String = String::from("cryo");
-const size = () -> i64 { return name.length() as i64; };        // borrows `name`
-size();                                                          // 4
-name.length();                                                   // `name` is still usable
+function main() -> i32 {
+    const bias: i32 = 10;
+    const add_bias = (x: i32) -> i32 { return x + bias; };  // copies `bias`
+    add_bias(32);                                            // 42
 
-const owned = move () -> i64 { return name.length() as i64; };  // takes `name`
-name.length();          // error[E0452]: use of moved value `name`
+    const name: String = String::from("cryo");
+    const size = () -> i64 { return name.length() as i64; };        // borrows `name`
+    size();                                                          // 4
+    name.length();                                                   // `name` is still usable
+
+    const owned = move () -> i64 { return name.length() as i64; };  // takes `name`
+    name.length();          // error[E0452]: use of moved value `name`
+    return 0;
+}
 ```
 
 A borrowing closure must not outlive what it borrows, so the places where it
@@ -553,10 +625,17 @@ could are refused, each with the fix that writes `move`:
 | Holding it across an `await`                                                                             | E0455      |
 
 ```cryo
-const name: String = String::from("cryo");
-const size = () -> i64 { return name.length() as i64; };
-consume(name);   // error[E0457]: cannot move `name` while a closure borrows it
-size();
+import std::collections::string::{ String };
+
+function consume(text: String) -> void { }
+
+function main() -> i32 {
+    const name: String = String::from("cryo");
+    const size = () -> i64 { return name.length() as i64; };
+    consume(name);   // error[E0457]: cannot move `name` while a closure borrows it
+    size();
+    return 0;
+}
 ```
 
 A closure's body may not move a captured value out (**E0453**), nor a field
@@ -584,11 +663,15 @@ parameter as bare function pointers, with no overhead change:
 
 ```cryo
 function apply(f: (i32) -> i32, x: i32) -> i32 { return f(x); }
+function tentimes(x: i32) -> i32 { return x * 10; }
 
-const bias: i32 = 10;
-apply((x: i32) -> i32 { return x + bias; }, 32);  // 42 - capturing closure
-apply((x: i32) -> i32 { return x * 2; }, 21);     // 42 - non-capturing lambda
-apply(tentimes, 4);                               // 40 - named function pointer
+function main() -> i32 {
+    const bias: i32 = 10;
+    const a: i32 = apply((x: i32) -> i32 { return x + bias; }, 32);  // 42 - capturing closure
+    const b: i32 = apply((x: i32) -> i32 { return x * 2; }, 21);     // 42 - non-capturing lambda
+    const c: i32 = apply(tentimes, 4);                               // 40 - named function pointer
+    return a + b + c - 124;
+}
 ```
 
 **Naming a function as a value.** A named function used without a call is a
@@ -646,10 +729,14 @@ copy, which calls through the pointer.
 
 ```cryo
 function apply<F>(f: F, x: i32) -> i32 where F: (i32) -> i32 { return f(x); }
+function tentimes(x: i32) -> i32 { return x * 10; }
 
-const bias: i32 = 10;
-apply((x: i32) -> i32 { return x + bias; }, 1);   // 11 - capturing closure
-apply(tentimes, 4);                               // 40 - named function
+function main() -> i32 {
+    const bias: i32 = 10;
+    const a: i32 = apply((x: i32) -> i32 { return x + bias; }, 1);   // 11 - capturing closure
+    const b: i32 = apply(tentimes, 4);                               // 40 - named function
+    return a + b - 51;
+}
 ```
 
 The bound works in every callee shape - a free function in any module, a
@@ -661,22 +748,34 @@ argument is never written:
 ```cryo
 type struct Cell<T> {
     value: T;
-    map<U, F>(&this, f: F) -> U where F: (T) -> U { return f(this.value); }
+    map<U, F>(&this, f: F) -> U where F: (T) -> U, T: Copy { return f(this.value); }
 }
 
-const c: Cell<i32> = Cell::<i32> { value: 5 };
-const wide: i64 = c.map((x: i32) -> i64 { return (x + bias) as i64; });   // U = i64
+function main() -> i32 {
+    const bias: i32 = 10;
+    const c: Cell<i32> = Cell::<i32> { value: 5 };
+    const wide: i64 = c.map((x: i32) -> i64 { return (x + bias) as i64; });   // U = i64
+    return (wide - 15) as i32;
+}
 ```
 
 A type that keeps a callable holds it through a callable-bounded parameter, and
 a field of that type is called as a function-typed field is:
 
 ```cryo
+import std::core::iter::{ Iterator };
+
 type struct Mapped<I, F, O> where I: Iterator, F: (I::Item) -> O {
     inner: I;
     f: F;
+
+    next_mapped(mut &this) -> Option<O> {
+        match (this.inner.next()) {
+            Option::Some(value) => { return Option::Some(this.f(value)); }
+            Option::None        => { return Option::None; }
+        }
+    }
 }
-// ... in its `next`:  Option::Some(this.f(value))
 ```
 
 Outside the type's generic body the field holds the closure itself, and is
@@ -735,9 +834,12 @@ meets them (**E0458**). A variable with no annotation takes the closure's own
 type and holds it, which the variable's fix applies:
 
 ```cryo
-const bias: i32 = 40;
-const f = (x: i32) -> i32 { return x + bias; };              // ok: the closure's own type
-const g: (i32) -> i32 = (x: i32) -> i32 { return x + bias; }; // error[E0458]: a capturing closure cannot be held by a variable of function type `(i32) -> i32`
+function main() -> i32 {
+    const bias: i32 = 40;
+    const f = (x: i32) -> i32 { return x + bias; };              // ok: the closure's own type
+    const g: (i32) -> i32 = (x: i32) -> i32 { return x + bias; }; // error[E0458]: a capturing closure cannot be held by a variable of function type `(i32) -> i32`
+    return f(2) - 42;
+}
 ```
 
 The distinction is *capture*, not syntax. A lambda that captures nothing is an
@@ -750,6 +852,8 @@ its parameters, its return type and its body may all mention them. Each copy
 of the body has its own closure type, with the copy's arguments:
 
 ```cryo
+type trait Valued { value(&this) -> i64; }
+
 function apply<F>(f: F, x: i64) -> i64 where F: (i64) -> i64 { return f(x); }
 
 function plus_value<T>(t: T) -> i64 where T: Valued {
@@ -780,14 +884,17 @@ from the callback's signature, and `F` is the callback's own type, so the type
 arguments may be omitted:
 
 ```cryo
-const some: Option<int> = Option::Some(5);
-const out:  Option<int> = some.map((n: int) -> int { return n * 10; });  // U = int, inferred
-
 function tentimes(n: int) -> int { return n * 10; }
-const out2: Option<int> = some.map(tentimes);                            // U = int, inferred
 
-const factor: int = 3;
-const out3: Option<int> = some.map((n: int) -> int { return n * factor; }); // a capturing closure
+function main() -> i32 {
+    const some: Option<int> = Option::Some(5);
+    const out:  Option<int> = some.map((n: int) -> int { return n * 10; });  // U = int, inferred
+    const out2: Option<int> = some.map(tentimes);                            // U = int, inferred
+
+    const factor: int = 3;
+    const out3: Option<int> = some.map((n: int) -> int { return n * factor; }); // a capturing closure
+    return 0;
+}
 ```
 
 The explicit form writes every type argument, `_` for the callback's type
@@ -834,9 +941,12 @@ type may be written after the pattern or left to the initializer, as a local's
 may:
 
 ```cryo
-const (code, name) = (42, "answer");          // code: i32, name: string
-mut (count, (low, _)): (i64, (i32, i32)) = (3, (1, 9));
-const (only,) = (7,);                          // one element: trailing comma
+function main() -> i32 {
+    const (code, name) = (42, "answer");          // code: i32, name: string
+    mut (count, (low, _)): (i64, (i32, i32)) = (3, (1, 9));
+    const (only,) = (7,);                          // one element: trailing comma
+    return code - 42 + low - 1 + only - 7;
+}
 ```
 
 The value is moved apart: each name owns its element as a local of its own, an
@@ -926,9 +1036,13 @@ Two numeric operands of different types compute in the one that holds every valu
 To convert in any other way, use the `as` keyword. The compiler does not insert range checks for narrowing casts; this is a deliberate choice that keeps the conversion's cost visible.
 
 ```cryo
-const a: i64 = 42;
-const b: i32 = a as i32;          // narrowing: programmer's responsibility
-const p: u8* = some_string as u8*; // pointer reinterpretation
+function main() -> i32 {
+    const a: i64 = 42;
+    const b: i32 = a as i32;          // narrowing: programmer's responsibility
+    const text: string = "cryo";
+    const p: u8* = text as u8*;       // pointer reinterpretation
+    return b - 42;
+}
 ```
 
 A cast to a struct, tuple or array **value** is a cast from a value of that same type, and nothing else: `p as Point` with `p` a pointer, or one aggregate cast to another, is refused (`E0208`); `*p` reads the value a pointer points at.
@@ -970,14 +1084,34 @@ compiler infers the real type and uses it everywhere; you simply do not have
 to write it.
 
 ```cryo
-// The concrete iterator (`SliceIterator<T>`) never appears in the signature.
-iter(&this) -> implement Iterator<T> where T: Copy {
-    return SliceIterator::<T> { ptr: this.ptr, remaining: this.length() };
+import std::core::iter::{ Iterator };
+
+type struct Countdown { left: i32; }
+
+implement trait Iterator<i32> for struct Countdown {
+    next(mut &this) -> Option<i32> {
+        if (this.left == 0) { return Option::None; }
+        this.left = this.left - 1;
+        return Option::Some(this.left);
+    }
 }
 
-// A caller binds the result without naming the concrete type either.
-mut it: implement Iterator<i32> = arr.iter();
-const n: i64 = it.count();          // trait methods are available
+type struct Timer {
+    start: i32;
+
+    // The concrete iterator (`Countdown`) never appears in the signature.
+    ticks(&this) -> implement Iterator<i32> {
+        return Countdown { left: this.start };
+    }
+}
+
+function main() -> i32 {
+    const timer: Timer = Timer { start: 3 };
+    // A caller binds the result without naming the concrete type either.
+    mut it: implement Iterator<i32> = timer.ticks();
+    const n: i64 = it.count();          // trait methods are available
+    return (n - 3) as i32;
+}
 ```
 
 Because Cryo monomorphises, this is a purely static, zero-cost construct: an
@@ -1013,7 +1147,13 @@ declaration* it introduces an implement block - the two never overlap.)
   the named trait; a mismatch is `E0200`:
 
   ```cryo
-  mut it: implement Iterator<i32> = some_non_iterator;  // E0200
+  import std::core::iter::{ Iterator };
+
+  function main() -> i32 {
+      const some_non_iterator: i32 = 4;
+      mut it: implement Iterator<i32> = some_non_iterator;  // error[E0200]
+      return 0;
+  }
   ```
 
   When the initialiser is a **concrete static constructor**
@@ -1038,7 +1178,13 @@ To accept *any* iterator as a **parameter**, use a generic with a trait bound
 instead - that is the tool for the input side:
 
 ```cryo
-function sum<I>(mut it: I) -> i32 where I: Iterator<i32> { ... }
+import std::core::iter::{ Iterator };
+
+function sum<I>(mut it: I) -> i32 where I: Iterator<i32> {
+    mut total: i32 = 0;
+    for (x in it) { total = total + x; }
+    return total;
+}
 ```
 
 **Multiple bounds** combine with `+`: `implement Iterator<i32> + Clone`.
@@ -1066,50 +1212,84 @@ or differ only in representation (`String` vs `String<GlobalAllocator>`).
 Every variable declaration in Cryo has three parts: a mutability qualifier (`const` or `mut`), a name with an **optional** type annotation, and an optional initialiser. When the annotation is omitted, the binding's type is inferred from its initialiser.
 
 ```cryo
-const name: string = "Cryo";   // immutable binding
-mut counter: int   = 0;        // mutable binding
-counter = counter + 1;         // reassignment requires `mut`
+function main() -> i32 {
+    const name: string = "Cryo";   // immutable binding
+    mut counter: int   = 0;        // mutable binding
+    counter = counter + 1;         // reassignment requires `mut`
 
-const greeting = "hello";      // inferred: string
-mut total      = 3 + 4;        // inferred: i32
-mut it         = arr.iter();   // inferred: the concrete iterator type
+    const greeting = "hello";      // inferred: string
+    mut total      = 3 + 4;        // inferred: i32
+    const arr: [i32] = [1, 2, 3];
+    mut it         = arr.iter();   // inferred: the concrete iterator type
+    return counter - 1;
+}
 ```
 
 **Immutable by default.** A `const` binding cannot be reassigned after initialisation. Mutability is opt-in via `mut`, which makes mutation visible at the declaration site.
 
 ```cryo
-mut y: int;                     // declared without an initialiser; assigned later
+function main() -> i32 {
+    mut y: int;                     // declared without an initialiser; assigned later
+    y = 3;
+    return y - 3;
+}
 ```
 
 **A value before every use.** A local declared without an initialiser holds nothing until it is given a value: by an assignment to the whole local, or by an assignment to each of its fields - each slot, for a fixed-size array - outside any branch or loop. Storing to a member is not a use. Until every path to a use has given it one, the use is refused (`E0219`) - reading it, calling a method on it, and borrowing it with `&` alike, since a reference always names a value and a store through one releases what it displaces. The one exception is `&x` taken where a raw pointer (`T*`) is wanted: a pointer may address storage that holds nothing yet, which is how a function is handed a place to fill, and the local is taken to hold a value from there on. The rule holds for a local of every type - a number, a `Copy` struct, a reference and a pointer as much as an owning value - since reading storage that was never written reads whatever the stack held, and a reference or pointer read that way points anywhere. A buffer that is filled slot by slot at run-time positions is not followed slot by slot: give it a value where it is declared (`mut digits: [u8; 20] = [0; 20];`).
 
 ```cryo
-mut count: i64;
-if (ready) { count = 1; }
-print(count);                   // E0219: not given a value when `ready` is false
+type struct Buffer {
+    size: i64;
 
-mut owned: Buffer;
-if (ready) { owned = Buffer::new(); }
-use(&owned);                    // E0219: not given a value when `ready` is false
+    static new() -> Buffer { return Buffer { size: 0 }; }
+}
 
-mut filled: Buffer;
-fill_into(&filled);             // fill_into(place: mut Buffer*): allowed
-use(&filled);
+function show(count: i64) -> void { }
+function inspect(buffer: &Buffer) -> void { }
+function fill_into(place: mut Buffer*) -> void { unsafe { *place = Buffer::new(); } }
+
+function run(ready: boolean) -> void {
+    mut count: i64;
+    if (ready) { count = 1; }
+    show(count);                    // error[E0219]: not given a value when `ready` is false
+
+    mut owned: Buffer;
+    if (ready) { owned = Buffer::new(); }
+    inspect(&owned);                // error[E0219]: not given a value when `ready` is false
+
+    mut filled: Buffer;
+    fill_into(&filled);             // fill_into(place: mut Buffer*): allowed
+    inspect(&filled);
+}
 ```
 
 **One name per scope; `_` is no name.** Declaring a local whose name the same block already declares is a redeclaration (`E0205`); a nested block may shadow it. A local named `_` declares no name: it holds its value to the end of its block and is released there like any other local, but no expression can read it (`E0201`), so a block may declare any number of them.
 
 ```cryo
-const _ = open_log();           // kept until the block ends
-const _ = open_lock();          // a second `_` in the same block
+import std::collections::string::{ String };
+
+function open_log() -> String { return String::from("log"); }
+function open_lock() -> String { return String::from("lock"); }
+
+function main() -> i32 {
+    const _ = open_log();           // kept until the block ends
+    const _ = open_lock();          // a second `_` in the same block
+    return 0;
+}
 ```
 
 **Globals.** Module-level `const` declares an immutable global; module-level `mut` declares mutable global state. Use the latter sparingly. An initializer that is a constant expression is folded into the program: a number, a `null` or string literal, an array literal of those, and a struct literal writing every field with one of those; array and struct literals nest in each other. Any other - a call, another global's value - is computed once, before `main` runs, a module's globals after those of the modules it imports, in the order they are declared. The standard library's are computed before any of the program's, its modules in one order whichever of them a program reaches: the order of the standard library's own build. A folded integer constant's value is its initializer's wrapped to the declared type, the value the program reads at run time: with `const B: u8 = 100;`, `const A: u8 = B + 200;` is 44 wherever it is used - an array size, a `static_assert`, another constant's initializer - never 300. Read as a value, an integer of any width, boolean, `char` or float constant whose initializer folds is compiled as that value itself rather than as a read of its global; the global remains, and `&NAME` is its address. A `![thread_local]` global gets its folded initializer in every thread's copy, so its initializer must fold: one that would be computed would reach the main thread's copy only, and is refused (`E0646`).
 
 ```cryo
+function twice(value: i32) -> i32 { return value * 2; }
+
 const VERSION:    string = "1.0.0";
 mut   g_counter:  u64    = 0;
-const LIMIT:      i32    = Json::twice(3);   // 6, computed before `main`
+const LIMIT:      i32    = twice(3);   // 6, computed before `main`
+
+function main() -> i32 {
+    return LIMIT - 6;
+}
 ```
 
 > **Local type inference.** The type annotation may be omitted when an initialiser is present; the binding adopts the initialiser's *concrete* type (`const x = 10;` infers `i32`, `mut p = Point { ... };` infers `Point`). Because the inferred type is the concrete one the initialiser produces - not an erased `implement Trait` - methods on it stay callable, so `mut it = arr.iter(); it.take(3)...` works without naming the iterator type. Inference is purely local: it reads only the initialiser of the same statement, never later uses. A binding with no initialiser therefore still needs an annotation (`mut y: int;`), and an initialiser that yields no value (`void`) cannot be inferred (both are `E0104`). An inferred binding has no declared type, so no implicit conversion applies to its initialiser ([section 16.1.1](#1611-implicit-converters)), and there is no flow- or program-level inference.
@@ -1150,7 +1330,7 @@ function identity<T>(x: T) -> T {
     return x;
 }
 
-function swap<T>(a: T*, b: T*) -> void {
+function swap<T>(a: mut T*, b: mut T*) -> void where T: Copy {
     const temp: T = *a;
     *a = *b;
     *b = temp;
@@ -1160,8 +1340,13 @@ function swap<T>(a: T*, b: T*) -> void {
 At the call site, supply the concrete type after `::` - the *turbofish*:
 
 ```cryo
-const n: int    = identity::<int>(42);
-const s: string = identity::<string>("hello");
+function identity<T>(x: T) -> T { return x; }
+
+function main() -> i32 {
+    const n: int    = identity::<int>(42);
+    const s: string = identity::<string>("hello");
+    return n - 42;
+}
 ```
 
 The `::` is required: in an expression `<` after a name compares, so `identity<int>(42)` parses as `(identity < int) > (42)`. Where the name between the angle brackets is a type and no value, a name, path or member followed by `<Type>(arguments)` is read as the call it was meant to be and refused at its `<` (`E0111`, "type arguments in an expression are written with `::<`"), with nothing reported against the comparisons; the fix inserting the `::` is offered when that call is otherwise accepted. Values on both sides, `a < b > (c)`, stay comparisons. A written list holds at least one type: an empty `::<>`, or `<>` after a type's name, is refused (`E0104`), with the fix that deletes it.
@@ -1171,10 +1356,15 @@ A call with type arguments written takes the arguments its instance's parameters
 A call writes **all** of its type arguments or **none** of them. A type argument it leaves to inference is written `_`, which is inferred exactly as an unwritten list's arguments are, with the written ones beside it already bound:
 
 ```cryo
-function convert<T, F>(value: F) -> T { ... }
+import std::core::convert::{ From };
 
-const a: i64 = convert::<i64, _>(7);   // T written, F inferred from the argument
-const b: i64 = convert::<_, _>(7);     // the same as writing none
+function convert<T, F>(value: F) -> T where T: From<F> { return T::from(value); }
+
+function main() -> i32 {
+    const a: i64 = convert::<i64, _>(7);   // T written, F inferred from the argument
+    const b: i64 = convert::<_, _>(7);     // the same as writing none
+    return (a - b) as i32;
+}
 ```
 
 `_` stands for a whole type argument wherever a call or a path writes type arguments - a free function, a method (`some.map::<int, _>(f)`), a static method, an owner's arguments on a path (`Cell::<_>::wrap(11)`), a struct literal (`Two::<u8, _> { ... }`), a variant (`Result::Ok::<_, i64>(16)`) and a generic function or method taken as a value (`second::<i64, _>`, bound by the expected function type). A list writing fewer arguments than the callee has type parameters without a default is refused for the count (`E0307`, "`pick` has 2 type parameters, and 1 type argument is written"), with the fix that writes `, _` for each one missing. A list writing more arguments than there are type parameters is refused for the count too, and so is any list written on a function or method that has none (`plain::<i64>()`, `ns::plain::<i64>()`, `s.area::<i32>()`: "`plain` has 0 type parameters, and 1 type argument is written"). A written argument binds its parameter, so an argument of another type conflicts with it (`E0214`). A `_` that nothing infers - in a call with no arguments whose parameter its result's expected type does not name either - is refused at the `_` (`E0307`, "cannot infer the type argument `T` for `make_default`"), and so is the same call written with no type arguments at all. `_` names no type of its own: written in a declared type, a parameter's type, an impl head, a bound, or inside a type argument (`Array<_>`), it is refused where it is written (`E0307`, "the type placeholder `_` is not allowed here").
@@ -1240,14 +1430,20 @@ fmt::format("[%.*s]", view.length() as i32, view.as_pointer());   // accepted
 
 ### 4.4 Extern Functions
 
-`extern` declares a function whose body is provided by the linker, typically a C library symbol.
+`extern` declares a function whose body is provided by the linker, typically a C library symbol. One function is declared on its own, with or without the `"C"` linkage written; several are declared together in an `extern "C"` block.
 
 ```cryo
-extern function exit(code: int) -> void;
+extern function abs(value: int) -> int;
+extern "C" function toupper(c: int) -> int;
 
 extern "C" {
     function puts(s: string) -> int;
     function atoi(s: string) -> int;
+}
+
+function main() -> int {
+    if (abs(-3) != 3 || toupper(97) != 65 || atoi("12") != 12) { return 1; }
+    return 0;
 }
 ```
 
@@ -1258,6 +1454,8 @@ See [section 17](#17-foreign-function-interface) for full FFI semantics, includi
 `intrinsic function` declares a function that the compiler lowers directly to LLVM IR rather than emitting a real call. The standard library uses intrinsics for primitives such as pointer reads and writes, bit operations, atomics, float operations, and the panic mechanism. An intrinsic is claimed by the name it is declared under, from a table the compiler fixes; a name the table does not hold is refused where it is declared (`E0367`), since a function defined in C is declared in an `extern "C"` block.
 
 ```cryo
+import std::core::intrinsics::{ Location };
+
 intrinsic function ptr_diff(a: void*, b: void*) -> i64;
 intrinsic function popcount64(value: u64) -> u32;
 intrinsic function sqrt64(value: f64) -> f64;
@@ -1370,8 +1568,9 @@ Integer division truncates toward zero. The prefix forms `++x`, `--x` evaluate t
 - **Wrapping** (`overflow_checks = false`, the `release` profile's default and every other profile's): the result is the true result reduced modulo 2<sup>N</sup> for an N-bit type, two's complement. This is a defined result, never undefined behavior.
 
 ```cryo
-mut x: i32 = i32::MAX;
-x = x + 1;   // debug: panics "attempt to add with overflow"; release: -2147483648
+function next_after(x: i32) -> i32 {
+    return x + 1;   // with x == i32::MAX - debug: a panic, "attempt to add with overflow"; release: -2147483648
+}
 ```
 
 The optimization level has no part in it: a profile names its own setting in its table, and the command line's `--overflow-checks=on` or `--overflow-checks=off` overrides the profile for one build.
@@ -1389,7 +1588,7 @@ Code that means to wrap says so, and wraps in every profile: each integer type h
 
 ```cryo
 const SMALL: u8 = 200;
-const SUM: u8 = SMALL + 100;      // E0465: its value is 300, which `u8` does not hold
+const SUM: u8 = SMALL + 100;      // error[E0465]: its value is 300, which `u8` does not hold
 const WIDE: u16 = (SMALL as u16) + 100;
 const WRAPPED: u8 = SMALL.wrapping_add(100);
 ```
@@ -1522,13 +1721,26 @@ Only `mut` bindings can be assigned to.
 **Pipeline (`|>`, `<|`).** The pipeline operators thread a value into a call. `x |> f` is `f(x)`; with an argument list the piped value is **prepended** - `x |> f(a, b)` is `f(x, a, b)`. The backward form **appends** instead - `f(a, b) <| x` is `f(a, b, x)`. Pipes are left-associative, so `x |> f |> g` is `g(f(x))`. They are a compile-time rewrite to an ordinary call, with no runtime cost.
 
 ```cryo
-const out: int = data |> parse |> validate(strict);   // validate(parse(data), strict)
+function parse(text: string) -> int { return 1; }
+function validate(value: int, strict: boolean) -> int { return value; }
+
+function checked(data: string, strict: boolean) -> int {
+    const out: int = data |> parse |> validate(strict);   // validate(parse(data), strict)
+    return out;
+}
 ```
 
 **Null-coalescing (`??`).** `opt ?? fallback` unwraps an `Option<T>` to its `T`, substituting `fallback` when it is `None`. The left operand is evaluated once and `fallback` only when needed. `??` is right-associative and binds looser than the pipes, so a chain reads as `a ?? (b ?? c)`: every operand but the last is an `Option<T>`, and the final `c` is the bare `T`.
 
 ```cryo
-const port: u16 = config_port() ?? env_port() ?? 8080;
+function config_port() -> Option<u16> { return Option::None; }
+function env_port() -> Option<u16> { return Option::Some(3000); }
+
+function main() -> i32 {
+    const port: u16 = config_port() ?? env_port() ?? 8080;
+    if (port != 3000) { return 1; }
+    return 0;
+}
 ```
 
 **Error propagation (`?`).** A postfix `?` on a `Result<T, E>` evaluates to `T` when the value is `Ok`, and otherwise returns the error from the enclosing function; on an `Option<T>` it yields `T` for `Some` and returns `None`. It applies to any value whose type implements `std::core::ops::Try` (`E0234` otherwise), in a function whose return type implements `FromResidual` of the operand's `Residual` (`E0235` otherwise): a `Result` or an `Option` returns into a matching `Result` / `Option`, and a program's own `Try` type into whatever return type it implements `FromResidual` for. That implementation's where-clause is read at the residual, and a `?` it does not hold for is refused (`E0306`). When the function returns `Result<U, F>` and `F` is not `E`, the error is converted through `From`: the function returns `Err(F::from(e))`, and `?` is refused (`E0214`) when no `From<E>` for `F` exists - in a generic function, when no `where F: From<E>` bound gives it.
@@ -1540,12 +1752,18 @@ A `?` written against its operand, with no space or comment between them, is thi
 When the function returns `Result<U, F>` and `F` cannot hold an `E` as it is, the error is converted on the way out: `?` returns `Err(F::from(e))`, through `F`'s implementation of `std::core::convert::From<E>`. An `E` that `F` already holds is returned unchanged. With no `From<E>` for `F`, the `?` is refused (`E0214`); convert the error with `map_err` first, or implement the conversion.
 
 ```cryo
-implement trait From<AllocationError> for struct IoError {
-    static from(err: AllocationError) -> IoError { return IoError::new(IoErrorKind::OutOfMemory, 0); }
+import std::alloc::allocator::{ AllocationError };
+import std::collections::array::{ Array };
+import std::core::convert::{ From };
+
+type struct StoreError { code: i32; }
+
+implement trait From<AllocationError> for struct StoreError {
+    static from(err: AllocationError) -> StoreError { return StoreError { code: 1 }; }
 }
 
-function fill(out: mut &Array<u8>, bytes: Slice<u8>) -> Result<(), IoError> {
-    out.try_append(bytes)?;          // an AllocationError leaves as an IoError
+function fill(out: mut &Array<u8>, bytes: &Slice<u8>) -> Result<(), StoreError> {
+    out.try_append(bytes)?;          // an AllocationError leaves as a StoreError
     return Result::Ok(());
 }
 ```
@@ -1553,6 +1771,8 @@ function fill(out: mut &Array<u8>, bytes: Slice<u8>) -> Result<(), IoError> {
 In a generic function, a conversion that involves a type parameter is the one a bound gives the function's error type: a parameter `F` with `where F: From<E>`, or the error type as written, `where IoError: From<E>` ([section 10.3](#103-trait-bounds-with-where)), and each instantiation calls the `from` of the implementation its own types select. A body is typed by its bounds, so without such a bound - none, or one naming another argument - the `?` is refused where it is written (`E0214`), whether or not anything instantiates the function.
 
 ```cryo
+import std::core::convert::{ From };
+
 function lift<E, F>(r: Result<i32, E>) -> Result<i32, F> where F: From<E> {
     const n: i32 = r?;               // Err(F::from(e)) in every instance
     return Result::Ok(n + 1);
@@ -1560,8 +1780,17 @@ function lift<E, F>(r: Result<i32, E>) -> Result<i32, F> where F: From<E> {
 ```
 
 ```cryo
+import std::collections::string::{ String };
+import std::fs::file::{ File };
+import std::fs::path::{ Path };
+import std::io::error::{ IoError };
+
+type struct Config { size: i64; }
+
+function parse_config(text: String) -> Config { return Config { size: text.length() }; }
+
 function load(path: string) -> Result<Config, IoError> {
-    const text: String = File::read_text(path)?;     // returns Err(e) on failure
+    const text: String = File::read_text(Path::new(path))?;     // returns Err(e) on failure
     return Result::Ok(parse_config(text));
 }
 ```
@@ -1569,11 +1798,16 @@ function load(path: string) -> Result<Config, IoError> {
 **Type-of (`typeof`).** `typeof(expr)` resolves to the static type of `expr` and is used **in type position** - anywhere a type annotation is expected: variable bindings, pointer/array/optional wrappers, generic arguments, and `as` cast targets. It is a compile-time construct that names a type, not a value, so it cannot appear where a value is expected. `expr` is only type-checked, never evaluated.
 
 ```cryo
-const x: i32 = read_count();
-const y: typeof(x) = 0;        // y : i32
-const p: typeof(x)* = &x;      // p : i32*
-const n: i64 = 5;
-const back = n as typeof(x);   // back : i32
+function read_count() -> i32 { return 3; }
+
+function main() -> i32 {
+    const x: i32 = read_count();
+    const y: typeof(x) = 0;        // y : i32
+    const p: typeof(x)* = &x;      // p : i32*
+    const n: i64 = 5;
+    const back = n as typeof(x);   // back : i32
+    return back - 5;
+}
 ```
 
 ### 5.7 Operator Precedence
@@ -1648,25 +1882,33 @@ Conditions are parenthesised and bodies are always braced; there is no single-st
 ```cryo
 import std::fmt::{ println };
 
-if (x > 0) {
-    println("positive");
-} else if (x < 0) {
-    println("negative");
-} else {
-    println("zero");
+function describe(x: i32) -> void {
+    if (x > 0) {
+        println("positive");
+    } else if (x < 0) {
+        println("negative");
+    } else {
+        println("zero");
+    }
 }
 ```
 
 `if` may also be used as an **expression** that evaluates to the value of the chosen branch. When used this way, both arms are required and must produce the same type. Arms of which one converts to the other implicitly and not back (`u32` and `u64`) produce the wider: the expression has that type, whichever arm it is in, and the narrower arm's value is widened. Arms of which neither converts to the other implicitly - `i32` and `u32`, which convert each way only by a cast, as well as unrelated types - are refused (E0238), since either arm's type would reinterpret the other's value; the help is the cast, which the program writes on the arm it means to convert. An arm that is `null` beside a reference arm is refused the same way, since `null` converts to a pointer and not to a reference. An arm that is a numeric constant - `1`, `-1`, `1 << 40` - beside an arm that is not one takes that arm's type, by the rule a constant operand takes the other operand's type in `a + 1`: whichever arm comes first, and whatever is expected where the expression stands. So `(if (c) { 1 } else { wide }) as u64` with `wide: u64` is a `u64` and never narrows `wide`, and `const x: u32 = if (c) { 1 } else { wide };` is a `u64` too and is refused (E0200), as `wide` alone would be. As beside an operand, a bare literal the other arm's type does not hold is refused there (`if (c) { 300 } else { byte }` with `byte: u8` is E0010), and a constant written with an operator that the type does not hold keeps its own type, so `if (c) { -1 } else { wide }` is refused (E0238). Two arms that are both constants take the type expected where the expression stands. An arm that is `null` converts to any pointer, so the expression has the other arm's type, whichever arm the `null` is in: `if (c) { null } else { b }` is a `B*` for `b: B*`, and is refused where an unrelated pointer type is declared. Likewise, an arm that constructs a variant of a generic enum without naming its instance, `Option::None` or a `Result::Ok(x)` whose payload binds only some of the enum's parameters, takes the instance of that enum another arm has, so `if (c) { Option::None } else { Option::Some(4) }` is an `Option<i32>` where no type is expected of it. An arm of another type names no instance for it, and a variant no arm, payload or expected type names one for is refused (E0307). The conditional form `c ? x : y` follows the same rules, and so do the arms of a `match` expression.
 
 ```cryo
-const is_even: boolean = if (n % 2 == 0) { true } else { false };
+function is_even(n: i32) -> boolean {
+    const even: boolean = if (n % 2 == 0) { true } else { false };
+    return even;
+}
 ```
 
 The expression form has exactly two arms and no `else if` chain: `if (a) { 1 } else if (b) { 2 } else { 3 }` is a parse error in expression position. Nest the second `if` inside the `else` arm's braces, or use a `match`:
 
 ```cryo
-const sign: i32 = if (n > 0) { 1 } else { if (n < 0) { -1 } else { 0 } };
+function sign_of(n: i32) -> i32 {
+    const sign: i32 = if (n > 0) { 1 } else { if (n < 0) { -1 } else { 0 } };
+    return sign;
+}
 ```
 
 `else if` is fine in the statement form above.
@@ -1676,10 +1918,13 @@ const sign: i32 = if (n > 0) { 1 } else { if (n < 0) { -1 } else { 0 } };
 ```cryo
 import std::fmt::{ printf };
 
-mut i: int = 0;
-while (i < 10) {
-    printf("%d\n", i);
-    i = i + 1;
+function main() -> i32 {
+    mut i: int = 0;
+    while (i < 10) {
+        printf("%d\n", i);
+        i = i + 1;
+    }
+    return 0;
 }
 ```
 
@@ -1690,8 +1935,11 @@ A C-style `for` with three components: declare-initialiser, condition, post-upda
 ```cryo
 import std::fmt::{ printf };
 
-for (mut i: int = 0; i < 10; i++) {
-    printf("%d\n", i);
+function main() -> i32 {
+    for (mut i: int = 0; i < 10; i++) {
+        printf("%d\n", i);
+    }
+    return 0;
 }
 ```
 
@@ -1717,21 +1965,28 @@ An iterable whose implementation's where-clause the type does not meet - a `Hash
 In a generic body, a loop over a parameter whose bounds make it `Iterable` and not an `Iterator` is not supported: the loop would drive the iterator its `iterate` returns, `C::Iteration`, and the body is refused once, where it is written, whether or not anything calls it and whatever bound is written on `C::Iteration` (`E0306`, "`C` cannot be looped over in a generic body: a loop over a parameter bounded by `Iterable` is not supported"). A parameter bounded by `Iterator` is looped over in a generic body, so the loop takes the iterator: `where I: Iterator`, called with `numbers.iterate()`.
 
 ```cryo
-mut sum: i32 = 0;
-for (i in 0..5) {            // range literal; 0,1,2,3,4
-    sum = sum + i;
-}
-// sum == 10
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::fmt;
 
-const xs: [i32; 3] = [7, 8, 9];
-for (x in xs) {              // fixed-size array
-    sum = sum + x;
-}
+function main() -> i32 {
+    mut sum: i32 = 0;
+    for (i in 0..5) {            // range literal; 0,1,2,3,4
+        sum = sum + i;
+    }
+    // sum == 10
 
-mut names: Array<String> = Array::new();
-names.push(String::from("ada"));
-for (name in names.iterate_references()) { fmt::println(f"{*name}"); }  // borrows
-for (name in names) { fmt::println(f"{name}"); }  // consumes: `names` is moved
+    const xs: [i32; 3] = [7, 8, 9];
+    for (x in xs) {              // fixed-size array
+        sum = sum + x;
+    }
+
+    mut names: Array<String> = Array::new();
+    names.push(String::from("ada"));
+    for (name in names.iterate_references()) { fmt::println(f"{*name}"); }  // borrows
+    for (name in names) { fmt::println(f"{name}"); }  // consumes: `names` is moved
+    return 0;
+}
 ```
 
 A loop variable the body never reads is warned about as an unused local is (`W0001`), with `_` in its place as the fix: `for (_ in 0..3) { ... }` runs the body three times and names nothing. A name that begins with `_` is not warned about.
@@ -1739,25 +1994,39 @@ A loop variable the body never reads is warned about as an unused local is (`W00
 The binding may be a tuple pattern instead of a name, taking each item apart as a tuple destructuring declaration does ([section 2.6](#tuple-patterns)): patterns nest, an element may be `_`, and the item must be a tuple of as many elements as the pattern writes (`E0361`, `E0362`). The loop's arm binds the item to a hidden local, and the body's block begins `mut <pattern> = item;`, so each name owns its element for one iteration: an element the body gives away is not released again, and every other element, a `_` one included, is released at the end of the iteration, after `continue` and `break` too. As with a name, every name the pattern binds is writable.
 
 ```cryo
-mut pairs: Array<(i32, String)> = Array::new();
-pairs.push((1, String::from("one")));
-for ((number, word) in pairs) {          // each item is moved apart
-    fmt::println(f"{number}: {word}");
-}
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::fmt;
 
-mut rows: Array<(i64, (f64, f64))> = Array::new();
-mut total: f64 = 0.0;
-for ((id, (x, _)) in rows) { total = total + x; }   // nested; the second coordinate is discarded
+function main() -> i32 {
+    mut pairs: Array<(i32, String)> = Array::new();
+    pairs.push((1, String::from("one")));
+    for ((number, word) in pairs) {          // each item is moved apart
+        fmt::println(f"{number}: {word}");
+    }
+
+    mut rows: Array<(i64, (f64, f64))> = Array::new();
+    mut total: f64 = 0.0;
+    for ((_id, (x, _)) in rows) { total = total + x; }   // nested; the second coordinate is discarded
+    return 0;
+}
 ```
 
 An iterator's `enumerate()` yields each element with its index, as the tuple `(index, element)`, the index an `i64` counting from 0, so a loop that wants the index takes it apart:
 
 ```cryo
-mut names: Array<String> = Array::new();
-names.push(String::from("ada"));
-names.push(String::from("grace"));
-for ((i, name) in names.iterate().enumerate()) {
-    fmt::println(f"{i}: {name}");          // 0: ada, then 1: grace
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::fmt;
+
+function main() -> i32 {
+    mut names: Array<String> = Array::new();
+    names.push(String::from("ada"));
+    names.push(String::from("grace"));
+    for ((i, name) in names.iterate().enumerate()) {
+        fmt::println(f"{i}: {name}");          // 0: ada, then 1: grace
+    }
+    return 0;
 }
 ```
 
@@ -1772,20 +2041,27 @@ Range literals are ordinary expressions and may appear anywhere, not only in a `
 ```cryo
 import std::fmt::{ printf };
 
-mut count: int = 0;
-loop {
-    if (count >= 5) { break; }
-    printf("%d\n", count);
-    count = count + 1;
+function main() -> i32 {
+    mut count: int = 0;
+    loop {
+        if (count >= 5) { break; }
+        printf("%d\n", count);
+        count = count + 1;
+    }
+    return 0;
 }
 ```
 
 ### 6.5 Do-While
 
 ```cryo
-do {
-    body();
-} while (condition);
+function main() -> i32 {
+    mut tries: i32 = 0;
+    do {
+        tries = tries + 1;
+    } while (tries < 3);
+    return tries - 3;
+}
 ```
 
 The body executes at least once, then the condition is checked.
@@ -1797,10 +2073,13 @@ The body executes at least once, then the condition is checked.
 ```cryo
 import std::fmt::{ printf };
 
-for (mut i: int = 0; i < 20; i++) {
-    if (i % 2 == 0) { continue; }
-    if (i > 10)     { break; }
-    printf("%d\n", i);
+function main() -> i32 {
+    for (mut i: int = 0; i < 20; i++) {
+        if (i % 2 == 0) { continue; }
+        if (i > 10)     { break; }
+        printf("%d\n", i);
+    }
+    return 0;
 }
 ```
 
@@ -1811,10 +2090,14 @@ for (mut i: int = 0; i < 20; i++) {
 ```cryo
 import std::fmt::{ println };
 
-match (color) {
-    Color::Red   => { println("red"); }
-    Color::Green => { println("green"); }
-    Color::Blue  => { println("blue"); }
+type enum Color { Red; Green; Blue; }
+
+function show(color: Color) -> void {
+    match (color) {
+        Color::Red   => { println("red"); }
+        Color::Green => { println("green"); }
+        Color::Blue  => { println("blue"); }
+    }
 }
 ```
 
@@ -1825,17 +2108,23 @@ There is no fallthrough between arms. See [section 7](#7-pattern-matching) for t
 Used as an expression, `match` evaluates to the value of the matching arm. All arms must produce the same type, and that type is the expression's: its arms are unified as an `if` expression's branches are. The type expected where the `match` stands - an initializer's, an argument's parameter, a return's - reaches each arm's value as it reaches an `if` expression's branches, so where every arm is a literal each takes it (`take_u64(match (e) { E::A => { 4000000000 } _ => { 1 } })` passes `u64`s), and a numeric constant arm beside arms that are not takes the type they agree on, as an `if` expression's arm does; it never types the `match` itself, which then converts where it stands as any value does. The subject is matched as the value it is: nothing is expected of it, so a `match` as another's subject is typed by its own arms.
 
 ```cryo
-const name: string = match (n) {
-    1 => { "one" }
-    2 => { "two" }
-    _ => { "other" }
-};
+function name_of(n: i32) -> string {
+    const name: string = match (n) {
+        1 => { "one" }
+        2 => { "two" }
+        _ => { "other" }
+    };
+    return name;
+}
 ```
 
 ### 6.9 Ternary
 
 ```cryo
-const abs: int = x >= 0 ? x : -x;
+function absolute(x: int) -> int {
+    const abs: int = x >= 0 ? x : -x;
+    return abs;
+}
 ```
 
 The ternary is right-associative: `a ? b : c ? d : e` parses as `a ? b : (c ? d : e)`.
@@ -1890,9 +2179,13 @@ An unsafe operation outside `unsafe` is reported as a warning (`W0019`) while ex
 A mandatory `![arch(<arch>, <dialect>)]` directive must appear immediately above the block. It names the target architecture (which *gates* the block - see below) and the assembly dialect (`intel` or `att`):
 
 ```cryo
-![arch(x86_64, intel)]
-asm {
-    mov ${=out}, ${in}
+function copy_value(value: u64) -> u64 {
+    mut out: u64 = 0;
+    ![arch(x86_64, intel)]
+    asm {
+        mov ${=out}, ${value}
+    }
+    return out;
 }
 ```
 
@@ -1912,12 +2205,16 @@ Referencing the same variable more than once collapses to a single operand, and 
 **Clobbers.** Registers, `flags`, or `memory` that the block overwrites but doesn't name as operands are declared with `![clobber(...)]`, so the compiler doesn't assume their values survive the block:
 
 ```cryo
-![arch(x86_64, intel)]
-![clobber(rcx, r11, flags, memory)]
-asm {
-    mov rax, ${v}
-    add rax, rax
-    mov ${=out}, rax
+function double(v: u64) -> u64 {
+    mut out: u64 = 0;
+    ![arch(x86_64, intel)]
+    ![clobber(rax, flags)]
+    asm {
+        mov rax, ${v}
+        add rax, rax
+        mov ${=out}, rax
+    }
+    return out;
 }
 ```
 
@@ -1942,14 +2239,16 @@ asm { svc #0 }
 A `write` system call on x86_64 Linux, pulling the buffer and length in as operands:
 
 ```cryo
-![arch(x86_64, att)]
-![clobber(rcx, r11, memory)]
-asm {
-    movq $1, %rax        // SYS_write
-    movq $1, %rdi        // fd = stdout
-    movq ${buf}, %rsi    // buffer pointer
-    movq ${len}, %rdx    // length
-    syscall
+function write_stdout(buf: u8*, len: u64) -> void {
+    ![arch(x86_64, att)]
+    ![clobber(rax, rdi, rsi, rdx, rcx, r11, memory)]
+    asm {
+        movq $1, %rax        // SYS_write
+        movq $1, %rdi        // fd = stdout
+        movq ${buf}, %rsi    // buffer pointer
+        movq ${len}, %rdx    // length
+        syscall
+    }
 }
 ```
 
@@ -1980,13 +2279,30 @@ A name in a pattern - on its own or in a payload position - is a constant patter
 A payload-less path whose leading segments name a type means what the same path means as a value. A constant the type declares (`u32::MAX`, `Limits::TOP`, an enum's own constant, one reached through an alias of the type) is a constant pattern; a variant of an enum stays that variant. A type cannot declare a constant and another member by one name, so the two never compete. Through a type that is not an enum, a leaf naming no constant is refused: a method is not a constant (`E0113`), and a leaf the type does not declare names nothing (`E0201`).
 
 ```cryo
+// src/errors.cryo
+namespace errors;
+
+const NOT_FOUND: u32 = 404;
+const DENIED: u32 = 403;
+```
+
+```cryo
+// src/main.cryo
+namespace Main;
+
 import errors::{ NOT_FOUND };
 
-match (code) {
-    NOT_FOUND           => { 1 }   // compares against errors::NOT_FOUND
-    errors::DENIED      => { 2 }   // a qualified constant
-    u32::MAX            => { 4 }   // a constant the type declares
-    other               => { 3 }   // not a constant: binds the subject
+function classify(code: u32) -> i32 {
+    return match (code) {
+        NOT_FOUND           => { 1 }   // compares against errors::NOT_FOUND
+        errors::DENIED      => { 2 }   // a qualified constant
+        u32::MAX            => { 4 }   // a constant the type declares
+        other               => { 3 }   // not a constant: binds the subject
+    };
+}
+
+function main() -> i32 {
+    return classify(404) - 1;
 }
 ```
 
@@ -2033,17 +2349,23 @@ In each arm, the variables are introduced for the payload of that variant. The c
 **A binding of a `Copy` value is a copy taken when the arm is entered.** In a `match` on a variable by value, a binding not written `mut` whose payload is `Copy` holds the payload as it was when the arm was chosen: assigning the variable inside the arm does not change the binding, and writing the binding (where the variable is writable) does not change the variable. A name binding the whole subject (`whole => ..`) is the same. A binding written `mut`, and a binding of a payload that is not `Copy`, names the payload where it lies in the variable: a write to it writes the variable, and assigning the variable is seen through it. A `match` through a borrow or a pointer (`match (&x)`, `match (&this)`, `match (p)` with `p: T*`) binds every name inside the value it reaches, so `&value` of a binding points into that value.
 
 ```cryo
-mut v: Outer = Outer::X(7, Inner::A(11, 13));
-match (v) {
-    Outer::X(a, b) => {
-        v = Outer::Y(1);
-        // `a` is still 7 and `b` still Inner::A(11, 13)
+type enum Inner { A(i32, i32); B; }
+type enum Outer { X(i32, Inner); Y(i32); }
+
+function main() -> i32 {
+    mut v: Outer = Outer::X(7, Inner::A(11, 13));
+    match (v) {
+        Outer::X(a, b) => {
+            v = Outer::Y(1);
+            // `a` is still 7 and `b` still Inner::A(11, 13)
+        }
+        Outer::Y(_) => { }
     }
-    Outer::Y(_) => { }
-}
-match (v) {
-    Outer::Y(mut n) => { n = 5; }   // writes v: it is now Outer::Y(5)
-    Outer::X(_, _) => { }
+    match (v) {
+        Outer::Y(mut n) => { n = 5; }   // writes v: it is now Outer::Y(5)
+        Outer::X(_, _) => { }
+    }
+    return 0;
 }
 ```
 
@@ -2052,9 +2374,19 @@ If you don't need a payload, use `_`: `Option::Some(_) => { ... }`. A name an ar
 **An arm that gives away a value its pattern bound takes the subject apart.** A payload that is not `Copy` lies in the subject, so when an arm moves one out - passes it to a function that takes it by value, returns it, stores it - the subject is moved there, and using it afterwards is refused (`E0452`). The arm then owns every element its pattern reaches: each one it does not give away, whether a name binds it or a `_` stands for it, nested patterns included, is released when the arm ends, on whichever path it ends by, in element order, as the subject's own release would release it. An arm that only reads what it bound leaves the subject whole, released where it goes out of scope. A value whose type implements `Drop` is never taken apart, as a field is never moved out of a struct whose type does: its `drop` runs over the whole value, so giving away a name a pattern bound inside such a value, at any depth the pattern reaches, is refused (`E0453`). Read the payload where it lies, clone it, or match on a borrow (`match (&value)`); a name that binds the whole value may still be given away.
 
 ```cryo
-match (make_pair()) {
-    Two::Both(first, _) => { consume(first); }   // the second element is released here
-    Two::Neither => { }
+import std::collections::string::{ String };
+
+type enum Two { Both(String, String); Neither; }
+
+function make_pair() -> Two { return Two::Both(String::from("a"), String::from("b")); }
+function consume(text: String) -> void { }
+
+function main() -> i32 {
+    match (make_pair()) {
+        Two::Both(first, _) => { consume(first); }   // the second element is released here
+        Two::Neither => { }
+    }
+    return 0;
 }
 ```
 
@@ -2063,9 +2395,13 @@ An arm with alternatives does not know, where it ends, which alternative matched
 The alternatives of an or-pattern bind **one** variable per name, whichever alternative matched, so every alternative must bind the same names, each at the same type and each written `mut` alike; otherwise the arm is refused (`E0407`). Each alternative binds a name from the place it names, so `Shape::Left(_, v) | Shape::Right(v, _)` reads the second payload of a `Left` and the first of a `Right`, and `(0, x) | (x, 1)` reads whichever element its matching alternative names:
 
 ```cryo
-match (s) {
-    Shape::Circle(r) | Shape::Rectangle(r, _) => { r }   // one `r`, an f64 either way
-    Shape::Rectangle(w, h) | Shape::Circle(w) => { w }   // E0407: `h` is not bound in the second alternative
+type enum Shape { Circle(f64); Rectangle(f64, f64); }
+
+function size(s: Shape) -> f64 {
+    return match (s) {
+        Shape::Circle(r) | Shape::Rectangle(r, _) => { r }   // one `r`, an f64 either way
+        Shape::Rectangle(w, h) | Shape::Circle(w) => { w }   // error[E0407]: `h` is not bound in the second alternative
+    };
 }
 ```
 
@@ -2078,10 +2414,12 @@ A pattern is never written `a..b`: the range *expression* `a..b` stops before `b
 ```cryo
 import std::fmt::{ println };
 
-match (ch) {
-    '0'..='9'                       => { println("digit"); }
-    'a'..='z' | 'A'..='Z' | '_'     => { println("ident-start"); }
-    _                               => { println("other"); }
+function classify(ch: char) -> void {
+    match (ch) {
+        '0'..='9'                       => { println("digit"); }
+        'a'..='z' | 'A'..='Z' | '_'     => { println("ident-start"); }
+        _                               => { println("other"); }
+    }
 }
 ```
 
@@ -2090,17 +2428,21 @@ match (ch) {
 An arm may carry a **guard**: a boolean condition written `if (cond)` between the pattern and the `=>`. The guard is evaluated only after the pattern matches; if it is false, matching falls through to the next arm. Any bindings introduced by the pattern are in scope inside the guard.
 
 ```cryo
-match (n) {
-    x if (x > 100) => { 3 }
-    x if (x > 10)  => { 2 }
-    x if (x > 0)   => { 1 }
-    _              => { 0 }
+function size_class(n: i32) -> i32 {
+    return match (n) {
+        x if (x > 100) => { 3 }
+        x if (x > 10)  => { 2 }
+        x if (x > 0)   => { 1 }
+        _              => { 0 }
+    };
 }
 
-match (o) {
-    Option::Some(v) if (v > 5) => { v * 10; }
-    Option::Some(v)            => { v; }
-    Option::None               => { -1; }
+function scaled(o: Option<i32>) -> i32 {
+    return match (o) {
+        Option::Some(v) if (v > 5) => { v * 10 }
+        Option::Some(v)            => { v }
+        Option::None               => { -1 }
+    };
 }
 ```
 
@@ -2108,36 +2450,58 @@ The parentheses around the condition are required. A guarded arm does **not** co
 
 ### 7.5 Exhaustiveness
 
-The compiler checks that every possible value of the matched type is covered. Forgetting a variant of an enum is an error. The wildcard `_` is the explicit way to opt in to a default arm.
+The compiler checks that a `match` on an enum covers every value the enum can hold, at every depth: an arm that takes a payload apart covers only the values its nested patterns match, in a generic enum (`Option`, `Result`, a program's own) as in any other. A value no unguarded arm matches is an error (`E0405`) that names each missing pattern, `_` standing for any value, and suggests an arm for each. The wildcard `_` is the explicit way to opt in to a default arm. A `match` on a value of another type - an integer, a string, a tuple - is not checked this way: when no arm matches, the program stops at run time.
+
+```cryo
+type enum Problem {
+    Empty;
+    TooLong(i64);
+}
+
+function length_of(parsed: Result<i64, Problem>) -> i64 {
+    return match (parsed) {   // error[E0405]: `Result::Err(Problem::TooLong(_))` is not covered
+        Result::Ok(length)          => { length }
+        Result::Err(Problem::Empty) => { 0 }
+    };
+}
+```
 
 ### 7.6 Tuple Patterns
 
-The tuple patterns of [section 2.6](#26-tuple-types) are also a `match` arm's pattern and an element of a variant's payload pattern. Each element is a name, `mut` and a name, `_`, a literal or range, a constant or a variant, or a nested tuple pattern. A name is a constant pattern or a binding by the rule a payload's name follows ([section 7.1](#71-pattern-forms)): one that names a constant where the pattern is written compares the element against it, and any other name, a local spelled like a constant included, binds. A path names a type's constant (`u32::MAX`), a qualified constant or a variant, as it does at the top of an arm. A literal, range, constant or variant element tests its element as that pattern tests a whole subject of the element's type: a literal's kind and a constant's type must be the element's own type (`E0200`), a constant must be of a type a pattern compares by value (`E0113`), a string element compares by content, and a string literal is never converted to another element type as it is to a whole subject. An arm matches when every element it tests matches, testing them in order; one that misses goes on to the next arm with the subject whole. A tuple pattern whose elements test nothing matches every tuple of its arity, so an unguarded arm of one covers the subject, or its variant's payload, as `_` would, and an arm after it is unreachable (`W0009`); one that tests an element covers only what it tests, as a literal pattern does: a `match` whose arms all test an element stops the program at run time when none matches, so the last arm is usually one that tests nothing. The subject or payload must be a tuple (`E0361`) of the pattern's arity (`E0362`); a pattern with fewer elements is offered the `, _` it lacks.
+The tuple patterns of [section 2.6](#26-tuple-types) are also a `match` arm's pattern and an element of a variant's payload pattern. Each element is a name, `mut` and a name, `_`, a literal or range, a constant or a variant, or a nested tuple pattern. A name is a constant pattern or a binding by the rule a payload's name follows ([section 7.1](#71-pattern-forms)): one that names a constant where the pattern is written compares the element against it, and any other name, a local spelled like a constant included, binds. A path names a type's constant (`u32::MAX`), a qualified constant or a variant, as it does at the top of an arm. A literal, range, constant or variant element tests its element as that pattern tests a whole subject of the element's type: a literal's kind and a constant's type must be the element's own type (`E0200`), a constant must be of a type a pattern compares by value (`E0113`), a string element compares by content, and a string literal is never converted to another element type as it is to a whole subject. An arm matches when every element it tests matches, testing them in order; one that misses goes on to the next arm with the subject whole. A tuple pattern whose elements test nothing matches every tuple of its arity, so an unguarded arm of one covers the subject, or its variant's payload, as `_` would, and an arm after it is unreachable (`W0009`); one that tests an element covers only what it tests, as a literal pattern does: a `match` on a tuple whose arms all test an element stops the program at run time when none matches, so the last arm is usually one that tests nothing, and in a payload of an enum the element left untested is refused ([section 7.5](#75-exhaustiveness)). The subject or payload must be a tuple (`E0361`) of the pattern's arity (`E0362`); a pattern with fewer elements is offered the `, _` it lacks.
 
 ```cryo
-match (lookup(key)) {
-    Option::Some((count, total)) if (total > 0) => { count * 100 / total }
-    Option::Some((_, _))                        => { 0 }
-    Option::None                                => { -1 }
+function percent(found: Option<(i32, i32)>) -> i32 {
+    return match (found) {
+        Option::Some((count, total)) if (total > 0) => { count * 100 / total }
+        Option::Some((_, _))                        => { 0 }
+        Option::None                                => { -1 }
+    };
 }
 
-match (make_pair()) {
-    (first, (second, _)) => { first + second }
+function sum_of(pair: (i32, (i32, i32))) -> i32 {
+    return match (pair) {
+        (first, (second, _)) => { first + second }
+    };
 }
 
-match (move_of(piece)) {
-    (0, 0)       => { "stays" }
-    (0, 1..8)    => { "along a file" }
-    (_, 0)       => { "along a rank" }
-    (_, _)       => { "elsewhere" }
+function direction(step: (i32, i32)) -> string {
+    return match (step) {
+        (0, 0)       => { "stays" }
+        (0, 1..=7)   => { "along a file" }
+        (_, 0)       => { "along a rank" }
+        (_, _)       => { "elsewhere" }
+    };
 }
 
 const EDGE: i32 = 7;
 
-match (square) {
-    (EDGE, row)        => { row }        // compares the first element with EDGE
-    (i32::MAX, _)      => { -1 }
-    (column, _)        => { column }     // not a constant: binds
+function column_of(square: (i32, i32)) -> i32 {
+    return match (square) {
+        (EDGE, row)        => { row }        // compares the first element with EDGE
+        (i32::MAX, _)      => { -1 }
+        (column, _)        => { column }     // not a constant: binds
+    };
 }
 ```
 
@@ -2268,6 +2632,8 @@ A method is reached only by calling it.  `r.area` with no call, where `area` is 
 A `const`/`mut` binding may use a **destructuring pattern** - `{ field, field, ... }` with a type annotation naming the struct - to move a struct's fields out into individually named locals. Each field is moved into a like-named local (field order need not match the declaration). This is the idiomatic companion to a consuming (`this`) receiver: binding the fields marks the receiver as *fully consumed*, so its automatic drop is suppressed and the fields can be handed off without a double free. Any bound field you don't move onward is dropped normally at the end of scope. A pattern binds every field, so a field the code does not use is bound to a name that begins with `_` (`alloc: _alloc`); a destructured local that is never used, under any other name, is warned about as any unused local is (`W0001`), with that rename as the fix. A tuple is taken apart the same way with a tuple pattern, `const (a, b) = pair;` ([section 2.6](#tuple-patterns)).
 
 ```cryo
+import std::alloc::allocator::{ GlobalAllocator };
+
 type struct Box<T, A = GlobalAllocator> {
     ptr:   T*;
     alloc: A;
@@ -2313,7 +2679,9 @@ A static method takes no receiver, so it is never called through a value: `p.ori
 A struct literal names each field inside braces. Field order does not need to match declaration order, but every non-defaulted field must be specified.
 
 ```cryo
-const p: Point = Point { x: 10, y: 20 };
+type struct Point { x: int; y: int; }
+
+const p: Point = Point { y: 20, x: 10 };
 ```
 
 ### 8.6 Generic Structs
@@ -2327,7 +2695,7 @@ type struct Pair<T> {
         return Pair { first: a, second: b };
     }
 
-    swap(mut &this) -> void {
+    swap(mut &this) -> void where T: Copy {
         const temp: T = this.first;
         this.first  = this.second;
         this.second = temp;
@@ -2361,9 +2729,14 @@ type union Value {
 Here `sizeof(Value) == 8` - the size of the largest member (`i64`/`f64`), not their sum. Writing one member and reading another *reinterprets* the shared bytes:
 
 ```cryo
-mut v: Value = Value { i: 0 };
-v.f = 1.5;          // writes the 8-byte storage as an f64
-const bits: i64 = v.i;   // reads the same bytes back as an i64
+type union Value { i: i64; f: f64; bytes: u8; }
+
+function main() -> i32 {
+    mut v: Value = Value { i: 0 };
+    v.f = 1.5;               // writes the 8-byte storage as an f64
+    const bits: i64 = v.i;   // reads the same bytes back as an i64
+    return 0;
+}
 ```
 
 A union is **untagged**: it carries no discriminant recording which member is active, so reading a member other than the one last written is the programmer's responsibility (the reinterpretation is well-defined; whether it's *meaningful* is not checked). When you want a tagged, exhaustively-checked sum type, use [`type enum`](#9-enums) instead.
@@ -2371,6 +2744,8 @@ A union is **untagged**: it carries no discriminant recording which member is ac
 **Literals.** A union literal initialises **exactly one** field; naming zero or more than one is a compile error (`E0363`):
 
 ```cryo
+type union Value { i: i64; f: f64; bytes: u8; }
+
 const ok:  Value = Value { i: 42 };       // OK
 // const bad: Value = Value { i: 1, f: 2.0 };  // error E0363: exactly one field
 ```
@@ -2547,18 +2922,25 @@ A variant constructs one instantiation, and something must say which: type argum
 Enums cannot declare methods inline. Methods are added via an `implement` block, which is also how the standard library gives `Option` and `Result` their rich API, and where an enum's constants are declared ([section 8.8](#88-constants)):
 
 ```cryo
-implement enum Option<T> {
+import std::core::intrinsics;
+
+type enum Maybe<T> {
+    Some(T);
+    None;
+}
+
+implement enum Maybe<T> {
     is_some(&this) -> boolean {
         match (this) {
-            Option::Some(_) => { return true; }
-            Option::None    => { return false; }
+            Maybe::Some(_) => { return true; }
+            Maybe::None    => { return false; }
         }
     }
 
-    unwrap(&this) -> T {
+    unwrap(&this) -> T where T: Copy {
         match (this) {
-            Option::Some(value) => { return value; }
-            Option::None        => {
+            Maybe::Some(value) => { return value; }
+            Maybe::None        => {
                 panic("unwrap on None", intrinsics::location());
             }
         }
@@ -2588,12 +2970,23 @@ type trait Shape {
 Inside the trait body, `This` refers to the implementing type. Methods may have default bodies:
 
 ```cryo
+import std::collections::array::{ Array };
+import std::io::error::{ IoError };
+
 type trait Read {
     read(mut &this, buf: mut u8*, len: i64) -> Result<i64, IoError>;
 
     /// Default: keep reading until end-of-stream or error.
     read_all(mut &this, out: mut &Array<u8>) -> Result<i64, IoError> {
-        // ... default implementation calls self.read in a loop ...
+        mut chunk: [u8; 64] = [0; 64];
+        mut total: i64 = 0;
+        mut count: i64 = this.read(&chunk[0], 64)?;
+        while (count > 0) {
+            for (i in 0..count) { out.push(chunk[i]); }
+            total = total + count;
+            count = this.read(&chunk[0], 64)?;
+        }
+        return Result::Ok(total);
     }
 }
 ```
@@ -2620,9 +3013,18 @@ type trait Same<Rhs = This> {
 }
 type trait Close : Same { }                                     // Close : Same<This>
 
-implement trait Same for struct Meters { /* ... */ }            // Same<Meters>
-implement trait Same<Feet> for struct Meters { /* ... */ }      // a second implementation
-function both<T>(a: &T, b: &T) -> boolean where T: Same { /* ... */ }   // T: Same<T>
+type struct Meters { value: i64; }
+type struct Feet { value: i64; }
+
+implement trait Same for struct Meters {                        // Same<Meters>
+    same(&this, other: &Meters) -> boolean { return this.value == other.value; }
+}
+implement trait Same<Feet> for struct Meters {                  // a second implementation
+    same(&this, other: &Feet) -> boolean { return this.value * 3 == other.value; }
+}
+function both<T>(a: &T, b: &T) -> boolean where T: Same {       // T: Same<T>
+    return a.same(b);
+}
 ```
 
 The default is answered where the trait is declared, not where it is used: its names mean what they mean in the trait's own scope, `This` is the type the trait is used on (the type an implementation is for, a bound's subject, the type implementing the subtrait, or the subject of a bound naming the subtrait: `where T: Close` gives `T: Same`, which is `T: Same<T>`), and a default may name the parameters ahead of it (`type trait Mix<A, B = A>`). A diagnostic spells a trait as a use would write it, leaving out each trailing argument its default gives (`E0306`, "the trait bound `U: Same` is not satisfied"). A type implementing the trait at the default and at a written argument has two implementations, told apart by the argument: with `Meters` above, `both(&m, &n)` takes the first and `m.same(&feet)` the second, and a type implementing only `Same<Feet>` does not meet `where T: Same` (`E0306`, "the trait bound `Meters: Same` is not satisfied"). An implementation head may leave out only parameters that have a default, and one leaving out a parameter without one is refused where the trait is written (`E0317`, "`Mix` takes at least 1 type argument in an implementation, and 0 are written"). An object type writes every parameter and associated type of its trait ([section 10.7](#107-trait-objects)); a default does not fill one there.
@@ -2643,16 +3045,20 @@ function area_of(p: virtual &Shape) -> i32 { ... }             // a trait object
 `implement trait <Trait> for <Type> { ... }` provides the method bodies for a concrete type.
 
 ```cryo
-implement trait Eq for i32 {
-    equals(&this, other: &i32) -> boolean {
-        return this == *other;
+import std::core::cmp::{ Ordering };
+
+type struct Celsius { degrees: i32; }
+
+implement trait Eq for Celsius {
+    equals(&this, other: &Celsius) -> boolean {
+        return this.degrees == other.degrees;
     }
 }
 
-implement trait Ord for i32 {
-    compare(&this, other: &i32) -> Ordering {
-        if (this < *other) { return Ordering::Less;    }
-        if (this > *other) { return Ordering::Greater; }
+implement trait Ord for Celsius {
+    compare(&this, other: &Celsius) -> Ordering {
+        if (this.degrees < other.degrees) { return Ordering::Less;    }
+        if (this.degrees > other.degrees) { return Ordering::Greater; }
         return Ordering::Equal;
     }
 }
@@ -2709,19 +3115,28 @@ function smallest<T>(xs: &Array<T>) -> Option<T>
 Multiple bounds on the same parameter are joined with `+`. Multiple constrained parameters are separated with `,`:
 
 ```cryo
-where T: Hash + Eq, V: Clone
+import std::core::hash::{ Hash };
+
+function keep<T, V>(key: T, value: V) -> T where T: Hash + Eq, V: Clone { return key; }
 ```
 
 A bound on a parameter may also be written where the parameter is declared: `<T: Ord + Copy>` means exactly `where T: Ord + Copy`. The two forms merge, so `type struct Pair<T: Clone> where T: Default` gives `T` both traits, and each is checked and assumed as the other is. The inline form is accepted wherever a `where` clause is, and nowhere else: a trait or a type alias takes neither, and a bound on one of their parameters is refused (E0101).
 
 ```cryo
-function largest<T: Ord>(items: &[T]) -> &T { ... }
-implement<T: Display> trait Describe for struct Holder<T> { ... }
+import std::fmt::display::{ Display };
+
+type trait Describe { describe(&this) -> i32; }
+type struct Holder<T> { inner: T; }
+
+function largest<T: Ord>(items: &[T]) -> &T { return items.get_reference(0).unwrap(); }
+implement<T: Display> trait Describe for struct Holder<T> { describe(&this) -> i32 { return 1; } }
 ```
 
 A `where` clause is written on functions and methods, on `implement` blocks, and on type declarations — a struct, union or enum — after the parameter list and before the body:
 
 ```cryo
+type trait Tagged { tag(&this) -> i32; }
+
 type struct Holder<T> where T: Tagged {
     inner: T;
     label(&this) -> i32 { return this.inner.tag(); }   // reached through the bound
@@ -2747,6 +3162,17 @@ A type's bound is checked once per instantiation: `Holder<Plain>` with a `Plain`
 A function's or method's bound may be written on any type, not only on a parameter: a named type (`where HighError: From<E>`) or an instantiation (`where Wrapper<T>: Describe`). Inside the body the bound is an assumption, as a parameter's is: a path through the type (`HighError::from(e)`) whose arguments are the ones the bound's trait takes at the bound's arguments calls that trait's member, a `?` converts through it, and a method call on a value of the type (`w.describe()`) reaches the bound's trait. The type's own methods still outrank the trait's ([section 12.4](#124-which-method-a-call-names)): when `HighError` declares a `from` of its own that takes `e`, `HighError::from(e)` calls it, and the impl-qualified path `(From<E> for HighError)::from(e)` names the bound's. A `?` always converts through `From`. Each instantiation calls the implementation its own types select - `lift::<LowError>` the `From<LowError>` implementation, `lift::<MiddleError>` the `From<MiddleError>` one - and a call whose types select none is refused where it is written (E0306), naming the trait with its arguments: "the trait bound `HighError: From<OtherError>` is not satisfied". A path whose arguments the bound's trait does not take is the type's own, as without the bound.
 
 ```cryo
+import std::core::convert::{ From };
+
+type struct LowError { code: i32; }
+type struct HighError { code: i32; }
+implement trait From<LowError> for HighError {
+    static from(value: LowError) -> HighError { return HighError { code: value.code }; }
+}
+
+type trait Describe { describe(&this) -> i32; }
+type struct Wrapper<T> { value: T; }
+
 function lift<E>(r: Result<i32, E>) -> Result<i32, HighError> where HighError: From<E> {
     const n: i32 = r?;                 // Err(HighError::from(e)), through the bound
     return Result::Ok(n);
@@ -2760,6 +3186,17 @@ function describe_it<T>(w: &Wrapper<T>) -> i32 where Wrapper<T>: Describe {
 Such a bound may be written on a type declaration or an `implement` block as well, and means the same there. In the declaration's methods it is an assumption, as a function's is. On a type declaration it is checked for every instantiation: `Converter<OtherError>` below is refused (E0306), naming the bound and the trait with its arguments. On an `implement` block it is a condition on the implementation applying: `Holder<E>` implements `Describe` for exactly the `E` that `HighError` converts from, so a call needing `Holder<OtherError>: Describe` is refused, and a non-generic block (`implement trait Describe for Plain where HighError: From<LowError>`) applies when its bound holds as written. A condition that asks for the trait again at a type no smaller than the one implemented (`implement<T> trait Grows for struct Layer<T> where Layer<Layer<T>>: Grows`) asks without end: after 16 such steps the question is stopped and the build refused (E0900), where the bound is asked - a copy's bound, or a call in a generic body, whether or not anything instantiates the body.
 
 ```cryo
+import std::core::convert::{ From };
+
+type struct LowError { code: i32; }
+type struct HighError { code: i32; }
+implement trait From<LowError> for HighError {
+    static from(value: LowError) -> HighError { return HighError { code: value.code }; }
+}
+
+type trait Describe { describe(&this) -> i32; }
+type struct Holder<E> { tag: i32; error: E; }
+
 type struct Converter<E> where HighError: From<E> {
     tag: i32;
     static convert(error: E) -> HighError { return HighError::from(error); }
@@ -2890,15 +3327,19 @@ A projection may be the subject of a bound itself: `where C: Source, C::Item: Pu
 A trait's default method may bound one of the trait's own associated types: `Iterator`'s `min` and `max` are written `where This::Item: Ord`. Such a default is a method of exactly the implementations whose binding has the trait, and of no other: its body is copied into, and checked for, only those, so an implementation whose binding lacks the trait is accepted and has no such method. A reference has the traits an implementation for references gives it, not its referent's. The standard library gives `&T` and `mut &T` the `Eq` and `Ord` of their `T`, comparing the values they refer to, so an iterator of `&i64` or of `&Slice<u8>` has `min` and `max`, which answer a reference to the smallest or largest value. An iterator of `&Plain`, whose `Plain` implements no `Ord`, has neither, and a call of one is refused where it is written (E0358), with the bound and the binding that fails it:
 
 ```cryo
+import std::core::iter::{ Iterator };
+
 type struct Plain { value: i64; }
 type struct Each { values: &Slice<Plain>; position: i64; }
 
 implement trait Iterator<&Plain> for struct Each {        // fine: no `min` or `max` here
-    next(mut &this) -> Option<&Plain> { ... }
+    next(mut &this) -> Option<&Plain> { return Option::None; }
 }
 
-each.min();                                              // error[E0358]: no method named `min` found on type `Each`
+function smallest(each: mut &Each) -> void {
+    each.min();                                          // error[E0358]: no method named `min` found on type `Each`
                                                          // help: implement `Ord` for `Plain`
+}
 ```
 
 Since the body is checked as it is copied, a call in it on a value of the associated type is written to name that type's own method whatever it is: `min` compares with `(&value).compare(&best)`, whose receiver steps to `Item` itself, where `value.compare(&best)` with `Item` a `&i64` would step to `i64`'s `compare` ([section 12.4](#124-which-method-a-call-names)).
@@ -2914,16 +3355,18 @@ supertrait at the arguments the trait writes on that supertrait:
 ```cryo
 type trait Get<K> { type Out; get(&this, k: K) -> This::Out; }
 
-implement trait Get<i64> for struct Table { type Out = i32;     get(&this, k: i64) -> i32 { ... } }
-implement trait Get<boolean> for struct Table { type Out = boolean; get(&this, k: boolean) -> boolean { ... } }
+type struct Table { size: i32; }
+implement trait Get<i64> for struct Table { type Out = i32;     get(&this, k: i64) -> i32 { return this.size; } }
+implement trait Get<boolean> for struct Table { type Out = boolean; get(&this, k: boolean) -> boolean { return k; } }
 
 function flag<T>(t: &T) -> T::Out where T: Get<boolean> { return t.get(true); }   // `boolean` for a Table
 
 type trait Reader<Idx> { type Output; read(&this, i: Idx) -> &This::Output; }
 type trait Writer<Idx> : Reader<Idx> { write(mut &this, i: Idx) -> mut &This::Output; }   // Reader<Idx>'s Output
 
-implement<T> trait Reader<i64> for struct Pair<T> { type Output = T; read(&this, i: i64) -> &T { ... } }
-implement<T> trait Writer<i64> for struct Pair<T> { write(mut &this, i: i64) -> mut &T { ... } }   // This::Output is T
+type struct Pair<T> { a: T; b: T; }
+implement<T> trait Reader<i64> for struct Pair<T> { type Output = T; read(&this, i: i64) -> &T { return &this.a; } }
+implement<T> trait Writer<i64> for struct Pair<T> { write(mut &this, i: i64) -> mut &T { return &this.a; } }   // This::Output is T
 ```
 
 A parameter bounded by the same trait twice has two such types, so the
@@ -2938,15 +3381,22 @@ function both<T>(t: &T) -> T::Out where T: Get<i64>, T: Get<boolean> { ... }   /
 in one of two ways:
 
 ```cryo
+import std::core::iter::{ Iterator };
+
+type struct Counter { n: i32; }
+type struct Steps { n: i32; }
+
 // 1. Positional sugar - `Iterator<i32>` == `Iterator<Item = i32>`. Available
 //    only when the trait has no generic params of its own (Iterator's case).
-implement trait Iterator<i32> for struct Counter { ... }
+implement trait Iterator<i32> for struct Counter {
+    next(mut &this) -> Option<i32> { this.n = this.n + 1; return Option::Some(this.n); }
+}
 
 // 2. Explicit body form - always available, and required when a value
 //    expression rather than sugar is clearer.
-implement trait Iterator for struct Counter {
+implement trait Iterator for struct Steps {
     type Item = i32;
-    ...
+    next(mut &this) -> Option<i32> { this.n = this.n + 2; return Option::Some(this.n); }
 }
 ```
 
@@ -3006,8 +3456,15 @@ it is refused the same way.
 impl whose `Item` does not satisfy the bound is rejected with `E0306`:
 
 ```cryo
+import std::collections::string::{ String };
+
+type struct NotCopy { name: String; }
+type struct Holder { count: i32; }
+
 type trait Seq { type Item: Copy; next_one(&this) -> i32; }
-implement trait Seq<NotCopy> for struct Holder { ... }   // E0306: Item not Copy
+implement trait Seq<NotCopy> for struct Holder {             // error[E0306]: Item not Copy
+    next_one(&this) -> i32 { return this.count; }
+}
 ```
 
 **Diagnostics.** Three errors guard the rules:
@@ -3094,6 +3551,10 @@ const e: Vec2 = -a;         // Vec2 { -1, -2 }
 through the `Ordering` predicates:
 
 ```cryo
+import std::core::cmp::{ Ordering };
+
+type struct Vec2 { x: i64; y: i64; }
+
 implement trait Eq for struct Vec2 {
     equals(&this, other: &Vec2) -> boolean { return this.x == other.x && this.y == other.y; }
 }
@@ -3103,8 +3564,15 @@ implement trait Ord for struct Vec2 {
         return this.y.compare(&other.y);
     }
 }
-const eq: boolean = a == b;   // a.equals(&b)      -> false
-const lt: boolean = a < b;    // a.compare(&b).is_less() -> true
+
+function main() -> i32 {
+    const a: Vec2 = Vec2 { x: 1, y: 2 };
+    const b: Vec2 = Vec2 { x: 3, y: 4 };
+    const eq: boolean = a == b;   // a.equals(&b)      -> false
+    const lt: boolean = a < b;    // a.compare(&b).is_less() -> true
+    if (eq || !lt) { return 1; }
+    return 0;
+}
 ```
 
 `Eq` takes the right-hand type as a parameter that defaults to the type itself (`type trait Eq<Rhs = This>`, [section 10.1](#101-declaring-a-trait)), so `implement trait Eq for Vec2` compares two `Vec2`s and a type may also equal values of another type, as `+` adds one: `a == b` calls the `equals` of the implementation of `Eq<B>` for `A`, `A` and `B` the operands' types, and neither operand is converted. The standard library's text types compare across each other this way: a `Str` with a `string` and with a `String`, and a `String` with a `string` and with a `Str` (`view == "abc"`, `owned == view`), each comparing the bytes, a `string` read up to its NUL. A `string` on the left compares only with a `string`: its `==` is a primitive's. `Ord` stays one type on both sides (`Ord : Eq` is `Eq<This>`).
@@ -3172,10 +3640,14 @@ implement trait Index<u64> for struct Grid {
 implement trait IndexMutable<u64> for struct Grid {
     index_mutable(mut &this, i: u64) -> mut &i32 { return &this.cells[i]; }
 }
-mut g: Grid = ...;
-const first: i32 = g[0];  // *(g.index(0))
-g[0] = 42;                // *(g.index_mutable(0)) = 42
-g[0] += 1;                // index_mutable called once
+
+function main() -> i32 {
+    mut g: Grid = Grid { cells: [0; 9] };
+    const first: i32 = g[0];  // *(g.index(0))
+    g[0] = 42;                // *(g.index_mutable(0)) = 42
+    g[0] += 1;                // index_mutable called once
+    return g[0] - 43;
+}
 ```
 
 **Views.** `a[r]` is a *view* - a value standing for part of `a`, not one
@@ -3231,11 +3703,16 @@ its end, panics, and on a string so does an end inside a UTF-8 character
 `[]` that asked (`![caller_location]`).
 
 ```cryo
-mut xs: [i64] = [1, 2, 3, 4, 5];
-const middle: &Slice<i64> = xs[1..4];   // 2, 3, 4
-xs[3..][0] = 40;                        // xs.view_mutable(RangeFrom::new(3))[0]
-const text: Str = Str::new("héllo");
-const tail: Str = text[3..];            // "llo"; text[0..2] panics
+import std::collections::str::{ Str };
+
+function main() -> i32 {
+    mut xs: [i64] = [1, 2, 3, 4, 5];
+    const middle: &Slice<i64> = xs[1..4];   // 2, 3, 4
+    xs[3..][0] = 40;                        // xs.view_mutable(RangeFrom::new(3))[0]
+    const text: Str = Str::new("héllo");
+    const tail: Str = text[3..];            // "llo"; text[0..2] panics
+    return 0;
+}
 ```
 
 **Dereference and auto-deref.** `*b` is read through `Deref`, whose
@@ -3258,6 +3735,10 @@ members are the referenced value's, so they are that value's `Target`'s
 where it has none.
 
 ```cryo
+import std::core::ops::{ Deref, DerefMutable };
+
+type struct Vec2 { x: i64; y: i64; }
+
 type struct Boxed<T> { value: T; }
 implement<T> trait Deref for struct Boxed<T> {
     type Target = T;
@@ -3266,9 +3747,13 @@ implement<T> trait Deref for struct Boxed<T> {
 implement<T> trait DerefMutable for struct Boxed<T> {
     deref_mutable(mut &this) -> mut &T { return &this.value; }
 }
-mut b: Boxed<Vec2> = Boxed::<Vec2> { value: Vec2 { x: 1, y: 2 } };
-const v: Vec2 = *b;   // *(b.deref())
-b.x = 10;             // auto-deref: (*b.deref_mutable()).x - b has no field `x`
+
+function main() -> i32 {
+    mut b: Boxed<Vec2> = Boxed::<Vec2> { value: Vec2 { x: 1, y: 2 } };
+    const v: Vec2 = *b;   // *(b.deref())
+    b.x = 10;             // auto-deref: (*b.deref_mutable()).x - b has no field `x`
+    return 0;
+}
 ```
 
 **Reference operands.** A by-reference operand (`&T`, the common
@@ -3294,8 +3779,21 @@ monomorphisation, so `Container<i32>::index` (etc.) specialises correctly. On a
 concrete type that lacks the required impl, the compiler names the missing trait.
 
 ```cryo
+import std::core::ops::{ Add };
+
+type struct Vec2 { x: i64; y: i64; }
+implement trait Add<Vec2, Vec2> for Vec2 {
+    add(&this, rhs: &Vec2) -> Vec2 { return Vec2 { x: this.x + rhs.x, y: this.y + rhs.y }; }
+}
+
 function sum<T>(a: T, b: T) -> T where T: Add<T, T> { return a + b; }
-const v: Vec2 = sum::<Vec2>(a, b);   // Vec2 { 4, 6 }
+
+function main() -> i32 {
+    const a: Vec2 = Vec2 { x: 1, y: 2 };
+    const b: Vec2 = Vec2 { x: 3, y: 4 };
+    const v: Vec2 = sum::<Vec2>(a, b);   // Vec2 { 4, 6 }
+    return 0;
+}
 ```
 
 ### 10.7 Trait Objects
@@ -3355,13 +3853,17 @@ const n: i32 = total([&sq, &r]);                 // 10
 
 **`null` and comparison.** `null` is a `virtual Shape*` where one is expected, both words null. A `virtual Shape*` compares with the `null` literal by `==` and `!=`, testing the value's address; it compares with nothing else, and a borrowed object does not compare at all (`E0229`).
 
-The table's layout and the object's calling convention are in `docs/abi.md`; the symbols of a table and of an object type in `docs/cryo-mangling-spec.md`.
+The table's layout and the object's calling convention are in `compiler/docs/abi.md`; the symbols of a table and of an object type in `compiler/docs/cryo-mangling-spec.md`.
 
 ### 10.8 Derived Implementations: `with [...]`
 
 A struct or enum header may list standard traits after `with`, in square brackets; the compiler writes one implementation of each, field by field:
 
 ```cryo
+import std::core::default::{ Default };
+import std::core::hash::{ Hash };
+import std::fmt::display::{ Debug };
+
 type struct Point with [Eq, Ord, Hash, Clone, Debug, Default] {
     x: i64;
     y: i64 = 7;
@@ -3376,6 +3878,9 @@ type enum Shape with [Eq, Clone, Debug] {
 The clause comes after the name and its parameters (and an enum's `: base`) and before `where`. A long header is written one clause per line, with its `{` on a line of its own:
 
 ```cryo
+import std::core::hash::{ Hash };
+import std::fmt::display::{ Debug, Display };
+
 type struct Pair<T: Display>
     with [Eq, Clone, Debug]
     where T: Hash
@@ -3403,6 +3908,9 @@ A text format's traits are listed too, each derived as the data-model trait it r
 `ToValue` and `FromValue` are derived only for an enum whose variants carry nothing: a variant's name says nothing of the values a variant carries, so such an enum implements them by hand. A field's JSON member is adjusted with the `![json(...)]` directive, written on the field, any of these options together:
 
 ```cryo
+import std::collections::string::{ String };
+import std::encoding::value::convert::{ FromValue, ToValue };
+
 type struct Server with [ToValue, FromValue] {
     ![json(rename = "port_number")]
     port: u16;              // the member is `port_number`, read and written
@@ -3443,7 +3951,7 @@ type struct Box<T> {
     ptr: mut T*;
 
     static new(value: T) -> Box<T> {
-        const p: mut T* = malloc(sizeof(T));
+        const p: mut T* = malloc(sizeof(T)) as mut T*;
         *p = value;
         return Box { ptr: p };
     }
@@ -3458,7 +3966,7 @@ type struct Box<T> {
 implement<T> trait Drop for Box<T> {
     drop(mut &this) -> void {
         pointer::drop_in_place::<T>(this.ptr);   // release the boxed value
-        free(this.ptr);                      // then its storage
+        free(this.ptr as mut u8*);           // then its storage
     }
 }
 ```
@@ -3466,9 +3974,14 @@ implement<T> trait Drop for Box<T> {
 A struct can have multiple type parameters, and a parameter can have a default. The standard library uses defaults extensively to make the common case ergonomic:
 
 ```cryo
-type struct Array<T, A = GlobalAllocator> { /* ... */ }
-type struct HashMap<K, V, A = GlobalAllocator, H = SipHasher> { /* ... */ }
+import std::alloc::allocator::{ GlobalAllocator };
+import std::core::hash::{ SipHasher };
+
+type struct Stack<T, A = GlobalAllocator> { items: mut T*; allocator: A; }
+type struct Table<K, V, A = GlobalAllocator, H = SipHasher> { keys: mut K*; values: mut V*; allocator: A; hasher: H; }
 ```
+
+The standard library declares `Array<T, A = GlobalAllocator>` and `HashMap<K, V, A = GlobalAllocator, H = SipHasher>` the same way.
 
 Calling `Array::<int>::new()` uses `GlobalAllocator`; calling `Array::<int, Arena>::new_in(my_arena)` parameterises the container over a custom allocator.
 
@@ -3487,9 +4000,17 @@ A struct literal written without type arguments is inferred the same way: from t
 A default fills a parameter that a *use* leaves out. An **`implement` head is not a use**: it names every parameter of the template it is written for, either as parameters of its own or as a concrete instantiation, and a head that leaves one out is an error (E0302), whether every parameter has a default or only the trailing ones do. `implement trait Display for String` would read as an impl for every `String<A>` while binding only `String<GlobalAllocator>`, so the writer says which is meant:
 
 ```cryo
-implement<A> trait Display for String<A> { /* ... */ }        // every String<A>
-implement trait Display for String<GlobalAllocator> { /* ... */ }  // this instantiation
-implement<T, A> trait Clone for Array<T, A> { /* ... */ }      // not `Array<T>`
+import std::alloc::allocator::{ GlobalAllocator };
+
+type trait Describe { describe(&this) -> i32; }
+type trait Measure { measure(&this) -> i32; }
+
+type struct Label<A = GlobalAllocator> { allocator: A; }
+type struct Rows<T, A = GlobalAllocator> { first: T; allocator: A; }
+
+implement<A> trait Describe for Label<A> { describe(&this) -> i32 { return 1; } }           // every Label<A>
+implement trait Measure for Label<GlobalAllocator> { measure(&this) -> i32 { return 2; } }  // this instantiation
+implement<T, A> trait Describe for Rows<T, A> { describe(&this) -> i32 { return 3; } }      // not `Rows<T>`
 ```
 
 The *trait* a head names is a use of the trait, so a parameter of the trait that has a default may be left out there: `implement trait Same for Meters` is `Same<Meters>` for `type trait Same<Rhs = This>` ([section 10.1](#101-declaring-a-trait)).
@@ -3524,24 +4045,29 @@ const n: int = identity::<int>(42);
 When you add methods to a generic type via `implement`, the block itself is generic. Methods may introduce additional type parameters:
 
 ```cryo
-implement enum Result<T, E> {
-    is_ok(&this) -> boolean {
+type enum Outcome<T, E> {
+    Done(T);
+    Failed(E);
+}
+
+implement enum Outcome<T, E> {
+    is_done(&this) -> boolean {
         match (this) {
-            Result::Ok(_)  => { return true;  }
-            Result::Err(_) => { return false; }
+            Outcome::Done(_)   => { return true;  }
+            Outcome::Failed(_) => { return false; }
         }
     }
 
-    map<U>(&this, op: (T) -> U) -> Result<U, E> {
+    map<U>(&this, op: (T) -> U) -> Outcome<U, E> where T: Copy, E: Copy {
         match (this) {
-            Result::Ok(value) => { return Result::Ok(op(value)); }
-            Result::Err(err)  => { return Result::Err(err);      }
+            Outcome::Done(value) => { return Outcome::Done(op(value)); }
+            Outcome::Failed(err) => { return Outcome::Failed(err);     }
         }
     }
 }
 ```
 
-`Result`'s parameters `<T, E>` are fixed by the type; `map` introduces an additional `<U>`.
+`Outcome`'s parameters `<T, E>` are fixed by the type; `map` introduces an additional `<U>`.
 
 **Naming the enclosing type.** Inside an implement block (a trait's included) or a type body, generic or not, `This` is the enclosing type with its own parameters as arguments, so `This::of(..)` in `implement struct Pair<T>` means `Pair<T>::of(..)`, and a parameter typed `&This` there is `&Pair<T>`: on a `Pair<i32>` it takes a `&Pair<i32>`. A generic type's bare name written there without arguments, `Pair::of(..)`, infers its arguments from the call:
 
@@ -3572,8 +4098,18 @@ A parameter a method introduces must not spell one its owner already declares: `
 When the compiler sees:
 
 ```cryo
-const a: Pair<int>    = Pair::<int>::new(1, 2);
-const b: Pair<string> = Pair::<string>::new("x", "y");
+type struct Couple<T> {
+    first: T;
+    second: T;
+
+    static new(first: T, second: T) -> Couple<T> { return Couple { first: first, second: second }; }
+}
+
+function main() -> i32 {
+    const a: Couple<int>    = Couple::<int>::new(1, 2);
+    const b: Couple<string> = Couple::<string>::new("x", "y");
+    return 0;
+}
 ```
 
 it generates two independent types and two specialised function bodies, one for each instantiation. There is no shared dispatch; every call is a direct call to a fully-typed function. The trade-off is binary size: each instantiation produces its own code.
@@ -3593,10 +4129,20 @@ Each copy a build emits is defined in one module's object, chosen from the modul
 `static match` selects a body by inspecting a type parameter *at compile time*. It is the mechanism that lets one generic function accept several unrelated types without a trait bound and without runtime dispatch.
 
 ```cryo
-static match (T) {
-    u8      => { this.write_u8(value); }
-    i8      => { this.write_u8(value as u8); }
-    boolean => { this.write_u8(if (value) { 1 as u8 } else { 0 as u8 }); }
+import std::collections::array::{ Array };
+
+type struct Writer {
+    bytes: Array<u8>;
+
+    write_u8(mut &this, value: u8) -> void { this.bytes.push(value); }
+
+    write<T>(mut &this, value: T) -> void {
+        static match (T) {
+            u8      => { this.write_u8(value); }
+            i8      => { this.write_u8(value as u8); }
+            boolean => { this.write_u8(if (value) { 1 as u8 } else { 0 as u8 }); }
+        }
+    }
 }
 ```
 
@@ -3605,43 +4151,53 @@ The subject is a **type**, not a value, and each arm is a type rather than a pat
 **Arms may group types with `|`, and `_` is the wildcard:**
 
 ```cryo
-static match (T) {
-    u8 | u16 | u32 | u64 => { this.push_display(item) }
-    string               => { this.push_view_bytes(Str::from(item)) }
-    _                    => { unreachable(); }
+function width<T>(item: T) -> i32 {
+    return static match (T) {
+        u8 | u16 | u32 | u64 => { item as i32 }
+        string               => { item.length() as i32 }
+        _                    => { 0 }
+    };
 }
 ```
 
 **Omitting `_` makes the arm list the accepted-type list.** A `T` that matches no arm is a compile error, so a generic can accept exactly these types without inventing a trait:
 
 ```cryo
-// Accepts the unsigned integer types and nothing else: any other T is
-// rejected at compile time, because there is no `_` arm.
-write_unsigned<T>(mut &this, value: T) -> void {
-    static match (T) {
-        u8  => { this.write_u8(value); }
-        u16 => { this.write_u16(value); }
-        u32 => { this.write_u32(value); }
-        u64 => { this.write_u64(value); }
+type struct Total {
+    sum: u64;
+
+    // Accepts the unsigned integer types and nothing else: any other T is
+    // rejected at compile time, because there is no `_` arm.
+    add_unsigned<T>(mut &this, value: T) -> void {
+        static match (T) {
+            u8  => { this.sum = this.sum + value as u64; }
+            u16 => { this.sum = this.sum + value as u64; }
+            u32 => { this.sum = this.sum + value as u64; }
+            u64 => { this.sum = this.sum + value; }
+        }
     }
 }
 ```
 
-**With `_`, the listed arms are special cases of a general one.** `String::try_append` copies text in directly and formats every other type its `Display` bound admits:
+**With `_`, the listed arms are special cases of a general one.** `text_length` measures text directly and formats every other type its `Display` bound admits:
 
 ```cryo
-try_append<T>(mut &this, item: T) -> Result<(), AllocationError>
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fmt::display::{ Display };
+
+function text_length<T>(item: T) -> i64
 where T: Display {
     return static match (T) {
-        String  => { this.push_view_bytes(item.as_str()) }
-        Str     => { this.push_view_bytes(item) }
-        string  => { this.push_view_bytes(Str::from(item)) }
-        _       => { this.push_display(item) }
+        String  => { item.length() }
+        Str     => { item.length() }
+        string  => { Str::from(item).length() }
+        _       => { item.to_string().length() }
     };
 }
 ```
 
-**Statement and expression position both work.** As an expression, every arm's body yields the value of its final expression, the one before the body's `}`, which alone may go without its `;` (`return` always ends with `;`); and all arms must agree on a type — as in the `try_append` example above, where each arm yields `Result<(), AllocationError>`. A closure's body is not an arm: it returns its value with `return`, as a function's body does, and never yields its final expression ([section 2.5](#25-function-types)).
+**Statement and expression position both work.** As an expression, every arm's body yields the value of its final expression, the one before the body's `}`, which alone may go without its `;` (`return` always ends with `;`); and all arms must agree on a type — as in the `text_length` example above, where each arm yields `i64`. A closure's body is not an arm: it returns its value with `return`, as a function's body does, and never yields its final expression ([section 2.5](#25-function-types)).
 
 **Every arm is checked, each against its own type.** The arms are type-checked on the generic body, before monomorphisation, so a broken arm is an error even if no instantiation selects it:
 
@@ -3664,14 +4220,28 @@ This is what makes the construct useful: an arm may use operations valid only fo
 **The subject may be any type parameter in scope** — the enclosing type's parameter, or one introduced by the method itself:
 
 ```cryo
-type struct Atomic<T> {
+type struct Slot<T> {
+    value: T;
+
     // `T` here comes from the type.
-    load(&this) -> T { return static match (T) { /* ... */ }; }
+    is_flag(&this) -> boolean {
+        return static match (T) {
+            boolean => { true }
+            _       => { false }
+        };
+    }
 }
 
-implement struct String<A> {
+type struct Counter {
+    integers: i32;
+
     // `T` here is introduced by the method.
-    push<T>(mut &this, item: T) -> void { /* static match (T) ... */ }
+    note<T>(mut &this, item: T) -> void {
+        static match (T) {
+            i32 | i64 => { this.integers = this.integers + 1; }
+            _         => { }
+        }
+    }
 }
 ```
 
@@ -3681,7 +4251,7 @@ implement struct String<A> {
 
 ```cryo
 function code<T>() -> i32 where T: UnsignedInteger {
-    return static match (T) {     // E0645: no arm for `u128`, `usize`, which the bounds of `T` allow
+    return static match (T) {     // error[E0645]: no arm for `u128`, `usize`, which the bounds of `T` allow
         u8  => { 1 }
         u16 => { 2 }
         u32 => { 3 }
@@ -3727,6 +4297,8 @@ A head may name the type through an alias, since an alias is the type it names: 
 Adds methods to a type. For a struct, an inherent block is interchangeable with declaring the methods inline:
 
 ```cryo
+type struct Point { x: i32; y: i32; }
+
 implement struct Point {
     distance_to(&this, other: Point) -> f64 {
         const dx: f64 = (this.x - other.x) as f64;
@@ -3739,6 +4311,8 @@ implement struct Point {
 Inherent blocks are the **only** way to add methods to enums:
 
 ```cryo
+type enum Color { Red; Green; Blue; }
+
 implement enum Color {
     to_string(&this) -> string {
         match (this) {
@@ -3756,12 +4330,15 @@ implement enum Color {
 type struct Wrap<T> { value: T; }
 
 implement<T> struct Wrap<Wrap<T>> {
-    inner(&this) -> T { return this.value.value; }
+    inner(&this) -> T where T: Copy { return this.value.value; }
 }
 
-const nested: Wrap<Wrap<i32>> = Wrap { value: Wrap { value: 4 } };
-const four: i32 = nested.inner();
-// Wrap { value: 4 }.inner()        // E0358: `Wrap<i32>` is not a `Wrap<Wrap<T>>`
+function main() -> i32 {
+    const nested: Wrap<Wrap<i32>> = Wrap { value: Wrap { value: 4 } };
+    const four: i32 = nested.inner();
+    // Wrap { value: 4 }.inner()    // E0358: `Wrap<i32>` is not a `Wrap<Wrap<T>>`
+    return four - 4;
+}
 ```
 
 A head with no leading list, `implement struct Wrap<T>`, declares its names and is for every instance. A block for one instance whose arguments are all types writes an empty leading list, `implement<> struct Wrap<i64>`: without it the names after the type would be declared, and `i64` is no name to declare.
@@ -3773,9 +4350,11 @@ A head with no leading list, `implement struct Wrap<T>`, declares its names and 
 Provides the method bodies a trait requires for a specific type. Use this to make `T` participate in generic code that has a `where T: SomeTrait` bound.
 
 ```cryo
-implement trait Eq for i32 {
-    equals(&this, other: &i32) -> boolean {
-        return this == *other;
+type struct Meters { value: i32; }
+
+implement trait Eq for Meters {
+    equals(&this, other: &Meters) -> boolean {
+        return this.value == other.value;
     }
 }
 ```
@@ -3837,7 +4416,7 @@ implement struct Box2 {
 }
 
 const b: Box2 = Box2 { v: 0 };
-const n: i32 = b.put(1);    // error: both `put`s apply
+const n: i32 = b.put(1);    // error[E0154]: both `put`s apply
 ```
 
 A static method is chosen the same way, its generic overloads by the type arguments its arguments (or its turbofish) bind. With `conv<U>(u: U)` and `conv<U>(u: U, w: U)` on `Plain`, `Plain::conv(7, 9)` calls the second. A static call two overloads accept is E0154, whether both are generic or one is not, and a call none accepts is E0214. A generic overload whose `where` clause the arguments fail does not accept them, as for a free function: with `h<U>(u: U) where U: Shout` and `h(u: i32)` on `P`, and an `x: i32`, `P::h(x)` calls the second.
@@ -3898,12 +4477,15 @@ Cryo organises code into modules using a hierarchical namespace system. Every so
 
 ### 13.1 Namespaces
 
-Every Cryo source file begins with a `namespace` declaration that establishes its position in the module hierarchy.
+Every Cryo source file begins with a `namespace` declaration that establishes its position in the module hierarchy: `namespace MyApp;` in a program's entry file, `namespace MyApp::Utils;` in a file of utilities beside it, `namespace std::collections::array;` in the standard library's array file.
 
 ```cryo
-namespace MyApp;
 namespace MyApp::Utils;
-namespace std::collections::array;
+
+function clamp_to_byte(value: i32) -> i32 {
+    if (value > 255) { return 255; }
+    return value;
+}
 ```
 
 The namespace serves as the file's identity within the project. The compiler uses it to resolve imports and to mangle symbol names so that two unrelated functions named `parse` from different modules do not collide at link time.
@@ -3915,16 +4497,50 @@ An import finds a module's file among the `.cryo` files below the project's sour
 A directory of related files uses a `_module.cryo` aggregator to declare which submodules exist and how far each reaches.
 
 ```cryo
-// stdlib/future/_module.cryo
-namespace std::future;
+// src/geometry/_module.cryo
+namespace app::geometry;
 
-module future::poll;
+module point;
 module {
-    future::waker;
-    future::traits;
+    line;
 }
-internal module future::reactor;
+internal module cache;
 ```
+
+```cryo
+// src/geometry/point.cryo
+namespace app::geometry::point;
+
+type struct Point { x: i32; y: i32; }
+```
+
+```cryo
+// src/geometry/line.cryo
+namespace app::geometry::line;
+
+type struct Line { length: i32; }
+```
+
+```cryo
+// src/geometry/cache.cryo
+namespace app::geometry::cache;
+
+const CAPACITY: i64 = 64;
+```
+
+```cryo
+// src/main.cryo
+namespace app;
+
+import app::geometry::point::{ Point };
+
+function main() -> i32 {
+    const origin: Point = Point { x: 0, y: 0 };
+    return origin.x;
+}
+```
+
+The standard library's `std::future` aggregator is written the same way: `module future::poll;`, `module { future::waker; future::traits; }`, `internal module future::reactor;`.
 
 A submodule is public: `module x;` declares one, and `module { a; b; }` declares several, each entry ending in `;`. Each names a file of the declaring file's own package, looked for first beside it as `x.cryo` or `x/_module.cryo`; a line naming no such file is refused where it is written (`E0500`). Every file the build indexes to find its modules has its `module` lines checked so, whether or not the program imports that file, so whether a line is refused never depends on what the program imports. `public module` is refused (`E0117`), since there is no other kind of module for `public` to tell it from. `internal module x;` and `internal module { a; b; }` declare submodules that reach only their own package, one cryoconfig project. An import or an export of an internal module from another package is refused (`E0353`), and so is a module declared under one, which reaches no further than its parent. The line that declares a module decides its reach even when nothing a program imports loads the file holding that line, as when the program imports the module directly. Everything an internal module declares reaches its package however it is marked: a `public` function in it called from another package is `E0353`, a type named from there is `E0503`, and a public signature may not name it (`E0506`, [section 13.4](#134-visibility)).
 
@@ -3937,25 +4553,45 @@ A `module` line declares a module of its own package, never one of another: a pr
 ### 13.3 Imports
 
 ```cryo
-import Math::Vector;                  // import the module
-import Math::Vector::*;               // wildcard: everything public
-import Math::Vector as V;             // aliased
-import Math::Vector::{ Vec2, Vec3 };  // selective import (brace list)
-import Math::Vector::{ Vec2 as P2 };  // an item under another name
-import Math::Vector::Vec3 as P3;      // the same, for one item
+import std::collections::array;                          // import the module
+import std::core::cmp::*;                                // wildcard: everything public
+import std::collections::hashmap as maps;                // aliased
+import std::collections::str::{ Str, Utf8Error };        // selective import (brace list)
+import std::collections::string::{ String as Owned };    // an item under another name
+import std::core::pair::Pair as Couple;                  // the same, for one item
 ```
 
-A plain `import Math::Vector;` binds the module and no names from it: its items are reached by path, `Vector::Vec2`. A brace import binds the module the same way and its entries besides: `import Math::Vector::{ Vec2 };` brings `Vec2` in bare and leaves `Vector::Vec3` reachable by path, so the plain line is never needed beside it. Only the wildcard brings a module's names in bare, and the compiler's own prelude is the one wildcard a file gets without writing it. An import whose path names no module is refused at the import (`E0502`), and the help names the module the path abbreviates (`core::option` for `std::core::option`).
+A plain `import std::collections::array;` binds the module and no names from it: its items are reached by path, `array::Array`. A brace import binds the module the same way and its entries besides: `import std::collections::str::{ Str };` brings `Str` in bare and leaves `str::Utf8Error` reachable by path, so the plain line is never needed beside it. Only the wildcard brings a module's names in bare, and the compiler's own prelude is the one wildcard a file gets without writing it. An import whose path names no module is refused at the import (`E0502`), and the help names the module the path abbreviates (`core::option` for `std::core::option`).
 
 An entry's `as` binds the declaration it names under another name, and only that name: `import Toml::{ parse as toml_parse };` makes `toml_parse` Toml's `parse`, and does not bring `parse` into scope. The alias is the declaration itself - its overloads, its generic parameters, a type's statics and methods - not a second spelling looked up later.
 
 A module alias names the module itself. `import Math::Vector as V;` makes `V::Vec2`, `V::Vec2::new(..)`, `V::length(..)`, `V::Axis::X` and the value `V::length` mean what the same paths through `Vector` mean; `Math` need not be a module. An alias is a module's name in its file, so an alias spelled like another module the file imports is refused (E0205). A path continues through an alias into the module's sub-modules as well as its own names:
 
 ```cryo
+// src/json.cryo
+namespace Json;
+
+function twice(value: i32) -> i32 { return value * 2; }
+```
+
+```cryo
+// src/json/inner.cryo
+namespace Json::Inner;
+
+function deep() -> i32 { return 7; }
+```
+
+```cryo
+// src/main.cryo
+namespace Main;
+
 import Json as J;
 
-const n: i32 = J::twice(3);          // Json::twice
-const m: i32 = J::Inner::deep();     // Json::Inner::deep
+function main() -> i32 {
+    const n: i32 = J::twice(3);          // Json::twice
+    const m: i32 = J::Inner::deep();     // Json::Inner::deep
+    return n + m - 13;
+}
 ```
 
 An import's name continues the same way, plain or braced: with `import A::Toml;` or `import A::Toml::{ one };`, `Toml::Sub::three()` names `A::Toml::Sub::three`, and the sub-module is loaded although nothing imports it.
@@ -3963,20 +4599,41 @@ An import's name continues the same way, plain or braced: with `import A::Toml;`
 `import A::B as C;` names the item `B` of the module `A`, or the module `A::B`. When `A` declares an item `B` and `A::B` is also a module, the path names both, and neither is chosen: the import is an error (E0244). The braced forms are the same error, aliased or not, so there is no import that picks the item out of the pair; the fix is to rename one of the two. The module stays reachable by its path:
 
 ```cryo
+// src/shapes.cryo
+namespace Shapes;
+
+type struct Json { n: i32; }
+```
+
+```cryo
+// src/shapes/json.cryo
+namespace Shapes::Json;
+
+function encode(value: i32) -> i32 { return value; }
+```
+
+```cryo
+// src/main.cryo
+namespace Main;
+
 import Shapes::Json as J;          // error[E0244]: `Shapes::Json` names both an item of `Shapes` and a module
 import Shapes::{ Json };           // error[E0244]
-import Shapes::{ Json as J };      // error[E0244]
+import Shapes::{ Json as K };      // error[E0244]
 import Shapes::Json;               // the module, as `Json::..`
+
+function main() -> i32 {
+    return Json::encode(0);
+}
 ```
 
 A name a file declares and a name it imports are one scope. Declaring a local item with the name of an import, or with an import alias, is a redeclaration (E0205); neither the local declaration nor the import wins:
 
 ```cryo
-import Shapes::{ Tag };
-type struct Tag { n: i32; }        // error[E0205]
+import std::collections::str::{ Str };
+import std::collections::hashmap as Maps;
 
-import Json as Loc;
-type struct Loc { n: i32; }        // error[E0205]
+type struct Str { n: i32; }        // error[E0205]
+type struct Maps { n: i32; }       // error[E0205]
 ```
 
 A library registered with `cryo vendor` is imported as `vendor::<Name>`, and that is its module's name: `import vendor::RayLib;` binds the module, and `RayLib::InitWindow(..)` reaches its items. The generated binding declares `namespace RayLib;`, but a module reached through a `vendor::` import is named by the path the import writes. A build checks the bindings of each library it imports, pinned by a `[vendor.<Name>]` section or not: when the library's headers, include directories, defines, target, libclang or the generator have changed since they were generated, they are generated again before the import reads them.
@@ -3988,9 +4645,30 @@ Wildcard imports are convenient but can cause name collisions; prefer the brace 
 A brace entry brings its name in once. A second brace entry bringing in a name an earlier one already brought into the file, in the same namespace - another module's item of that name, or the same item again - is refused at the second import (E0243, "`parse` is imported twice"). The first import stays the name's, and a qualified path still names its own module's item:
 
 ```cryo
+// src/json.cryo
+namespace Json;
+
+function parse(text: string) -> i32 { return 1; }
+```
+
+```cryo
+// src/toml.cryo
+namespace Toml;
+
+function parse(text: string) -> i32 { return 2; }
+```
+
+```cryo
+// src/main.cryo
+namespace Main;
+
 import Json::{ parse };
 import Toml::{ parse };               // error[E0243]: `parse` is imported twice
-const b: i32 = Toml::parse("1");      // Toml's `parse`
+
+function main() -> i32 {
+    const b: i32 = Toml::parse("1");  // Toml's `parse`
+    return parse("1") + b - 3;        // Json's `parse`
+}
 ```
 
 The fix is to remove one of the imports, or to bind one under another name: `import Toml::{ parse as toml_parse };`. An alias is a name like any other, so two entries binding one alias are E0243 too. A module's overloads of one function are one entry, not a repetition.
@@ -4000,10 +4678,31 @@ A wildcard is not a brace entry: two wildcards offering one name make only the b
 Types and values are separate namespaces, for imports as for declarations. A type `Tag` from one module and a function `Tag` from another, both imported, do not collide: `Tag` in a type position names the type and a call `Tag(..)` names the function. Two imports tie only in the namespace they share, so two wildcards offering a type `Tag` make the type uses ambiguous (E0154) and leave a function `Tag` imported from a third module callable:
 
 ```cryo
-import Shapes::{ Tag };               // a type
-import Labels::{ Tag };               // a function: no collision
-const t: Tag = Tag { id: 3 };         // Shapes's type
-const n: i32 = Tag(4);                // Labels's function
+// src/shapes.cryo
+namespace Shapes;
+
+type struct Tag { id: i32; }
+```
+
+```cryo
+// src/labels.cryo
+namespace Labels;
+
+function Tag(value: i32) -> i32 { return value; }
+```
+
+```cryo
+// src/main.cryo
+namespace Main;
+
+import Shapes::{ Tag };                   // a type
+import Labels::{ Tag };                   // a function: no collision
+
+function main() -> i32 {
+    const t: Tag = Tag { id: 3 };         // Shapes's type
+    const n: i32 = Tag(4);                // Labels's function
+    return n - t.id - 1;
+}
 ```
 
 ### 13.4 Visibility
@@ -4025,16 +4724,41 @@ A trait's methods have no visibility of their own: they are reachable wherever t
 This is the mechanism behind hiding iterator engines: a cursor struct can be `private` while its producer returns [`implement Iterator<...>`](#211-opaque-types-implement-trait), so callers consume the sequence through the trait and can never name the concrete type.
 
 ```cryo
-// engine.cryo
+// src/engine.cryo
 namespace app::engine;
-private type struct Cursor { /* ... */ }          // hidden outside app::engine
-public function scan(...) -> implement Iterator<i32> { return Cursor { ... }; }
 
-// main.cryo
+import std::core::iter::{ Iterator };
+
+private type struct Cursor {                      // hidden outside app::engine
+    at: i32;
+    end: i32;
+}
+
+implement trait Iterator<i32> for struct Cursor {
+    next(mut &this) -> Option<i32> {
+        if (this.at == this.end) { return Option::None; }
+        this.at = this.at + 1;
+        return Option::Some(this.at);
+    }
+}
+
+public function scan(count: i32) -> implement Iterator<i32> {
+    return Cursor { at: 0, end: count };
+}
+```
+
+```cryo
+// src/main.cryo
 namespace app;
+
 import app::engine;
-for (x in scan(...)) { ... }                     // fine - never names Cursor
-mut c: Cursor = ...;                             // E0503: `Cursor` is private to `app::engine`
+
+function main() -> i32 {
+    mut total: i32 = 0;
+    for (x in engine::scan(3)) { total = total + x; }          // fine - never names Cursor
+    const c: engine::Cursor = engine::Cursor { at: 0, end: 0 };  // error[E0503]: `Cursor` is private to `app::engine`
+    return total;
+}
 ```
 
 ### 13.5 Re-exports
@@ -4042,22 +4766,53 @@ mut c: Cursor = ...;                             // E0503: `Cursor` is private t
 An `export` declaration lets a module pass names it did not declare on to its own importers. This is how an aggregator presents a flat surface over a directory of files.
 
 ```cryo
-namespace std::future;
+// src/clock/waker.cryo
+namespace app::clock::waker;
 
-module future::waker;                         // structure (section 13.2)
-export future::waker::{ Context, Waker };     // re-export two names
-export future::poll;                          // re-export the whole submodule
+type struct Context { ticks: i32; }
+type struct Waker { id: i32; }
 ```
 
-After this, a file that writes `import std::future;` reaches `future::Context`, `future::Waker` and `future::poll`'s names through the facade (`future::Poll`), and the module `poll` itself (`poll::Poll`). A plain import binds the module and no names from it (section 13.3), so none of these is in scope bare: `Context` alone is refused. `import std::future::{ Context, Waker };` brings those two in bare, and `import std::future::*;` everything the facade offers.
+```cryo
+// src/clock/poll.cryo
+namespace app::clock::poll;
+
+type struct Poll { ready: boolean; }
+```
+
+```cryo
+// src/clock/_module.cryo
+namespace app::clock;
+
+module waker;                                     // structure (section 13.2)
+module poll;
+export app::clock::waker::{ Context, Waker };     // re-export two names
+export app::clock::poll;                          // re-export the whole submodule
+```
+
+```cryo
+// src/main.cryo
+namespace app;
+
+import app::clock;
+
+function main() -> i32 {
+    const context: clock::Context = clock::Context { ticks: 0 };
+    const state: clock::Poll = clock::Poll { ready: true };   // poll's name, through the facade
+    const same: poll::Poll = state;                           // the module poll itself
+    return context.ticks;
+}
+```
+
+After this, a file that writes `import app::clock;` reaches `clock::Context`, `clock::Waker` and `poll`'s names through the facade (`clock::Poll`), and the module `poll` itself (`poll::Poll`). A plain import binds the module and no names from it (section 13.3), so none of these is in scope bare: `Context` alone is refused. `import app::clock::{ Context, Waker };` brings those two in bare, and `import app::clock::*;` everything the facade offers. The standard library's `std::future` presents its children the same way.
 
 **The rule, entire: an `export` grants an importer of this module exactly what the same path would grant if it were imported here** — and it grants this module the same thing, so a module that re-exports a name may also use it without writing the path a second time. The forms mirror `import`:
 
 ```cryo
-export Math::Vector;                  // importers get the module, hence Vector::Vec2
-export Math::Vector::{ Vec2, Vec3 };  // importers get Vec2 and Vec3, as Facade::Vec2
-export Math::Vector as V;             // importers get the name V
-export Math::Vector::{ Vec2 as P2 };  // importers get P2, naming Vec2
+export std::collections::str;                         // importers get the module, hence str::Str
+export std::collections::str::{ Str, Utf8Error };     // importers get Str and Utf8Error, as Facade::Str
+export std::collections::str as text;                 // importers get the name text
+export std::collections::str::{ Str as View };        // importers get View, naming Str
 ```
 
 An export entry takes `as` as an import entry does: `export std::fmt::{ printf as print };` binds `print` in the exporting module and offers it to its importers, where `print`, `Facade::print` and a glob all name `printf` itself.
@@ -4078,12 +4833,28 @@ Because an `export` changes what is *reachable* and never what is *compiled firs
 In a file's scope a name is a module or a type, never both. A module is spelled by any whole-segment suffix of its namespace — `Buffer`, `Gpu::Buffer`, `App::Gpu::Buffer` for `namespace App::Gpu::Buffer;` — once it is imported, and by that suffix inside its own file; a type is spelled by its name once it is declared or imported. A type whose name spells a module reachable from the same scope is a redeclaration, refused at the declaration or import that completed the pair (`E0205`, the same error as declaring a name twice):
 
 ```cryo
+// src/gpu/buffer.cryo
 namespace App::Gpu::Buffer;
-type struct Buffer { handle: u64; }    // E0205: `Buffer` is this module
 
+type struct Buffer { handle: u64; }    // error[E0205]: `Buffer` is this module
+```
+
+```cryo
+// src/gpu/vertex.cryo
+namespace App::Gpu::Vertex;
+
+type struct Point { x: f32; y: f32; }
+```
+
+```cryo
+// src/main.cryo
 namespace App::Main;
+
 import App::Gpu::Vertex;
-type struct Vertex { v: i32; }         // E0205: `Vertex` spells the imported module
+
+type struct Vertex { v: i32; }         // error[E0205]: `Vertex` spells the imported module
+
+function main() -> i32 { return 0; }
 ```
 
 A module may declare a type named like a *different* module, and a type may be reached through its module's path (`Buffer::Handle`) without being imported. The consequence is that a scope segment names exactly one owner, so `Buffer::make` is the module's function or nothing — there is no rule choosing between a module and a same-named type, because no scope holds both.
@@ -4170,9 +4941,12 @@ Pointer indexing is supported: `ptr[0]` is `*ptr`, and `ptr[n]` accesses the n-t
 ```cryo
 import std::core::intrinsics::{ malloc, free };
 
-const buf: mut u8* = malloc(1024);
-buf[0] = 0xFF;
-free(buf);
+function main() -> i32 {
+    const buf: mut u8* = malloc(1024);
+    buf[0] = 0xFF;
+    free(buf);
+    return 0;
+}
 ```
 
 A bare `malloc`, `free` or `realloc` means a declaration in scope, as any bare name does: the module's own `intrinsic function`, an `extern "C"` it declares, or an import. With no such declaration in the writing module the bare name is an **error**, and the fix is to say which one is meant - `libc::free` for the C allocator, `allocator::free` for the Cryo one. There is no freestanding exception: under `no_std` the name is declared (extern or intrinsic), so the rule holds there as everywhere.
@@ -4180,10 +4954,17 @@ A bare `malloc`, `free` or `realloc` means a declaration in scope, as any bare n
 **Heap values (`new` / `delete`):**
 
 ```cryo
-const p: Person* = new Person { name: "Alice", age: 30 };
-const o: Option<i64>* = new Option<i64>::Some(41);
-delete p;
-delete o;
+import std::collections::str::{ Str };
+
+type struct Person { name: Str; age: i32; }
+
+function main() -> i32 {
+    const p: Person* = new Person { name: "Alice", age: 30 };
+    const o: Option<i64>* = new Option<i64>::Some(41);
+    delete p;
+    delete o;
+    return 0;
+}
 ```
 
 `new T { .. }` places a struct literal on the heap and yields a `T*`; `new E::V` does the same for a unit variant.
@@ -4191,12 +4972,35 @@ delete o;
 **Placing a call's value (`new Path(args)`).** `new` followed by a call places the value the call returns and yields a pointer to it:
 
 ```cryo
-const defs: mut DefTable* = new DefTable::new(intern);   // a static method's value
-const cell: Cell<i32>* = new Cell<i32>::make(5);         // a generic type's, its arguments on the type
-const some: Option<i64>* = new Option<i64>::Some(41);    // a variant's
-const pair: (i32, i32)* = new make_pair(3, 4);           // a function's
-const p: geo::Point* = new geo::Point::origin();         // through a module path
-delete defs;
+import std::collections::hashmap;
+
+type struct DefTable {
+    count: i64;
+
+    static new(count: i64) -> DefTable { return DefTable { count: count }; }
+}
+
+type struct Cell<T> {
+    value: T;
+
+    static make(value: T) -> Cell<T> { return Cell { value: value }; }
+}
+
+function make_pair(a: i32, b: i32) -> (i32, i32) { return (a, b); }
+
+function main() -> i32 {
+    const defs: mut DefTable* = new DefTable::new(0);        // a static method's value
+    const cell: Cell<i32>* = new Cell<i32>::make(5);         // a generic type's, its arguments on the type
+    const some: Option<i64>* = new Option<i64>::Some(41);    // a variant's
+    const pair: (i32, i32)* = new make_pair(3, 4);           // a function's
+    const map: hashmap::HashMap<i32, i32>* = new hashmap::HashMap<i32, i32>::new();   // through a module path
+    delete defs;
+    delete cell;
+    delete some;
+    delete pair;
+    delete map;
+    return 0;
+}
 ```
 
 One rule places every value: the call may return a value of any type - a struct, an enum, a tuple or a primitive - and `new` places it the same way, yielding a pointer to that type. The call is the call `Path(args)` written anywhere else: its path is resolved, its arguments checked and moved, and an argument left to inference inferred against the expected pointer's pointee, as for any call. Generic arguments written on a segment before the last are its scope's (`Cell<i32>::make`). The call runs first, then the storage is taken - from the value type's own `Allocate`, if it has one, else from the global allocator - and the value is moved into it. Nothing releases it where the `new` is written: `delete` releases it, its `Drop` first. A struct is not a function, so `new Point(1, 2)` is refused as `Point(1, 2)` is (`E0231`); a call that returns no value leaves nothing to place (`E0200`). A path naming a variant without parentheses names it in an enum only: `new Table::new` after a struct is refused (`E0640`).
@@ -4241,8 +5045,11 @@ implement trait Allocate for struct Node {
     }
 }
 
-const n: Node* = new Node { tag: 2 };   // from g_pool, through Node's implementation
-delete n;                               // Node's release: nothing
+function main() -> i32 {
+    const n: Node* = new Node { tag: 2 };   // from g_pool, through Node's implementation
+    delete n;                               // Node's release: nothing
+    return 0;
+}
 ```
 
 The compiler's own AST nodes are allocated this way: each node struct implements `Allocate` over the arena it reclaims at each target boundary. A generic type's implementation (`implement<T> trait Allocate for struct Cell<T>`) serves each instance's `new` and `delete`. `new Cell<i32> { .. }` allocates the instance `Cell<i32>`, and `new Cell { .. }` written without arguments allocates the instance the literal `Cell { .. }` would be: the one the expected pointer's pointee names, or else the one its field values bind. An implementation for any other type, an enum or a primitive, is refused (`E0312`), since `new` of such a type never calls one. An implementation is checked against the trait as any is ([section 10.2](#102-implementing-a-trait)): an `allocate` written with other parameters, another return type or a receiver is refused (`E0312`), and `release` may be left out, since its default does nothing.
@@ -4256,11 +5063,14 @@ The compiler's own AST nodes are allocated this way: each node struct implements
 ```cryo
 import std::fmt::{ println };
 
-const p: int* = null;
-if (p == null) { println("null"); }
+function main() -> i32 {
+    const p: int* = null;
+    if (p == null) { println("null"); }
 
-const s: string = null;          // string is pointer-shaped
-if (s == null) { println("no name"); }
+    const s: string = null;          // string is pointer-shaped
+    if (s == null) { println("no name"); }
+    return 0;
+}
 ```
 
 A function-pointer type `(A) -> R` is a pointer context too, so an optional
@@ -4284,12 +5094,18 @@ Dereferencing a null pointer is undefined behaviour. For "may be absent" semanti
 
 ### 14.4 NonNull
 
-`core::pointer::NonNull<T>` is a thin wrapper around `T*` that statically guarantees non-nullness. Containers and smart pointers in the standard library use `NonNull<T>` internally so they never have to defensively null-check.
+`core::pointer::NonNull<T>` is a thin wrapper around `T*` that is never null. `NonNull::new` checks its pointer once and panics if it is null, so code holding a `NonNull<T>` never checks again. Containers and smart pointers in the standard library use `NonNull<T>` internally for that reason.
 
 ```cryo
-import core::pointer::NonNull;
+import std::core::intrinsics::{ malloc, free };
+import std::core::pointer::{ NonNull };
 
-const non_null: NonNull<u8> = NonNull::new(buf).unwrap();
+function main() -> i32 {
+    const buf: mut u8* = malloc(16);
+    const non_null: NonNull<u8> = NonNull::new(buf);   // a null `buf` would stop the program here
+    free(non_null.as_pointer());
+    return 0;
+}
 ```
 
 ---
@@ -4376,9 +5192,17 @@ At those destinations, release the old value yourself. `Array::set` is the canon
 A local filled member by member has no single moment at which the whole value becomes live, so each member is tracked on its own:
 
 ```cryo
-mut p: Pair;          // nothing live yet
-p.a = make();         // p.a live; p.b still uninitialized
-                      // scope exit releases p.a, and only p.a
+import std::collections::string::{ String };
+
+type struct Pair { a: String; b: String; }
+
+function make() -> String { return String::from("a"); }
+
+function main() -> i32 {
+    mut p: Pair;          // nothing live yet
+    p.a = make();         // p.a live; p.b still uninitialized
+    return 0;             // scope exit releases p.a, and only p.a
+}
 ```
 
 Releasing `p` as a whole here would run `Drop` over `p.b`'s uninitialized stack memory - a `free` of whatever the stack happened to hold, not a leak.
@@ -4386,9 +5210,17 @@ Releasing `p` as a whole here would run `Drop` over `p.b`'s uninitialized stack 
 **A user `drop` runs in addition to field drop-glue, not instead of it.** After a type's own `drop` body returns, its droppable fields are released for it, exactly as they would be for the same type with no `Drop` impl at all. A destructor therefore releases only what the *type itself* owns beyond its fields - a raw handle, an OS resource - and never has to release a field by hand:
 
 ```cryo
+type struct Buffer { size: i64; }
+
+implement trait Drop for struct Buffer {
+    drop(mut &this) -> void { }
+}
+
 type struct Owner { inner: Buffer; }        // Buffer implements Drop
 
-implement trait Drop for Owner {
+function shutdown() -> void { }
+
+implement trait Drop for struct Owner {
     drop(mut &this) -> void {
         shutdown();                         // `inner` is released after this returns
     }
@@ -4400,9 +5232,21 @@ implement trait Drop for Owner {
 **A destructor cannot move a field of `this` out** (`E0453`). Handing a field to `mem::drop`, matching on it by value, or binding it to a local copies its owning handle into a second owner, and field glue releases the field again when `drop` returns. A destructor that must release a field before the rest of its body runs swaps a replacement in and drops what comes out:
 
 ```cryo
-implement trait Drop for Session {
+import std::core::mem;
+
+type struct Socket { handle: i32; }
+
+implement trait Drop for struct Socket {
+    drop(mut &this) -> void { }
+}
+
+type struct Session { socket: Option<Socket>; }
+
+function log_closed() -> void { }
+
+implement trait Drop for struct Session {
     drop(mut &this) -> void {
-        mem::drop(this.socket);             // E0453: released again after the body
+        mem::drop(this.socket);             // error[E0453]: released again after the body
 
         mut closing: Option<Socket> = Option::None;
         mem::swap(&closing, &this.socket);  // the field now holds None
@@ -4415,17 +5259,9 @@ implement trait Drop for Session {
 > **A value is released exactly once.** Whichever way a value leaves - the end
 > of its scope, an assignment over it, a move into a call, a `match` that takes
 > its payload, a partial move, a `break` or a `return` - the compiler runs its
-> `drop` once, so a `drop` need not guard against running twice:
->
-> ```cryo
-> import std::core::intrinsics::{ free };
->
-> implement trait Drop for Buffer {
->     drop(mut &this) -> void {
->         free(this.data);
->     }
-> }
-> ```
+> `drop` once, so a `drop` need not guard against running twice: the `Buffer`
+> destructor at the start of [section 15.2](#152-the-drop-trait) frees its data
+> with no check that it has not already done so.
 >
 > A destructor runs on every value it is given, though. In the swap above, the
 > `None` swapped into the field is a value of its own, and the field glue
@@ -4476,9 +5312,20 @@ References (`&T` / `mut &T`) and raw pointers borrow; passing `&x` keeps `x` usa
 A generic body is checked once, over its own type parameters, and not again for each instance: a value of a parameter that no bound in scope makes `Copy` ([section 15.1](#151-the-copy-trait)) is moved where it is used, whatever the calls instantiate the body at. So `function twice<T>(p: T) -> (T, T) { return (p, p); }` is refused (`E0452`) even when every call passes an integer, and is accepted written `where T: Copy`; a field read by value through `&this` in a method of `Holder<T>` (`return this.value;`) is refused the same way (`E0453`) unless `T` is bounded `Copy`. This holds for a function nothing calls, for a trait's default method, and for an `async` function or method, whose body is checked under its own bounds and its owner's.
 
 ```cryo
-const a: Buffer = make_buffer(1024);
-const b: Buffer = a;   // moves a -> b
-use(a);                // error E0452: use of moved value `a`
+import std::collections::array::{ Array };
+
+type struct Buffer { bytes: Array<u8>; }
+
+function make_buffer(size: i64) -> Buffer { return Buffer { bytes: Array::with_capacity(size) }; }
+
+function consume(buffer: Buffer) -> void { }
+
+function main() -> i32 {
+    const a: Buffer = make_buffer(1024);
+    const b: Buffer = a;   // moves a -> b
+    consume(a);            // error[E0452]: use of moved value `a`
+    return 0;
+}
 ```
 
 Two move/ownership hazards that are unambiguous memory errors, called out as their own hard-error classes for clearer diagnostics, are:
@@ -4488,9 +5335,16 @@ Two move/ownership hazards that are unambiguous memory errors, called out as the
 - **A field moved out on some paths only** (`E0453`) - a field moved out of a local runs its owner's release without that field at scope exit, which is sound only when the move certainly happened.  So a field may be moved out of a local of a struct with no destructor at the nesting level the local is declared at, and is refused inside an `if`, `match` or loop body, on the right of `&&` or `||`, and in an arm of `?:` or of an `if` expression entered after the local's declaration - each runs on some paths only.  A local declared inside a loop body, a branch or an arm is created and released within that one pass, so a field moved out of it at its own level is moved on every path to its release:
 
 ```cryo
-for (pair in source) {
-    const entry: Pair<K, V> = pair;
-    out.insert(entry.first, entry.second);   // both fields moved; `entry` releases nothing
+import std::collections::array::{ Array };
+import std::collections::hashmap::{ HashMap };
+import std::collections::string::{ String };
+import std::core::pair::{ Pair };
+
+function index(source: Array<Pair<String, i64>>, out: mut &HashMap<String, i64>) -> void {
+    for (pair in source) {
+        const entry: Pair<String, i64> = pair;
+        out.insert(entry.first, entry.second);   // both fields moved; `entry` releases nothing
+    }
 }
 ```
 
@@ -4563,21 +5417,29 @@ therefore read the caller's locals, and update shared state through a
 `Mutex` or an atomic, whose operations all take `&this`:
 
 ```cryo
-const words: [String] = [String::from("a"), String::from("bc")];
-const total: Mutex<i64> = Mutex::<i64>::new(0);
-thread::scope((s: mut &thread::Scope) -> void {
-    s.spawn(() -> void { mut g = total.lock(); *g.as_mutable_pointer() += words[0].length() as i64; });
-    s.spawn(() -> void { mut g = total.lock(); *g.as_mutable_pointer() += words[1].length() as i64; });
-});
-// both threads are joined; `total` holds 3
+import std::collections::string::{ String };
+import std::sync::atomic::{ Atomic, MemoryOrder };
+import std::sync::mutex::{ Mutex };
+import std::thread;
 
-const hits: Atomic<u64> = Atomic::<u64>::new(0);
-thread::scope((s: mut &thread::Scope) -> void {
-    for (mut t: i64 = 0; t < 4; t = t + 1) {
-        s.spawn(() -> void { hits.fetch_add(1, MemoryOrder::Relaxed); });
-    }
-});
-// `hits` holds 4: each thread borrowed the one cell
+function main() -> i32 {
+    const words: [String] = [String::from("a"), String::from("bc")];
+    const total: Mutex<i64> = Mutex::<i64>::new(0);
+    thread::scope((s: mut &thread::Scope) -> void {
+        s.spawn(() -> void { mut g = total.lock(); *g.as_mutable_pointer() += words[0].length() as i64; });
+        s.spawn(() -> void { mut g = total.lock(); *g.as_mutable_pointer() += words[1].length() as i64; });
+    });
+    // both threads are joined; `total` holds 3
+
+    const hits: Atomic<u64> = Atomic::<u64>::new(0);
+    thread::scope((s: mut &thread::Scope) -> void {
+        for (_ in 0..4) {
+            s.spawn(() -> void { hits.fetch_add(1, MemoryOrder::Relaxed); });
+        }
+    });
+    // `hits` holds 4: each thread borrowed the one cell
+    return 0;
+}
 ```
 
 `Scope::spawn` returns a `ScopedJoinHandle<T>` for the body's result, and
@@ -4588,13 +5450,18 @@ the thread was joined when the scope ended, and the handle still holds what it
 returned.
 
 ```cryo
-const values: [i64] = [1, 2, 3, 4];
-const total: i64 = thread::scope((s: mut &thread::Scope) -> i64 {
-    const left = s.spawn(() -> i64 { return values[0] + values[1]; });
-    const right = s.spawn(() -> i64 { return values[2] + values[3]; });
-    return left.join().unwrap() + right.join().unwrap();
-});
-// `total` holds 10
+import std::thread;
+
+function main() -> i32 {
+    const values: [i64] = [1, 2, 3, 4];
+    const total: i64 = thread::scope((s: mut &thread::Scope) -> i64 {
+        const left = s.spawn(() -> i64 { return values[0] + values[1]; });
+        const right = s.spawn(() -> i64 { return values[2] + values[3]; });
+        return left.join().unwrap() + right.join().unwrap();
+    });
+    // `total` holds 10
+    return (total - 10) as i32;
+}
 ```
 
 The guarantee holds only while the handle stays inside the scope's body. The
@@ -4622,9 +5489,14 @@ a closure written without `move`, which borrows from the spawning function;
 the error's fix writes `move`:
 
 ```cryo
-const n: i32 = 21;
-const h: thread::JoinHandle<i32> = thread::spawn(move () -> i32 { return n * 2; });
-const r: i32 = h.join().unwrap();   // 42
+import std::thread;
+
+function main() -> i32 {
+    const n: i32 = 21;
+    const h: thread::JoinHandle<i32> = thread::spawn(move () -> i32 { return n * 2; });
+    const r: i32 = h.join().unwrap();   // 42
+    return r - 42;
+}
 ```
 
 `join` returns `Result<T, PanicInfo>`. Under the unwinding strategy a panic in
@@ -4703,10 +5575,19 @@ The rules, each with where it is stated:
    temporary at its statement's end), or assigned (`E0450`):
 
    ```cryo
-   const r: &String = &name;
-   mem::drop(name);            // E0450: `name` is released while a borrow of it is used
-   print(r);                   // the borrow is used here
+   import std::collections::string::{ String };
+   import std::core::mem;
+   import std::fmt;
+
+   function release_while_borrowed(name: String) -> void {
+       const r: &String = &name;
+       mem::drop(name);            // E0450 once loans are checked: `name` is released while a borrow of it is used
+       fmt::println(r.as_str());   // the borrow is used here
+   }
    ```
+
+   1.0 does not check loans yet (see the rollout table below), so this function is
+   still accepted, and calling it reads released memory.
 
    This includes a `match` subject while a binding the match made into it is used:
    `o = Option::None;` in an arm that later reads the payload it bound is refused.
@@ -4875,11 +5756,17 @@ Each of these sites asks the same two questions in the same order: whether a tra
 **An owner read as its view.** A value whose type implements `Deref` with a `Target` that is the declared type, where that target is `Copy`, is read as its target at each of these sites: `*value.deref()`, copied out of storage the value owns. So a `String` is passed, bound, returned, assigned or stored where a `Str` is declared, and a `PathBuf` where a `Path` is:
 
 ```cryo
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+
 function length_of(text: Str) -> i64 { return text.length() as i64; }
 
-const name: String = String::from("ada");
-length_of(name);                              // length_of(*name.deref())
-const view: Str = name;                       // name is read, not moved
+function main() -> i32 {
+    const name: String = String::from("ada");
+    length_of(name);                              // length_of(*name.deref())
+    const view: Str = name;                       // name is read, not moved
+    return 0;
+}
 ```
 
 The owner is borrowed for the read and stays whole; the view is valid while the owner is, and an owner that is a temporary lives to the end of its statement. The read is one step: a `Box<String>` is not read as a `Str`, and a target that is not `Copy` is not copied out (a `Box<String>` where a `String` is declared is refused, `E0214`). A reference to an owner is not an owner: `&String` where a `Str` is declared is a mismatch. The read and a converter are not chained either: a `String` where a converter's parameter type, not its result, is the `Deref` target (`fmt::println(name)`, whose parameter is `Arguments`, converted from a `Str`) is refused; write `name.as_str()` or an f-string.
@@ -5023,8 +5910,18 @@ An ADT enum (variants with payloads) is laid out as a tag (`i32`) followed by a 
 `sizeof(T)` and `alignof(T)` return compile-time `u64` constants reflecting the type's chosen layout - including any `![repr]` or `![align]` directives applied to it. They are the recommended way to verify FFI struct layout against a C header in a test:
 
 ```cryo
+![config(testing)]
+namespace MyApp::Tests::Layout;
+
 import std::test::assert::{ expect_equal };
 import std::test::error::{ TestError };
+
+/// C's `struct timespec` on a 64-bit target.
+![repr(C)]
+type struct timespec {
+    tv_sec: i64;
+    tv_nsec: i64;
+}
 
 ![test]
 function timespec_matches_c() -> Result<(), TestError> {
@@ -5165,18 +6062,31 @@ Every construct that is skipped or approximated is recorded and printed as a per
 
 To import only a header's function prototypes - suppressing all struct/enum/typedef emission - apply the **`![functions_only]`** directive to the extern-module block. It is valid only on a C-import extern module:
 
+```c
+// src/api.h
+typedef struct { int level; } Settings;   // skipped under functions_only
+int scale(int level);
+```
+
 ```cryo
+// src/main.cryo
 ![functions_only]
 extern module c := "C" {
-    #include "./api.h"   // import c::do_thing(...) etc.; skip the header's types
+    #include "./api.h"   // binds c::scale; the header's types are skipped
+}
+
+function main() -> i32 {
+    return 0;
 }
 ```
+
+A prototype that names one of the skipped types is still bound, through the type's C layout: a pointer to a record as `void*`, a record by value as storage of its size and alignment, an enum as the integer type C gives it.
 
 An aliased import block holds **only** `#include` directives, never Cryo declarations; conversely, a plain `extern "C"` block (section 17.1) holds **only** hand-written Cryo signatures, never `#include`. Don't also hand-declare a symbol that an imported header already defines (e.g. `puts` from `<stdio.h>`) - reach it through the alias (`c::puts`) instead.
 
 ### 17.3 Calling Cryo from C
 
-Cryo emits each declaration under its [mangled symbol name](cryo-mangling-spec.md). To make a function callable from C, apply **`![no_mangle]`** to its definition: it then ships under its bare declared identifier, which your C header declares directly.
+Cryo emits each declaration under its [mangled symbol name](../compiler/docs/cryo-mangling-spec.md). To make a function callable from C, apply **`![no_mangle]`** to its definition: it then ships under its bare declared identifier, which your C header declares directly.
 
 ```cryo
 function cryo_add(a: i32, b: i32) -> i32 { return a + b; } ![no_mangle]
@@ -5231,6 +6141,8 @@ static_assert(sizeof(Color) == 4, "Color must be 4 bytes to match the C ABI");
 
 ```cryo
 const CAPACITY: i64 = 512;
+type struct Grid { cells: [u8; CAPACITY]; }
+
 static_assert(CAPACITY == 512, "the wire format fixes the capacity");
 static_assert(sizeof(Grid) == CAPACITY);
 ```
@@ -5243,14 +6155,16 @@ Cryo supports `async` / `await` as a first-class language feature. An `async` fu
 
 The model is **stackless**. A future is an ordinary struct with no hidden heap allocation, no separate stack, and no runtime machinery of its own - `async` is a compile-time transformation, and the executor that drives futures is an ordinary library (`std::future`), not part of the language.
 
-This section describes the surface. For how the lowering and the runtime are built - and why futures are never pinned - see [`docs/async-internals.md`](./async-internals.md).
+This section describes the surface. For how the lowering and the runtime are built - and why futures are never pinned - see [`compiler/docs/async-internals.md`](../compiler/docs/async-internals.md).
 
 ### 18.1 Async Functions
 
 `async` before `function` makes the function asynchronous. The declared return type is the value the function eventually produces, **not** the future:
 
 ```cryo
-import std::future;
+async function ready_value(n: i64) -> i64 {
+    return n;
+}
 
 async function add_later(a: i64, b: i64) -> i64 {
     const base: i64 = await ready_value(a);
@@ -5263,9 +6177,16 @@ async function add_later(a: i64, b: i64) -> i64 {
 An `async` function may return `void`, be generic, and be declared in any order relative to its callers:
 
 ```cryo
-async function log_it(msg: Str) -> void { ... }
+import std::collections::str::{ Str };
+import std::fmt;
 
-async function first<T>(a: T, b: T) -> T { ... }
+async function log_it(message: Str) -> void {
+    fmt::println(message);
+}
+
+async function first<T>(a: T, b: T) -> T {
+    return a;
+}
 ```
 
 ### 18.2 The `await` Operator
@@ -5273,12 +6194,39 @@ async function first<T>(a: T, b: T) -> T { ... }
 `await` suspends the enclosing `async` body until its operand - which must implement `Future` - completes, and evaluates to that future's output.
 
 ```cryo
-const n: i64 = await add_later(1, 2);
+async function add_later(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+async function three() -> i64 {
+    const n: i64 = await add_later(1, 2);
+    return n;
+}
 ```
 
 `await` is an ordinary prefix operator and may appear **anywhere an expression may appear**: in a condition, a loop body, an operand of a larger expression, a `match` subject, a `match` arm body, and a `match` arm guard.
 
 ```cryo
+import std::collections::array::{ Array };
+
+type enum Status {
+    Clean;
+    Dirty(i64);
+}
+
+/// Numbers to drain, in reverse order of `pop`.
+type struct Queue {
+    items: Array<i64>;
+
+    async has_more(&this) -> boolean { return !this.items.is_empty(); }
+
+    async pop(mut &this) -> i64 { return this.items.pop().unwrap(); }
+
+    async status(&this) -> Status { return Status::Clean; }
+
+    async can_retry(&this) -> boolean { return false; }
+}
+
 async function drain(mut q: Queue) -> i64 {
     mut total: i64 = 0;
     while (await q.has_more()) {
@@ -5299,9 +6247,12 @@ async function drain(mut q: Queue) -> i64 {
 `await` is defined in terms of one trait, from `std::future`:
 
 ```cryo
+import std::future::poll::{ Poll };
+import std::future::waker::{ Context };
+
 type trait Future {
     type Output;
-    poll(mut &this, cx: Context*) -> Poll<Output>;
+    poll(mut &this, cx: Context*) -> Poll<This::Output>;
 }
 ```
 
@@ -5316,12 +6267,26 @@ type trait Future {
 The bound is written `Future<T>`, which binds the associated `Output` positionally (see [section 10.5](#105-associated-types)):
 
 ```cryo
-function drive<F, R>(fut: F) -> R where F: Future<R> { ... }
+import std::future;
+import std::future::traits::{ Future };
+
+function drive<F, R>(fut: F) -> R where F: Future<R> {
+    return future::block_on(fut);
+}
 ```
 
 Hand-written futures are ordinary types implementing the trait, and are indistinguishable to `await` from compiler-generated ones:
 
 ```cryo
+import std::future::poll::{ Poll };
+import std::future::traits::{ Future };
+import std::future::waker::{ Context };
+
+type struct Countdown {
+    n: i64;
+    total: i64;
+}
+
 implement trait Future for struct Countdown {
     type Output = i64;
 
@@ -5362,9 +6327,17 @@ type struct Counter {
         return this.base + n + step;
     }
 
-    async consume(this) -> i64 { ... }
+    async consume(this) -> i64 {
+        return this.base;
+    }
 
-    static async make(n: i64) -> Counter { ... }
+    static async make(n: i64) -> Counter {
+        return Counter { base: n };
+    }
+}
+
+async function tick() -> i64 {
+    return 1;
 }
 ```
 
@@ -5375,28 +6348,32 @@ A `&this` / `mut &this` receiver stays borrowed for the whole operation, includi
 A trait method may be `async`, with or without a default body:
 
 ```cryo
-type trait AsyncRead {
-    async read(mut &this, buf: Array<u8>) -> AsyncIo;
+import std::collections::array::{ Array };
 
-    /// A default body, written once over `read`.
-    async read_exact(mut &this, buf: Array<u8>) -> AsyncIo {
-        mut io: AsyncIo = await this.read(buf);
-        while (io.is_short()) {
-            io = await this.read(io.take_buffer());
-        }
-        return io;
+type trait Source {
+    async next_chunk(mut &this) -> Array<u8>;
+
+    /// A default body, written once over `next_chunk`.
+    async two_chunks_length(mut &this) -> i64 {
+        const first: Array<u8> = await this.next_chunk();
+        const second: Array<u8> = await this.next_chunk();
+        return first.length() + second.length();
     }
 }
 ```
 
-Each implementation's `async` method lowers to its own state machine, so two implementors return two *different* concrete future types while the trait declares one signature. This is expressed with an implicit associated type: `async read(...) -> AsyncIo` declares an associated future type and returns it, and each `implement trait` block binds that associated type to its own generated future. Default bodies are instantiated per implementation and may be overridden.
+Each implementation's `async` method lowers to its own state machine, so two implementors return two *different* concrete future types while the trait declares one signature. This is expressed with an implicit associated type: `async next_chunk(...) -> Array<u8>` declares an associated future type and returns it, and each `implement trait` block binds that associated type to its own generated future. Default bodies are instantiated per implementation and may be overridden.
 
-A generic consumer needs only the trait bound. The future's own bound is implied by the trait and is never respelled at the use site:
+A generic consumer needs only the trait bound. The future's own bound is implied by the trait and is never respelled at the use site, as with the standard library's `AsyncRead`:
 
 ```cryo
-async function slurp<S>(mut s: S, buf: Array<u8>) -> AsyncIo
+import std::collections::string::{ String };
+import std::io::error::{ IoError };
+import std::io::traits::{ AsyncRead };
+
+async function first_line<S>(mut s: S) -> Result<String, IoError>
 where S: AsyncRead {
-    return await s.read(buf);
+    return await s.read_line(1024);
 }
 ```
 
@@ -5421,10 +6398,14 @@ The last rule has a different reason: a suspend and an edge out of an awaiting l
 Each suspension runs on a fresh frame, which is why frame addresses do not survive one:
 
 ```cryo
+async function tick() -> i64 {
+    return 1;
+}
+
 async function bad(n: i64) -> i64 {
     const p: i64* = &n;          // address into this frame
     const step: i64 = await tick();
-    return *p + step;            // E0455: `p` is dangling here
+    return *p + step;            // error[E0455]: `p` is dangling here
 }
 
 async function good(n: i64) -> i64 {
@@ -5465,7 +6446,14 @@ A future does nothing until something polls it. `std::future` provides two drive
 ```cryo
 import std::future;
 
-const n: i64 = future::block_on(add_later(1, 2));
+async function add_later(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+function main() -> i32 {
+    const n: i64 = future::block_on(add_later(1, 2));
+    return (n - 3) as i32;
+}
 ```
 
 **`Executor`** is the real runtime: a worker pool with a ready queue, a reactor for I/O and timer readiness, a blocking pool for work no reactor can drive, and `catch_unwind` isolation at the poll boundary so one panicking task cannot take down a worker. Under `--panic=unwind` a task that panics writes the same `panicked at <file>:<line>:<column> in <function>: <message>` report a thread's caught panic writes, and its handle is awaited or joined as `Err(JoinError::Panicked(info))`.
@@ -5477,13 +6465,22 @@ A task hands its own blocking work - a closure - to the pool with `Task::spawn_b
 The pool creates threads only on demand and only when none is idle, so its ceiling costs nothing until the work arrives; jobs beyond it queue. Because one pool serves every offloading caller in an executor, that ceiling has to cover their combined in-flight count — a caller that holds one job while waiting on a second deadlocks against a ceiling too low to run both. The default is deliberately generous; `Executor::with_threads_and_blocking` overrides it.
 
 ```cryo
-mut ex: Executor = Executor::new();
+import std::future::executor::{ Executor, JoinError, JoinHandle };
 
-mut h1: JoinHandle<i64> = ex.spawn(work(1));
-mut h2: JoinHandle<i64> = ex.spawn(work(2));
+async function work(n: i64) -> i64 {
+    return n * 10;
+}
 
-const a: Result<i64, JoinError> = h1.join();
-const b: Result<i64, JoinError> = h2.join();
+function main() -> i32 {
+    mut ex: Executor = Executor::new();
+
+    mut h1: JoinHandle<i64> = ex.spawn(work(1));
+    mut h2: JoinHandle<i64> = ex.spawn(work(2));
+
+    const a: Result<i64, JoinError> = h1.join();
+    const b: Result<i64, JoinError> = h2.join();
+    return 0;
+}
 ```
 
 Inside a task - an `async function main`, or any future an executor drives - `Task::spawn` starts another future on the executor polling the caller, and the task awaits the handle rather than blocking a worker on `join`. Each worker records its executor for the thread, which is where `Task::spawn` finds it; on any other thread there is no executor to find, and the call panics at its own place.
@@ -5526,10 +6523,14 @@ async function main() -> i32 {
 `Sleep` completes after a delay, using the reactor's deadline chain rather than blocking a thread:
 
 ```cryo
-import std::time;
+import std::future::timer::{ Sleep };
+import std::time::clock::{ Instant };
+import std::time::duration::{ Duration };
 
-await Sleep::new(Duration::from_milliseconds(50));
-await Sleep::until(deadline);
+async function pause(deadline: Instant) -> void {
+    await Sleep::new(Duration::from_milliseconds(50));
+    await Sleep::until(deadline);
+}
 ```
 
 The `Futures` namespace composes futures. Each takes two futures and nests for higher arities:
@@ -5545,9 +6546,19 @@ The `Futures` namespace composes futures. Each takes two futures and nests for h
 The duration comes first, so the deadline reads before the work it bounds:
 
 ```cryo
-match (await Futures::timeout(Duration::from_seconds(5), fetch(url))) {
-    Result::Ok(body) => { ... }
-    Result::Err(_)   => { ... }   // timed out
+import std::collections::str::{ Str };
+import std::future::combinator::{ Futures };
+import std::time::duration::{ Duration };
+
+async function fetch(url: Str) -> i32 {
+    return 200;
+}
+
+async function status(url: Str) -> i32 {
+    match (await Futures::timeout(Duration::from_seconds(5), fetch(url))) {
+        Result::Ok(code) => { return code; }
+        Result::Err(_)   => { return 0; }   // timed out
+    }
 }
 ```
 
@@ -5564,6 +6575,10 @@ Because a future owns the resources of an in-flight operation, cancellation is c
 A program awaits the sockets' `async` methods. `TcpListener::bind` leaves the listener non-blocking; `listener.accept()` takes the next connection, `TcpStream::connect(address)` makes one, `stream.read_some(limit)` reads what has arrived as an owned `Array<u8>` (empty once the peer closes its end), and `stream.write_all(bytes)` writes every byte of an owned `Array<u8>`. `UdpSocket` has `send_to(bytes, destination)` and `receive_from(limit)`, and once `connect` has pinned a peer `send(bytes)` and `receive(limit)`. What a method writes is taken owned and what it reads is handed back owned, because a borrowed slice cannot be held across a suspension (`E0455`).
 
 ```cryo
+import std::collections::array::{ Array };
+import std::io::error::{ IoError };
+import std::net::socket::tcp::{ TcpListener, TcpStream };
+
 async function echo(listener: TcpListener) -> Result<(), IoError> {
     mut server: TcpListener = listener;
     mut stream: TcpStream = (await server.accept())?;
@@ -5579,10 +6594,14 @@ A method's future can be raced or given a deadline like any other. Dropping it c
 The `AsyncRead` and `AsyncWrite` traits ([section 18.6](#186-async-trait-methods)) abstract over transports, so protocol code is written once and runs over plain TCP or TLS:
 
 ```cryo
+import std::collections::str::{ Str };
+import std::io::error::{ IoError };
+import std::io::traits::{ AsyncWrite };
+
 async function greet<S>(mut conn: S) -> Result<(), IoError>
 where S: AsyncWrite {
-    await conn.write_all(Str::new("HELLO\r\n").as_bytes().to_array());
-    return Result::Ok(());
+    conn.queue(Str::new("HELLO"))?;
+    return await conn.send(Str::new("\r\n"));
 }
 ```
 
@@ -5670,18 +6689,21 @@ The standard library follows a small set of conventions that user code is encour
 ```cryo
 import std::random;
 
-const roll: i32 = random::range(1, 7);          // 1 to 6: `high` is excluded
-const offset: f64 = random::range(-0.5, 0.5);   // any integer type, f32 or f64
-const unit: f64 = random::float();              // in [0.0, 1.0)
-const heads: boolean = random::boolean();
-const key: u64 = random::value::<u64>();        // any integer width, boolean, f32/f64, char
+function main() -> i32 {
+    const roll: i32 = random::range(1, 7);          // 1 to 6: `high` is excluded
+    const offset: f64 = random::range(-0.5, 0.5);   // any integer type, f32 or f64
+    const unit: f64 = random::float();              // in [0.0, 1.0)
+    const heads: boolean = random::boolean();
+    const key: u64 = random::value::<u64>();        // any integer width, boolean, f32/f64, char
 
-mut cards: [i32; 5] = [1, 2, 3, 4, 5];
-random::shuffle(&cards);                         // in place, every order equally likely
-const drawn: i32 = match (random::choose(&cards)) {   // Option<&T>: None for an empty slice
-    Option::Some(card) => { *card }
-    Option::None => { 0 }
-};
+    mut cards: [i32; 5] = [1, 2, 3, 4, 5];
+    random::shuffle(&cards);                         // in place, every order equally likely
+    const drawn: i32 = match (random::choose(&cards)) {   // Option<&T>: None for an empty slice
+        Option::Some(card) => { *card }
+        Option::None => { 0 }
+    };
+    return 0;
+}
 ```
 
 `range` panics unless `low < high`, and for floats unless the span is finite. Every draw is uniform: an integer range rejects the draws that would make some values likelier than others rather than taking a remainder, and a float range never returns `high`. `shuffle` and `choose` take anything that converts to a `Slice<T>` - a fixed array, an `Array<T>`, a slice - and `choose` borrows the element in place rather than copying it out.
@@ -5692,9 +6714,13 @@ A sequence that must repeat - a test, a simulation, a replayable game - comes fr
 import std::random::generator::{ Rng };
 import std::random::source::{ RandomSource };
 
-mut generator: Rng = Rng::from_seed(42);        // the same seed draws the same values
-const first: i32 = generator.next_range(1, 7);
-generator.shuffle(&cards);
+function main() -> i32 {
+    mut generator: Rng = Rng::from_seed(42);        // the same seed draws the same values
+    const first: i32 = generator.next_range(1, 7);
+    mut cards: [i32; 5] = [1, 2, 3, 4, 5];
+    generator.shuffle(&cards);
+    return 0;
+}
 ```
 
 `Rng::for_current_thread()` is the thread's generator the free functions use, for code written against `R: RandomSource`, such as a `distribution` sampler. `Rng` is xoshiro256**: fast and statistically strong, but its output can be predicted from what it has produced, so it is **not for cryptography**. Keys, tokens and nonces come from `secure::SecureRng`, which reads the operating system's cryptographic generator (`getrandom` on Linux, `RtlGenRandom` on Windows) and has the same methods.
@@ -5736,6 +6762,10 @@ function addition_is_commutative() -> Result<(), TestError> {
 function expensive_integration_test() -> Result<(), TestError> {
     // Run only when the user passes --ignored.
     return expect(setup_real_environment(), "environment ready");
+}
+
+function setup_real_environment() -> boolean {
+    return true;
 }
 
 ![test]
