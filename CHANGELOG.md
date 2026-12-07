@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The section of a version is the body of its GitHub release.
 
+## [Unreleased]
+
+### Fixed
+
+- A `for` loop in a generic function over a value that is neither an
+  `Iterator` nor `Iterable` - such as `&Array<T>` - is refused with E0306,
+  as the same loop outside a generic function is, instead of stopping with
+  an internal compiler error.
+
 ## [1.0.0-rc.1] - 2026-12-07
 
 The first release candidate for Cryo 1.0, and the first published release.
