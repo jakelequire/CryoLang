@@ -3,7 +3,7 @@
 ## Supported versions
 
 Security fixes go into the newest release, including a pre-release such as
-1.0.0-rc.1. Older releases are not patched; upgrade to the newest one.
+1.0.0-rc.2. Older releases are not patched; upgrade to the newest one.
 
 ## What counts
 

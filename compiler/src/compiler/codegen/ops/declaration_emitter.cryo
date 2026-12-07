@@ -482,20 +482,25 @@ type struct DeclarationEmitter {
         // set_args/set_env prologue below): a freestanding entry is a
         // separate `![naked] _start`, and `main` - if present - keeps its
         // declared signature.
-        if (is_program_main && param_count == 0 && !this.ctx.options.freestanding()) {
+        if (is_program_main && !this.ctx.options.freestanding()) {
             // The C ABI entry point is
             // `int main(int argc, char** argv, char** envp)`.  The C
             // runtime always passes all three, and the stdlib reads argv
             // through `set_args` and envp through `set_env` (both called
             // from the synthesized prologue in `codegen_function_prologue`
             // below), backing `std::env::args()` / `std::env::vars()`.
-            // User source still writes `function main() -> int`; we
-            // silently widen the LLVM signature to take argc/argv/envp.
-            // This widening is not expressible in the ABI seam (it adds
+            // User source writes `function main() -> int`, or
+            // `main(argc: i32, argv: string*)`, which binds the first two
+            // (sema refuses any other parameter list); either is widened to
+            // take argc/argv/envp.  This widening is not expressible in the ABI seam (it adds
             // synthetic parameters not in the source signature), so it
             // stays open-coded here.  `envp` shares argv's `char**` type.
-            const ret_ty: LType = this.map_return_type(node_decl);
+            mut ret_ty: LType = this.map_return_type(node_decl);
             if (!ret_ty.is_valid()) { return; }
+            // The C runtime reads `main`'s value as the exit code, so a `void`
+            // `main` returns an `i32` too: 0 (`codegen_return`,
+            // `codegen_function_epilogue`).
+            if (LType::kind_of(ret_ty.raw) == LTypeKind::Void) { ret_ty = LType::i32(); }
             const argv_ty: LType = LType::pointer_to(LType::pointer_to(LType::i8()));
             const buf: mut void* = libc::malloc(3 * 8);
             const slots: mut (mut void*)* = buf as mut (mut void*)*;
@@ -517,8 +522,15 @@ type struct DeclarationEmitter {
                 const extra: [TypeRef] = SymbolResolver::caller_location_params(this.get_arena());
                 for (mut ci: i64 = 0; ci < extra.length(); ci++) { params.push(extra[ci]); }
             }
+            // A freestanding entry calls `main() -> i32` too.
+            const returns_void: boolean = LType::kind_of(this.map_return_type(node_decl).raw) == LTypeKind::Void;
+            const return_type: TypeRef = if (is_program_main && returns_void) {
+                this.get_arena().get_i32()
+            } else {
+                node.resolved_return_type
+            };
             const plan: SignaturePlan = this.abi.classify_signature(
-                params, node.resolved_return_type, node.is_variadic);
+                params, return_type, node.is_variadic);
             if (!plan.llvm_fn_type.is_valid()) { return; }
             fn_type = plan.llvm_fn_type;
             if (plan.sret_slot) {
@@ -1317,6 +1329,11 @@ type struct DeclarationEmitter {
         if (started && node.is_thread_local) {
             this.refuse_computed_thread_local(node, init_expr);
         }
+        // A freestanding entry calls `main` directly, and nothing runs the
+        // constructors that would compute the value.
+        if (started && !node.is_thread_local && this.ctx.options.freestanding()) {
+            this.refuse_freestanding_computed_global(node, init_expr);
+        }
         if (!init.is_valid()) {
             init = LType::const_null(ty);
         }
@@ -1348,6 +1365,18 @@ type struct DeclarationEmitter {
         d = d.at_with_label(init_expr.span, "not a constant");
         d = d.with_note("every thread's copy of a thread-local starts from its initializer as static data; a computed value would reach the main thread's copy only");
         d = d.help("initialize it with a constant (a number, `null`, a string literal, or array and struct literals of those writing every field) and assign the computed value on each thread that reads it");
+        this.diag.emit(d);
+    }
+
+    /// E0648 at a global of a freestanding build whose initializer is not a
+    /// constant the program can carry as static data.
+    refuse_freestanding_computed_global(&this, node: VarDecl*, init_expr: ExpressionNode*) -> void {
+        const name: string = this.resolve(node.name);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0648_FREESTANDING_GLOBAL_NOT_CONSTANT,
+            fmt::format("global `%s` of a freestanding program is initialized by a value computed at program start", name));
+        d = d.at_with_label(init_expr.span, "not a constant");
+        d = d.with_note("a freestanding program's entry calls `main` directly, and nothing computes a global's value before it");
+        d = d.help("initialize it with a constant (a number, `null`, a string literal, or array and struct literals of those writing every field) and assign the computed value at the start of `main`");
         this.diag.emit(d);
     }
 
@@ -1627,13 +1656,14 @@ type struct DeclarationEmitter {
         // Program-main prologue: publish argc/argv to the standard library
         // before the user's body runs, so `std::env::args()` returns the
         // real argv instead of an empty slice.  `declare_function` widened
-        // main's LLVM signature to `i32 (i32, ptr)`; the user's source has
-        // no parameters, so we read the synthetic params via LLVMGetParam
-        // and forward them through the regular function-resolution path.
+        // main's LLVM signature to `i32 (i32, ptr, ptr)`, whether the source
+        // declares no parameters or `(argc, argv)`, so the incoming values
+        // are read via LLVMGetParam and forwarded through the regular
+        // function-resolution path.
         // Suppressed under `no_runtime`: main's signature was NOT widened
         // (no argc/argv/envp), so there are no synthetic params to publish,
         // and `std::env` is not linked in a freestanding build.
-        if (node.def.is_valid() && node.def.equals(this.ctx.entry_fn) && DeclarationNode::fn_of(node_decl).fixed_param_count() == 0
+        if (node.def.is_valid() && node.def.equals(this.ctx.entry_fn)
             && !this.ctx.options.freestanding()) {
             this.emit_set_args_call(fn_val);
             this.emit_set_env_call(fn_val);
@@ -1852,7 +1882,7 @@ type struct DeclarationEmitter {
             }
             if (is_void) {
                 this.expr_ops.emit_va_end_if_variadic();
-                this.builder.build_ret_void();
+                this.expr_ops.build_valueless_return(current_bb.get_parent());
             } else if (is_never) {
                 this.expr_ops.emit_va_end_if_variadic();
                 this.builder.build_unreachable();

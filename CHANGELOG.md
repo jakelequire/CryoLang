@@ -6,7 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The section of a version is the body of its GitHub release.
 
-## [Unreleased]
+## [1.0.0-rc.2] - 2026-12-07
+
+The second release candidate for Cryo 1.0. The changes since 1.0.0-rc.1
+are below. The pinned compilers that bootstrap a build from source are no
+longer committed: the build downloads the one a checkout names.
 
 ### Added
 
@@ -22,11 +26,18 @@ The section of a version is the body of its GitHub release.
 - Building from source takes the pinned compiler (`bin/cryo`,
   `bin/cryo.exe`) from a local cache or downloads it from the repository's
   `pins` release, checked against the sha256 its committed sidecar names,
-  when the one in `bin/` is missing or is not that pin. A clone made with
+  when the one in `bin/` is missing or is not that pin; `./install.sh --dev`
+  puts it in place the same way before linking it. A clone made with
   `git clone --filter=blob:none` leaves the history's old pins behind.
 - `unreachable()` and `todo()` report the file and line that called them
   when they panic, as `assert` does, instead of a line in the standard
   library.
+- The signature of `main` is checked under E0365, async or not: it takes no
+  parameters and returns `i32` or nothing. A generic `main`, one with other
+  parameters, or one returning another type, is refused with a help line
+  showing an accepted signature. A synchronous `main` may still take the C
+  entry point's `(argc: i32, argv: string*)`. An `async function main` no
+  longer takes parameters; read the command line through `std::env`.
 
 ### Fixed
 
@@ -41,6 +52,24 @@ The section of a version is the body of its GitHub release.
   unit, so two headers that reach the same declaration - `<stdio.h>` and
   `<stdlib.h>` on Windows, or two project headers that include a third -
   bind it once instead of being refused with E0207.
+- Under the unwinding strategy, a panic raised inside an `Index`
+  implementation (`xs[i]` on an `Array`) or a `Deref` one drops the locals
+  of the function the index or `*` is written in, as a panic from any other
+  call does.
+- The locals declared in a lambda that captures nothing are dropped when it
+  returns and when a panic leaves it; a thread body written as such a
+  lambda included. They used to be leaked on both paths.
+- A `main` that returns nothing exits with 0; its exit code used to be
+  whatever the last call left behind. A `main` declared
+  `(argc: i32, argv: string*)` now sees the command line and environment
+  through `std::env` too; it used to find both empty.
+- In a freestanding program (`no_runtime = true`), a global whose
+  initializer is not a constant expression is refused with E0648. Nothing
+  runs before a freestanding `main`, so the value was never computed and the
+  global read as zero.
+- `std::sys::exit` on Linux flushes what `println` wrote before it ends the
+  process, as it does on Windows. Output still buffered - all of it, when
+  standard output is a file or a pipe - used to be lost.
 
 ## [1.0.0-rc.1] - 2026-12-07
 

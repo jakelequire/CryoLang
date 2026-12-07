@@ -104,7 +104,7 @@ beyond a correct `Drop`.
 | `E0459` | Moving a future after it has been polled.                                                                                                                     |
 | `E0453` | Moving a carried value out from behind its in-place pointer (the give-away rules).                                                                            |
 | `E0364` | An `async` field.                                                                                                                                             |
-| `E0365` | A generic `async function main`, or a return type that is neither `i32` nor `void`.                                                                           |
+| `E0365` | A generic `main` (`async` or not), one with parameters, or a return type that is neither `i32` nor `void`.                                                                           |
 | `E0600` | A future that would contain itself; unsupported async control flow.                                                                                           |
 
 ## 7. Known gaps

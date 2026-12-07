@@ -7613,11 +7613,10 @@ type struct AsyncLower {
     /// rather than an ambient global one — and it drops only after the root's
     /// value has been bound, which is what keeps that value readable.
     ///
-    /// Parameters are forwarded rather than rejected: codegen widens a
-    /// ZERO-parameter `main` to `(argc, argv, envp)` and publishes them to
-    /// `std::env`, and a `main` that declares parameters opts out of that. Both
-    /// behaviours are keyed off the synthesized entry point's own parameter list,
-    /// so an `async main` behaves exactly as the synchronous one it replaces.
+    /// It has no parameters (`check_main_signature` refuses any): codegen
+    /// widens the parameterless wrapper to `(argc, argv, envp)` and publishes
+    /// them to `std::env`, so an `async main` reads its arguments exactly as the
+    /// synchronous one it replaces.
     ///
     /// MUST run before `declare`, which registers the future under whatever name
     /// the node carries; renaming afterwards would leave that registration keyed
@@ -7646,25 +7645,12 @@ type struct AsyncLower {
             return false;
         }
 
-        if (node.generic_params.length() > 0) {
-            this.ctx.emit_error_at(ErrorCode::E0365_INVALID_ASYNC_MAIN,
-                "`async function main` cannot be generic: the entry point is called with no type arguments",
-                node_decl.span);
-            return false;
-        }
-
-        // The entry point hands its value to the process exit status, so the
-        // async root has to produce one that fits: an `i32`, or nothing at all.
+        // The entry point hands its value to the process exit status; the
+        // signature was checked before this rewrite (`check_main_signature`),
+        // so the root produces an `i32` or nothing at all.
         const declared: TypeRef = node.resolved_return_type;
         const i32_ty: TypeRef = this.arena.get_i32();
         const returns_void: boolean = this.is_void_type(declared);
-        if (!returns_void && !declared.equals(i32_ty)) {
-            this.ctx.emit_error_at(ErrorCode::E0365_INVALID_ASYNC_MAIN,
-                fmt::format("`async function main` must return `i32` or `void`; found `%s`",
-                       this.ctx.type_resolver.message_display(declared)),
-                node_decl.span);
-            return false;
-        }
 
         const span: SourceSpan = node_decl.span;
         const inner_sym: SymbolStr = this.intern.intern("main$async");
@@ -7686,27 +7672,6 @@ type struct AsyncLower {
         wrapper.set_resolved_return_type(i32_ty);
         wrapper.set_return_type_annotation(this.spelling.pre_resolved(i32_ty, span));
 
-        // The forwarded arguments are read off the WRAPPER's own parameters, so
-        // each is an ordinary identifier the synthesized body binds.
-        mut cloner: ASTCloner = ASTCloner::new();
-        mut fwd: [mut ExpressionNode*] = [];
-        for (mut i: i64 = 0; i < node.parameters.length(); i++) {
-            const p_decl: DeclarationNode* = node.parameters[i];
-            const p: VarDecl* = DeclarationNode::var_of(p_decl);
-            if (p == null) { continue; }
-            const cloned: DeclarationNode* = cloner.clone_decl(p_decl);
-            if (cloned == null || DeclarationNode::var_of(cloned) == null) { continue; }
-            mut cp: mut VarDecl* = DeclarationNode::var_of(cloned);
-            // A clone keeps the annotation but drops the resolved type, and type
-            // resolution has already run — codegen would meet a parameter it
-            // cannot lower and skip the entry point's body entirely.
-            cp.set_resolved_type(p.resolved_type);
-            wrapper.add_parameter(cloned);
-            const fwd_use: mut ExpressionNode* = ExpressionNode::identifier_expr(p.name, span);
-            ExpressionNode::identifier_of(fwd_use).set_res(Res::Local(cp.sym_id));
-            fwd.push(fwd_use);
-        }
-
         mut body: Stmt* = Stmt::block(span);
 
         // `mut ex: Executor = Executor::new();`
@@ -7724,13 +7689,12 @@ type struct AsyncLower {
         body.as_block().add_statement(Stmt::decl_stmt(
             DeclarationNode::of(DeclKind::Variable(ex_decl), span), span));
 
-        // `ex.block_on(main$async(<forwarded>))`.  Nothing name-resolves a
-        // synthesized identifier, so the call names the renamed body by the
-        // id registered where it was renamed.
+        // `ex.block_on(main$async())`.  Nothing name-resolves a synthesized
+        // identifier, so the call names the renamed body by the id registered
+        // where it was renamed.
         const root_callee: mut ExpressionNode* = ExpressionNode::identifier_expr(inner_sym, span);
         ExpressionNode::identifier_of(root_callee).res.answer(Res::Def(inner_def));
         mut root: mut ExpressionNode* = ExpressionNode::call_expr(root_callee, span);
-        for (mut i: i64 = 0; i < fwd.length(); i++) { ExpressionNode::call_of(root).add_argument(fwd[i]); }
         const ex_use: mut ExpressionNode* = ExpressionNode::identifier_expr(ex_sym, span);
         ExpressionNode::identifier_of(ex_use).set_res(Res::Local(ex_decl.sym_id));
         mut drive: mut ExpressionNode* = ExpressionNode::call_expr(

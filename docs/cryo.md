@@ -1,6 +1,6 @@
 # The Cryo Language Reference
 
-> **Version:** 1.0.0-rc.1 \
+> **Version:** 1.0.0-rc.2 \
 > **Last revised:** December 2026
 
 Cryo is a statically-typed, compiled systems language. It targets native machine code through LLVM 20, has a self-hosted compiler, and ships a standard library written entirely in itself. Three principles shape the language:
@@ -1279,7 +1279,7 @@ function main() -> i32 {
 }
 ```
 
-**Globals.** Module-level `const` declares an immutable global; module-level `mut` declares mutable global state. Use the latter sparingly. An initializer that is a constant expression is folded into the program: a number, a `null` or string literal, an array literal of those, and a struct literal writing every field with one of those; array and struct literals nest in each other. Any other - a call, another global's value - is computed once, before `main` runs, a module's globals after those of the modules it imports, in the order they are declared. The standard library's are computed before any of the program's, its modules in one order whichever of them a program reaches: the order of the standard library's own build. A folded integer constant's value is its initializer's wrapped to the declared type, the value the program reads at run time: with `const B: u8 = 100;`, `const A: u8 = B + 200;` is 44 wherever it is used - an array size, a `static_assert`, another constant's initializer - never 300. Read as a value, an integer of any width, boolean, `char` or float constant whose initializer folds is compiled as that value itself rather than as a read of its global; the global remains, and `&NAME` is its address. A `![thread_local]` global gets its folded initializer in every thread's copy, so its initializer must fold: one that would be computed would reach the main thread's copy only, and is refused (`E0646`).
+**Globals.** Module-level `const` declares an immutable global; module-level `mut` declares mutable global state. Use the latter sparingly. An initializer that is a constant expression is folded into the program: a number, a `null` or string literal, an array literal of those, and a struct literal writing every field with one of those; array and struct literals nest in each other. Any other - a call, another global's value - is computed once, before `main` runs, a module's globals after those of the modules it imports, in the order they are declared. The standard library's are computed before any of the program's, its modules in one order whichever of them a program reaches: the order of the standard library's own build. A folded integer constant's value is its initializer's wrapped to the declared type, the value the program reads at run time: with `const B: u8 = 100;`, `const A: u8 = B + 200;` is 44 wherever it is used - an array size, a `static_assert`, another constant's initializer - never 300. Read as a value, an integer of any width, boolean, `char` or float constant whose initializer folds is compiled as that value itself rather than as a read of its global; the global remains, and `&NAME` is its address. A `![thread_local]` global gets its folded initializer in every thread's copy, so its initializer must fold: one that would be computed would reach the main thread's copy only, and is refused (`E0646`). A freestanding program ([section 26.7](#267-freestanding-programs)) runs nothing before `main`, so there every global's initializer must fold (`E0648`).
 
 ```cryo
 function twice(value: i32) -> i32 { return value * 2; }
@@ -6434,9 +6434,9 @@ async function main() -> i32 {
 }
 ```
 
-The compiler renames the asynchronous body out of the entry-point slot and synthesises a synchronous `main` in its place that creates an `Executor` scoped to the entry point, drives the body to completion on it, and tears the runtime down at exit. Parameters are forwarded, so argument handling is identical to a synchronous `main`.
+The compiler renames the asynchronous body out of the entry-point slot and synthesises a synchronous `main` in its place that creates an `Executor` scoped to the entry point, drives the body to completion on it, and tears the runtime down at exit. Arguments and the environment are read through `std::env`, as from a synchronous `main`.
 
-`-> i32` and `-> void` are both accepted. A generic `main`, or any other return type, is an error (`E0365`).
+Its signature follows [the rules for `main`](#261-program-startup): no parameters, and `-> i32` or `-> void` (a `void` one exits with 0). A generic `main`, one with parameters, or any other return type, is an error (`E0365`).
 
 ### 18.9 Driving Futures
 
@@ -7034,8 +7034,8 @@ name). What happens next is the build's panic strategy, `panic = "unwind"` or
 takes precedence:
 
 - **`unwind`**, the default for a hosted build: the panic unwinds the stack and
-  each frame's destructors run on the way out, except in the two cases
-  [section 26.3](#263-panics) lists. `catch_unwind` stops it and
+  each frame's destructors run on the way out ([section 26.3](#263-panics) lists
+  what is not cleaned up). `catch_unwind` stops it and
   returns `Err(PanicInfo)`. A panic no `catch_unwind` stops reaches the catch
   the compiler wraps `main` in, which writes the report and exits with code
   101. The `main` that `cryo test` makes for a test program is wrapped the
@@ -7510,16 +7510,18 @@ function main() -> i32 {
 }
 ```
 
-`main` takes no parameters and returns `i32` (or `int`, its alias). It may also be
-an [`async function main`](#188-async-function-main). The command-line arguments
-are read through `std::env::args()`, an `Array<String>` whose first element is the
-program as it was started, and the environment through `std::env::var` and
-`std::env::vars`.
+`main` takes no parameters and returns `i32` (or `int`, its alias) or nothing: a
+`main` declared `-> void`, or with no return type, exits with 0 when it returns. It
+may also be an [`async function main`](#188-async-function-main), under the same
+rules. The command-line arguments are read through `std::env::args()`, an
+`Array<String>` whose first element is the program as it was started, and the
+environment through `std::env::var` and `std::env::vars`.
 
-The compiler does not check `main`'s signature yet. A `main` declared with
-parameters builds, but `std::env::args()` and `std::env::vars()` are then empty; one
-that returns nothing, or a type other than `i32`, builds, and the exit code it
-leaves is undefined.
+A synchronous `main` may instead take the C entry point's parameters,
+`function main(argc: i32, argv: string*) -> i32`: the count and the strings of the
+command line, the program first; `std::env` holds the same command line. Any other
+`main` is refused with `E0365`: one with other parameters, one returning another
+type, and a generic one.
 
 Before `main` runs:
 
@@ -7585,11 +7587,11 @@ function main() -> i32 {
 ```
 
 `std::sys::exit(code)` ends the process at once, from anywhere: no destructor of a
-live value runs. On Windows it goes through the C library's `exit`, so the C output
-streams are flushed. On Linux it is the system's `exit_group`, so output still
-buffered is lost: when standard output is a file or a pipe, that is everything
-`println` wrote since the buffer was last flushed. Returning from `main` loses
-nothing on either system.
+live value runs. The output streams are flushed first, so what `println` wrote
+reaches its file or pipe: on Windows it goes through the C library's `exit`, and on
+Linux it flushes the C output streams and ends the process with the system's
+`exit_group`, running no `atexit` handler. Returning from `main` loses nothing
+either.
 
 ### 26.3 Panics
 
@@ -7709,10 +7711,6 @@ the first ends the process and the others write their reports and wait for it.
   the process exits with 101 at once.
 - Memory a raw pointer owns (`new` without a matching `delete`) is not freed; the
   system reclaims it with the process.
-- Two cases skip destructors today. When `xs[i]` panics, the locals of the function
-  the index is written in are not dropped, and the locals declared inside a lambda's
-  body are not dropped when a panic leaves it (a thread body written as a lambda
-  included). The frames around them are unwound as usual.
 
 Under `abort`, nothing is dropped.
 
@@ -7755,7 +7753,7 @@ access both end the process with the signal `SIGSEGV` and nothing written; a she
 shows status 139 (128 + 11), as does `cryo run`. Output still buffered when the
 signal arrives is lost: when standard output is a file or a pipe, that is
 everything `println` wrote since the buffer was last flushed. A report and a flush
-on Linux are on the [roadmap](../compiler/docs/roadmap.md#runtime-and-diagnostics).
+on Linux are on the [roadmap](https://cryolang.org/docs/language/roadmap#runtime-and-diagnostics).
 
 A freestanding program reports no crash on either system.
 
@@ -7822,6 +7820,7 @@ A freestanding program is built with both options in its cryoconfig, or with
 `--no-std --no-runtime` on the command line:
 
 ```ini
+# cryoconfig for the program below
 [project]
 project_name = "bare"
 
@@ -7871,8 +7870,9 @@ threads), the C library, unwinding or `catch_unwind`, the crash handling of sect
 26.4, or `std::env`. It writes output through the system itself: a `syscall` in
 inline assembly on Linux ([section 6.12](#612-inline-assembly)), or an `extern "C"`
 declaration of a `kernel32` function on Windows. A freestanding program runs no
-code before `main`, so a module-level value whose initializer is not a constant
-expression is never computed: it reads as zero, and nothing warns.
+code before `main`, so nothing could compute a module-level value whose initializer
+is not a constant expression: such a global is refused (`E0648`). Initialize it with
+a constant and assign the computed value at the start of `main`.
 
 The runtime itself is built this way. It never imports the standard library, in
 any configuration (its cryoconfig sets `no_std`), so a hosted program's panic path
@@ -7890,6 +7890,6 @@ mingw-w64 toolchain). Where the runtime's behaviour differs:
 | Exit code a parent sees            | the low 8 bits                                         | all 32 bits                                                   |
 | Stack overflow                     | `SIGSEGV`, no report, buffered output lost             | reported on every Cryo thread, output flushed, `0xC00000FD`   |
 | Invalid memory access              | `SIGSEGV`, no report, buffered output lost             | not reported, output flushed, `0xC0000005`                    |
-| `std::sys::exit`                   | `exit_group`: buffered output lost                     | C library `exit`: output flushed                              |
+| `std::sys::exit`                   | output flushed, then `exit_group`                      | C library `exit`: output flushed                              |
 | Own `__cryo_alloc` without the standard library | always replaces the runtime's             | replaces it only while nothing names `__cryo_out_of_memory`   |
 | Stack kept back on each thread     | none                                                   | 20 KiB, for the overflow report                               |
