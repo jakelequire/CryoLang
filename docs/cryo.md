@@ -6434,9 +6434,9 @@ async function main() -> i32 {
 }
 ```
 
-The compiler renames the asynchronous body out of the entry-point slot and synthesises a synchronous `main` in its place that creates an `Executor` scoped to the entry point, drives the body to completion on it, and tears the runtime down at exit. Parameters are forwarded, so argument handling is identical to a synchronous `main`.
+The compiler renames the asynchronous body out of the entry-point slot and synthesises a synchronous `main` in its place that creates an `Executor` scoped to the entry point, drives the body to completion on it, and tears the runtime down at exit. Arguments and the environment are read through `std::env`, as from a synchronous `main`.
 
-`-> i32` and `-> void` are both accepted. A generic `main`, or any other return type, is an error (`E0365`).
+Its signature follows [the rules for `main`](#261-program-startup): no parameters, and `-> i32` or `-> void` (a `void` one exits with 0). A generic `main`, one with parameters, or any other return type, is an error (`E0365`).
 
 ### 18.9 Driving Futures
 
@@ -7510,16 +7510,18 @@ function main() -> i32 {
 }
 ```
 
-`main` takes no parameters and returns `i32` (or `int`, its alias). It may also be
-an [`async function main`](#188-async-function-main). The command-line arguments
-are read through `std::env::args()`, an `Array<String>` whose first element is the
-program as it was started, and the environment through `std::env::var` and
-`std::env::vars`.
+`main` takes no parameters and returns `i32` (or `int`, its alias) or nothing: a
+`main` declared `-> void`, or with no return type, exits with 0 when it returns. It
+may also be an [`async function main`](#188-async-function-main), under the same
+rules. The command-line arguments are read through `std::env::args()`, an
+`Array<String>` whose first element is the program as it was started, and the
+environment through `std::env::var` and `std::env::vars`.
 
-The compiler does not check `main`'s signature yet. A `main` declared with
-parameters builds, but `std::env::args()` and `std::env::vars()` are then empty; one
-that returns nothing, or a type other than `i32`, builds, and the exit code it
-leaves is undefined.
+A synchronous `main` may instead take the C entry point's parameters,
+`function main(argc: i32, argv: string*) -> i32`: the count and the strings of the
+command line, the program first; `std::env` holds the same command line. Any other
+`main` is refused with `E0365`: one with other parameters, one returning another
+type, and a generic one.
 
 Before `main` runs:
 

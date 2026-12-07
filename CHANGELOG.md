@@ -27,6 +27,12 @@ The section of a version is the body of its GitHub release.
 - `unreachable()` and `todo()` report the file and line that called them
   when they panic, as `assert` does, instead of a line in the standard
   library.
+- The signature of `main` is checked under E0365, async or not: it takes no
+  parameters and returns `i32` or nothing. A generic `main`, one with other
+  parameters, or one returning another type, is refused with a help line
+  showing an accepted signature. A synchronous `main` may still take the C
+  entry point's `(argc: i32, argv: string*)`. An `async function main` no
+  longer takes parameters; read the command line through `std::env`.
 
 ### Fixed
 
@@ -48,6 +54,10 @@ The section of a version is the body of its GitHub release.
 - The locals declared in a lambda that captures nothing are dropped when it
   returns and when a panic leaves it; a thread body written as such a
   lambda included. They used to be leaked on both paths.
+- A `main` that returns nothing exits with 0; its exit code used to be
+  whatever the last call left behind. A `main` declared
+  `(argc: i32, argv: string*)` now sees the command line and environment
+  through `std::env` too; it used to find both empty.
 
 ## [1.0.0-rc.1] - 2026-12-07
 

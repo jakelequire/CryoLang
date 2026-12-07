@@ -363,7 +363,8 @@ type struct SemaVisitor {
     // -- Top-level + statement recursion seams --
 
     visit_program(mut &this, node: ProgramNode*) -> void {
-        this.declare_async_futures(node);
+        const main_accepted: boolean = this.check_main_signature(node);
+        this.declare_async_futures(node, main_accepted);
         this.state.current_func = null;
         this.type_unwritten_globals(node);
         this.state.unbound_variants.clear();
@@ -526,6 +527,69 @@ type struct SemaVisitor {
         };
     }
 
+    /// Refuse a program's `main` the process cannot call (E0365).  It is called
+    /// with no type arguments, and with no parameters - the command line and
+    /// the environment are read through `std::env` - or the C entry point's
+    /// `(argc, argv)`; its value is the exit code, so it returns `i32` or
+    /// nothing (a `void` one exits with 0).  An `async function main` follows
+    /// the same rules, without the `(argc, argv)` form.  False when this
+    /// module's `main` was refused.
+    check_main_signature(mut &this, node: ProgramNode*) -> boolean {
+        mut accepted: boolean = true;
+        for (mut i: i64 = 0; i < node.statements.length(); i++) {
+            const statement: DeclarationNode* = node.statements[i].as_decl();
+            if (statement == null) { continue; }
+            const entry: FunctionDecl* = DeclarationNode::fn_of(statement);
+            if (entry == null || !entry.def.is_valid() || !entry.def.equals(this.ctx.entry_fn)) { continue; }
+            const written: string = if (entry.is_async) { "async function main" } else { "main" };
+            const accepted_form: string = if (entry.is_async) {
+                "`async function main() -> i32`"
+            } else {
+                "`function main() -> i32`"
+            };
+            if (entry.generic_params.length() > 0) {
+                this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0365_INVALID_MAIN,
+                        fmt::format("`%s` cannot be generic: the entry point is called with no type arguments", written))
+                    .at(statement.span)
+                    .help(fmt::format("declare it %s", accepted_form)));
+                accepted = false;
+            }
+            // A synchronous `main` may instead take the C entry point's
+            // `(argc: i32, argv: string*)`.
+            mut takes_command_line: boolean = false;
+            if (!entry.is_async && !entry.is_variadic && entry.parameters.length() == 2) {
+                const count: VarDecl* = DeclarationNode::var_of(entry.parameters[0]);
+                const values: VarDecl* = DeclarationNode::var_of(entry.parameters[1]);
+                const values_type: Type* = if (values != null) { this.arena.lookup(values.resolved_type) } else { null };
+                takes_command_line = count != null && count.resolved_type.equals(this.arena.get_i32())
+                    && values_type != null && values_type.kind == TypeKind::Pointer
+                    && values_type.as_pointer().pointee.equals(this.arena.get_string());
+            }
+            if (!takes_command_line && (entry.parameters.length() > 0 || entry.is_variadic)) {
+                const span: SourceSpan = if (entry.parameters.length() > 0) { entry.parameters[0].span } else { statement.span };
+                const message: string = if (entry.is_async) {
+                    "`async function main` takes no parameters"
+                } else {
+                    "`main` takes no parameters, or exactly `(argc: i32, argv: string*)`"
+                };
+                this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0365_INVALID_MAIN, message)
+                    .at(span)
+                    .help(fmt::format("declare it %s, and read the command line with `std::env::args()` and the environment with `std::env::vars()`", accepted_form)));
+                accepted = false;
+            }
+            const declared: TypeRef = entry.resolved_return_type;
+            if (declared.is_valid() && !this.async_lower.is_void_type(declared) && !declared.equals(this.arena.get_i32())) {
+                this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0365_INVALID_MAIN,
+                        fmt::format("`%s` must return `i32` or `void`; found `%s`", written,
+                            this.ctx.type_resolver.message_display(declared)))
+                    .at(statement.span)
+                    .help(fmt::format("declare it %s: the value it returns is the exit code; a `void` one exits with 0", accepted_form)));
+                accepted = false;
+            }
+        }
+        return accepted;
+    }
+
     /// Give every `async function` in the module its future type before any body
     /// is typed.
     ///
@@ -538,8 +602,10 @@ type struct SemaVisitor {
     /// `async function` await itself.
     ///
     /// Bounded to the statement list: the count of async fns per module is small,
-    /// and `declare` is idempotent per node.
-    declare_async_futures(mut &this, node: ProgramNode*) -> void {
+    /// and `declare` is idempotent per node.  An `async function main` is
+    /// rewritten only when `main_accepted`: its signature passed
+    /// `check_main_signature`.
+    declare_async_futures(mut &this, node: ProgramNode*, main_accepted: boolean) -> void {
         for (mut i: i64 = 0; i < node.statements.length(); i++) {
             const stmt: DeclarationNode* = node.statements[i].as_decl();
             if (stmt == null) { continue; }
@@ -551,7 +617,7 @@ type struct SemaVisitor {
                         // `async function main` is renamed out of the entry-point
                         // slot first, so the future `declare` registers is keyed
                         // to the renamed function and not to `main`.
-                        this.async_lower.desugar_async_main(f_decl);
+                        if (main_accepted) { this.async_lower.desugar_async_main(f_decl); }
                         this.async_lower.declare(f_decl);
                     }
                 }
