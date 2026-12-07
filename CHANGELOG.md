@@ -14,6 +14,9 @@ The section of a version is the body of its GitHub release.
   `Iterator` nor `Iterable` - such as `&Array<T>` - is refused with E0306,
   as the same loop outside a generic function is, instead of stopping with
   an internal compiler error.
+- A statement written at file level, outside every function, is refused with
+  E0101 ("expected a declaration, found a statement") where it is written.
+  It used to pass `cryo check` and then fail in code generation.
 
 ## [1.0.0-rc.1] - 2026-12-07
 
