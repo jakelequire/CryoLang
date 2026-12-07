@@ -1,6 +1,6 @@
 # The Cryo Language Reference
 
-> **Version:** 1.0.0-rc.1 \
+> **Version:** 1.0.0-rc.2 \
 > **Last revised:** December 2026
 
 Cryo is a statically-typed, compiled systems language. It targets native machine code through LLVM 20, has a self-hosted compiler, and ships a standard library written entirely in itself. Three principles shape the language:
