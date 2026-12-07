@@ -1971,8 +1971,8 @@ generator never reads through an `Rc`.
     than the compiler under test the farm has just built.
     - **Batches are the commands themselves.** The seeds A to B are taken
       in batches of four times `--jobs` (default: a quarter of the
-      scheduler's CPU count, as the test-infrastructure decisions in
-      `compiler/docs/roadmap.md` set the farm's share). Each batch is one `cryogate smith-diff` run over its seeds
+      scheduler's CPU count, so the farm leaves the host most of its
+      processors). Each batch is one `cryogate smith-diff` run over its seeds
       and, with `--mutations J`, one `cryogate smith-crash` run over a
       batch of its own, each a child of the farm's cryogate, so a batch
       judges exactly as the command does and a child that dies takes no
