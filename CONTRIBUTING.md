@@ -76,6 +76,13 @@ for the keys):
 ar p runtime/.bin/x86_64-pc-linux-gnu/hosted-unwind/<key>/libcryort.a Sys.o | file -
 ```
 
+## Getting help
+
+Ask a question, or report something that does not work, in the
+[GitHub issue tracker](https://github.com/jakelequire/CryoLang/issues).
+Taking part in the project means following the
+[Code of Conduct](CODE_OF_CONDUCT.md).
+
 ## Filing issues
 
 Use the GitHub issue tracker. The bug-report template asks for:

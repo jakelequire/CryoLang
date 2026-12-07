@@ -55,6 +55,7 @@ install and build instructions.
 - [Building from source](#building-from-source)
 - [Repository layout](#repository-layout)
 - [Status](#status)
+- [Getting help](#getting-help)
 - [License](#license)
 
 ---
@@ -336,6 +337,15 @@ Not in 1.0:
 - A package registry: dependencies come from git.
 
 [`compiler/docs/roadmap.md`](./compiler/docs/roadmap.md) holds the work planned after 1.0.
+
+---
+
+## Getting help
+
+Ask a question, or report something that does not work, in the
+[issue tracker](https://github.com/jakelequire/CryoLang/issues).
+[CONTRIBUTING.md](./CONTRIBUTING.md) says how to work on Cryo, and
+[CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) is how we treat each other here.
 
 ---
 
