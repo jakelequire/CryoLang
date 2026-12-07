@@ -19,8 +19,10 @@
 #
 #   DEV (--dev) - for working in a cloned repo:
 #       ./install.sh --dev
-#     Symlinks the committed <repo>/bin/cryo + <repo>/stdlib into a prefix
-#     (default /usr/local).  This is what `make install` runs.  No download.
+#     Symlinks the pinned <repo>/bin/cryo + <repo>/stdlib into a prefix
+#     (default /usr/local).  This is what `make install` runs.  The pin is
+#     put in place first by scripts/fetch-pin.sh: from the cache, or
+#     downloaded from the repository's `pins` release.
 #
 # The compiler finds its stdlib and runtime beside itself
 # (<bindir>/../stdlib, <bindir>/../runtime); no environment variable is set.
@@ -400,7 +402,7 @@ dev_run() {
     run() { if [ $USE_SUDO -eq 1 ]; then sudo "$@"; else "$@"; fi; }
 
     if [ "$ACTION" = "install" ]; then
-        [ -x "$SRC_BIN" ] || die "$SRC_BIN is missing or not executable. Run 'make pin' first."
+        sh "${REPO_ROOT}/scripts/fetch-pin.sh" "$SRC_BIN" || die "could not put the pinned compiler in place at $SRC_BIN (see above)."
         [ -f "$SRC_STDLIB/lib.cryo" ] || die "$SRC_STDLIB/lib.cryo not found - is the stdlib in place?"
         echo "Dev install (symlinks):"
         echo "  ${DEST_BIN} → ${SRC_BIN}"
