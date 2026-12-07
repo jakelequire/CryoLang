@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The section of a version is the body of its GitHub release.
 
-## [1.0.0-rc.1] - 2026-12-05
+## [1.0.0-rc.1] - 2026-12-07
 
 The first release candidate for Cryo 1.0, and the first published release.
 Everything below is new.
