@@ -61,6 +61,12 @@ A forced unwind will also release what the frame that catches it owns.
   the process with no report, and output still buffered is lost. A fatal
   signal handler on its own stack will report the crash as Windows does,
   flush, and end the process with the signal.
+- **A program's own allocator on Windows (1.0.x).** A Windows program that
+  defines `__cryo_alloc` fails to link once anything names
+  `__cryo_out_of_memory` (the program itself, or the standard library in
+  every hosted build): that pulls in the runtime's allocator, whose
+  definitions do not yield to the program's there as they do on Linux. A
+  program's own allocator will replace the runtime's on both systems.
 - Backtraces with symbols on panic, and fuller debug information.
 - Smaller programs: a Windows program still links parts of the runtime it
   never uses.
