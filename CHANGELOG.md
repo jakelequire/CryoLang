@@ -58,6 +58,10 @@ The section of a version is the body of its GitHub release.
   whatever the last call left behind. A `main` declared
   `(argc: i32, argv: string*)` now sees the command line and environment
   through `std::env` too; it used to find both empty.
+- In a freestanding program (`no_runtime = true`), a global whose
+  initializer is not a constant expression is refused with E0648. Nothing
+  runs before a freestanding `main`, so the value was never computed and the
+  global read as zero.
 
 ## [1.0.0-rc.1] - 2026-12-07
 

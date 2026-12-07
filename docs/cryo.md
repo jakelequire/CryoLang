@@ -1279,7 +1279,7 @@ function main() -> i32 {
 }
 ```
 
-**Globals.** Module-level `const` declares an immutable global; module-level `mut` declares mutable global state. Use the latter sparingly. An initializer that is a constant expression is folded into the program: a number, a `null` or string literal, an array literal of those, and a struct literal writing every field with one of those; array and struct literals nest in each other. Any other - a call, another global's value - is computed once, before `main` runs, a module's globals after those of the modules it imports, in the order they are declared. The standard library's are computed before any of the program's, its modules in one order whichever of them a program reaches: the order of the standard library's own build. A folded integer constant's value is its initializer's wrapped to the declared type, the value the program reads at run time: with `const B: u8 = 100;`, `const A: u8 = B + 200;` is 44 wherever it is used - an array size, a `static_assert`, another constant's initializer - never 300. Read as a value, an integer of any width, boolean, `char` or float constant whose initializer folds is compiled as that value itself rather than as a read of its global; the global remains, and `&NAME` is its address. A `![thread_local]` global gets its folded initializer in every thread's copy, so its initializer must fold: one that would be computed would reach the main thread's copy only, and is refused (`E0646`).
+**Globals.** Module-level `const` declares an immutable global; module-level `mut` declares mutable global state. Use the latter sparingly. An initializer that is a constant expression is folded into the program: a number, a `null` or string literal, an array literal of those, and a struct literal writing every field with one of those; array and struct literals nest in each other. Any other - a call, another global's value - is computed once, before `main` runs, a module's globals after those of the modules it imports, in the order they are declared. The standard library's are computed before any of the program's, its modules in one order whichever of them a program reaches: the order of the standard library's own build. A folded integer constant's value is its initializer's wrapped to the declared type, the value the program reads at run time: with `const B: u8 = 100;`, `const A: u8 = B + 200;` is 44 wherever it is used - an array size, a `static_assert`, another constant's initializer - never 300. Read as a value, an integer of any width, boolean, `char` or float constant whose initializer folds is compiled as that value itself rather than as a read of its global; the global remains, and `&NAME` is its address. A `![thread_local]` global gets its folded initializer in every thread's copy, so its initializer must fold: one that would be computed would reach the main thread's copy only, and is refused (`E0646`). A freestanding program ([section 26.7](#267-freestanding-programs)) runs nothing before `main`, so there every global's initializer must fold (`E0648`).
 
 ```cryo
 function twice(value: i32) -> i32 { return value * 2; }
@@ -7869,8 +7869,9 @@ threads), the C library, unwinding or `catch_unwind`, the crash handling of sect
 26.4, or `std::env`. It writes output through the system itself: a `syscall` in
 inline assembly on Linux ([section 6.12](#612-inline-assembly)), or an `extern "C"`
 declaration of a `kernel32` function on Windows. A freestanding program runs no
-code before `main`, so a module-level value whose initializer is not a constant
-expression is never computed: it reads as zero, and nothing warns.
+code before `main`, so nothing could compute a module-level value whose initializer
+is not a constant expression: such a global is refused (`E0648`). Initialize it with
+a constant and assign the computed value at the start of `main`.
 
 The runtime itself is built this way. It never imports the standard library, in
 any configuration (its cryoconfig sets `no_std`), so a hosted program's panic path
