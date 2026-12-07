@@ -139,9 +139,11 @@ cd hello
 cryo run
 ```
 
-`cryo init` asks for the project name, source directory, output directory and
-target type; Enter accepts each default. It writes `hello/cryoconfig` and
-`hello/src/main.cryo`, and `cryo run` builds and runs it:
+`cryo init` asks nothing. It creates `hello/` and writes `hello/cryoconfig`,
+`hello/src/main.cryo` and a `.gitignore`, naming the project after the
+directory (`--name <name>` names it yourself). `cryo init` with no directory
+scaffolds the current one, and `cryo init --library` scaffolds a library
+instead. `cryo run` builds and runs it:
 
 ```
 Building hello [debug]: 1 local, 74 std module(s)
@@ -161,7 +163,7 @@ To learn the language, take the tour at [cryolang.org/learn](https://cryolang.or
 
 | Command | What it does |
 | --- | --- |
-| `cryo init [dir]` | Create a project: `cryoconfig` and `src/main.cryo`. |
+| `cryo init [dir]` | Create a project in `dir` (default: the current directory): `cryoconfig`, `src/main.cryo` and `.gitignore`. `--library` makes a library; `--name` names it. |
 | `cryo build [file\|dir]` | Build a project (the `debug` profile) or a single file. |
 | `cryo build --release` | Build the optimised `release` profile. |
 | `cryo build --opt-level=N` | Build at optimisation level `0` to `3`. |

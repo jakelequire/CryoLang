@@ -106,6 +106,11 @@ status 101.
 - One `cryo` command: `init`, `build`, `run`, `test`, `check`, `fmt`,
   `fetch`, `update`, `vendor`, `interpret` (experimental), `demangle`,
   `version`.
+- `cryo init [dir]` scaffolds a project without asking anything: `dir`
+  defaults to the current directory and is created if missing, the project
+  is named after it (or by `--name <name>`), `--library` makes a library,
+  and a `.gitignore` is written. It never overwrites a project's files.
+  `cryo <command> --help` prints the same help as `cryo help <command>`.
 - Builds default to the `debug` profile (no optimisation, debug
   information, overflow checks); `--release` builds optimised. A project
   sets its own default with `[profile] default` in `cryoconfig`.
@@ -148,6 +153,8 @@ status 101.
   enums (`<ctype.h>` on Windows, for one) binds those prototypes through
   the types' C layouts; it used to stop with an internal compiler error
   (E0900).
+- `cryo interpret --step-limit=N` works as `cryo help interpret` describes;
+  it used to be refused as an unknown flag.
 
 ### Not in 1.0
 
