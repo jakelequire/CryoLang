@@ -133,6 +133,18 @@ status 101.
   notices of the libraries linked into it.
 - The Windows binaries are not code-signed.
 
+### Fixed in this candidate
+
+- A `match` on an enum is checked for every value at every depth, in
+  generic enums (`Option`, `Result`, a program's own) as in any other: an
+  arm such as `Result::Err(Problem::First)` covers only that inner variant,
+  and a match that leaves a value unmatched is refused (E0405), naming each
+  missing pattern and suggesting an arm for it. Such a match on a generic
+  enum used to compile and panic on the value no arm matched.
+- `extern function f(...);` and `extern "C" function f(...);` declare one C
+  function on their own, as the grammar and the reference describe; the
+  parser used to accept only the `extern "C" { ... }` block.
+
 ### Not in 1.0
 
 - Borrow checking (above), `unsafe function` and `unsafe implement`.

@@ -126,6 +126,8 @@ FunctionDecl       ::= Visibility? "async"? "function" BindingName Generics?
                        ("where" WhereClause)? Block
 
 ExternDecl         ::= Visibility? "extern" StringLit "{" ExternItem* "}"
+                     | Visibility? "extern" StringLit? "function" Ident
+                       "(" ParamList? ")" ("->" Type)? ";"
 ExternItem         ::= ExternFn | ExternGlobal
 (*  An imported function or global is a top-level declaration of its
     module.  Its own visibility decides its reach; without one it takes

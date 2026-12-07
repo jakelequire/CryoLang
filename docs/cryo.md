@@ -1430,16 +1430,20 @@ fmt::format("[%.*s]", view.length() as i32, view.as_pointer());   // accepted
 
 ### 4.4 Extern Functions
 
-An `extern "C"` block declares functions whose bodies are provided by the linker, typically C library symbols. A single function is declared in a block of its own.
+`extern` declares a function whose body is provided by the linker, typically a C library symbol. One function is declared on its own, with or without the `"C"` linkage written; several are declared together in an `extern "C"` block.
 
 ```cryo
-extern "C" {
-    function exit(code: int) -> void;
-}
+extern function abs(value: int) -> int;
+extern "C" function toupper(c: int) -> int;
 
 extern "C" {
     function puts(s: string) -> int;
     function atoi(s: string) -> int;
+}
+
+function main() -> int {
+    if (abs(-3) != 3 || toupper(97) != 65 || atoi("12") != 12) { return 1; }
+    return 0;
 }
 ```
 
@@ -5941,6 +5945,12 @@ extern "C" {
     function puts(s: string) -> int;
     function atoi(s: string) -> int;
 }
+```
+
+A standalone extern is also valid:
+
+```cryo
+extern function exit(code: int) -> void;
 ```
 
 It is the programmer's responsibility to ensure the Cryo signature matches the C signature; the compiler cannot verify this across the language boundary.
