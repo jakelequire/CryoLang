@@ -478,8 +478,8 @@ type struct Importer {
     /// just the vendor one), because the filter needs it whenever a macro is
     /// considered.
     input_files:    [void*];
-    /// True for an angle-bracket import (`#include <math.h>`), whose main file
-    /// is an in-memory buffer naming one system header.
+    /// True for an `extern module` block's import, whose main file is an
+    /// in-memory buffer of the block's `#include` lines.
     names_system_header: boolean;
     /// Macros neither token pass could bind, held back from the report until the
     /// constant-folding probe has had its turn (reporting them at classification
@@ -553,8 +553,8 @@ type struct Importer {
     /// and (unless `functions_only`) typedef/struct/union/enum/macro decls.
     /// System-header decls are filtered out (`is_bound_declaration`) so a
     /// header's own `#include <stddef.h>` does not drag glibc's ~100 internal
-    /// typedefs into the alias namespace; the one system header an
-    /// angle-bracket import names is bound.
+    /// typedefs into the alias namespace; a system header an `extern module`
+    /// names is bound.
     static visit_decl(cursor: CXCursor, parent: CXCursor, client: void*) -> i32 {
         const imp: mut Importer* = client as mut Importer*;
 
@@ -831,7 +831,7 @@ type struct Importer {
     /// common case backwards: a library's entry header is typically an umbrella
     /// of `#include`s that defines nothing itself, so every constant the library
     /// ships lives one level down and is silently invisible.
-    /// A system header an angle-bracket import binds counts as one of the
+    /// A system header an `extern module` binds counts as one of the
     /// library's own: it is the header the import asked for, or one that
     /// header includes directly.
     is_from_bound_header(&this, cursor: CXCursor) -> boolean {
@@ -2468,6 +2468,14 @@ type struct Importer {
 
             const source_dir: String = Importer::get_directory(ctx.source_file);
 
+            // The block's headers are one translation unit, as a C file
+            // including them in this order is: a declaration two headers
+            // share - a typedef both reach - is then one declaration, bound
+            // once.  The unit's main file is an in-memory buffer of the
+            // block's `#include` lines, a quoted header written by its path
+            // relative to the importing file.
+            mut entry: String = String::new();
+            mut written: String = String::new();
             for (mut j: i64 = 0; j < extern_node.include_paths.length(); j++) {
                 const include_path: string = extern_node.include_paths[j];
                 const is_system: boolean =
@@ -2475,24 +2483,38 @@ type struct Importer {
                     && extern_node.include_is_system[j];
 
                 if (is_system) {
-                    const count: i32 =
-                        Importer::import_system_header(include_path, node.span, extern_node, functions_only, ctx);
-                    total_imported += count;
-                    continue;
+                    if (!Importer::is_safe_header_name(include_path)) {
+                        ctx.diagnostics.emit(Diagnostic::error(
+                            ErrorCode::E0806_HEADER_PREPROC_FAILED,
+                            fmt::format("invalid system header name '<%s>': only letters, digits, and '. _ / + -' are allowed",
+                                include_path)).at_with_label(node.span, "imported here"));
+                        continue;
+                    }
+                    entry.append(f"#include <{include_path}>\n");
+                } else {
+                    const resolved: string = Importer::resolve_include_path(source_dir.as_str(), include_path);
+                    if (resolved == "") {
+                        mut missing: Diagnostic = Diagnostic::error(ErrorCode::E0806_HEADER_PREPROC_FAILED,
+                            f"C header '{include_path}' not found: a quoted `#include` is read relative to the importing file, and '{source_dir}/{include_path}' does not exist");
+                        missing = missing.at_with_label(node.span, "imported here");
+                        ctx.diagnostics.emit(missing);
+                        continue;
+                    }
+                    entry.append(f"#include \"{Importer::to_forward_slashes(resolved)}\"\n");
                 }
-
-                const resolved: string = Importer::resolve_include_path(source_dir.as_str(), include_path);
-                if (resolved == "") {
-                    mut missing: Diagnostic = Diagnostic::error(ErrorCode::E0806_HEADER_PREPROC_FAILED,
-                        f"C header '{include_path}' not found: a quoted `#include` is read relative to the importing file, and '{source_dir}/{include_path}' does not exist");
-                    missing = missing.at_with_label(node.span, "imported here");
-                    ctx.diagnostics.emit(missing);
-                    continue;
-                }
-
-                const count: i32 = Importer::import_local_header(resolved, node.span, extern_node,
-                                                                 functions_only, ctx);
-                total_imported += count;
+                if (written.length() > 0) { written.append(", "); }
+                written.append(include_path);
+            }
+            if (entry.length() > 0) {
+                mut main_file: CXUnsavedFile = CXUnsavedFile {
+                    filename: "cryo_extern_module.c" as u8*,
+                    contents: entry.as_c_string(),
+                    length:   entry.length() as u64
+                };
+                mut no_extra: [u8*] = [];
+                total_imported += Importer::collect_from_tu("cryo_extern_module.c" as u8*, &main_file, 1,
+                                                            &no_extra, written.as_str(), node.span, extern_node,
+                                                            functions_only, ctx, null, "c", "");
             }
 
             Log::debug(LogArea::Bindgen, f"'{ctx.intern_table.resolve(extern_node.namespace_alias)}': {extern_node.include_paths.length()} includes, {extern_node.functions.length()} functions");
@@ -2505,43 +2527,6 @@ type struct Importer {
         return PassResult::from_snapshot(ctx.diagnostics, snap);
     }
 
-    /// Parse a local quoted header (`#include "foo.h"`) from its resolved
-    /// path and emit its function prototypes.  Returns the count.
-    static import_local_header(resolved_path_text: string, at: SourceSpan, extern_node: mut ExternBlock*,
-                               functions_only: boolean, ctx: mut CompilationContext*) -> i32 {
-        const resolved_path: string = resolved_path_text;
-        mut no_extra: [u8*] = [];
-        return Importer::collect_from_tu(resolved_path as u8*, null, 0,
-                                         &no_extra, resolved_path_text, at, extern_node,
-                                         functions_only, ctx, null, "c", "");
-    }
-
-    /// Parse an angle-bracket system header (`#include <stdio.h>`) by feeding
-    /// a one-line `#include <...>` to libclang as an in-memory unsaved file - 
-    /// libclang resolves it against its own system search path.  The header
-    /// name is validated to path-safe characters first.
-    static import_system_header(header_text: string, at: SourceSpan, extern_node: mut ExternBlock*,
-                                functions_only: boolean, ctx: mut CompilationContext*) -> i32 {
-        const header: string = header_text;
-        if (!Importer::is_safe_header_name(header)) {
-            ctx.diagnostics.emit(Diagnostic::error(
-                ErrorCode::E0806_HEADER_PREPROC_FAILED,
-                fmt::format("invalid system header name '<%s>': only letters, digits, and '. _ / + -' are allowed",
-                    header)).at_with_label(at, "imported here"));
-            return 0;
-        }
-        mut content: String = f"#include <{header}>\n";
-        mut uf: CXUnsavedFile = CXUnsavedFile {
-            filename: "cryo_syshdr.c" as u8*,
-            contents: content.as_c_string(),
-            length:   content.length() as u64
-        };
-        mut no_extra: [u8*] = [];
-        return Importer::collect_from_tu("cryo_syshdr.c" as u8*, &uf, 1,
-                                         &no_extra, header_text, at, extern_node,
-                                         functions_only, ctx, null, "c", "");
-    }
-
     /// `clang_getInclusions` trampoline: records each non-system file the TU
     /// pulled in (entry header + transitive `#include`s) into `imp.inputs`, the
     /// files the build depends on.  System headers are dropped - they are
@@ -2551,7 +2536,7 @@ type struct Importer {
     /// CXClientData) -> void`; the file's own location, via
     /// `clang_getLocationForOffset`, drives the filter, and `include_len` (0 for
     /// the main file, 1 for a file it includes directly) picks out the system
-    /// headers an angle-bracket import binds.
+    /// headers an `extern module` binds.
     static visit_inclusion(included_file: void*, inclusion_stack: CXSourceLocation*,
                            include_len: u32, client: void*) -> void {
         const imp: mut Importer* = client as mut Importer*;
@@ -2560,12 +2545,19 @@ type struct Importer {
         const loc: CXSourceLocation =
             clang::clang_getLocationForOffset(imp.tu, included_file, 0);
         if (clang::clang_Location_isInSystemHeader(loc) != 0) {
-            // The in-memory main file of an angle-bracket import holds one
-            // `#include` line, so the one system header at depth 1 is the
-            // header the import names, and every one at depth 2 is a header
-            // that one includes directly.
-            if (imp.names_system_header && include_len >= 1 && include_len <= 2) {
-                imp.types.bound_system_headers.push(included_file);
+            // The in-memory main file of an `extern module` holds its
+            // `#include` lines, so a system header at depth 1 is one the
+            // block names, and one at depth 2 included from a system header
+            // is a header a named one includes directly.  A system header a
+            // quoted header includes is not bound: `inclusion_stack[0]` is
+            // the `#include` that pulled this file in, in its includer.
+            if (imp.names_system_header) {
+                const named: boolean = include_len == 1;
+                const named_includes_it: boolean = include_len == 2
+                    && clang::clang_Location_isInSystemHeader(inclusion_stack[0]) != 0;
+                if (named || named_includes_it) {
+                    imp.types.bound_system_headers.push(included_file);
+                }
             }
             return;
         }
@@ -2704,7 +2696,7 @@ type struct Importer {
         // `#include` path passes null.  Function-alias wrappers ride this flag.
         imp.is_vendor = out_report != null;
         imp.is_cpp = is_cpp;
-        // Only an angle-bracket import parses an in-memory main file.
+        // Only an `extern module` block parses an in-memory main file.
         imp.names_system_header = unsaved != null;
         // Enumerate the inclusion set FIRST: it is what the macro filter asks
         // ("did one of this library's own headers write this?"), so it has to be

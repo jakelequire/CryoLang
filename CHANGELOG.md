@@ -6,6 +6,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The section of a version is the body of its GitHub release.
 
+## [Unreleased]
+
+### Added
+
+- Each Linux release also publishes
+  `cryo-<version>-linux-x86_64-relink.tar.gz`: the static `cryo` and
+  `cryolsp` linked with everything but glibc, and the link line that
+  finishes them, so they can be linked against another glibc, as its
+  licence (LGPL-2.1) provides. `THIRD_PARTY_LICENSES/RELINKING.txt` in the
+  tarball points to it.
+
+### Changed
+
+- Building from source takes the pinned compiler (`bin/cryo`,
+  `bin/cryo.exe`) from a local cache or downloads it from the repository's
+  `pins` release, checked against the sha256 its committed sidecar names,
+  when the one in `bin/` is missing or is not that pin. A clone made with
+  `git clone --filter=blob:none` leaves the history's old pins behind.
+- `unreachable()` and `todo()` report the file and line that called them
+  when they panic, as `assert` does, instead of a line in the standard
+  library.
+
+### Fixed
+
+- A `for` loop in a generic function over a value that is neither an
+  `Iterator` nor `Iterable` - such as `&Array<T>` - is refused with E0306,
+  as the same loop outside a generic function is, instead of stopping with
+  an internal compiler error.
+- A statement written at file level, outside every function, is refused with
+  E0101 ("expected a declaration, found a statement") where it is written.
+  It used to pass `cryo check` and then fail in code generation.
+- The headers of one `extern module` block are read as one C translation
+  unit, so two headers that reach the same declaration - `<stdio.h>` and
+  `<stdlib.h>` on Windows, or two project headers that include a third -
+  bind it once instead of being refused with E0207.
+
 ## [1.0.0-rc.1] - 2026-12-07
 
 The first release candidate for Cryo 1.0, and the first published release.

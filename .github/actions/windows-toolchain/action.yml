@@ -1,0 +1,104 @@
+name: Windows toolchain
+description: >
+  Provision a windows-latest runner to build and test Cryo natively: GNU make
+  and LLVM from chocolatey, gcc and OpenSSL from MSYS2 mingw64, the LLVM-C
+  import library and DLLs staged beside the pins and on PATH.
+
+runs:
+  using: composite
+  steps:
+    # GNU make (so the cmd-shell Windows recipes run) and LLVM (llvm-readobj,
+    # used to dump LLVM-C.dll exports).  GNU make on native Windows drives
+    # recipes through cmd.exe, which is what the HOST_OS==windows branch of
+    # the Makefile expects (backslash paths, `rmdir /s /q`); running make from
+    # bash would break those recipes, so this must stay the chocolatey build
+    # rather than MSYS2's.
+    #
+    # mingw-w64 deliberately does NOT come from chocolatey here -- see the
+    # MSYS2 step below.
+    - name: Install GNU make and LLVM
+      shell: pwsh
+      run: |
+        choco install --no-progress -y make llvm
+
+    # The test suite links system OpenSSL: tests/cryoconfig carries
+    # `[link] system = ["ssl", "crypto"]` because net::tls binds it.
+    # chocolatey's mingw ships no OpenSSL at all, and chocolatey's `openssl`
+    # package is an MSVC build whose .lib import libraries mingw's ld cannot
+    # consume -- so `gcc -lssl -lcrypto` fails with "cannot find -lssl".
+    #
+    # Take gcc AND OpenSSL from the runner's preinstalled MSYS2 instead, so
+    # the compiler and the libraries it links come from one toolchain
+    # (libssl.a / libcrypto.a built against the same runtime).
+    - name: Install the MSYS2 mingw64 toolchain + OpenSSL
+      shell: cmd
+      run: |
+        if not exist C:\msys64\usr\bin\pacman.exe (echo MSYS2 not found at C:\msys64 & exit /b 1)
+        C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-openssl
+
+    # Prepend mingw64/bin so gcc, ar and dlltool all resolve to the MSYS2
+    # toolchain that owns the OpenSSL archives.  Only mingw64/bin goes on
+    # PATH -- adding msys64/usr/bin would put MSYS2's sh-driven `make` ahead
+    # of the chocolatey one and break the cmd-shell recipes.
+    - name: Put the MSYS2 mingw64 toolchain first on PATH
+      shell: pwsh
+      run: |
+        "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+    # The test-helpers archive recipe shells out to `cc` and `ar`. mingw-w64
+    # ships `gcc`/`ar` but not always `cc`; alias it.
+    - name: Ensure a `cc` shim exists for the test-helper recipe
+      shell: pwsh
+      run: |
+        $gcc = (Get-Command gcc).Source
+        $cc  = Join-Path (Split-Path $gcc) 'cc.exe'
+        if (-not (Test-Path $cc)) { Copy-Item $gcc $cc }
+        Write-Host "gcc resolved to: $gcc"
+        gcc --version
+        ar --version
+        dlltool --version
+        llvm-readobj --version
+
+    # Prove `-lssl -lcrypto` resolves for THIS gcc before spending the job's
+    # time on the build: the test link is the last step that would notice,
+    # and it reports the failure as a wall of linker text with the real cause
+    # ("cannot find -lssl") buried in it.
+    - name: Verify OpenSSL is linkable by this toolchain
+      shell: pwsh
+      run: |
+        'int main(void){return 0;}' | Out-File -Encoding ascii ssl-probe.c
+        gcc ssl-probe.c -lssl -lcrypto -o ssl-probe.exe
+        if ($LASTEXITCODE -ne 0) {
+          throw "gcc cannot link -lssl/-lcrypto; tests/cryoconfig requires system OpenSSL"
+        }
+        Remove-Item ssl-probe.c, ssl-probe.exe -Force
+        Write-Host "OpenSSL links cleanly"
+
+    - name: Restore the windows LLVM bits cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .toolchains/llvm-win
+        key: llvm-win-native-${{ hashFiles('scripts/llvm-version.env') }}
+
+    # Synthesize the LLVM-C mingw import lib (lib/libLLVM-C.dll.a) and stage
+    # the runtime DLL (bin/LLVM-C.dll). fetch-windows-llvm.sh is a bash script;
+    # run it under Git Bash (present on the runner). Override the Linux-style
+    # tool names with the choco-installed unprefixed ones (llvm-readobj /
+    # dlltool).
+    - name: Fetch / synthesize the windows LLVM-C import lib + DLL
+      shell: bash
+      env:
+        LLVM_READOBJ: llvm-readobj
+        DLLTOOL: dlltool
+      run: ./scripts/fetch-windows-llvm.sh
+
+    # cryo.exe (both the committed pin and the freshly built stage-2) loads
+    # LLVM-C.dll and libclang.dll at runtime.  They go beside the pins in
+    # bin/, where `make pin` puts them and where verify's baseline homes
+    # and their tests take them from, and their directory goes on PATH for
+    # the stage-2 compiler in compiler/build/.
+    - name: Stage LLVM-C.dll and libclang.dll in bin/ and on PATH
+      shell: pwsh
+      run: |
+        Copy-Item .toolchains/llvm-win/bin/LLVM-C.dll, .toolchains/llvm-win/bin/libclang.dll bin/
+        "$(Resolve-Path .toolchains/llvm-win/bin)" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append

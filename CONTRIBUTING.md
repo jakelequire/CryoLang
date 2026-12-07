@@ -29,10 +29,28 @@ and what each gate proves.
 
 ### Pinned binary (`bin/cryo`)
 
-`bin/cryo` is a known-good self-hosted compiler committed to the repo. Every
-build target - `make cryo`, `make selfhost-check`, `make test` - drives off
-this pin. There is no longer a path back to a C++ bootstrap: the compiler
-is the pin, and the pin is the compiler.
+`bin/cryo` (and `bin/cryo.exe` on Windows) is a known-good self-hosted
+compiler. Every build target - `make cryo`, `make selfhost-check`,
+`make test` - drives off this pin. There is no longer a path back to a C++
+bootstrap: the compiler is the pin, and the pin is the compiler.
+
+A pin's sidecar, `bin/cryo.pin.txt` or `bin/cryo.exe.pin.txt`, is committed
+and names the pin by its sha256. The binary itself is published as an asset
+of the repository's `pins` release. When the pin in `bin/` is missing or is
+not the one its sidecar names, `make` puts the right one in place
+(`scripts/fetch-pin.sh`, or `scripts/fetch-pin.ps1` on Windows). It takes the
+pin from the local cache when the pin is there (`~/.cache/cryo/pins`, or
+`%LOCALAPPDATA%\cryo\pins`), and otherwise downloads the release asset and
+checks its sha256. Every pin seen is kept in the cache, so a checkout
+bootstraps offline with any pin it has had. `CRYO_PIN_CACHE` names another
+cache, and `CRYO_PIN_URL` another place to download from.
+
+The pins committed before the release assets are still in the history. Clone
+without downloading the history's old binaries:
+
+```bash
+git clone --filter=blob:none https://github.com/jakelequire/CryoLang.git
+```
 
 The pin is **stale** by design - it understands the dialect of `compiler/src/`
 at the moment it was committed, nothing more. When `compiler/src/` adopts new
@@ -44,8 +62,18 @@ To refresh the pin:
 ```bash
 make cryo                # build the next-generation compiler via the current pin
 make pin                 # refresh both pins (bin/cryo + bin/cryo.exe), host-aware
-git add bin/cryo bin/cryo.exe bin/*.pin.txt
-git commit -m "build: refresh pinned cryo binaries"
+```
+
+then publish each pin under the asset name `fetch-pin` gives it, before
+committing the sidecars that name them:
+
+```bash
+for pin in bin/cryo bin/cryo.exe; do
+    mkdir -p dist; cp "$pin" "dist/$(scripts/fetch-pin.sh --asset "$pin")"
+    gh release upload pins "dist/$(scripts/fetch-pin.sh --asset "$pin")"
+done
+git add bin/*.pin.txt
+git commit -m "Refresh the pinned compilers"
 ```
 
 Refresh **only** when `compiler/src/` has actually adopted something the
@@ -80,8 +108,6 @@ ar p runtime/.bin/x86_64-pc-linux-gnu/hosted-unwind/<key>/libcryort.a Sys.o | fi
 
 Ask a question, or report something that does not work, in the
 [GitHub issue tracker](https://github.com/jakelequire/CryoLang/issues).
-Taking part in the project means following the
-[Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Filing issues
 

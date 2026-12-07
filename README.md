@@ -27,7 +27,7 @@ generics, enums with payloads, pattern matching, traits, modules, `async` and
 `await`. Generics are monomorphised, so they compile to the code you would
 write by hand for each type.
 
-The compiler is written in Cryo and builds itself: `bin/cryo`, a committed
+The compiler is written in Cryo and builds itself: `bin/cryo`, a pinned
 compiler, builds the compiler in `compiler/src`, and that compiler rebuilding
 itself gives byte-identical output on Linux and Windows. The standard library,
 the language server, the formatter and the test tools are written in Cryo too.
@@ -264,9 +264,9 @@ compiler. See [its README](./tools/CryoAnalyzer/README.md).
 ## Building from source
 
 ```bash
-git clone https://github.com/jakelequire/CryoLang.git
+git clone --filter=blob:none https://github.com/jakelequire/CryoLang.git
 cd CryoLang
-make cryo              # build the compiler from compiler/src with the committed bin/cryo
+make cryo              # build the compiler from compiler/src with the pinned bin/cryo
 make test-census       # run the test suites and check their counts
 make selfhost-check    # the compiler rebuilds itself to identical bytes, Linux and Windows
 make lsp               # build the language server into bin/
@@ -276,7 +276,7 @@ make help              # every target, and everything each one changes
 `make install` (`./install.sh --dev`) links the repository's compiler and
 standard library into your `PATH` instead of downloading a release.
 
-The committed compiler, `bin/cryo`, is a Linux binary linked dynamically
+The pinned compiler, `bin/cryo`, is a Linux binary linked dynamically
 against LLVM 20 (`libLLVM.so.20.1`, `libclang-20.so.20`) and glibc 2.38 or
 newer. On Debian or Ubuntu, `llvm-20`, `clang-20` and `libclang-20-dev` run it;
 rebuilding the compiler also needs `llvm-20-dev`, and a release build
@@ -332,7 +332,6 @@ Not in 1.0:
 - macOS and ARM64.
 - Owning trait objects; a trait object is used through a reference.
 - Storing or returning a capturing closure as a function type.
-- `if let`, labelled `break`, and struct patterns in `match`.
 - Backtraces on panic; debug information beyond function-level line tables.
 - Asynchronous file and pipe I/O.
 - `unsafe function` and `unsafe implement`.
@@ -346,8 +345,7 @@ Not in 1.0:
 
 Ask a question, or report something that does not work, in the
 [issue tracker](https://github.com/jakelequire/CryoLang/issues).
-[CONTRIBUTING.md](./CONTRIBUTING.md) says how to work on Cryo, and
-[CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) is how we treat each other here.
+[CONTRIBUTING.md](./CONTRIBUTING.md) says how to work on Cryo.
 
 ---
 
