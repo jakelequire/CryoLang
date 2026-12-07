@@ -28,7 +28,6 @@ A forced unwind will also release what the frame that catches it owns.
 
 ## Language
 
-- `if let`, labelled `break`, and struct patterns in `match`.
 - **Coverage for every `match`.** A `match` over an enum is checked for
   missing variants; a `match` over a tuple, an integer or a string is not,
   and a value no arm takes panics at run time. Such a `match` will be
