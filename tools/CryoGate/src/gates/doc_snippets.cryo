@@ -17,7 +17,11 @@
 ///! - a block declaring `function main(` is a program: it is built and run
 ///!   and exits 0, or with a panic's 101 when a comment says `// panics`;
 ///! - any other `cryo` block is a fragment, built with an empty `main`
-///!   after it.
+///!   after it;
+///! - a block whose first line is `# cryoconfig for the program below`, in
+///!   any fence language, is the cryoconfig of the next project the
+///!   document builds, in place of the plain executable one; its program is
+///!   the one the build reports (`Compiled -> <path>`).
 ///!
 ///! Each builds as a project of its own under the run's log directory,
 ///! `--jobs` at once.  The sweep refuses to report success when it found
@@ -143,8 +147,25 @@ public type struct DocSnippets {
         for (item in cases.iterate_references()) {
             match (&item.expectation) {
                 Expectation::Exits(_) => {
-                    if (built.get_reference(index).unwrap().outcome.succeeded()) {
-                        const program: PathBuf = item.directory.join(Str::new("build")).as_path().join(Host::executable_name(Str::new("snippet")).as_str());
+                    const build: &Completion = built.get_reference(index).unwrap();
+                    if (build.outcome.succeeded()) {
+                        const output: String = build.output();
+                        const reported: Str = match (output.as_str().split_once("Compiled -> ")) {
+                            Option::Some(split) => {
+                                match (split.second.split_once("\n")) {
+                                    Option::Some(line) => { line.first.trim() }
+                                    Option::None       => { split.second.trim() }
+                                }
+                            }
+                            Option::None => { Str::new("") }
+                        };
+                        // A build that reports no program is looked for
+                        // where the plain cryoconfig puts it.
+                        const program: PathBuf = if (reported.is_empty()) {
+                            item.directory.join(Str::new("build")).as_path().join(Host::executable_name(Str::new("snippet")).as_str())
+                        } else {
+                            item.directory.join(reported)
+                        };
                         mut job: Job = Job::new(program.as_path().as_str());
                         job.directory(item.directory.as_path().as_str());
                         job.log_to(item.directory.join(Str::new("run.log")).as_path().as_str());
@@ -233,6 +254,7 @@ public type struct DocSnippets {
         mut parts: Array<Pair<String, String>> = Array::<Pair<String, String>>::new();
         mut tests: Array<String> = Array::<String>::new();
         mut test_lines: Array<String> = Array::<String>::new();
+        mut config: Option<String> = Option::None;
         mut blocks: i64 = 0;
         mut position: i64 = 0;
         while (position < lines.length()) {
@@ -257,6 +279,14 @@ public type struct DocSnippets {
                 Option::Some(split) => { split.first.trim() }
                 Option::None        => { source.trim() }
             };
+            if (header == Str::new("# cryoconfig for the program below")) {
+                if (config.is_some()) {
+                    return Result::Err(f"{origin}: a `# cryoconfig for the program below` block follows another before any project is built");
+                }
+                blocks++;
+                config = Option::Some(String::from_str(source));
+                continue;
+            }
             match (header.strip_prefix("// src/")) {
                 Option::Some(relative) => {
                     blocks++;
@@ -272,7 +302,7 @@ public type struct DocSnippets {
                         for (code in Text::error_codes(part.second.as_str()).iterate_references()) { codes.push(code.clone()); }
                     }
                     parts = Array::<Pair<String, String>>::new();
-                    match (DocSnippets::configure(directory.as_path())) {
+                    match (DocSnippets::configure(directory.as_path(), config.take())) {
                         Result::Ok(_)       => { }
                         Result::Err(reason) => { return Result::Err(reason); }
                     }
@@ -286,6 +316,9 @@ public type struct DocSnippets {
             if (language != Str::new("cryo")) { continue; }
             blocks++;
             if (header == Str::new("![config(testing)]")) {
+                if (config.is_some()) {
+                    return Result::Err(f"{origin}: a test file follows a `# cryoconfig for the program below` block; the document's test files share one plain project");
+                }
                 tests.push(String::from_str(source));
                 test_lines.push(f"{start}");
                 continue;
@@ -307,7 +340,7 @@ public type struct DocSnippets {
                 Result::Ok(_)       => { }
                 Result::Err(reason) => { return Result::Err(reason); }
             }
-            match (DocSnippets::configure(directory.as_path())) {
+            match (DocSnippets::configure(directory.as_path(), config.take())) {
                 Result::Ok(_)       => { }
                 Result::Err(reason) => { return Result::Err(reason); }
             }
@@ -315,6 +348,9 @@ public type struct DocSnippets {
         }
         if (!parts.is_empty()) {
             return Result::Err(f"{document} ends with `// src/` blocks that no `// src/main.cryo` block follows");
+        }
+        if (config.is_some()) {
+            return Result::Err(f"{document} ends with a `# cryoconfig for the program below` block that no project follows");
         }
         if (tests.is_empty()) { return Result::Ok(blocks); }
 
@@ -341,7 +377,7 @@ public type struct DocSnippets {
             }
             number++;
         }
-        match (DocSnippets::configure(directory.as_path())) {
+        match (DocSnippets::configure(directory.as_path(), Option::None)) {
             Result::Ok(_)       => { }
             Result::Err(reason) => { return Result::Err(reason); }
         }
@@ -363,9 +399,14 @@ public type struct DocSnippets {
         };
     }
 
-    /// Write the cryoconfig of an executable project `snippet` in
-    /// `directory`, its entry point src/main.cryo.
-    private static configure(directory: Path) -> Result<(), String> {
+    /// Write the cryoconfig in `directory`: the block's `config` when the
+    /// document gave one, else that of an executable project `snippet`, its
+    /// entry point src/main.cryo.
+    private static configure(directory: Path, config: Option<String>) -> Result<(), String> {
+        match (config) {
+            Option::Some(text) => { return DocSnippets::write(directory, Str::new("cryoconfig"), text.as_str()); }
+            Option::None       => { }
+        }
         return DocSnippets::write(directory, Str::new("cryoconfig"), Str::new(
             "[project]\n"
             "project_name = \"snippet\"\n"
@@ -376,7 +417,7 @@ public type struct DocSnippets {
     }
 
     /// The number of blocks the documents hold; raise it when one is added.
-    const SHIPPED: i64 = 305;
+    const SHIPPED: i64 = 306;
     /// The exit code of a program that panicked.
     const PANIC_EXIT: i32 = 101;
     /// The lines of a failure's output that are printed.

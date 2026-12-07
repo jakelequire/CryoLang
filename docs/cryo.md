@@ -7820,6 +7820,7 @@ A freestanding program is built with both options in its cryoconfig, or with
 `--no-std --no-runtime` on the command line:
 
 ```ini
+# cryoconfig for the program below
 [project]
 project_name = "bare"
 
