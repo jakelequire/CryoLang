@@ -7587,11 +7587,11 @@ function main() -> i32 {
 ```
 
 `std::sys::exit(code)` ends the process at once, from anywhere: no destructor of a
-live value runs. On Windows it goes through the C library's `exit`, so the C output
-streams are flushed. On Linux it is the system's `exit_group`, so output still
-buffered is lost: when standard output is a file or a pipe, that is everything
-`println` wrote since the buffer was last flushed. Returning from `main` loses
-nothing on either system.
+live value runs. The output streams are flushed first, so what `println` wrote
+reaches its file or pipe: on Windows it goes through the C library's `exit`, and on
+Linux it flushes the C output streams and ends the process with the system's
+`exit_group`, running no `atexit` handler. Returning from `main` loses nothing
+either.
 
 ### 26.3 Panics
 
@@ -7889,6 +7889,6 @@ mingw-w64 toolchain). Where the runtime's behaviour differs:
 | Exit code a parent sees            | the low 8 bits                                         | all 32 bits                                                   |
 | Stack overflow                     | `SIGSEGV`, no report, buffered output lost             | reported on every Cryo thread, output flushed, `0xC00000FD`   |
 | Invalid memory access              | `SIGSEGV`, no report, buffered output lost             | not reported, output flushed, `0xC0000005`                    |
-| `std::sys::exit`                   | `exit_group`: buffered output lost                     | C library `exit`: output flushed                              |
+| `std::sys::exit`                   | output flushed, then `exit_group`                      | C library `exit`: output flushed                              |
 | Own `__cryo_alloc` without the standard library | always replaces the runtime's             | replaces it only while nothing names `__cryo_out_of_memory`   |
 | Stack kept back on each thread     | none                                                   | 20 KiB, for the overflow report                               |

@@ -62,6 +62,9 @@ The section of a version is the body of its GitHub release.
   initializer is not a constant expression is refused with E0648. Nothing
   runs before a freestanding `main`, so the value was never computed and the
   global read as zero.
+- `std::sys::exit` on Linux flushes what `println` wrote before it ends the
+  process, as it does on Windows. Output still buffered - all of it, when
+  standard output is a file or a pipe - used to be lost.
 
 ## [1.0.0-rc.1] - 2026-12-07
 
