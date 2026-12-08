@@ -1,6 +1,6 @@
 # The Cryo Language Reference
 
-> **Version:** 1.0.0-rc.3 \
+> **Version:** 1.0.0 \
 > **Last revised:** December 2026
 
 Cryo is a statically-typed, compiled systems language. It targets native machine code through LLVM 20, has a self-hosted compiler, and ships a standard library written entirely in itself. Three principles shape the language:
@@ -7472,6 +7472,9 @@ keep returning pointers.
   linked together; a build rebuilds everything a different compiler built. Only
   `extern "C"` functions ([section 17](#17-foreign-function-interface)) and
   `![repr(C)]` types ([section 16.3.2](#1632-reprc)) keep the C platform's ABI.
+- **Platform constants.** The numeric values of the constants in
+  `std::ffi::libc` and `std::process::signal` are per-target and may differ
+  between platforms.
 - **Generated code.** Optimisation, compile times, the size of a program and
   the order of its symbols may change in any release.
 - **Undocumented behaviour.** What this specification does not say is not

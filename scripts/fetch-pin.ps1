@@ -16,8 +16,17 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# The digest is taken with .NET, not Get-FileHash: a Windows PowerShell
+# started from PowerShell 7 inherits its PSModulePath, finds 7's
+# Microsoft.PowerShell.Utility first, cannot load it, and has no Get-FileHash.
 function Get-PinDigest([string]$Path) {
-    return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+    $stream = [System.IO.File]::OpenRead((Resolve-Path -LiteralPath $Path).ProviderPath)
+    try {
+        $hash = [System.Security.Cryptography.SHA256]::Create().ComputeHash($stream)
+    } finally {
+        $stream.Dispose()
+    }
+    return ([System.BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
 }
 
 $sidecar = "$Pin.pin.txt"

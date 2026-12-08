@@ -69,8 +69,9 @@ if ! printf '%s\n' "$REPORT" | grep -q 'E0705'; then
     printf '%s\n' "$REPORT" | tail -n 12 | sed 's/^/            /' >&2
     exit 1
 fi
-echo "[warn]    the installed compiler cannot link a program yet:"
-printf '%s\n' "$REPORT" | tail -n 8 | sed 's/^/            /'
+# No C compiler is what a fresh system lacks, so it is said in one line; the
+# compiler's own report is shown only when what follows fails.
+echo "[info]    no C compiler is installed yet; Cryo links the programs it builds with one"
 
 INSTALL="$(package_command)"
 if [ -z "$INSTALL" ]; then
