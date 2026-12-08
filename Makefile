@@ -783,7 +783,9 @@ endif
 #                 sources on WSL's own filesystem (refused unless its digest
 #                 is the working tree's), at the same time as the
 #                 Windows chain natively.  Requires wsl.exe on PATH.
-selfhost-check: $(PIN) $(CRYOGATE)
+# Each arm boots from its own pin (bin/cryo, bin/cryo.exe), so both are put
+# in place first on either host.
+selfhost-check: $(PIN) $(PIN_EXE) $(CRYOGATE)
 	@$(CRYOGATE_HEAVY) $(CRYOGATE_COMMAND) selfhost $(ARGS)
 
 # ---- pin self-verification --------------------------------------------
