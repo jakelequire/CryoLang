@@ -74,6 +74,15 @@ server, the standard library and the runtime into `~/.cryo`
 curl -fsSL https://cryolang.org/install.sh | bash
 ```
 
+The command needs `curl`, which a fresh system or container may not have:
+
+| Distribution | Install `curl` |
+| --- | --- |
+| Debian, Ubuntu | `sudo apt-get update && sudo apt-get install -y curl` |
+| Fedora, RHEL | `sudo dnf install -y curl` |
+| openSUSE | `sudo zypper install -y curl` |
+| Arch | `sudo pacman -S --needed curl` |
+
 **Windows** (PowerShell):
 ```powershell
 irm https://cryolang.org/install.ps1 | iex
@@ -94,10 +103,13 @@ stops with error E0705, which names that command.
 
 Each release also ships:
 
-- **Debian / Ubuntu:** `cryo_<version>-1_amd64.deb`.
-  `sudo apt install ./cryo_<version>-1_amd64.deb` installs into `/usr/lib/cryo`,
-  links `cryo` and `cryolsp` into `/usr/bin`, and pulls in `gcc` and the C
-  library headers.
+- **Debian / Ubuntu:** `cryo_1.0.0-1_amd64.deb`. Download it and install it
+  with `apt`, which installs into `/usr/lib/cryo`, links `cryo` and `cryolsp`
+  into `/usr/bin`, and pulls in `gcc` and the C library headers:
+  ```bash
+  curl -fsSLO https://github.com/jakelequire/CryoLang/releases/download/v1.0.0/cryo_1.0.0-1_amd64.deb
+  sudo apt install ./cryo_1.0.0-1_amd64.deb
+  ```
 - **Windows:** `cryo-<version>-windows-x86_64.msi`, a per-user install with a
   setup wizard. It asks for the install location (`%USERPROFILE%\.cryo` by
   default) and whether to install llvm-mingw when no C toolchain is found, then

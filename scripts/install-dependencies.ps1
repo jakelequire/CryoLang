@@ -97,8 +97,9 @@ if ($report -notmatch 'E0705') {
     Show-Lines $report 12
     exit 1
 }
-Warn "the installed compiler cannot link a program yet:"
-Show-Lines $report 8
+# No C toolchain is what a fresh system lacks, so it is said in one line; the
+# compiler's own report is shown only when what follows fails.
+Info "no C toolchain is installed yet; Cryo links the programs it builds with one"
 
 $command = "winget install --exact --id $Toolchain --scope user"
 if ($No) {
