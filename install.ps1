@@ -85,9 +85,11 @@ $bindir = Join-Path $Prefix "bin"
 
 # An install the MSI made is the MSI's to change: Apps & Features records
 # it, and an upgrade or removal by this script would leave that record
-# pointing at files it no longer describes.
-$msiInstall = Get-ChildItem "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue |
-    ForEach-Object { Get-ItemProperty $_.PSPath } |
+# pointing at files it no longer describes.  A per-user MSI's record is in
+# the user's Windows Installer data, not in the Uninstall key.
+$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$msiInstall = Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\$userSid\Products" -ErrorAction SilentlyContinue |
+    ForEach-Object { Get-ItemProperty (Join-Path $_.PSPath "InstallProperties") -ErrorAction SilentlyContinue } |
     Where-Object { $_.DisplayName -eq "Cryo" -and $_.InstallLocation -and
                    ([System.IO.Path]::GetFullPath($_.InstallLocation).TrimEnd('\') -eq $Prefix.TrimEnd('\')) }
 if ($msiInstall) {
