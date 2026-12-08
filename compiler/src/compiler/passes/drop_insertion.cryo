@@ -4747,13 +4747,16 @@ type struct DropInserter {
         if (this.ctx.options.unwinds() && b.desugared_call == null && (divides || checked)) {
             this.snapshot_unwind_cleanup(&b.unwind_cleanup);
         }
+        if (this.ctx.options.unwinds() && b.desugared_call != null) {
+            this.snapshot_desugared_call(b.desugared_call, b.left);
+        }
     }
 
     read_unary(mut &this, u: mut UnaryExpr*) -> void {
         if (u == null) { return; }
         if (u.operand != null) { this.walk_expr_read(u.operand); }
-        if (this.ctx.options.unwinds() && u.desugared_call != null && u.op.kind == TokenType::Star) {
-            this.snapshot_desugared_call(u.desugared_call);
+        if (this.ctx.options.unwinds() && u.desugared_call != null) {
+            this.snapshot_desugared_call(u.desugared_call, u.operand);
         }
         // With overflow checks a `-`, `++` or `--` raises through
         // `__cryo_panic` on overflow; snapshot the frame's live-local drops
@@ -4783,24 +4786,33 @@ type struct DropInserter {
             if (aa.desugared_call == null) {
                 this.snapshot_unwind_cleanup(&aa.unwind_cleanup);
             } else {
-                this.snapshot_desugared_call(aa.desugared_call);
+                this.snapshot_desugared_call(aa.desugared_call, aa.array);
             }
         }
     }
 
-    /// Give the call a trait desugar lowers to - `a.view(r)`, or the one under
-    /// the `*` of `*(a.index(i))` / `*(a.deref())` - the frame's cleanup
-    /// schedule, so a panic inside it drops this frame's live locals.  The
-    /// desugar's receiver and arguments are the operands, already walked with
-    /// the ownership effect the operator gives them, so the schedule is the
-    /// one an ordinary call at this point would carry.
-    snapshot_desugared_call(mut &this, desugared: ExpressionNode*) -> void {
-        if (desugared == null) { return; }
+    /// Give each call a trait desugar lowers to the frame's cleanup schedule,
+    /// so a panic inside it drops this frame's live locals: `a.view(r)`, the
+    /// call under the `*` of `*(a.index(i))` / `*(a.deref())`, an operator's
+    /// `a.add(&b)` and the `!` of `!a.equals(&b)`, and both calls of a
+    /// relational `a.compare(&b).is_less()`.  `receiver` is the operand the
+    /// desugar was built on: it and the arguments were already walked with
+    /// the ownership effect the operator gives them, and gave their own calls
+    /// a schedule there, so the walk stops at it and never enters an
+    /// argument.  The schedule is the one an ordinary call at this point
+    /// would carry.
+    snapshot_desugared_call(mut &this, desugared: ExpressionNode*, receiver: ExpressionNode*) -> void {
+        if (desugared == null || desugared == receiver) { return; }
         match (desugared.kind) {
-            ExprKind::Call(c) => { this.populate_unwind_cleanup(c); }
+            ExprKind::Call(c) => {
+                this.populate_unwind_cleanup(c);
+                const member: MemberAccessExpr* = ExpressionNode::member_access_of(c.callee);
+                if (member != null) { this.snapshot_desugared_call(member.object, receiver); }
+            }
             ExprKind::Unary(u) => {
-                if (u.desugared_call == null && u.op.kind == TokenType::Star) {
-                    this.snapshot_desugared_call(u.operand);
+                if (u.desugared_call == null
+                    && (u.op.kind == TokenType::Star || u.op.kind == TokenType::Exclaim)) {
+                    this.snapshot_desugared_call(u.operand, receiver);
                 }
             }
             _ => {}
