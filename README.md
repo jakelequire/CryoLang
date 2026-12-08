@@ -2,7 +2,7 @@
   <img src="./assets/cryo-logo-1.png" alt="Cryo" width="180"/>
   <h1>The Cryo Programming Language</h1>
   <p><i>A statically typed, compiled systems language with a self-hosted compiler and an LLVM 20 backend.</i></p>
-  <h3><b>1.0.0-rc.3</b> (release candidate)</h3>
+  <h3><b>1.0.0</b></h3>
   <p>
     <a href="https://github.com/jakelequire/CryoLang/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/jakelequire/CryoLang/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"/></a>
   </p>
@@ -65,8 +65,7 @@ install and build instructions.
 Cryo runs on **x86-64 Linux** and **x86-64 Windows** only. There is no macOS
 or ARM64 build yet.
 
-The installers download a release from GitHub; while only pre-releases exist,
-they take the newest pre-release. They install `cryo`, the `cryolsp` language
+The installers download the newest release from GitHub. They install `cryo`, the `cryolsp` language
 server, the standard library and the runtime into `~/.cryo`
 (`%USERPROFILE%\.cryo` on Windows) and add its `bin` to your `PATH`.
 
@@ -116,11 +115,11 @@ install a given version, or to uninstall (the install, its `PATH` entry and the
 libraries it built in your cache):
 
 ```bash
-curl -fsSL https://cryolang.org/install.sh | bash -s -- --version=1.0.0-rc.3
+curl -fsSL https://cryolang.org/install.sh | bash -s -- --version=1.0.0
 curl -fsSL https://cryolang.org/install.sh | bash -s -- --uninstall
 ```
 ```powershell
-& ([scriptblock]::Create((irm https://cryolang.org/install.ps1))) -Version 1.0.0-rc.3
+& ([scriptblock]::Create((irm https://cryolang.org/install.ps1))) -Version 1.0.0
 & ([scriptblock]::Create((irm https://cryolang.org/install.ps1))) -Uninstall
 ```
 
@@ -322,7 +321,7 @@ CryoLang/
 
 ## Status
 
-1.0.0-rc.3 is the third release candidate for 1.0.0. The release notes are in
+1.0.0 is the first stable release. The release notes are in
 [CHANGELOG.md](./CHANGELOG.md).
 
 Not in 1.0:
