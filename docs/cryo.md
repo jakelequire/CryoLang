@@ -5,13 +5,11 @@
 
 Cryo is a statically-typed, compiled systems language. It targets native machine code through LLVM 20, has a self-hosted compiler, and ships a standard library written entirely in itself. Three principles shape the language:
 
-1. **Explicitness.** Cryo converts a value implicitly only where no value can change - a number widening to a type that holds every value of its own - and has no hidden control flow. The programmer writes out every other cast and every loop condition. Type inference is deliberately local - a binding may adopt its initialiser's type, but there is no flow- or program-level inference - so the cost of every operation stays visible in the source and the code is easy to reason about.
+1. **Explicit.** A value converts implicitly only where it cannot change; every other cast is written with `as`. Type inference stays local, and a binding is immutable unless it says `mut`.
 
-2. **One toolchain.** Build, run, test, fetch, init, and check are subcommands of a single `cryo` binary. The package manager, the test runner, and the dependency resolver ship with the compiler.
+2. **One toolchain.** A single `cryo` binary builds, runs, tests, formats and checks a project and fetches its dependencies. The package manager and the test runner ship with the compiler.
 
-3. **Memory safety without lifetime annotations.** The design goal: a program that writes no `unsafe` cannot read freed, dangling or uninitialised memory, release a value twice, or race on data. Cryo tracks ownership statically - `Copy` and `Drop` are inferred structurally, destructors are synthesised at every scope exit, and using a value after it has moved is a hard error - and its borrows follow a small set of rules that need no annotations: a reference is a *view*, kept only by locals, parameters, return values and other views; a returned reference borrows from every reference the call was given; and while a borrow of a place is in use the place is neither released, moved, reassigned nor written, and a writable borrow excludes every other use. There is no garbage collector. Raw pointers, `extern` calls and the other unchecked operations belong inside `unsafe`, where the program, not the compiler, keeps them sound.
-
-   **1.0 enforces:** ownership, moves and destructors are checked at compile time; borrowing is designed and documented, and its enforcement arrives in 1.x. Until it does, a program 1.0 accepts can keep a reference past its owner, change a place while a reference to it is read, and use a raw pointer outside `unsafe`; [section 15.5](#155-memory-safety) lists what 1.0 checks and what it leaves to the program's author.
+3. **Ownership without annotations.** Every value has one owner, and moves and destructors are checked at compile time: no garbage collector, no lifetime annotations. Borrow checking is designed and arrives in 1.x; [section 15.5](#155-memory-safety) lists what 1.0 checks.
 
 The rest of this document is organised by feature area. An example with a `main` is a complete program that builds and runs as written; a shorter one shows only the declarations or statements its rule is about. A rule the compiler does not enforce yet says so where it is stated.
 
