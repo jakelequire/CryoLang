@@ -7117,7 +7117,9 @@ instead of in memory and otherwise leaves the code as written, so a debug
 build stays quick to compile and steps line by line.  `![inline]` functions
 are inlined at every level, `O0` included.  The `.ll` a build writes when
 asked (`emit_llvm`, `--emit-llvm`) is each module's IR as generated, with
-`![inline]` calls inlined and before this optimization.
+`![inline]` calls inlined and before this optimization.  A single-file
+build's `-o <file>.ll` is the module after it, as its object would be
+emitted, so it shows what the level does to the code.
 
 **Build directory layout.** The final artifact is **hoisted** to the root of
 `output_dir` so it runs as `build/<name>` regardless of profile; everything
