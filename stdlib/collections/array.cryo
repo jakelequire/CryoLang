@@ -18,7 +18,7 @@ namespace std::collections::array;
 import std::core::intrinsics;
 import std::core::option::{ Option };
 import std::core::result::{ Result };
-import std::core::slice::{ AsMutableSlice, AsSlice, Slice, SliceIndex, SliceIterator, SliceRange };
+import std::core::slice::{ AsMutableSlice, AsSlice, ReferenceIterator, Slice, SliceIndex, SliceIterator, SliceRange };
 import std::core::mem;
 import std::core::pointer;
 import std::core::pointer::{ NonNull };
@@ -27,13 +27,16 @@ import std::core::clone::{ Clone };
 import std::core::cmp::{ Eq, Ord, Ordering };
 import std::core::hash::{ Hash, Hasher };
 import std::core::default::{ Default };
-import std::core::iter::{ FromIterator, Iterable, Iterator };
+import std::core::iter::{ EnumerateIterator, FromIterator, Iterable, Iterator };
 import std::core::ops::{ Index, IndexMutable, IndexView, IndexViewMutable };
 import std::alloc::layout::{ Layout };
 import std::alloc::allocator::{
     AllocationError, AllocationErrorKind, Allocator, GlobalAllocator, next_capacity
 };
 import std::collections::raw_buffer::{ RawBuffer };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fmt::display::{ Display };
 import std::ffi::libc;
 
 /// First-allocation capacity. Small enough that near-empty arrays
@@ -197,6 +200,115 @@ public type struct Array<T, A = GlobalAllocator> where A: Allocator {
     /// `Array<String>` / `Array<Box<...>>` without cloning.
     public iterate_references(&this) -> implement Iterator<&T> {
         return ReferenceIterator::<T> { ptr: this.ptr, index: 0, length: this.length };
+    }
+
+    /// Call `visit` with a reference to each element, in order, as
+    /// `Slice::for_each` does.
+    ///
+    /// ```cryo
+    /// import std::fmt;
+    /// import std::collections::array::{ Array };
+    ///
+    /// function show(prices: &Array<i64>) -> void {
+    ///     prices.for_each((price: &i64) -> void { fmt::println(f"{*price}"); });
+    /// }
+    /// ```
+    public for_each<F>(&this, visit: F) -> void where F: (&T) -> void {
+        this.as_slice().for_each(visit);
+    }
+
+    /// `initial` combined with each element in order, as `Slice::fold`
+    /// does.
+    ///
+    /// ```cryo
+    /// import std::collections::array::{ Array };
+    ///
+    /// function total(prices: &Array<i64>) -> i64 {
+    ///     return prices.fold(0, (sum: i64, price: &i64) -> i64 { return sum + *price; });
+    /// }
+    /// ```
+    public fold<Acc, F>(&this, initial: Acc, combine: F) -> Acc where F: (Acc, &T) -> Acc {
+        return this.as_slice().fold(initial, combine);
+    }
+
+    /// Each element with its index, as the tuple `(index, &element)`, as
+    /// `Slice::enumerate` does.
+    ///
+    /// ```cryo
+    /// import std::fmt;
+    /// import std::collections::array::{ Array };
+    /// import std::collections::string::{ String };
+    ///
+    /// function list(names: &Array<String>) -> void {
+    ///     for ((index, name) in names.enumerate()) {
+    ///         fmt::println(f"{index}: {*name}");
+    ///     }
+    /// }
+    /// ```
+    public enumerate(&this) -> implement Iterator<(i64, &T)> {
+        return EnumerateIterator::<ReferenceIterator<T>> {
+            inner: ReferenceIterator::<T> { ptr: this.ptr, index: 0, length: this.length },
+            index: 0
+        };
+    }
+
+    /// A new array holding what `transform` gives for each element, in
+    /// order.  `transform` reads each element by reference, so this works
+    /// for any element type, and this array is left as it was.
+    ///
+    /// ```cryo
+    /// import std::collections::array::{ Array };
+    ///
+    /// function with_tax(prices: &Array<i64>, tax: i64) -> Array<i64> {
+    ///     return prices.map((price: &i64) -> i64 { return *price + tax; });
+    /// }
+    /// ```
+    public map<B, F>(&this, transform: F) -> Array<B> where F: (&T) -> B {
+        mut mapped: Array<B> = Array::<B>::with_capacity(this.length);
+        for (mut index: i64 = 0; index < this.length; index++) {
+            mapped.push(transform(&this.ptr[index]));
+        }
+        return mapped;
+    }
+
+    /// A new array holding a clone of each element `keep` answers true
+    /// for, in order; this array is left as it was.
+    ///
+    /// ```cryo
+    /// import std::collections::array::{ Array };
+    ///
+    /// function cheap(prices: &Array<i64>) -> Array<i64> {
+    ///     return prices.filter((price: &i64) -> boolean { return *price < 100; });
+    /// }
+    /// ```
+    public filter<F>(&this, keep: F) -> Array<T> where T: Clone, F: (&T) -> boolean {
+        mut kept: Array<T> = Array::<T>::new();
+        for (mut index: i64 = 0; index < this.length; index++) {
+            if (keep(&this.ptr[index])) {
+                kept.push(this.ptr[index].clone());
+            }
+        }
+        return kept;
+    }
+
+    /// The elements written out through `Display`, in order, with
+    /// `separator` between each two.  An empty array gives an empty string.
+    ///
+    /// ```cryo
+    /// import std::collections::array::{ Array };
+    /// import std::collections::string::{ String };
+    ///
+    /// function listed(prices: &Array<i64>) -> String {
+    ///     return prices.join(", ");   // "120, 80"
+    /// }
+    /// ```
+    public join(&this, separator: Str) -> String where T: Display {
+        mut joined: String = String::new();
+        for (mut index: i64 = 0; index < this.length; index++) {
+            if (index > 0) { joined.append(separator); }
+            joined.append(&this.ptr[index]);
+        }
+        return joined;
     }
 
     /// Add `value` after the last element, growing the storage when it is
@@ -958,40 +1070,6 @@ where T: Hash, A: Allocator {
 }
 
 
-/// Borrowing iterator over an `Array<T>`, yielding `&T` (a reference to
-/// each element in place). Created by `Array::iterate_references`; sound for
-/// owning `T`. Invalidated by any reallocating method on the array.
-///
-/// `private`: this cursor is an implementation detail. Callers obtain it
-/// only as the opaque `implement Iterator<&T>` returned by `iterate_references`, and
-/// never name it.
-private type struct ReferenceIterator<T> {
-    private ptr:    T*;
-    private index:  i64;
-    private length: i64;
-
-    /// Adapt this by-reference iterator into a by-value one that yields
-    /// each referent `T` by bitwise copy: `arr.iterate_references().copied()`. Sound
-    /// only when `T: Copy` (that bound lives on `CopiedIterator`'s `Iterator`
-    /// impl). Defined here, on the reference-yielding cursor, rather than as
-    /// an `Iterator` default - `copied` is meaningful only for iterators
-    /// whose element is a reference, and Cryo has no `where Item == &T`
-    /// bound to gate a trait method on that condition.
-    public copied(this) -> implement Iterator<T> where T: Copy {
-        // A struct literal, so return-type inference resolves the opaque
-        // return to the literal's `CopiedIterator<ReferenceIterator<T>>` directly.
-        return CopiedIterator::<ReferenceIterator<T>> { inner: this };
-    }
-
-    /// Like `copied`, but clones each referent via `Clone` into an owned
-    /// value: `strings.iterate_references().cloned()` walks an `Array<String>` by
-    /// value, which the `Copy`-gated `iter()` can't.
-    public cloned(this) -> implement Iterator<T> where T: Clone {
-        // A struct literal; see `copied`.
-        return ClonedIterator::<ReferenceIterator<T>> { inner: this };
-    }
-}
-
 /// What a `for` loop over an `Array` drives: the array, consumed, and how
 /// many of its elements have been handed out.  Each element is handed out
 /// as a value of its own, in order; those not handed out when the iterator
@@ -1036,62 +1114,6 @@ where A: Allocator {
 
     iterate(this) -> ArrayIterator<T, A> {
         return ArrayIterator::<T, A> { array: this, handed_out: 0 };
-    }
-}
-
-implement<T> trait Iterator<&T> for struct ReferenceIterator<T> {
-    next(mut &this) -> Option<&T> {
-        if (this.index >= this.length) {
-            return Option::None;
-        }
-        const at: i64 = this.index;
-        this.index = at + 1;
-        return Option::Some(&this.ptr[at]);
-    }
-}
-
-/// Adapter dereferencing each `&T` yielded by `inner` into a `T` by bitwise
-/// copy. Bridges the by-reference `ReferenceIterator` cursor to the by-value consumers,
-/// so an owning collection needs no separate by-value iterator struct. The
-/// element type `T` is recovered from the inner iterator via the
-/// `where I: Iterator<&T>` bound (the monomorphizer peels the `&T`), so it is
-/// not a struct parameter. Sound only when `T: Copy`.
-///
-/// `private`: produced only as the opaque `implement Iterator<T>` returned by
-/// `ReferenceIterator::copied`; never named outside this module. Lives here, with the
-/// `ReferenceIterator` it bridges, rather than in `core::iter`.
-private type struct CopiedIterator<I> {
-    private inner: I;
-}
-
-implement<I, T> trait Iterator<T> for struct CopiedIterator<I>
-where I: Iterator<&T>, T: Copy {
-    next(mut &this) -> Option<T> {
-        return match (this.inner.next()) {
-            Option::Some(element) => { Option::Some(*element) }
-            Option::None    => { Option::None }
-        };
-    }
-}
-
-/// Adapter cloning each `&T` yielded by `inner` into an owned `T` via `Clone`.
-/// The owning-type counterpart of `CopiedIterator`: this is what lets a `loop`/`for`
-/// over `strings.iterate_references()` walk an `Array<String>` by value (each element an
-/// independent clone) - something the `Copy`-gated `iter()` can't express.
-///
-/// `private`: same rationale as `CopiedIterator`; produced only as the opaque
-/// `implement Iterator<T>` returned by `ReferenceIterator::cloned`.
-private type struct ClonedIterator<I> {
-    private inner: I;
-}
-
-implement<I, T> trait Iterator<T> for struct ClonedIterator<I>
-where I: Iterator<&T>, T: Clone {
-    next(mut &this) -> Option<T> {
-        return match (this.inner.next()) {
-            Option::Some(element) => { Option::Some((*element).clone()) }
-            Option::None    => { Option::None }
-        };
     }
 }
 
