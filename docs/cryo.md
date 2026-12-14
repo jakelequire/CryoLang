@@ -1044,9 +1044,11 @@ function main() -> i32 {
 }
 ```
 
+A `*` after a cast's type is the type's pointer suffix when the token after it cannot begin an operand: `text as u8* + 2` is `(text as u8*) + 2`, and `text as u8* == q` compares two pointers. Before a token that can begin one it multiplies: `x as u64 * 8` and `x as i64 * -2` are products.
+
 A cast to a struct, tuple or array **value** is a cast from a value of that same type, and nothing else: `p as Point` with `p` a pointer, or one aggregate cast to another, is refused (`E0208`); `*p` reads the value a pointer points at.
 
-A struct, tuple or array value is not cast **to** a pointer or a scalar either (`E0208`), an instance of a generic struct such as a `String` included: `v as void*` is refused, and the value's address is written `&v` (and converted as `&v as void*`). Inside a method taking `&this`, `this` is that address already, so `this as void*` is allowed.
+A struct, tuple or array value is not cast **to** a pointer or a scalar either (`E0208`), an instance of a generic struct such as a `String` included: `v as void*` is refused, and the value's address is written `&v` (and converted as `&v as void*`). Inside a method taking `&this`, `this` is that address already, so `this as void*` is allowed, and wherever a reference to the owner is declared - a parameter, a binding, a struct field, a return - `this` is that reference: `View { holder: this }` and `return this;` from a method returning `&Holder`.
 
 ### 2.10 Optional Types (`T?`)
 
