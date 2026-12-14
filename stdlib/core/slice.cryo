@@ -12,11 +12,12 @@
 namespace std::core::slice;
 
 import std::core::intrinsics;
+import std::core::clone::{ Clone };
 import std::core::cmp::{ Eq, Ord, Ordering };
 import std::core::hash::{ Hash, Hasher };
 import std::core::ops::{ Index, IndexMutable, IndexView, IndexViewMutable,
                          Range, RangeInclusive, RangeFrom, RangeTo, RangeFull };
-import std::core::iter::{ DoubleEndedIterator, Iterable, Iterator };
+import std::core::iter::{ DoubleEndedIterator, EnumerateIterator, Iterable, Iterator };
 import std::core::option::{ Option };
 import std::core::result::{ Result };
 import std::core::mem;
@@ -135,6 +136,64 @@ public type struct Slice<T> {
     /// owning `T`, walk by index with `length()` + `get_reference`.
     public iter(&this) -> implement Iterator<T> where T: Copy {
         return SliceIterator::<T> { ptr: this.ptr, remaining: this.length };
+    }
+
+    /// Call `visit` with a reference to each element, in order.  A closure
+    /// cannot assign to what it captures, so `for_each` is for effects such
+    /// as printing; an accumulation is a `fold`.
+    ///
+    /// ```cryo
+    /// import std::fmt;
+    /// import std::core::slice::{ Slice };
+    ///
+    /// function show(prices: &Slice<i64>) -> void {
+    ///     prices.for_each((price: &i64) -> void { fmt::println(f"{*price}"); });
+    /// }
+    /// ```
+    public for_each<F>(&this, visit: F) -> void where F: (&T) -> void {
+        for (mut index: i64 = 0; index < this.length; index++) {
+            visit(&this.ptr[index]);
+        }
+    }
+
+    /// `initial` combined with each element in order: `combine` takes what
+    /// the elements before gave and a reference to the next, and returns
+    /// what it gives.  An empty slice gives `initial`.
+    ///
+    /// ```cryo
+    /// import std::core::slice::{ Slice };
+    ///
+    /// function total(prices: &Slice<i64>) -> i64 {
+    ///     return prices.fold(0, (sum: i64, price: &i64) -> i64 { return sum + *price; });
+    /// }
+    /// ```
+    public fold<Acc, F>(&this, initial: Acc, combine: F) -> Acc where F: (Acc, &T) -> Acc {
+        mut accumulated: Acc = initial;
+        for (mut index: i64 = 0; index < this.length; index++) {
+            accumulated = combine(accumulated, &this.ptr[index]);
+        }
+        return accumulated;
+    }
+
+    /// Each element with its index, as the tuple `(index, &element)`, the
+    /// index counting up from 0 as an `i64`.  The elements are handed out
+    /// in place, so this works for any element type.
+    ///
+    /// ```cryo
+    /// import std::fmt;
+    /// import std::core::slice::{ Slice };
+    ///
+    /// function list(prices: &Slice<i64>) -> void {
+    ///     for ((index, price) in prices.enumerate()) {
+    ///         fmt::println(f"{index}: {*price}");
+    ///     }
+    /// }
+    /// ```
+    public enumerate(&this) -> implement Iterator<(i64, &T)> {
+        return EnumerateIterator::<ReferenceIterator<T>> {
+            inner: ReferenceIterator::<T> { ptr: this.ptr, index: 0, length: this.length },
+            index: 0
+        };
     }
 
     /// The index of the first element equal to `value`, or `None`. A slice
@@ -566,5 +625,76 @@ implement<T> trait DoubleEndedIterator for struct SliceIterator<T> where T: Copy
         }
         this.remaining = this.remaining - 1;
         return Option::Some(*mem::const_offset(this.ptr, this.remaining));
+    }
+}
+
+/// The iterator over a slice's elements, each handed out as a reference to
+/// the element in place, so it is sound for any element type: what
+/// `Array::iterate_references` returns, and what `Slice::enumerate` and
+/// `Array::enumerate` number.  Invalidated by anything that moves or
+/// releases the storage, such as a push that grows an array.  A program
+/// reaches one only as the opaque `implement Iterator<&T>` those return.
+internal type struct ReferenceIterator<T> {
+    internal ptr:    T*;
+    internal index:  i64;
+    internal length: i64;
+
+    /// This iterator as one that yields each referent by bitwise copy:
+    /// `xs.iterate_references().copied()`.  Only for `T: Copy`.  It is a
+    /// method of this iterator rather than of `Iterator`, since it means
+    /// something only for an iterator whose element is a reference.
+    public copied(this) -> implement Iterator<T> where T: Copy {
+        return CopiedIterator::<ReferenceIterator<T>> { inner: this };
+    }
+
+    /// This iterator as one that yields a clone of each referent:
+    /// `strings.iterate_references().cloned()` walks an `Array<String>` by
+    /// value, each element a clone of its own.
+    public cloned(this) -> implement Iterator<T> where T: Clone {
+        return ClonedIterator::<ReferenceIterator<T>> { inner: this };
+    }
+}
+
+implement<T> trait Iterator<&T> for struct ReferenceIterator<T> {
+    next(mut &this) -> Option<&T> {
+        if (this.index >= this.length) {
+            return Option::None;
+        }
+        const at: i64 = this.index;
+        this.index = at + 1;
+        return Option::Some(&this.ptr[at]);
+    }
+}
+
+/// An iterator over references, yielding each referent by bitwise copy.
+/// The element type is read from the inner iterator's `Iterator<&T>`, so it
+/// is not a parameter of its own.  Made only by `ReferenceIterator::copied`.
+private type struct CopiedIterator<I> {
+    private inner: I;
+}
+
+implement<I, T> trait Iterator<T> for struct CopiedIterator<I>
+where I: Iterator<&T>, T: Copy {
+    next(mut &this) -> Option<T> {
+        return match (this.inner.next()) {
+            Option::Some(element) => { Option::Some(*element) }
+            Option::None    => { Option::None }
+        };
+    }
+}
+
+/// An iterator over references, yielding a clone of each referent.  Made
+/// only by `ReferenceIterator::cloned`.
+private type struct ClonedIterator<I> {
+    private inner: I;
+}
+
+implement<I, T> trait Iterator<T> for struct ClonedIterator<I>
+where I: Iterator<&T>, T: Clone {
+    next(mut &this) -> Option<T> {
+        return match (this.inner.next()) {
+            Option::Some(element) => { Option::Some((*element).clone()) }
+            Option::None    => { Option::None }
+        };
     }
 }
