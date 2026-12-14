@@ -4691,6 +4691,8 @@ type struct CallResolver {
                 this.report_generic_tie(visitor, call, member, base_ref, base_t,
                     methods_ref, &arg_types, tmpl, owner_inst, false, sel.chosen);
             }
+            this.report_hidden_trait_method(visitor, call, member, base_ref, base_t,
+                methods_ref, &arg_types, tmpl, sel);
             this.pin_minted_method(call, sel, base_ref);
             return this.commit_selection(visitor, call, sel);
         }
@@ -5040,6 +5042,55 @@ type struct CallResolver {
         d = d.with_note_at(fmt::format("candidate #2: `%s`, generic", leaf),
             if (f2_decl.has_name_span()) { f2_decl.name_span } else { f2_decl.span });
         d = d.help("a method is not preferred for being non-generic; rename one of them");
+        this.ctx.emit_diagnostic(d);
+    }
+
+    /// W0019 at a call the receiver's own method `sel` answered while a
+    /// trait implemented for the receiver offers a method of the same name
+    /// that the arguments bind to as well.  The type's own method is the
+    /// one called; the warning names both and the qualified call that
+    /// reaches each, so a method added to a type cannot silently take over
+    /// a call a trait's method used to answer.  A receiver that still names
+    /// a generic body's parameters is asked in each copy of the body.
+    report_hidden_trait_method(mut &this, visitor: SemaVisitor*, call: CallExpr*, member: MemberAccessExpr*,
+                               base_ref: TypeRef, base_t: Type*, methods_ref: &Slice<MethodInfo>,
+                               arg_types: &[TypeRef], tmpl: const TemplateEntry*, sel: Selection) -> void {
+        const own_decl: DeclarationNode* = sel.chosen;
+        const own: MethodDecl* = DeclarationNode::method_of(own_decl);
+        if (own == null || own.func == null || this.state.in_implicit_conversion) { return; }
+        if (this.types.contains_generic_param(sel.recv)) { return; }
+        mut offered: Selection = Selection::none();
+        offered.owner_inst = sel.owner_inst;
+        offered.recv = sel.recv;
+        if (!this.select_in_set(visitor, call, member, base_ref, base_t, methods_ref,
+                arg_types, tmpl, DefId::invalid(), true, &offered)) { return; }
+        const hidden: MethodDecl* = DeclarationNode::method_of(offered.chosen);
+        if (hidden == null || hidden.func == null) { return; }
+        const trait_def: DefId = DeclarationNode::fn_of(hidden.func).origin_trait;
+        if (!trait_def.is_valid()) { return; }
+        const leaf: string = this.intern.resolve(member.member);
+        const trait_leaf: string = this.intern.shown(this.ctx.defs.leaf_of(trait_def));
+        const recv_shown: string = this.ctx.type_resolver.message_display(sel.recv);
+        // The type's own method is reached by its owner's name: a declared
+        // type's leaf, a primitive's own spelling.
+        const own_fn: FunctionDecl* = DeclarationNode::fn_of(own.func);
+        const own_def: DefId = if (own_fn.def.is_valid()) { own_fn.def } else { own_fn.copy_of };
+        if (!own_def.is_valid()) { return; }
+        const owner_leaf: string = if (base_t.kind == TypeKind::Struct || base_t.kind == TypeKind::Enum) {
+            this.intern.shown(this.ctx.defs.leaf_of(this.ctx.defs.parent_of(own_def)))
+        } else {
+            this.ctx.type_resolver.message_display(base_ref)
+        };
+        const args_text: string = this.receiver_call_args_text(call, member);
+        mut d: Diagnostic = Diagnostic::warning(ErrorCode::W0019_TRAIT_METHOD_HIDDEN,
+            f"`{leaf}` calls `{recv_shown}`'s own method, not `{trait_leaf}::{leaf}`");
+        d = d.at_with_label(call.callee.span,
+            f"`{owner_leaf}::{leaf}` is called here; `{trait_leaf}::{leaf}`, implemented for `{recv_shown}`, accepts these arguments too");
+        const own_span: SourceSpan = if (own.func.has_name_span()) { own.func.name_span } else { own.func.span };
+        d = d.with_note_at(f"`{owner_leaf}::{leaf}`, the type's own method", own_span);
+        const hidden_span: SourceSpan = if (hidden.func.has_name_span()) { hidden.func.name_span } else { hidden.func.span };
+        d = d.with_note_at(f"`{trait_leaf}::{leaf}`, the trait's method", hidden_span);
+        d = d.help(f"a type's own method is chosen over a trait's method of the same name; name the one meant: `{trait_leaf}::{leaf}({args_text})` for the trait's, or `{owner_leaf}::{leaf}({args_text})` for the type's own");
         this.ctx.emit_diagnostic(d);
     }
 
