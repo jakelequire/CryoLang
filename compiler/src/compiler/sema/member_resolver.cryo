@@ -390,47 +390,12 @@ type struct MemberResolver {
                        member: mut MemberAccessExpr*, called: boolean) -> TypeRef {
         if (member.object == null) { return TypeRef::invalid(); }
         mut cur_obj: mut ExpressionNode* = member.object;
-        mut cur_ty:  TypeRef         = member.object.resolved_type;
         mut guard: i32 = 0;
         while (guard < 6) {
             guard += 1;
-            // Peel references and raw pointers to the concrete receiver: a
-            // member reached through `p: T*` is `T`'s, so it is `T`'s `Target`'s
-            // when `T` has none, as it is through `&T`.
-            mut base_ty: TypeRef = cur_ty;
-            mut t: Type* = this.arena.lookup(base_ty);
-            mut rd: i32 = 0;
-            while (t != null && rd < 4) {
-                if (t.kind == TypeKind::Reference) {
-                    base_ty = t.as_reference().referent;
-                } else if (t.kind == TypeKind::Pointer) {
-                    base_ty = t.as_pointer().pointee;
-                } else {
-                    break;
-                }
-                t = this.arena.lookup(base_ty);
-                rd += 1;
-            }
-            if (t == null) { return TypeRef::invalid(); }
-            const is_user: boolean = t.kind == TypeKind::Struct
-                                  || t.kind == TypeKind::Enum   || t.kind == TypeKind::InstantiatedType;
-            if (!is_user) { return TypeRef::invalid(); }
-            const impl_block: ImplBlock* = this.trait_checker().select_impl(
-                this.ctx.generic_registry.wellknown(LangItem::Deref), base_ty, 0);
-            if (impl_block == null) { return TypeRef::invalid(); }
-            // Build `*(cur_obj.deref())` and resolve it to the pointee `Target`.
-            // The place stands where the receiver is written and no further:
-            // spanning the whole member would put the desugar's `deref`
-            // under the member's own name for anything asking what is
-            // written there.
-            const at: SourceSpan = cur_obj.span;
-            const member_acc: mut ExpressionNode* = this.lang_method_callee(cur_obj, LangItem::DerefDeref, at);
-            if (member_acc == null) { return TypeRef::invalid(); }
-            mut call: mut ExpressionNode* = ExpressionNode::call_expr(member_acc, at);
-            const star_tok: Token = Token::new(TokenType::Star, "*", at.start_line as int, at.start_col as int);
-            const star_expr: mut ExpressionNode* = ExpressionNode::synthetic_unary(star_tok, call, at);
-            const target_ty: TypeRef = visitor.resolve_expr(star_expr);
-            if (!target_ty.is_valid()) { return TypeRef::invalid(); }
+            const star_expr: mut ExpressionNode* = this.deref_place(visitor, cur_obj);
+            if (star_expr == null) { return TypeRef::invalid(); }
+            const target_ty: TypeRef = star_expr.resolved_type;
             // Re-attempt the field / method lookup on `Target`.
             const r: TypeRef = this.member_type_on(member_e, member, target_ty, called);
             if (r.is_valid()) {
@@ -440,9 +405,49 @@ type struct MemberResolver {
             }
             // Chain deeper: the pointee may itself implement `Deref`.
             cur_obj = star_expr;
-            cur_ty  = target_ty;
         }
         return TypeRef::invalid();
+    }
+
+    /// One `Deref` step from `object`, already resolved: the place
+    /// `*(object.deref())`, resolved to the `Target`, or null when the
+    /// value behind `object` - through any references and raw pointers, as
+    /// a member reached through `p: T*` is `T`'s - is no struct or enum
+    /// that implements `Deref`.  The place stands where `object` is written
+    /// and no further: spanning a whole member would put the desugar's
+    /// `deref` under the member's own name for anything asking what is
+    /// written there.
+    deref_place(mut &this, visitor: mut SemaVisitor*, object: mut ExpressionNode*) -> mut ExpressionNode* {
+        if (object == null) { return null; }
+        mut base_ty: TypeRef = object.resolved_type;
+        mut t: Type* = this.arena.lookup(base_ty);
+        mut rd: i32 = 0;
+        while (t != null && rd < 4) {
+            if (t.kind == TypeKind::Reference) {
+                base_ty = t.as_reference().referent;
+            } else if (t.kind == TypeKind::Pointer) {
+                base_ty = t.as_pointer().pointee;
+            } else {
+                break;
+            }
+            t = this.arena.lookup(base_ty);
+            rd += 1;
+        }
+        if (t == null) { return null; }
+        const is_user: boolean = t.kind == TypeKind::Struct
+                              || t.kind == TypeKind::Enum   || t.kind == TypeKind::InstantiatedType;
+        if (!is_user) { return null; }
+        const impl_block: ImplBlock* = this.trait_checker().select_impl(
+            this.ctx.generic_registry.wellknown(LangItem::Deref), base_ty, 0);
+        if (impl_block == null) { return null; }
+        const at: SourceSpan = object.span;
+        const member_acc: mut ExpressionNode* = this.lang_method_callee(object, LangItem::DerefDeref, at);
+        if (member_acc == null) { return null; }
+        mut call: mut ExpressionNode* = ExpressionNode::call_expr(member_acc, at);
+        const star_tok: Token = Token::new(TokenType::Star, "*", at.start_line as int, at.start_col as int);
+        const star_expr: mut ExpressionNode* = ExpressionNode::synthetic_unary(star_tok, call, at);
+        if (!visitor.resolve_expr(star_expr).is_valid()) { return null; }
+        return star_expr;
     }
 
     /// A fresh trait checker over the shared arena + registry (a view).
