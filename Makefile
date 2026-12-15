@@ -135,6 +135,8 @@ WIN_CLANG_LIB := $(ROOT)/.toolchains/llvm-win/lib/libclang.dll.a
 WIN_CLANG_DLL := $(ROOT)/.toolchains/llvm-win/bin/libclang.dll
 # OpenSSL's import lib: the cryo tool's, for std::net::tls.
 WIN_SSL_LIB   := $(ROOT)/.toolchains/openssl-win/lib/libssl.dll.a
+# Its DLLs, which a tool linked with that import lib loads from beside itself.
+WIN_SSL_DLLS  := $(ROOT)/.toolchains/openssl-win/bin/*.dll
 
 # C-side helpers for the ABI tests.  Compiled with the host cc to a
 # static archive that `tests/cryoconfig` links by verbatim path - see
@@ -533,7 +535,8 @@ STAGE2_INPUTS := $(CRYO_SOURCES) $(ROOT)/compiler/cryoconfig $(wildcard $(ROOT)/
 # written it.
 TOOL_DIR      := $(ROOT)/tools/CryoTool
 TOOL_BUILT    := $(TOOL_DIR)/build/cryo
-TOOL_INPUTS   := $(STAGE2_INPUTS) $(call rwildcard,$(TOOL_DIR)/src,*.cryo) $(TOOL_DIR)/cryoconfig $(wildcard $(TOOL_DIR)/cryoconfig.lock)
+TOOL_INPUTS   := $(STAGE2_INPUTS) $(call rwildcard,$(TOOL_DIR)/src,*.cryo) $(TOOL_DIR)/cryoconfig $(wildcard $(TOOL_DIR)/cryoconfig.lock) \
+                 $(wildcard $(WIN_SSL_LIB))
 
 cryo: $(STAGE2_FILE) $(TOOL_FILE)
 
@@ -550,6 +553,7 @@ $(TOOL_EXE): $(TOOL_INPUTS) | $(STAGE2_EXE)
 	@cd tools/CryoTool && "$(subst /,\,$(PIN_EXE))" fetch
 	@cd tools/CryoTool && "$(subst /,\,$(PIN_EXE))" build --profile=$(CRYO_PROFILE)
 	@copy /y /b "$(subst /,\,$(TOOL_BUILT)).exe" "$(subst /,\,$(TOOL_EXE))" >NUL
+	@if exist "$(subst /,\,$(WIN_SSL_DLLS))" copy /y /b "$(subst /,\,$(WIN_SSL_DLLS))" "$(subst /,\,$(dir $(TOOL_EXE)))." >NUL
 	@"$(subst /,\,$(PIN_EXE))" stamp "$(TOOL_EXE)" --profile=$(CRYO_PROFILE) --exclude=$(STAMP_EXCLUDE)
 	@copy /b "$(subst /,\,$(TOOL_EXE))" +,, "$(subst /,\,$(TOOL_EXE))" >NUL
 	@echo "==> cryo tool built: $(TOOL_EXE)"

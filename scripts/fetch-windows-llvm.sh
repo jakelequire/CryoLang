@@ -43,7 +43,7 @@
 #     <llvm-mingw>/bin/clang.exe - CRYO_CC (preprocess + link driver)
 #     <llvm-mingw>/bin/llvm-ar.exe - CRYO_AR (archiver, wine-runnable)
 #     <openssl-win>/lib/lib{ssl,crypto}.dll.a - the tool links against these
-#     <openssl-win>/bin/lib{ssl,crypto}-3-x64.dll - ship next to cryo.exe
+#     <openssl-win>/bin/lib{ssl,crypto}-4-x64.dll - ship next to cryo.exe
 #     <openssl-win>/LICENSE - ships with them
 #
 # `cryogate selfhost` points CRYO_CC/CRYO_AR at the llvm-mingw bits and
@@ -235,12 +235,12 @@ else
     owork="$(mktemp -d)"
     trap 'rm -rf "${work:-}" "${mwork:-}" "$owork"' EXIT
 
-    echo "[fetch-windows-llvm] downloading ${OPENSSL_ASSET} (~8 MB)…"
+    echo "[fetch-windows-llvm] downloading ${OPENSSL_ASSET} (~12 MB)…"
     curl -L --fail --progress-bar -o "${owork}/openssl.tar.zst" "$OPENSSL_URL"
     verify_sha256 "${owork}/openssl.tar.zst" "${OPENSSL_WIN_SHA256:-}" "${OPENSSL_ASSET}"
 
     zstd -dc "${owork}/openssl.tar.zst" | tar xf - -C "$owork" \
-        mingw64/bin/libssl-3-x64.dll mingw64/bin/libcrypto-3-x64.dll \
+        mingw64/bin/libssl-4-x64.dll mingw64/bin/libcrypto-4-x64.dll \
         mingw64/lib/libssl.dll.a mingw64/lib/libcrypto.dll.a \
         mingw64/share/licenses/openssl/LICENSE
     rm -rf "$OPENSSL_PREFIX"
@@ -261,7 +261,7 @@ cat <<EOF
   search = ["../.toolchains/llvm-win/lib"]
 
 Ship next to cryo.exe at runtime: LLVM-C.dll and libclang.dll, which cryoc.exe
-loads, and libssl-3-x64.dll and libcrypto-3-x64.dll, which cryo.exe loads.
+loads, and libssl-4-x64.dll and libcrypto-4-x64.dll, which cryo.exe loads.
 
 Cross-build + self-host under wine:
 

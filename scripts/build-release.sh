@@ -558,7 +558,7 @@ build_windows() {
     [ -f "$dll" ] || { echo "error: ${dll} missing - run scripts/fetch-windows-llvm.sh first" >&2; exit 1; }
     [ -f "$clang_dll" ] || { echo "error: ${clang_dll} missing - run scripts/fetch-windows-llvm.sh first" >&2; exit 1; }
     local openssl="${ROOT}/.toolchains/openssl-win"
-    [ -f "${openssl}/bin/libssl-3-x64.dll" ] || { echo "error: ${openssl}/bin/libssl-3-x64.dll missing - run scripts/fetch-windows-llvm.sh first" >&2; exit 1; }
+    [ -f "${openssl}/bin/libssl-4-x64.dll" ] || { echo "error: ${openssl}/bin/libssl-4-x64.dll missing - run scripts/fetch-windows-llvm.sh first" >&2; exit 1; }
 
     # A Windows host builds the programs natively; any other cross-builds
     # them with the host compiler.
@@ -587,7 +587,7 @@ build_windows() {
     # libclang.dll: runtime dep of the C-import engine (Compiler::Bindgen).
     cp "$clang_dll" "${stage}/bin/libclang.dll"
     # OpenSSL's: runtime deps of the tool, which talks to the registry over TLS.
-    cp "${openssl}/bin/libssl-3-x64.dll" "${openssl}/bin/libcrypto-3-x64.dll" "${stage}/bin/"
+    cp "${openssl}/bin/libssl-4-x64.dll" "${openssl}/bin/libcrypto-4-x64.dll" "${stage}/bin/"
 
     stage_common "$stage"
     cp "${openssl}/LICENSE" "${stage}/THIRD_PARTY_LICENSES/OPENSSL-LICENSE.txt"
