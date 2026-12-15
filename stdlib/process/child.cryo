@@ -1086,6 +1086,7 @@ private type struct PipeDrainJob {
     private err:      IoError;     // valid when `produced && !ok`
     private produced: boolean;
     private ok:       boolean;
+    private keep:     i64;         // the most bytes `buf` holds; negative for all of them
 }
 
 /// `run_fn` for a `PipeDrainJob`: the blocking drain, on a pool thread. A bare
@@ -1096,8 +1097,7 @@ private type struct PipeDrainJob {
 /// after this returns, which is what orders the two.
 private function pipe_drain_job_run(raw: mut u8*) -> void {
     mut j: mut PipeDrainJob* = raw as mut PipeDrainJob*;
-    mut pipe: BorrowedFileDescriptor = BorrowedFileDescriptor::new(j.fd);
-    match (pipe.read_to_end(&j.buf)) {
+    match (PipeDrain::read_to_end_keeping(j.fd, &j.buf, j.keep)) {
         Result::Ok(_)  => { j.ok = true;  }
         Result::Err(e) => { j.err = e; j.ok = false; }
     }
@@ -1151,19 +1151,54 @@ internal type struct PipeDrain {
     private job:        mut PipeDrainJob*;  // non-null while a pool job is in flight
     private routed:     boolean;        // true once the first poll chose a route
     private on_reactor: boolean;        // which route that was
+    private keep:       i64;            // the most bytes kept; negative for all of them
 
-    /// Begin draining `raw_file_descriptor`, which this future now owns. Nothing is read or
-    /// submitted until the first poll, so a `PipeDrain` that is never awaited
-    /// costs nothing beyond closing the descriptor.
-    internal static start(raw_file_descriptor: i32) -> PipeDrain {
+    /// Begin draining `raw_file_descriptor`, which this future now owns,
+    /// keeping its first `keep` bytes, or every byte for a negative `keep`:
+    /// the rest is read to the end of the pipe and thrown away, so the
+    /// writer never blocks on a full pipe and the reader never holds more
+    /// than `keep`. Nothing is read or submitted until the first poll, so a
+    /// `PipeDrain` that is never awaited costs nothing beyond closing the
+    /// descriptor.
+    internal static start_keeping(raw_file_descriptor: i32, keep: i64) -> PipeDrain {
         return PipeDrain {
             fd: raw_file_descriptor,
             buf: Array::new(),
             rt: null,
             job: null,
             routed: false,
-            on_reactor: false
+            on_reactor: false,
+            keep: keep
         };
+    }
+
+    /// Read `fd` to its end, appending to `out` until it holds `keep`
+    /// bytes and reading the rest without keeping it; a negative `keep`
+    /// keeps every byte. Returns the bytes appended, or the error a read
+    /// failed with - `WouldBlock` from a non-blocking pipe with nothing yet
+    /// to read, after which a later call continues where this one stopped.
+    internal static read_to_end_keeping(fd: i32, out: mut &Array<u8>, keep: i64) -> Result<i64, IoError> {
+        mut pipe: BorrowedFileDescriptor = BorrowedFileDescriptor::new(fd);
+        const start: i64 = out.length();
+        mut scratch: [u8; 4096] = [0; 4096];
+        const chunk: mut &Slice<u8> = &scratch;
+        loop {
+            match (pipe.read(chunk)) {
+                Result::Ok(n) => {
+                    if (n == 0) { return Result::Ok(out.length() - start); }
+                    const kept: i64 = if (keep < 0) { n } else { min(n, keep - out.length()) };
+                    if (kept > 0) {
+                        out.try_append(chunk.subslice(0, kept))?;
+                    }
+                }
+                Result::Err(err) => {
+                    match (err.kind) {
+                        IoErrorKind::Interrupted => { }
+                        _ => { return Result::Err(err); }
+                    }
+                }
+            }
+        }
     }
 
     /// Drop the reactor registration so a cancelled drain leaves no waker
@@ -1223,8 +1258,7 @@ implement trait Future for struct PipeDrain {
             }
 
             if (this.on_reactor) {
-                mut pipe: BorrowedFileDescriptor = BorrowedFileDescriptor::new(this.fd);
-                match (pipe.read_to_end(&this.buf)) {
+                match (PipeDrain::read_to_end_keeping(this.fd, &this.buf, this.keep)) {
                     // A pipe reports EOF only once every write end has closed,
                     // which for a captured stream means the child has exited
                     // or closed it deliberately.
@@ -1249,8 +1283,7 @@ implement trait Future for struct PipeDrain {
 
             mut pool: mut BlockingPool* = BlockingPool::current();
             if (pool == null) {
-                mut inline_pipe: BorrowedFileDescriptor = BorrowedFileDescriptor::new(this.fd);
-                mut inline_r: Result<i64, IoError> = inline_pipe.read_to_end(&this.buf);
+                mut inline_r: Result<i64, IoError> = PipeDrain::read_to_end_keeping(this.fd, &this.buf, this.keep);
                 return this.finish(inline_r);
             }
             mut alloc: GlobalAllocator = GlobalAllocator::new();
@@ -1267,6 +1300,7 @@ implement trait Future for struct PipeDrain {
             j.err      = IoError::new(IoErrorKind::Other, 0);
             j.produced = false;
             j.ok       = false;
+            j.keep     = this.keep;
             // The block owns the descriptor from here, so this side must not
             // close it — including on the submit-failure path below, which
             // takes it back explicitly.
@@ -1278,8 +1312,7 @@ implement trait Future for struct PipeDrain {
                 this.fd = j.fd;
                 j.fd    = -1;
                 j.job.release();
-                mut fallback_pipe: BorrowedFileDescriptor = BorrowedFileDescriptor::new(this.fd);
-                mut fallback_r: Result<i64, IoError> = fallback_pipe.read_to_end(&this.buf);
+                mut fallback_r: Result<i64, IoError> = PipeDrain::read_to_end_keeping(this.fd, &this.buf, this.keep);
                 return this.finish(fallback_r);
             }
             this.job = j;

@@ -1,0 +1,166 @@
+///! `HttpServer.with_body_limit` and `HttpServer.run_concurrent`.
+///!
+///! The body limit: a request whose declared body is past the limit is
+///! answered 413, one at the limit is served, and a chunked body that grows
+///! past it is answered 413 too.
+///!
+///! Concurrency: one client connects and says nothing, and a second then
+///! asks for a page. Served one connection at a time, the second waits for
+///! the first's read cap, which is set long; served concurrently it is
+///! answered at once. The assertion is that the answer came well inside the
+///! cap.
+
+![config(testing)]
+namespace CryoTests::Tests::Stdlib::HttpServerLimitsAndConcurrency;
+
+import std::core::mem;
+import std::core::result::{ Result };
+import std::core::slice::{ Slice };
+import std::collections::str::{ Str };
+import std::io::error::{ IoError };
+import std::io::traits;
+import std::io::buffered::{ BufferedStream };
+import std::net::address::socket_address::{ SocketAddress };
+import std::net::socket::tcp::{ TcpListener, TcpStream };
+import std::net::http::status::{ StatusCode };
+import std::net::http::request::{ Request };
+import std::net::http::response::{ Response };
+import std::net::http::connection;
+import std::net::http::server::{ HttpServer };
+import std::time::clock::{ Instant };
+import std::time::duration::{ Duration };
+import std::test::error::{ TestError };
+import std::test::assert::{ expect, expect_equal };
+import std::future::combinator::{ Futures, Selected };
+import std::future::executor::{ Executor };
+
+function ok_handler(req: Request) -> Response {
+    mut _request: Request = req;
+    return Response::text(StatusCode::ok(), Str::new("ok"));
+}
+
+/// A listener on an ephemeral loopback port, ready to accept.
+function bound() -> Result<TcpListener, IoError> {
+    mut l: TcpListener = TcpListener::bind(SocketAddress::localhost_v4(0))?;
+    l.set_nonblocking(true)?;
+    return Result::Ok(l);
+}
+
+function port_of(l: &TcpListener) -> u16 {
+    return match (l.local_address()) {
+        Result::Ok(a)  => { a.port }
+        Result::Err(_) => { 0 }
+    };
+}
+
+/// Send `text` as it is and report the status of the answer, or a negative
+/// step code.
+async function status_of(port: u16, text: string) -> i64 {
+    mut sock: TcpStream = match (await TcpStream::connect(SocketAddress::localhost_v4(port))) {
+        Result::Ok(v)  => { v }
+        Result::Err(_) => { return -20; }
+    };
+    mut c: BufferedStream<TcpStream> = BufferedStream::<TcpStream>::of(sock);
+    const request: &Slice<u8> = Str::new(text).as_bytes();
+    match (c.pending().try_append(request)) {
+        Result::Ok(_)  => { }
+        Result::Err(_) => { return -21; }
+    }
+    match (await c.flush()) {
+        Result::Ok(_)  => { }
+        Result::Err(_) => { return -22; }
+    }
+    mut resp: Response = match (await c.read_response()) {
+        Result::Ok(v)  => { v }
+        Result::Err(_) => { return -23; }
+    };
+    return resp.status.as_u16() as i64;
+}
+
+async function limited(listener: TcpListener, port: u16, limit: i64, text: string) -> i64 {
+    mut s: HttpServer = HttpServer::new(SocketAddress::localhost_v4(port), ok_handler);
+    s.with_body_limit(limit);
+    const sel: Selected<Result<(), IoError>, i64> =
+        await Futures::select(s.run_on(listener), status_of(port, text));
+    return match (sel) {
+        Selected::First(failure) => { mem::drop(failure); -1 }
+        Selected::Second(v) => { v }
+    };
+}
+
+/// The status a server limited to `limit` body bytes answers `text` with.
+function status_under_limit(limit: i64, text: string) -> i64 {
+    mut l: TcpListener = match (bound()) {
+        Result::Ok(v)  => { v }
+        Result::Err(_) => { return -30; }
+    };
+    const port: u16 = port_of(&l);
+    if (port == 0) { return -31; }
+    mut ex: Executor = Executor::new();
+    return ex.block_on(limited(l, port, limit, text));
+}
+
+![test]
+function a_declared_body_past_the_limit_is_answered_413() -> Result<(), TestError> {
+    const status: i64 = status_under_limit(8,
+        "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n");
+    return expect_equal(status, 413 as i64);
+}
+
+![test]
+function a_body_at_the_limit_is_served() -> Result<(), TestError> {
+    const status: i64 = status_under_limit(8,
+        "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 8\r\n\r\n12345678");
+    return expect_equal(status, 200 as i64);
+}
+
+![test]
+function a_chunked_body_growing_past_the_limit_is_answered_413() -> Result<(), TestError> {
+    const status: i64 = status_under_limit(8,
+        "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nabcdef\r\n6\r\nghijkl\r\n0\r\n\r\n");
+    return expect_equal(status, 413 as i64);
+}
+
+/// Hold one connection open without a word, then time a request on a
+/// second. Returns the milliseconds the second took, or a negative step code.
+async function second_while_first_waits(port: u16) -> i64 {
+    mut idle: TcpStream = match (await TcpStream::connect(SocketAddress::localhost_v4(port))) {
+        Result::Ok(v)  => { v }
+        Result::Err(_) => { return -40; }
+    };
+    const started: Instant = Instant::now();
+    const status: i64 = await status_of(port, "GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    if (status != 200) { return -41; }
+    mem::drop(idle);
+    return started.elapsed().as_milliseconds() as i64;
+}
+
+async function concurrent(port: u16) -> i64 {
+    mut s: HttpServer = HttpServer::new(SocketAddress::localhost_v4(port), ok_handler);
+    s.with_read_timeout(Duration::from_seconds(20));
+    const sel: Selected<Result<(), IoError>, i64> =
+        await Futures::select(s.run_concurrent(), second_while_first_waits(port));
+    return match (sel) {
+        Selected::First(failure) => { mem::drop(failure); -1 }
+        Selected::Second(v) => { v }
+    };
+}
+
+![test]
+function a_silent_connection_holds_up_no_other() -> Result<(), TestError> {
+    // `run_concurrent` binds its own address: learn a free port, then let
+    // it go for the server to take.
+    mut port: u16 = 0;
+    {
+        const probe: TcpListener = match (bound()) {
+            Result::Ok(v)  => { v }
+            Result::Err(_) => { return expect(false, "bind 127.0.0.1:0 failed"); }
+        };
+        port = port_of(&probe);
+    }
+    expect(port != 0, "a free port")?;
+    mut ex: Executor = Executor::new();
+    const took: i64 = ex.block_on(concurrent(port));
+    expect(took >= 0, "the second request was answered")?;
+    return expect(took < 10000, "well inside the first connection's 20-second read cap");
+}
