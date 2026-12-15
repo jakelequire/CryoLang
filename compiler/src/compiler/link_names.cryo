@@ -6,13 +6,17 @@
 ///! function of the backend's, so a call of either would run one body, with the
 ///! other's arguments; two modules' would collide at the link.  Each is refused
 ///! where it is written (E0253).
+///!
+///! A `![weak]` definition beside another module's is the exception: it is left
+///! out, and its callers call the other.  The linker cannot be left to choose,
+///! since a Windows object's weak definition does not give way to a plain one.
 
 namespace compiler::link_names;
 
 import compiler::ast::declaration::{ DeclarationNode, DeclKind, FunctionDecl, ImplBlock, MethodDecl };
 import compiler::ast::node::{ ProgramNode };
 import compiler::compilation_context::{ CompilationContext };
-import compiler::decl_index::{ OverloadId };
+import compiler::decl_index::{ DeclarationIndex, OverloadId };
 import compiler::diag::{ ErrorCode };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
@@ -31,9 +35,12 @@ type struct NamedDefinition {
     span:      SourceSpan;
     /// The module it is written in.
     module_index: u32;
-    /// Whether it is `![weak]`: which of it and another module's definition
-    /// of the name is linked is the linker's to settle.
+    /// Whether it is `![weak]`: another module's definition of the name
+    /// replaces it.
     weak:      boolean;
+    /// Whether it is an instance's copy, which the link folds with any other
+    /// weak definition of the name and which is emitted only when reached.
+    instance:  boolean;
 
     /// Whether the program cannot hold both this definition and `other`.
     /// A weak definition may stand beside one another module gives, and only
@@ -41,6 +48,12 @@ type struct NamedDefinition {
     clashes_with(&this, other: &NamedDefinition) -> boolean {
         if (this.entry.equals(other.entry) || Str::new(this.link_name) != Str::new(other.link_name)) { return false; }
         return this.module_index == other.module_index || !(this.weak || other.weak);
+    }
+
+    /// Whether `other`, in another module, replaces this weak definition.
+    yields_to(&this, other: &NamedDefinition) -> boolean {
+        return this.weak && !other.weak && !other.instance && this.module_index != other.module_index
+            && Str::new(this.link_name) == Str::new(other.link_name);
     }
 
     /// Whether both are copies of one written definition: each instance of a
@@ -58,9 +71,10 @@ type struct LinkNames {
     definitions: [NamedDefinition];
 
     /// Refuse every definition of the program linked under a name an earlier
-    /// one has (E0253).  Run once every generic instance is in its module, so
-    /// the copies the program makes of one definition are compared too.
-    static check(ctx: mut CompilationContext*) -> void {
+    /// one has (E0253), and leave out each weak one another module's
+    /// replaces.  Run once every generic instance is in its module, so the
+    /// copies the program makes of one definition are compared too.
+    static settle(ctx: mut CompilationContext*) -> void {
         mut names: LinkNames = LinkNames { definitions: [] };
         for (mut module_index: u32 = 0; module_index < ctx.module_graph.module_count(); module_index++) {
             const root: ProgramNode* = ctx.module_graph.get_module_ast(module_index);
@@ -70,6 +84,14 @@ type struct LinkNames {
             for (mut earlier: i64 = 0; earlier < later; earlier++) {
                 if (!names.definitions[later].clashes_with(&names.definitions[earlier])) { continue; }
                 LinkNames::report(ctx, &names.definitions[earlier], &names.definitions[later]);
+                break;
+            }
+        }
+        const index: mut DeclarationIndex* = ctx.decl_index;
+        for (mut i: i64 = 0; i < names.definitions.length(); i++) {
+            for (mut j: i64 = 0; j < names.definitions.length(); j++) {
+                if (!names.definitions[i].yields_to(&names.definitions[j])) { continue; }
+                index.yield_definition(names.definitions[i].entry);
                 break;
             }
         }
@@ -122,6 +144,7 @@ type struct LinkNames {
             span:      if (declaration.has_name_span()) { declaration.name_span } else { declaration.span },
             module_index: module_index,
             weak:      function_.is_weak,
+            instance:  function_.is_specialization,
         });
     }
 
