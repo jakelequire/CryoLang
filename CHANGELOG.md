@@ -29,6 +29,9 @@ The section of a version is the body of its GitHub release.
   `W0011` once per function: two declarations of a C function clash only
   when C passes them differently, and a clash in an imported header is
   reported at the `extern module` statement.
+- `std::ffi::libc`'s wide-character functions (`mbtowc`, `wctomb`,
+  `mbstowcs`, `wcstombs`) take a 16-bit `wchar_t` on Windows, as C declares
+  them there; they took a 32-bit one on every OS.
 
 ## [1.0.0] - 2026-12-07
 
