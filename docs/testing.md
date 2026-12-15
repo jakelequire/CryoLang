@@ -745,7 +745,12 @@ the comparison reads:
   must pass it, its objects are left out of the comparison, and at least one
   of them must have moved; a declared project whose objects are all
   unchanged fails, and so does any object that moved in a project nothing
-  declares.  `moved:examples/<name>` says the same of an example both
+  declares.  A project whose `test.json` expects a refusal
+  (`"outcome": "compile_fail"`) may instead have objects in the baseline's
+  run alone: a refusal moved before code generation writes none of the
+  objects the baseline's refusal, made while generating code, left behind.
+  A refused project with objects in neither run, or in the tree's alone,
+  still fails.  `moved:examples/<name>` says the same of an example both
   compilers build, judged in the examples' comparison.
 - `moved-archive:<module>` in `tests/started-passing` - a standard-library
   module, written by its full name (`moved-archive:std::time::clock`), whose
