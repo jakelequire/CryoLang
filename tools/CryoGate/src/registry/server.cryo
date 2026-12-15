@@ -1,9 +1,22 @@
 ///! A package registry on this machine, for a gate to point `cryo` at: the
-///! part of the registry's HTTP API that reading uses, answered from files.
+///! part of the registry's HTTP API that `cryo` uses, answered from files.
 ///!
 ///!   GET /api/v1/packages/<name>                     <root>/<name>.json
 ///!   GET /api/v1/packages/<name>/<version>/download  <root>/<name>-<version>.tar.zst
 ///!   GET /api/v1/packages?...                        <root>/search.json
+///!
+///! A change needs the API token `cryo_flow` and is noted as a line of
+///! `<root>/changes`, its method, path and JSON body:
+///!
+///!   GET /api/v1/me                                  the account `someone`
+///!   PUT /api/v1/packages/<name>/<version>           keeps the archive; a
+///!                                                   second one is a 409
+///!   PUT, DELETE .../<name>/<version>/yank           204
+///!   PUT, DELETE .../<name>/deprecation              204
+///!   PUT, DELETE .../<name>/owners/<login>           202 for an invitation,
+///!                                                   else 204
+///!
+///! A change lists nothing: the gate does, with `list`.
 ///!
 ///! Anything else, and a file that is not there, is a 404 with the registry's
 ///! error body.  `LocalRegistry` writes the files; the server is `cryogate
@@ -28,7 +41,7 @@ import std::future::{ Executor };
 import std::hash::sha256::{ Sha256 };
 import std::io::error::{ IoError };
 import std::net::{ SocketAddress, TcpListener };
-import std::net::http::{ HttpServer, Request, Response, StatusCode };
+import std::net::http::{ HttpServer, Method, Request, Response, StatusCode };
 import std::time::clock;
 import std::time::duration::{ Duration };
 
@@ -64,6 +77,10 @@ public type struct LocalRegistry {
 
     /// The variable naming the server's root to its request handler.
     const ROOT_VARIABLE: string = "CRYOGATE_REGISTRY_ROOT";
+
+    /// The API token a change needs, and the one account there is.
+    public const TOKEN: string = "cryo_flow";
+    const ACCOUNT: string = "someone";
 
     /// How long the server may take to listen, in milliseconds, and how long
     /// it may live, in seconds: longer than any gate that starts one.
@@ -121,11 +138,22 @@ public type struct LocalRegistry {
     public publish(mut &this, name: Str, version: Str, archive: &PackageArchive, dependencies: Array<Pair<String, String>>,
                    cryo: Str, yanked: boolean) -> Result<(), String> {
         const bytes: Array<u8> = archive.bytes();
+        this.write(f"{name}-{version}.tar.zst".as_str(), bytes.as_slice())?;
+        return this.list(name, version, dependencies, cryo, yanked);
+    }
+
+    /// List `name` at `version`, whose archive is there: `publish` with an
+    /// archive a user uploaded.
+    public list(mut &this, name: Str, version: Str, dependencies: Array<Pair<String, String>>, cryo: Str, yanked: boolean) -> Result<(), String> {
+        const archive: PathBuf = PathBuf::from(this.root.as_str()).join(f"{name}-{version}.tar.zst".as_str());
+        const bytes: Array<u8> = match (File::read_bytes(archive.as_path())) {
+            Result::Ok(bytes)  => { bytes }
+            Result::Err(error) => { return Result::Err(f"the registry has no archive of {name} {version}: {error.describe()}"); }
+        };
         const release: Release = Release {
             version: String::from_str(version), dependencies: dependencies, cryo: String::from_str(cryo), yanked: yanked,
             digest: Sha256::digest(bytes.as_slice()).to_hex(), size: bytes.length(),
         };
-        this.write(f"{name}-{version}.tar.zst".as_str(), bytes.as_slice())?;
         mut listed: boolean = false;
         for (mut i: i64 = 0; i < this.packages.length(); i++) {
             if (this.packages[i].name.as_str() != name) { continue; }
@@ -145,6 +173,11 @@ public type struct LocalRegistry {
     /// `bytes`, its listing unchanged.
     public damage(&this, name: Str, version: Str, bytes: &Slice<u8>) -> Result<(), String> {
         return this.write(f"{name}-{version}.tar.zst".as_str(), bytes);
+    }
+
+    /// Every change made so far, a line each.
+    public changes(&this) -> String {
+        return File::read_text(PathBuf::from(this.root.as_str()).join(Str::new("changes")).as_path()).unwrap_or(String::new());
     }
 
     /// Write what the registry says of every package, and of a search, which
@@ -213,6 +246,7 @@ public type struct LocalRegistry {
     private static answer(request: Request) -> Response {
         const root: String = env::var(Str::new(LocalRegistry::ROOT_VARIABLE)).unwrap_or(String::new());
         const asked: Str = request.path.as_str();
+        if (request.method != Method::Get || asked == "/api/v1/me") { return LocalRegistry::change(&request, Path::from(root.as_str())); }
         mut file: String = String::new();
         if (asked.starts_with("/api/v1/packages?")) { file = String::from_str("search.json"); }
         match (asked.strip_prefix("/api/v1/packages/")) {
@@ -230,8 +264,64 @@ public type struct LocalRegistry {
                 Result::Err(_)    => { }
             }
         }
-        mut error: Array<u8> = Array::<u8>::new();
-        error.append(Str::new("{\"error\": \"no package by that name\"}").as_bytes());
-        return Response::json(StatusCode::not_found(), error);
+        return LocalRegistry::refusal(StatusCode::not_found(), "no package by that name");
+    }
+
+    /// The answer to `request`, which needs an account, with the registry's
+    /// files below `root`.
+    private static change(request: &Request, root: Path) -> Response {
+        const asked: Str = request.path.as_str();
+        if (request.headers.get("authorization").unwrap_or("") != f"Bearer {LocalRegistry::TOKEN}".as_str()) {
+            return LocalRegistry::refusal(StatusCode::unauthorized(), "this needs an API token that is not revoked or expired");
+        }
+        if (asked == "/api/v1/me") { return LocalRegistry::json(StatusCode::ok(), f"{{\"login\": \"{LocalRegistry::ACCOUNT}\"}}".as_str()); }
+        mut parts: Array<Str> = Array::<Str>::new();
+        for (part in asked.strip_prefix("/api/v1/packages/").unwrap_or("").split("/")) { parts.push(part); }
+        const last: Str = parts[parts.length() - 1];
+        const deprecates: boolean = parts.length() == 2 && last == "deprecation";
+        const yanks: boolean = parts.length() == 3 && last == "yank";
+        const owns: boolean = parts.length() == 3 && parts[1] == "owners";
+        const publishes: boolean = parts.length() == 2 && !deprecates && request.method == Method::Put;
+        if (!deprecates && !yanks && !owns && !publishes) { return LocalRegistry::refusal(StatusCode::not_found(), "no such endpoint"); }
+
+        mut line: String = f"{if (request.method == Method::Put) { "PUT" } else { "DELETE" }} {asked}";
+        mut status: StatusCode = StatusCode::no_content();
+        if (publishes) {
+            const digest: String = Sha256::digest(request.body.as_slice()).to_hex();
+            if (request.headers.get("x-checksum-sha256").unwrap_or("") != digest.as_str()) {
+                return LocalRegistry::refusal(StatusCode::bad_request(), "the archive is not the one it was sent as");
+            }
+            const archive: PathBuf = root.join(f"{parts[0]}-{last}.tar.zst".as_str());
+            if (archive.as_path().exists()) {
+                return LocalRegistry::refusal(StatusCode::conflict(), f"{parts[0]} {last} is already published, and a published version never changes".as_str());
+            }
+            match (File::write_bytes(archive.as_path(), request.body.as_slice())) {
+                Result::Ok(_)      => { status = StatusCode::created(); }
+                Result::Err(error) => { return LocalRegistry::refusal(StatusCode::internal_server_error(), error.describe()); }
+            }
+        } else {
+            if (yanks && !root.join(f"{parts[0]}-{parts[1]}.tar.zst".as_str()).as_path().exists()) {
+                return LocalRegistry::refusal(StatusCode::not_found(), "the package has no such version");
+            }
+            const body: Str = Str::from_utf8(request.body.as_slice()).unwrap_or("");
+            if (!body.is_empty()) { line.append(f" {body}"); }
+            if (owns && request.method == Method::Put && last != LocalRegistry::ACCOUNT) { status = StatusCode::accepted(); }
+        }
+        line.append("\n");
+        match (File::append_text(root.join("changes").as_path(), line.as_str())) {
+            Result::Ok(_)      => { return LocalRegistry::json(status, "{}"); }
+            Result::Err(error) => { return LocalRegistry::refusal(StatusCode::internal_server_error(), error.describe()); }
+        }
+    }
+
+    /// The registry's error body, saying `why`.
+    private static refusal(status: StatusCode, why: Str) -> Response {
+        return LocalRegistry::json(status, f"{{\"error\": \"{why}\"}}".as_str());
+    }
+
+    private static json(status: StatusCode, text: Str) -> Response {
+        mut body: Array<u8> = Array::<u8>::new();
+        if (status.as_u16() != 204) { body.append(text.as_bytes()); }
+        return Response::json(status, body);
     }
 }

@@ -202,9 +202,6 @@ A forced unwind will also release what the frame that catches it owns.
   glibc. A musl build, or one linked dynamically against the system glibc,
   is planned.
 - **macOS and ARM64.**
-- **The package registry.** `cryo` adds, searches and downloads packages of
-  the registry. Commands to log in, publish, yank and deprecate them are to
-  follow.
 - Two major versions of one library in one build.
 
 ## Testing

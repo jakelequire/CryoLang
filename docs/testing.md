@@ -910,7 +910,9 @@ package cache and nothing fetched over a network:
   takes a program through `cryo add`, `fetch`, `update`, `remove`, every
   `cryo pkg` command and an offline build. It also publishes an archive whose
   bytes are not the listed ones, and replaces a published one, and both must be
-  refused.
+  refused. Then it makes a library, signs in, publishes it with `cryo pkg
+  publish`, builds a program with what was uploaded, and checks what `yank`,
+  `deprecate` and `owner` asked of the registry.
 
 Each file's header in `tools/CryoGate/src/gates/` lists its steps. Both are
 gates of `make verify`.

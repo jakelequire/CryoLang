@@ -1,6 +1,7 @@
 ///! The package registry, as its HTTP API answers it.
 ///!
-///! Reading needs no account.  Every failure is a sentence for the person
+///! Reading needs no account and sends no token; a change is made with the
+///! API token of one who may make it.  Every failure is a sentence for the person
 ///! who ran the command, naming the registry asked.
 
 namespace tool::registry;
@@ -16,6 +17,7 @@ import std::encoding::percent::{ PercentEncoding };
 import std::future::{ Executor };
 import std::hash::sha256::{ Sha256 };
 import std::net::{ Url };
+import std::net::{ IpAddress };
 import std::net::http::{ Client, Method, Request, Response };
 import std::time::{ Duration };
 import compiler::command_line::arguments::{ ParsedArgs };
@@ -93,6 +95,15 @@ type struct ErrorReply with [FromJson] {
     error: String;
 }
 
+/// What a change sends.
+type enum Upload {
+    Nothing;
+    Json(String);
+    /// A package's archive and its SHA-256, 64 hex digits, which the registry
+    /// checks what arrives against.
+    Archive(Array<u8>, String);
+}
+
 /// The registry a command talks to.
 type struct Registry {
     /// Its base URL, with no `/` at the end.
@@ -102,7 +113,7 @@ type struct Registry {
     const DEFAULT_BASE: string = "https://api.pkg.cryolang.org";
 
     /// How long one request may take: long enough to download the largest
-    /// archive over a slow line.
+    /// archive over a slow line, or upload it.
     const TIMEOUT_SECONDS: u64 = 300;
 
     /// The registry `--registry` names, else `CRYO_REGISTRY`, else
@@ -154,15 +165,72 @@ type struct Registry {
         return Result::Ok(body);
     }
 
-    /// The body of the answer to `GET path`, when the registry answers
-    /// 2xx; else what it says is wrong.
+    /// The account `token` is for.
+    account(&this, token: Str) -> Result<Owner, String> {
+        const answer: Response = this.change(Method::Get, "/api/v1/me", token, Upload::Nothing)?;
+        const text: Str = this.text(&answer.body)?;
+        return match (Owner::from_json(text)) {
+            Result::Ok(person) => { Result::Ok(person) }
+            Result::Err(error) => { Result::Err(this.unreadable(f"{error}".as_str())) }
+        };
+    }
+
+    /// Send `method` to `path` with `upload`, as the account `token` is for,
+    /// and answer what the registry does when that is 2xx.  A token is a
+    /// password, so it never crosses a network unencrypted.
+    change(&this, method: Method, path: Str, token: Str, upload: Upload) -> Result<Response, String> {
+        if (!this.is_private()) {
+            return Result::Err(f"{this.base} is not an https:// address, and an API token is not sent over anything else");
+        }
+        mut request: Request = Request::new(method, path);
+        request.headers.insert("Authorization", f"Bearer {token}".as_str());
+        match (upload) {
+            Upload::Nothing => { }
+            Upload::Json(text) => {
+                request.headers.insert("Content-Type", "application/json");
+                mut body: Array<u8> = Array::new();
+                body.append(text.as_bytes());
+                request.set_body(body);
+            }
+            Upload::Archive(bytes, digest) => {
+                request.headers.insert("Content-Type", "application/zstd");
+                request.headers.insert("X-Checksum-Sha256", digest.as_str());
+                request.set_body(bytes);
+            }
+        }
+        return this.send(request);
+    }
+
+    /// Whether nobody between here and the registry reads what is sent: it is
+    /// reached over HTTPS, or is on this machine.
+    private is_private(&this) -> boolean {
+        const url: Url = match (Url::parse(this.base.as_str())) {
+            Result::Ok(url) => { url }
+            Result::Err(_)  => { return false; }
+        };
+        if (url.scheme == "https" || url.host == "localhost") { return true; }
+        return match (IpAddress::parse(url.host)) {
+            Result::Ok(IpAddress::V4(address)) => { address.is_loopback() }
+            Result::Ok(IpAddress::V6(address)) => { address.is_loopback() }
+            Result::Err(_)                     => { false }
+        };
+    }
+
+    /// The body of the answer to `GET path`.
     private get(&this, path: Str) -> Result<Array<u8>, String> {
-        mut request: Request = Request::new(Method::Get, path);
+        return Result::Ok(this.send(Request::new(Method::Get, path))?.body.clone());
+    }
+
+    /// The answer to `request`, when it is 2xx; else what the registry says is
+    /// wrong.
+    private send(&this, asked: Request) -> Result<Response, String> {
+        mut request: Request = asked;
+        const path: String = request.path.clone();
         request.headers.insert("User-Agent", "cryo");
         mut executor: Executor = Executor::new();
         const response: Response = executor.block_on(Registry::exchange(f"{this.base}{path}", request))?;
         const status: u16 = response.status.as_u16();
-        if (status >= 200 && status < 300) { return Result::Ok(response.body.clone()); }
+        if (status >= 200 && status < 300) { return Result::Ok(response); }
         match (Str::from_utf8(response.body.as_slice())) {
             Result::Ok(text) => {
                 match (ErrorReply::from_json(text)) {
