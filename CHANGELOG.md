@@ -10,8 +10,9 @@ The section of a version is the body of its GitHub release.
 
 Cryo 1.1 brings the package registry into the `cryo` command, lets a package
 bring the C library it binds, and adds the everyday methods arrays were
-missing. A program 1.0 accepts builds unchanged, but for the two unsound
-shapes named under Changed.
+missing. A program 1.0 accepts builds unchanged, but for three cases named
+under Changed: two unsound shapes, and code that names the type 1.0 gave a C
+constant.
 
 ### Added
 
@@ -70,8 +71,9 @@ shapes named under Changed.
   crashed when it was read: the payload now holds the value's address, and the
   missing `&` warns (`W0023`).
 - The compiler is a program of its own, `cryoc`, installed beside `cryo`.
-  `cryo` answers `init`, `fetch`, `update`, `version` and `help`, and runs
-  `cryoc` for everything else, so every command works as it did. A script
+  `cryo` answers `init`, `add`, `remove`, `fetch`, `update`, `pkg`, `version`
+  and `help`, and runs `cryoc` for everything else, so every command works as
+  it did. A script
   that copies `cryo` alone out of an install must copy `cryoc` with it.
   `cryo version --verbose` reports both programs.
 - On Linux the `cryo` command loads the system's OpenSSL 3, and needs glibc
@@ -86,7 +88,10 @@ shapes named under Changed.
   `int` is unsigned (`0xFD2FB528` is now `u32`, was `i64`), and a literal
   with an `ll` suffix is 64 bits (`5ull` is now `u64`, was `u32`).
   Regenerated bindings can change such a constant's type; code that cast
-  it to get the right answer keeps working.
+  it to get the right answer keeps working, and code that relied on the old
+  type (`const five: u32 = c::FIVE;` for that `5ull`) is refused until it casts.
+- A flag that takes no value is refused with one: `--locked=true` was ignored,
+  and the build ran as though `--locked` had not been written.
 
 ### Fixed
 
@@ -123,7 +128,10 @@ shapes named under Changed.
   program's.
 - A C function's array parameter (`unsigned short state[3]`, as glibc declares
   `erand48`) is imported as the pointer C passes. It was imported as an array
-  passed by value, so the function read its address from the elements.
+  passed by value, so the function read its address from the elements. One
+  with no length (`int values[]`, `char *const argv[]`) was a `void*`.
+- A `cryo fetch` that cannot write `cryoconfig.lock` fails. It reported the
+  error and then success.
 - A writable pointer to a function pointer is written `mut ((i32) -> void)*`,
   and `cryo vendor` writes C's `void (**)(int)` that way; it wrote a form
   the parser refused.

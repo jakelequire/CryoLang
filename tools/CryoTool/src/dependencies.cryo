@@ -14,6 +14,7 @@ import std::core::result::{ Result };
 import std::fmt;
 import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
+import std::io::error::{ IoError };
 import compiler::command_line::arguments::{ ParsedArgs };
 import compiler::deps::dep_resolver::{ DepResolver, ResolveMode, ResolveOutcome, ResolveSession };
 import compiler::deps::native::{ NativeLibraries, NativeRequest };
@@ -136,8 +137,8 @@ type struct Dependencies {
 
     /// Write the entry `name` with `requirement`, or take it out when there
     /// is none, and fetch what the cryoconfig then asks for.  When that fails
-    /// the cryoconfig is put back as it was, so that a change that does not
-    /// resolve is not left half made.
+    /// the cryoconfig and the lock are put back as they were, so that a
+    /// change that does not resolve is not left half made.
     private change_entry(mut &this, name: Str, requirement: &Option<String>) -> boolean {
         const path: String = this.path.clone();
         const file: Path = Path::from(path.as_str());
@@ -145,6 +146,13 @@ type struct Dependencies {
             Result::Ok(text)   => { text }
             Result::Err(error) => { fmt::eprintln(f"Error: cannot read {path}: {error}"); return false; }
         };
+        const lock: PathBuf = this.lock_path();
+        const lock_before: Option<String> = if (lock.as_path().exists()) {
+            match (File::read_text(lock.as_path())) {
+                Result::Ok(text)   => { Option::Some(text) }
+                Result::Err(error) => { fmt::eprintln(f"Error: cannot read {lock.as_path().as_str()}: {error}"); return false; }
+            }
+        } else { Option::None };
         mut edited: ConfigurationText = ConfigurationText::of(before.as_str());
         match (requirement) {
             Option::Some(written) => { edited.set_dependency(name, written.as_str()); }
@@ -160,7 +168,21 @@ type struct Dependencies {
             Result::Ok(_)      => { fmt::eprintln(f"note: {path} is as it was"); }
             Result::Err(error) => { fmt::eprintln(f"Error: cannot put {path} back as it was: {error}"); }
         }
+        mut restored: Result<(), IoError> = Result::Ok(());
+        match (&lock_before) {
+            Option::Some(text) => { restored = File::write_text(lock.as_path(), text.as_str()); }
+            Option::None       => { if (lock.as_path().exists()) { restored = File::remove(lock.as_path()); } }
+        }
+        match (restored) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { fmt::eprintln(f"Error: cannot put {lock.as_path().as_str()} back as it was: {error}"); }
+        }
         return false;
+    }
+
+    /// The project's lock, beside its cryoconfig.
+    private lock_path(&this) -> PathBuf {
+        return Path::from(this.config.project_root).join("cryoconfig.lock");
     }
 
     /// `text`, when it is a version requirement; `None` once it is reported
@@ -197,7 +219,7 @@ type struct Dependencies {
     /// Resolve the project in `mode`, asking the registry for what the
     /// resolution cannot go on without; whether it succeeded.
     private resolve(mut &this, mode: ResolveMode) -> boolean {
-        const lock: PathBuf = Path::from(this.config.project_root).join("cryoconfig.lock");
+        const lock: PathBuf = this.lock_path();
         const nothing: boolean = this.config.dependencies.length() == 0 && this.config.natives.length() == 0;
         // A lock that names what the project no longer asks for is written
         // again without it.

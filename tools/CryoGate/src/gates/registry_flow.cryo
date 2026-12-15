@@ -91,7 +91,7 @@ public type struct RegistryFlow {
         return match (done) {
             Result::Ok(_) => {
                 fmt::println(Str::new(
-                    "registry-flow: OK -- add, a kept pin, update, search, info, tree, outdated, refused archives, pack, publish, login, yank, deprecate, owner, and an offline build, fetch, update and remove"));
+                    "registry-flow: OK -- add, a failed add undone, a kept pin, update, search, info, tree, outdated, refused archives, pack, publish, login, yank, deprecate, owner, and an offline build, fetch, update and remove"));
                 0
             }
             Result::Err(reason) => {
@@ -105,6 +105,7 @@ public type struct RegistryFlow {
         this.publish_gauge(Str::new("1.0.0"), 10, Str::new(">=1.0.0"), false)?;
         this.publish_dial()?;
         this.publish_tick()?;
+        this.publish_hollow()?;
         this.add(logs)?;
         this.add_refused(logs)?;
         this.editing(logs)?;
@@ -161,6 +162,8 @@ public type struct RegistryFlow {
             ("add gauge ^7", "add unmet", "gauge"),
             ("add gauge latest", "add malformed", "`latest` is not a version requirement"),
             ("add Gauge", "add misnamed", "`Gauge` is not the name of a package of the registry"),
+            // Its versions resolve, and only then is its C library missed.
+            ("add hollow", "add without its C library", "hollow"),
         ];
         for (step in refused.iterate_references()) {
             const name: Str = Str::new(step.1);
@@ -169,7 +172,20 @@ public type struct RegistryFlow {
             ToolFlow::unchanged(this.config.as_path(), &config, name)?;
             ToolFlow::unchanged(this.lock.as_path(), &lock, name)?;
         }
-        return Result::Ok(());
+
+        // A project with no lock is left with none, and one whose lock cannot
+        // be written is told so.
+        this.flow.exits(this.flow.cryo(this.flow.root.as_str(), Str::new("init unlocked")), logs, Str::new("init unlocked"), 0)?;
+        const unlocked: String = f"{this.flow.root}/unlocked";
+        const none: PathBuf = PathBuf::from(unlocked.as_str()).join(Str::new("cryoconfig.lock"));
+        this.cryo_in(unlocked.as_str(), logs, Str::new("add hollow"), Str::new("add with no lock"), 1)?;
+        if (none.as_path().exists()) { return Result::Err(String::from_str("add with no lock: the failed add left a cryoconfig.lock")); }
+        this.cryo_in(unlocked.as_str(), logs, Str::new("add gauge"), Str::new("add for a lock"), 0)?;
+        if (File::remove(none.as_path()).is_err() || Directory::create_all(none.as_path()).is_err()) {
+            return Result::Err(String::from_str("fetch without writing: cannot put a directory in the lock's place"));
+        }
+        const unwritten: String = this.cryo_in(unlocked.as_str(), logs, Str::new("fetch"), Str::new("fetch without writing"), 1)?;
+        return ToolFlow::holds(unwritten.as_str(), Str::new("cryoconfig.lock for writing"), Str::new("fetch without writing"));
     }
 
     /// A cryoconfig keeps what its author wrote around the entry `cryo add`
@@ -202,7 +218,7 @@ public type struct RegistryFlow {
     /// versions now that gauge has a second.
     private ask(&this, logs: &RunLogs) -> Result<(), String> {
         const found: String = this.cryo(logs, Str::new("pkg search gauge"), Str::new("search"), 0)?;
-        ToolFlow::holds(found.as_str(), Str::new("gauge 2.0.0  The gauge package."), Str::new("search"))?;
+        ToolFlow::holds(found.as_str(), Str::new("gauge 2.0.0   The gauge [2J package."), Str::new("search"))?;
         const about: String = this.cryo(logs, Str::new("pkg info gauge"), Str::new("info"), 0)?;
         ToolFlow::holds(about.as_str(), Str::new("owners:     someone"), Str::new("info"))?;
         ToolFlow::holds(about.as_str(), Str::new("cryo >=1.0.0 (yanked)"), Str::new("info"))?;
@@ -248,11 +264,13 @@ public type struct RegistryFlow {
     private pack(&this, logs: &RunLogs) -> Result<(), String> {
         const library: String = this.brass();
         this.flow.exits(this.flow.cryo(this.flow.root.as_str(), Str::new("init brass --library")), logs, Str::new("init brass"), 0)?;
-        this.write("brass/cryoconfig", f"{RegistryFlow::configuration(Str::new("brass"), Str::new("0.1.0"), Str::new("gauge = \"^1.0\"\n"))}\n[package]\nexclude = [\n    \"./notes/\",\n    \"scratch.txt\",\n]\n".as_str())?;
+        this.write("brass/cryoconfig", f"{RegistryFlow::configuration(Str::new("brass"), Str::new("0.1.0"), Str::new("gauge = \"^1.0\"\n"))}\n[package]\nexclude = [\n    \"./notes/\",\n    \"scratch.txt\",\n    \"sercets.txt\",\n]\n".as_str())?;
         this.write("brass/src/lib.cryo", "namespace brass;\n\nimport gauge;\n\n/// One more than the gauge.\npublic function value() -> int { return gauge::value() + 1; }\n")?;
         this.write("brass/notes/plan.md", "left out\n")?;
         this.write("brass/scratch.txt", "left out\n")?;
         this.write("brass/build/old.o", "left out\n")?;
+        // What a repository inside the library keeps is not the library's.
+        this.write("brass/docs/.git/config", "left out\n")?;
         // Only an ending that says so makes a file a compiled library.
         this.write("brass/docs/a.lib.md", "kept\n")?;
 
@@ -268,7 +286,9 @@ public type struct RegistryFlow {
             return Result::Err(String::from_str("pack: the same files gave two archives"));
         }
         this.remove("brass/docs/again.tar.zst")?;
-        ToolFlow::holds(said.as_str(), Str::new("Packed brass 0.1.0 into brass-0.1.0.tar.zst ("), Str::new("pack"))?;
+        ToolFlow::holds(said.as_str().replace("\r\n", "\n").as_str(),
+            Str::new("  .gitignore\n  README.md\n  cryoconfig\n  docs/a.lib.md\n  src/lib.cryo\n  tests/brass_tests.cryo\nPacked brass 0.1.0 into brass-0.1.0.tar.zst (6 files, "), Str::new("pack"))?;
+        ToolFlow::holds(said.as_str(), Str::new("names `sercets.txt`, and there is nothing there"), Str::new("pack"))?;
 
         const refused: Array<(string, string, string)> = [
             ("native/libz.so.1", "a shared library", "native/libz.so.1 is a compiled library"),
@@ -303,7 +323,10 @@ public type struct RegistryFlow {
         const greeted: String = this.cryo(logs, f"pkg login {LocalRegistry::TOKEN}".as_str(), Str::new("login"), 0)?;
         ToolFlow::holds(greeted.as_str(), Str::new("as someone"), Str::new("login"))?;
 
-        this.cryo_in(library.as_str(), logs, Str::new("pkg publish --dry-run"), Str::new("publish dry run"), 0)?;
+        const rehearsed: String = this.cryo_in(library.as_str(), logs, Str::new("pkg publish --dry-run"), Str::new("publish dry run"), 0)?;
+        ToolFlow::holds(rehearsed.as_str(), Str::new("  src/lib.cryo"), Str::new("publish dry run"))?;
+        const valued: String = this.cryo_in(library.as_str(), logs, Str::new("pkg publish --dry-run=true"), Str::new("publish dry run with a value"), 1)?;
+        ToolFlow::holds(valued.as_str(), Str::new("flag '--dry-run' takes no value"), Str::new("publish dry run with a value"))?;
         if (!this.registry.changes().is_empty()) { return Result::Err(f"publish dry run: the registry was asked to change\n{this.registry.changes()}"); }
         this.cryo(logs, Str::new("pkg publish ../brass"), Str::new("publish"), 0)?;
         ToolFlow::holds(this.registry.changes().as_str(), Str::new("PUT /api/v1/packages/brass/0.1.0\n"), Str::new("publish"))?;
@@ -331,7 +354,7 @@ public type struct RegistryFlow {
 
         const packages: PathBuf = PathBuf::from(this.flow.home.as_str()).join(Str::new("cache")).join(Str::new("src")).join(Str::new("registry"));
         const unpacked: PathBuf = packages.join(RegistryFlow::package_directory(packages.as_path(), Str::new("brass-0.1.0-"))?.as_str());
-        const left_out: Array<string> = ["notes", "scratch.txt", "build", "brass-0.1.0.tar.zst"];
+        const left_out: Array<string> = ["notes", "scratch.txt", "build", "brass-0.1.0.tar.zst", "docs/.git"];
         for (name in left_out) {
             if (unpacked.join(Str::new(name)).as_path().exists()) { return Result::Err(f"publish: the archive holds {name}"); }
         }
@@ -486,6 +509,16 @@ public type struct RegistryFlow {
         archive.file(Str::new("native/tick.h"), Str::new("int tick_count(void);\n"));
         archive.file(Str::new("native/tick.c"), Str::new("#include \"tick.h\"\nint tick_count(void) { return 5; }\n"));
         return this.registry.publish(Str::new("tick"), Str::new("1.0.0"), &archive, Array::<Pair<String, String>>::new(), Str::new(">=1.0.0"), false);
+    }
+
+    /// A package whose C library is on no machine.
+    private publish_hollow(mut &this) -> Result<(), String> {
+        mut configuration: String = RegistryFlow::configuration(Str::new("hollow"), Str::new("1.0.0"), Str::new(""));
+        configuration.append("\n[native.hollow]\nheaders = [\"no-such-hollow.h\"]\nsystem = \"no-such-hollow\"\n");
+        mut archive: PackageArchive = PackageArchive::new();
+        archive.file(Str::new("cryoconfig"), configuration.as_str());
+        archive.file(Str::new("src/lib.cryo"), Str::new("namespace hollow;\n\nimport vendor::hollow;\n"));
+        return this.registry.publish(Str::new("hollow"), Str::new("1.0.0"), &archive, Array::<Pair<String, String>>::new(), Str::new(">=1.0.0"), false);
     }
 
     /// The archive of the library `name` at `version`, whose `value()` is

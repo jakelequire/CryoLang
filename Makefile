@@ -1056,7 +1056,7 @@ lsp-check: $(STAGE2_FILE) $(CRYOGATE)
 # The `cryo` tool is the other program built on the compiler's library, so
 # it too is built by the compiler under test and not only by the pin.  The
 # gate also holds what the split promises: the tool links no LLVM, and it
-# answers the command lines recorded in tools/CryoTool/transcript as they
+# answers the command lines recorded in tests/fixtures/tool/transcript as they
 # were recorded (`cryogate tool`; ARGS=--record rewrites the transcript from
 # the program given by --against).
 tool-check: $(STAGE2_FILE) $(CRYOGATE)
