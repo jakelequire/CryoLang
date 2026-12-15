@@ -6,7 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The section of a version is the body of its GitHub release.
 
-## [Unreleased]
+## [1.1.0] - 2026-12-15
+
+Cryo 1.1 brings the package registry into the `cryo` command, lets a package
+bring the C library it binds, and adds the everyday methods arrays were
+missing. A program 1.0 accepts builds unchanged, but for the two unsound
+shapes named under Changed.
 
 ### Added
 
@@ -36,12 +41,34 @@ The section of a version is the body of its GitHub release.
 - A version requirement takes `>`, `>=`, `<`, `<=`, wildcards (`1.2.*`, `1.x`,
   `*`), ranges (`1.2 - 2.3`), parts that must all hold (`>=1.2, <1.5`) and
   alternatives (`^1 || ^2`), as the package registry does.
-- `HttpServer.run_concurrent_on(listener)` serves each connection in a task
-  of its own on a listener the caller bound, such as one on port 0, as
-  `run_on` does for one connection at a time.
+- `Array` has `map`, `filter`, `join`, `for_each`, `fold` and `enumerate`:
+  `names.join(", ")`, `numbers.map((n: &i32) -> i32 { return *n * 2; })`.
+  Each takes its elements by reference, so it works for elements that own
+  memory, and `filter` keeps clones and leaves the array as it was. `Slice` has
+  `for_each`, `fold` and `enumerate`, and `Deque` has `for_each` and `fold`.
+- `Arc<T>` and `Rc<T>` dereference to the value they share: `service.health()`
+  on an `Arc<Service>`, where 1.0 needed `service.get_reference().health()`.
+- `HttpServer.run_concurrent()` serves each connection in a task of its own, so
+  a client that connects and says nothing no longer holds up the others.
+  `run_concurrent_on(listener)` does so on a listener the caller bound, such as
+  one on port 0. `with_body_limit(bytes)` bounds a request's body; a larger one
+  is answered 413.
+- `TcpStream.peer_address()` and `local_address()`;
+  `String::from_utf8_lossy(bytes)`, which replaces what is not UTF-8 with
+  U+FFFD; and `Command.collect_at_most(limit)`, which keeps the first `limit`
+  bytes a child writes to each stream and discards the rest.
+- A method call that a type's own method answers, while a trait implemented for
+  the type offers one of the same name, warns (`W0019`) and names both. The
+  type's own method is still the one called.
 
 ### Changed
 
+- Two shapes of program that 1.0 compiled into memory errors are reported. A
+  `match` used as a value, on a field of a local, whose arm gives the payload
+  away released it twice, and is refused (`E0453`); write it as a `match`
+  statement. A value given where an enum variant's payload is a reference
+  crashed when it was read: the payload now holds the value's address, and the
+  missing `&` warns (`W0023`).
 - The compiler is a program of its own, `cryoc`, installed beside `cryo`.
   `cryo` answers `init`, `fetch`, `update`, `version` and `help`, and runs
   `cryoc` for everything else, so every command works as it did. A script
@@ -75,7 +102,21 @@ The section of a version is the body of its GitHub release.
   struct literal (`mut handlers: [(i32) -> void; 4] = [unhandled; 4];`), holds
   the address as static data. It was filled in by code run at startup, so a
   freestanding program refused it (`E0648`) and a thread-local one too (`E0646`).
-
+  The literal of a struct with no fields is static data as well.
+- A call of a `![no_mangle]` or `![symbol]` function from another module links;
+  it named a symbol nothing defined.
+- The link line names every `[link]` section's static archives before any
+  system library, so a library an archive calls is found, and a program is
+  linked again when one of its archives changes.
+- `cryo build --no-link` takes a program whose entry file declares no `main`.
+- A struct literal with a wide array field (16 KiB and more) beside another
+  array no longer runs the build out of memory.
+- An argument of a method found through `Deref` is typed by the method's
+  parameter; `text as u8* + 2` reads `*` as part of the type; a struct literal
+  may be written with an alias's name; and `this` in a `&this` method is a
+  reference wherever one is declared.
+- `cryo build main.cryo -o main.ll` writes the IR its optimization level gives;
+  `--release` changed nothing in it.
 - On Windows a program that defines its own `__cryo_alloc` or
   `__cryo_dealloc` links even when it, or the standard library, calls
   `__cryo_out_of_memory`; the runtime's definitions collided with the
