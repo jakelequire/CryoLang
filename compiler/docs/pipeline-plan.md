@@ -894,9 +894,9 @@ Where each diagnostic comes from afterwards:
 | closure synthesis | E0455, E0457, E0458 | the same MIR checks; E0458 stays in the checker |
 | async lowering | E0233, E0306, E0455, E0600, E0900 | the refusals of constructs disappear with the coroutine transform; the rest move to the checker or the MIR checks |
 | dead code | W0001, W0002, W0009 | HIR lints (decision 3) |
-| type lowering | E0236, E0237 | the checker, or HIR lowering where the question is about a body |
+| type lowering | E0236, E0237, E0646, E0648 | the checker, or HIR lowering where the question is about a body |
 | monomorphization | E0306, E0323, E0645, E0900, E0910 | instantiation, reported with the chain of instantiations that led there |
-| code generation | E0621, E0622, E0638, E0646, E0648 and the internal-error codes | every one a program can reach moves to the checker, HIR lowering or MIR building; what remains in the emitter is internal errors only |
+| code generation | E0621, E0622, E0638 and the internal-error codes | every one a program can reach moves to the checker, HIR lowering or MIR building; what remains in the emitter is internal errors only |
 
 Three properties the new pipeline must hold:
 
@@ -1156,8 +1156,8 @@ order is what matters.
 - Baselines recorded: build time, peak memory, object sizes, for the
   compiler and the unit suite.
 - The refusals that live only in code generation and can move to the
-  checker today are moved (the computed thread-local and freestanding
-  global initializers first).
+  checker today are moved.  The computed thread-local and freestanding
+  global initializers (E0646, E0648) are already refused by type lowering.
 
 Exit: `verify --require-identical` passes; the language server builds
 against the interface.
