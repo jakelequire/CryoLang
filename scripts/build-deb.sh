@@ -11,8 +11,8 @@
 # /usr/bin/cryo, cryoc and cryolsp linking into it: the compiler finds its
 # stdlib and runtime beside the binary the link names, and the tree is
 # marked shipped, so a build only reads it and builds any archive it lacks
-# in the user's cache.  The C toolchain every link needs is a dependency, so
-# apt installs it with the package.
+# in the user's cache.  The C toolchain every link needs is a dependency, and
+# so is OpenSSL, which the tool loads, so apt installs them with the package.
 #
 # The Debian version is the release's with `-` before a pre-release written
 # `~` (1.0.0-alpha -> 1.0.0~alpha, which sorts before 1.0.0), and the
@@ -55,6 +55,11 @@ VERSION="$(printf '%s' "$RELEASE" | sed 's/-/~/')-${REVISION}"
 # libraries, which the package then depends on; it is named `-dynamic` so
 # no release ships it.
 DEPENDS="gcc, libc6-dev"
+# The tool loads the system's glibc, libgcc and OpenSSL: no older glibc than the
+# newest of its symbols the tool asks for.
+GLIBC="$(readelf -V "${work}/tree/bin/cryo" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -uV | tail -1)"
+[ -n "$GLIBC" ] || { echo "error: the tarball's cryo names no glibc version" >&2; exit 1; }
+DEPENDS="${DEPENDS}, libc6 (>= ${GLIBC}), libgcc-s1, libssl3"
 SUFFIX=""
 needed="$(readelf -d "${work}/tree/bin/cryoc" | grep NEEDED || true)"
 case "$needed" in *libLLVM*) DEPENDS="${DEPENDS}, libllvm20"; SUFFIX="-dynamic" ;; esac
@@ -86,9 +91,19 @@ llvm_license="${third_party}/LLVM-LICENSE.txt"
     echo " whole license, with its legacy terms and the notices of the third-party"
     echo " code it holds, is /usr/share/doc/cryo/THIRD_PARTY_LICENSES/LLVM-LICENSE.txt."
     echo
+    echo "Files: usr/lib/cryo/bin/cryo"
+    echo "Copyright: 2016-2025 Meta Platforms, Inc. and affiliates"
+    echo "License: BSD-3-clause"
+    echo "Comment: cryo links zstd, whose license is"
+    echo " /usr/share/doc/cryo/THIRD_PARTY_LICENSES/ZSTD-LICENSE.txt."
+    echo
     echo "License: Apache-2.0"
     echo " On Debian systems the full text of the Apache License, Version 2.0 is"
     echo " in /usr/share/common-licenses/Apache-2.0."
+    echo
+    echo "License: BSD-3-clause"
+    echo " On Debian systems the full text of the license is in"
+    echo " /usr/share/common-licenses/BSD, and zstd's own copy is the file above."
     echo
     echo "License: Apache-2.0 with LLVM exception"
     echo " On Debian systems the full text of the Apache License, Version 2.0 is"
@@ -105,15 +120,16 @@ mkdir -p "${package}/usr/share/man/man1"
 for page in cryo cryoc cryolsp; do
     gzip -9n < "${ROOT}/scripts/packaging/${page}.1" > "${package}/usr/share/man/man1/${page}.1.gz"
 done
-# A release's binaries are linked statically on purpose, LLVM's zlib with
-# them, so that one file runs on any glibc Linux; lintian is told so.
+# A release's compiler and language server are linked statically on purpose,
+# LLVM's zlib with them, so that one file runs on any glibc Linux; lintian is
+# told so.
 if [ -z "$SUFFIX" ]; then
     mkdir -p "${package}/usr/share/lintian/overrides"
     {
         echo "# The programs are self-contained by design: in cryoc and cryolsp,"
         echo "# LLVM, libclang and the libraries they use (zlib among them) are"
         echo "# linked in."
-        for binary in cryo cryoc cryolsp; do
+        for binary in cryoc cryolsp; do
             echo "cryo: statically-linked-binary [usr/lib/cryo/bin/${binary}]"
         done
         for binary in cryoc cryolsp; do

@@ -93,10 +93,15 @@ MSI or a downloaded `cryo.exe` with "Windows protected your PC". To run it
 anyway, choose **More info**, then **Run anyway**. A browser may also flag
 the download as uncommon; keep it from the browser's download list.
 
+The `cryo` command reaches the package registry through OpenSSL 3. Windows
+installs carry it. On Linux it is the system's, so `cryo` runs on a system with
+OpenSSL 3 and glibc 2.34 or newer, such as Ubuntu 22.04, Debian 12, Fedora or
+RHEL 9.
+
 A compiled program is linked by a C toolchain. The installer builds and runs a
 test program with the installed compiler, and if that fails it offers to
-install what is missing: `gcc` and the C library headers through your package
-manager on Linux, llvm-mingw for your user through `winget` on Windows. Run the
+install what is missing: OpenSSL 3, `gcc` and the C library headers through your
+package manager on Linux, llvm-mingw for your user through `winget` on Windows. Run the
 same check again with `~/.cryo/install-dependencies.sh`
 (`install-dependencies.ps1` on Windows). A build that finds no C toolchain
 stops with error E0705, which names that command.
@@ -105,7 +110,7 @@ Each release also ships:
 
 - **Debian / Ubuntu:** `cryo_1.0.0-1_amd64.deb`. Download it and install it
   with `apt`, which installs into `/usr/lib/cryo`, links `cryo` and `cryolsp`
-  into `/usr/bin`, and pulls in `gcc` and the C library headers:
+  into `/usr/bin`, and pulls in `gcc`, the C library headers and OpenSSL 3:
   ```bash
   curl -fsSLO https://github.com/jakelequire/CryoLang/releases/download/v1.0.0/cryo_1.0.0-1_amd64.deb
   sudo apt install ./cryo_1.0.0-1_amd64.deb
@@ -185,8 +190,11 @@ To learn the language, take the tour at [cryolang.org/learn](https://cryolang.or
 | `cryo test [filter]` | Build and run the project's `![test]` functions. |
 | `cryo check <file>` | Report a file's errors and warnings without generating code. |
 | `cryo fmt [--check]` | Lay out the `.cryo` files below the current directory: indentation, trailing space and blank lines. |
+| `cryo add <name>` | Add a package of the registry to the project, and fetch it. |
+| `cryo remove <name>` | Take a dependency out of the project. |
 | `cryo fetch` | Fetch the `[dependencies]` and write `cryoconfig.lock`. |
 | `cryo update` | Resolve every dependency again, ignoring the lock file. |
+| `cryo pkg` | Search the package registry (`search`, `info`), and show the project's packages (`tree`, `outdated`). |
 | `cryo vendor` | Register a C library for `import vendor::Name`. |
 | `cryo interpret <file>` | Run a file without compiling it (experimental; it stops at constructs it does not cover). |
 | `cryo demangle <symbol>` | Decode a mangled Cryo symbol. |
@@ -224,9 +232,9 @@ geometry = { git = "https://github.com/example/geometry.git", tag = "v0.1.0" }
 
 A dependency is a git repository at a `tag`, `branch` or `rev`, a directory
 (`path`), or a package of the registry at a version requirement
-(`name = "^0.1"`), which a build takes from the cache: `cryo fetch` does not
-download one yet. `cryo fetch` resolves them, writes `cryoconfig.lock` with each
-dependency's commit and content hash, and caches the sources under
+(`name = "^0.1"`, which `cryo add name` writes). `cryo fetch` resolves and
+downloads them, writes `cryoconfig.lock` with each dependency's version and
+content hash, and caches the sources under
 `$CRYO_HOME` (else `$XDG_CACHE_HOME/cryo`, else `~/.cache/cryo`). More targets
 are declared with `[lib]` and `[[bin]]`. `cryo help config` lists every key,
 and [section 23 of the reference](./docs/cryo.md#23-project-configuration-cryoconfig)
@@ -298,10 +306,13 @@ The pinned compiler, `bin/cryo`, is a Linux binary linked dynamically
 against LLVM 20 (`libLLVM.so.20.1`, `libclang-20.so.20`) and glibc 2.38 or
 newer. On Debian or Ubuntu, `llvm-20`, `clang-20` and `libclang-20-dev` run it;
 rebuilding the compiler also needs `llvm-20-dev`, and a release build
-(`make release`, one static binary) needs `libpolly-20-dev` and `libzstd-dev`
-too. `make` and a C toolchain are needed in every case. On Windows,
+(`make release`, with a static compiler) needs `libpolly-20-dev` and
+`libzstd-dev` too. The `cryo` tool links OpenSSL (`libssl-dev`), and building it
+the first time downloads the two packages it uses. `make` and a C toolchain are
+needed in every case. On Windows,
 `bin/cryo.exe` needs `LLVM-C.dll` and `libclang.dll` beside it, which
-`scripts/fetch-windows-llvm.sh` downloads, and a mingw `gcc` for the link.
+`scripts/fetch-windows-llvm.sh` downloads, and a mingw `gcc` for the link, with
+OpenSSL (MSYS2's `mingw-w64-x86_64-openssl`).
 [`CONTRIBUTING.md`](./CONTRIBUTING.md) has the details. To report a security issue, see
 [`SECURITY.md`](./SECURITY.md).
 
@@ -354,7 +365,6 @@ Not in 1.0:
 - Backtraces on panic; debug information beyond function-level line tables.
 - Asynchronous file and pipe I/O.
 - `unsafe function` and `unsafe implement`.
-- A package registry: dependencies come from git.
 
 [`compiler/docs/roadmap.md`](./compiler/docs/roadmap.md) holds the work planned after 1.0.
 

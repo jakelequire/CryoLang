@@ -1,0 +1,119 @@
+///! Packages of the registry on this machine: each one's archive, kept in
+///! the cache as it was published, and its files, unpacked beside the git
+///! dependencies' where a build finds them.  Nothing is written into the
+///! project.
+
+namespace tool::package_store;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::fmt;
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::hash::sha256::{ Sha256 };
+import std::io::cursor::{ Cursor };
+import compiler::deps::cache::{ Cache };
+import compiler::deps::lockfile::{ LockedPackage };
+import compiler::utils::directory_lock::{ DirectoryLock };
+import Tar::{ ExtractOptions, SymlinkPolicy };
+import Zstd::{ Decoder };
+import tool::registry::{ Registry };
+
+type struct PackageStore {
+    /// The directory every file of a package is under inside its archive.
+    const ARCHIVE_ROOT: string = "package";
+
+    /// The most file data an archive may unpack to: 256 MiB.
+    const MOST_UNPACKED_BYTES: i64 = 268435456;
+
+    /// Put the files of `package` in the cache, replacing any there: from its
+    /// archive when the cache holds it, else downloaded from `registry`.
+    /// An archive whose SHA-256 is not the one `package` records is never
+    /// unpacked.
+    static install(registry: &Registry, package: &LockedPackage) -> Result<(), String> {
+        const digest: Str = match (package.digest()) {
+            Option::Some(digest) => { digest }
+            Option::None         => { return Result::Err(f"the registry lists it with the checksum `{package.checksum}`, which is not a SHA-256"); }
+        };
+        const name: Str = package.name.as_str();
+        const version: Str = package.version.as_str();
+        const archive: PathBuf = Cache::package_archive_for(name, version, digest);
+        const directory: PathBuf = Cache::package_dir_for(name, version, digest);
+        mut lock: DirectoryLock = Cache::package_lock(name, version, digest);
+        lock.take()?;
+        const installed: Result<(), String> = PackageStore::unpack(registry, package, digest, archive.as_path(), directory.as_path());
+        lock.release();
+        return installed;
+    }
+
+    /// `install`, with the package's lock held.
+    private static unpack(registry: &Registry, package: &LockedPackage, digest: Str, archive: Path, directory: Path) -> Result<(), String> {
+        const bytes: Array<u8> = match (PackageStore::kept(archive, digest)) {
+            Option::Some(bytes) => { bytes }
+            Option::None => {
+                const downloaded: Array<u8> = registry.archive(package.name.as_str(), package.version.as_str(), digest)?;
+                fmt::println(f"[deps] downloaded {package.name} {package.version} ({downloaded.length()} bytes)");
+                match (File::write_bytes(archive, downloaded.as_slice())) {
+                    Result::Ok(_)      => { }
+                    Result::Err(error) => { return Result::Err(f"cannot write {archive.as_str()}: {error}"); }
+                }
+                downloaded
+            }
+        };
+
+        // Unpacked beside its place and then moved there, so that an
+        // interrupted unpacking never reads as a package.
+        const partial: PathBuf = PathBuf::from(f"{directory.as_str()}.partial".as_str());
+        PackageStore::clear(partial.as_path())?;
+        mut source: Cursor = Cursor::new(bytes);
+        mut decoder: Decoder<Cursor> = match (Decoder::new(&source)) {
+            Result::Ok(decoder) => { decoder }
+            Result::Err(error)  => { return Result::Err(f"cannot read its archive: {error}"); }
+        };
+        mut options: ExtractOptions = ExtractOptions::new();
+        options = options.symlinks(SymlinkPolicy::Refuse).hard_links(false).max_total_size(PackageStore::MOST_UNPACKED_BYTES);
+        match (Tar::extract(&decoder, partial.as_path(), &options)) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => {
+                PackageStore::clear(partial.as_path())?;
+                return Result::Err(f"cannot unpack its archive: {error}");
+            }
+        }
+        const root: PathBuf = partial.join(PackageStore::ARCHIVE_ROOT);
+        if (!root.as_path().join("cryoconfig").as_path().is_file()) {
+            PackageStore::clear(partial.as_path())?;
+            return Result::Err(f"its archive holds no {PackageStore::ARCHIVE_ROOT}/cryoconfig");
+        }
+        PackageStore::clear(directory)?;
+        match (root.as_path().rename_to(directory)) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { return Result::Err(f"cannot move its files to {directory.as_str()}: {error}"); }
+        }
+        return PackageStore::clear(partial.as_path());
+    }
+
+    /// The archive at `path`, when there is one and its SHA-256 is `digest`.
+    private static kept(path: Path, digest: Str) -> Option<Array<u8>> {
+        if (!path.is_file()) { return Option::None; }
+        match (File::read_bytes(path)) {
+            Result::Ok(bytes) => {
+                if (Sha256::digest(bytes.as_slice()).to_hex().as_str() == digest) { return Option::Some(bytes); }
+            }
+            Result::Err(_) => { }
+        }
+        return Option::None;
+    }
+
+    /// Remove the directory at `path` and what is in it, when it is there.
+    private static clear(path: Path) -> Result<(), String> {
+        if (!path.exists()) { return Result::Ok(()); }
+        return match (Directory::remove_all(path)) {
+            Result::Ok(_)      => { Result::Ok(()) }
+            Result::Err(error) => { Result::Err(f"cannot remove {path.as_str()}: {error}") }
+        };
+    }
+}

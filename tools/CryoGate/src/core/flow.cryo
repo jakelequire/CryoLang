@@ -1,0 +1,159 @@
+///! A user's flow through the toolchain: the `cryo` tool beside the compiler
+///! under test, run command by command in a scratch directory with a scratch
+///! package cache, each step judged by how it ends and what it says.
+
+namespace cryogate::core::flow;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::fmt;
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::fs::temporary::{ TemporaryDirectory };
+
+import cryogate::core::child::{ Completion, Job };
+import cryogate::core::host::{ Host };
+import cryogate::core::log::{ RunLogs };
+import cryogate::core::options::{ Options, Parsed };
+
+/// One gate's flow, over one scratch directory.
+public type struct ToolFlow {
+    /// The gate's name: in its messages, and at the start of each step's
+    /// log.
+    name: String;
+    /// The `cryo` tool beside the compiler under test: the flow is a user's,
+    /// so the tool takes every command line and hands on the builds.
+    tool: String;
+    /// The standard library named to every compiler run; empty when the
+    /// compiler finds its own.
+    stdlib: String;
+    /// The scratch directory, removed with the flow.
+    scratch: TemporaryDirectory;
+    /// The scratch directory's path with forward slashes, one spelling on
+    /// every host for the URLs and files made of it.
+    public root: String;
+    /// The user's package cache.
+    public home: String;
+    /// Variables every run of the tool gets, name and value.
+    variables: Array<(String, String)>;
+
+    /// The flow of the gate `name`, whose command line is `cryogate <name>
+    /// --cryo <compiler> [--stdlib DIR]`; the exit status once the reason it
+    /// cannot start is reported.
+    public static open(name: Str, arguments: &Array<String>, first: i64) -> Result<ToolFlow, i32> {
+        mut options: Options = Options::new(f"cryogate {name} --cryo <compiler> [--stdlib DIR]".as_str());
+        options.valued(Str::new("--cryo"));
+        options.valued(Str::new("--stdlib"));
+        const parsed: Parsed = match (options.parse(arguments, first)) {
+            Result::Ok(parsed)  => { parsed }
+            Result::Err(reason) => { fmt::eprintln(f"cryogate {name}: {reason.as_str()}"); return Result::Err(2); }
+        };
+        const compiler: String = match (parsed.value(Str::new("--cryo"))) {
+            Option::Some(path) => { Host::absolute(path) }
+            Option::None       => { fmt::eprintln(f"cryogate {name}: --cryo is required; usage: {options.usage()}"); return Result::Err(2); }
+        };
+        const stdlib: String = match (parsed.value(Str::new("--stdlib"))) {
+            Option::Some(directory) => { Host::stdlib_spelling(directory) }
+            Option::None            => { String::new() }
+        };
+        if (!parsed.positionals().is_empty() || parsed.separated()) {
+            fmt::eprintln(f"cryogate {name}: usage: {options.usage()}");
+            return Result::Err(2);
+        }
+        if (!Path::from(compiler.as_str()).is_file()) {
+            fmt::eprintln(f"{name}: FAIL - compiler not found at {compiler.as_str()} (run `make cryo` first)");
+            return Result::Err(1);
+        }
+        const tool: PathBuf = Host::tool_beside(Path::from(compiler.as_str()));
+        if (!tool.as_path().is_file()) {
+            fmt::eprintln(f"{name}: FAIL - no `cryo` tool at {tool.as_path().as_str()}, beside the compiler (run `make cryo` first)");
+            return Result::Err(1);
+        }
+        const scratch: TemporaryDirectory = match (TemporaryDirectory::create()) {
+            Result::Ok(directory) => { directory }
+            Result::Err(error)    => { fmt::eprintln(f"{name}: FAIL - cannot create a scratch directory: {error.describe()}"); return Result::Err(1); }
+        };
+        const root: String = Host::absolute(scratch.path().as_str()).as_str().replace("\\", "/");
+        const home: String = f"{root.as_str()}/home";
+        if (Directory::create_all(Path::from(home.as_str())).is_err()) {
+            fmt::eprintln(f"{name}: FAIL - cannot make {home.as_str()}");
+            return Result::Err(1);
+        }
+        return Result::Ok(ToolFlow {
+            name:      String::from_str(name),
+            tool:      String::from_str(tool.as_path().as_str()),
+            stdlib:    stdlib,
+            scratch:   scratch,
+            root:      root,
+            home:      home,
+            variables: Array::<(String, String)>::new(),
+        });
+    }
+
+    /// Give every run of the tool the variable `name`.
+    public set_variable(mut &this, name: Str, value: Str) -> void {
+        this.variables.push((String::from_str(name), String::from_str(value)));
+    }
+
+    /// The tool run as `cryo <words>`, split at spaces, in `directory`, with
+    /// the user's cache in the scratch directory.
+    public cryo(&this, directory: Str, words: Str) -> Job {
+        mut job: Job = Job::new(this.tool.as_str());
+        for (word in words.split(" ")) { job.argument(word); }
+        job.directory(directory);
+        job.set_variable(Str::new("CRYO_HOME"), this.home.as_str());
+        for (variable in this.variables.iterate_references()) { job.set_variable(variable.0.as_str(), variable.1.as_str()); }
+        if (!this.stdlib.is_empty()) { job.set_variable(Str::new("CRYO_STDLIB"), this.stdlib.as_str()); }
+        job.default_c_compiler();
+        return job;
+    }
+
+    /// Run `job` for the step `step`, its output logged; its output when
+    /// it exits `code`, else the failure naming the step.
+    public exits(&this, job: Job, logs: &RunLogs, step: Str, code: i32) -> Result<String, String> {
+        mut logged: Job = job;
+        logged.log_to(logs.file(f"{this.name} {step}".as_str().replace(" ", "-").as_str()).as_str());
+        const done: Completion = logged.run();
+        const output: String = done.output();
+        match (done.outcome.exit_code()) {
+            Option::Some(exited) => {
+                if (exited == code) { return Result::Ok(output); }
+            }
+            Option::None => { }
+        }
+        return Result::Err(f"{step}: `{logged.command_line().as_str()}` gave {done.outcome.describe().as_str()}, expected exit {code}\n{output.as_str().trim_end()}");
+    }
+
+    /// The failure of `step` unless `output` holds `text`.
+    public static holds(output: Str, text: Str, step: Str) -> Result<(), String> {
+        if (output.contains(text)) { return Result::Ok(()); }
+        return Result::Err(f"{step}: the output does not name `{text}`\n{output.trim_end()}");
+    }
+
+    /// The text of the file at `path`, or the failure of `step`.
+    public static file_text(path: Path, step: Str) -> Result<String, String> {
+        return match (File::read_text(path)) {
+            Result::Ok(text) => { Result::Ok(text) }
+            Result::Err(_)   => { Result::Err(f"{step}: no file at {path.as_str()}") }
+        };
+    }
+
+    /// The failure of `step` unless the lock at `lock` pins the version
+    /// `version`.
+    public static locks(lock: Path, version: Str, step: Str) -> Result<(), String> {
+        const text: String = ToolFlow::file_text(lock, step)?;
+        if (text.as_str().contains(f"\"version\": \"{version}\"".as_str())) { return Result::Ok(()); }
+        return Result::Err(f"{step}: the lock does not pin version {version}\n{text.as_str().trim_end()}");
+    }
+
+    /// The failure of `step` unless the file at `path` still reads `before`.
+    public static unchanged(path: Path, before: &String, step: Str) -> Result<(), String> {
+        const after: String = ToolFlow::file_text(path, step)?;
+        if (after == *before) { return Result::Ok(()); }
+        return Result::Err(f"{step}: {path.as_str()} changed\nbefore:\n{before.as_str().trim_end()}\nafter:\n{after.as_str().trim_end()}");
+    }
+}

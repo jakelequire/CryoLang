@@ -146,8 +146,8 @@ Use the GitHub issue tracker. The bug-report template asks for:
   `$CRYO_HOME/stdlib`, the directory beside the binary, the project's
   `stdlib_root`, then `<project>/../stdlib`, in that order
   (`cryo help stdlib`).
-- No package registry: dependencies come from git, with a lock file and a
-  content-addressed cache.
+- Packages are published to the registry with the `cryopkg` program; `cryo`
+  finds, adds and downloads them.
 - Cross-compilation is between x86-64 Linux and x86-64 Windows only.
   Either host compiles for the other with `--target=<triple>`; linking a
   Windows program on Linux needs mingw-w64.

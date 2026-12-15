@@ -1,0 +1,130 @@
+///! What the registry publishes, as a resolution reads it.
+///!
+///! The resolver opens no connection.  A resolution that needs something the
+///! registry alone can say, or a package the cache does not hold, names it in
+///! `RegistryNeeds` and stops; whoever asked for the resolution gets it, adds
+///! it to the session's `RegistryIndex` or to the cache, and resolves again.
+
+namespace compiler::deps::registry_index;
+
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import compiler::deps::lockfile::{ LockedPackage };
+import compiler::deps::semver::{ Requirement, Version };
+
+/// One version of a package, as the registry lists it.
+type struct PublishedVersion with [Clone] {
+    version:  String;
+    /// `sha256-<hex>`, the SHA-256 of the version's archive.
+    checksum: String;
+    /// Whether its owners took it back: a lock that names it still gets it,
+    /// and no requirement chooses it.
+    yanked:   boolean;
+    /// The toolchain versions it says it builds with, `[package] cryo`;
+    /// empty when it says nothing.
+    cryo:     String;
+
+    /// Whether the package says it builds with the toolchain `toolchain`;
+    /// true when it says nothing a requirement can be read from.
+    builds_with(&this, toolchain: &Version) -> boolean {
+        return match (Requirement::parse(this.cryo.as_str())) {
+            Option::Some(requirement) => { requirement.satisfied_by(toolchain) }
+            Option::None              => { true }
+        };
+    }
+}
+
+/// A package and every version of it the registry lists.
+type struct PublishedPackage with [Clone] {
+    name:     String;
+    versions: [PublishedVersion];
+
+    /// The newest version that is not yanked and that every one of
+    /// `requirements` accepts.  One that says it builds with `toolchain` is
+    /// taken over any that does not; when none does, the newest is.
+    newest(&this, requirements: &[String], toolchain: &Version) -> Option<PublishedVersion> {
+        mut accepted: [Requirement] = [];
+        for (requirement in requirements.iterate_references()) {
+            match (Requirement::parse(requirement.as_str())) {
+                Option::Some(parsed) => { accepted.push(parsed); }
+                Option::None         => { return Option::None; }
+            }
+        }
+        mut best: i64 = -1;
+        mut best_version: Option<Version> = Option::None;
+        mut best_builds: boolean = false;
+        for (mut i: i64 = 0; i < this.versions.length(); i++) {
+            if (this.versions[i].yanked) { continue; }
+            const parsed: Option<Version> = Version::parse(this.versions[i].version.as_str());
+            if (parsed.is_none()) { continue; }
+            const version: Version = parsed.unwrap();
+            mut meets_all: boolean = true;
+            for (requirement in accepted.iterate_references()) {
+                if (!requirement.satisfied_by(&version)) { meets_all = false; }
+            }
+            if (!meets_all) { continue; }
+            const builds: boolean = this.versions[i].builds_with(toolchain);
+            const newer: boolean = match (&best_version) {
+                Option::Some(found) => { version.compare(found) > 0 }
+                Option::None        => { true }
+            };
+            if (best < 0 || (builds && !best_builds) || (builds == best_builds && newer)) {
+                best = i;
+                best_version = Option::Some(version);
+                best_builds = builds;
+            }
+        }
+        if (best < 0) { return Option::None; }
+        return Option::Some(this.versions[best].clone());
+    }
+}
+
+/// The packages asked about so far, by name.
+type struct RegistryIndex {
+    packages: [PublishedPackage];
+
+    static new() -> RegistryIndex {
+        return RegistryIndex { packages: [] };
+    }
+
+    /// The package `name`, or null when nobody has asked about it.
+    find(&this, name: Str) -> const PublishedPackage* {
+        for (mut i: i64 = 0; i < this.packages.length(); i++) {
+            if (this.packages[i].name.as_str() == name) { return &this.packages[i]; }
+        }
+        return null;
+    }
+}
+
+/// What a resolution stopped for.  Both lists are empty when it needs
+/// nothing more.
+type struct RegistryNeeds with [Clone] {
+    /// The packages whose versions it has to know.
+    versions: [String];
+    /// The packages whose files the cache has to hold.
+    archives: [LockedPackage];
+
+    static none() -> RegistryNeeds {
+        return RegistryNeeds { versions: [], archives: [] };
+    }
+
+    is_empty(&this) -> boolean {
+        return this.versions.length() == 0 && this.archives.length() == 0;
+    }
+
+    /// Ask for the versions of `name`, once.
+    want_versions(mut &this, name: Str) -> void {
+        for (asked in this.versions.iterate_references()) {
+            if (asked.as_str() == name) { return; }
+        }
+        this.versions.push(String::from_str(name));
+    }
+
+    /// Ask for the files of `package`, once.
+    want_archive(mut &this, package: &LockedPackage) -> void {
+        for (asked in this.archives.iterate_references()) {
+            if (asked.name == package.name && asked.version == package.version) { return; }
+        }
+        this.archives.push(package.clone());
+    }
+}
