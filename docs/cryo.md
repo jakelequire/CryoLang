@@ -6095,11 +6095,24 @@ An aliased import block holds **only** `#include` directives, never Cryo declara
 Cryo emits each declaration under its [mangled symbol name](../compiler/docs/cryo-mangling-spec.md). To make a function callable from C, apply **`![no_mangle]`** to its definition: it then ships under its bare declared identifier, which your C header declares directly.
 
 ```cryo
-function cryo_add(a: i32, b: i32) -> i32 { return a + b; } ![no_mangle]
+![no_mangle]
+function cryo_add(a: i32, b: i32) -> i32 { return a + b; }
 // emits `cryo_add` (not the mangled `C$…` symbol); C sees `int cryo_add(int, int);`
 ```
 
 Use **`![symbol("name")]`** instead when the exported name must differ from the Cryo identifier. The older approach - a thin wrapper inside an `extern "C"` block that forwards to the mangled function, declared in C under the wrapper's mangled symbol - still works and is the only option when you cannot annotate the definition itself (e.g. exporting a stdlib function you don't own).
+
+A link name belongs to one definition. Two functions or methods of a program given the same one - two overloads under `![no_mangle]`, two `![symbol]` directives with one string, or a function named `main` this way beside the program's own - are refused, since a call of either would run only one of them:
+
+```cryo
+![no_mangle]
+function area(side: i32) -> i32 { return side * side; }
+
+![no_mangle]
+function area(radius: f64) -> f64 { return 3.14159 * radius * radius; }   // error[E0253]
+```
+
+So is a directive on a method of a generic type, once the program compiles the method for more than one instance. A declaration with no body names a function defined elsewhere and clashes with nothing. A [`![weak]`](#16-directives-and-attributes) definition is not refused beside one in another module, since choosing between those two is the linker's work.
 
 ### 17.4 Function-pointer callbacks
 

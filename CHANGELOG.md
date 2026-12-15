@@ -90,6 +90,9 @@ constant.
   Regenerated bindings can change such a constant's type; code that cast
   it to get the right answer keeps working, and code that relied on the old
   type (`const five: u32 = c::FIVE;` for that `5ull`) is refused until it casts.
+- Two functions given one link name, by `![no_mangle]` or `![symbol]`, are
+  refused (`E0253`). They compiled, and a call of either ran only one of
+  them; with two overloads of one name it got the wrong arguments too.
 - A flag that takes no value is refused with one: `--locked=true` was ignored,
   and the build ran as though `--locked` had not been written.
 
