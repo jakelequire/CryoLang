@@ -279,6 +279,35 @@ public type struct Command {
     /// Cancelling mid-drain closes the captured pipes and leaves the child
     /// running — precisely the state `Child::drop` already handles.
     public async collect(&this) -> Result<Output, IoError> {
+        return await this.collect_keeping(-1);
+    }
+
+    /// `collect`, keeping at most `limit` bytes of each stream: the rest of
+    /// what the child writes is read and thrown away, so a child that prints
+    /// without end neither grows this program's memory nor blocks on a full
+    /// pipe. `Output.stdout_truncated()` and `stderr_truncated()` say whether
+    /// a stream wrote more than was kept. A `limit` below zero keeps nothing.
+    /// For running a program whose output is not trusted to be small.
+    public async collect_at_most(&this, limit: i64) -> Result<Output, IoError> {
+        const kept: i64 = if (limit < 0) { 0 } else { limit };
+        // One byte past the limit is kept, to tell a stream that wrote more
+        // from one that wrote exactly `limit`, and then cut off.
+        const keep: i64 = if (kept == i64::MAX) { kept } else { kept + 1 };
+        mut output: Output = (await this.collect_keeping(keep))?;
+        if (output.stdout.length() > kept) {
+            output.stdout.truncate(kept);
+            output.stdout_truncated = true;
+        }
+        if (output.stderr.length() > kept) {
+            output.stderr.truncate(kept);
+            output.stderr_truncated = true;
+        }
+        return Result::Ok(output);
+    }
+
+    /// Spawn with both streams captured, keep at most `keep` bytes of each
+    /// (all of them for a negative `keep`), and await the exit.
+    private async collect_keeping(&this, keep: i64) -> Result<Output, IoError> {
         mut configured: Command = clone_command(this);
         configured.stdout_cfg = Stdio::Piped;
         configured.stderr_cfg = Stdio::Piped;
@@ -299,7 +328,7 @@ public type struct Command {
         }
 
         mut drained: Pair<Result<Array<u8>, IoError>, Result<Array<u8>, IoError>> =
-            await Futures::join(PipeDrain::start(so_fd), PipeDrain::start(se_fd));
+            await Futures::join(PipeDrain::start_keeping(so_fd, keep), PipeDrain::start_keeping(se_fd, keep));
 
         // Swap each half out rather than reading `drained.first` /
         // `drained.second` directly: a pair still drops both fields at scope
@@ -416,6 +445,8 @@ public type struct Output {
     private status: ExitStatus;
     private stdout: Array<u8>;
     private stderr: Array<u8>;
+    private stdout_truncated: boolean = false;
+    private stderr_truncated: boolean = false;
 
     /// The child's decoded exit status.
     public status(&this) -> ExitStatus {
@@ -432,6 +463,20 @@ public type struct Output {
     /// `Output` is dropped.
     public stderr(&this) -> &Slice<u8> {
         return this.stderr.as_slice();
+    }
+
+    /// Whether the child wrote more to stdout than `collect_at_most` kept:
+    /// `stdout()` is then the first bytes only. Always false for the other
+    /// ways of collecting, which keep every byte.
+    public stdout_truncated(&this) -> boolean {
+        return this.stdout_truncated;
+    }
+
+    /// Whether the child wrote more to stderr than `collect_at_most` kept:
+    /// `stderr()` is then the first bytes only. Always false for the other
+    /// ways of collecting, which keep every byte.
+    public stderr_truncated(&this) -> boolean {
+        return this.stderr_truncated;
     }
 }
 
