@@ -4639,6 +4639,8 @@ type struct Maps { n: i32; }       // error[E0205]
 
 A library registered with `cryo vendor` is imported as `vendor::<Name>`, and that is its module's name: `import vendor::RayLib;` binds the module, and `RayLib::InitWindow(..)` reaches its items. The generated binding declares `namespace RayLib;`, but a module reached through a `vendor::` import is named by the path the import writes. A build checks the bindings of each library it imports, pinned by a `[vendor.<Name>]` section or not: when the library's headers, include directories, defines, target, libclang or the generator have changed since they were generated, they are generated again before the import reads them.
 
+In a file of a package that declares a C library `<name>` in a `[native.<name>]` section (23.6), `vendor::<name>` is that library, bound from its headers at the first import, and the machine's registry is not asked for the name. No other package can import it: each package's `vendor::<name>` is the library its own cryoconfig declares, so two packages that each declare `zstd` have two modules, and neither sees the other's.
+
 Each `import` declaration imports from a single path. To bring two items from the same module into scope, use the selective brace form (`import M::{A, B};`) or write two separate `import` statements.
 
 Wildcard imports are convenient but can cause name collisions; prefer the brace form or using the module name directly.
@@ -7287,14 +7289,14 @@ The version chosen decides which dependencies the library brings in, so the grap
 
 **Fetching and updating.** `cryo fetch` pins each git dependency to a commit: the one the lock already records while the entry's ref is unchanged and the recorded version still meets the requirement, otherwise the one the ref names now. `cryo update` takes the commit every ref names now, so a `branch` dependency, or one on the default branch, moves to the branch's newest commit, its version checked again. Either keeps a registry package at the version the lock records.
 
-**The lock.** `cryoconfig.lock` (JSON, `schema_version` 3, or 4 when it holds registry packages) pins each git dependency, found by its repository, however the URL is spelled, and the ref its entry writes (never by the name on the left): the library's `version`, the `commit` the ref resolved to, and the `content` hash of that commit's files, `sha256-<hex>` over every file in the byte order of its path, each as its path, a NUL, its length in decimal, a NUL and its bytes. The bytes are the ones git stores, so the hash is the same on every host. A registry package is pinned in the `registry` array by its `name`, with its `version`, the `checksum` of the archive the registry published (`sha256-<hex>`) and the `content` hash of its files. A project whose lock has no registry packages and that has a `cryopkg.lock` beside its cryoconfig takes them from there at its first `cryo fetch`, which reads that file once. **Every build checks the cached files against `content`** and refuses a dependency whose files differ, naming it and the remedy: `cryo fetch` extracts the commit again. `cryo fetch` keeps an extraction that still matches, extracts any other afresh, and records the hash from what it extracted, so the lock's hash always comes from git. A schema 2 lock (no content) builds nothing until `cryo fetch` rewrites it; a build never writes the `packages` section.
+**The lock.** `cryoconfig.lock` (JSON, `schema_version` 3, or 4 when it holds registry packages or native libraries, 23.6) pins each git dependency, found by its repository, however the URL is spelled, and the ref its entry writes (never by the name on the left): the library's `version`, the `commit` the ref resolved to, and the `content` hash of that commit's files, `sha256-<hex>` over every file in the byte order of its path, each as its path, a NUL, its length in decimal, a NUL and its bytes. The bytes are the ones git stores, so the hash is the same on every host. A registry package is pinned in the `registry` array by its `name`, with its `version`, the `checksum` of the archive the registry published (`sha256-<hex>`) and the `content` hash of its files. A project whose lock has no registry packages and that has a `cryopkg.lock` beside its cryoconfig takes them from there at its first `cryo fetch`, which reads that file once. **Every build checks the cached files against `content`** and refuses a dependency whose files differ, naming it and the remedy: `cryo fetch` extracts the commit again. `cryo fetch` keeps an extraction that still matches, extracts any other afresh, and records the hash from what it extracted, so the lock's hash always comes from git. A schema 2 lock (no content) builds nothing until `cryo fetch` rewrites it; a build never writes the `packages` section.
 
 A path dependency names a directory holding a `cryoconfig`, relative to the cryoconfig that writes it. One that names a directory that does not exist, or one without a `cryoconfig`, fails the build and names the dependency.
 
 **How a program names a dependency's code.** An import names a dependency's modules by the namespaces its files declare (`import Json5;`), exactly as it names the program's own. A dependency entry takes no second name for them: `alias` is refused.
 
 - **A top-level namespace belongs to one package in a build.** Two packages declaring the same one (`Util` in the program and in a dependency, or in two dependencies) is E0507, naming both packages and a file of each; so is a package declaring `std`, the standard library's. The program counts as a package.
-- **A package names only what its own cryoconfig declares.** A module path written in a package names that package's own modules, the standard library's, a vendored C library's, and those of the dependencies its own `[dependencies]` lists. Naming a module of any other package in the build - one the program declares but the package does not, or one only a dependency of a dependency declares - is E0508, naming the package to add and the cryoconfig to add it to. This holds for the program too: it names its direct dependencies, not theirs. A package never names the program that uses it.
+- **A package names only what its own cryoconfig declares.** A module path written in a package names that package's own modules, the standard library's, a vendored C library's (of the C libraries packages declare, its own alone, 23.6), and those of the dependencies its own `[dependencies]` lists. Naming a module of any other package in the build - one the program declares but the package does not, or one only a dependency of a dependency declares - is E0508, naming the package to add and the cryoconfig to add it to. This holds for the program too: it names its direct dependencies, not theirs. A package never names the program that uses it.
 
 **What a git dependency may name.** Every cryoconfig in the dependency graph writes these values, the dependencies' own included, so they are checked before anything is done with them, and a refused one fails as soon as its cryoconfig is read:
 
@@ -7309,9 +7311,54 @@ A commit's files are extracted from the bare clone as git stores them, each blob
 
 Each `git` process the build or `cryo fetch` starts may use only the transport its URL names (`-c protocol.allow=never` plus that one), and is given every URL and path after `--`.
 
-**Nothing runs at fetch or build time but `git` and the compiler.** A package has no build script, no fetch hook and no code generator that the build runs on its behalf: fetching a package copies files, and building it compiles them. A package's effect on a machine is therefore exactly the program it becomes, run when its user runs it. Cryo adds no mechanism that runs a package's code during `cryo fetch` or `cryo build`.
+**Nothing runs at fetch or build time but `git`, the compiler and the machine's C tools.** A package has no build script, no fetch hook and no code generator that the build runs on its behalf: fetching a package copies files, and building it compiles them, its C files (23.6) by the C compiler that links the program. A package's effect on a machine is therefore exactly the program it becomes, run when its user runs it. Cryo adds no mechanism that runs a package's code during `cryo fetch` or `cryo build`.
 
-### 23.6 `[test]`
+### 23.6 `[native.<name>]`
+
+A C library the package uses: where a copy of it is found, and the headers its bindings are generated from. The package's own files import it as `vendor::<name>` (13.3), so a program that depends on the package installs nothing in the machine's registry and writes no `[link]` section for it.
+
+```ini
+[native.zstd]
+headers = ["zstd.h", "zstd_errors.h"]   # bound as `vendor::zstd`
+system  = "zstd"                        # the system's copy: -lzstd
+
+[native.zstd.bundled]                   # the source to build when the system has none
+source_dir   = "native/zstd"
+files        = ["lib/common/*.c", "lib/compress/*.c", "lib/decompress/*.c"]
+include_dirs = ["lib"]
+defines      = ["ZSTD_DISABLE_ASM"]
+```
+
+| Key            | Section    | Role                                                                                                   |
+| -------------- | ---------- | ------------------------------------------------------------------------------------------------------ |
+| `headers`      | `[native]` | The headers bound, as an `#include` names them. Required.                                               |
+| `system`       | `[native]` | The libraries linked from the system's copy, one name or a list, each as `-l` takes it.                 |
+| `use`          | `[native]` | `"system"` or `"bundled"`: the copy the program asks for (below).                                       |
+| `source_dir`   | `.bundled` | The directory of the bundled source, relative to the package. Required in the section.                  |
+| `files`        | `.bundled` | The `.c`, `.s` and `.S` files compiled, relative to `source_dir`. `*` in the last segment stands for any characters. Required in the section. |
+| `include_dirs` | `.bundled` | `-I` directories, relative to `source_dir`.                                                             |
+| `defines`      | `.bundled` | Macros, `NAME` or `NAME=VALUE`.                                                                         |
+
+A library names a `system` copy, a `.bundled` one, or both. `<name>` is a C identifier, and not the name of a type the headers declare, since a module and a type share one namespace (13.6).
+
+**Which copy a build uses.** The system's when it has one, and otherwise the bundled source. The system has a copy when the C compiler that links the program finds every header and links an empty program with every `system` name, the program's own `[link] search` directories included; where `pkg-config` knows the library, named as `system`'s first name is with or without `lib`, the directories it reports are searched too, for a build of this machine's own target. The answer is kept in the machine's package cache and asked again when the compiler, the search directories or a header found changes; `cryo fetch` always asks again, so run it after installing a library whose bundled source a build has been using. When neither copy is there, the build fails, naming the library, the package that declares it, what was not found and what to install.
+
+The program decides with `use` in its own cryoconfig, for the library of that name in every package of the build. The section may hold nothing else, when only a dependency declares the library; a `use` in a dependency's cryoconfig is ignored.
+
+```ini
+[native.zstd]
+use = "bundled"     # build the packages' own source, whatever the system has
+```
+
+**Building the bundled source.** The C compiler that links the program compiles each file with `-O2`, in the source directory, and the objects are kept as one archive in the machine's package cache, `native/<package>-<name>-<key>`, where the key is the source's content, the section's keys, the compiler and the target. It is built once for each, and any change of one builds it again. A build for another target compiles it with that target's compiler, the one its link uses. A build that links nothing (`cryo check`, `--no-link`) reads the headers and compiles no C.
+
+**What the lock records.** For each library and system built for, `cryoconfig.lock` records in its `native` array the `package`, the `library`, the `target` (`x86_64-linux`, `x86_64-windows`), the `source` that satisfied it (`system` or `bundled`) and its `version`: the system copy's as `pkg-config` gives it, empty when it knows none, or the bundled source's content hash. `cryo fetch` looks for each library, compiles the ones it has to and records them; a build records a library that is satisfied otherwise than before and says so; under `--locked` it refuses it instead.
+
+Every library declared is linked, whether or not a file imports it. A program's C code has one namespace for all of its symbols, so two packages that bundle two versions of one library define the same functions twice, and the linker takes each from the first archive that has it: give both the system's copy, or the same version.
+
+Every value is checked as the cryoconfig is read. A `system` name is letters, digits and `.`, `_`, `+`, `-`; a path is relative, inside the package and written with `/`; `files` names source and never an archive or an object. A package therefore chooses what is compiled from its own files, and cannot pass an option to the C compiler or name a file outside itself.
+
+### 23.7 `[test]`
 
 Defaults for the test runner; forwarded to the spawned test binary unless overridden on the CLI.
 
@@ -7379,7 +7426,7 @@ Accepted by `build` / `run` / `test` / `check` as noted; run `cryo help flags` o
 | `--profile=NAME`      | Build with a named profile (cache under `build/target/NAME/`).                                                                          |
 | `--no-incremental`    | Force a full build: skip the up-to-date short-circuit and the manifest/fingerprint write.                                               |
 | `--no-link`           | `cryo build` only: compile every module to its object and stop before the link, for any target. A library's archive is still made.     |
-| `--locked`            | Verify the `cryoconfig.lock` vendor pins instead of re-resolving them; error if the lock is missing or out of date.                     |
+| `--locked`            | Verify the `cryoconfig.lock` vendor and native-library entries instead of re-recording them; error if one is missing or out of date.    |
 | `-Werror`             | Report every warning as an error and fail the build on it; a stdlib archive the build has to make is built with it too.                 |
 | `-Werror=W0017,...`   | Report the warnings named as errors and fail the build on them, in the build's own reports only (not a stdlib archive's build). A name that is not a warning code is refused. `cryo test` passes it to every test project's build; plain `-Werror` it does not, since a project may assert the warnings it reports. |
 | `--apply-fixes`       | Make every machine-applicable suggestion the build reports in the project's own files (never the stdlib's or a vendor binding's), then build again once; a suggestion overlapping one already made is left for the next build. |

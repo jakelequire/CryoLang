@@ -12,6 +12,12 @@
 ///!     only in a project that has registry dependencies, whose lock is then
 ///!     schema 4; any other lock is written as schema 3, which a 1.0 compiler
 ///!     reads.
+///!   - `native` - each C library a package declares (`[native.<name>]`),
+///!     per system built for: whether the system's copy or the package's
+///!     bundled source satisfied it, and which version or content that was.
+///!     A build records it, and `--locked` refuses a machine where it would
+///!     be satisfied otherwise.  Present only when there is one, and then the
+///!     lock is schema 4.
 ///!   - `vendor` - each imported `vendor::<Name>` binding pinned by the CONTENT
 ///!     HASH of the generated `.cryo` it was built against, per target triple.
 ///!     This is a reproducibility *detector*: a normal build records/updates it,
@@ -29,6 +35,9 @@
 ///!     "registry": [
 ///!       { "name": "cryo-semver", "version": "0.1.1",
 ///!         "checksum": "sha256-89ab...", "content": "sha256-4567..." } ],
+///!     "native": [
+///!       { "package": "cryo-zstd", "library": "zstd", "target": "x86_64-linux",
+///!         "source": "system", "version": "1.5.5" } ],
 ///!     "vendor": [
 ///!       { "name": "RayLib", "triple": "x86_64-linux-gnu",
 ///!         "binding_sha": "f75c06ab..." } ] }
@@ -133,9 +142,39 @@ type struct LockedVendor with [Clone] {
     }
 }
 
+/// How one C library a package declares was satisfied for one system.
+type struct LockedNative with [Clone] {
+    /// The package that declares it.
+    package: String;
+    /// The library's name, `[native.<name>]`.
+    library: String;
+    /// The system built for, `x86_64-linux` (`HostTriple::system_of`).
+    target:  String;
+    /// `system`, or `bundled`.
+    source:  String;
+    /// The version `pkg-config` reported for the system's copy, empty when
+    /// it knows none; `sha256-<hex>`, the source's content, for a bundled
+    /// one.
+    version: String;
+
+    /// Whether `other` records the same library of the same package for the
+    /// same system.
+    is_for(&this, other: &LockedNative) -> boolean {
+        return this.package == other.package && this.library == other.library && this.target == other.target;
+    }
+
+    /// What satisfied the library, as a message says it: `the system's copy,
+    /// version 1.5.5`, `the bundled source`.
+    describe(&this) -> String {
+        if (this.source == Str::new("bundled")) { return f"the bundled source ({this.version})"; }
+        return if (this.version.is_empty()) { String::from("the system's copy") }
+               else { f"the system's copy, version {this.version}" };
+    }
+}
+
 type struct Lockfile {
     /// The schema the file was read as: 3, packages found by URL and ref
-    /// with their content hashes, or 4, which adds `registry`.  A schema 2
+    /// with their content hashes, or 4, which adds `registry` and `native`.  A schema 2
     /// file (packages by table key, no content) is read and rewritten by
     /// `cryo fetch`; any other version is warned about, and `cryo fetch`
     /// regenerates it.  `write` writes the lowest schema that holds what the
@@ -143,10 +182,11 @@ type struct Lockfile {
     schema_version: i64;
     packages:       [LockedDep];
     registry:       [LockedPackage];
+    native:         [LockedNative];
     vendor:         [LockedVendor];
 
     static empty() -> Lockfile {
-        return Lockfile { schema_version: SCHEMA_VERSION, packages: [], registry: [], vendor: [] };
+        return Lockfile { schema_version: SCHEMA_VERSION, packages: [], registry: [], native: [], vendor: [] };
     }
 
     /// The locked package of the repository `url` names, however it is
@@ -298,6 +338,26 @@ type struct Lockfile {
             Option::None => { }
         }
 
+        match (root.get(Str::new("native"))) {
+            Option::Some(libraries) => {
+                for (mut i: i64 = 0; i < libraries.length(); i++) {
+                    match (libraries.at(i)) {
+                        Option::Some(entry) => {
+                            lock.native.push(LockedNative {
+                                package: Lockfile::jstr(entry, Str::new("package")),
+                                library: Lockfile::jstr(entry, Str::new("library")),
+                                target:  Lockfile::jstr(entry, Str::new("target")),
+                                source:  Lockfile::jstr(entry, Str::new("source")),
+                                version: Lockfile::jstr(entry, Str::new("version")),
+                            });
+                        }
+                        Option::None => { }
+                    }
+                }
+            }
+            Option::None => { }
+        }
+
         match (root.get(Str::new("vendor"))) {
             Option::Some(vens) => {
                 const n: i64 = vens.length();
@@ -330,7 +390,9 @@ type struct Lockfile {
     static write(path: Path, lock: &Lockfile) -> boolean {
         mut root: Object = Object::new();
         const with_registry: boolean = lock.registry.length() > 0;
-        root.put("schema_version", Value::integer_value(if (with_registry) { REGISTRY_SCHEMA_VERSION } else { SCHEMA_VERSION }));
+        const with_native: boolean = lock.native.length() > 0;
+        root.put("schema_version", Value::integer_value(
+            if (with_registry || with_native) { REGISTRY_SCHEMA_VERSION } else { SCHEMA_VERSION }));
 
         mut pkgs: Array<Value> = Array::<Value>::new();
         for (mut i: i64 = 0; i < lock.packages.length(); i++) {
@@ -356,6 +418,20 @@ type struct Lockfile {
                 registry.push(Value::Object(o));
             }
             root.put("registry", Value::Array(registry));
+        }
+
+        if (with_native) {
+            mut libraries: Array<Value> = Array::<Value>::new();
+            for (mut i: i64 = 0; i < lock.native.length(); i++) {
+                mut o: Object = Object::new();
+                o.put("package", Value::from(lock.native[i].package.as_str()));
+                o.put("library", Value::from(lock.native[i].library.as_str()));
+                o.put("target",  Value::from(lock.native[i].target.as_str()));
+                o.put("source",  Value::from(lock.native[i].source.as_str()));
+                o.put("version", Value::from(lock.native[i].version.as_str()));
+                libraries.push(Value::Object(o));
+            }
+            root.put("native", Value::Array(libraries));
         }
 
         mut vens: Array<Value> = Array::<Value>::new();
@@ -385,7 +461,8 @@ type struct Lockfile {
     }
 }
 
-/// The schema of a lock with no registry packages.
+/// The schema of a lock with no registry packages and no native libraries.
 const SCHEMA_VERSION: i64 = 3;
-/// The schema of a lock that has some: 3 and the `registry` array.
+/// The schema of a lock that has some: 3 and the `registry` and `native`
+/// arrays.
 const REGISTRY_SCHEMA_VERSION: i64 = 4;

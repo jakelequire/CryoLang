@@ -18,7 +18,9 @@ import compiler::lex::lexer::{ Lexer };
 import compiler::project_config::{ ProjectConfig, VendorPin };
 import compiler::vendor::registry::{ VendorRegistry };
 import compiler::vendor::auto_vendor::{ AutoVendor };
+import compiler::vendor::native_bindings::{ NativeBindings };
 import compiler::deps::lockfile::{ LockedVendor };
+import compiler::deps::native::{ NativeCopy };
 import compiler::utils::log::{ Log, LogArea, LogLevel };
 import compiler::utils::time_trace::{ TimeTrace };
 import std::fmt;
@@ -255,6 +257,9 @@ public:
     /// `ir/*.ll`) are visible in the project's build tree.  Empty with no
     /// project configuration, where resolution answers the cache path.
     vendor_build_root: PathBuf;
+    /// Where each of `package_roots.natives`, the C libraries the build's
+    /// packages declare, was found, in the same order.
+    native_copies: [NativeCopy];
     /// The roots that tell which package a file is in.  A module path
     /// written in a file names only a file of a package the writer's may
     /// name (`PackageRoots::may_name`).  Holds only the standard library's
@@ -296,6 +301,7 @@ public:
             used_vendor_keys: [],
             vendor_pins:      [],
             vendor_build_root: PathBuf::new(),
+            native_copies:    [],
             package_roots: PackageRoots::with_stdlib(
                 if (no_std) { PathBuf::new() } else { PathBuf::from(Str::new(stdlib_root)) }),
             namespace_owners: HashMap::<String, string, GlobalAllocator, FnvHasher>::new(),
@@ -305,10 +311,11 @@ public:
     }
 
     /// Classify files by `roots`, the build's vendored libraries,
-    /// standard library and dependencies.  Called once, before
-    /// `discover_project`.
-    set_package_roots(mut &this, roots: PackageRoots) -> void {
+    /// standard library and dependencies, with `native_copies`, where each
+    /// of its `natives` was found.  Called once, before `discover_project`.
+    set_package_roots(mut &this, roots: PackageRoots, native_copies: [NativeCopy]) -> void {
         this.package_roots = roots;
+        this.native_copies = native_copies;
     }
 
     /// Enable `vendor::` import resolution.  Loads the global vendor registry
@@ -861,7 +868,9 @@ public:
 
     /// `resolve_import_path`'s search before the writing file's directory.
     resolve_written_path(mut &this, import_path: string, writer: &ModulePackage, line: PathLine) -> string {
-        // Vendor libraries: `import vendor::Name` resolves through the vendor
+        // Vendor libraries: `import vendor::Name` resolves to the bindings
+        // of the C library of that name the writer's package declares, and
+        // for a name it does not declare through the vendor
         // registry to the bindings generated for the active target triple,
         // never the project tree or stdlib.  Handled before any filesystem
         // search so a `vendor::` path can never accidentally match a local
@@ -869,6 +878,8 @@ public:
         // isn't registered or has no bindings cached for this triple, so the
         // standard E0500 "cannot find module" diagnostic still fires.
         if (ModuleLoader::is_vendor_path(import_path)) {
+            const native: i64 = this.package_roots.native_library(writer, Str::new(import_path));
+            if (native >= 0) { return this.native_bindings(native); }
             const lib: string = import_path + 8;   // strip "vendor::"
             const registered: i64 = this.vendor_registry.find_index(lib);
             if (registered < 0) { return ""; }
@@ -884,36 +895,16 @@ public:
             if (idx < 0) { return ""; }
             const cached: Str = this.vendor_registry.entries[idx].cache_file_for(triple);
             if (cached.length() > 0 && Path::from(cached).exists()) {
-                // Surface the binding in the project build tree: copy the
-                // cache file into `<vendor_build_root>/<Name>/<Name>.cryo` and
-                // compile THAT, so the generated `.cryo` sits alongside its
-                // `deps/*.o` / `ir/*.ll` (origin Vendor) for inspection.  The
-                // global cache stays the regeneration cache; this is just the
-                // resolved copy for this build.  Copy every resolve so a cache
-                // regeneration this build is reflected; falls back to the
-                // cache path if there's no build folder or the copy fails.
-                // A run that generates no code (`cryo check`, the language
-                // server) writes no build output and reads the cache file:
-                // the editor watches the copy, and a copy written by every
-                // analysis would owe the next one.
-                mut chosen: PathBuf = PathBuf::from(cached);
-                if (!this.vendor_build_root.is_empty()
-                        && this.options != null && this.options.mode.codegen_enabled()) {
-                    const name: Str = this.vendor_registry.entries[idx].name.as_str();
-                    const dest: PathBuf = this.vendor_build_root.join(name)
-                        .join(f"{name}.cryo".as_str());
-                    match (dest.as_path().parent()) {
-                        Option::Some(directory) => { ProjectConfig::mkdir_p(directory); }
-                        Option::None            => { }
-                    }
-                    match (File::copy(Path::from(cached), dest.as_path())) {
-                        Result::Ok(_)  => { chosen = dest; }
-                        Result::Err(_) => { }
-                    }
-                }
+                const name: Str = this.vendor_registry.entries[idx].name.as_str();
                 // The module graph keeps the path a module was found at, as a
                 // `string`, for the whole build.
-                return chosen.into_raw();
+                const chosen: string = this.bindings_of_this_build(Path::from(cached), name, name).into_raw();
+                this.vendor_modules.insert(ModuleGraph::module_key(chosen), f"vendor::{name}");
+                // The library's native link metadata is merged after
+                // discovery (`merge_vendor_links`), once per library.
+                const key: Str = this.vendor_registry.entries[idx].key.as_str();
+                if (!this.imported_vendor_library(key)) { this.used_vendor_keys.push(String::from_str(key)); }
+                return chosen;
             }
             // Registered, but nothing generated for THIS triple (a cross-compile
             // against a host-only registration is the common case).  Point the
@@ -973,22 +964,45 @@ public:
             && Str::new(import_path).starts_with("vendor::");
     }
 
-    /// Record that an import-walk resolved a `vendor::Name` import to the
-    /// binding file `resolved`: the module discovered from that file is
-    /// named `vendor::<Name>`, and the library's native link metadata is
-    /// merged later (`merge_vendor_links`, deduped by registry key).  No-op
-    /// for non-vendor paths or unregistered libraries.  Called from the
-    /// discovery loop (which holds `mut &this`).
-    note_vendor_import(mut &this, import_path: string, resolved: string) -> void {
-        if (!ModuleLoader::is_vendor_path(import_path)) { return; }
-        const lib: string = import_path + 8;
-        const idx: i64 = this.vendor_registry.find_index(lib);
-        if (idx < 0) { return; }
-        this.vendor_modules.insert(ModuleGraph::module_key(resolved),
-            f"vendor::{this.vendor_registry.entries[idx].name}");
-        const key: Str = this.vendor_registry.entries[idx].key.as_str();
-        if (this.imported_vendor_library(key)) { return; }
-        this.used_vendor_keys.push(String::from_str(key));
+    /// The file this build reads the generated bindings `cached`, of the
+    /// library `name`, from.  A run that generates code compiles a copy,
+    /// `<vendor_build_root>/<directory>/<name>.cryo`, so the bindings sit
+    /// beside their `deps/*.o` and `ir/*.ll`; it is copied again for every
+    /// resolve, so bindings generated anew in this build are the ones
+    /// compiled, and the cached file is read when there is no build folder or
+    /// the copy fails.  A run that generates no code (`cryo check`, the
+    /// language server) writes no build output and reads the cached file: the
+    /// editor watches the copy, and a copy written by every analysis would
+    /// owe the next one.
+    private bindings_of_this_build(&this, cached: Path, directory: Str, name: Str) -> PathBuf {
+        if (this.vendor_build_root.is_empty() || this.options == null || !this.options.mode.codegen_enabled()) {
+            return PathBuf::from(cached.as_str());
+        }
+        const folder: PathBuf = this.vendor_build_root.join(directory);
+        const copy: PathBuf = folder.join(f"{name}.cryo".as_str());
+        ProjectConfig::mkdir_p(folder.as_path());
+        return match (File::copy(cached, copy.as_path())) {
+            Result::Ok(_)  => { copy }
+            Result::Err(_) => { PathBuf::from(cached.as_str()) }
+        };
+    }
+
+    /// The file of the bindings of `package_roots.natives[index]`, generated
+    /// by its first import in a build and read by the later ones; "" when
+    /// they cannot be generated, which has been reported.
+    private native_bindings(mut &this, index: i64) -> string {
+        if (!this.package_roots.natives[index].file.is_empty()) {
+            return this.package_roots.natives[index].file.clone().into_raw();
+        }
+        const generated: Option<PathBuf> = NativeBindings::refresh(&this.native_copies[index]);
+        if (generated.is_none()) { return ""; }
+        const file: string = this.bindings_of_this_build(generated.unwrap().as_path(),
+            this.package_roots.natives[index].directory.as_str(), this.package_roots.natives[index].library.as_str()).into_raw();
+        const key: String = ModuleGraph::module_key(file);
+        this.vendor_modules.insert(key.clone(), this.package_roots.natives[index].path_text.clone());
+        this.package_roots.natives[index].file_key = key;
+        this.package_roots.natives[index].file = String::from_string(file);
+        return file;
     }
 
     /// Whether an import of this build already reached the vendor library
@@ -1297,7 +1311,8 @@ public:
                 // where `AST` is uppercase but `compiler` is lowercase).
                 // A module another package's file loaded is this file's only
                 // when its package may name that file, as for the search.
-                const already_idx: i64 = graph.find_module_index(graph.module_of_written_path(import_sym));
+                const already_idx: i64 = graph.find_module_index(graph.module_of_written_path(
+                    import_sym, Str::new(file_path), &this.package_roots, intern));
                 const writer_package: ModulePackage = this.package_roots.package_of(Path::from(file_path));
                 if (already_idx >= 0
                         && this.names_reachable_file(&writer_package, Str::new(graph.modules[already_idx].file_path), PathLine::Names)) {
@@ -1321,10 +1336,6 @@ public:
 
             import_files[i] = resolved;
 
-            // Vendor import: name the binding's module and record the library
-            // so its native link metadata is merged into the link command
-            // after discovery.
-            this.note_vendor_import(import_path, resolved);
 
             // Recursively discover the dependency (must happen before
             // add_dependency so the target module's namespace is known)
@@ -1409,7 +1420,8 @@ public:
             // Not a file on disk: it may already be in the graph under the
             // written path (fully-qualified spellings, the common case in the
             // compiler and stdlib).
-            const item_idx: i64 = graph.find_module_index(graph.module_of_written_path(item_sym));
+            const item_idx: i64 = graph.find_module_index(graph.module_of_written_path(
+                item_sym, Str::new(file_path), &this.package_roots, intern));
             if (item_idx >= 0) {
                 item_files[ii] = graph.modules[item_idx].file_path;
                 info.add_imported_namespace(RecordedEdge::to(graph.modules[item_idx].path()));
@@ -1491,7 +1503,8 @@ public:
             }
             // Not a file on disk: it may already be in the graph under the
             // written path (a fully-qualified spelling).
-            const exp_gidx: i64 = graph.find_module_index(graph.module_of_written_path(exp_sym));
+            const exp_gidx: i64 = graph.find_module_index(graph.module_of_written_path(
+                exp_sym, Str::new(file_path), &this.package_roots, intern));
             if (exp_gidx >= 0) {
                 if (!braced) { info.add_reexport(RecordedEdge::to(graph.modules[exp_gidx].path())); }
                 info.add_imported_namespace(RecordedEdge::to(graph.modules[exp_gidx].path()));
@@ -1543,7 +1556,8 @@ public:
                     Option::None => { }
                 }
             }
-            const eitem_idx: i64 = graph.find_module_index(graph.module_of_written_path(eitem_sym));
+            const eitem_idx: i64 = graph.find_module_index(graph.module_of_written_path(
+                eitem_sym, Str::new(file_path), &this.package_roots, intern));
             if (eitem_idx >= 0) {
                 info.add_reexport(RecordedEdge::to(graph.modules[eitem_idx].path()));
                 info.add_imported_namespace(RecordedEdge::to(graph.modules[eitem_idx].path()));

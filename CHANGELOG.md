@@ -16,6 +16,12 @@ The section of a version is the body of its GitHub release.
   lock a package the cache already holds; it does not download one yet. The
   lock of such a project is schema 4, and the first fetch takes what
   `cryopkg.lock` recorded; any other project's lock stays schema 3.
+- A package declares the C libraries it uses in `[native.<name>]` sections:
+  the headers to bind, the system's library, and the C source to build when
+  the system has none. Its own files import one as `vendor::<name>`, and a
+  program that depends on the package needs no `cryo vendor` and no `[link]`
+  section for it. `use = "system"` or `"bundled"` in the program's cryoconfig
+  chooses the copy, and the lock records which one was used.
 - A version requirement takes `>`, `>=`, `<`, `<=`, wildcards (`1.2.*`, `1.x`,
   `*`), ranges (`1.2 - 2.3`), parts that must all hold (`>=1.2, <1.5`) and
   alternatives (`^1 || ^2`), as the package registry does.
@@ -42,6 +48,8 @@ The section of a version is the body of its GitHub release.
 
 ### Fixed
 
+- `import vendor::Name as alias;` imports the library; it was refused, naming
+  no module (E0502).
 - Two pre-releases of one version order number by number: `1.0.0-rc.10` is
   above `1.0.0-rc.9`, and was below it. The requirement `=1.0.0-rc.1` accepts
   that pre-release alone; it accepted later ones, and the release, too.
