@@ -28,6 +28,11 @@ The section of a version is the body of its GitHub release.
 
 ### Fixed
 
+- A global initialized with a function's name, alone or inside an array or
+  struct literal (`mut handlers: [(i32) -> void; 4] = [unhandled; 4];`), holds
+  the address as static data. It was filled in by code run at startup, so a
+  freestanding program refused it (`E0648`) and a thread-local one too (`E0646`).
+
 - On Windows a program that defines its own `__cryo_alloc` or
   `__cryo_dealloc` links even when it, or the standard library, calls
   `__cryo_out_of_memory`; the runtime's definitions collided with the
