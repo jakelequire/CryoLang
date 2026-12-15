@@ -9,7 +9,8 @@ import compiler::deps::cache::{ Cache };
 import std::io::stdio;
 import compiler::{ compilation_context, instance, project_config };
 import compiler::codegen::{ llvm_types };
-import compiler::deps::dep_resolver;
+import compiler::command_line::arguments::{ ArgumentParser, ParsedArgs };
+import compiler::command_line::help::{ CommandKind, Program };
 import compiler::resolver::demangler;
 import compiler::interpret::interpreter::{ Interpreter };
 import compiler::interpret::outcome::{ Stop };
@@ -36,7 +37,6 @@ import std::sync::atomic::{ Atomic, MemoryOrder };
 import std::encoding::json;
 import std::encoding::value;
 import std::test::runner::{ NO_TEST_MATCHES_EXIT_CODE };
-import cli;
 import std::ffi::libc;
 import compiler::codegen::llvm_types;
 import compiler::codegen::passes::{ CodegenPasses };
@@ -44,7 +44,7 @@ import compiler::compilation_context;
 import compiler::instance;
 import compiler::project_config;
 import compiler::utils::keyword::{ Keyword };
-import compiler::utils::build_stamp::{ BuildStamp, StampSlot, VersionReport };
+import compiler::utils::build_stamp::{ BuildStamp, CompilerFacts, StampSlot, VersionReport };
 import compiler::build_manifest;
 import compiler::diag::{ ErrorCode };
 import compiler::toolchain::{ ExecutablePath };
@@ -586,539 +586,7 @@ function neg_tmp_path() -> path::PathBuf {
     return env::temporary_directory().join(name.as_str());
 }
 
-type enum CommandKind {
-    Help;
-    Version;
-    Init;
-    Build;
-    Run;
-    Test;
-    Check;
-    Fmt;
-    Interpret;
-    Demangle;
-    ApiIndex;
-    Fetch;
-    Update;
-    Vendor;
-    Stamp;
-    Unknown;
-}
-
-implement enum CommandKind {
-    name(&this) -> string {
-        return match (this) {
-            CommandKind::Help    => { "help"    }
-            CommandKind::Version => { "version" }
-            CommandKind::Init    => { "init"    }
-            CommandKind::Build   => { "build"   }
-            CommandKind::Run     => { "run"     }
-            CommandKind::Test    => { "test"    }
-            CommandKind::Check   => { "check"   }
-            CommandKind::Fmt     => { "fmt"     }
-            CommandKind::Interpret => { "interpret" }
-            CommandKind::Demangle => { "demangle" }
-            CommandKind::ApiIndex => { "api-index" }
-            CommandKind::Fetch    => { "fetch"    }
-            CommandKind::Update   => { "update"   }
-            CommandKind::Vendor   => { "vendor"   }
-            CommandKind::Stamp    => { "stamp"    }
-            _ => { "" }
-        };
-    }
-
-    description(&this) -> string {
-        return match (this) {
-            CommandKind::Help     => { "Display help information"                      }
-            CommandKind::Version  => { "Display version information (--verbose: build details; --triple: target triple)" }
-            CommandKind::Init     => { "Scaffold a new Cryo project (an executable or a library)" }
-            CommandKind::Build    => { "Build a file or cryoconfig project"                    }
-            CommandKind::Run      => { "Build the project and run the resulting binary" }
-            CommandKind::Test     => { "Build and run the project's tests"             }
-            CommandKind::Check    => { "Check a file for errors (no codegen)"         }
-            CommandKind::Fmt      => { "Lay out Cryo source files: indentation, trailing space, blank lines" }
-            CommandKind::Interpret => { "Run a file by interpreting it (no codegen)"  }
-            CommandKind::Demangle => { "Decode a mangled symbol to its source form"   }
-            CommandKind::ApiIndex => { "Write or check the standard library's one-line-per-declaration index" }
-            CommandKind::Fetch    => { "Fetch dependencies and write cryoconfig.lock" }
-            CommandKind::Update   => { "Re-resolve every dependency, ignoring the lockfile" }
-            CommandKind::Vendor   => { "Register a C library for `import vendor::Name`" }
-            CommandKind::Stamp    => { "Record the checkout a built compiler came from in that binary" }
-            _ => { "" }
-        };
-    }
-
-    usage(&this) -> string {
-        return match (this) {
-            CommandKind::Help     => { "cryo help [command|flag]"         }
-            CommandKind::Version  => { "cryo version [--verbose|--triple]" }
-            CommandKind::Init     => { "cryo init [dir] [--library] [--name <name>]" }
-            CommandKind::Build    => { "cryo build [file|dir] [flags]"  }
-            CommandKind::Run      => { "cryo run [flags]"                 }
-            CommandKind::Test     => { "cryo test [pattern...] [flags]"    }
-            CommandKind::Check    => { "cryo check <file> [flags]"       }
-            CommandKind::Fmt      => { "cryo fmt [file|dir ...] [--check]" }
-            CommandKind::Interpret => { "cryo interpret <file> [flags]"  }
-            CommandKind::Demangle => { "cryo demangle <mangled-symbol>"  }
-            CommandKind::ApiIndex => { "cryo api-index write|check <stdlib root> <index file>" }
-            CommandKind::Fetch    => { "cryo fetch"                        }
-            CommandKind::Update   => { "cryo update"                       }
-            CommandKind::Vendor   => { "cryo vendor <path>|list|remove <name>|clean|rebuild [name]" }
-            CommandKind::Stamp    => { "cryo stamp <binary> [--profile=NAME] [--exclude=PATH,...]" }
-            _ => { "" }
-        };
-    }
-
-    /// Long-form help for `cryo help <command>`: an expanded description,
-    /// the usage forms, and the flags the command honours.  Mirrors the
-    /// `printf`-driven layout of `Runner::print_help`.
-    print_details(&this) -> void {
-        fmt::printf("%s - %s\n\n", this.name(), this.description());
-        fmt::printf("Usage: %s\n\n", this.usage());
-        match (this) {
-            CommandKind::Help => {
-                fmt::printf("With no argument, prints a command overview.  With a topic, command,\n");
-                fmt::printf("or flag name, prints this detailed view.\n\n");
-                fmt::printf("Topics: stdlib (lookup order), config (cryoconfig), flags (build flags).\n\n");
-                fmt::printf("Examples:\n");
-                fmt::printf("  cryo help              Overview of commands\n");
-                fmt::printf("  cryo help config       The cryoconfig file format\n");
-                fmt::printf("  cryo help build        Detailed help for the `build` command\n");
-                fmt::printf("  cryo help --emit-llvm  Detailed help for the `--emit-llvm` flag\n");
-            }
-            CommandKind::Version => {
-                fmt::printf("Prints the compiler's name and version string, then exits.\n");
-                fmt::printf("Equivalent to the global `--version` / `-v` flag.\n\n");
-                fmt::printf("The version is the release number, its pre-release label numbered by\n");
-                fmt::printf("the commits in its history, and after a `+` the first eight hex digits\n");
-                fmt::printf("of the commit the compiler was built from, with `-dirty` when tracked\n");
-                fmt::printf("files differed from that commit:\n");
-                fmt::printf("  cryo version 1.0.0-alpha.4073+3f9c2a1b\n");
-                fmt::printf("A compiler that was never stamped (see `cryo help stamp`) prints\n");
-                fmt::printf("`+unknown` there.\n\n");
-                fmt::printf("Flags:\n");
-                fmt::printf("  --verbose   Also print the binary's path and size, the full commit,\n");
-                fmt::printf("              its date, the branch, `git describe`, whether the tree\n");
-                fmt::printf("              was dirty, the LLVM version, the default target triple,\n");
-                fmt::printf("              the stdlib root and the build profile\n");
-                fmt::printf("  --triple    Print only the triple a build with no --target= uses\n");
-            }
-            CommandKind::Init => {
-                fmt::println("Scaffolds a new Cryo project in [dir] (default: the current directory),");
-                fmt::println("creating the directory and any missing parent.  It asks nothing.");
-                fmt::println("It writes a `cryoconfig`, a `.gitignore` for the build directory, and");
-                fmt::println("either `src/main.cryo` (an executable) or, with --library,");
-                fmt::println("`src/lib.cryo` with a test in `tests/` and a README.md.\n");
-                fmt::println("The project name is the directory's name, made into a valid one:");
-                fmt::println("leading characters up to the first letter dropped, and any character");
-                fmt::println("other than a letter, a digit, `-` or `_` written as `-`.");
-                fmt::println("A library's `lib.cryo` begins with its namespace, derived from the");
-                fmt::println("project name (`my-lib` -> `my_lib`): that is the namespace a program");
-                fmt::println("depending on the library imports.\n");
-                fmt::println("Init never overwrites a file: in a directory that already has a");
-                fmt::println("cryoconfig or one of the source files it writes, it stops before");
-                fmt::println("writing anything.  A README.md or .gitignore already there is kept.\n");
-                fmt::println("Flags:");
-                fmt::println("  --library        Scaffold a library instead of an executable");
-                fmt::println("  --name <name>    The project name: a letter, then letters, digits,");
-                fmt::println("                   `-` and `_`");
-            }
-            CommandKind::Build => {
-                fmt::printf("  cryo build <file.cryo>   Compile a single source file directly.\n");
-                fmt::printf("  cryo build [dir]         Build the project whose cryoconfig lives\n");
-                fmt::printf("                           in [dir] (default: the current directory).\n\n");
-                fmt::printf("Flags:\n");
-                fmt::printf("  --debug            Compiler logging on in every area (--log=debug)\n");
-                fmt::printf("  --log=SPEC         Compiler logging by area and level (cryo help log)\n");
-                fmt::printf("  --log-file=PATH    Append the compiler's log lines to PATH\n");
-                fmt::printf("  --time-trace[=PATH] Write where the build spent its time (cryo help time-trace)\n");
-                fmt::printf("  --ast              Dump the AST after parsing\n");
-                fmt::printf("  --emit-llvm        Emit LLVM IR (.ll) alongside the object output\n");
-                fmt::printf("  --build-dir=PATH   Override cryoconfig's output_dir\n");
-                fmt::printf("  --stdlib=PATH      Standard library root for this run\n");
-                fmt::printf("  --target=TRIPLE    Cross-compile for the given LLVM target triple\n");
-                fmt::printf("  --no-link          Compile every module to its object and stop before the link\n");
-                fmt::printf("  --no-std           Build without the standard library / prelude\n");
-                fmt::printf("  --no-runtime       Freestanding build: no crt0 / libc; the runtime's own entry\n");
-                fmt::printf("  --panic=STRATEGY   unwind (the default: run drops) | abort (report and exit)\n");
-                fmt::printf("  -o, --output PATH  Redirect output (single-file builds only)\n");
-            }
-            CommandKind::Run => {
-                fmt::printf("Builds the project in the current directory (or [dir]) and then\n");
-                fmt::printf("executes the resulting binary, forwarding its exit code.  Only\n");
-                fmt::printf("works for executable targets - library and stdlib targets produce\n");
-                fmt::printf("no binary to run.\n\n");
-                fmt::printf("Flags:\n");
-                fmt::printf("  --debug            Compiler logging on in every area (--log=debug)\n");
-                fmt::printf("  --log=SPEC         Compiler logging by area and level (cryo help log)\n");
-                fmt::printf("  --log-file=PATH    Append the compiler's log lines to PATH\n");
-                fmt::printf("  --time-trace[=PATH] Write where the build spent its time (cryo help time-trace)\n");
-                fmt::printf("  --ast              Dump the AST after parsing\n");
-                fmt::printf("  --emit-llvm        Emit LLVM IR (.ll) alongside the object output\n");
-                fmt::printf("  --build-dir=PATH   Override cryoconfig's output_dir\n");
-                fmt::printf("  --stdlib=PATH      Standard library root for this run\n");
-                fmt::printf("  --target=TRIPLE    Cross-compile for the given LLVM target triple\n");
-            }
-            CommandKind::Test => {
-                fmt::printf("Builds the project's tests and runs them.  Behaves like `run`\n");
-                fmt::printf("but suppresses the user's `main` and drives every `![test]`\n");
-                fmt::printf("function from a synthesized test main.\n\n");
-                fmt::printf("Each [pattern] positional filters which tests run: a unit test,\n");
-                fmt::printf("a compile-fail file or a project runs when its name contains\n");
-                fmt::printf("any of them.  With none, everything runs.\n\n");
-                fmt::printf("Flags:\n");
-                fmt::printf("  --debug            Compiler logging on in every area (--log=debug)\n");
-                fmt::printf("  --log=SPEC         Compiler logging by area and level (cryo help log)\n");
-                fmt::printf("  --log-file=PATH    Append the compiler's log lines to PATH\n");
-                fmt::printf("  --time-trace[=PATH] Write where the build spent its time (cryo help time-trace)\n");
-                fmt::printf("  --build-dir=PATH   Override cryoconfig's output_dir\n");
-                fmt::printf("  --stdlib=PATH      Standard library root for this run\n");
-                fmt::printf("  --target=TRIPLE    Cross-compile for the given LLVM target triple\n");
-                fmt::printf("  --suite=NAME       Run one suite alone: unit, compile-fail or\n");
-                fmt::printf("                     projects (default: all three, in that order)\n");
-                fmt::printf("  --ignored          Run only tests marked ignored\n");
-                fmt::printf("  --list             List matching unit tests, compile-fail files and projects without running them\n");
-                fmt::printf("  --exact            A unit test's name must be one [pattern], whole\n");
-                fmt::printf("  -q, --quiet        Reduce test-runner output\n");
-                fmt::printf("  --jobs=N           Worker threads (0/auto = CPU count; 1 = sequential)\n");
-                fmt::printf("  --timeout=N        Per-test wall-clock limit in seconds (0 disables)\n");
-                fmt::printf("  --nocapture        Stream each test's output live instead of\n");
-                fmt::printf("                     capturing it and replaying under failures\n");
-                fmt::printf("  --show-output      Print captured output for passing tests too\n");
-                fmt::printf("  Any other option is passed to the test binary as written.\n");
-            }
-            CommandKind::Check => {
-                fmt::printf("Runs the frontend and semantic analysis on <file> and reports\n");
-                fmt::printf("errors and warnings, but emits no code.  Faster than a full\n");
-                fmt::printf("build when you only want to validate a source file.\n\n");
-                fmt::printf("Flags:\n");
-                fmt::printf("  --debug          Compiler logging on in every area (--log=debug)\n");
-                fmt::printf("  --log=SPEC       Compiler logging by area and level (cryo help log)\n");
-                fmt::printf("  --log-file=PATH  Append the compiler's log lines to PATH\n");
-                fmt::printf("  --time-trace[=PATH] Write where the check spent its time (cryo help time-trace)\n");
-                fmt::printf("  --ast            Dump the AST after parsing\n");
-                fmt::printf("  --stdlib=PATH    Standard library root for this run\n");
-                fmt::printf("  --target=TRIPLE  Cross-compile for the given LLVM target triple\n");
-            }
-            CommandKind::Fmt => {
-                fmt::printf("Lays out each file named, and every .cryo file below each directory\n");
-                fmt::printf("named (directories starting with `.` skipped); with no argument, the\n");
-                fmt::printf("current directory.  Only where each line starts is decided: a line\n");
-                fmt::printf("that begins a statement or entry of a { } block is indented four\n");
-                fmt::printf("spaces past the line that opened the block, and any other line keeps\n");
-                fmt::printf("its offset from the line it continues.  Spacing inside a line is left\n");
-                fmt::printf("as written, so hand-aligned columns stay aligned.  Trailing\n");
-                fmt::printf("whitespace, blank lines at either end, and blank lines past two in a\n");
-                fmt::printf("row are removed.  String literals are never changed, and a file that\n");
-                fmt::printf("does not lex or whose brackets do not balance is left alone.\n\n");
-                fmt::printf("Flags:\n");
-                fmt::printf("  --check   Change nothing; list the files that would change and exit 1\n");
-                fmt::printf("            if there are any\n");
-            }
-            CommandKind::Interpret => {
-                fmt::printf("Analyses <file> as `check` does, then runs its `main` by walking\n");
-                fmt::printf("the typed program instead of generating code.  The program's\n");
-                fmt::printf("output is written as a build of it would write it, and the exit\n");
-                fmt::printf("code is what `main` returns.  The interpreter keeps its own\n");
-                fmt::printf("account of every value's place, and reports a read of an\n");
-                fmt::printf("uninitialised or moved value, an access out of bounds or to\n");
-                fmt::printf("freed memory, a division by zero, an over-wide shift, or a leak\n");
-                fmt::printf("at exit, as a violation (exit 70).  A construct it does not run\n");
-                fmt::printf("yet is reported as not covered (exit 71), a program panic exits\n");
-                fmt::printf("101, and a run past the step limit exits 72.\n\n");
-                fmt::printf("Flags:\n");
-                fmt::printf("  --stdlib=PATH      Standard library root for this run\n");
-                fmt::printf("  --target=TRIPLE    Interpret as for the given LLVM target triple\n");
-                fmt::printf("  --step-limit=N     Stop after N steps (default 200000000)\n");
-            }
-            CommandKind::Demangle => {
-                fmt::printf("Decodes a mangled symbol back to its source-level form.\n");
-                fmt::printf("With a <mangled-symbol> argument, decodes that symbol; with no\n");
-                fmt::printf("argument, reads newline-separated symbols from stdin.\n\n");
-                fmt::printf("Note: wrap mangled names in SINGLE quotes so the shell does not\n");
-                fmt::printf("expand `$`-segments (`$F`, `$L`, ...) into empty strings.\n");
-            }
-            CommandKind::ApiIndex => {
-                fmt::printf("Lists every declaration of the standard library under <stdlib root>,\n");
-                fmt::printf("one line each, as its source writes it, grouped by namespace.\n");
-                fmt::printf("`write` writes the list to <index file>; `check` fails when\n");
-                fmt::printf("<index file> is not what `write` would write.\n");
-            }
-            CommandKind::Fetch => {
-                fmt::printf("Resolves every dependency declared in cryoconfig against its\n");
-                fmt::printf("remote, extracts the files of each pinned commit, and writes\n");
-                fmt::printf("`cryoconfig.lock`.  Keeps the commit the lock pins while the\n");
-                fmt::printf("entry's ref is unchanged and its version meets the requirement.\n\n");
-                fmt::printf("A build holds one version of each library: entries asking for\n");
-                fmt::printf("two major versions of one are refused, and compatible ones build\n");
-                fmt::printf("the newest version they name that every requirement accepts.\n");
-            }
-            CommandKind::Update => {
-                fmt::printf("Like `fetch`, but ignores the existing lockfile and resolves\n");
-                fmt::printf("every ref again: a `branch` dependency, or one on the default\n");
-                fmt::printf("branch, moves to the branch's newest commit.  A `tag` or `rev`\n");
-                fmt::printf("names the commit it named before.\n");
-            }
-            CommandKind::Vendor => {
-                fmt::printf("Registers a C library so its API is usable via `import vendor::Name`,\n");
-                fmt::printf("with bindings and native link flags resolved automatically.\n\n");
-                fmt::printf("  cryo vendor <path>        Register the C project at <path>.  Reads a\n");
-                fmt::printf("                            `cryo-vendor.json` manifest there (name, headers,\n");
-                fmt::printf("                            include_dirs, defines, link, bindings_file).\n");
-                fmt::printf("  cryo vendor list          List registered vendor libraries.\n");
-                fmt::printf("  cryo vendor remove <name> Unregister a library (by name or key).\n");
-                fmt::printf("  cryo vendor clean         Unregister every library whose source path is\n");
-                fmt::printf("                            gone.  Cached bindings are left on disk.\n");
-                fmt::printf("  cryo vendor rebuild [name] Regenerate bindings from a library's recorded\n");
-                fmt::printf("                            source (all libraries when no name is given).\n\n");
-                fmt::printf("The registry is global (per machine), stored under the cryo cache at\n");
-                fmt::printf("`<cache>/vendor/registry.json`; bindings are cached per target triple.\n\n");
-                fmt::printf("Flags:\n");
-                fmt::printf("  --target=TRIPLE   Cache bindings for the given triple (default: host)\n");
-            }
-            CommandKind::Stamp => {
-                fmt::printf("Writes the git checkout in the current directory into a built\n");
-                fmt::printf("compiler: the commit, its date, the branch, `git describe`, whether\n");
-                fmt::printf("tracked files differ from the commit, and the build profile.  The\n");
-                fmt::printf("binary then reports them in `cryo version`.  The build runs this\n");
-                fmt::printf("after linking the compiler; it is not listed in `cryo help`.\n\n");
-                fmt::printf("It also records the binary's fingerprint, the digest a build keys\n");
-                fmt::printf("its caches by, with the binary's size, so a run reads it instead of\n");
-                fmt::printf("hashing itself; a binary whose size changed since is hashed again.\n\n");
-                fmt::printf("Only a reserved region of <binary> changes, so stamping alters no\n");
-                fmt::printf("code.  Outside a git checkout only the fingerprint is recorded, and\n");
-                fmt::printf("the binary reports `unknown`.  A binary with no region, or more than\n");
-                fmt::printf("one, is refused.\n\n");
-                fmt::printf("Flags:\n");
-                fmt::printf("  --profile=NAME      The profile the binary was built with\n");
-                fmt::printf("  --exclude=PATH,...  Tracked paths, from the top of the checkout,\n");
-                fmt::printf("                      whose changes do not make the tree dirty\n");
-            }
-            _ => {}
-        }
-        fmt::printf("\nSee 'cryo help' for all commands, or 'cryo help <flag>' for flag details.\n");
-    }
-}
-
-/// Enumerates the documented command-line flags so `cryo help <flag>` can
-/// print detailed, per-flag help.  Mirrors the `CommandKind` design.
-type enum FlagKind {
-    Help;
-    Version;
-    Debug;
-    Log;
-    TimeTrace;
-    Ast;
-    EmitLlvm;
-    Stdlib;
-    BuildDir;
-    Target;
-    Output;
-    Ignored;
-    List;
-    Exact;
-    Quiet;
-    Unknown;
-}
-
-implement enum FlagKind {
-    /// Resolves a user-typed topic to a FlagKind.  Accepts the flag with or
-    /// without leading dashes and honours the short aliases (`-h`, `-v`,
-    /// `-q`, `-o`), so `cryo help --debug`, `cryo help debug` and
-    /// `cryo help -h` all land on the right entry.
-    static resolve(topic: string) -> FlagKind {
-        const name: string = cli::ArgumentParser::normalize_flag_name(topic);
-        return match (name) {
-            "help"      | "h" => { FlagKind::Help }
-            "version"   | "v" => { FlagKind::Version }
-            "debug"           => { FlagKind::Debug }
-            "log" | "log-file" => { FlagKind::Log }
-            "time-trace"      => { FlagKind::TimeTrace }
-            "ast"             => { FlagKind::Ast }
-            "emit-llvm"       => { FlagKind::EmitLlvm }
-            "stdlib"          => { FlagKind::Stdlib }
-            "build-dir"       => { FlagKind::BuildDir }
-            "target"          => { FlagKind::Target }
-            "output"    | "o" => { FlagKind::Output }
-            "ignored"         => { FlagKind::Ignored }
-            "list"            => { FlagKind::List }
-            "exact"           => { FlagKind::Exact }
-            "quiet"     | "q" => { FlagKind::Quiet }
-            _                 => { FlagKind::Unknown }
-        };
-    }
-
-    /// Long-form help for `cryo help <flag>`.
-    print_details(&this) -> void {
-        match (this) {
-            FlagKind::Help => {
-                fmt::printf("--help, -h - Display help information\n\n");
-                fmt::printf("  cryo --help            Overview of every command and global flag.\n");
-                fmt::printf("  cryo <command> --help  The same as `cryo help <command>`.\n");
-                fmt::printf("  cryo help <topic>      Detailed help for a command or flag.\n");
-            }
-            FlagKind::Version => {
-                fmt::printf("--version, -v - Display version information\n\n");
-                fmt::printf("Prints the compiler's name and version string, then exits.\n");
-                fmt::printf("Equivalent to the `version` command.\n");
-            }
-            FlagKind::Debug => {
-                fmt::printf("--debug - Compiler logging on in every area\n\n");
-                fmt::printf("The same as --log=debug, and nothing more: every area of the\n");
-                fmt::printf("compiler logs at `debug`.  The AST is --ast's, the IR --emit-llvm's.\n");
-                fmt::printf("See `cryo help log`.\n\n");
-                fmt::printf("Accepted by: build, run, test, check, raw\n");
-            }
-            FlagKind::Log => {
-                fmt::printf("--log=SPEC, --log-file=PATH - Compiler logging\n\n");
-                fmt::printf("The compiler logs nothing unless asked.  SPEC is a comma-separated\n");
-                fmt::printf("list of items: an area (logged at `debug`), area=level, or a level\n");
-                fmt::printf("alone, which sets every area; a later item overrides an earlier\n");
-                fmt::printf("one.  CRYO_LOG=SPEC in the environment does the same, and --log is\n");
-                fmt::printf("applied after it; cryoconfig's `debug = true` sets only the areas\n");
-                fmt::printf("neither of them set.  `--log SPEC` and `--log-file PATH` work too.\n\n");
-                fmt::printf("  areas:  driver loader lex parse resolve types sema mono drop\n");
-                fmt::printf("          codegen link bindgen deps diag lsp time\n");
-                fmt::printf("  levels: off error warn info debug trace\n\n");
-                fmt::printf("  --log=sema,codegen      two areas at debug\n");
-                fmt::printf("  --log=info,mono=trace   every area at info, mono at trace\n\n");
-                fmt::printf("Lines go to stderr, or are appended to the file --log-file=PATH\n");
-                fmt::printf("(or CRYO_LOG_FILE) names: [level area] file:line function: message.\n\n");
-                fmt::printf("Accepted by: every command\n");
-            }
-            FlagKind::TimeTrace => {
-                fmt::printf("--time-trace[=PATH] - Where a compiler run spends its time\n\n");
-                fmt::printf("Writes a trace event file (JSON) when the run ends: the command, each\n");
-                fmt::printf("stage of the build, each pass over each module, each object's\n");
-                fmt::printf("optimization and emission on the thread that did it, and the link.\n");
-                fmt::printf("Open it in Perfetto (ui.perfetto.dev) or chrome://tracing.\n\n");
-                fmt::printf("  --time-trace             cryo-time-trace-<pid>.json, current directory\n");
-                fmt::printf("  --time-trace=DIR         cryo-time-trace-<pid>.json in DIR\n");
-                fmt::printf("  --time-trace=FILE        FILE\n\n");
-                fmt::printf("CRYO_TIME_TRACE=PATH in the environment does the same, and reaches\n");
-                fmt::printf("every compiler a build or `cryo test` starts; the flag wins over it.\n\n");
-                fmt::printf("Accepted by: every command\n");
-            }
-            FlagKind::Ast => {
-                fmt::printf("--ast - Dump the AST after parsing\n\n");
-                fmt::printf("Prints the parsed abstract syntax tree before semantic analysis.\n");
-                fmt::printf("Useful for debugging parser behaviour.\n\n");
-                fmt::printf("Accepted by: build, run, check, raw\n");
-            }
-            FlagKind::EmitLlvm => {
-                fmt::printf("--emit-llvm - Emit LLVM IR (.ll) alongside the object output\n\n");
-                fmt::printf("Writes a human-readable LLVM IR file next to the normal object\n");
-                fmt::printf("or executable output, for inspecting codegen.\n\n");
-                fmt::printf("Accepted by: build, run\n");
-            }
-            FlagKind::Stdlib => {
-                fmt::printf("--stdlib=PATH - Standard library root for this run\n\n");
-                fmt::printf("Uses PATH as the standard library root, overriding every other\n");
-                fmt::printf("source.  This is the highest-priority entry in the stdlib lookup\n");
-                fmt::printf("order, ahead of $CRYO_STDLIB, $CRYO_HOME/stdlib, the\n");
-                fmt::printf("binary-relative path and any cryoconfig setting.\n\n");
-                fmt::printf("Accepted by: build, run, test, check, interpret\n");
-            }
-            FlagKind::BuildDir => {
-                fmt::printf("--build-dir=PATH - Override cryoconfig's output_dir\n\n");
-                fmt::printf("Writes build artifacts to PATH instead of the output_dir declared\n");
-                fmt::printf("in cryoconfig.\n\n");
-                fmt::printf("Accepted by: build, run, test\n");
-            }
-            FlagKind::Target => {
-                fmt::printf("--target=TRIPLE - Cross-compile for an LLVM target triple\n\n");
-                fmt::printf("Cross-compiles for the given LLVM target triple (for example\n");
-                fmt::printf("x86_64-pc-windows-gnu), overriding cryoconfig's `target` setting.\n");
-                fmt::printf("Produces object files only - link them manually.\n\n");
-                fmt::printf("Accepted by: build, run, test, check, interpret\n");
-            }
-            FlagKind::Output => {
-                fmt::printf("-o, --output PATH - Redirect single-file build output\n\n");
-                fmt::printf("Writes the output of a single-file build to PATH.  The file\n");
-                fmt::printf("extension selects the emission kind:\n");
-                fmt::printf("  .o          object file\n");
-                fmt::printf("  .asm, .s    assembly\n");
-                fmt::printf("  .ll         LLVM IR text\n");
-                fmt::printf("  other/none  linked executable\n\n");
-                fmt::printf("Paths starting with '-' must use the `-o=PATH` form.\n");
-                fmt::printf("Single-file builds only - not used for project builds.\n");
-            }
-            FlagKind::Ignored => {
-                fmt::printf("--ignored - Run only ignored tests\n\n");
-                fmt::printf("Test-runner flag: runs only the tests marked ignored.\n\n");
-                fmt::printf("Accepted by: test\n");
-            }
-            FlagKind::List => {
-                fmt::printf("--list - List tests without running them\n\n");
-                fmt::printf("Test-runner flag: prints the matching tests instead of running\n");
-                fmt::printf("them.\n\n");
-                fmt::printf("Accepted by: test\n");
-            }
-            FlagKind::Exact => {
-                fmt::printf("--exact - Match the test pattern exactly\n\n");
-                fmt::printf("Test-runner flag: a unit test runs when its name is one of the\n");
-                fmt::printf("[pattern] positionals, whole, instead of when it contains one.\n\n");
-                fmt::printf("Accepted by: test\n");
-            }
-            FlagKind::Quiet => {
-                fmt::printf("-q, --quiet - Reduce test-runner output\n\n");
-                fmt::printf("Test-runner flag: prints a more compact test report.\n\n");
-                fmt::printf("Accepted by: test\n");
-            }
-            _ => {}
-        }
-    }
-}
-
 type struct Executor {
-    /// Registers all built-in commands with the Runner.
-    static register_commands(runner: mut cli::Runner*) -> void {
-        const help: CommandKind = CommandKind::Help;
-        runner.add_command(cli::Command::new(help.name(), help.description(), help.usage()));
-
-        const version: CommandKind = CommandKind::Version;
-        runner.add_command(cli::Command::new(version.name(), version.description(), version.usage()));
-
-        const init: CommandKind = CommandKind::Init;
-        runner.add_command(cli::Command::new(init.name(), init.description(), init.usage()));
-
-        const build: CommandKind = CommandKind::Build;
-        runner.add_command(cli::Command::new(build.name(), build.description(), build.usage()));
-
-        const run: CommandKind = CommandKind::Run;
-        runner.add_command(cli::Command::new(run.name(), run.description(), run.usage()));
-
-        const test_cmd: CommandKind = CommandKind::Test;
-        runner.add_command(cli::Command::new(test_cmd.name(), test_cmd.description(), test_cmd.usage()));
-
-        const check: CommandKind = CommandKind::Check;
-        runner.add_command(cli::Command::new(check.name(), check.description(), check.usage()));
-
-        const format_command: CommandKind = CommandKind::Fmt;
-        runner.add_command(cli::Command::new(format_command.name(), format_command.description(), format_command.usage()));
-
-        const interpret: CommandKind = CommandKind::Interpret;
-        runner.add_command(cli::Command::new(interpret.name(), interpret.description(), interpret.usage()));
-
-        const demangle: CommandKind = CommandKind::Demangle;
-        runner.add_command(cli::Command::new(demangle.name(), demangle.description(), demangle.usage()));
-
-        const api_index_command: CommandKind = CommandKind::ApiIndex;
-        runner.add_command(cli::Command::new(api_index_command.name(), api_index_command.description(), api_index_command.usage()));
-
-        const fetch: CommandKind = CommandKind::Fetch;
-        runner.add_command(cli::Command::new(fetch.name(), fetch.description(), fetch.usage()));
-
-        const update: CommandKind = CommandKind::Update;
-        runner.add_command(cli::Command::new(update.name(), update.description(), update.usage()));
-
-        const vendor: CommandKind = CommandKind::Vendor;
-        runner.add_command(cli::Command::new(vendor.name(), vendor.description(), vendor.usage()));
-
-        const stamp: CommandKind = CommandKind::Stamp;
-        runner.add_command(cli::Command::unlisted(stamp.name(), stamp.description(), stamp.usage()));
-    }
-
     /// Apply the build-profile and incremental flags shared by
     /// `build` / `run` / `test` onto `config`:
     ///   --release           select the `release` profile (O2, no debug info)
@@ -1145,7 +613,7 @@ type struct Executor {
     /// passed. Leaving all unset keeps the cryoconfig `[profile] default`.
     /// False, with the reason on stderr, when `-Werror=` names something
     /// that is not a warning.
-    static apply_profile_flags(config: mut instance::CompilerConfig*, args: &cli::ParsedArgs) -> boolean {
+    static apply_profile_flags(config: mut instance::CompilerConfig*, args: &ParsedArgs) -> boolean {
         if (args.has_flag("release")) {
             config.profile_override = "release";
         } else if (args.has_flag("dev")) {
@@ -1209,39 +677,26 @@ type struct Executor {
     /// knows about itself.  The stamped fields come from its own stamp
     /// region; the rest are read now.  The stdlib is the root a build with
     /// no `--stdlib=` and no project setting would use.
-    static print_version_report(runner: cli::Runner*) -> void {
-        const exe: String = env::current_executable().unwrap_or(String::new());
-        mut size: String = String::new();
-        if (exe.length() > 0) {
-            match (path::Path::from(exe.as_str()).metadata()) {
-                Result::Ok(m) => { size = f"{m.length()} bytes"; }
-                Result::Err(_) => {}
-            }
-        }
+    static print_version_report() -> void {
         // No root found is an answer, not an unread field: from this
         // directory a build with no `--stdlib=` finds none.
         mut stdlib: string = instance::CompilerInstance::resolve_stdlib_root("", "", "", null);
         if (stdlib.length() == 0) {
             stdlib = "none found from this directory (`cryo help stdlib` lists where a build looks)";
         }
-        const report: VersionReport = VersionReport {
-            version: runner.version_line(),
-            binary:  exe,
-            size:    size,
-            stamp:   BuildStamp::running(),
-            llvm:    LTargetMachine::llvm_version(),
-            target:  LTargetMachine::get_default_triple(),
-            stdlib:  stdlib,
-        };
-        const rendered: String = report.render();
-        fmt::printf("%.*s", rendered.length() as i32, rendered.as_str().as_pointer());
+        const report: VersionReport = VersionReport::of_running(Program::Compiler.version_line(), Option::Some(CompilerFacts {
+            llvm:   LTargetMachine::llvm_version(),
+            target: LTargetMachine::get_default_triple(),
+            stdlib: stdlib,
+        }));
+        fmt::print(report.render().as_str());
     }
 
     /// `cryo fmt [file|dir ...] [--check]`: lay out the files named, and the
     /// `.cryo` files below the directories named (the current directory when
     /// none is).  Exits 1 when a file could not be laid out, or under
     /// `--check` when one would change.
-    static cmd_fmt(args: cli::ParsedArgs) -> int {
+    static cmd_fmt(args: ParsedArgs) -> int {
         const check_only: boolean = args.has_flag("check");
         mut files: [String] = [];
         mut roots: [String] = [];
@@ -1306,7 +761,7 @@ type struct Executor {
     /// `cryo stamp <binary>`: write the checkout in the current directory
     /// into the binary's stamp region.  Outside a checkout the region is
     /// cleared rather than left holding an earlier checkout's stamp.
-    static cmd_stamp(args: cli::ParsedArgs) -> int {
+    static cmd_stamp(args: ParsedArgs) -> int {
         if (args.positional_count() != 1) {
             const kind: CommandKind = CommandKind::Stamp;
             fmt::eprintf("usage: %s\n", kind.usage());
@@ -1343,38 +798,9 @@ type struct Executor {
         return 0;
     }
 
-    /// Resolves a command name string to a CommandKind.
-    static resolve(name: string) -> CommandKind {
-        return match (name) {
-            "help"     => { CommandKind::Help }
-            "version"  => { CommandKind::Version }
-            "init"     => { CommandKind::Init }
-            "build"    => { CommandKind::Build }
-            "run"      => { CommandKind::Run }
-            "test"     => { CommandKind::Test }
-            "check"    => { CommandKind::Check }
-            "fmt"      => { CommandKind::Fmt }
-            "interpret" => { CommandKind::Interpret }
-            "demangle" => { CommandKind::Demangle }
-            "api-index" => { CommandKind::ApiIndex }
-            "fetch"    => { CommandKind::Fetch }
-            "update"   => { CommandKind::Update }
-            "vendor"   => { CommandKind::Vendor }
-            "stamp"    => { CommandKind::Stamp }
-            _          => { CommandKind::Unknown }
-        };
-    }
-
-    /// Entry point from Runner: resolves the name and dispatches.
-    static dispatch(cmd_name: string, runner: cli::Runner*, args: cli::ParsedArgs) -> int {
-        const kind: CommandKind = Executor::resolve(cmd_name);
-        return Executor::execute(kind, runner, args);
-    }
-
-    /// Executes a command by its kind.
-    static execute(kind: CommandKind, runner: cli::Runner*, args: cli::ParsedArgs) -> int {
+    /// Run a command of the compiler's with its arguments.
+    static execute(kind: CommandKind, args: ParsedArgs) -> int {
         match (kind) {
-            CommandKind::Help    => { runner.print_help();    return 0; }
             CommandKind::Version => {
                 if (args.has_flag("triple")) {
                     // The triple a build with no `--target=` resolves to.  A
@@ -1388,13 +814,12 @@ type struct Executor {
                     return 0;
                 }
                 if (args.has_flag("verbose")) {
-                    Executor::print_version_report(runner);
+                    Executor::print_version_report();
                     return 0;
                 }
-                runner.print_version();
+                fmt::println(Program::Compiler.version_line().as_str());
                 return 0;
             }
-            CommandKind::Init    => { return Executor::cmd_init(args); }
             CommandKind::Build   => { return Executor::cmd_build(args); }
             CommandKind::Run     => { return Executor::cmd_run(args); }
             CommandKind::Test    => { return Executor::cmd_test(args); }
@@ -1410,267 +835,18 @@ type struct Executor {
                 return api_index::run(str::Str::new(args.positional_at(0)), str::Str::new(args.positional_at(1)),
                                       str::Str::new(args.positional_at(2)));
             }
-            CommandKind::Fetch    => { return Executor::cmd_fetch(args); }
-            CommandKind::Update   => { return Executor::cmd_update(args); }
             CommandKind::Vendor   => { return Executor::cmd_vendor(args); }
             CommandKind::Stamp    => { return Executor::cmd_stamp(args); }
-            CommandKind::Unknown => {
+            // The commands another program runs, and help, are answered
+            // before any command is executed.
+            _ => {
                 fmt::eprintf("Error: Unknown command. Run 'cryo help' for usage.\n");
                 return 1;
             }
         }
     }
 
-    /// `cryo help <topic>`: detailed help for a named topic, a command, or
-    /// a flag.  Resolution order: named topics (stdlib / config / flags)
-    /// first, then commands, then flags (with or without leading dashes).
-    /// Returns 0 when the topic resolved, 1 for an unrecognized topic.
-    static help_topic(topic: string) -> int {
-        if (topic == "stdlib") { Executor::print_topic_stdlib(); return 0; }
-        if (topic == "config") { Executor::print_topic_config(); return 0; }
-        if (topic == "flags")  { Executor::print_topic_flags();  return 0; }
-        const cmd: CommandKind = Executor::resolve(topic);
-        if (cmd != CommandKind::Unknown) {
-            cmd.print_details();
-            return 0;
-        }
-        const flag: FlagKind = FlagKind::resolve(topic);
-        if (flag != FlagKind::Unknown) {
-            flag.print_details();
-            return 0;
-        }
-        fmt::eprintf("Error: no help topic for '%s'.\n", topic);
-        fmt::eprintf("Run 'cryo help' for commands; 'cryo help <topic>' for: stdlib, config, flags.\n");
-        return 1;
-    }
-
-    /// `cryo help stdlib`: how the standard-library root is resolved.
-    /// Mirrors the priority chain in `resolve_stdlib_root` (instance.cryo).
-    static print_topic_stdlib() -> void {
-        fmt::printf("Standard-library lookup\n\n");
-        fmt::printf("The compiler resolves the stdlib root from the first source that\n");
-        fmt::printf("matches, in this order:\n\n");
-        fmt::printf("  1. --stdlib=PATH                     one-off override (this run only)\n");
-        fmt::printf("  2. $CRYO_STDLIB                       explicit stdlib pointer (env)\n");
-        fmt::printf("  3. $CRYO_HOME/stdlib                  install-root pointer (env;\n");
-        fmt::printf("                                        set by install.sh on install)\n");
-        fmt::printf("  4. <bindir>/../stdlib                 binary-relative auto-detection\n");
-        fmt::printf("  5. [project] stdlib_root             project-pinned in cryoconfig\n");
-        fmt::printf("                                        (relative to the project root\n");
-        fmt::printf("                                        when not absolute)\n");
-        fmt::printf("  6. <project_root>/../stdlib           in-tree fallback\n\n");
-        fmt::printf("Most installs need none of these: the binary-relative default (4)\n");
-        fmt::printf("finds the stdlib shipped alongside `cryo`.  Pin a project to a\n");
-        fmt::printf("specific stdlib with `[project] stdlib_root` in its cryoconfig.\n");
-    }
-
-    /// `cryo help config`: the cryoconfig schema, one source of truth.
-    static print_topic_config() -> void {
-        fmt::printf("Project configuration (cryoconfig)\n\n");
-        fmt::printf("A `cryoconfig` file at the project root drives `cryo build/run/test`.\n");
-        fmt::printf("It is an INI-like file with these sections:\n\n");
-        fmt::printf("[project]\n");
-        fmt::printf("  project_name  = \"my-app\"            display name\n");
-        fmt::printf("  target_type   = \"executable\"        executable | library | stdlib\n");
-        fmt::printf("  entry_point   = \"src/main.cryo\"     main file (executables)\n");
-        fmt::printf("  source_dir    = \"src\"               source root (libraries/stdlib)\n");
-        fmt::printf("  output_dir    = \"build\"             where build artifacts go\n");
-        fmt::printf("  source_paths  = [\"../shared/src\"]   extra source roots to scan\n");
-        fmt::printf("  target_triple = \"\"                  cross-compile triple (host if empty)\n");
-        fmt::printf("  stdlib_root   = \"\"                  project-pinned stdlib (see `help stdlib`)\n\n");
-        fmt::printf("[compiler]\n");
-        fmt::printf("  debug     = false                   compiler logging, as --log=debug\n");
-        fmt::printf("  optimize  = \"O2\"                    O0 | O1 | O2 | O3\n");
-        fmt::printf("  emit_llvm = false                   also write LLVM IR (.ll)\n");
-        fmt::printf("  no_std    = false                   build without the standard library\n");
-        fmt::printf("  no_runtime = false                  freestanding: no crt0 / libc; the runtime's own entry\n");
-        fmt::printf("  panic     = \"unwind\"                unwind (run drops) | abort (terminate)\n\n");
-        fmt::printf("[profile]\n");
-        fmt::printf("  default = \"debug\"                   debug (O0 + DWARF + overflow checks) | release (O2)\n");
-        fmt::printf("                                      override per-build with --release/--dev\n\n");
-        fmt::printf("[link]                                 native libraries to link\n");
-        fmt::printf("  system = [\"ssl\", \"crypto\"]          system libs   -> -l<name>\n");
-        fmt::printf("  search = [\"/opt/lib\"]               extra -L dirs for `system` libs\n");
-        fmt::printf("  static = [\"helpers/libfoo.a\"]       local archives linked by path\n\n");
-        fmt::printf("[lib] / [[bin]]                         multi-target outputs\n");
-        fmt::printf("[dependencies]                          path/git deps (see `help fetch`)\n");
-        fmt::printf("[test]                                  format = \"...\", color = \"...\"\n\n");
-        fmt::printf("Build layout: the final executable / library is hoisted to the build\n");
-        fmt::printf("root (`build/<name>`); intermediates live under `build/target/<profile>/`,\n");
-        fmt::printf("grouped per package (`std/`, `local/`, `<depname>/`), and each profile's\n");
-        fmt::printf("`build/target/<profile>/build-manifest.json` records its metadata.\n\n");
-        fmt::printf("Run `cryo init` to scaffold a starter cryoconfig.\n");
-    }
-
-    /// `cryo help flags`: the full set of global build flags.  The concise
-    /// top-level `cryo --help` lists only --help / --version and points here.
-    static print_topic_flags() -> void {
-        fmt::printf("Build flags (accepted by build / run / test / check as noted)\n\n");
-        fmt::printf("  --debug             Compiler logging on in every area (--log=debug)\n");
-        fmt::printf("  --log=SPEC          Compiler logging by area and level; see `cryo help log`\n");
-        fmt::printf("  --log-file=PATH     Append the compiler's log lines to PATH, not stderr\n");
-        fmt::printf("  --time-trace[=PATH] Write where the run spent its time; see `cryo help time-trace`\n");
-        fmt::printf("  --ast               Dump the AST after parsing\n");
-        fmt::printf("  --emit-llvm         Emit LLVM IR (.ll) alongside the object output\n");
-        fmt::printf("  --build-dir=PATH    Override cryoconfig's output_dir\n");
-        fmt::printf("  --stdlib=PATH       Standard-library root for this run (highest priority;\n");
-        fmt::printf("                      see `cryo help stdlib`)\n");
-        fmt::printf("  --target=TRIPLE     Cross-compile for an LLVM target triple\n");
-        fmt::printf("                      (e.g. x86_64-pc-windows-gnu); object files only\n");
-        fmt::printf("  --opt-level=N       Optimization level 0..3 (overrides profile/cryoconfig)\n");
-        fmt::printf("  -g, --debug-info    Emit DWARF debug info\n");
-        fmt::printf("  --release           Build with the `release` profile (O2, no debug info,\n");
-        fmt::printf("                      overflow wraps)\n");
-        fmt::printf("  --release-static    Static-link libLLVM + C++ runtime into a self-contained\n");
-        fmt::printf("                      binary for distribution (Linux host only; implies --release)\n");
-        fmt::printf("  --dev               Build with the `debug` profile (O0 + DWARF + overflow\n");
-        fmt::printf("                      checks), the default when nothing selects a profile\n");
-        fmt::printf("  --profile=NAME      Build with a named profile (cache: build/target/NAME/)\n");
-        fmt::printf("  --no-link           build: compile every module to its object and stop\n");
-        fmt::printf("                      before the link (a library's archive is still made)\n");
-        fmt::printf("  --no-incremental    Force a full build (skip the up-to-date short-circuit\n");
-        fmt::printf("                      and the manifest/fingerprint write)\n");
-        fmt::printf("  --locked            Verify the cryoconfig.lock vendor pins instead of\n");
-        fmt::printf("                      updating them; fail the build on binding drift\n");
-        fmt::printf("  -Werror             Report every warning as an error and fail the build,\n");
-        fmt::printf("                      the stdlib archive's build included when it is made\n");
-        fmt::printf("  -Werror=W0017,...   Report the warnings named as errors and fail the build;\n");
-        fmt::printf("                      `cryo test` passes it to every test project's build\n");
-        fmt::printf("  --apply-fixes       Make every machine-applicable suggestion in the project's\n");
-        fmt::printf("                      own files, then build again\n");
-        fmt::printf("  -o, --output PATH   Redirect output (single-file builds; kind inferred\n");
-        fmt::printf("                      from the extension: .o .s .ll or an executable)\n\n");
-        fmt::printf("Test-only flags: --suite=NAME, --ignored, --list, --exact, -q/--quiet.\n");
-        fmt::printf("Run `cryo help <flag>` for detail on any one flag.\n");
-    }
-
     // Command Implementations
-
-    /// `cryo init [dir] [--library] [--name <name>]`: scaffold a new Cryo
-    /// project in `dir` (default: the current directory), creating it and
-    /// any missing parent.  It asks nothing.  Writes:
-    ///   <dir>/cryoconfig
-    ///   <dir>/src/main.cryo  an executable's hello world, or
-    ///   <dir>/src/lib.cryo   a library's namespace and one public function,
-    ///                        with <dir>/tests/<namespace>_tests.cryo and a
-    ///                        README.md
-    ///   <dir>/.gitignore     the build directory
-    ///
-    /// The project name is `--name`, or the directory's own name made into
-    /// one: leading characters up to the first letter dropped, and every
-    /// character other than a letter, a digit, `-` or `_` written as `-`.
-    /// A project's cryoconfig and sources are never overwritten: an
-    /// existing cryoconfig or source file stops init before it writes
-    /// anything.  A README.md or .gitignore already there is kept as it is.
-    static cmd_init(args: cli::ParsedArgs) -> int {
-        const target_dir: string = if (args.positional_count() > 0) { args.input_file() } else { "." };
-        const config_path: path::PathBuf = path::Path::from(Str::new(target_dir)).join("cryoconfig");
-        if (!Executor::refuse_existing_scaffold_file(config_path.as_path())) { return 1; }
-        match (Directory::create_all(path::Path::from(Str::new(target_dir)))) {
-            Result::Ok(_)  => { }
-            Result::Err(_) => {
-                fmt::eprintln(f"Error: cannot create the directory {target_dir}");
-                return 1;
-            }
-        }
-
-        // `.` and `..` name no directory of their own, so the default name
-        // is read from the directory's full path.
-        const named: boolean = args.has_arg("name");
-        const full_path: path::PathBuf = match (path::Path::from(Str::new(target_dir)).canonicalize()) {
-            Result::Ok(resolved) => { resolved }
-            Result::Err(_)       => { path::PathBuf::from(Str::new(target_dir)) }
-        };
-        const requested: Str = if (named) {
-            Str::new(args.get_value("name"))
-        } else {
-            full_path.file_name().unwrap_or(Str::new(""))
-        };
-        mut name: String = String::with_capacity(requested.length());
-        for (byte in requested.as_bytes().iter()) {
-            if (name.is_empty() && !byte.is_alpha()) { continue; }
-            if (byte.is_alpha() || byte.is_digit() || byte == '_' as u8 || byte == '-' as u8) {
-                name.push_byte(byte);
-            } else {
-                name.push_byte('-' as u8);
-            }
-        }
-        if (named && name.as_str() != requested) {
-            fmt::eprintln(f"Error: `{requested}` is not a valid project name: a name starts with a letter and holds only letters, digits, `-` and `_`");
-            return 1;
-        }
-        if (name.is_empty()) {
-            fmt::eprintln(f"Error: cannot make a project name from the directory name `{requested}`");
-            fmt::eprintln("help: give the project a name with `--name <name>`");
-            return 1;
-        }
-
-        const is_library: boolean = args.has_flag("library");
-        const src_path: path::PathBuf = path::Path::from(Str::new(target_dir)).join("src");
-        match (Directory::create(src_path.as_path())) {
-            // A directory that cannot be made is reported by the file writes below.
-            Result::Ok(_)  => { }
-            Result::Err(_) => { }
-        }
-
-        // A library's namespace is its name, which every program that uses
-        // it imports; an executable's is its name capitalized.
-        const ns_name: String = Executor::derive_namespace(name.as_str(), !is_library);
-        const source_path: path::PathBuf = src_path.join(if (is_library) { "lib.cryo" } else { "main.cryo" });
-        const source_text: String = if (is_library) {
-            Executor::library_source(name.as_str(), ns_name.as_str())
-        } else {
-            Executor::program_source(ns_name.as_str())
-        };
-        // A library also gets a test of its function and a README saying
-        // how a program depends on it.  Every file is checked before any
-        // is written, so a refusal leaves the directory as it was.
-        const tests_path: path::PathBuf = path::Path::from(Str::new(target_dir)).join("tests");
-        const test_path: path::PathBuf = tests_path.join(f"{ns_name}_tests.cryo".as_str());
-        const readme_path: path::PathBuf = path::Path::from(Str::new(target_dir)).join("README.md");
-        const ignore_path: path::PathBuf = path::Path::from(Str::new(target_dir)).join(".gitignore");
-        if (!Executor::refuse_existing_scaffold_file(source_path.as_path())) { return 1; }
-        if (is_library && !Executor::refuse_existing_scaffold_file(test_path.as_path())) { return 1; }
-        if (!Executor::write_scaffold_file(source_path.as_path(), source_text.as_str())) { return 1; }
-        mut created: Array<String> = Array::<String>::new();
-        created.push(String::from_str(config_path.as_str()));
-        created.push(String::from_str(source_path.as_str()));
-        if (is_library) {
-            match (Directory::create_all(tests_path.as_path())) {
-                Result::Ok(_)  => { }
-                // A directory that cannot be made is reported by the write.
-                Result::Err(_) => { }
-            }
-            if (!Executor::write_scaffold_file(test_path.as_path(), Executor::library_test_source(ns_name.as_str()).as_str())) { return 1; }
-            created.push(String::from_str(test_path.as_str()));
-            if (!readme_path.exists()) {
-                if (!Executor::write_scaffold_file(readme_path.as_path(), Executor::library_readme(name.as_str(), ns_name.as_str()).as_str())) { return 1; }
-                created.push(String::from_str(readme_path.as_str()));
-            }
-        }
-        if (!ignore_path.exists()) {
-            if (!Executor::write_scaffold_file(ignore_path.as_path(), "/build/\n")) { return 1; }
-            created.push(String::from_str(ignore_path.as_str()));
-        }
-
-        if (!Executor::write_cryoconfig(config_path.as_path(), name.as_str(), is_library)) { return 1; }
-
-        const kind: Str = if (is_library) { Str::new("library") } else { Str::new("executable") };
-        fmt::println(f"Created the {kind} project `{name.as_str()}`:");
-        for (file in created.iterate_references()) {
-            fmt::println(f"  {file.as_str()}");
-        }
-        fmt::println("\nNext steps:");
-        if (target_dir != ".") {
-            fmt::println(f"  cd {target_dir}");
-        }
-        if (is_library) {
-            fmt::println("  cryo build\n  cryo test");
-        } else {
-            fmt::println("  cryo run");
-        }
-        return 0;
-    }
 
     /// Length of `line` with any trailing CR/LF bytes removed.  `read_line`
     /// leaves the terminating `\n` (and a preceding `\r` on Windows input)
@@ -1689,147 +865,13 @@ type struct Executor {
         return n;
     }
 
-    /// A new executable's `main.cryo`: its namespace and a hello world.
-    static program_source(ns_name: Str) -> String {
-        mut text: String = String::new();
-        text.append("namespace ");
-        text.append(ns_name);
-        text.append(";\n\nimport std::fmt;\n\n");
-        text.append("function main() -> int {\n");
-        text.append("    fmt::println(\"Hello, world!\");\n");
-        text.append("    return 0;\n");
-        text.append("}\n");
-        return text;
-    }
-
-    /// A new library's `lib.cryo`, for the project `name`: the namespace
-    /// line, which makes `ns_name` the library's namespace, and one
-    /// documented public function.
-    static library_source(name: Str, ns_name: Str) -> String {
-        mut text: String = String::new();
-        text.append(f"///! The `{name}` library.  A program that depends on it imports\n");
-        text.append(f"///! `{ns_name}`, the namespace this file declares; every other file of\n");
-        text.append(f"///! the library declares a namespace below it (`{ns_name}::<name>`).\n\n");
-        text.append(f"namespace {ns_name};\n\n");
-        text.append("/// The sum of `a` and `b`.\n");
-        text.append("public function add(a: int, b: int) -> int {\n");
-        text.append("    return a + b;\n");
-        text.append("}\n");
-        return text;
-    }
-
-    /// A new library's first test, of the function `library_source` writes:
-    /// a file under `tests/`, which `cryo test` builds with the library.
-    static library_test_source(ns_name: Str) -> String {
-        mut text: String = String::new();
-        text.append(f"![config(testing)]\nnamespace {ns_name}_tests;\n\n");
-        text.append(f"import {ns_name};\n");
-        text.append("import std::test::assert::{ expect_equal };\n");
-        text.append("import std::test::error::{ TestError };\n\n");
-        text.append("![test]\n");
-        text.append("function add_sums_its_arguments() -> Result<(), TestError> {\n");
-        text.append(f"    return expect_equal({ns_name}::add(2, 3), 5);\n");
-        text.append("}\n");
-        return text;
-    }
-
-    /// A new library's README: what it is, and how a program depends on it
-    /// and imports it.
-    static library_readme(name: Str, ns_name: Str) -> String {
-        mut text: String = String::new();
-        text.append(f"# {name}\n\nA Cryo library.\n\n");
-        text.append("## Use\n\nA program names it in its cryoconfig, by the git repository it is\n");
-        text.append("published in (or by a `path` on this machine), with the versions it accepts:\n\n");
-        text.append(f"```\n[dependencies]\n{name} = {{ git = \"https://example.com/you/{name}\", version = \"0.1\" }}\n```\n\n");
-        text.append(f"and imports it by its namespace, `{ns_name}`:\n\n");
-        text.append(f"```\nimport {ns_name};\n\nconst sum: int = {ns_name}::add(2, 3);\n```\n\n");
-        text.append("## Version\n\nThe library's version is the `version` under `[lib]` in its cryoconfig.\n");
-        text.append("A program that writes `version = \"0.1\"` accepts 0.1.0 and every later 0.1.x.\n\n");
-        text.append("## Develop\n\n```\ncryo build\ncryo test\n```\n");
-        return text;
-    }
-
-    /// Whether `path`, a file `cryo init` would write, is free; when a file
-    /// is already there, says so, naming it, and false.  Init never
-    /// overwrites a file: a project's cryoconfig and sources are the user's.
-    static refuse_existing_scaffold_file(path: path::Path) -> boolean {
-        if (!path.exists()) { return true; }
-        fmt::eprintln(f"Error: {path.as_str()} already exists; `cryo init` does not overwrite a file");
-        return false;
-    }
-
-    /// Write one file of a new project, reporting a failure the way every
-    /// file `cryo init` writes reports it.
-    static write_scaffold_file(path: path::Path, text: Str) -> boolean {
-        match (File::write_text(path, text)) {
-            Result::Ok(_)  => { return true; }
-            Result::Err(_) => {
-                fmt::eprintln(f"Error: cannot open {path.as_str()} for writing");
-                return false;
-            }
-        }
-    }
-
-    /// Derive a namespace identifier from a project name, its first letter
-    /// upper-case when `capitalized`.
-    ///
-    /// Examples:  `hello` -> `Hello` (or `hello`), `my-app` -> `My_app`
-    /// (or `my_app`), `123foo` -> `Foo` (leading non-letters dropped),
-    /// `--` -> `Main` (no usable chars -> fallback).
-    ///
-    /// The first emitted byte is always an ASCII letter; subsequent bytes
-    /// keep letters/digits/underscores and rewrite `-` / space to `_`.
-    /// Anything else is dropped.  The output compiles as-is even when the
-    /// input contains characters the Cryo parser would reject in an
-    /// identifier.
-    static derive_namespace(name: Str, capitalized: boolean) -> String {
-        mut out: String = String::with_capacity(name.length());
-        for (byte in name.as_bytes().iter()) {
-            const ch: char = byte as char;
-            if (out.is_empty()) {
-                // First byte: only letters allowed.  Digits, symbols and
-                // hyphens at the start are skipped.
-                if (ch.is_alpha()) { out.push_byte(if (capitalized) { ch.to_ascii_uppercase() as u8 } else { ch as u8 }); }
-            } else if (ch.is_alphanumeric() || ch == '_') {
-                out.push_byte(ch as u8);
-            } else if (ch == '-' || ch == ' ') {
-                out.push_byte('_' as u8);
-            }
-        }
-        if (out.is_empty()) { return String::from_string("Main"); }
-        return out;
-    }
-
-    /// A new project's cryoconfig.  An executable's names its entry point,
-    /// `src/main.cryo`; a library's is a `[lib]` whose source directory
-    /// holds the `lib.cryo` that declares its namespace.
-    static write_cryoconfig(path: path::Path, name: Str, is_library: boolean) -> boolean {
-        mut text: String = String::new();
-        text.append("[project]\n");
-        text.append(f"project_name = \"{name}\"\n");
-        text.append("output_dir = \"build\"\n");
-        if (is_library) {
-            text.append("\n[lib]\n");
-            text.append(f"name = \"{name}\"\n");
-            text.append("source_dir = \"src\"\n");
-            text.append("version = \"0.1.0\"\n");
-        } else {
-            text.append("target_type = \"executable\"\n");
-            text.append("source_dir = \"src\"\n");
-            text.append("entry_point = \"src/main.cryo\"\n");
-        }
-        text.append("\n[compiler]\n");
-        text.append("\n[dependencies]\n");
-        return Executor::write_scaffold_file(path, text.as_str());
-    }
-
     /// `cryo build [file|dir]`: single-file or project compilation.
     ///
     /// - `cryo build <file.cryo>`: compile a single source file.
     /// - `cryo build [dir]`:       find the cryoconfig in `dir` (default: `.`)
     ///                              and run a full project build.
     /// - `cryo build`:             same as above with dir = `.`.
-    static cmd_build(args: cli::ParsedArgs) -> int {
+    static cmd_build(args: ParsedArgs) -> int {
         Log::debug(LogArea::Driver, "starting a build");
 
         const file: string = args.input_file();
@@ -1956,7 +998,7 @@ type struct Executor {
     /// binary.  Returns the binary's exit code.  Library / stdlib targets
     /// have no entry point and produce no executable, so `run` rejects
     /// them with a clear error rather than silently doing nothing.
-    static cmd_run(args: cli::ParsedArgs) -> int {
+    static cmd_run(args: ParsedArgs) -> int {
         Log::debug(LogArea::Driver, "building the project to run it");
 
         // Find cryoconfig in CWD (or explicit positional dir).
@@ -2037,7 +1079,7 @@ type struct Executor {
     /// `-q` / `--quiet`, and every option the compiler declares no flag
     /// for, which the runner judges.  The compile-fail and project suites
     /// follow the unit suite; `--suite=NAME` runs one of the three alone.
-    static cmd_test(args: cli::ParsedArgs) -> int {
+    static cmd_test(args: ParsedArgs) -> int {
         Log::debug(LogArea::Driver, "building the test binary");
 
         const config_path: string = project_config::ProjectConfig::find_cryoconfig(".");
@@ -3753,14 +2795,22 @@ type struct Executor {
         return actions;
     }
 
-    /// One run of this compiler for a project: in its directory, with its
-    /// environment and time limit.
+    /// One run for a project, in its directory, with its environment and
+    /// time limit: of this compiler, or of the `cryo` tool beside it for a
+    /// command the tool runs.
     static project_run(self_exe: Str, proj_dir: path::Path, spec: &ProjSpec, arguments: [String],
                        output: String, appends: boolean, errors: String) -> ProgramRun {
         mut environment: [String] = [];
         for (setting in spec.environment.iterate_references()) { environment.push(setting.clone()); }
+        mut program: String = String::from_str(self_exe);
+        if (arguments.length() > 0) {
+            const command: CommandKind = CommandKind::resolve(arguments[0].as_c_string() as string);
+            if (command != CommandKind::Unknown && !command.runs_in(Program::Compiler)) {
+                program = String::from_str(Program::Tool.beside(path::Path::from(self_exe)).as_path().as_str());
+            }
+        }
         return ProgramRun {
-            program: String::from_str(self_exe), arguments: arguments,
+            program: program, arguments: arguments,
             directory: String::from_str(proj_dir.as_str()), environment: environment,
             output: output, appends: appends, errors: errors, seconds: spec.time_limit,
         };
@@ -4184,7 +3234,7 @@ type struct Executor {
     }
 
     /// `cryo check <file>`: frontend + semantic analysis, no codegen.
-    static cmd_check(args: cli::ParsedArgs) -> int {
+    static cmd_check(args: ParsedArgs) -> int {
         const file: string = args.input_file();
         if (file == "") {
             fmt::eprintf("Error: No input file specified.\nUsage: cryo check <file> [flags]\n");
@@ -4224,7 +3274,7 @@ type struct Executor {
     /// `main` run by the interpreter.  The program's output is written as
     /// it would write it; the exit code is `main`'s, the front end's
     /// refusal's (1), or the interpreter's for a stop (one line on stderr).
-    static cmd_interpret(args: cli::ParsedArgs) -> int {
+    static cmd_interpret(args: ParsedArgs) -> int {
         const file: string = args.input_file();
         if (file == "") {
             fmt::eprintf("Error: No input file specified.\nUsage: cryo interpret <file> [flags]\n");
@@ -4276,7 +3326,7 @@ type struct Executor {
     /// variable expansions even inside double quotes; by the time argv
     /// reaches us, every `$<letter>` segment is gone.  Use single quotes
     /// (`'C$...$Rv'`) or pipe the symbol on stdin to avoid it.
-    static cmd_demangle(args: cli::ParsedArgs) -> int {
+    static cmd_demangle(args: ParsedArgs) -> int {
         // Positional form: demangle the single argument.
         if (args.positional_count() > 0) {
             const sym: string = args.input_file();
@@ -4391,7 +3441,7 @@ type struct Executor {
 
     /// Compiles a single file directly from a path.
     /// Routes through CompilerInstance for proper phase management.
-    static compile_file(file_path_text: string, args: cli::ParsedArgs) -> int {
+    static compile_file(file_path_text: string, args: ParsedArgs) -> int {
         const file_path: string = file_path_text;
 
         Log::debug(LogArea::Driver, f"compiling the file {file_path}");
@@ -4505,63 +3555,9 @@ type struct Executor {
         return 1;
     }
 
-    /// `cryo fetch`: resolve every dep against its remote, extract the
-    /// files of each pinned commit, and write `cryoconfig.lock`.  Reuses existing
-    /// lockfile entries when the cryoconfig spec is unchanged.
-    static cmd_fetch(args: cli::ParsedArgs) -> int {
-        return Executor::run_dep_resolve(args, dep_resolver::ResolveMode::Fetch);
-    }
-
-    /// `cryo update`: like `fetch`, but ignores the existing lockfile
-    /// and re-resolves every git dep from scratch.  Used to bump pinned
-    /// SHAs to the latest tag/branch tip.
-    static cmd_update(args: cli::ParsedArgs) -> int {
-        return Executor::run_dep_resolve(args, dep_resolver::ResolveMode::Update);
-    }
-
-    /// Shared implementation for `cryo fetch` and `cryo update`.
-    static run_dep_resolve(args: cli::ParsedArgs, mode: dep_resolver::ResolveMode) -> int {
-
-        const config_path: string = project_config::ProjectConfig::find_cryoconfig(".");
-        if (config_path.length() == 0) {
-            fmt::eprintf("Error: no cryoconfig found in this directory.\n");
-            fmt::eprintf("       run `cryo init` first to scaffold a project.\n");
-            return 1;
-        }
-
-        mut config: project_config::ProjectConfig = project_config::ProjectConfig::parse(config_path);
-        if (config.error_count > 0) {
-            fmt::eprintf("cryoconfig has %lld schema error(s); fix them before fetching.\n",
-                config.error_count);
-            return 1;
-        }
-
-        if (config.dependencies.length() == 0) {
-            fmt::printf("No dependencies declared in %s; nothing to do.\n", config_path);
-            return 0;
-        }
-
-        const lock_path: path::PathBuf = path::Path::from(config.project_root).join("cryoconfig.lock");
-        const outcome: dep_resolver::ResolveOutcome = dep_resolver::DepResolver::resolve(
-            &config, mode, lock_path.as_path());
-        if (outcome.failed) {
-            fmt::printf("Dependency resolution failed.\n");
-            return 1;
-        }
-
-        const verb: string = match (mode) {
-            dep_resolver::ResolveMode::Update => { "Updated" }
-            _                   => { "Fetched" }
-        };
-        const entries: i64 = outcome.lock.packages.length();
-        const ending: string = if (entries == 1) { "y" } else { "ies" };
-        fmt::println(f"{verb} {entries} dependency entr{ending}; lockfile written to {lock_path.as_path().as_str()}");
-        return 0;
-    }
-
     /// `cryo vendor <path>|list|remove <name>|clean|rebuild [name]`: manage the
     /// per-machine registry of vendored C libraries.
-    static cmd_vendor(args: cli::ParsedArgs) -> int {
+    static cmd_vendor(args: ParsedArgs) -> int {
         const sub: string = args.input_file();
         if (sub == "") {
             fmt::eprintf("Error: cryo vendor needs a subcommand or path.\n");
@@ -4593,7 +3589,7 @@ type struct Executor {
     /// always regenerates; a bare `cryo vendor <path>` passes `false`, so an
     /// unchanged (headers + triple + libclang + generator) provenance is a
     /// cache hit and libclang is not re-run.
-    static vendor_register(path: Str, args: &cli::ParsedArgs, force: boolean) -> int {
+    static vendor_register(path: Str, args: &ParsedArgs, force: boolean) -> int {
         // Resolve to an absolute path (the registry stores absolute roots so
         // `import vendor::Name` works from any project directory).
         const abs: path::PathBuf = match (path::Path::from(path).canonicalize()) {
@@ -4633,7 +3629,7 @@ type struct Executor {
             Option::None       => { String::new() }
         };
         const name: String = registry::VendorRegistry::text_field(&root, Str::new("name"),
-            Executor::derive_namespace(key.as_str(), true).as_str());
+            project_config::ProjectConfig::derive_namespace(key.as_str(), true).as_str());
 
         mut entry: registry::VendorEntry = registry::VendorEntry {
             key:            key.clone(),
@@ -5026,7 +4022,7 @@ type struct Executor {
 
     /// `cryo vendor rebuild [name]`: regenerate bindings from a library's
     /// recorded source path.  With no name, rebuilds every registered library.
-    static vendor_rebuild(name: string, args: cli::ParsedArgs) -> int {
+    static vendor_rebuild(name: string, args: ParsedArgs) -> int {
         const reg: registry::VendorRegistry = registry::VendorRegistry::load_global();
         if (reg.entries.length() == 0) {
             fmt::printf("No vendor libraries registered.\n");

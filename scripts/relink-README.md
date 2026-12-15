@@ -1,15 +1,16 @@
 # Relinking Cryo @VERSION@ against another glibc
 
-The Linux `cryo` and `cryolsp` of this release are linked statically against
+The Linux `cryo`, `cryoc` and `cryolsp` of this release are linked statically against
 the GNU C Library (glibc), which is licensed under the GNU Lesser General
 Public License, version 2.1. This kit lets you link them against a different
 or modified glibc.
 
 It holds:
 
-- `cryo.o` and `cryolsp.o`: each program linked with everything except the
-  C library (its own code, LLVM, libclang, the C++ runtime, zlib, zstd and
-  libxml2), as one relocatable object;
+- `cryo.o`, `cryoc.o` and `cryolsp.o`: each program linked with everything
+  except the C library (its own code and, in `cryoc` and `cryolsp`, LLVM,
+  libclang, the C++ runtime, zlib, zstd and libxml2), as one relocatable
+  object;
 - `relink.sh`: the link line that finishes each program, naming the C
   library's parts as the release link did;
 - `LICENSE` and `THIRD_PARTY_LICENSES/`: the licences of what the objects
@@ -24,7 +25,7 @@ library (`libc.a`) to link against.
 ./relink.sh out
 ```
 
-links `out/cryo` and `out/cryolsp` against the glibc the driver finds. `CC`
+links `out/cryo`, `out/cryoc` and `out/cryolsp` against the glibc the driver finds. `CC`
 names the driver, and `LDFLAGS` reaches it ahead of the objects. For a glibc
 installed under `/opt/glibc`:
 

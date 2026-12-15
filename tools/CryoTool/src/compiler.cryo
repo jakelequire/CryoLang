@@ -1,0 +1,79 @@
+///! The compiler beside the tool
+///!
+///! Handing a command line to `cryoc`, which is installed in the tool's own
+///! directory.  The compiler gets the arguments as the tool got them, the
+///! tool's standard streams, environment and working directory, and its exit
+///! status is the tool's.
+
+namespace tool::compiler;
+
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::result::{ Result };
+import std::env;
+import std::ffi::libc;
+import std::fmt;
+import std::fs::path::{ Path, PathBuf };
+import std::io::error::{ IoError };
+import std::process::command::{ Command };
+import std::process::child::{ ExitStatus };
+import std::process::signal_handling::{ Signals };
+import compiler::command_line::help::{ Program };
+
+type struct CompilerProcess {
+    /// Run the compiler with the arguments `argv` holds after the tool's own
+    /// name, and return its exit status.  A compiler that is not there is an
+    /// error naming the path looked at.
+    static run(argc: int, argv: string*) -> int {
+        const compiler: string = Program::Compiler.name();
+        const tool: String = match (env::current_executable()) {
+            Option::Some(path) => { path }
+            Option::None => {
+                fmt::eprintln(f"Error: cannot tell where this program is, so cannot find `{compiler}` beside it.");
+                return 1;
+            }
+        };
+        const program: PathBuf = Program::Compiler.beside(Path::from(tool.as_str()));
+        if (!program.as_path().is_file()) {
+            fmt::eprintln(f"Error: the compiler is missing: there is no {program.as_path().as_str()}");
+            fmt::eprintln(f"help: `cryo` runs the `{compiler}` in its own directory; install the toolchain again to put it back");
+            return 1;
+        }
+        // What the tool printed comes before what the compiler prints.
+        libc::fflush(null);
+        return CompilerProcess::start(program.as_path(), argc, argv);
+    }
+
+    /// The tool's process becomes the compiler's, so a signal sent to it
+    /// reaches the compiler and the caller sees the compiler's own end.
+    /// Returns only when the compiler could not be started.
+    ![target(unix)]
+    private static start(program: Path, argc: int, argv: string*) -> int {
+        libc::execv(String::from_str(program.as_str()).into_raw() as u8*, argv as u8**);
+        const error: IoError = IoError::last_os_error();
+        fmt::eprintln(f"Error: cannot start {program.as_str()}: {error.describe()}");
+        return 1;
+    }
+
+    /// The compiler runs as a child, and the tool ends as it does.  Ctrl-C
+    /// reaches both; the tool leaves it to the compiler and goes on waiting,
+    /// so the prompt is not back while the compiler still writes.
+    ![target(windows)]
+    private static start(program: Path, argc: int, argv: string*) -> int {
+        const interrupts: Result<Signals, IoError> = Signals::listen();
+        mut command: Command = Command::new(program.as_str());
+        for (mut i: int = 1; i < argc; i++) { command.argument(Str::new(argv[i])); }
+        const ended: Result<ExitStatus, IoError> = command.status();
+        match (interrupts) {
+            // Without the handler Ctrl-C ends the tool before the compiler.
+            Result::Ok(_) | Result::Err(_) => { }
+        }
+        return match (ended) {
+            Result::Ok(status) => { status.shell_status() as int }
+            Result::Err(error) => {
+                fmt::eprintln(f"Error: cannot start {program.as_str()}: {error.describe()}");
+                1
+            }
+        };
+    }
+}

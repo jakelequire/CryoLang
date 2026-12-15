@@ -880,7 +880,24 @@ listing has none to compare against - its projects summary has no `warnings`
 row, which is how "none listed" is told from "no warnings" - so its run prints
 `project build warnings  not compared` instead.
 
-## 9. The language server's tests
+## 9. The `cryo` tool's answers
+
+`make tool-check` (`cryogate tool`) builds `tools/CryoTool` with the compiler
+under test, refuses a tool binary that loads LLVM or libclang, and then runs
+the command lines of `tests/fixtures/tool/transcript` through it, each in a
+fresh copy of the projects beside the transcript. Every answer - the exit
+status and each line printed - must be the one recorded. Paths, version
+strings and the module counts of a build's `Building` line are written as
+`<work>`, `<stdlib>`, `<version>` and `<n>`, so a record holds on any host.
+
+The answers were first recorded from the 1.0.0 release, in which one binary
+ran every command, so the gate proves that splitting the tool from the
+compiler changed none of them. A command line is added to the transcript with
+its `$` line alone, and `make tool-check ARGS=--record` writes what the tool
+answers now; the diff is then the change to review. `--against <cryo>`
+answers with another installation's `cryo` instead of the one just built.
+
+## 10. The language server's tests
 
 `make lsp-check` (`cryogate lsp`) builds `tools/CryoLSP` with the compiler
 under test and then drives the binary it linked through its behavioural

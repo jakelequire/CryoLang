@@ -1,0 +1,246 @@
+///! Scaffold
+///!
+///! `cryo init`: the files of a new project.
+
+namespace tool::scaffold;
+
+import std::fmt;
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
+import std::fs::path;
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import compiler::command_line::arguments::{ ParsedArgs };
+import compiler::project_config::{ ProjectConfig };
+
+type struct Scaffold {
+    /// `cryo init [dir] [--library] [--name <name>]`: scaffold a new Cryo
+    /// project in `dir` (default: the current directory), creating it and
+    /// any missing parent.  It asks nothing.  Writes:
+    ///   <dir>/cryoconfig
+    ///   <dir>/src/main.cryo  an executable's hello world, or
+    ///   <dir>/src/lib.cryo   a library's namespace and one public function,
+    ///                        with <dir>/tests/<namespace>_tests.cryo and a
+    ///                        README.md
+    ///   <dir>/.gitignore     the build directory
+    ///
+    /// The project name is `--name`, or the directory's own name made into
+    /// one: leading characters up to the first letter dropped, and every
+    /// character other than a letter, a digit, `-` or `_` written as `-`.
+    /// A project's cryoconfig and sources are never overwritten: an
+    /// existing cryoconfig or source file stops init before it writes
+    /// anything.  A README.md or .gitignore already there is kept as it is.
+    static run(args: ParsedArgs) -> int {
+        const target_dir: string = if (args.positional_count() > 0) { args.input_file() } else { "." };
+        const config_path: path::PathBuf = path::Path::from(Str::new(target_dir)).join("cryoconfig");
+        if (!Scaffold::refuse_existing_scaffold_file(config_path.as_path())) { return 1; }
+        match (Directory::create_all(path::Path::from(Str::new(target_dir)))) {
+            Result::Ok(_)  => { }
+            Result::Err(_) => {
+                fmt::eprintln(f"Error: cannot create the directory {target_dir}");
+                return 1;
+            }
+        }
+
+        // `.` and `..` name no directory of their own, so the default name
+        // is read from the directory's full path.
+        const named: boolean = args.has_arg("name");
+        const full_path: path::PathBuf = match (path::Path::from(Str::new(target_dir)).canonicalize()) {
+            Result::Ok(resolved) => { resolved }
+            Result::Err(_)       => { path::PathBuf::from(Str::new(target_dir)) }
+        };
+        const requested: Str = if (named) {
+            Str::new(args.get_value("name"))
+        } else {
+            full_path.file_name().unwrap_or(Str::new(""))
+        };
+        mut name: String = String::with_capacity(requested.length());
+        for (byte in requested.as_bytes().iter()) {
+            if (name.is_empty() && !byte.is_alpha()) { continue; }
+            if (byte.is_alpha() || byte.is_digit() || byte == '_' as u8 || byte == '-' as u8) {
+                name.push_byte(byte);
+            } else {
+                name.push_byte('-' as u8);
+            }
+        }
+        if (named && name.as_str() != requested) {
+            fmt::eprintln(f"Error: `{requested}` is not a valid project name: a name starts with a letter and holds only letters, digits, `-` and `_`");
+            return 1;
+        }
+        if (name.is_empty()) {
+            fmt::eprintln(f"Error: cannot make a project name from the directory name `{requested}`");
+            fmt::eprintln("help: give the project a name with `--name <name>`");
+            return 1;
+        }
+
+        const is_library: boolean = args.has_flag("library");
+        const src_path: path::PathBuf = path::Path::from(Str::new(target_dir)).join("src");
+        match (Directory::create(src_path.as_path())) {
+            // A directory that cannot be made is reported by the file writes below.
+            Result::Ok(_)  => { }
+            Result::Err(_) => { }
+        }
+
+        // A library's namespace is its name, which every program that uses
+        // it imports; an executable's is its name capitalized.
+        const ns_name: String = ProjectConfig::derive_namespace(name.as_str(), !is_library);
+        const source_path: path::PathBuf = src_path.join(if (is_library) { "lib.cryo" } else { "main.cryo" });
+        const source_text: String = if (is_library) {
+            Scaffold::library_source(name.as_str(), ns_name.as_str())
+        } else {
+            Scaffold::program_source(ns_name.as_str())
+        };
+        // A library also gets a test of its function and a README saying
+        // how a program depends on it.  Every file is checked before any
+        // is written, so a refusal leaves the directory as it was.
+        const tests_path: path::PathBuf = path::Path::from(Str::new(target_dir)).join("tests");
+        const test_path: path::PathBuf = tests_path.join(f"{ns_name}_tests.cryo".as_str());
+        const readme_path: path::PathBuf = path::Path::from(Str::new(target_dir)).join("README.md");
+        const ignore_path: path::PathBuf = path::Path::from(Str::new(target_dir)).join(".gitignore");
+        if (!Scaffold::refuse_existing_scaffold_file(source_path.as_path())) { return 1; }
+        if (is_library && !Scaffold::refuse_existing_scaffold_file(test_path.as_path())) { return 1; }
+        if (!Scaffold::write_scaffold_file(source_path.as_path(), source_text.as_str())) { return 1; }
+        mut created: Array<String> = Array::<String>::new();
+        created.push(String::from_str(config_path.as_str()));
+        created.push(String::from_str(source_path.as_str()));
+        if (is_library) {
+            match (Directory::create_all(tests_path.as_path())) {
+                Result::Ok(_)  => { }
+                // A directory that cannot be made is reported by the write.
+                Result::Err(_) => { }
+            }
+            if (!Scaffold::write_scaffold_file(test_path.as_path(), Scaffold::library_test_source(ns_name.as_str()).as_str())) { return 1; }
+            created.push(String::from_str(test_path.as_str()));
+            if (!readme_path.exists()) {
+                if (!Scaffold::write_scaffold_file(readme_path.as_path(), Scaffold::library_readme(name.as_str(), ns_name.as_str()).as_str())) { return 1; }
+                created.push(String::from_str(readme_path.as_str()));
+            }
+        }
+        if (!ignore_path.exists()) {
+            if (!Scaffold::write_scaffold_file(ignore_path.as_path(), "/build/\n")) { return 1; }
+            created.push(String::from_str(ignore_path.as_str()));
+        }
+
+        if (!Scaffold::write_cryoconfig(config_path.as_path(), name.as_str(), is_library)) { return 1; }
+
+        const kind: Str = if (is_library) { Str::new("library") } else { Str::new("executable") };
+        fmt::println(f"Created the {kind} project `{name.as_str()}`:");
+        for (file in created.iterate_references()) {
+            fmt::println(f"  {file.as_str()}");
+        }
+        fmt::println("\nNext steps:");
+        if (target_dir != ".") {
+            fmt::println(f"  cd {target_dir}");
+        }
+        if (is_library) {
+            fmt::println("  cryo build\n  cryo test");
+        } else {
+            fmt::println("  cryo run");
+        }
+        return 0;
+    }
+
+    /// A new executable's `main.cryo`: its namespace and a hello world.
+    static program_source(ns_name: Str) -> String {
+        mut text: String = String::new();
+        text.append("namespace ");
+        text.append(ns_name);
+        text.append(";\n\nimport std::fmt;\n\n");
+        text.append("function main() -> int {\n");
+        text.append("    fmt::println(\"Hello, world!\");\n");
+        text.append("    return 0;\n");
+        text.append("}\n");
+        return text;
+    }
+
+    /// A new library's `lib.cryo`, for the project `name`: the namespace
+    /// line, which makes `ns_name` the library's namespace, and one
+    /// documented public function.
+    static library_source(name: Str, ns_name: Str) -> String {
+        mut text: String = String::new();
+        text.append(f"///! The `{name}` library.  A program that depends on it imports\n");
+        text.append(f"///! `{ns_name}`, the namespace this file declares; every other file of\n");
+        text.append(f"///! the library declares a namespace below it (`{ns_name}::<name>`).\n\n");
+        text.append(f"namespace {ns_name};\n\n");
+        text.append("/// The sum of `a` and `b`.\n");
+        text.append("public function add(a: int, b: int) -> int {\n");
+        text.append("    return a + b;\n");
+        text.append("}\n");
+        return text;
+    }
+
+    /// A new library's first test, of the function `library_source` writes:
+    /// a file under `tests/`, which `cryo test` builds with the library.
+    static library_test_source(ns_name: Str) -> String {
+        mut text: String = String::new();
+        text.append(f"![config(testing)]\nnamespace {ns_name}_tests;\n\n");
+        text.append(f"import {ns_name};\n");
+        text.append("import std::test::assert::{ expect_equal };\n");
+        text.append("import std::test::error::{ TestError };\n\n");
+        text.append("![test]\n");
+        text.append("function add_sums_its_arguments() -> Result<(), TestError> {\n");
+        text.append(f"    return expect_equal({ns_name}::add(2, 3), 5);\n");
+        text.append("}\n");
+        return text;
+    }
+
+    /// A new library's README: what it is, and how a program depends on it
+    /// and imports it.
+    static library_readme(name: Str, ns_name: Str) -> String {
+        mut text: String = String::new();
+        text.append(f"# {name}\n\nA Cryo library.\n\n");
+        text.append("## Use\n\nA program names it in its cryoconfig, by the git repository it is\n");
+        text.append("published in (or by a `path` on this machine), with the versions it accepts:\n\n");
+        text.append(f"```\n[dependencies]\n{name} = {{ git = \"https://example.com/you/{name}\", version = \"0.1\" }}\n```\n\n");
+        text.append(f"and imports it by its namespace, `{ns_name}`:\n\n");
+        text.append(f"```\nimport {ns_name};\n\nconst sum: int = {ns_name}::add(2, 3);\n```\n\n");
+        text.append("## Version\n\nThe library's version is the `version` under `[lib]` in its cryoconfig.\n");
+        text.append("A program that writes `version = \"0.1\"` accepts 0.1.0 and every later 0.1.x.\n\n");
+        text.append("## Develop\n\n```\ncryo build\ncryo test\n```\n");
+        return text;
+    }
+
+    /// Whether `path`, a file `cryo init` would write, is free; when a file
+    /// is already there, says so, naming it, and false.  Init never
+    /// overwrites a file: a project's cryoconfig and sources are the user's.
+    static refuse_existing_scaffold_file(path: path::Path) -> boolean {
+        if (!path.exists()) { return true; }
+        fmt::eprintln(f"Error: {path.as_str()} already exists; `cryo init` does not overwrite a file");
+        return false;
+    }
+
+    /// Write one file of a new project, reporting a failure the way every
+    /// file `cryo init` writes reports it.
+    static write_scaffold_file(path: path::Path, text: Str) -> boolean {
+        match (File::write_text(path, text)) {
+            Result::Ok(_)  => { return true; }
+            Result::Err(_) => {
+                fmt::eprintln(f"Error: cannot open {path.as_str()} for writing");
+                return false;
+            }
+        }
+    }
+
+    /// A new project's cryoconfig.  An executable's names its entry point,
+    /// `src/main.cryo`; a library's is a `[lib]` whose source directory
+    /// holds the `lib.cryo` that declares its namespace.
+    static write_cryoconfig(path: path::Path, name: Str, is_library: boolean) -> boolean {
+        mut text: String = String::new();
+        text.append("[project]\n");
+        text.append(f"project_name = \"{name}\"\n");
+        text.append("output_dir = \"build\"\n");
+        if (is_library) {
+            text.append("\n[lib]\n");
+            text.append(f"name = \"{name}\"\n");
+            text.append("source_dir = \"src\"\n");
+            text.append("version = \"0.1.0\"\n");
+        } else {
+            text.append("target_type = \"executable\"\n");
+            text.append("source_dir = \"src\"\n");
+            text.append("entry_point = \"src/main.cryo\"\n");
+        }
+        text.append("\n[compiler]\n");
+        text.append("\n[dependencies]\n");
+        return Scaffold::write_scaffold_file(path, text.as_str());
+    }
+}
