@@ -21,6 +21,12 @@ The section of a version is the body of its GitHub release.
   the rest of the cryoconfig as it was written, and fetch. `cryo pkg search`,
   `info`, `tree` and `outdated` ask about packages. `--registry URL` or
   `CRYO_REGISTRY` names another registry.
+- A library is published from `cryo`: `cryo pkg login` keeps an API token,
+  `publish` packs and uploads the library, and `yank`, `deprecate` and `owner`
+  manage it afterwards. `pack`, and `publish --dry-run`, show what would be
+  sent. A package that another machine could not build is refused: one that
+  holds a compiled library, or that imports a `vendor::` library it does not
+  declare.
 - A package declares the C libraries it uses in `[native.<name>]` sections:
   the headers to bind, the system's library, and the C source to build when
   the system has none. Its own files import one as `vendor::<name>`, and a

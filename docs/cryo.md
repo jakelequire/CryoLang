@@ -7374,6 +7374,35 @@ format = "pretty"                   # plain | pretty | compact
 color  = "auto"                     # auto | always | never
 ```
 
+### 23.8 `[package]`
+
+What the registry shows about a library, and what its archive leaves out. A build reads none of it; `cryo fetch` asks the registry for each version's `cryo` when it chooses one (23.5).
+
+```ini
+[package]
+description = "Tar archives: read, write and safely unpack them."
+license     = "MIT"
+repository  = "https://github.com/example/tar"   # an https:// address
+keywords    = ["tar", "archive"]
+categories  = ["compression"]
+cryo        = ">=1.1"                            # the toolchains it builds with
+exclude     = ["tests/large", "notes.md"]        # left out of the archive, with all they hold
+```
+
+**What is published.** `cryo pkg pack` writes a library's archive and `cryo pkg publish` uploads it: the project of the cryoconfig in the directory named, which needs a `[lib]` with a `version` and with a name the registry takes (23.5). The archive holds every file below that directory, under `package/`, but `.git`, `.cryo`, the build's `output_dir`, a `.tar.zst` at its top and what `exclude` names. The same files always give the same bytes, on any machine whose files have the same permissions.
+
+**A package is source.** It is refused when it could not be built elsewhere, by a dry run and by `pack` too:
+
+- a file of it is a compiled library (`.a`, `.lib`, `.so`, `.so.1`, `.dll`, `.dylib`): C code a package brings is source, in `[native.<name>.bundled]` (23.6);
+- a file below the library's `source_dir` imports `vendor::<name>` and the cryoconfig declares no `[native.<name>]`: that import is of a library registered with `cryo vendor` on the author's machine alone;
+- it holds a link, or its archive is more than 16 MiB.
+
+`publish` refuses a library with a path or git dependency as well, since the registry holds only what it can promise stays there.
+
+**A published version never changes**, and is never deleted. `cryo pkg yank` keeps `cryo add`, `fetch` and `update` from choosing a version, while a project whose lock has it keeps building; `cryo pkg deprecate` says what to use instead of a package and takes nothing away. Both are undone with `--undo`.
+
+**The account.** A change is made with an API token of one of the package's owners: `CRYO_TOKEN`, or the one `cryo pkg login` kept for the registry the command asks. `login` keeps it in `registry-tokens.json`, readable by its user alone, in `$CRYO_HOME`, or else `$XDG_CONFIG_HOME/cryo` or `~/.config/cryo`, and on Windows `%LOCALAPPDATA%\cryo`. A kept token is sent to the registry it was kept for and no other, and no token is sent to an address that is neither `https://` nor on this machine. Reading the registry sends none.
+
 ---
 
 ## 24. Command-Line Interface
@@ -7397,7 +7426,7 @@ Two programs sit side by side in an install's `bin/`. `cryo` is the one to run: 
 | `cryo remove <name>`     | Take a dependency out of `[dependencies]` and out of the lock.                                                      |
 | `cryo fetch`             | Fetch dependencies and write `cryoconfig.lock`.                                                                     |
 | `cryo update`            | Move every git dependency to the commit its ref names now, and every registry package to the newest version accepted, and rewrite the lock. |
-| `cryo pkg <sub>`         | Ask about packages: `search <query>` \| `info <name>` \| `tree` \| `outdated`. `tree` reads only the lock and the cache. |
+| `cryo pkg <sub>`         | Ask about packages: `search <query>` \| `info <name>` \| `tree` \| `outdated`. `tree` reads only the lock and the cache. Publish one (23.8): `login [token]` \| `logout` \| `pack [dir]` \| `publish [dir]` \| `yank <name> <version>` \| `deprecate <name> <message>` \| `owner <name>`. |
 | `cryo vendor <sub>`      | Manage the per-machine registry of vendored C libraries: `<path>` \| `list` \| `remove <name>` \| `rebuild [name]`. |
 | `cryo version`           | Print the version; `--verbose` adds the build details, of `cryo` and then of the compiler beside it, `--triple` prints only the default target triple. |
 

@@ -1,0 +1,242 @@
+///! `cryo pkg`: putting a library on the registry, and what its owners do
+///! with it there.
+///!
+///!   pack [dir]                    write the archive, and nothing else
+///!   login [token] / logout        keep the account's API token, or forget it
+///!   publish [dir]                 pack the library and upload it
+///!   yank <name> <version>         keep new projects off a version
+///!   deprecate <name> <message>    say what to use instead of a package
+///!   owner <name>                  who owns a package, and changing that
+
+namespace tool::publishing;
+
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::encoding::json::{ FromJson, ToJson };
+import std::encoding::percent::{ PercentEncoding };
+import std::fmt;
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::io::stdio::{ Stdin, stdin };
+import std::net::http::{ Method, Response };
+import compiler::command_line::arguments::{ ParsedArgs };
+import tool::package_archive::{ PackagedLibrary, PackedArchive };
+import tool::registry::{ Owner, Package, Registry, Upload };
+import tool::registry_tokens::{ RegistryTokens };
+
+type struct YankBody with [ToJson] {
+    /// Why, when the owner said.
+    reason: Option<String>;
+}
+
+type struct DeprecationBody with [ToJson] {
+    message: String;
+}
+
+type struct Publishing {
+    /// The website's pages for making a token and accepting an invitation.
+    const TOKENS_PAGE: string = "https://pkg.cryolang.org/account/tokens";
+    const ACCOUNT_PAGE: string = "https://pkg.cryolang.org/account";
+
+    /// Run the subcommand `arguments` names, when it is one of these and has
+    /// the arguments it takes; `None` when it is not.
+    static run(arguments: &ParsedArgs) -> Option<int> {
+        const count: int = arguments.positional_count();
+        const undo: boolean = arguments.has_flag("undo");
+        const valued: [string] = ["add", "remove", "reason", "output", "o"];
+        for (option in valued) {
+            // With nothing after it the option reads as a flag.
+            if (arguments.has_flag(option) || (arguments.has_arg(option) && arguments.get_value(option).length() == 0)) {
+                fmt::eprintln(f"Error: {if (option.length() == 1) { "-" } else { "--" }}{option} takes a value.");
+                return Option::Some(1);
+            }
+        }
+        const done: Result<(), String> = match (Str::new(arguments.positional_at(0))) {
+            "pack"      => { if (count > 2) { return Option::None; } Publishing::pack(arguments) }
+            "publish"   => { if (count > 2) { return Option::None; } Publishing::publish(arguments) }
+            "login"     => { if (count > 2) { return Option::None; } Publishing::login(arguments) }
+            "logout"    => { if (count != 1) { return Option::None; } Publishing::logout(arguments) }
+            "yank"      => { if (count != 3) { return Option::None; } Publishing::yank(arguments, undo) }
+            "deprecate" => { if (count != 3 && !(undo && count == 2)) { return Option::None; } Publishing::deprecate(arguments, undo) }
+            "owner"     => { if (count != 2) { return Option::None; } Publishing::owner(arguments) }
+            _           => { return Option::None; }
+        };
+        match (done) {
+            Result::Ok(_)    => { return Option::Some(0); }
+            Result::Err(why) => { fmt::eprintln(f"error: {why}"); return Option::Some(1); }
+        }
+    }
+
+    /// The directory of the library a command names, else the current one.
+    private static directory(arguments: &ParsedArgs) -> Str {
+        return if (arguments.positional_count() == 2) { Str::new(arguments.positional_at(1)) } else { Str::new(".") };
+    }
+
+    /// `cryo pkg pack [DIR] [--output FILE]`
+    private static pack(arguments: &ParsedArgs) -> Result<(), String> {
+        const library: PackagedLibrary = PackagedLibrary::open(Publishing::directory(arguments))?;
+        mut output: String = library.archive_name();
+        if (arguments.has_arg("output")) { output = String::from_string(arguments.get_value("output")); }
+        if (arguments.has_arg("o")) { output = String::from_string(arguments.get_value("o")); }
+        Publishing::write_archive(&library, Path::from(output.as_str()))?;
+        return Result::Ok(());
+    }
+
+    /// Pack `library`, write the archive to `output`, and say what it is.
+    private static write_archive(library: &PackagedLibrary, output: Path) -> Result<PackedArchive, String> {
+        const packed: PackedArchive = match (library.pack(output)) {
+            Result::Ok(packed) => { packed }
+            Result::Err(why)   => { return Result::Err(f"cannot pack {library.name()} {library.version()}: {why}"); }
+        };
+        match (File::write_bytes(output, packed.bytes.as_slice())) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { return Result::Err(f"cannot write {output.as_str()}: {error}"); }
+        }
+        fmt::println(f"Packed {library.name()} {library.version()} into {output.as_str()} ({packed.files} files, {packed.bytes.length()} bytes)");
+        fmt::println(f"sha256 {packed.digest}");
+        return Result::Ok(packed);
+    }
+
+    /// `cryo pkg publish [DIR] [--dry-run]`: everything checked here is
+    /// checked by a dry run too.
+    private static publish(arguments: &ParsedArgs) -> Result<(), String> {
+        const registry: Registry = Registry::chosen(arguments);
+        const dry: boolean = arguments.has_flag("dry-run");
+        const token: String = if (dry) { String::new() } else { Publishing::token(&registry)? };
+        const library: PackagedLibrary = PackagedLibrary::open(Publishing::directory(arguments))?;
+        match (library.unpublishable_dependency()) {
+            Option::Some(why) => {
+                return Result::Err(f"cannot publish {library.name()} {library.version()}: {why}\nhelp: publish that one first, and take it with `cryo add`");
+            }
+            Option::None => { }
+        }
+        const output: PathBuf = library.build_path();
+        match (Directory::create_all(Path::from(library.config.output_dir))) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { return Result::Err(f"cannot create {library.config.output_dir}: {error}"); }
+        }
+        const packed: PackedArchive = Publishing::write_archive(&library, output.as_path())?;
+        if (dry) {
+            fmt::println("Not uploaded: this was a dry run");
+            return Result::Ok(());
+        }
+        const path: String = f"{Publishing::package_path(library.name())}/{PercentEncoding::encode_component(library.version())}";
+        registry.change(Method::Put, path.as_str(), token.as_str(), Upload::Archive(packed.bytes.clone(), packed.digest.clone()))?;
+        fmt::println(f"Published {library.name()} {library.version()} to {registry.base}");
+        return Result::Ok(());
+    }
+
+    /// `cryo pkg login [TOKEN]`: keep the token once the registry knows it.
+    private static login(arguments: &ParsedArgs) -> Result<(), String> {
+        mut token: String = String::from_str(Str::new(arguments.positional_at(1)).trim());
+        if (arguments.positional_count() == 1) {
+            fmt::eprint(f"Paste an API token from {Publishing::TOKENS_PAGE}: ");
+            mut input: Stdin = stdin();
+            match (input.line()) {
+                Result::Ok(Option::Some(line)) => { token = String::from_str(line.as_str().trim()); }
+                Result::Ok(Option::None)       => { fmt::eprintln(""); }
+                Result::Err(error)             => { return Result::Err(f"cannot read the token: {error}"); }
+            }
+        }
+        if (!token.as_str().starts_with("cryo_")) {
+            return Result::Err(f"an API token starts with `cryo_`\nhelp: make one at {Publishing::TOKENS_PAGE}");
+        }
+        const registry: Registry = Registry::chosen(arguments);
+        const person: Owner = registry.account(token.as_str())?;
+        const file: PathBuf = RegistryTokens::keep(registry.base.as_str(), token.as_str())?;
+        fmt::println(f"Signed in to {registry.base} as {person.login}; the token is in {file.as_path().as_str()}");
+        return Result::Ok(());
+    }
+
+    /// `cryo pkg logout`
+    private static logout(arguments: &ParsedArgs) -> Result<(), String> {
+        const registry: Registry = Registry::chosen(arguments);
+        if (RegistryTokens::forget(registry.base.as_str())?) {
+            fmt::println(f"Forgot the token for {registry.base}; it works until it is revoked at {Publishing::TOKENS_PAGE}");
+        } else {
+            fmt::println(f"No token is kept for {registry.base}");
+        }
+        return Result::Ok(());
+    }
+
+    /// `cryo pkg yank NAME VERSION [--reason TEXT] [--undo]`
+    private static yank(arguments: &ParsedArgs, undo: boolean) -> Result<(), String> {
+        const registry: Registry = Registry::chosen(arguments);
+        const token: String = Publishing::token(&registry)?;
+        const name: Str = Str::new(arguments.positional_at(1));
+        const version: Str = Str::new(arguments.positional_at(2));
+        const path: String = f"{Publishing::package_path(name)}/{PercentEncoding::encode_component(version)}/yank";
+        if (undo) {
+            registry.change(Method::Delete, path.as_str(), token.as_str(), Upload::Nothing)?;
+            fmt::println(f"{name} {version} is no longer yanked");
+            return Result::Ok(());
+        }
+        const reason: Option<String> = if (arguments.has_arg("reason")) { Option::Some(String::from_string(arguments.get_value("reason"))) } else { Option::None };
+        registry.change(Method::Put, path.as_str(), token.as_str(), Upload::Json(YankBody { reason: reason }.to_json()))?;
+        fmt::println(f"Yanked {name} {version}: a project whose lock has it keeps it, and no other takes it");
+        return Result::Ok(());
+    }
+
+    /// `cryo pkg deprecate NAME MESSAGE`, or `cryo pkg deprecate NAME --undo`
+    private static deprecate(arguments: &ParsedArgs, undo: boolean) -> Result<(), String> {
+        const registry: Registry = Registry::chosen(arguments);
+        const token: String = Publishing::token(&registry)?;
+        const name: Str = Str::new(arguments.positional_at(1));
+        const path: String = f"{Publishing::package_path(name)}/deprecation";
+        if (undo) {
+            registry.change(Method::Delete, path.as_str(), token.as_str(), Upload::Nothing)?;
+            fmt::println(f"{name} is no longer deprecated");
+            return Result::Ok(());
+        }
+        const body: DeprecationBody = DeprecationBody { message: String::from_string(arguments.positional_at(2)) };
+        registry.change(Method::Put, path.as_str(), token.as_str(), Upload::Json(body.to_json()))?;
+        fmt::println(f"Deprecated {name}: it can still be used, and shows your message");
+        return Result::Ok(());
+    }
+
+    /// `cryo pkg owner NAME [--add LOGIN] [--remove LOGIN]`, which ends with
+    /// the owners there are then.
+    private static owner(arguments: &ParsedArgs) -> Result<(), String> {
+        const registry: Registry = Registry::chosen(arguments);
+        const name: Str = Str::new(arguments.positional_at(1));
+        const owners: String = f"{Publishing::package_path(name)}/owners";
+        if (arguments.has_arg("add")) {
+            const login: Str = Str::new(arguments.get_value("add"));
+            const token: String = Publishing::token(&registry)?;
+            const answer: Response = registry.change(Method::Put, f"{owners}/{PercentEncoding::encode_component(login)}".as_str(), token.as_str(), Upload::Nothing)?;
+            // 202 says the change waits for the person invited.
+            if (answer.status.as_u16() == 202) {
+                fmt::println(f"Invited {login} to own {name}: they accept at {Publishing::ACCOUNT_PAGE}");
+            } else {
+                fmt::println(f"{login} already owns {name}");
+            }
+        }
+        if (arguments.has_arg("remove")) {
+            const login: Str = Str::new(arguments.get_value("remove"));
+            const token: String = Publishing::token(&registry)?;
+            registry.change(Method::Delete, f"{owners}/{PercentEncoding::encode_component(login)}".as_str(), token.as_str(), Upload::Nothing)?;
+            fmt::println(f"{login} does not own {name} any more, and is not invited to");
+        }
+        const package: Package = registry.package(name)?;
+        fmt::println(f"Owners of {name}:");
+        for (person in package.owners.iterate_references()) { fmt::println(f"  {person.login}"); }
+        return Result::Ok(());
+    }
+
+    private static package_path(name: Str) -> String {
+        return f"/api/v1/packages/{PercentEncoding::encode_component(name)}";
+    }
+
+    /// The token to change something at `registry` with.
+    private static token(registry: &Registry) -> Result<String, String> {
+        return match (RegistryTokens::of(registry.base.as_str())?) {
+            Option::Some(token) => { Result::Ok(token) }
+            Option::None => {
+                Result::Err(f"this needs an API token for {registry.base}\nhelp: make one at {Publishing::TOKENS_PAGE}, then run `cryo pkg login` or set CRYO_TOKEN")
+            }
+        };
+    }
+}

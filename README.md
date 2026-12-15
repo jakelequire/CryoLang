@@ -195,6 +195,7 @@ To learn the language, take the tour at [cryolang.org/learn](https://cryolang.or
 | `cryo fetch` | Fetch the `[dependencies]` and write `cryoconfig.lock`. |
 | `cryo update` | Resolve every dependency again, ignoring the lock file. |
 | `cryo pkg` | Search the package registry (`search`, `info`), and show the project's packages (`tree`, `outdated`). |
+| `cryo pkg publish` | Put a library on the registry, once signed in with `cryo pkg login`; `cryo help pkg` lists what its owners can do there. |
 | `cryo vendor` | Register a C library for `import vendor::Name`. |
 | `cryo interpret <file>` | Run a file without compiling it (experimental; it stops at constructs it does not cover). |
 | `cryo demangle <symbol>` | Decode a mangled Cryo symbol. |

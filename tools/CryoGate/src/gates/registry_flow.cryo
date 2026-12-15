@@ -21,6 +21,14 @@
 ///!   damaged         an archive that is not the one listed is not unpacked,
 ///!                   and an archive published again under its old version is
 ///!                   refused
+///!   pack            `cryo pkg pack` writes the same bytes twice, leaves out
+///!                   what is not the library's, and refuses a library
+///!                   another machine could not build
+///!   publish         a user signs in, publishes `brass`, and the program adds
+///!                   it and runs; a second upload, no token, a wrong one and
+///!                   a dependency outside the registry are each refused
+///!   owning          yanking, deprecating and changing the owners say to the
+///!                   registry what was asked
 ///!   offline         the registry is gone: a clean build runs, `cryo fetch`
 ///!                   keeps the lock and puts back a package whose files in
 ///!                   the cache were changed, `cryo update` fails and leaves
@@ -40,7 +48,10 @@ import std::fmt;
 import std::fs::directory::{ Directory };
 import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
+import std::time::clock;
+import std::time::duration::{ Duration };
 
+import cryogate::core::child::{ Job };
 import cryogate::core::flow::{ ToolFlow };
 import cryogate::core::log::{ RunLogs };
 import cryogate::registry::archive::{ PackageArchive };
@@ -80,7 +91,7 @@ public type struct RegistryFlow {
         return match (done) {
             Result::Ok(_) => {
                 fmt::println(Str::new(
-                    "registry-flow: OK -- add, a kept pin, update, search, info, tree, outdated, refused archives, and an offline build, fetch, update and remove"));
+                    "registry-flow: OK -- add, a kept pin, update, search, info, tree, outdated, refused archives, pack, publish, login, yank, deprecate, owner, and an offline build, fetch, update and remove"));
                 0
             }
             Result::Err(reason) => {
@@ -115,6 +126,9 @@ public type struct RegistryFlow {
 
         this.ask(logs)?;
         this.damaged(logs)?;
+        this.pack(logs)?;
+        this.publish(logs)?;
+        this.owning(logs)?;
         return this.offline(logs);
     }
 
@@ -224,7 +238,167 @@ public type struct RegistryFlow {
         this.publish_gauge(Str::new("1.1.0"), 99, Str::new(">=1.0.0"), false)?;
         const replaced: String = this.cryo(logs, Str::new("update"), Str::new("replaced archive"), 1)?;
         ToolFlow::holds(replaced.as_str(), Str::new("a published version never changes"), Str::new("replaced archive"))?;
-        return ToolFlow::unchanged(this.lock.as_path(), &lock, Str::new("replaced archive"));
+        ToolFlow::unchanged(this.lock.as_path(), &lock, Str::new("replaced archive"))?;
+        return this.publish_gauge(Str::new("1.1.0"), 11, Str::new(">=1.0.0"), false);
+    }
+
+    /// The library `brass` is made and packed.  Its archive is `cryo`'s own,
+    /// so what is in it is read back by the publishing step, where the
+    /// program takes it from the registry.
+    private pack(&this, logs: &RunLogs) -> Result<(), String> {
+        const library: String = this.brass();
+        this.flow.exits(this.flow.cryo(this.flow.root.as_str(), Str::new("init brass --library")), logs, Str::new("init brass"), 0)?;
+        this.write("brass/cryoconfig", f"{RegistryFlow::configuration(Str::new("brass"), Str::new("0.1.0"), Str::new("gauge = \"^1.0\"\n"))}\n[package]\nexclude = [\n    \"./notes/\",\n    \"scratch.txt\",\n]\n".as_str())?;
+        this.write("brass/src/lib.cryo", "namespace brass;\n\nimport gauge;\n\n/// One more than the gauge.\npublic function value() -> int { return gauge::value() + 1; }\n")?;
+        this.write("brass/notes/plan.md", "left out\n")?;
+        this.write("brass/scratch.txt", "left out\n")?;
+        this.write("brass/build/old.o", "left out\n")?;
+        // Only an ending that says so makes a file a compiled library.
+        this.write("brass/docs/a.lib.md", "kept\n")?;
+
+        const said: String = this.cryo_in(library.as_str(), logs, Str::new("pkg pack"), Str::new("pack"), 0)?;
+        const first: Array<u8> = this.bytes("brass/brass-0.1.0.tar.zst")?;
+        // The archive written before is not packed into the next one, and a
+        // file written again with the same text is the same file.
+        this.cryo_in(library.as_str(), logs, Str::new("pkg pack . --output docs/again.tar.zst"), Str::new("pack again"), 0)?;
+        clock::sleep(Duration::from_milliseconds(1100));
+        this.write("brass/docs/a.lib.md", "kept\n")?;
+        this.cryo_in(library.as_str(), logs, Str::new("pkg pack --output docs/again.tar.zst"), Str::new("pack over it"), 0)?;
+        if (this.bytes("brass/docs/again.tar.zst")?.as_slice() != first.as_slice()) {
+            return Result::Err(String::from_str("pack: the same files gave two archives"));
+        }
+        this.remove("brass/docs/again.tar.zst")?;
+        ToolFlow::holds(said.as_str(), Str::new("Packed brass 0.1.0 into brass-0.1.0.tar.zst ("), Str::new("pack"))?;
+
+        const refused: Array<(string, string, string)> = [
+            ("native/libz.so.1", "a shared library", "native/libz.so.1 is a compiled library"),
+            ("native/z.lib", "an import library", "native/z.lib is a compiled library"),
+            ("src/z.cryo", "namespace brass::z;\n// import vendor::not_this;\nimport vendor::zlib;\n", "src/z.cryo imports `vendor::zlib`"),
+            ("src/z.cryo", "namespace brass::z;\nimport vendor::{ zlib::{ inflate }, lz4 };\n", "src/z.cryo imports `vendor::lz4`"),
+        ];
+        for (step in refused.iterate_references()) {
+            this.write(f"brass/{step.0}".as_str(), Str::new(step.1))?;
+            const name: String = f"pack with {step.2}".as_str().replace("/", " ").as_str().replace("`", "").as_str().replace(":", "");
+            const why: String = this.cryo_in(library.as_str(), logs, Str::new("pkg pack"), name.as_str(), 1)?;
+            ToolFlow::holds(why.as_str(), Str::new(step.2), name.as_str())?;
+            this.remove(f"brass/{step.0}".as_str())?;
+        }
+        // The machine's `vendor::` is refused; a declared one is the package's.
+        this.write("ticking/cryoconfig", f"{RegistryFlow::configuration(Str::new("ticking"), Str::new("0.1.0"), Str::new(""))}\n[native.zlib]\nheaders = [\"zlib.h\"]\nsystem = \"z\"\n".as_str())?;
+        this.write("ticking/src/lib.cryo", "namespace ticking;\nimport vendor::zlib;\n")?;
+        this.cryo(logs, Str::new("pkg pack ../ticking --output ticking.tar.zst"), Str::new("pack a native library"), 0)?;
+        const program: String = this.cryo(logs, Str::new("pkg pack"), Str::new("pack a program"), 1)?;
+        return ToolFlow::holds(program.as_str(), Str::new("only a library is packed"), Str::new("pack a program"));
+    }
+
+    /// From no account to a package another project builds with.
+    private publish(mut &this, logs: &RunLogs) -> Result<(), String> {
+        const library: String = this.brass();
+        const anonymous: String = this.cryo_in(library.as_str(), logs, Str::new("pkg publish"), Str::new("publish without a token"), 1)?;
+        ToolFlow::holds(anonymous.as_str(), Str::new("this needs an API token"), Str::new("publish without a token"))?;
+        const stranger: String = this.cryo(logs, Str::new("pkg login cryo_other"), Str::new("login refused"), 1)?;
+        ToolFlow::holds(stranger.as_str(), Str::new("this needs an API token that is not revoked"), Str::new("login refused"))?;
+        const tokens: PathBuf = PathBuf::from(this.flow.home.as_str()).join(Str::new("registry-tokens.json"));
+        if (tokens.as_path().exists()) { return Result::Err(String::from_str("login refused: a token was kept")); }
+        const greeted: String = this.cryo(logs, f"pkg login {LocalRegistry::TOKEN}".as_str(), Str::new("login"), 0)?;
+        ToolFlow::holds(greeted.as_str(), Str::new("as someone"), Str::new("login"))?;
+
+        this.cryo_in(library.as_str(), logs, Str::new("pkg publish --dry-run"), Str::new("publish dry run"), 0)?;
+        if (!this.registry.changes().is_empty()) { return Result::Err(f"publish dry run: the registry was asked to change\n{this.registry.changes()}"); }
+        this.cryo(logs, Str::new("pkg publish ../brass"), Str::new("publish"), 0)?;
+        ToolFlow::holds(this.registry.changes().as_str(), Str::new("PUT /api/v1/packages/brass/0.1.0\n"), Str::new("publish"))?;
+        const twice: String = this.cryo_in(library.as_str(), logs, Str::new("pkg publish"), Str::new("publish again"), 1)?;
+        ToolFlow::holds(twice.as_str(), Str::new("brass 0.1.0 is already published"), Str::new("publish again"))?;
+
+        // The token is the one registry's, and goes to no other.
+        const elsewhere: String = this.cryo_in(library.as_str(), logs, Str::new("pkg publish --registry http://127.0.0.1:1"), Str::new("publish elsewhere"), 1)?;
+        ToolFlow::holds(elsewhere.as_str(), Str::new("this needs an API token for http://127.0.0.1:1"), Str::new("publish elsewhere"))?;
+        mut open_network: Job = this.flow.cryo(library.as_str(), Str::new("pkg publish --registry http://registry.invalid"));
+        open_network.set_variable(Str::new("CRYO_TOKEN"), Str::new(LocalRegistry::TOKEN));
+        const exposed: String = this.flow.exits(open_network, logs, Str::new("publish over http"), 1)?;
+        ToolFlow::holds(exposed.as_str(), Str::new("is not an https:// address"), Str::new("publish over http"))?;
+
+        this.write("ticking/cryoconfig", RegistryFlow::configuration(Str::new("ticking"), Str::new("0.1.0"), Str::new("brass = { path = \"../brass\" }\n")).as_str())?;
+        const beside: String = this.cryo(logs, Str::new("pkg publish ../ticking --dry-run"), Str::new("publish with a path dependency"), 1)?;
+        ToolFlow::holds(beside.as_str(), Str::new("its dependency `brass` is not a package of the registry"), Str::new("publish with a path dependency"))?;
+
+        this.registry.list(Str::new("brass"), Str::new("0.1.0"), [Pair::<String, String>::new(String::from_str("gauge"), String::from_str("^1.0"))], Str::new(">=1.0.0"), false)?;
+        this.flow.exits(this.flow.cryo(this.flow.root.as_str(), Str::new("init band")), logs, Str::new("init band"), 0)?;
+        const band: String = f"{this.flow.root}/band";
+        this.cryo_in(band.as_str(), logs, Str::new("add brass"), Str::new("add brass"), 0)?;
+        this.write("band/src/main.cryo", "namespace Program;\n\nimport brass;\n\nfunction main() -> int {\n    return brass::value();\n}\n")?;
+        this.cryo_in(band.as_str(), logs, Str::new("run"), Str::new("run with brass"), 11 + 1)?;
+
+        const packages: PathBuf = PathBuf::from(this.flow.home.as_str()).join(Str::new("cache")).join(Str::new("src")).join(Str::new("registry"));
+        const unpacked: PathBuf = packages.join(RegistryFlow::package_directory(packages.as_path(), Str::new("brass-0.1.0-"))?.as_str());
+        const left_out: Array<string> = ["notes", "scratch.txt", "build", "brass-0.1.0.tar.zst"];
+        for (name in left_out) {
+            if (unpacked.join(Str::new(name)).as_path().exists()) { return Result::Err(f"publish: the archive holds {name}"); }
+        }
+        if (!unpacked.join(Str::new("docs")).join(Str::new("a.lib.md")).as_path().exists()) {
+            return Result::Err(String::from_str("publish: the archive does not hold docs/a.lib.md"));
+        }
+        return Result::Ok(());
+    }
+
+    /// What an owner does to a package, as the registry is asked for it, and
+    /// nothing once the token is forgotten.
+    private owning(&this, logs: &RunLogs) -> Result<(), String> {
+        mut reasoned: Job = this.flow.cryo(this.program.as_str(), Str::new("pkg yank brass 0.1.0 --reason"));
+        reasoned.argument(Str::new("it is \"flat\""));
+        this.flow.exits(reasoned, logs, Str::new("yank"), 0)?;
+        mut advised: Job = this.flow.cryo(this.program.as_str(), Str::new("pkg deprecate brass"));
+        advised.argument(Str::new("Use horn."));
+        this.flow.exits(advised, logs, Str::new("deprecate"), 0)?;
+        const steps: Array<(string, i32, string)> = [
+            ("pkg yank brass 0.1.0 --undo", 0, "no longer yanked"),
+            ("pkg yank brass 7.0.0", 1, "the package has no such version"),
+            ("pkg deprecate brass --undo", 0, "no longer deprecated"),
+            ("pkg owner brass --add friend", 0, "Invited friend to own brass"),
+            ("pkg owner brass --add someone", 0, "someone already owns brass"),
+            ("pkg owner brass --remove friend", 0, "Owners of brass:"),
+            ("pkg owner brass --add", 1, "--add takes a value"),
+            ("pkg yank brass", 1, "usage: cryo pkg"),
+            ("pkg logout", 0, "Forgot the token"),
+            ("pkg yank brass 0.1.0", 1, "this needs an API token"),
+            ("pkg logout", 0, "No token is kept"),
+        ];
+        for (step in steps.iterate_references()) {
+            const name: String = f"{step.0}";
+            const said: String = this.cryo(logs, Str::new(step.0), name.as_str(), step.1)?;
+            ToolFlow::holds(said.as_str(), Str::new(step.2), name.as_str())?;
+        }
+        const asked: Str = Str::new("PUT /api/v1/packages/brass/0.1.0\nPUT /api/v1/packages/brass/0.1.0/yank {\"reason\":\"it is \\\"flat\\\"\"}\nPUT /api/v1/packages/brass/deprecation {\"message\":\"Use horn.\"}\nDELETE /api/v1/packages/brass/0.1.0/yank\nDELETE /api/v1/packages/brass/deprecation\nPUT /api/v1/packages/brass/owners/friend\nPUT /api/v1/packages/brass/owners/someone\nDELETE /api/v1/packages/brass/owners/friend\n");
+        const changes: String = this.registry.changes();
+        if (changes.as_str() == asked) { return Result::Ok(()); }
+        return Result::Err(f"owning: the registry was asked\n{changes}\nexpected:\n{asked}");
+    }
+
+    /// The library `pack` makes and `publish` uploads.
+    private brass(&this) -> String { return f"{this.flow.root}/brass"; }
+
+    /// Write `text` to the file `path` below the scratch directory, making
+    /// the directories it is in.
+    private write(&this, path: Str, text: Str) -> Result<(), String> {
+        const file: PathBuf = PathBuf::from(this.flow.root.as_str()).join(path);
+        if (Directory::create_all(file.as_path().parent().unwrap()).is_err() || File::write_text(file.as_path(), text).is_err()) {
+            return Result::Err(f"cannot write {file.as_path().as_str()}");
+        }
+        return Result::Ok(());
+    }
+
+    private remove(&this, path: Str) -> Result<(), String> {
+        const file: PathBuf = PathBuf::from(this.flow.root.as_str()).join(path);
+        if (File::remove(file.as_path()).is_err()) { return Result::Err(f"cannot remove {file.as_path().as_str()}"); }
+        return Result::Ok(());
+    }
+
+    private bytes(&this, path: Str) -> Result<Array<u8>, String> {
+        const file: PathBuf = PathBuf::from(this.flow.root.as_str()).join(path);
+        return match (File::read_bytes(file.as_path())) {
+            Result::Ok(bytes) => { Result::Ok(bytes) }
+            Result::Err(_)    => { Result::Err(f"no file at {file.as_path().as_str()}") }
+        };
     }
 
     /// With nothing at the registry's address, all but an update still works.
@@ -264,7 +438,12 @@ public type struct RegistryFlow {
     /// The tool run as `cryo <words>` in the program's directory for the
     /// step `step`; its output when it exits `code`.
     private cryo(&this, logs: &RunLogs, words: Str, step: Str, code: i32) -> Result<String, String> {
-        return this.flow.exits(this.flow.cryo(this.program.as_str(), words), logs, step, code);
+        return this.cryo_in(this.program.as_str(), logs, words, step, code);
+    }
+
+    /// `cryo`, in `directory`.
+    private cryo_in(&this, directory: Str, logs: &RunLogs, words: Str, step: Str, code: i32) -> Result<String, String> {
+        return this.flow.exits(this.flow.cryo(directory, words), logs, step, code);
     }
 
     /// The directory in `packages` whose name starts with `start`; empty
