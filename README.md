@@ -222,8 +222,10 @@ system = ["sqlite3"]                   # system libraries, linked as -lsqlite3
 geometry = { git = "https://github.com/example/geometry.git", tag = "v0.1.0" }
 ```
 
-A dependency is a git repository pinned by `version`, `tag`, `branch` or
-`rev`. `cryo fetch` resolves them, writes `cryoconfig.lock` with each
+A dependency is a git repository at a `tag`, `branch` or `rev`, a directory
+(`path`), or a package of the registry at a version requirement
+(`name = "^0.1"`), which a build takes from the cache: `cryo fetch` does not
+download one yet. `cryo fetch` resolves them, writes `cryoconfig.lock` with each
 dependency's commit and content hash, and caches the sources under
 `$CRYO_HOME` (else `$XDG_CACHE_HOME/cryo`, else `~/.cache/cryo`). More targets
 are declared with `[lib]` and `[[bin]]`. `cryo help config` lists every key,
