@@ -206,11 +206,23 @@ prod_add_path() {
     log_info "open a new shell or run:  source ${rc/#$HOME/\~}"
 }
 
+# Put back an install that was moved aside and that nothing replaced: the swap
+# failed, or this run or an earlier one was stopped in it.
+prod_restore() {
+    if [ ! -e "$INSTALL_ROOT" ] && [ -e "${INSTALL_ROOT}.old" ]; then mv "${INSTALL_ROOT}.old" "$INSTALL_ROOT"; fi
+}
+
+prod_leave() {
+    prod_restore || true
+    rm -rf "$tmp" ${incoming:+"$incoming"}
+}
+
 prod_install() {
     command -v tar  >/dev/null 2>&1 || die "tar is required."
     command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required."
 
-    # `tmp` is global: the EXIT trap that removes it runs after this returns.
+    # `tmp` and `incoming` are global: the EXIT trap that removes them runs
+    # after this returns.
     local target ver tarball url source
     target="$(prod_detect_target)"
     if [ -n "$ARCHIVE" ]; then
@@ -230,7 +242,6 @@ prod_install() {
 
     prod_refuse_foreign "$INSTALL_ROOT"
     prod_refuse_foreign "${INSTALL_ROOT}.old"
-    prod_refuse_foreign "${INSTALL_ROOT}.new"
 
     if [ $UPGRADE -eq 0 ]; then
         echo "This installer will:"
@@ -247,7 +258,8 @@ prod_install() {
     fi
 
     tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp" "${INSTALL_ROOT}.new"' EXIT
+    incoming=""
+    trap prod_leave EXIT
 
     if [ -n "$ARCHIVE" ]; then
         cp "$ARCHIVE" "${tmp}/${tarball}"
@@ -287,29 +299,25 @@ prod_install() {
     ver="$(cat "${tmp}/stage/VERSION")"
 
     mkdir -p "$(dirname "$INSTALL_ROOT")"
-    rm -rf "${INSTALL_ROOT}.old" "${INSTALL_ROOT}.new"
     # The temporary directory may be on another filesystem, from which a move
     # is a copy that can fail part way.  So the new tree is completed beside
     # the install first, and the two renames that follow replace it whole.
-    mv "${tmp}/stage" "${INSTALL_ROOT}.new" \
-        || die "could not write ${INSTALL_ROOT}.new; ${INSTALL_ROOT} is unchanged."
+    incoming="$(mktemp -d "${INSTALL_ROOT}.new.XXXXXX")" && mv "${tmp}/stage" "${incoming}/tree" \
+        || die "could not write the new install beside ${INSTALL_ROOT}, so it is unchanged."
+    # The compiler needs nothing of this system; `cryo` needs its OpenSSL,
+    # which install-dependencies.sh sees to.
+    "${incoming}/tree/bin/cryoc" --version >/dev/null 2>&1 \
+        || die "the new cryoc does not start on this machine, so ${INSTALL_ROOT} is unchanged."
+    prod_restore
+    rm -rf "${INSTALL_ROOT}.old"
     if [ -e "$INSTALL_ROOT" ]; then
         mv "$INSTALL_ROOT" "${INSTALL_ROOT}.old" \
-            || die "could not move ${INSTALL_ROOT} aside; it is unchanged."
+            || die "could not move ${INSTALL_ROOT} aside, so it is unchanged."
     fi
-    if ! mv "${INSTALL_ROOT}.new" "$INSTALL_ROOT"; then
-        [ ! -e "${INSTALL_ROOT}.old" ] || mv "${INSTALL_ROOT}.old" "$INSTALL_ROOT"
-        die "could not put the new install at ${INSTALL_ROOT}."
-    fi
+    mv "${incoming}/tree" "$INSTALL_ROOT" \
+        || die "could not put the new install at ${INSTALL_ROOT}, so the one there before is put back."
     rm -rf "${INSTALL_ROOT}.old"
-    chmod +x "${INSTALL_ROOT}/bin/cryo" "${INSTALL_ROOT}/bin/cryoc" 2>/dev/null || true
     log_ok "installed to ${INSTALL_ROOT}"
-
-    # Post-install verification: the installed compiler must actually run.  It
-    # needs nothing of this system; `cryo` needs its OpenSSL, which
-    # install-dependencies.sh sees to.
-    "${INSTALL_ROOT}/bin/cryoc" --version >/dev/null 2>&1 \
-        || die "post-install verification failed: '${INSTALL_ROOT}/bin/cryoc --version' did not run. The download may be corrupted - re-run the installer."
 
     [ $UPGRADE -eq 1 ] || prod_add_path "${INSTALL_ROOT}/bin"
 
@@ -485,6 +493,9 @@ if [ "$MODE" = "dev" ]; then
     dev_run
 else
     INSTALL_ROOT="${PREFIX:-$HOME/.cryo}"
+    # What is put beside the install is named after it.
+    while [ "${INSTALL_ROOT%/}" != "$INSTALL_ROOT" ]; do INSTALL_ROOT="${INSTALL_ROOT%/}"; done
+    [ -n "$INSTALL_ROOT" ] || die "/ is the whole file system. Name a directory with --prefix=<dir>."
     case "$ACTION" in
         install)   prod_install ;;
         uninstall) prod_uninstall ;;
