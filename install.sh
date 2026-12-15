@@ -209,7 +209,7 @@ prod_add_path() {
 # Put back an install that was moved aside and that nothing replaced: the swap
 # failed, or this run or an earlier one was stopped in it.
 prod_restore() {
-    if [ ! -e "$INSTALL_ROOT" ] && [ -e "${INSTALL_ROOT}.old" ]; then mv "${INSTALL_ROOT}.old" "$INSTALL_ROOT"; fi
+    if [ ! -e "$INSTALL_ROOT" ] && [ -e "${INSTALL_ROOT}.old" ]; then mv -T "${INSTALL_ROOT}.old" "$INSTALL_ROOT"; fi
 }
 
 prod_leave() {
@@ -311,11 +311,11 @@ prod_install() {
     prod_restore
     rm -rf "${INSTALL_ROOT}.old"
     if [ -e "$INSTALL_ROOT" ]; then
-        mv "$INSTALL_ROOT" "${INSTALL_ROOT}.old" \
+        mv -T "$INSTALL_ROOT" "${INSTALL_ROOT}.old" \
             || die "could not move ${INSTALL_ROOT} aside, so it is unchanged."
     fi
-    mv "${incoming}/tree" "$INSTALL_ROOT" \
-        || die "could not put the new install at ${INSTALL_ROOT}, so the one there before is put back."
+    mv -T "${incoming}/tree" "$INSTALL_ROOT" \
+        || die "could not put the new install at ${INSTALL_ROOT}, so what was there before stays."
     rm -rf "${INSTALL_ROOT}.old"
     log_ok "installed to ${INSTALL_ROOT}"
 

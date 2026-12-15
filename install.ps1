@@ -137,12 +137,25 @@ function Resolve-Link($directory) {
 }
 $tree = Resolve-Link $Prefix
 
-# There while the install is replaced, and left by a run that was stopped in
-# it: what is at the prefix is then part of an install, which installing again
-# completes, and so is what that run put beside it.
+# Whether `directory` holds nothing but entries an install has, if not all.
+function Test-IsPartOfInstall($directory) {
+    $entries = @("bin", "lib", "runtime", "stdlib", "LICENSE", "THIRD_PARTY_LICENSES", "VERSION",
+                 "install-dependencies.ps1", "user-setup.ps1")
+    return -not (Get-ChildItem -LiteralPath $directory -Force | Where-Object { $entries -notcontains $_.Name })
+}
+
+# There while the two trees are moved, and left by a run that was stopped in
+# it: what is at the prefix may then be part of an install, which installing
+# again completes, and so may what that run put beside it.
 $replacing = "$tree.replacing"
 $stopped = Test-Path -LiteralPath $replacing
-if ($Uninstall -or -not $stopped) { Assert-NotForeign $Prefix }
+if ($stopped -and $Uninstall) {
+    Die ("an installation at $Prefix was stopped part way. Run this installer again to complete it, then uninstall, " +
+         "or delete $replacing if what is there is not Cryo's.")
+}
+$isPart = $stopped -and (-not (Test-Path -LiteralPath $tree) -or
+                         ((Test-Path -LiteralPath $tree -PathType Container) -and (Test-IsPartOfInstall $tree)))
+if (-not $isPart) { Assert-NotForeign $Prefix }
 
 # Windows lets a running program's file be renamed, but neither deleted nor
 # carried along when a directory holding it is renamed.  So a tree is moved
@@ -180,13 +193,15 @@ function Remove-Replaced($directory) {
 }
 
 # The installs replaced here before that were still in use then, and what a run
-# that was stopped left.
+# that was stopped left.  A tree still being written may be another run's, so
+# only one an hour old is taken for left.
 function Remove-Leftovers {
     $name = [regex]::Escape((Split-Path $tree -Leaf))
     Get-ChildItem -LiteralPath (Split-Path $tree) -Directory -Force -ErrorAction SilentlyContinue |
         Where-Object {
-            ($_.Name -match "^$name\.old(\.\d+)?$" -and ($stopped -or (Test-IsInstall $_.FullName))) -or
-            ($_.Name -match "^$name\.new\.\w{8}\.\w{3}$" -and $stopped)
+            ($_.Name -match "^$name\.old(\.\d+)?$" -and ((Test-IsInstall $_.FullName) -or ($stopped -and (Test-IsPartOfInstall $_.FullName)))) -or
+            ($_.Name -match "^$name\.new\.\w{8}\.\w{3}$" -and $_.CreationTime -lt (Get-Date).AddHours(-1) -and
+             (Test-IsPartOfInstall $_.FullName))
         } |
         ForEach-Object { Remove-Replaced $_.FullName }
 }
@@ -207,6 +222,8 @@ function Undo-Replacement {
         Remove-Item -LiteralPath $outgoing -Recurse -Force -ErrorAction SilentlyContinue
     }
     $swap.Phase = 0
+    # What an earlier run left in part is in part again.
+    if (-not $stopped) { Remove-Item -LiteralPath $replacing -Force -ErrorAction SilentlyContinue }
 }
 
 # A path as `&` takes it, which reads `[` in one as a pattern.
@@ -318,8 +335,6 @@ try {
     # on another volume, so the new one is first copied beside the install.
     New-Item -ItemType Directory -Path (Split-Path $tree) -Force | Out-Null
     $incoming = "$tree.new." + [System.IO.Path]::GetRandomFileName()
-    try { [System.IO.File]::WriteAllText($replacing, "") }
-    catch { Die "could not write $replacing, so $Prefix is unchanged: $_" }
     try { Copy-Item -LiteralPath $top.FullName -Destination $incoming -Recurse -Force }
     catch { Die "could not write $incoming, so $Prefix is unchanged: $_" }
     $started = $false
@@ -332,11 +347,13 @@ try {
     $outgoing = "$tree.old"
     for ($count = 1; Test-Path -LiteralPath $outgoing; $count++) { $outgoing = "$tree.old.$count" }
     try {
+        [System.IO.File]::WriteAllText($replacing, "")
         $swap.Phase = 1
         if (Test-Path -LiteralPath $tree) { Move-Contents $tree $outgoing }
         $swap.Phase = 2
         Move-Contents $incoming $tree
         $swap.Phase = 0
+        Remove-Item -LiteralPath $replacing -Force -ErrorAction SilentlyContinue
     } catch {
         $why = $_
         try { Undo-Replacement }
@@ -360,7 +377,6 @@ try {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     if ($incoming -and -not $swap.Failed) {
         Remove-Item -LiteralPath $incoming -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $replacing -Force -ErrorAction SilentlyContinue
     }
 }
 
