@@ -22,6 +22,10 @@ The section of a version is the body of its GitHub release.
 
 ### Fixed
 
+- On Windows a program that defines its own `__cryo_alloc` or
+  `__cryo_dealloc` links even when it, or the standard library, calls
+  `__cryo_out_of_memory`; the runtime's definitions collided with the
+  program's.
 - A writable pointer to a function pointer is written `mut ((i32) -> void)*`,
   and `cryo vendor` writes C's `void (**)(int)` that way; it wrote a form
   the parser refused.
