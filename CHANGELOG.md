@@ -28,6 +28,10 @@ The section of a version is the body of its GitHub release.
 
 ### Fixed
 
+- On Windows a program that defines its own `__cryo_alloc` or
+  `__cryo_dealloc` links even when it, or the standard library, calls
+  `__cryo_out_of_memory`; the runtime's definitions collided with the
+  program's.
 - A writable pointer to a function pointer is written `mut ((i32) -> void)*`,
   and `cryo vendor` writes C's `void (**)(int)` that way; it wrote a form
   the parser refused.
@@ -35,6 +39,10 @@ The section of a version is the body of its GitHub release.
   `W0011` once per function: two declarations of a C function clash only
   when C passes them differently, and a clash in an imported header is
   reported at the `extern module` statement.
+- `cryo check`, `cryo interpret` and the editor refuse a thread-local
+  initialized by a value computed at program start (`E0646`), and a
+  freestanding program's global so initialized (`E0648`), as a build does;
+  they accepted both.
 - `std::ffi::libc`'s wide-character functions (`mbtowc`, `wctomb`,
   `mbstowcs`, `wcstombs`) take a 16-bit `wchar_t` on Windows, as C declares
   them there; they took a 32-bit one on every OS.

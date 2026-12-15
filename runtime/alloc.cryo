@@ -1,179 +1,28 @@
-///! runtime/alloc — the runtime's global allocator.
+///! runtime/alloc - the runtime's `__cryo_alloc`, the weak, replaceable
+///! allocator lang item (see `abi/lang_items.def`). `![weak]` linkage lets a
+///! program supply its own definition to replace this one.
 ///!
-///! Defines the weak, user-overridable allocator lang items (see
-///! `abi/lang_items.def`): `__cryo_alloc(size, align)` and
-///! `__cryo_dealloc(ptr, size, align)`. `![weak]` linkage lets a user object
-///! supply its own strong definition to replace this one wholesale.
+///! A `new` in a build where no declaration claims the `alloc` language item -
+///! a build without the standard library - comes here, so every configuration
+///! defines it. Where its regions come from is `region.cryo`'s.
 ///!
-///! A `new` or `delete` in a build where no declaration claims the `alloc` or
-///! `dealloc` language item - a build without the standard library - comes
-///! here, so every configuration defines both. Only where a region comes
-///! from differs:
-///!
-///!   - freestanding: no libc, so straight from the OS, one mapping per
-///!     allocation: Linux `mmap`/`munmap` syscalls, Windows kernel32
-///!     `VirtualAlloc`/`VirtualFree`;
-///!   - hosted: libc's `malloc` and `free`, which the hosted runtime is
-///!     linked beside.
-///!
-///! Each allocation stores a 16-byte header immediately below the returned
-///! pointer — `[region_base @-16][region_total @-8]` — so `__cryo_dealloc` can
-///! release the exact region regardless of the requested alignment (the
-///! region's base is aligned only as its source aligns it, and the returned
-///! pointer is bumped up to satisfy `align`, so the base is not recoverable
-///! from the user pointer alone).
-///!
-///! It also defines `__cryo_out_of_memory(size)`, the report an allocator
-///! gives instead of a null when `new` asked and there is no memory.
+///! Each replaceable symbol is an object of its own (`__cryo_dealloc` is
+///! `dealloc.cryo`'s, and `__cryo_out_of_memory`, which a replacing allocator
+///! may call, is `out_of_memory.cryo`'s), so a program that replaces one
+///! links the runtime's others without a second definition of the one it
+///! replaced: a weak definition in COFF does not yield to a program's own
+///! once its object is linked.
 
 namespace CryoRt::Alloc;
 
 import CryoRt::Sys;
-
-const MMAP:          i64 = 0x9;
-const MUNMAP:        i64 = 0xb;
-const PROT_READ:     i64 = 1 << 0;
-const PROT_WRITE:    i64 = 1 << 1;
-const MAP_PRIVATE:   i64 = 1 << 1;
-const MAP_ANONYMOUS: i64 = 1 << 5;
-
-// --- Linux OS primitives (raw mmap/munmap) ----------------------------------
-
-/// Map `len` bytes of anonymous, writable memory. Returns the base address, or
-/// a negative value (`-errno`) on failure. `mmap` (syscall 9) takes its 4th
-/// argument in r10 (not rcx); rdi/r9 are zeroed as scratch and declared
-/// clobbered so the allocator does not corrupt caller state on return.
-![config(no_runtime)] ![config(linux)]
-function os_map(len: u64) -> i64 {
-    const nr:    i64 = MMAP;
-    const prot:  i64 = PROT_READ | PROT_WRITE;
-    const flags: i64 = MAP_PRIVATE | MAP_ANONYMOUS;
-    const fd:    i64 = -1;
-    mut ret: i64 = 0;
-
-    ![arch(x86_64, intel)]
-    ![clobber(rcx, r11, rdi, r9, memory)]
-    asm {
-        mov rax, ${nr:"rax"}
-        xor rdi, rdi
-        mov rsi, ${len:"rsi"}
-        mov rdx, ${prot:"rdx"}
-        mov r10, ${flags:"r10"}
-        mov r8,  ${fd:"r8"}
-        xor r9, r9
-        syscall
-        mov ${=ret:"rax"}, rax
-    }
-
-    return ret;
-}
-
-/// Unmap a mapping previously returned by `os_map`. `munmap` (syscall 11).
-![config(no_runtime)] ![config(linux)]
-function os_unmap(addr: i64, len: u64) -> void {
-    const nr: i64 = MUNMAP;
-    mut ret: i64 = 0;
-    
-    ![arch(x86_64, intel)]
-    ![clobber(rcx, r11, memory)]
-    asm {
-        mov rax, ${nr:"rax"}
-        mov rdi, ${addr:"rdi"}
-        mov rsi, ${len:"rsi"}
-        syscall
-        mov ${=ret:"rax"}, rax
-    }
-}
-
-// --- Windows OS primitives (VirtualAlloc/VirtualFree) -----------------------
-
-/// kernel32 virtual-memory API. `VirtualAlloc(NULL, size, MEM_COMMIT|
-/// MEM_RESERVE, PAGE_READWRITE)` returns the base or 0 on failure;
-/// `VirtualFree(base, 0, MEM_RELEASE)` releases the whole reservation.
-![config(windows)]
-extern "C" {
-    function VirtualAlloc(addr: i64, size: u64, alloc_type: u32, protect: u32) -> i64;
-    function VirtualFree(addr: i64, size: u64, free_type: u32) -> i32;
-}
-
-![config(no_runtime)] ![config(windows)]
-function os_map(len: u64) -> i64 {
-    const MEM_COMMIT:         u32 = 1 << 12;
-    const MEM_RESERVE:        u32 = 1 << 13;
-    const MEM_COMMIT_RESERVE: u32 = MEM_COMMIT | MEM_RESERVE;
-    const PAGE_READWRITE:     u32 = 1 << 2;
-    const base: i64 = VirtualAlloc(0, len, MEM_COMMIT_RESERVE, PAGE_READWRITE);
-    // VirtualAlloc returns 0 on failure; map that to the negative sentinel the
-    // shared code checks, so both OSes share one failure test.
-    if (base == 0) { return -1; }
-    return base;
-}
-
-![config(no_runtime)] ![config(windows)]
-function os_unmap(addr: i64, len: u64) -> void {
-    const MEM_RELEASE: u32 = 1 << 15;
-    // With MEM_RELEASE the size must be 0 and the whole reservation is freed.
-    VirtualFree(addr, 0, MEM_RELEASE);
-}
-
-// --- Hosted primitives (libc malloc/free) -----------------------------------
-
-![config(not(no_runtime))]
-extern "C" {
-    function malloc(size: u64) -> mut void*;
-    function free(ptr: mut void*) -> void;
-}
-
-/// Take `len` bytes from libc's heap. Returns the base address, or -1 when
-/// libc has no memory to give. A hosted program is linked beside libc, whose
-/// heap is shared with every other allocation in the process, so a region per
-/// allocation costs one `malloc`, not one OS mapping.
-![config(not(no_runtime))]
-function os_map(len: u64) -> i64 {
-    const base: mut void* = malloc(len);
-    if (base == null) { return -1; }
-    return base as i64;
-}
-
-/// Return a region taken by `os_map` to libc's heap.
-![config(not(no_runtime))]
-function os_unmap(addr: i64, len: u64) -> void {
-    free(addr as mut void*);
-}
-
-// --- Configuration-agnostic allocator ---------------------------------------
+import CryoRt::Region;
 
 /// The panic funnel, defined by the panic strategy the build is compiled
 /// with (`panic/abort` or `panic/unwind`).
 extern "C" {
     function __cryo_panic(msg: string, loc: Sys::Location*) -> never;
-}
-
-/// Round `x` up to a multiple of `a` (a power of two, >= 1).
-function align_up(x: u64, a: u64) -> u64 {
-    return (x + a - 1) & ~(a - 1);
-}
-
-/// The bytes of header every allocation carries below its pointer.
-const HEADER_SIZE: u64 = 16;
-
-/// Report that an allocation of `size` bytes found no memory -
-/// "out of memory allocating <size> bytes" - and end the process with the
-/// panic exit code (101) without unwinding: an unwind runs drops, and a drop
-/// may need memory. The report is built on the stack, so it allocates
-/// nothing. Every allocator that must not hand `new` a null calls it: this
-/// one, and the standard library's `alloc` language item.
-![no_mangle]
-function __cryo_out_of_memory(size: u64) -> never {
-    mut report: [u8; 64] = [0; 64];
-    mut pos: u64 = 0;
-    Sys::append_cstr(&report[0], &pos, "out of memory allocating ");
-    Sys::append_u64(&report[0], &pos, size);
-    Sys::append_cstr(&report[0], &pos, " bytes");
-    report[pos] = 10;   // '\n'
-    pos = pos + 1;
-    Sys::write_all(&report[0] as i64, pos);
-    Sys::end_panicking_process();
+    function __cryo_out_of_memory(size: u64) -> never;
 }
 
 /// Allocate `size` bytes aligned to `align`. Weak + unmangled so a user object
@@ -206,27 +55,14 @@ function __cryo_alloc(size: u64, align: u64) -> mut u8* {
     }
     // Header and slack together are below 2^64 (`a` is at most 2^63), so a
     // sum that wraps wraps once and comes out smaller than `size`.
-    const total: u64 = size + HEADER_SIZE + a;
+    const total: u64 = size + Region::HEADER_SIZE + a;
     if (total < size) { __cryo_out_of_memory(size); }
-    const base: i64 = os_map(total);
+    const base: i64 = Region::os_map(total);
     if (base < 0) { __cryo_out_of_memory(size); }
-    const user: u64 = align_up((base as u64) + HEADER_SIZE, a);
+    const user: u64 = Region::align_up((base as u64) + Region::HEADER_SIZE, a);
     // Header just below the user pointer: h[0] = base, h[1] = total.
-    const h: mut u64* = (user - HEADER_SIZE) as mut u64*;
+    const h: mut u64* = (user - Region::HEADER_SIZE) as mut u64*;
     h[0] = base as u64;
     h[1] = total;
     return user as mut u8*;
-}
-
-/// Free a pointer returned by `__cryo_alloc`. `size`/`align` are ignored — the
-/// header is authoritative — but kept in the signature to match the lang-item
-/// ABI (and a future sized-free allocator). A null pointer is a no-op.
-![weak] ![no_mangle]
-function __cryo_dealloc(ptr: u8*, size: u64, align: u64) -> void {
-    if (ptr == null) { return; }
-    const u: u64 = ptr as u64;
-    const h: u64* = (u - 16) as u64*;
-    const base:  u64 = h[0];
-    const total: u64 = h[1];
-    os_unmap(base as i64, total);
 }
