@@ -93,10 +93,10 @@ MSI or a downloaded `cryo.exe` with "Windows protected your PC". To run it
 anyway, choose **More info**, then **Run anyway**. A browser may also flag
 the download as uncommon; keep it from the browser's download list.
 
-The `cryo` command reaches the package registry through OpenSSL 3. Windows
-installs carry it. On Linux it is the system's, so `cryo` runs on a system with
-OpenSSL 3 and glibc 2.34 or newer, such as Ubuntu 22.04, Debian 12, Fedora or
-RHEL 9.
+The `cryo` command reaches the package registry through OpenSSL. Windows
+installs carry OpenSSL 4.1. On Linux it is the system's, so `cryo` runs on a
+system with OpenSSL 3 and glibc 2.34 or newer, such as Ubuntu 22.04, Debian 12,
+Fedora or RHEL 9.
 
 A compiled program is linked by a C toolchain. The installer builds and runs a
 test program with the installed compiler, and if that fails it offers to

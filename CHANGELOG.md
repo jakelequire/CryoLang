@@ -79,7 +79,7 @@ constant.
 - On Linux the `cryo` command loads the system's OpenSSL 3, and needs glibc
   2.34 or newer; `cryoc` and `cryolsp` are static, as before. The installer
   offers to install OpenSSL where it is missing, and the `.deb` depends on it.
-  On Windows its two DLLs are installed beside `cryo.exe`.
+  On Windows the two DLLs of OpenSSL 4.1 are installed beside `cryo.exe`.
 - A constant bound from a C header, by `extern module` or `cryo vendor`,
   has the type C gives it. Integer arithmetic in a macro takes its C type:
   `#define SIZE_UNKNOWN (0ULL - 1)` is now a `u64` holding 2^64 - 1, where
