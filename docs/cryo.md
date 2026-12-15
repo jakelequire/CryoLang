@@ -2677,7 +2677,7 @@ A static method takes no receiver, so it is never called through a value: `p.ori
 
 ### 8.5 Struct Literals
 
-A struct literal names each field inside braces. Field order does not need to match declaration order, but every non-defaulted field must be specified.
+A struct literal names each field inside braces. Field order does not need to match declaration order, but every non-defaulted field must be specified. The values are evaluated in the order the literal writes them, and each is stored in its field as soon as it is evaluated.
 
 ```cryo
 type struct Point { x: int; y: int; }
