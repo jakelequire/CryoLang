@@ -354,6 +354,14 @@ type struct MoveChecker {
     /// name's own type.  Giving the name away would take that value apart.
     pat_binding_drop_owners: [TypeRef];
     pat_binding_types:       [TypeRef];
+    /// Parallel to `pat_binding_keys`: the field a `match` used as a value
+    /// binds the name out of, in place, or null.  Such a subject is the
+    /// field itself, still owned by its struct, so giving the name away
+    /// leaves the struct to release it again.
+    pat_binding_value_match_fields: [ExpressionNode*];
+    /// The field subject of the `match` used as a value whose arms are
+    /// being registered, or null.
+    registering_value_match_field: ExpressionNode*;
 
     /// Partial-move set: parallel arrays recording a non-Copy *droppable*
     /// FIELD moved out of a non-`Drop` owned local (a partial move, the
@@ -528,6 +536,8 @@ type struct MoveChecker {
             pat_binding_subjects: [],
             pat_binding_drop_owners: [],
             pat_binding_types:       [],
+            pat_binding_value_match_fields: [],
+            registering_value_match_field:  null,
             pm_binding:         [],
             pm_field:           [],
             pm_site:            [],
@@ -600,6 +610,8 @@ type struct MoveChecker {
         this.pat_binding_subjects = [];
         this.pat_binding_drop_owners = [];
         this.pat_binding_types       = [];
+        this.pat_binding_value_match_fields = [];
+        this.registering_value_match_field  = null;
         this.pm_binding         = [];
         this.pm_field           = [];
         this.pm_site            = [];
@@ -777,6 +789,7 @@ type struct MoveChecker {
         this.pat_binding_subjects.push(subject_key);
         this.pat_binding_drop_owners.push(drop_owner);
         this.pat_binding_types.push(binding_ty);
+        this.pat_binding_value_match_fields.push(this.registering_value_match_field);
     }
 
     /// A name a pattern bound is given away at `span`: its arm takes the
@@ -792,6 +805,10 @@ type struct MoveChecker {
             if (this.pat_binding_keys[i] != key) { continue; }
             if (this.pat_binding_drop_owners[i].is_valid() && !this.suppress_emit) {
                 this.emit_payload_move_out_error(span, this.pat_binding_drop_owners[i], this.pat_binding_types[i]);
+            }
+            const field_subject: ExpressionNode* = this.pat_binding_value_match_fields[i];
+            if (field_subject != null && !this.suppress_emit) {
+                this.emit_value_match_field_move_out(span, field_subject, this.pat_binding_types[i]);
             }
             this.pat_binding_arms[i].takes_apart = true;
             const subject_key: u64 = this.pat_binding_subjects[i];
@@ -828,6 +845,7 @@ type struct MoveChecker {
             this.pat_binding_subjects.pop();
             this.pat_binding_drop_owners.pop();
             this.pat_binding_types.pop();
+            this.pat_binding_value_match_fields.pop();
         }
     }
 
@@ -2981,10 +2999,19 @@ type struct MoveChecker {
     /// statement form so a double-move within an arm, or a move in an arm
     /// reused after the match, is caught.  `result` says whether the value
     /// an arm yields is moved out of the match.
+    ///
+    /// A field of an owned local as the subject is accepted as a move of the
+    /// field out of the local, as in the statement form.  The statement form
+    /// holds the field in a local of its own, which an arm giving a payload
+    /// away takes apart; this form binds the payloads in the field itself,
+    /// so giving one away is refused (`emit_value_match_field_move_out`).
     read_match(mut &this, m: MatchExpr*, result: BranchResult) -> void {
         if (m == null) { return; }
+        mut field_subject: ExpressionNode* = null;
         if (m.subject != null) {
+            const tracked_before: i64 = this.pm_binding.length();
             this.check_subject_move_out(m.subject);
+            if (this.pm_binding.length() > tracked_before) { field_subject = m.subject; }
             this.walk_expr_read(m.subject);
         }
         const pat_snap: i64 = this.pat_binding_keys.length();
@@ -2992,7 +3019,10 @@ type struct MoveChecker {
         for (mut i: i64 = 0; i < m.arms.length(); i++) {
             const arm: mut MatchArmNode* = m.arms[i];
             if (arm != null) {
+                const outer_field: ExpressionNode* = this.registering_value_match_field;
+                this.registering_value_match_field = field_subject;
                 this.register_arm_pat_bindings(arm, m.subject);
+                this.registering_value_match_field = outer_field;
                 // Guard runs before the body; walk as a read (see the
                 // statement-match handler for the rationale).
                 if (arm.guard != null) { this.walk_expr_read(arm.guard); }
@@ -3698,6 +3728,33 @@ type struct MoveChecker {
             fmt::format("giving this away takes the `%s` apart, but its `drop` runs over the whole value", owner));
         diag = diag.help(
             "a value whose type implements `Drop` is never taken apart: borrow the payload, or clone it; a `match` on a borrow (`match (&value)`) binds the payloads without owning them");
+        this.ctx.emit_diagnostic(this.with_clone_hint(diag, binding_ty, moved_at, null));
+        this.fired += 1;
+        this.fatal += 1;
+    }
+
+    /// E0453: a payload bound out of `subject`, a field of an owned local
+    /// matched by a `match` used as a value, given away at `moved_at`.  The
+    /// arms bind the payload in the field itself, which the local still
+    /// owns and releases when it goes out of scope, so the payload would be
+    /// released twice.
+    emit_value_match_field_move_out(mut &this, moved_at: SourceSpan, subject: ExpressionNode*,
+                                    binding_ty: TypeRef) -> void {
+        const ma: MemberAccessExpr* = ExpressionNode::member_access_of(subject);
+        const owner: IdentifierExpr* = if (ma != null) { ExpressionNode::identifier_of(ma.object) } else { null as IdentifierExpr* };
+        if (ma == null || owner == null) { return; }
+        const owner_name: string = this.intern.resolve(owner.name);
+        const field: string = this.intern.resolve(ma.member);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE,
+            fmt::format("cannot move a payload out of `%s.%s` in a `match` used as a value", owner_name, field));
+        diag = diag.at_with_label(moved_at,
+            fmt::format("giving this away moves it out of `%s.%s`, which `%s` still releases (double free)",
+                owner_name, field, owner_name));
+        diag = diag.also_at(subject.span, "the arms bind the payload in the field itself");
+        diag = diag.help_with_example(
+            "move the field into a local of its own first, and match on that",
+            fmt::format("const %s = %s.%s;", field, owner_name, field));
+        diag = diag.help("or match on a borrow of the field and clone what you keep");
         this.ctx.emit_diagnostic(this.with_clone_hint(diag, binding_ty, moved_at, null));
         this.fired += 1;
         this.fatal += 1;

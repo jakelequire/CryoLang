@@ -34,7 +34,7 @@ import compiler::types::{
 };
 import compiler::resolver::{ symbol_str, intern_table, qualified_name, mangled_name };
 import compiler::ast::{
-    declaration, expression, LiteralKind, MemberPin, NamedAnnotation, node, statement, TraitBound, TraitRef, TypeAnnotation,
+    ArgBinding, declaration, expression, LiteralKind, MemberPin, NamedAnnotation, node, statement, TraitBound, TraitRef, TypeAnnotation,
     Visibility
 };
 import compiler::ast::node_locator::{ annotation_span };
@@ -11408,7 +11408,39 @@ type struct CallResolver {
             sema_copy_type_refs(&et.variants[vi].payload_types)
         };
         this.check_args_against_params(visitor, &call.arguments, payload.as_slice());
+        this.borrow_values_for_reference_payloads(call, payload.as_slice());
         return true;
+    }
+
+    /// A value given for a payload that is a reference to its type is
+    /// borrowed, as an argument is for a reference parameter: the payload
+    /// holds the value's address (`autoref`).  A payload outlives the
+    /// construction, so a borrow it holds is written out (`&value`), and
+    /// one left unwritten warns (W0023); a later release refuses it.
+    borrow_values_for_reference_payloads(mut &this, call: CallExpr*, payload: &Slice<TypeRef>) -> void {
+        for (mut i: i64 = 0; i < call.arguments.length() && i < payload.length(); i++) {
+            const arg: mut ExpressionNode* = call.arguments[i];
+            if (arg == null || !arg.resolved_type.is_valid()) { continue; }
+            const pt: Type* = this.arena.lookup(payload[i]);
+            if (pt == null || pt.kind != TypeKind::Reference) { continue; }
+            const referent: TypeRef = pt.as_reference().referent;
+            const at: Type* = this.arena.lookup(arg.resolved_type);
+            if (at == null) { continue; }
+            if ((at.kind == TypeKind::Reference || at.kind == TypeKind::Pointer)
+                    && !arg.resolved_type.equals(referent)) {
+                continue;
+            }
+            if (!this.checker.is_same_type(arg.resolved_type, referent)) { continue; }
+            arg.autoref = true;
+            arg.arg_binding = ArgBinding::Borrowed;
+            const shown: string = this.ctx.type_resolver.message_display(payload[i]);
+            mut d: Diagnostic = Diagnostic::warning(ErrorCode::W0023_PAYLOAD_BORROWS_UNWRITTEN,
+                f"this value is borrowed for a payload of type `{shown}`");
+            d = d.at_with_label(arg.span, "the payload holds this value's address, not the value");
+            d = d.help("write the borrow: a value given where a variant's payload is a reference will be refused in a later release");
+            d = d.suggest(Suggestion::machine_applicable(arg.span.start_point(), "&", "borrow it"));
+            this.ctx.emit_diagnostic(d);
+        }
     }
 
     /// E0307 at each recorded variant still typed as its generic enum: no
