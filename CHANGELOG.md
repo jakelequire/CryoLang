@@ -129,6 +129,8 @@ constant.
   `__cryo_dealloc` links even when it, or the standard library, calls
   `__cryo_out_of_memory`; the runtime's definitions collided with the
   program's.
+- On Windows a `![weak]` function gives way to another module's definition of
+  its link name. The program failed at the link with a `multiple definition`.
 - A C function's array parameter (`unsigned short state[3]`, as glibc declares
   `erand48`) is imported as the pointer C passes. It was imported as an array
   passed by value, so the function read its address from the elements. One
