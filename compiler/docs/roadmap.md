@@ -202,8 +202,10 @@ A forced unwind will also release what the frame that catches it owns.
   glibc. A musl build, or one linked dynamically against the system glibc,
   is planned.
 - **macOS and ARM64.**
-- **A package registry.** Dependencies come from git today, pinned by a lock
-  file. A registry will let a dependency be named by version.
+- **A package registry.** A dependency can be named by version, and builds
+  from the cache at the version its lock records. `cryo fetch` is to download
+  packages from the registry, and commands to add, search and publish them are
+  to follow.
 - Two major versions of one library in one build.
 
 ## Testing

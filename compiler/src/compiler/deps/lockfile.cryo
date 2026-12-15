@@ -7,6 +7,11 @@
 ///!     most recent `cryo fetch` / `cryo update`, with the content hash of the
 ///!     commit's files, which every build checks the cache against (path deps
 ///!     are not pinned).
+///!   - `registry` - each registry package by name, with its version, the
+///!     checksum of its archive and the content hash of its files.  Present
+///!     only in a project that has registry dependencies, whose lock is then
+///!     schema 4; any other lock is written as schema 3, which a 1.0 compiler
+///!     reads.
 ///!   - `vendor` - each imported `vendor::<Name>` binding pinned by the CONTENT
 ///!     HASH of the generated `.cryo` it was built against, per target triple.
 ///!     This is a reproducibility *detector*: a normal build records/updates it,
@@ -16,11 +21,14 @@
 ///! Format (JSON, so it round-trips through `std::encoding::json` like the vendor
 ///! registry - no second config dialect):
 ///!
-///!   { "schema_version": 3,
+///!   { "schema_version": 4,
 ///!     "packages": [
 ///!       { "url": "https://github.com/.../cqlite.git",
 ///!         "version": "0.1.0", "ref_kind": "branch", "ref_val": "main",
 ///!         "commit": "abcdef...", "content": "sha256-0123..." } ],
+///!     "registry": [
+///!       { "name": "cryo-semver", "version": "0.1.1",
+///!         "checksum": "sha256-89ab...", "content": "sha256-4567..." } ],
 ///!     "vendor": [
 ///!       { "name": "RayLib", "triple": "x86_64-linux-gnu",
 ///!         "binding_sha": "f75c06ab..." } ] }
@@ -49,6 +57,8 @@ import std::core::mem;
 import std::encoding::json;
 import std::encoding::value::{ Object, Value };
 import compiler::deps::git_url::{ GitUrl };
+import compiler::deps::semver::{ Version };
+import std::core::slice::{ Slice };
 
 
 /// A single git dependency pinned in the lockfile.
@@ -67,6 +77,38 @@ type struct LockedDep with [Clone] {
     /// empty in a file that recorded none.  A fetch keeps the pinned commit
     /// only while this meets the dependency's `version` requirement.
     version:  String;
+}
+
+/// A single registry package pinned in the lockfile.  A build holds one
+/// version of each library, so a name has one entry.
+type struct LockedPackage with [Clone] {
+    name:     String;
+    version:  String;
+    /// `sha256-<hex>`, the SHA-256 of the archive the registry published.
+    checksum: String;
+    /// `sha256-<hex>`, the package's files as `PackageContent::of_directory`
+    /// hashes them; empty in an entry read from a `cryopkg.lock`, which
+    /// records none.
+    content:  String;
+
+    /// The 64 hex digits of the checksum; `None` when it is not a SHA-256,
+    /// or when the version is not one.  Both name a directory of the cache,
+    /// so an entry edited by hand must not reach another.
+    digest(&this) -> Option<Str> {
+        if (Version::parse(this.version.as_str()).is_none()) { return Option::None; }
+        match (this.checksum.as_str().strip_prefix("sha256-")) {
+            Option::Some(hex) => {
+                const bytes: &Slice<u8> = hex.as_bytes();
+                if (bytes.length() != 64) { return Option::None; }
+                for (mut i: i64 = 0; i < 64; i++) {
+                    const letter: boolean = bytes[i] >= 'a' as u8 && bytes[i] <= 'f' as u8;
+                    if (!letter && !bytes[i].is_digit()) { return Option::None; }
+                }
+                return Option::Some(hex);
+            }
+            Option::None => { return Option::None; }
+        }
+    }
 }
 
 /// A single vendored binding pinned by the content hash of its generated
@@ -92,16 +134,19 @@ type struct LockedVendor with [Clone] {
 }
 
 type struct Lockfile {
-    /// Format version of the lockfile itself: 3, packages found by URL and
-    /// ref with their content hashes.  A schema 2 file (packages by table
-    /// key, no content) is read and rewritten by `cryo fetch`; any other
-    /// version is warned about, and `cryo fetch` regenerates it.
+    /// The schema the file was read as: 3, packages found by URL and ref
+    /// with their content hashes, or 4, which adds `registry`.  A schema 2
+    /// file (packages by table key, no content) is read and rewritten by
+    /// `cryo fetch`; any other version is warned about, and `cryo fetch`
+    /// regenerates it.  `write` writes the lowest schema that holds what the
+    /// lock does.
     schema_version: i64;
     packages:       [LockedDep];
+    registry:       [LockedPackage];
     vendor:         [LockedVendor];
 
     static empty() -> Lockfile {
-        return Lockfile { schema_version: CURRENT_SCHEMA_VERSION, packages: [], vendor: [] };
+        return Lockfile { schema_version: SCHEMA_VERSION, packages: [], registry: [], vendor: [] };
     }
 
     /// The locked package of the repository `url` names, however it is
@@ -116,6 +161,48 @@ type struct Lockfile {
             }
         }
         return null;
+    }
+
+    /// The locked registry package `name`, or null if absent.
+    find_package(&this, name: Str) -> const LockedPackage* {
+        for (mut i: i64 = 0; i < this.registry.length(); i++) {
+            if (this.registry[i].name.as_str() == name) { return &this.registry[i]; }
+        }
+        return null;
+    }
+
+    /// Take the registry packages of `cryopkg.lock` at `path`, the lock
+    /// `cryopkg` kept beside the cryoconfig, and say whether it held any.  A
+    /// fetch does this for a lock that has no registry packages of its own,
+    /// and writes them to `cryoconfig.lock`, so the file is read once.
+    take_cryopkg_lock(mut &this, path: Path) -> boolean {
+        const content: String = match (File::read_text(path)) {
+            Result::Ok(text) => { text }
+            Result::Err(_)   => { return false; }
+        };
+        const root: Value = match (json::Json::parse(content.as_str())) {
+            Result::Ok(value) => { value }
+            Result::Err(_)    => { return false; }
+        };
+        match (root.get(Str::new("packages"))) {
+            Option::Some(packages) => {
+                for (mut i: i64 = 0; i < packages.length(); i++) {
+                    match (packages.at(i)) {
+                        Option::Some(entry) => {
+                            this.registry.push(LockedPackage {
+                                name:     Lockfile::jstr(entry, Str::new("name")),
+                                version:  Lockfile::jstr(entry, Str::new("version")),
+                                checksum: f"sha256-{Lockfile::jstr(entry, Str::new("sha256"))}",
+                                content:  String::new(),
+                            });
+                        }
+                        Option::None => { }
+                    }
+                }
+            }
+            Option::None => { }
+        }
+        return this.registry.length() > 0;
     }
 
     /// Whether any locked package is of the repository `url` names, at
@@ -192,6 +279,25 @@ type struct Lockfile {
             Option::None => { }
         }
 
+        match (root.get(Str::new("registry"))) {
+            Option::Some(packages) => {
+                for (mut i: i64 = 0; i < packages.length(); i++) {
+                    match (packages.at(i)) {
+                        Option::Some(ep) => {
+                            lock.registry.push(LockedPackage {
+                                name:     Lockfile::jstr(ep, Str::new("name")),
+                                version:  Lockfile::jstr(ep, Str::new("version")),
+                                checksum: Lockfile::jstr(ep, Str::new("checksum")),
+                                content:  Lockfile::jstr(ep, Str::new("content")),
+                            });
+                        }
+                        Option::None => { }
+                    }
+                }
+            }
+            Option::None => { }
+        }
+
         match (root.get(Str::new("vendor"))) {
             Option::Some(vens) => {
                 const n: i64 = vens.length();
@@ -213,8 +319,8 @@ type struct Lockfile {
 
         mem::drop(root);
         // A schema 2 file is read as it is, to be rewritten by `cryo fetch`.
-        if (lock.schema_version != CURRENT_SCHEMA_VERSION && lock.schema_version != 2) {
-            fmt::eprintln(f"warning: {path.as_str()} has schema_version={lock.schema_version}; expected {CURRENT_SCHEMA_VERSION}; regenerate via `cryo fetch`");
+        if (lock.schema_version < 2 || lock.schema_version > REGISTRY_SCHEMA_VERSION) {
+            fmt::eprintln(f"warning: {path.as_str()} has schema_version={lock.schema_version}; expected {SCHEMA_VERSION} or {REGISTRY_SCHEMA_VERSION}; regenerate via `cryo fetch`");
         }
         return lock;
     }
@@ -223,7 +329,8 @@ type struct Lockfile {
     /// emitted in insertion order so diffs stay readable.
     static write(path: Path, lock: &Lockfile) -> boolean {
         mut root: Object = Object::new();
-        root.put("schema_version", Value::integer_value(CURRENT_SCHEMA_VERSION));
+        const with_registry: boolean = lock.registry.length() > 0;
+        root.put("schema_version", Value::integer_value(if (with_registry) { REGISTRY_SCHEMA_VERSION } else { SCHEMA_VERSION }));
 
         mut pkgs: Array<Value> = Array::<Value>::new();
         for (mut i: i64 = 0; i < lock.packages.length(); i++) {
@@ -237,6 +344,19 @@ type struct Lockfile {
             pkgs.push(Value::Object(o));
         }
         root.put("packages", Value::Array(pkgs));
+
+        if (with_registry) {
+            mut registry: Array<Value> = Array::<Value>::new();
+            for (mut i: i64 = 0; i < lock.registry.length(); i++) {
+                mut o: Object = Object::new();
+                o.put("name",     Value::from(lock.registry[i].name.as_str()));
+                o.put("version",  Value::from(lock.registry[i].version.as_str()));
+                o.put("checksum", Value::from(lock.registry[i].checksum.as_str()));
+                o.put("content",  Value::from(lock.registry[i].content.as_str()));
+                registry.push(Value::Object(o));
+            }
+            root.put("registry", Value::Array(registry));
+        }
 
         mut vens: Array<Value> = Array::<Value>::new();
         for (mut i: i64 = 0; i < lock.vendor.length(); i++) {
@@ -265,4 +385,7 @@ type struct Lockfile {
     }
 }
 
-const CURRENT_SCHEMA_VERSION: i64 = 3;
+/// The schema of a lock with no registry packages.
+const SCHEMA_VERSION: i64 = 3;
+/// The schema of a lock that has some: 3 and the `registry` array.
+const REGISTRY_SCHEMA_VERSION: i64 = 4;

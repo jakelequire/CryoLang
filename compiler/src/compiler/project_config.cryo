@@ -15,6 +15,7 @@ import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::ffi::libc;
 import std::core::mem;
+import std::core::slice::{ Slice };
 import compiler::utils::keyword::{ Keyword };
 import compiler::deps::git_url::{ GitUrl };
 import compiler::deps::semver::{ Requirement, Version };
@@ -138,6 +139,9 @@ type enum DepKind with [Clone] {
     /// Remote git repository fetched into the global cryo cache and
     /// pinned by `cryoconfig.lock`.
     Git;
+    /// A package of the registry, named by the entry's key, unpacked in the
+    /// global cryo cache and pinned by `cryoconfig.lock`.
+    Registry;
     /// Schema error.  The parser emitted a diagnostic; downstream
     /// resolution treats this as a hard failure.
     Invalid;
@@ -171,11 +175,17 @@ implement enum GitRefKind {
     }
 }
 
-/// One entry in `[dependencies]`.  Two forms are accepted:
+/// One entry in `[dependencies]`.  Three forms are accepted:
 ///
+///   <name> = "<requirement>"
+///   <name> = { version = "<requirement>" }
 ///   <name> = { path = "<rel>" [, version = "<requirement>"] }
 ///   <name> = { git  = "<url>" [, (tag | branch | rev) = "<ref>"]
 ///              [, version = "<requirement>"] [, subdir = "<sub>"] }
+///
+/// **Registry deps**, the first form however it is written, are the
+/// package of that name in the registry.  `cryoconfig.lock` pins its version
+/// and its archive's checksum, and a build reads its files from the cache.
 ///
 /// **Path deps** are resolved against the consumer's project root and
 /// must contain their own `cryoconfig`.
@@ -188,7 +198,8 @@ implement enum GitRefKind {
 /// `version` never selects a commit: it is a requirement the library's own
 /// `[lib] version` must meet, checked on every fetch and build.
 ///
-/// The name is local to the cryoconfig that writes it: an import names a
+/// The name of a path or git entry is local to the cryoconfig that writes
+/// it, and a registry entry's is the package's.  Either way an import names a
 /// dependency's modules by the namespaces its files declare.
 type struct Dependency with [Clone] {
     name:  String;
@@ -196,14 +207,14 @@ type struct Dependency with [Clone] {
 
     // ---- Path deps ----
     /// Filesystem path relative to the consumer's project root.
-    /// Empty for git deps.
+    /// Empty for git and registry deps.
     path:  String;
 
     // ---- Git deps ----
-    /// `https://...`, `git@...:...`, etc.  Empty for path deps.
+    /// `https://...`, `git@...:...`, etc.  Empty for path and registry deps.
     git_url:  String;
     /// Which of `tag`/`branch`/`rev` was supplied; `None` for none of them
-    /// (the default branch) and for path deps.
+    /// (the default branch) and for path and registry deps.
     ref_kind: GitRefKind;
     /// The literal value of whichever ref-key was supplied.
     ref_val:  String;
@@ -218,7 +229,7 @@ type struct Dependency with [Clone] {
     static named(name: str::Str) -> Dependency {
         return Dependency {
             name:     String::from_str(name),
-            kind:     DepKind::Path,  // overwritten by parse_inline_table_into_dep
+            kind:     DepKind::Path,  // overwritten by parse_dependency_value
             path:     String::new(),
             git_url:  String::new(),
             ref_kind: GitRefKind::None,
@@ -864,12 +875,13 @@ type struct ProjectConfig {
                     }
                 }
                 "dependencies" => {
+                    // KEY = "REQ"                             (registry dep)
                     // KEY = { path = "..." }                  (path dep)
                     // KEY = { git = "...", version = "..." }  (git dep)
                     config.dependencies.push(Dependency::named(str::Str::from(key)));
                     const idx: i64 = config.dependencies.length() as i64 - 1;
                     config.error_count = config.error_count
-                        + ProjectConfig::parse_inline_table_into_dep(raw_val, &config.dependencies[idx]);
+                        + ProjectConfig::parse_dependency_value(raw_val, &config.dependencies[idx]);
                 }
                 "profile" => {
                     // `[profile] default = "debug"|"release"` selects the
@@ -1311,12 +1323,31 @@ type struct ProjectConfig {
         fmt::eprintln(f"warning: [{section}] ignores unknown key '{key}'");
     }
 
+    /// Parse a `[dependencies]` value, a quoted version requirement or an
+    /// inline table, into `dep`; returns the number of errors reported.  A
+    /// quoted requirement means what the table `{ version = "..." }` does.
+    static parse_dependency_value(raw_text: string, dep: mut Dependency*) -> i64 {
+        const value: Str = Str::new(raw_text).trim();
+        if (!value.starts_with("\"")) { return ProjectConfig::parse_inline_table_into_dep(raw_text, dep); }
+        // A comment may follow the closing quote, as it may a table's brace.
+        mut end: i64 = value.length();
+        match (value.byte_substring(1, value.length()).find("\"")) {
+            Option::Some(closing) => {
+                if (value.byte_substring(closing + 2, value.length()).trim().starts_with("#")) { end = closing + 2; }
+            }
+            Option::None => { }
+        }
+        const table: String = f"{{ version = {value.byte_substring(0, end)} }}";
+        return ProjectConfig::parse_inline_table_into_dep(table.into_raw(), dep);
+    }
+
     /// Parse a `[dependencies]` inline-table value into the supplied
     /// Dependency and validate the schema.  Returns the number of errors
     /// detected; the caller forwards that into `ProjectConfig.error_count`.
     ///
     /// Accepted shapes:
     ///
+    ///   { version = "<requirement>" }
     ///   { path = "<rel>" }
     ///   { git  = "<url>", (version | tag | branch | rev) = "<v>"
     ///                     [, subdir = "<sub>"] }
@@ -1436,8 +1467,20 @@ type struct ProjectConfig {
             errors += 1;
         }
 
-        if (!saw_path && !saw_git) {
-            fmt::eprintln(f"error: dependency '{dep.name}' must specify either `path = \"...\"` or `git = \"...\"`");
+        // An entry naming neither a `path` nor a `git` repository is a
+        // package of the registry, which only its version selects.
+        const in_registry: boolean = !saw_path && !saw_git;
+        if (in_registry && (saw_tag || saw_branch || saw_rev || saw_subdir)) {
+            fmt::eprintln(f"error: dependency '{dep.name}' uses `tag`/`branch`/`rev`/`subdir` without `git` (those are git-only)");
+            fmt::eprintln(f"  help: name the repository, `git = \"...\"`, or write `{dep.name} = \"<version>\"` for the registry's package of that name");
+            errors += 1;
+        } else if (in_registry && !saw_version) {
+            fmt::eprintln(f"error: dependency '{dep.name}' does not say where it comes from");
+            fmt::eprintln(f"  help: write `{dep.name} = \"<version>\"` for a package of the registry, `{{ path = \"...\" }}` for a directory, or `{{ git = \"...\" }}` for a repository");
+            errors += 1;
+        } else if (in_registry && !ProjectConfig::is_package_name(dep.name.as_str())) {
+            fmt::eprintln(f"error: dependency '{dep.name}' is not the name of a package of the registry");
+            fmt::eprintln("  help: a package's name is 1 to 64 characters of `a`-`z`, `0`-`9` and `-`, not starting with `-`; an entry of any other name says its `path` or its `git`");
             errors += 1;
         }
 
@@ -1461,7 +1504,7 @@ type struct ProjectConfig {
                     fmt::eprintln(f"  help: write `version = \"{meant.text()}\"`, which accepts {meant.text()} and the later versions that do not break it");
                 }
                 Option::None => {
-                    fmt::eprintln("  help: a requirement is a version, whole or in part, after an optional `^`, `~` or `=`: `version = \"0.1\"`, `version = \"^1.2.3\"`, `version = \"~1.2\"`");
+                    fmt::eprintln("  help: a requirement is a version, whole or in part, after an optional `^`, `~`, `=`, `>`, `>=`, `<` or `<=`: `\"0.1\"`, `\"^1.2.3\"`, `\"~1.2\"`; `\">=1.2, <1.5\"` joins two, and `\"^1 || ^2\"` accepts either");
                 }
             }
             errors += 1;
@@ -1505,7 +1548,7 @@ type struct ProjectConfig {
                 errors += 1;
             }
         } else {
-            dep.kind = DepKind::Invalid;
+            dep.kind = DepKind::Registry;
         }
 
         if (errors > 0) {
@@ -1513,6 +1556,19 @@ type struct ProjectConfig {
         }
 
         return errors;
+    }
+
+    /// Whether `name` is one the registry gives a package: 1 to 64
+    /// characters of `a`-`z`, `0`-`9` and `-`, not starting with `-`.  It
+    /// names a directory of the cache, so nothing else may reach it.
+    static is_package_name(name: Str) -> boolean {
+        const bytes: &Slice<u8> = name.as_bytes();
+        if (bytes.length() < 1 || bytes.length() > 64 || bytes[0] == '-' as u8) { return false; }
+        for (mut i: i64 = 0; i < bytes.length(); i++) {
+            const lower: boolean = bytes[i] >= 'a' as u8 && bytes[i] <= 'z' as u8;
+            if (!lower && !bytes[i].is_digit() && bytes[i] != '-' as u8) { return false; }
+        }
+        return true;
     }
 
     /// Heuristic: does this look like a URL the user accidentally put in

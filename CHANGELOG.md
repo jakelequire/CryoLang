@@ -10,6 +10,15 @@ The section of a version is the body of its GitHub release.
 
 ### Added
 
+- A dependency can be a package of the registry: `cryo-tar = "^0.1"` under
+  `[dependencies]`, or `{ version = "^0.1" }`. A build takes its version from
+  `cryoconfig.lock` and its files from the cache. `cryo fetch` records in the
+  lock a package the cache already holds; it does not download one yet. The
+  lock of such a project is schema 4, and the first fetch takes what
+  `cryopkg.lock` recorded; any other project's lock stays schema 3.
+- A version requirement takes `>`, `>=`, `<`, `<=`, wildcards (`1.2.*`, `1.x`,
+  `*`), ranges (`1.2 - 2.3`), parts that must all hold (`>=1.2, <1.5`) and
+  alternatives (`^1 || ^2`), as the package registry does.
 - `HttpServer.run_concurrent_on(listener)` serves each connection in a task
   of its own on a listener the caller bound, such as one on port 0, as
   `run_on` does for one connection at a time.
@@ -33,6 +42,9 @@ The section of a version is the body of its GitHub release.
 
 ### Fixed
 
+- Two pre-releases of one version order number by number: `1.0.0-rc.10` is
+  above `1.0.0-rc.9`, and was below it. The requirement `=1.0.0-rc.1` accepts
+  that pre-release alone; it accepted later ones, and the release, too.
 - A global initialized with a function's name, alone or inside an array or
   struct literal (`mut handlers: [(i32) -> void; 4] = [unhandled; 4];`), holds
   the address as static data. It was filled in by code run at startup, so a
