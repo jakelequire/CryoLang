@@ -1,0 +1,148 @@
+///! A service on the web that answers in JSON: the package registry, and the
+///! list of Cryo's releases.
+///!
+///! Every failure is a sentence for the person who ran the command, naming the
+///! service asked.
+
+namespace tool::web_service;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::encoding::json::{ FromJson, Json };
+import std::encoding::value::{ FromValue, Object, Value };
+import std::future::{ Executor };
+import std::net::{ IpAddress, Url };
+import std::net::http::{ Client, Method, Request, Response };
+import std::time::{ Duration };
+
+/// The body of an answer that is not what was asked for: the package registry
+/// says why in `error`, and GitHub in `message`.
+type struct ErrorReply with [FromJson] {
+    error:   Option<String>;
+    message: Option<String>;
+}
+
+type struct WebService {
+    /// Its base URL, with no `/` at the end.
+    base: String;
+
+    /// How long one request may take: long enough to download the largest
+    /// package over a slow line, or upload it.
+    const TIMEOUT_SECONDS: u64 = 300;
+
+    /// The service at `base`, a URL.
+    static at(base: Str) -> WebService {
+        return WebService { base: String::from_str(base.strip_suffix("/").unwrap_or(base)) };
+    }
+
+    /// Whether nobody between here and the service reads or changes what is
+    /// sent: it is reached over HTTPS, or is on this machine.
+    is_private(&this) -> boolean {
+        const url: Url = match (Url::parse(this.base.as_str())) {
+            Result::Ok(url) => { url }
+            Result::Err(_)  => { return false; }
+        };
+        if (url.scheme == "https" || url.host == "localhost") { return true; }
+        return match (IpAddress::parse(url.host)) {
+            Result::Ok(IpAddress::V4(address)) => { address.is_loopback() }
+            Result::Ok(IpAddress::V6(address)) => { address.is_loopback() }
+            Result::Err(_)                     => { false }
+        };
+    }
+
+    /// The body of the answer to `GET path`.
+    get(&this, path: Str) -> Result<Array<u8>, String> {
+        return Result::Ok(this.send(Request::new(Method::Get, path))?.body.clone());
+    }
+
+    /// The answer to `request`, when it is 2xx; else what the service says is
+    /// wrong.
+    send(&this, asked: Request) -> Result<Response, String> {
+        mut request: Request = asked;
+        const path: String = request.path.clone();
+        request.headers.insert("User-Agent", "cryo");
+        mut executor: Executor = Executor::new();
+        const response: Response = executor.block_on(WebService::exchange(f"{this.base}{path}", request))?;
+        const status: u16 = response.status.as_u16();
+        if (status >= 200 && status < 300) { return Result::Ok(response); }
+        match (this.read::<ErrorReply>(&response.body)) {
+            Result::Ok(reply) => {
+                match (reply.error.clone().or(reply.message.clone())) {
+                    Option::Some(why) => { return Result::Err(f"{this.base} says: {why}"); }
+                    Option::None      => { }
+                }
+            }
+            Result::Err(_) => { }
+        }
+        return Result::Err(f"{this.base} answered {status}");
+    }
+
+    /// The response to `request` at `address`, whatever its status.
+    private async static exchange(address: String, request: Request) -> Result<Response, String> {
+        const url: Url = match (Url::parse(address.as_str())) {
+            Result::Ok(url)    => { url }
+            Result::Err(error) => { return Result::Err(f"{address} is not a URL: {error}"); }
+        };
+        const client: Client = match (Client::new()) {
+            Result::Ok(client) => { client.with_timeout(Duration::from_seconds(WebService::TIMEOUT_SECONDS)) }
+            Result::Err(error) => { return Result::Err(f"cannot start a connection: {error}"); }
+        };
+        return match (await client.send(url, request)) {
+            Result::Ok(response) => { Result::Ok(response) }
+            Result::Err(error)   => { Result::Err(f"cannot reach {address}: {error}") }
+        };
+    }
+
+    /// The JSON `body` of an answer as a `T`.  Its texts are written by
+    /// others, package publishers among them, and are printed on the user's
+    /// terminal, so no control character of one is kept.
+    read<T>(&this, body: &Array<u8>) -> Result<T, String> where T: FromValue {
+        const text: Str = match (Str::from_utf8(body.as_slice())) {
+            Result::Ok(text)   => { text }
+            Result::Err(error) => { return Result::Err(this.unreadable(f"{error}".as_str())); }
+        };
+        const answer: Value = match (Json::parse(text)) {
+            Result::Ok(answer) => { answer }
+            Result::Err(error) => { return Result::Err(this.unreadable(f"{error}".as_str())); }
+        };
+        return match (T::from_value(&WebService::printable(&answer))) {
+            Result::Ok(read)   => { Result::Ok(read) }
+            Result::Err(error) => { Result::Err(this.unreadable(f"{error}".as_str())) }
+        };
+    }
+
+    /// `value` with a space for each control character of its texts: a
+    /// terminal obeys those it prints.
+    private static printable(value: &Value) -> Value {
+        match (value) {
+            Value::String(text) => {
+                mut clean: String = String::new();
+                for (character in text.as_str().chars()) {
+                    const code: u32 = character as u32;
+                    clean.push(if (code < 0x20 || (code >= 0x7F && code < 0xA0)) { ' ' } else { character });
+                }
+                return Value::String(clean);
+            }
+            Value::Array(items) => {
+                mut clean: Array<Value> = Array::new();
+                for (item in items.iterate_references()) { clean.push(WebService::printable(item)); }
+                return Value::Array(clean);
+            }
+            Value::Object(members) => {
+                mut clean: Object = Object::new();
+                for (mut i: i64 = 0; i < members.length(); i++) {
+                    clean.insert(String::from_str(members.key_at(i).unwrap()), WebService::printable(members.value_at(i).unwrap()));
+                }
+                return Value::Object(clean);
+            }
+            _ => { return value.clone(); }
+        }
+    }
+
+    private unreadable(&this, why: Str) -> String {
+        return f"cannot read the answer of {this.base}: {why}";
+    }
+}

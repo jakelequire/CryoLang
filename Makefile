@@ -395,6 +395,7 @@ Pins and release
                          byte after the installer, after builds (one needing
                          archives it does not ship) and after an upgrade, a
                          build with no C toolchain refused with E0705,
+                         `cryo upgrade` from a server on this machine,
                          uninstall (`cryogate install-check`).
   make install           Copy the built cryo and cryoc into a prefix, and
                          symlink the stdlib there (POSIX);

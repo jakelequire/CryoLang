@@ -27,6 +27,11 @@ constant.
   the rest of the cryoconfig as it was written, and fetch. `cryo pkg search`,
   `info`, `tree` and `outdated` ask about packages. `--registry URL` or
   `CRYO_REGISTRY` names another registry.
+- `cryo upgrade` replaces the install with the newest release, once it is
+  downloaded and its SHA-256 checked, and `cryo upgrade --check` only says
+  whether there is one. An install the `.deb` or the MSI made is upgraded by a
+  newer one, and the command says how. Cryo looks for a release at no other
+  time.
 - A library is published from `cryo`: `cryo pkg login` keeps an API token,
   `publish` packs and uploads the library, and `yank`, `deprecate` and `owner`
   manage it afterwards. `pack`, and `publish --dry-run`, show what would be
@@ -71,8 +76,8 @@ constant.
   crashed when it was read: the payload now holds the value's address, and the
   missing `&` warns (`W0023`).
 - The compiler is a program of its own, `cryoc`, installed beside `cryo`.
-  `cryo` answers `init`, `add`, `remove`, `fetch`, `update`, `pkg`, `version`
-  and `help`, and runs `cryoc` for everything else, so every command works as
+  `cryo` answers `init`, `add`, `remove`, `fetch`, `update`, `pkg`, `upgrade`,
+  `version` and `help`, and runs `cryoc` for everything else, so every command works as
   it did. A script
   that copies `cryo` alone out of an install must copy `cryoc` with it.
   `cryo version --verbose` reports both programs.
@@ -148,6 +153,10 @@ constant.
   initialized by a value computed at program start (`E0646`), and a
   freestanding program's global so initialized (`E0648`), as a build does;
   they accepted both.
+- The installers replace an install while a program of it runs, and leave it
+  as it was when they cannot put the new one in its place. On Windows,
+  installing over a running `cryolsp.exe`, as an editor keeps one, failed and
+  could leave the install without most of its files.
 - `std::ffi::libc`'s wide-character functions (`mbtowc`, `wctomb`,
   `mbstowcs`, `wcstombs`) take a 16-bit `wchar_t` on Windows, as C declares
   them there; they took a 32-bit one on every OS.
