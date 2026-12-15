@@ -19,9 +19,11 @@
 #
 #   DEV (--dev) - for working in a cloned repo:
 #       ./install.sh --dev
-#     Symlinks the `cryo` and `cryoc` that `make cryo` built in
-#     <repo>/compiler/build, and <repo>/stdlib, into a prefix (default
-#     /usr/local).  `make install` builds them and runs this.
+#     Copies the `cryo` and `cryoc` that `make cryo` built into a prefix
+#     (default /usr/local), and symlinks <repo>/stdlib there.  They are
+#     copied because a program finds its stdlib from the directory its own
+#     file is in, and <repo>/compiler/build has none beside it.  `make
+#     install` builds them and runs this; run it again after a change.
 #
 # The compiler finds its stdlib and runtime beside itself
 # (<bindir>/../stdlib, <bindir>/../runtime); no environment variable is set.
@@ -39,9 +41,9 @@
 #                         archives it built in the user's cache
 #       --no-modify-path  Don't touch shell rc files (print the line instead)
 #   DEV (--dev):
-#       --prefix=DIR      Symlink prefix (default: /usr/local)
+#       --prefix=DIR      Install prefix (default: /usr/local)
 #       --no-lsp          Skip the cryolsp symlink
-#       --uninstall       Remove the dev symlinks
+#       --uninstall       Remove what the dev install put there
 #   COMMON:
 #   -y, --yes             Don't ask: confirm the install, and install a
 #                         missing C compiler
@@ -364,7 +366,7 @@ prod_uninstall() {
 }
 
 # ============================================================================
-# DEV MODE - symlink the programs this checkout built, and its stdlib
+# DEV MODE - the programs this checkout built, and a symlink to its stdlib
 # ============================================================================
 dev_run() {
     [ -z "$PREFIX" ] && PREFIX="/usr/local"
@@ -405,15 +407,15 @@ dev_run() {
     if [ "$ACTION" = "install" ]; then
         [ -x "$SRC_BIN" ] && [ -x "$SRC_COMPILER" ] || die "$SRC_BIN and $SRC_COMPILER are not built - run \`make cryo\` first."
         [ -f "$SRC_STDLIB/lib.cryo" ] || die "$SRC_STDLIB/lib.cryo not found - is the stdlib in place?"
-        echo "Dev install (symlinks):"
-        echo "  ${DEST_BIN} → ${SRC_BIN}"
-        echo "  ${DEST_COMPILER} → ${SRC_COMPILER}"
+        echo "Dev install (the programs copied, the rest symlinked):"
+        echo "  ${DEST_BIN} from ${SRC_BIN}"
+        echo "  ${DEST_COMPILER} from ${SRC_COMPILER}"
         [ $INSTALL_LSP -eq 1 ] && [ -n "$SRC_LSP" ] && echo "  ${DEST_LSP} → ${SRC_LSP}"
         echo "  ${DEST_STDLIB} → ${SRC_STDLIB}"
         echo "  Prefix: ${PREFIX}"
         echo
     else
-        echo "Dev uninstall: remove symlinks under ${PREFIX}"
+        echo "Dev uninstall: remove the programs and symlinks under ${PREFIX}"
         echo
     fi
 
@@ -430,10 +432,12 @@ dev_run() {
 
     if [ "$ACTION" = "install" ]; then
         run mkdir -p "$(dirname "$DEST_BIN")" "$DEST_SHARE"
-        run ln -sfn "$SRC_BIN" "$DEST_BIN"
-        log_ok "linked: ${DEST_BIN}"
-        run ln -sfn "$SRC_COMPILER" "$DEST_COMPILER"
-        log_ok "linked: ${DEST_COMPILER}"
+        # Removed first: the one there may be a symlink, or running.
+        run rm -f "$DEST_BIN" "$DEST_COMPILER"
+        run cp "$SRC_BIN" "$DEST_BIN"
+        log_ok "copied: ${DEST_BIN}"
+        run cp "$SRC_COMPILER" "$DEST_COMPILER"
+        log_ok "copied: ${DEST_COMPILER}"
         if [ $INSTALL_LSP -eq 1 ] && [ -n "$SRC_LSP" ]; then
             run ln -sfn "$SRC_LSP" "$DEST_LSP"; log_ok "linked: ${DEST_LSP}"
         fi
@@ -441,7 +445,7 @@ dev_run() {
         log_ok "linked: ${DEST_STDLIB}"
         "$DEST_BIN" --version >/dev/null 2>&1 && log_ok "cryo --version: $("$DEST_BIN" --version)" || log_warn "binary in place but --version failed."
         echo
-        echo "${GREEN}${BOLD}Done.${RESET}  (dev symlink install)"
+        echo "${GREEN}${BOLD}Done.${RESET}  (dev install)"
         command -v cryo >/dev/null 2>&1 || log_warn "add to PATH: export PATH=\"$(dirname "$DEST_BIN"):\$PATH\""
     else
         for p in "$DEST_BIN" "$DEST_COMPILER" "$DEST_LSP" "$DEST_STDLIB"; do

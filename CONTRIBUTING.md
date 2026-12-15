@@ -24,8 +24,8 @@ make selfhost-check      # the compiler rebuilds itself to identical bytes, Linu
 make help                # every target, and everything each one changes
 ```
 
-`make install` builds `cryo` and `cryoc` and links them and the standard
-library into your `PATH` (`./install.sh --dev`). `docs/testing.md` says how to add a test
+`make install` builds `cryo` and `cryoc` and puts them in `/usr/local`, with a
+link to the checkout's standard library (`./install.sh --dev`). `docs/testing.md` says how to add a test
 and what each gate proves.
 
 ### Pinned binary (`bin/cryo`)

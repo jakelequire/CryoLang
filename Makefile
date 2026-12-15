@@ -387,10 +387,10 @@ Pins and release
                          archives it does not ship) and after an upgrade, a
                          build with no C toolchain refused with E0705,
                          uninstall (`cryogate install-check`).
-  make install           Symlink the built cryo and cryoc and the stdlib into a
-                         prefix (POSIX);
+  make install           Copy the built cryo and cryoc into a prefix, and
+                         symlink the stdlib there (POSIX);
                          on Windows, install.ps1 installs ARCHIVE=<zip>.
-  make uninstall         Remove those symlinks; on Windows, install.ps1
+  make uninstall         Remove those; on Windows, install.ps1
                          -Uninstall.
   make clean             Remove every build output in the tree: compiler,
                          stdlib, runtime archives, LSP, test helpers, test and
@@ -421,7 +421,7 @@ Side effects beyond the named output
                   clone and baseline compilers under .verify/ until
                   `make clean`; clears stdlib/.bin/*/prebuilt/ before each
                   population run.
-  install         writes symlinks outside the repository (may need sudo); on
+  install         writes outside the repository (may need sudo); on
                   Windows, the install under -Prefix and its User PATH entry.
   verify, test-census, selfhost-check, pin, examples-golden, valgrind-check
                   hold the heavy-run lock, cryo-heavy-run.lock in the

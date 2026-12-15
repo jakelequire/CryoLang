@@ -288,8 +288,9 @@ make lsp               # build the language server into bin/
 make help              # every target, and everything each one changes
 ```
 
-`make install` builds both programs and links them and the standard library
-into your `PATH` (`./install.sh --dev`) instead of downloading a release.
+`make install` builds both programs and puts them in `/usr/local`, with a link
+to this checkout's standard library (`./install.sh --dev`), instead of
+downloading a release.
 
 The pinned compiler, `bin/cryo`, is a Linux binary linked dynamically
 against LLVM 20 (`libLLVM.so.20.1`, `libclang-20.so.20`) and glibc 2.38 or
