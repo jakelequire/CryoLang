@@ -8,6 +8,12 @@ The section of a version is the body of its GitHub release.
 
 ## [Unreleased]
 
+### Added
+
+- `HttpServer.run_concurrent_on(listener)` serves each connection in a task
+  of its own on a listener the caller bound, such as one on port 0, as
+  `run_on` does for one connection at a time.
+
 ### Changed
 
 - A constant bound from a C header, by `extern module` or `cryo vendor`,
