@@ -622,7 +622,7 @@ cryo-exe: cryo
 	@echo "==> Cross-building cryoc.exe and cryo.exe ($(WIN_TRIPLE)) via the self-hosted compiler"
 	@cd compiler && CRYO_CC="$(WIN_LINK_CC)" "$(STAGE2)" build --target=$(WIN_TRIPLE) --no-incremental --profile=$(CRYO_PROFILE)
 	@"$(PIN)" stamp "$(STAGE2_EXE)" --profile=$(CRYO_PROFILE) --exclude=$(STAMP_EXCLUDE)
-	@cd tools/CryoTool && CRYO_CC="$(WIN_LINK_CC)" "$(STAGE2)" build --target=$(WIN_TRIPLE) --no-incremental --profile=$(CRYO_PROFILE)
+	@cd tools/CryoTool && CRYO_STDLIB="$(ROOT)/stdlib" CRYO_CC="$(WIN_LINK_CC)" "$(STAGE2)" build --target=$(WIN_TRIPLE) --no-incremental --profile=$(CRYO_PROFILE)
 	@cp -f "$(TOOL_BUILT).exe" "$(TOOL_EXE)"
 	@"$(PIN)" stamp "$(TOOL_EXE)" --profile=$(CRYO_PROFILE) --exclude=$(STAMP_EXCLUDE)
 	@echo "==> cryoc.exe: $(STAGE2_EXE), cryo.exe: $(TOOL_EXE)"

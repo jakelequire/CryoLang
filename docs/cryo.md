@@ -1,6 +1,6 @@
 # The Cryo Language Reference
 
-> **Version:** 1.0.0 \
+> **Version:** 1.1.0 \
 > **Last revised:** December 2026
 
 Cryo is a statically-typed, compiled systems language. It targets native machine code through LLVM 20, has a self-hosted compiler, and ships a standard library written entirely in itself. Three principles shape the language:
@@ -2171,7 +2171,7 @@ function fill(count: u64) -> u8 {
 
 **`unsafe` relaxes nothing else.** Every other check stays in force inside the block - use after a move, a value released twice, a reference outliving what it names, the borrow rules, bounds, initialisation. An operation that is refused outside `unsafe` for any reason but being unsafe is refused inside it too, so wrapping code in `unsafe` never silences a diagnostic it did not name. Making a raw pointer, copying one and comparing one are safe and need no block; so is `null` as a value.
 
-An unsafe operation outside `unsafe` is reported as a warning (`W0019`) while existing code moves its operations into blocks, and becomes an error (`E0462`) at 2.0. *Not yet enforced, and `unsafe function` and `unsafe implement` are not yet accepted; see the rollout in [section 15.5](#155-memory-safety).*
+An unsafe operation outside `unsafe` is reported as a warning (`W0024`) while existing code moves its operations into blocks, and becomes an error (`E0462`) at 2.0. *Not yet enforced, and `unsafe function` and `unsafe implement` are not yet accepted; see the rollout in [section 15.5](#155-memory-safety).*
 
 ### 6.12 Inline Assembly
 
@@ -5629,7 +5629,7 @@ warning, so that existing code can move to them, and becomes an error at 2.0
 | phase | rules | today |
 |---|---|---|
 | 1 | initialisation of every local (rule 2: `E0219`); a reference carried out of its function through a local, a by-value parameter or a by-value receiver (rule 4, `E0455`); generic bodies checked once against their own type parameters; the shift check; `unsafe` no longer accepting the reads of [section 15.3](#153-move-checking) that release a value twice | initialisation enforced, for a local of every type; a reference carried out of its function enforced; `unsafe` accepting none of those reads enforced, a take written `pointer::read`; generic bodies checked once enforced; the shift check enforced (`E0464` for a constant amount) |
-| 2 | unsafe operations (rule 7): warning `W0019`, then `E0462` | not yet |
+| 2 | unsafe operations (rule 7): warning `W0024`, then `E0462` | not yet |
 | 3 | views (rule 3): warning `W0020`, then `E0461` | not yet |
 | 4 | loans and shared-or-writable (rules 5 and 6): warnings `W0021` and `W0022`, then `E0450` and `E0451` | not yet |
 | 5 | threads (rule 8) | not yet |
@@ -5638,8 +5638,8 @@ warning, so that existing code can move to them, and becomes an error at 2.0
 Until a phase's rules are enforced, the operations they refuse compile; the guarantee
 above holds in full once phase 4 has.
 
-**What version 1.0 checks.** Version 1.0 enforces phase 1 and nothing after it.
-A program 1.0 accepts:
+**What is checked today.** Versions 1.0 and 1.1 enforce phase 1 and nothing after
+it. A program they accept:
 
 - moves a value out of a binding, a field or a match subject only where the
   binding is not used again, and releases every value once
@@ -5661,7 +5661,7 @@ It does not yet check phases 2 to 6: an operation that needs `unsafe` compiles
 outside it, a reference may be stored where it outlives its owner, a place may be
 changed or released while a reference to it is used, a raw pointer may cross to
 another thread, and a collection may be changed while it is iterated. Those are the
-programs whose safety 1.0 leaves to their author. Phases 2 to 4 arrive in 1.x
+programs whose safety is left to their author. Phases 2 to 4 arrive in 1.x
 releases as warnings, and become errors at 2.0.
 
 ## 16. Directives and Attributes
@@ -6051,6 +6051,8 @@ A header that cannot be read is refused at the import (`E0806`, "imported here")
 Type mapping: a C `struct` becomes a `![repr(c)]` `type struct` and a named C `union` a native `type union` (one field per member, accessed directly); a tag that the header declares but never defines - the opaque-handle idiom, and any tag completed only on another platform - becomes a zero-field opaque record, usable through a pointer exactly as in C; a named `enum` becomes a `type enum` with its explicit discriminant values; an **anonymous** `enum` (which has no nameable type - its constants are plain integers in C) contributes one alias-namespaced `const` per constant (`enum { LO = 1, HI = 2 }` -> `c::LO`, `c::HI`); a `typedef` becomes a `type alias`; function-pointer parameters/fields map to Cryo `(Args) -> Ret`. Imported types and constants are namespaced under the alias only (`c::Point`, `c::LO`), never the global namespace.
 
 Some C constructs have no first-class Cryo equivalent, so they are translated to **layout-faithful opaque storage** - a struct of that type round-trips by value over the FFI boundary (correct size and alignment, verifiable with `static_assert`; see [section 17.5](#175-compile-time-layout-assertions-static_assert)) but offers no member access to that part: a **bitfield run** (adjacent `unsigned x : 3` fields share a storage unit) collapses to one blob field; a C11 **anonymous struct/union member** (`union { ... };` with no field name) becomes an aligned blob field named `_anon0`, `_anon1`, ...; and a field whose type is an inline **anonymous struct/union** likewise maps to a blob rather than a pointer. Each such approximation is reported (see below).
+
+A function's array parameter is imported as the pointer C passes for it: `unsigned short state[3]` as `mut u16*`, `const char text[8]` as `i8*`.
 
 Object-like `#define` constants are imported too, each as an alias-namespaced `const` with an inferred type: a **numeric** literal (`#define MAX_LEN 256` -> `c::MAX_LEN: i32`; hex, octal, negative, and floating-point are supported, an integer typed by C's rule for its literal: the first of its types that holds the value, so a decimal literal without `u` stays signed, a hexadecimal or octal one past `int` is unsigned (`0xFD2FB528` -> `u32`), and an `ll` suffix makes it 64 bits whatever its value (`5ull` -> `u64`); a lone `l` is read as no suffix, since `long` is 32 bits on Windows and 64 elsewhere); a **string** literal (`#define NAME "cryo"` -> `c::NAME: string`, with C escape sequences decoded); and a **character** literal (`#define TAB '\t'` -> `c::TAB: char` carrying the code point).
 

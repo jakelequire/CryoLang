@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes go into the newest release, 1.0.0 or a later 1.x. Older
+Security fixes go into the newest release, 1.1.0 or a later 1.x. Older
 releases are not patched; upgrade to the newest one.
 
 ## What counts
@@ -15,7 +15,7 @@ Cryo itself, for example:
   HTTP or TLS code, path handling;
 - a program that writes no `unsafe` compiling to code that reads freed or
   uninitialised memory in a way the compiler claims to prevent (section 15.5
-  of [the language reference](docs/cryo.md) says what 1.0 checks and what it
+  of [the language reference](docs/cryo.md) says what the compiler checks and what it
   does not yet);
 - the installers (`install.sh`, `install.ps1`, the MSI and the `.deb`)
   writing outside the directory they install to, or running something they

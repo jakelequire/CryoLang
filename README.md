@@ -2,7 +2,7 @@
   <img src="./assets/cryo-logo-1.png" alt="Cryo" width="180"/>
   <h1>The Cryo Programming Language</h1>
   <p><i>A statically typed, compiled systems language with a self-hosted compiler and an LLVM 20 backend.</i></p>
-  <h3><b>1.0.0</b></h3>
+  <h3><b>1.1.0</b></h3>
   <p>
     <a href="https://github.com/jakelequire/CryoLang/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/jakelequire/CryoLang/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"/></a>
   </p>
@@ -32,7 +32,7 @@ compiler, builds the compiler in `compiler/src`, and that compiler rebuilding
 itself gives byte-identical output on Linux and Windows. The standard library,
 the language server, the formatter and the test tools are written in Cryo too.
 
-**What 1.0 checks.** Ownership, moves and destructors are checked at compile
+**What is checked.** Ownership, moves and destructors are checked at compile
 time; borrowing is designed and documented, and its enforcement arrives in 1.x.
 Until then a program can keep a reference past its owner, change a value while
 a reference to it is read, and use a raw pointer outside `unsafe`.
@@ -108,12 +108,12 @@ stops with error E0705, which names that command.
 
 Each release also ships:
 
-- **Debian / Ubuntu:** `cryo_1.0.0-1_amd64.deb`. Download it and install it
+- **Debian / Ubuntu:** `cryo_1.1.0-1_amd64.deb`. Download it and install it
   with `apt`, which installs into `/usr/lib/cryo`, links `cryo` and `cryolsp`
   into `/usr/bin`, and pulls in `gcc`, the C library headers and OpenSSL 3:
   ```bash
-  curl -fsSLO https://github.com/jakelequire/CryoLang/releases/download/v1.0.0/cryo_1.0.0-1_amd64.deb
-  sudo apt install ./cryo_1.0.0-1_amd64.deb
+  curl -fsSLO https://github.com/jakelequire/CryoLang/releases/download/v1.1.0/cryo_1.1.0-1_amd64.deb
+  sudo apt install ./cryo_1.1.0-1_amd64.deb
   ```
 - **Windows:** `cryo-<version>-windows-x86_64.msi`, a per-user install with a
   setup wizard. It asks for the install location (`%USERPROFILE%\.cryo` by
@@ -132,11 +132,11 @@ install a given version, or to uninstall (the install, its `PATH` entry and the
 libraries it built in your cache):
 
 ```bash
-curl -fsSL https://cryolang.org/install.sh | bash -s -- --version=1.0.0
+curl -fsSL https://cryolang.org/install.sh | bash -s -- --version=1.1.0
 curl -fsSL https://cryolang.org/install.sh | bash -s -- --uninstall
 ```
 ```powershell
-& ([scriptblock]::Create((irm https://cryolang.org/install.ps1))) -Version 1.0.0
+& ([scriptblock]::Create((irm https://cryolang.org/install.ps1))) -Version 1.1.0
 & ([scriptblock]::Create((irm https://cryolang.org/install.ps1))) -Uninstall
 ```
 
@@ -353,10 +353,11 @@ CryoLang/
 
 ## Status
 
-1.0.0 is the first stable release. The release notes are in
-[CHANGELOG.md](./CHANGELOG.md).
+1.1.0 is the newest release. It adds the package registry to `cryo`, lets a
+package bring the C library it binds, and splits the compiler from the `cryo`
+command. The release notes are in [CHANGELOG.md](./CHANGELOG.md).
 
-Not in 1.0:
+Not in it yet:
 
 - Borrow checking, as described at the top of this file; the design is in
   section 15.5 of the reference.
@@ -367,7 +368,7 @@ Not in 1.0:
 - Asynchronous file and pipe I/O.
 - `unsafe function` and `unsafe implement`.
 
-[`compiler/docs/roadmap.md`](./compiler/docs/roadmap.md) holds the work planned after 1.0.
+[`compiler/docs/roadmap.md`](./compiler/docs/roadmap.md) holds the work planned next.
 
 ---
 
