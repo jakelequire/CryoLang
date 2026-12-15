@@ -41,6 +41,8 @@
 #       --uninstall       Remove the install, the PATH rc block, and the
 #                         archives it built in the user's cache
 #       --no-modify-path  Don't touch shell rc files (print the line instead)
+#       --upgrade         What `cryo upgrade` runs: replace the install at
+#                         --prefix without asking, and leave PATH alone
 #   DEV (--dev):
 #       --prefix=DIR      Install prefix (default: /usr/local)
 #       --no-lsp          Skip the cryolsp symlink
@@ -99,7 +101,7 @@ print_banner() {
 }
 
 usage() {
-    sed -n '3,48p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,54p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
 }
 
@@ -114,6 +116,7 @@ INSTALL_LSP=1
 REQ_VERSION=""
 ARCHIVE=""
 MODIFY_PATH=1
+UPGRADE=0
 
 for arg in "$@"; do
     case $arg in
@@ -124,6 +127,7 @@ for arg in "$@"; do
         --version=*)      REQ_VERSION="${arg#--version=}" ;;
         --no-lsp)         INSTALL_LSP=0 ;;
         --no-modify-path) MODIFY_PATH=0 ;;
+        --upgrade)        UPGRADE=1 ;;
         --uninstall)      ACTION="uninstall" ;;
         -h|--help)        usage ;;
         *)                die "unknown argument: $arg (try --help)" ;;
@@ -226,21 +230,24 @@ prod_install() {
 
     prod_refuse_foreign "$INSTALL_ROOT"
     prod_refuse_foreign "${INSTALL_ROOT}.old"
+    prod_refuse_foreign "${INSTALL_ROOT}.new"
 
-    echo "This installer will:"
-    echo "  • install ${source}"
-    echo "  • verify its sha256 checksum"
-    echo "  • replace the Cryo install at ${INSTALL_ROOT} with it, if there is one"
-    echo "  • add ${INSTALL_ROOT}/bin to PATH via your shell rc"
-    echo "  • check that this machine links programs, and offer to install a C compiler if not"
-    echo
-    if [ $ASSUME_YES -ne 1 ] && [ -t 0 ]; then
-        read -r -p "Continue? [Y/n] " reply
-        case "$reply" in n|N|no|NO) die "cancelled" ;; *) : ;; esac
+    if [ $UPGRADE -eq 0 ]; then
+        echo "This installer will:"
+        echo "  • install ${source}"
+        echo "  • verify its sha256 checksum"
+        echo "  • replace the Cryo install at ${INSTALL_ROOT} with it, if there is one"
+        echo "  • add ${INSTALL_ROOT}/bin to PATH via your shell rc"
+        echo "  • check that this machine links programs, and offer to install a C compiler if not"
+        echo
+        if [ $ASSUME_YES -ne 1 ] && [ -t 0 ]; then
+            read -r -p "Continue? [Y/n] " reply
+            case "$reply" in n|N|no|NO) die "cancelled" ;; *) : ;; esac
+        fi
     fi
 
     tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
+    trap 'rm -rf "$tmp" "${INSTALL_ROOT}.new"' EXIT
 
     if [ -n "$ARCHIVE" ]; then
         cp "$ARCHIVE" "${tmp}/${tarball}"
@@ -265,9 +272,7 @@ prod_install() {
         log_ok "checksum verified"
     fi
 
-    # Extract into a staging dir (tarball wraps everything in one top dir),
-    # then atomically swap it into place so an upgrade never leaves a
-    # half-written install.
+    # Extract into a staging dir (tarball wraps everything in one top dir).
     log_info "extracting"
     mkdir -p "${tmp}/stage"
     tar -xzf "${tmp}/${tarball}" -C "${tmp}/stage" --strip-components=1
@@ -282,9 +287,20 @@ prod_install() {
     ver="$(cat "${tmp}/stage/VERSION")"
 
     mkdir -p "$(dirname "$INSTALL_ROOT")"
-    rm -rf "${INSTALL_ROOT}.old"
-    [ -e "$INSTALL_ROOT" ] && mv "$INSTALL_ROOT" "${INSTALL_ROOT}.old"
-    mv "${tmp}/stage" "$INSTALL_ROOT"
+    rm -rf "${INSTALL_ROOT}.old" "${INSTALL_ROOT}.new"
+    # The temporary directory may be on another filesystem, from which a move
+    # is a copy that can fail part way.  So the new tree is completed beside
+    # the install first, and the two renames that follow replace it whole.
+    mv "${tmp}/stage" "${INSTALL_ROOT}.new" \
+        || die "could not write ${INSTALL_ROOT}.new; ${INSTALL_ROOT} is unchanged."
+    if [ -e "$INSTALL_ROOT" ]; then
+        mv "$INSTALL_ROOT" "${INSTALL_ROOT}.old" \
+            || die "could not move ${INSTALL_ROOT} aside; it is unchanged."
+    fi
+    if ! mv "${INSTALL_ROOT}.new" "$INSTALL_ROOT"; then
+        [ ! -e "${INSTALL_ROOT}.old" ] || mv "${INSTALL_ROOT}.old" "$INSTALL_ROOT"
+        die "could not put the new install at ${INSTALL_ROOT}."
+    fi
     rm -rf "${INSTALL_ROOT}.old"
     chmod +x "${INSTALL_ROOT}/bin/cryo" "${INSTALL_ROOT}/bin/cryoc" 2>/dev/null || true
     log_ok "installed to ${INSTALL_ROOT}"
@@ -295,7 +311,7 @@ prod_install() {
     "${INSTALL_ROOT}/bin/cryoc" --version >/dev/null 2>&1 \
         || die "post-install verification failed: '${INSTALL_ROOT}/bin/cryoc --version' did not run. The download may be corrupted - re-run the installer."
 
-    prod_add_path "${INSTALL_ROOT}/bin"
+    [ $UPGRADE -eq 1 ] || prod_add_path "${INSTALL_ROOT}/bin"
 
     local linked=1 dependency_arguments=()
     [ $ASSUME_YES -eq 1 ] && dependency_arguments=(--yes)
@@ -308,6 +324,7 @@ prod_install() {
         log_warn "cryo ${ver} is installed, but cannot link programs until this succeeds:"
         log_warn "  ${INSTALL_ROOT}/install-dependencies.sh"
     fi
+    if [ $UPGRADE -eq 1 ]; then [ $linked -eq 1 ]; return; fi
     echo
     # `cryo` does not start where OpenSSL is missing, which is reported above.
     "${INSTALL_ROOT}/bin/cryo" --version 2>/dev/null | sed 's/^/  /' || true
@@ -462,7 +479,7 @@ dev_run() {
 # ============================================================================
 # Dispatch
 # ============================================================================
-print_banner
+[ $UPGRADE -eq 1 ] || print_banner
 
 if [ "$MODE" = "dev" ]; then
     dev_run

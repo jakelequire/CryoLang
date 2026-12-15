@@ -12,17 +12,13 @@ import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::option::{ Option };
 import std::core::result::{ Result };
-import std::encoding::json::{ FromJson, Json };
+import std::encoding::json::{ FromJson };
 import std::encoding::percent::{ PercentEncoding };
-import std::encoding::value::{ FromValue, Object, Value };
-import std::future::{ Executor };
 import std::hash::sha256::{ Sha256 };
-import std::net::{ Url };
-import std::net::{ IpAddress };
-import std::net::http::{ Client, Method, Request, Response };
-import std::time::{ Duration };
+import std::net::http::{ Method, Request, Response };
 import compiler::command_line::arguments::{ ParsedArgs };
 import compiler::deps::registry_index::{ PublishedPackage, PublishedVersion };
+import tool::web_service::{ WebService };
 
 /// A package, every version it has published, and who owns it.
 type struct Package with [FromJson] {
@@ -91,11 +87,6 @@ type struct SearchMatch with [FromJson] {
     deprecated:     Option<boolean>;
 }
 
-/// The body of every answer that is not what was asked for.
-type struct ErrorReply with [FromJson] {
-    error: String;
-}
-
 /// What a change sends.
 type enum Upload {
     Nothing;
@@ -107,15 +98,10 @@ type enum Upload {
 
 /// The registry a command talks to.
 type struct Registry {
-    /// Its base URL, with no `/` at the end.
-    base: String;
+    service: WebService;
 
     /// The registry used when nothing names another.
     const DEFAULT_BASE: string = "https://api.pkg.cryolang.org";
-
-    /// How long one request may take: long enough to download the largest
-    /// archive over a slow line, or upload it.
-    const TIMEOUT_SECONDS: u64 = 300;
 
     /// The registry `--registry` names, else `CRYO_REGISTRY`, else
     /// `CRYOPKG_REGISTRY`, the variable `cryopkg` reads, else the default.
@@ -127,14 +113,13 @@ type struct Registry {
             named = String::from_str(env::var(Str::new(variable)).unwrap_or(String::new()).as_str().trim());
         }
         if (named.is_empty()) { named = String::from_str(Str::new(Registry::DEFAULT_BASE)); }
-        const base: Str = named.as_str();
-        return Registry { base: String::from_str(base.strip_suffix("/").unwrap_or(base)) };
+        return Registry { service: WebService::at(named.as_str()) };
     }
 
     /// The package `name`, with every version of it.
     package(&this, name: Str) -> Result<Package, String> {
-        const body: Array<u8> = this.get(f"/api/v1/packages/{PercentEncoding::encode_component(name)}".as_str())?;
-        return this.read::<Package>(&body);
+        const body: Array<u8> = this.service.get(f"/api/v1/packages/{PercentEncoding::encode_component(name)}".as_str())?;
+        return this.service.read::<Package>(&body);
     }
 
     /// The packages whose name, description or keywords match `query`, at
@@ -142,18 +127,18 @@ type struct Registry {
     search(&this, query: Str, category: Str, limit: i64) -> Result<SearchPage, String> {
         mut path: String = f"/api/v1/packages?q={PercentEncoding::encode_component(query)}&per_page={limit}";
         if (!category.is_empty()) { path.append(f"&category={PercentEncoding::encode_component(category)}"); }
-        const body: Array<u8> = this.get(path.as_str())?;
-        return this.read::<SearchPage>(&body);
+        const body: Array<u8> = this.service.get(path.as_str())?;
+        return this.service.read::<SearchPage>(&body);
     }
 
     /// The archive of `name` at `version`, refused unless its SHA-256 is
     /// `digest`, 64 hex digits.
     archive(&this, name: Str, version: Str, digest: Str) -> Result<Array<u8>, String> {
         const path: String = f"/api/v1/packages/{PercentEncoding::encode_component(name)}/{PercentEncoding::encode_component(version)}/download";
-        const body: Array<u8> = this.get(path.as_str())?;
+        const body: Array<u8> = this.service.get(path.as_str())?;
         const arrived: String = Sha256::digest(body.as_slice()).to_hex();
         if (arrived.as_str() != digest) {
-            return Result::Err(f"the archive {this.base} sent has the SHA-256 {arrived}, and it should be {digest}");
+            return Result::Err(f"the archive {this.service.base} sent has the SHA-256 {arrived}, and it should be {digest}");
         }
         return Result::Ok(body);
     }
@@ -161,15 +146,15 @@ type struct Registry {
     /// The account `token` is for.
     account(&this, token: Str) -> Result<Owner, String> {
         const answer: Response = this.change(Method::Get, "/api/v1/me", token, Upload::Nothing)?;
-        return this.read::<Owner>(&answer.body);
+        return this.service.read::<Owner>(&answer.body);
     }
 
     /// Send `method` to `path` with `upload`, as the account `token` is for,
     /// and answer what the registry does when that is 2xx.  A token is a
     /// password, so it never crosses a network unencrypted.
     change(&this, method: Method, path: Str, token: Str, upload: Upload) -> Result<Response, String> {
-        if (!this.is_private()) {
-            return Result::Err(f"{this.base} is not an https:// address, and an API token is not sent over anything else");
+        if (!this.service.is_private()) {
+            return Result::Err(f"{this.service.base} is not an https:// address, and an API token is not sent over anything else");
         }
         mut request: Request = Request::new(method, path);
         request.headers.insert("Authorization", f"Bearer {token}".as_str());
@@ -187,108 +172,6 @@ type struct Registry {
                 request.set_body(bytes);
             }
         }
-        return this.send(request);
-    }
-
-    /// Whether nobody between here and the registry reads what is sent: it is
-    /// reached over HTTPS, or is on this machine.
-    private is_private(&this) -> boolean {
-        const url: Url = match (Url::parse(this.base.as_str())) {
-            Result::Ok(url) => { url }
-            Result::Err(_)  => { return false; }
-        };
-        if (url.scheme == "https" || url.host == "localhost") { return true; }
-        return match (IpAddress::parse(url.host)) {
-            Result::Ok(IpAddress::V4(address)) => { address.is_loopback() }
-            Result::Ok(IpAddress::V6(address)) => { address.is_loopback() }
-            Result::Err(_)                     => { false }
-        };
-    }
-
-    /// The body of the answer to `GET path`.
-    private get(&this, path: Str) -> Result<Array<u8>, String> {
-        return Result::Ok(this.send(Request::new(Method::Get, path))?.body.clone());
-    }
-
-    /// The answer to `request`, when it is 2xx; else what the registry says is
-    /// wrong.
-    private send(&this, asked: Request) -> Result<Response, String> {
-        mut request: Request = asked;
-        const path: String = request.path.clone();
-        request.headers.insert("User-Agent", "cryo");
-        mut executor: Executor = Executor::new();
-        const response: Response = executor.block_on(Registry::exchange(f"{this.base}{path}", request))?;
-        const status: u16 = response.status.as_u16();
-        if (status >= 200 && status < 300) { return Result::Ok(response); }
-        return match (this.read::<ErrorReply>(&response.body)) {
-            Result::Ok(reply) => { Result::Err(f"{this.base} says: {reply.error}") }
-            Result::Err(_)    => { Result::Err(f"{this.base} answered {status}") }
-        };
-    }
-
-    /// The response to `request` at `address`, whatever its status.
-    private async static exchange(address: String, request: Request) -> Result<Response, String> {
-        const url: Url = match (Url::parse(address.as_str())) {
-            Result::Ok(url)    => { url }
-            Result::Err(error) => { return Result::Err(f"{address} is not a URL: {error}"); }
-        };
-        const client: Client = match (Client::new()) {
-            Result::Ok(client) => { client.with_timeout(Duration::from_seconds(Registry::TIMEOUT_SECONDS)) }
-            Result::Err(error) => { return Result::Err(f"cannot start a connection: {error}"); }
-        };
-        return match (await client.send(url, request)) {
-            Result::Ok(response) => { Result::Ok(response) }
-            Result::Err(error)   => { Result::Err(f"cannot reach {address}: {error}") }
-        };
-    }
-
-    /// The JSON `body` of an answer as a `T`.  Its texts are written by those
-    /// who publish packages and are printed on the user's terminal, so no
-    /// control character of one is kept.
-    private read<T>(&this, body: &Array<u8>) -> Result<T, String> where T: FromValue {
-        const text: Str = match (Str::from_utf8(body.as_slice())) {
-            Result::Ok(text)   => { text }
-            Result::Err(error) => { return Result::Err(this.unreadable(f"{error}".as_str())); }
-        };
-        const answer: Value = match (Json::parse(text)) {
-            Result::Ok(answer) => { answer }
-            Result::Err(error) => { return Result::Err(this.unreadable(f"{error}".as_str())); }
-        };
-        return match (T::from_value(&Registry::printable(&answer))) {
-            Result::Ok(read)   => { Result::Ok(read) }
-            Result::Err(error) => { Result::Err(this.unreadable(f"{error}".as_str())) }
-        };
-    }
-
-    /// `value` with a space for each control character of its texts: a
-    /// terminal obeys those it prints.
-    private static printable(value: &Value) -> Value {
-        match (value) {
-            Value::String(text) => {
-                mut clean: String = String::new();
-                for (character in text.as_str().chars()) {
-                    const code: u32 = character as u32;
-                    clean.push(if (code < 0x20 || (code >= 0x7F && code < 0xA0)) { ' ' } else { character });
-                }
-                return Value::String(clean);
-            }
-            Value::Array(items) => {
-                mut clean: Array<Value> = Array::new();
-                for (item in items.iterate_references()) { clean.push(Registry::printable(item)); }
-                return Value::Array(clean);
-            }
-            Value::Object(members) => {
-                mut clean: Object = Object::new();
-                for (mut i: i64 = 0; i < members.length(); i++) {
-                    clean.insert(String::from_str(members.key_at(i).unwrap()), Registry::printable(members.value_at(i).unwrap()));
-                }
-                return Value::Object(clean);
-            }
-            _ => { return value.clone(); }
-        }
-    }
-
-    private unreadable(&this, why: Str) -> String {
-        return f"cannot read the answer of {this.base}: {why}";
+        return this.service.send(request);
     }
 }

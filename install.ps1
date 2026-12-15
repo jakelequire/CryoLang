@@ -14,8 +14,8 @@
     Downloads the Windows x86_64 release zip from GitHub Releases (or takes
     a local one with -Archive), verifies its sha256, installs it into
     %USERPROFILE%\.cryo, and adds %USERPROFILE%\.cryo\bin to the User PATH.
-    An existing install is replaced whole: the new tree is put in place
-    before the old one is removed.
+    An existing install is replaced whole, also while a program of it runs:
+    the new tree is put in place before the old one is removed.
 
     The install holds cryo.exe, the cryoc.exe compiler it runs, the
     cryolsp.exe language server, the LLVM and OpenSSL DLLs they load, the standard
@@ -46,6 +46,10 @@
 .PARAMETER NoModifyPath
     Do not modify the User PATH; print the directory to add instead.
 
+.PARAMETER Upgrade
+    What `cryo upgrade` runs: replace the install at -Prefix, and leave PATH
+    alone.
+
 .PARAMETER Yes
     Install a missing C toolchain without asking.
 #>
@@ -57,6 +61,7 @@ param(
     [string]$Prefix  = "",
     [switch]$Uninstall,
     [switch]$NoModifyPath,
+    [switch]$Upgrade,
     [switch]$Yes
 )
 
@@ -101,17 +106,63 @@ if ($msiInstall) {
 # one that holds nothing of anyone else's: none there, an empty directory, or
 # a Cryo install (its VERSION and bin\cryo.exe).  A prefix naming a directory
 # with other files in it is refused before anything is changed.
+function Test-IsInstall($directory) {
+    return (Test-Path -LiteralPath (Join-Path $directory "VERSION") -PathType Leaf) -and
+           (Test-Path -LiteralPath (Join-Path $directory "bin\cryo.exe") -PathType Leaf)
+}
 function Assert-NotForeign($directory) {
     if (-not (Test-Path -LiteralPath $directory)) { return }
     if (Test-Path -LiteralPath $directory -PathType Container) {
         if (-not (Get-ChildItem -LiteralPath $directory -Force | Select-Object -First 1)) { return }
-        if ((Test-Path -LiteralPath (Join-Path $directory "VERSION") -PathType Leaf) -and
-            (Test-Path -LiteralPath (Join-Path $directory "bin\cryo.exe") -PathType Leaf)) { return }
+        if (Test-IsInstall $directory) { return }
     }
     Die ("$directory is not a Cryo install (it has no VERSION and bin\cryo.exe), so the installer will not " +
          "replace or remove it. Name a new or empty directory with -Prefix <dir>, or the directory Cryo is installed in.")
 }
 Assert-NotForeign $Prefix
+
+# Windows lets a running program's file be renamed, but neither deleted nor
+# carried along when a directory holding it is renamed.  So a tree is moved
+# entry by entry where it cannot be moved whole, and a replaced install may
+# leave files behind until the program that runs from them ends.  The moves are
+# the system's renames, which do all or nothing: Move-Item copies and deletes
+# what it cannot rename, and stops half way at a file in use.
+
+# Move what `from` holds into `to`, a directory on the same volume.
+function Move-Contents($from, $to) {
+    New-Item -ItemType Directory -Path $to -Force | Out-Null
+    foreach ($entry in @(Get-ChildItem -LiteralPath $from -Force)) {
+        $destination = Join-Path $to $entry.Name
+        if (-not ($entry.PSIsContainer -and (Test-Path -LiteralPath $destination -PathType Container))) {
+            if (-not $entry.PSIsContainer) { [System.IO.File]::Move($entry.FullName, $destination); continue }
+            try { [System.IO.Directory]::Move($entry.FullName, $destination); continue } catch { }
+        }
+        Move-Contents $entry.FullName $destination
+        # One that is some program's current directory stays, empty.
+        Remove-Item -LiteralPath $entry.FullName -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Delete the replaced install at `directory` but for the files in use.  Its
+# VERSION and cryo.exe go last, so that what is left still reads as an
+# install, which a later run may delete.
+function Remove-Replaced($directory) {
+    $marks = @((Join-Path $directory "VERSION"), (Join-Path $directory "bin\cryo.exe"))
+    Get-ChildItem -LiteralPath $directory -Recurse -Force -File | Where-Object { $marks -notcontains $_.FullName } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    if (@(Get-ChildItem -LiteralPath $directory -Recurse -Force -File).Count -gt 2) { return }
+    Remove-Item -LiteralPath $marks[1] -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $marks[1]) { return }
+    Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# The installs replaced here before that were still in use then.
+function Remove-Leftovers {
+    $name = [regex]::Escape((Split-Path $Prefix -Leaf))
+    Get-ChildItem -LiteralPath (Split-Path $Prefix) -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match "^$name\.old(\.\d+)?$" -and (Test-IsInstall $_.FullName) } |
+        ForEach-Object { Remove-Replaced $_.FullName }
+}
 
 # The install's changes outside its tree (the PATH entry, the archives it
 # builds in the user's cache) are made and undone by the user-setup.ps1 it
@@ -128,6 +179,7 @@ if ($Uninstall) {
     if (-not $NoModifyPath) { $undo["RemoveFromPath"] = $true }
     & $userSetup @undo
     Remove-Item -Recurse -Force $Prefix
+    Remove-Leftovers
     Ok "removed $Prefix"
     Ok "Done. (uninstall)"
     exit 0
@@ -136,6 +188,7 @@ if ($Uninstall) {
 # --- the zip -----------------------------------------------------------------
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("cryo-" + [System.IO.Path]::GetRandomFileName())
 New-Item -ItemType Directory -Path $tmp | Out-Null
+$staged = $null
 try {
     if ($Archive) {
         if (-not (Test-Path $Archive)) { Die "no archive at $Archive" }
@@ -170,9 +223,11 @@ try {
         $url = "https://github.com/$RepoSlug/releases/download/v$ver/$zip"
         $zipPath = Join-Path $tmp $zip
         Info "downloading $url"
-        Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+        try { Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing }
+        catch { Die "download failed - is v$ver a published release for ${target}? $($_.Exception.Message)" }
         Info "downloading checksum"
-        $sumText = (Invoke-WebRequest -Uri "$url.sha256" -UseBasicParsing).Content
+        try { $sumText = (Invoke-WebRequest -Uri "$url.sha256" -UseBasicParsing).Content }
+        catch { Die "checksum download failed ($url.sha256): $($_.Exception.Message)" }
         if ($sumText -is [byte[]]) { $sumText = [System.Text.Encoding]::ASCII.GetString($sumText) }
     }
     if ($sumText) {
@@ -209,32 +264,48 @@ try {
     $ver = (Get-Content -Raw (Join-Path $top.FullName "VERSION")).Trim()
 
     # The previous install is moved ASIDE (not deleted) until the new one is
-    # in place, so a failed move can never destroy a working install.
+    # in place, and moved back when that fails.
     New-Item -ItemType Directory -Path (Split-Path $Prefix) -Force | Out-Null
     $incoming = "$Prefix.new"
-    $outgoing = "$Prefix.old"
     Assert-NotForeign $incoming
-    Assert-NotForeign $outgoing
     if (Test-Path $incoming) { Remove-Item -Recurse -Force $incoming }
-    if (Test-Path $outgoing) { Remove-Item -Recurse -Force $outgoing }
-    Move-Item -Path $top.FullName -Destination $incoming
-    if (Test-Path $Prefix) {
-        try { Move-Item -Path $Prefix -Destination $outgoing }
-        catch { Die "could not move the current install at $Prefix aside (is cryo.exe or cryolsp.exe running?): $_" }
+    Remove-Leftovers
+    $outgoing = "$Prefix.old"
+    for ($count = 1; Test-Path -LiteralPath $outgoing; $count++) { $outgoing = "$Prefix.old.$count" }
+    # The temporary directory may be on another volume, so this is a copy.
+    $staged = $incoming
+    try { Copy-Item -LiteralPath $top.FullName -Destination $incoming -Recurse -Force }
+    catch { Die "could not write $incoming; $Prefix is unchanged: $_" }
+    $replaces = Test-Path -LiteralPath $Prefix
+    if ($replaces) {
+        try { Move-Contents $Prefix $outgoing }
+        catch {
+            $why = $_
+            Move-Contents $outgoing $Prefix
+            Remove-Item -Recurse -Force $outgoing -ErrorAction SilentlyContinue
+            Die "could not move the current install at $Prefix aside, so it is unchanged: $why"
+        }
     }
-    try {
-        Move-Item -Path $incoming -Destination $Prefix
-    } catch {
-        if (Test-Path $outgoing) { Move-Item -Path $outgoing -Destination $Prefix }
-        Die "failed to move the new install into place: $_"
+    try { Move-Contents $incoming $Prefix }
+    catch {
+        $why = $_
+        Move-Contents $Prefix $incoming
+        if ($replaces) {
+            Move-Contents $outgoing $Prefix
+            Remove-Item -Recurse -Force $outgoing -ErrorAction SilentlyContinue
+        }
+        Die "could not put the new install at ${Prefix}: $why"
     }
-    if (Test-Path $outgoing) {
-        try { Remove-Item -Recurse -Force $outgoing }
-        catch { Warn "could not remove the previous install at $outgoing (a cryo.exe may still be running) - delete it manually." }
+    if ($replaces) {
+        Remove-Replaced $outgoing
+        if (Test-Path -LiteralPath $outgoing) {
+            Info "files of the previous install still in use are in $outgoing; the next upgrade removes them"
+        }
     }
     Ok "installed cryo $ver to $Prefix"
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    if ($staged) { Remove-Item -Recurse -Force $staged -ErrorAction SilentlyContinue }
 }
 
 & (Join-Path $bindir "cryo.exe") --version
@@ -243,7 +314,9 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # --- PATH --------------------------------------------------------------------
-if ($NoModifyPath) {
+if ($Upgrade) {
+    # The install was on PATH, or not, as its user wants it.
+} elseif ($NoModifyPath) {
     Info "PATH not modified. Add this directory to your PATH: $bindir"
 } else {
     & $userSetup -AddToPath
@@ -255,13 +328,15 @@ if ($Yes) { $dependencyArguments["Yes"] = $true }
 & (Join-Path $Prefix "install-dependencies.ps1") @dependencyArguments
 $linked = ($LASTEXITCODE -eq 0)
 
-Write-Host ""
+if (-not $Upgrade) { Write-Host "" }
 if ($linked) {
     Ok "Done.  cryo $ver is installed and links programs."
 } else {
     Warn "cryo $ver is installed, but cannot link programs until the step above succeeds:"
     Warn "  $Prefix\install-dependencies.ps1"
 }
-Write-Host "  which install runs:  cryo version --verbose"
-Write-Host "  uninstall:           & ([scriptblock]::Create((irm https://cryolang.org/install.ps1))) -Uninstall"
+if (-not $Upgrade) {
+    Write-Host "  which install runs:  cryo version --verbose"
+    Write-Host "  uninstall:           & ([scriptblock]::Create((irm https://cryolang.org/install.ps1))) -Uninstall"
+}
 if (-not $linked) { exit 1 }

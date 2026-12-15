@@ -126,9 +126,15 @@ Open a new shell and run `cryo version --verbose`. It names the binary that
 ran and the standard library it uses, so it tells you which install is on your
 `PATH`.
 
-Running the installer again upgrades: the new tree replaces the old one. It
-only replaces or removes a directory that is empty or holds a Cryo install. To
-install a given version, or to uninstall (the install, its `PATH` entry and the
+`cryo upgrade` replaces the install with the newest release once it has
+downloaded it and checked its SHA-256, and `cryo upgrade --check` only says
+whether there is one. Cryo never looks for a release unless you run that. An
+install the `.deb` or the MSI made is upgraded by installing the newer one, and
+the command says how.
+
+Running the installer again upgrades too. It only replaces or removes a
+directory that is empty or holds a Cryo install. To install a given version, or
+to uninstall (the install, its `PATH` entry and the
 libraries it built in your cache):
 
 ```bash
@@ -197,6 +203,7 @@ To learn the language, take the tour at [cryolang.org/learn](https://cryolang.or
 | `cryo pkg` | Search the package registry (`search`, `info`), and show the project's packages (`tree`, `outdated`). |
 | `cryo pkg publish` | Put a library on the registry, once signed in with `cryo pkg login`; `cryo help pkg` lists what its owners can do there. |
 | `cryo vendor` | Register a C library for `import vendor::Name`. |
+| `cryo upgrade` | Replace this install with the newest release of Cryo (`--check`: only say whether there is one). |
 | `cryo interpret <file>` | Run a file without compiling it (experimental; it stops at constructs it does not cover). |
 | `cryo demangle <symbol>` | Decode a mangled Cryo symbol. |
 | `cryo version` | Print the version (`--verbose`: the binary, the standard library, LLVM, the target). |
@@ -204,8 +211,9 @@ To learn the language, take the tour at [cryolang.org/learn](https://cryolang.or
 `cryo help` lists every command, and `cryo help <command>` shows its flags.
 
 `cryo` runs the compiler, `cryoc`, which is installed beside it. `cryoc` takes
-the same commands except `init`, `fetch` and `update`, and never uses the
-network.
+the same commands except those that work on a project's dependencies or on the
+install (`init`, `add`, `remove`, `fetch`, `update`, `pkg`, `upgrade`), and
+never uses the network.
 
 ---
 
