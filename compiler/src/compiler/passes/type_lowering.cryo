@@ -36,6 +36,7 @@ import std::fmt;
 import std::collections::str::{ Str };
 import compiler::ast::expression::{ ExpressionNode };
 import compiler::ast::node::{ ProgramNode, StaticAssertItem };
+import compiler::ast::declaration::{ DeclarationNode, DeclKind, VarDecl };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::types::arena::{ TypeArena };
@@ -98,7 +99,54 @@ type struct TypeLoweringPasses {
             }
         }
 
+        if (sa_root != null) {
+            TypeLoweringPasses::refuse_computed_globals(ctx, sa_root, arena);
+        }
+
         return PassResult::from_snapshot(ctx.diagnostics, snap);
+    }
+
+    /// Refuse a global that must start from static data and whose
+    /// initializer is a value computed at program start: a thread-local
+    /// (E0646), since each thread's copy starts from the static data and a
+    /// computed value would reach the main thread's copy only, and any
+    /// global of a freestanding program (E0648), whose entry calls `main`
+    /// with nothing run before it.  Static data is what
+    /// `ConstEval.holds_static_value` accepts, the same question code
+    /// generation builds the initializer from; it is asked here, after
+    /// layouts, so `sizeof` answers as it does there, and in every mode, so
+    /// `cryo check` and the editor refuse what a build refuses.
+    static refuse_computed_globals(ctx: mut CompilationContext*, root: ProgramNode*, arena: TypeArena*) -> void {
+        const freestanding: boolean = ctx.options.freestanding();
+        const evaluator: ConstEval = ConstEval::new(ctx.const_table, ctx.intern_table, arena);
+        for (mut i: i64 = 0; i < root.statements.length(); i++) {
+            const statement: DeclarationNode* = root.statements[i].as_decl();
+            if (statement == null) { continue; }
+            const global: VarDecl* = match (statement.kind) {
+                DeclKind::Variable(variable) => { variable }
+                _                            => { null }
+            };
+            if (global == null || !global.is_global || global.is_extern_import || global.initializer == null) { continue; }
+            if (!global.is_thread_local && !freestanding) { continue; }
+            if (evaluator.holds_static_value(global.initializer, global.resolved_type)) { continue; }
+            const name: string = ctx.intern_table.resolve(global.name);
+            mut diagnostic: Diagnostic = if (global.is_thread_local) {
+                Diagnostic::error(ErrorCode::E0646_THREAD_LOCAL_NOT_CONSTANT,
+                    fmt::format("thread-local `%s` is initialized by a value computed at program start", name))
+            } else {
+                Diagnostic::error(ErrorCode::E0648_FREESTANDING_GLOBAL_NOT_CONSTANT,
+                    fmt::format("global `%s` of a freestanding program is initialized by a value computed at program start", name))
+            };
+            diagnostic = diagnostic.at_with_label(global.initializer.span, "not a constant");
+            if (global.is_thread_local) {
+                diagnostic = diagnostic.with_note("every thread's copy of a thread-local starts from its initializer as static data; a computed value would reach the main thread's copy only");
+                diagnostic = diagnostic.help("initialize it with a constant (a number, `null`, a string literal, or array and struct literals of those writing every field) and assign the computed value on each thread that reads it");
+            } else {
+                diagnostic = diagnostic.with_note("a freestanding program's entry calls `main` directly, and nothing computes a global's value before it");
+                diagnostic = diagnostic.help("initialize it with a constant (a number, `null`, a string literal, or array and struct literals of those writing every field) and assign the computed value at the start of `main`");
+            }
+            ctx.emit_diagnostic(diagnostic);
+        }
     }
 
     /// Lay out every type in the arena that has no layout yet, then refuse a
