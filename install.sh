@@ -9,8 +9,9 @@
 #     Downloads the Linux x86_64 release tarball from GitHub Releases (or
 #     takes a local one with --archive), verifies its sha256, installs it
 #     into ~/.cryo, and adds ~/.cryo/bin to PATH via your shell rc.  An
-#     existing install is replaced whole.  The shipped `cryo`, `cryoc`
-#     and `cryolsp` are static binaries.  No repo checkout required.
+#     existing install is replaced whole.  The shipped `cryoc` and
+#     `cryolsp` are static binaries, and `cryo` loads the system's OpenSSL
+#     3.  No repo checkout required.
 #
 #     Compiling a program links it with a C compiler.  After installing, the
 #     installer builds a hello-world with the installed compiler; when that
@@ -308,7 +309,8 @@ prod_install() {
         log_warn "  ${INSTALL_ROOT}/install-dependencies.sh"
     fi
     echo
-    "${INSTALL_ROOT}/bin/cryo" --version 2>/dev/null | sed 's/^/  /'
+    # `cryo` does not start where OpenSSL is missing, which is reported above.
+    "${INSTALL_ROOT}/bin/cryo" --version 2>/dev/null | sed 's/^/  /' || true
     echo "  open a new shell (or source your rc) to put cryo on PATH"
     echo "  which install runs:  cryo version --verbose"
     echo "  uninstall:           curl -fsSL https://cryolang.org/install.sh | bash -s -- --uninstall"

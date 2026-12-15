@@ -6052,7 +6052,7 @@ Type mapping: a C `struct` becomes a `![repr(c)]` `type struct` and a named C `u
 
 Some C constructs have no first-class Cryo equivalent, so they are translated to **layout-faithful opaque storage** - a struct of that type round-trips by value over the FFI boundary (correct size and alignment, verifiable with `static_assert`; see [section 17.5](#175-compile-time-layout-assertions-static_assert)) but offers no member access to that part: a **bitfield run** (adjacent `unsigned x : 3` fields share a storage unit) collapses to one blob field; a C11 **anonymous struct/union member** (`union { ... };` with no field name) becomes an aligned blob field named `_anon0`, `_anon1`, ...; and a field whose type is an inline **anonymous struct/union** likewise maps to a blob rather than a pointer. Each such approximation is reported (see below).
 
-A function's array parameter is imported as the pointer C passes for it: `unsigned short state[3]` as `mut u16*`, `const char text[8]` as `i8*`.
+A function's array parameter is imported as the pointer C passes for it: `unsigned short state[3]` as `mut u16*`, `const char text[8]` as `i8*`, `const char *const words[]` as `(i8*)*`.
 
 Object-like `#define` constants are imported too, each as an alias-namespaced `const` with an inferred type: a **numeric** literal (`#define MAX_LEN 256` -> `c::MAX_LEN: i32`; hex, octal, negative, and floating-point are supported, an integer typed by C's rule for its literal: the first of its types that holds the value, so a decimal literal without `u` stays signed, a hexadecimal or octal one past `int` is unsigned (`0xFD2FB528` -> `u32`), and an `ll` suffix makes it 64 bits whatever its value (`5ull` -> `u64`); a lone `l` is read as no suffix, since `long` is 32 bits on Windows and 64 elsewhere); a **string** literal (`#define NAME "cryo"` -> `c::NAME: string`, with C escape sequences decoded); and a **character** literal (`#define TAB '\t'` -> `c::TAB: char` carrying the code point).
 
@@ -7004,9 +7004,7 @@ program's own `__cryo_alloc` keeps the same contract: `new` stores into what it
 returns unchecked, so it must not return null; with no memory to give it
 reports that itself, or calls the runtime's
 `__cryo_out_of_memory(size: u64) -> never`, which writes the report and ends
-the process.  On Windows the replacement links only while nothing names
-`__cryo_out_of_memory`: a reference to it brings the runtime's allocator into
-the link, and the two definitions collide ([section 26.5](#265-memory)).
+the process ([section 26.5](#265-memory)).
 
 `![config(no_runtime)]` / `![config(not(no_runtime))]` gate a declaration on the
 freestanding build flag, exactly like the OS atoms (`![config(linux)]`, …), and
@@ -7293,7 +7291,7 @@ The version chosen decides which dependencies the library brings in, so the grap
 
 `cryo fetch` keeps a registry package at the version the lock records while every requirement on it, the program's and its dependencies', accepts that version. Otherwise, and for every registry package under `cryo update`, it takes the newest version they all accept: never a yanked one, and one whose `[package] cryo` requirement accepts this toolchain before a newer one whose does not. A version the lock records stays even when it has since been yanked. When it has asked the registry about a package, it warns that the package is deprecated, or that the version chosen is yanked or made for another toolchain. When no version meets every requirement, it fails, naming each requirement and the versions the registry has.
 
-The archive chosen is downloaded once, into `registry/` in the cache, and refused unless its SHA-256 is the one the registry lists for that version. A published version never changes, so a registry that lists another checksum than the one the lock records for the same version is refused, by `cryo update` too. Its files are then unpacked, refusing an archive that holds a link or a path outside the package, or that expands past a fixed size. A package already in the cache is not asked for again, so `cryo fetch` needs no network while the lock and the cache hold everything.
+The archive chosen is downloaded once, into `registry/` in the cache, and refused unless its SHA-256 is the one the registry lists for that version. A published version never changes, so a registry that lists another checksum than the one the lock records for the same version is refused, by `cryo update` too. Its files are then unpacked, refusing an archive that holds a link or a path outside the package, or that expands past 256 MiB or 100,000 files and directories. A package already in the cache is not asked for again, so `cryo fetch` needs no network while the lock and the cache hold everything.
 
 `cryo add <name>` writes `<name> = "^<version>"` for the newest version, or the requirement given after the name, under `[dependencies]` in the project's cryoconfig, changing no other line, and then fetches. When the project does not resolve with the new entry, the cryoconfig is put back as it was.
 
@@ -7391,7 +7389,9 @@ cryo        = ">=1.1"                            # the toolchains it builds with
 exclude     = ["tests/large", "notes.md"]        # left out of the archive, with all they hold
 ```
 
-**What is published.** `cryo pkg pack` writes a library's archive and `cryo pkg publish` uploads it: the project of the cryoconfig in the directory named, which needs a `[lib]` with a `version` and with a name the registry takes (23.5). The archive holds every file below that directory, under `package/`, but `.git`, `.cryo`, the build's `output_dir`, a `.tar.zst` at its top and what `exclude` names. The same files always give the same bytes, on any machine whose files have the same permissions.
+**What is published.** `cryo pkg pack` writes a library's archive and `cryo pkg publish` uploads it: the project of the cryoconfig in the directory named, which needs a `[lib]` with a `version` and with a name the registry takes (23.5). The archive holds every file below that directory, under `package/`, but a `.git` wherever it is, `.cryo`, the build's `output_dir`, a `.tar.zst` at its top and what `exclude` names. `pack`, and `publish --dry-run`, list them, so what is about to be public can be read first, and a path in `exclude` with nothing at it is warned of. The same files always give the same bytes, on any machine whose files have the same permissions.
+
+The registry reads the cryoconfig as TOML, so a library's has every text value in quotes: `optimize = "O2"`, where a build alone also takes `optimize = O2`.
 
 **A package is source.** It is refused when it could not be built elsewhere, by a dry run and by `pack` too:
 
@@ -7403,13 +7403,13 @@ exclude     = ["tests/large", "notes.md"]        # left out of the archive, with
 
 **A published version never changes**, and is never deleted. `cryo pkg yank` keeps `cryo add`, `fetch` and `update` from choosing a version, while a project whose lock has it keeps building; `cryo pkg deprecate` says what to use instead of a package and takes nothing away. Both are undone with `--undo`.
 
-**The account.** A change is made with an API token of one of the package's owners: `CRYO_TOKEN`, or the one `cryo pkg login` kept for the registry the command asks. `login` keeps it in `registry-tokens.json`, readable by its user alone, in `$CRYO_HOME`, or else `$XDG_CONFIG_HOME/cryo` or `~/.config/cryo`, and on Windows `%LOCALAPPDATA%\cryo`. A kept token is sent to the registry it was kept for and no other, and no token is sent to an address that is neither `https://` nor on this machine. Reading the registry sends none.
+**The account.** A change is made with an API token of one of the package's owners: `CRYO_TOKEN`, or the one `cryo pkg login` kept for the registry the command asks. `login` keeps it in `registry-tokens.json`, in `$CRYO_HOME`, or else `$XDG_CONFIG_HOME/cryo` or `~/.config/cryo`, and on Windows `%LOCALAPPDATA%\cryo`. On Linux the file is readable by its user alone; on Windows it has the permissions of its directory, and `%LOCALAPPDATA%` is closed to other users. A kept token is sent to the registry it was kept for and no other, and no token is sent to an address that is neither `https://` nor on this machine. Reading the registry sends none.
 
 ---
 
 ## 24. Command-Line Interface
 
-Two programs sit side by side in an install's `bin/`. `cryo` is the one to run: it answers `init`, `fetch`, `update`, `version` and `help` itself, and hands every other command line, unchanged, to `cryoc`, the compiler, in its own directory; it ends with the compiler's exit status, and the compiler's output is its own. It never looks for `cryoc` anywhere else, and says so when it is missing. `cryoc` takes the same command lines, never opens a network connection, and refuses `init`, `fetch` and `update` by name, so a project whose dependencies are fetched builds with either program. Run `cryo` (or `cryo --help`) for a command overview, `cryo help <command>` for one command, and `cryo help <topic>` for the topics below.
+Two programs sit side by side in an install's `bin/`. `cryo` is the one to run: it answers `init`, `add`, `remove`, `fetch`, `update`, `pkg`, `version` and `help` itself, and hands every other command line, unchanged, to `cryoc`, the compiler, in its own directory; it ends with the compiler's exit status, and the compiler's output is its own. It never looks for `cryoc` anywhere else, and says so when it is missing. `cryoc` takes the same command lines, never opens a network connection, and refuses `init`, `add`, `remove`, `fetch`, `update` and `pkg` by name, so a project whose dependencies are fetched builds with either program. Run `cryo` (or `cryo --help`) for a command overview, `cryo help <command>` for one command, and `cryo help <topic>` for the topics below.
 
 ### 24.1 Commands
 
@@ -7442,7 +7442,7 @@ The build part is not compiled in. Each program holds a reserved region that `cr
 
 ### 24.2 Build flags
 
-Accepted by `build` / `run` / `test` / `check` as noted; run `cryo help flags` or `cryo help <flag>` for detail.
+Accepted by `build` / `run` / `test` / `check` as noted; run `cryo help flags` or `cryo help <flag>` for detail. A flag with no `=` in this table takes no value, and one given with a value, `--release=true`, is refused.
 
 | Flag                  | Effect                                                                                                                                  |
 | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
@@ -7899,10 +7899,7 @@ itself: `__cryo_alloc` and `__cryo_dealloc` are weak, and a program that defines
 them with `![no_mangle]` replaces the runtime's. Its `__cryo_alloc` must not return
 null, since `new` stores into what it returns unchecked; with no memory to give it
 reports that itself, or calls the runtime's `__cryo_out_of_memory(size: u64) ->
-never`. On Windows the replacement links only while nothing names
-`__cryo_out_of_memory`: a reference to it brings the runtime's own allocator into
-the link, and the two definitions collide (`multiple definition of
-__cryo_alloc`). A program built with the standard library cannot replace its
+never`. A program built with the standard library cannot replace its
 global allocator.
 
 ### 26.6 Exit Codes
@@ -8005,5 +8002,4 @@ mingw-w64 toolchain). Where the runtime's behaviour differs:
 | Stack overflow                     | `SIGSEGV`, no report, buffered output lost             | reported on every Cryo thread, output flushed, `0xC00000FD`   |
 | Invalid memory access              | `SIGSEGV`, no report, buffered output lost             | not reported, output flushed, `0xC0000005`                    |
 | `std::sys::exit`                   | output flushed, then `exit_group`                      | C library `exit`: output flushed                              |
-| Own `__cryo_alloc` without the standard library | always replaces the runtime's             | replaces it only while nothing names `__cryo_out_of_memory`   |
 | Stack kept back on each thread     | none                                                   | 20 KiB, for the overflow report                               |

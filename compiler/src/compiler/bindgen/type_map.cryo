@@ -230,14 +230,35 @@ type struct CTypeMapper {
     }
 
     /// Map the type a function's parameter is written with.  C passes an
-    /// array parameter (`unsigned short state[3]`) as a pointer to its first
-    /// element, while libclang gives the array it is written as.  A `va_list`
+    /// array parameter (`unsigned short state[3]`, `char *const argv[]`,
+    /// `int values[count]`) as a pointer to its first element, while libclang
+    /// gives the array it is written as.  A `va_list`
     /// is an array on some targets, and stays the type `map` gives it.
     map_parameter(&this, t: CXType) -> mut TypeAnnotation* {
         const c: CXType = clang::clang_getCanonicalType(t);
-        if (c.kind != clang::TK_ConstantArray || CTypeMapper::type_is_va_list(t)) { return this.map(t); }
+        const is_array: boolean = c.kind == clang::TK_ConstantArray || c.kind == clang::TK_IncompleteArray
+            || c.kind == clang::TK_VariableArray;
+        if (!is_array || CTypeMapper::type_is_va_list(t)) { return this.map(t); }
         // The canonical form of an array holds its elements' `const` itself.
-        return this.ptr(this.map(clang::clang_getArrayElementType(c)), clang::clang_isConstQualifiedType(c) != 0);
+        return this.pointer_to(clang::clang_getArrayElementType(c), clang::clang_isConstQualifiedType(c) != 0);
+    }
+
+    /// The pointer to a value of type `pointee`.
+    private pointer_to(&this, pointee: CXType, is_const: boolean) -> mut TypeAnnotation* {
+        const pc: CXType = clang::clang_getCanonicalType(pointee);
+        // A pointer to a record that won't be emitted top-level - one in a
+        // system header the import does not bind (`FILE`, which is `struct
+        // _iobuf` on mingw), one nested inside another record (sqlite3's
+        // `sqlite3_index_constraint_usage`), or any under
+        // `![functions_only]` - would name a dangling type (E0203), so it is
+        // an opaque `void*`, the right shape for an opaque C handle anyway.
+        if (pc.kind == clang::TK_Record) {
+            const pdecl: CXCursor = clang::clang_getTypeDeclaration(pc);
+            if (!this.emits(pdecl) || pdecl.is_nested_in_record()) {
+                return this.ptr(this.prim("void"), is_const);
+            }
+        }
+        return this.ptr(this.map(pointee), is_const);
     }
 
     /// Map a libclang type to a Cryo TypeAnnotation.
@@ -267,25 +288,7 @@ type struct CTypeMapper {
                 return this.fnptr(params, ret);
             }
             const is_const: boolean = clang::clang_isConstQualifiedType(pointee) != 0;
-            // A pointer to a system-header record (e.g. `FILE` == `struct _iobuf`
-            // on mingw) -> opaque `void*`.  That record is filtered out of the
-            // bindings, so a named `_iobuf*` reference would dangle (E0203);
-            // `void*` is also the usable shape for an opaque C handle.
-            if (pc.kind == clang::TK_Record) {
-                const pdecl: CXCursor = clang::clang_getTypeDeclaration(pc);
-                // A pointer to a record that won't be emitted top-level - one in
-                // a system header the import does not bind (`FILE`), one
-                // nested inside another record (sqlite3's
-                // `sqlite3_index_constraint_usage`), or any under
-                // `![functions_only]` - would name a dangling type, so use
-                // opaque `void*` (the right shape for an opaque C handle
-                // anyway).
-                if (!this.emits(pdecl) || pdecl.is_nested_in_record()) {
-                    return this.ptr(this.prim("void"), is_const);
-                }
-            }
-            const inner: mut TypeAnnotation* = this.map(pointee);
-            return this.ptr(inner, is_const);
+            return this.pointer_to(pointee, is_const);
         }
 
         // A C++ reference (`T&` / `T&&`) is a pointer at the ABI level, so it maps

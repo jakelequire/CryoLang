@@ -12,8 +12,9 @@ import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::option::{ Option };
 import std::core::result::{ Result };
-import std::encoding::json::{ FromJson };
+import std::encoding::json::{ FromJson, Json };
 import std::encoding::percent::{ PercentEncoding };
+import std::encoding::value::{ FromValue, Object, Value };
 import std::future::{ Executor };
 import std::hash::sha256::{ Sha256 };
 import std::net::{ Url };
@@ -133,11 +134,7 @@ type struct Registry {
     /// The package `name`, with every version of it.
     package(&this, name: Str) -> Result<Package, String> {
         const body: Array<u8> = this.get(f"/api/v1/packages/{PercentEncoding::encode_component(name)}".as_str())?;
-        const text: Str = this.text(&body)?;
-        return match (Package::from_json(text)) {
-            Result::Ok(package) => { Result::Ok(package) }
-            Result::Err(error)  => { Result::Err(this.unreadable(f"{error}".as_str())) }
-        };
+        return this.read::<Package>(&body);
     }
 
     /// The packages whose name, description or keywords match `query`, at
@@ -146,11 +143,7 @@ type struct Registry {
         mut path: String = f"/api/v1/packages?q={PercentEncoding::encode_component(query)}&per_page={limit}";
         if (!category.is_empty()) { path.append(f"&category={PercentEncoding::encode_component(category)}"); }
         const body: Array<u8> = this.get(path.as_str())?;
-        const text: Str = this.text(&body)?;
-        return match (SearchPage::from_json(text)) {
-            Result::Ok(page)   => { Result::Ok(page) }
-            Result::Err(error) => { Result::Err(this.unreadable(f"{error}".as_str())) }
-        };
+        return this.read::<SearchPage>(&body);
     }
 
     /// The archive of `name` at `version`, refused unless its SHA-256 is
@@ -168,11 +161,7 @@ type struct Registry {
     /// The account `token` is for.
     account(&this, token: Str) -> Result<Owner, String> {
         const answer: Response = this.change(Method::Get, "/api/v1/me", token, Upload::Nothing)?;
-        const text: Str = this.text(&answer.body)?;
-        return match (Owner::from_json(text)) {
-            Result::Ok(person) => { Result::Ok(person) }
-            Result::Err(error) => { Result::Err(this.unreadable(f"{error}".as_str())) }
-        };
+        return this.read::<Owner>(&answer.body);
     }
 
     /// Send `method` to `path` with `upload`, as the account `token` is for,
@@ -231,16 +220,10 @@ type struct Registry {
         const response: Response = executor.block_on(Registry::exchange(f"{this.base}{path}", request))?;
         const status: u16 = response.status.as_u16();
         if (status >= 200 && status < 300) { return Result::Ok(response); }
-        match (Str::from_utf8(response.body.as_slice())) {
-            Result::Ok(text) => {
-                match (ErrorReply::from_json(text)) {
-                    Result::Ok(reply) => { return Result::Err(f"{this.base} says: {reply.error}"); }
-                    Result::Err(_)    => { }
-                }
-            }
-            Result::Err(_) => { }
-        }
-        return Result::Err(f"{this.base} answered {status}");
+        return match (this.read::<ErrorReply>(&response.body)) {
+            Result::Ok(reply) => { Result::Err(f"{this.base} says: {reply.error}") }
+            Result::Err(_)    => { Result::Err(f"{this.base} answered {status}") }
+        };
     }
 
     /// The response to `request` at `address`, whatever its status.
@@ -259,11 +242,50 @@ type struct Registry {
         };
     }
 
-    private text(&this, body: &Array<u8>) -> Result<Str, String> {
-        return match (Str::from_utf8(body.as_slice())) {
-            Result::Ok(text)   => { Result::Ok(text) }
+    /// The JSON `body` of an answer as a `T`.  Its texts are written by those
+    /// who publish packages and are printed on the user's terminal, so no
+    /// control character of one is kept.
+    private read<T>(&this, body: &Array<u8>) -> Result<T, String> where T: FromValue {
+        const text: Str = match (Str::from_utf8(body.as_slice())) {
+            Result::Ok(text)   => { text }
+            Result::Err(error) => { return Result::Err(this.unreadable(f"{error}".as_str())); }
+        };
+        const answer: Value = match (Json::parse(text)) {
+            Result::Ok(answer) => { answer }
+            Result::Err(error) => { return Result::Err(this.unreadable(f"{error}".as_str())); }
+        };
+        return match (T::from_value(&Registry::printable(&answer))) {
+            Result::Ok(read)   => { Result::Ok(read) }
             Result::Err(error) => { Result::Err(this.unreadable(f"{error}".as_str())) }
         };
+    }
+
+    /// `value` with a space for each control character of its texts: a
+    /// terminal obeys those it prints.
+    private static printable(value: &Value) -> Value {
+        match (value) {
+            Value::String(text) => {
+                mut clean: String = String::new();
+                for (character in text.as_str().chars()) {
+                    const code: u32 = character as u32;
+                    clean.push(if (code < 0x20 || (code >= 0x7F && code < 0xA0)) { ' ' } else { character });
+                }
+                return Value::String(clean);
+            }
+            Value::Array(items) => {
+                mut clean: Array<Value> = Array::new();
+                for (item in items.iterate_references()) { clean.push(Registry::printable(item)); }
+                return Value::Array(clean);
+            }
+            Value::Object(members) => {
+                mut clean: Object = Object::new();
+                for (mut i: i64 = 0; i < members.length(); i++) {
+                    clean.insert(String::from_str(members.key_at(i).unwrap()), Registry::printable(members.value_at(i).unwrap()));
+                }
+                return Value::Object(clean);
+            }
+            _ => { return value.clone(); }
+        }
     }
 
     private unreadable(&this, why: Str) -> String {
