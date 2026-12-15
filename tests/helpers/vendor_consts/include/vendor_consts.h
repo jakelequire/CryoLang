@@ -41,6 +41,15 @@
  * shape.  The width comes from the declared C type, not the magnitude. */
 static const unsigned long long VC_WIDE_FLAG = 0x100000000ull;
 
+/* A constant's type is its C type.  `(0ULL - 2)` is a sentinel a size
+ * query returns, an `unsigned long long` whose value is 2^64 - 2: typed
+ * `i32` it would read as -2, and a comparison with the `u64` the query
+ * returns would never be true.  A hexadecimal literal past `int` is an
+ * `unsigned int`, and an `ull` literal is 64 bits whatever its value. */
+#define VC_SIZE_UNKNOWN (0ULL - 2)
+#define VC_MAGIC       0xFD2FB528
+#define VC_ONE_WIDE    5ull
+
 enum VcKind { VC_KIND_NONE = 0, VC_KIND_SOME = 7 };
 
 int vc_touch(int x);
@@ -61,3 +70,10 @@ typedef struct VcColor { unsigned char r, g, b, a; } VcColor;
 typedef struct VcBox { VcColor fill; int width; } VcBox;
 VcColor vc_tint(VcColor color, enum VcKind kind);
 void vc_paint(VcBox* target, VcColor color);
+
+/* A pointer to a function pointer, the out-parameter a lookup fills: the
+ * function type is grouped, since a `*` after it would belong to its
+ * return type. */
+typedef struct VcMethods {
+    int (*find)(int count, void (**out_function)(int), void** out_argument);
+} VcMethods;
