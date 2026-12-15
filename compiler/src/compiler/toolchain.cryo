@@ -10,6 +10,7 @@ import std::env;
 import std::fmt;
 import std::process;
 import std::fs::{ Directory, File, Path, PathBuf };
+import std::process::command::{ Command, Output };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
 import std::core::option::{ Option };
@@ -104,9 +105,155 @@ type struct ExecutablePath {
     static implied_suffix() -> string { return ""; }
 }
 
+/// Which C driver a target's C code is compiled with and its programs are
+/// linked by.
+type struct CompilerDriver {
+    /// The command line that starts the driver whose default is
+    /// `default_driver`.  `CRYO_CC` overrides everything.  With no override
+    /// the driver is the first candidate found on `PATH`
+    /// (`ExecutablePath`); nothing is launched to find it:
+    ///
+    ///   1. `default_driver` wins whenever it is on `PATH`.
+    ///   2. Only when it is absent is another host compiler looked for: a
+    ///      stock mingw box ships `gcc` or `clang` and no `cc`.  `gcc` is
+    ///      tried before `clang` because on a mingw host `gcc` links gnu-ABI
+    ///      objects natively while a bare `clang` may default to the msvc
+    ///      target.
+    ///   3. A cross driver (`*-mingw32-*`) that is missing has no host
+    ///      substitute, so its name is kept and the error names the absent
+    ///      cross toolchain.
+    static or_default(default_driver: string) -> string {
+        const named: string = CompilerDriver::named_by_environment("CRYO_CC");
+        return if (named.length() > 0) { named } else { CompilerDriver::first_launchable(default_driver) };
+    }
+
+    /// The command the environment variable `variable` names; "" when it is
+    /// unset or empty.
+    static named_by_environment(variable: string) -> string {
+        return match (env::var(Str::new(variable))) {
+            Option::Some(value) => { value.into_raw() }
+            Option::None        => { "" }
+        };
+    }
+
+    /// The first driver on `PATH` for `default_driver`, by the order
+    /// `or_default` gives.  Every answer is a literal.
+    static first_launchable(default_driver_text: string) -> string {
+        const default_driver: string = default_driver_text;
+        if (ExecutablePath::of_command(default_driver_text).length() > 0) { return default_driver; }
+        if (!Str::new(default_driver).contains("mingw")) {
+            if (ExecutablePath::find("gcc").length() > 0)   { return "gcc"; }
+            if (ExecutablePath::find("clang").length() > 0) { return "clang"; }
+            if (ExecutablePath::find("cc").length() > 0)    { return "cc"; }
+        }
+        return default_driver;
+    }
+
+    /// The default driver for x86_64 windows-gnu when that is not the host.
+    /// A POSIX-hosted compiler drives clang at the mingw
+    /// target with lld: binutils-mingw-w64's GNU ld (2.41 on Ubuntu 24.04)
+    /// places a base relocation over every thread-local's section-relative
+    /// offset, so once the loader moves the image the program faults on its
+    /// first thread-local access, and lld does not.
+    ![target(unix)]
+    static windows_gnu_default() -> string {
+        return "clang-20 --target=x86_64-w64-mingw32 -fuse-ld=lld";
+    }
+
+    ![target(windows)]
+    static windows_gnu_default() -> string {
+        return "x86_64-w64-mingw32-gcc";
+    }
+
+    /// The default driver for `triple`: the host's C compiler for the host's
+    /// own (an empty one included), the mingw-w64 driver for x86_64
+    /// windows-gnu in any spelling, and "" for a target no driver here
+    /// compiles for.
+    static default_for(triple: Str) -> string {
+        const target: String = HostTriple::system_of(triple);
+        if (target == HostTriple::system_of(HostTriple::of_this_machine())) { return "cc"; }
+        return if (target == Str::new("x86_64-windows")) { CompilerDriver::windows_gnu_default() } else { "" };
+    }
+
+    /// A command that starts the driver the command line `driver` names, its
+    /// own options first (`clang-20 --target=...`).
+    static command(driver: string) -> Command {
+        mut command: Command = Command::new(Str::new(ExecutablePath::program_word(driver)));
+        mut first: boolean = true;
+        for (word in Str::new(driver).split_whitespace()) {
+            if (!first) { command.argument(word); }
+            first = false;
+        }
+        return command;
+    }
+
+    /// The directories `driver` looks for an `#include <...>` in, in its own
+    /// order; none when it does not say.
+    static include_directories(driver: string, empty_file: Path) -> [String] {
+        mut directories: [String] = [];
+        mut asked: Command = CompilerDriver::command(driver);
+        asked.env(Str::new("LC_ALL"), Str::new("C"));
+        asked.argument("-E").argument("-v").argument("-x").argument("c").argument(empty_file.as_str());
+        match (asked.output()) {
+            Result::Ok(answer) => {
+                mut listing: boolean = false;
+                const text: String = String::from_utf8_lossy(answer.stderr());
+                for (line in text.lines()) {
+                    if (line.starts_with("#include <...>")) { listing = true; continue; }
+                    if (line.starts_with("End of search list")) { break; }
+                    if (listing) { directories.push(String::from_str(line.trim())); }
+                }
+            }
+            Result::Err(_) => { }
+        }
+        return directories;
+    }
+}
+
+/// The static archiver.
+type struct Archiver {
+    /// The archiver's command.  `CRYO_AR` overrides everything, as `CRYO_CC`
+    /// does a driver: a Windows-hosted compiler under wine points it at an
+    /// `llvm-ar.exe` it can launch, since the host's ELF `ar` cannot run
+    /// there.  With no override the first of `ar`, `llvm-ar`, `llvm-ar-20`
+    /// found on `PATH` is used; nothing is launched to find it.
+    static pick() -> string {
+        const named: string = CompilerDriver::named_by_environment("CRYO_AR");
+        if (named.length() > 0) { return named; }
+        if (ExecutablePath::find("ar").length() > 0)         { return "ar"; }
+        if (ExecutablePath::find("llvm-ar").length() > 0)    { return "llvm-ar"; }
+        if (ExecutablePath::find("llvm-ar-20").length() > 0) { return "llvm-ar-20"; }
+        return "ar";
+    }
+}
+
 /// The triple a build with no `--target` emits for, where the host's LLVM
 /// does not settle it.
 type struct HostTriple {
+    /// This machine's triple, for a program that links no LLVM to ask.
+    ![target(windows)]
+    static of_this_machine() -> Str { return Str::new(HostTriple::on_windows("x86_64-pc-windows-msvc")); }
+
+    ![target(unix)]
+    static of_this_machine() -> Str { return Str::new("x86_64-pc-linux-gnu"); }
+
+    /// The system `triple` names - the processor and the operating system,
+    /// `x86_64-linux`, `x86_64-windows` - whichever of its spellings is
+    /// written: each host's LLVM has its own for the same machine.  An
+    /// empty triple is this machine's.  The msvc ABI is its own system,
+    /// since no C compiler here builds for it, and a triple of any other
+    /// operating system answers itself.
+    static system_of(triple: Str) -> String {
+        if (triple.is_empty()) { return HostTriple::system_of(HostTriple::of_this_machine()); }
+        const processor: Str = match (triple.split_once("-")) {
+            Option::Some(parts) => { parts.first }
+            Option::None        => { triple }
+        };
+        if (triple.contains("windows") && !triple.contains("msvc")) { return f"{processor}-windows"; }
+        if (triple.contains("linux")) { return f"{processor}-linux"; }
+        return String::from_str(triple);
+    }
+
     /// The triple a Windows host targets, given the one its LLVM reports.
     /// The Windows LLVM reports `x86_64-pc-windows-msvc`, but mingw cannot
     /// link MSVC-ABI objects (they probe the stack through `__chkstk`, which

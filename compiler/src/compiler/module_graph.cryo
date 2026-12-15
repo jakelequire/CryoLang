@@ -422,7 +422,8 @@ type struct ModulePackage {
     origin:      ModuleOrigin;
     origin_name: String;
     /// A dependency's identity, its canonical directory (the resolver's
-    /// `DepKey`); empty for every other origin.
+    /// `DepKey`); for a package's own C library, its module's path; empty
+    /// for every other.
     identity:    String;
 
     static of(origin: ModuleOrigin, origin_name: String, identity: String) -> ModulePackage {
@@ -435,14 +436,16 @@ type struct ModulePackage {
         if (this.origin != other.origin) { return false; }
         return match (this.origin) {
             ModuleOrigin::Dep    => { this.identity == other.identity }
-            ModuleOrigin::Vendor => { this.origin_name == other.origin_name }
+            ModuleOrigin::Vendor => { this.origin_name == other.origin_name && this.identity == other.identity }
             _                    => { true }
         };
     }
 
     /// The package as a diagnostic names it: "the program", "the standard
-    /// library", "the package `depot`", "the vendored library `RayLib`".
+    /// library", "the package `depot`", "the vendored library `RayLib`",
+    /// "the C library `depot/zstd`".
     describe(&this) -> String {
+        if (this.is_native()) { return f"the C library `{this.origin_name}`"; }
         return match (this.origin) {
             ModuleOrigin::Local  => { String::from_str(Str::new("the program")) }
             ModuleOrigin::Stdlib => { String::from_str(Str::new("the standard library")) }
@@ -450,6 +453,35 @@ type struct ModulePackage {
             ModuleOrigin::Vendor => { f"the vendored library `{this.origin_name}`" }
         };
     }
+}
+
+implement struct ModulePackage {
+    /// Whether this is the bindings of a C library one package declares
+    /// (`[native.<name>]`), rather than one of the vendor registry's.
+    is_native(&this) -> boolean {
+        return this.origin == ModuleOrigin::Vendor && !this.identity.is_empty();
+    }
+}
+
+/// The bindings of a C library a package declares (`[native.<name>]`),
+/// which that package's files import as `vendor::<name>`.
+type struct NativeModule {
+    declarer:  ModulePackage;
+    /// The library's name, `[native.<name>]`.
+    library:   String;
+    /// `<package>/<name>`: where its output lands below `vendor/`, and how a
+    /// message names it.
+    directory: String;
+    /// The path the module is registered under, `<package>::vendor::<name>`,
+    /// so two packages' libraries of one name are two modules, and each ends
+    /// in the path its own package writes.
+    path:      SymbolStr;
+    /// `path`'s text.
+    path_text: String;
+    /// The bindings' file, empty until an import generates them, and the
+    /// same as `ModuleGraph::module_key` writes it.
+    file:      String;
+    file_key:  String;
 }
 
 /// A package's `[lib]`, a dependency's or the program's own: the package,
@@ -506,6 +538,9 @@ type struct PackageRoots {
     /// The program's entry points: the file this build's discovery starts
     /// from, and each `[[bin]]`'s.
     entry_points: [PathBuf];
+    /// The C libraries the program and its packages declare, in the order
+    /// the loader holds where each was found.
+    natives: [NativeModule];
 
     /// The roots of a build with only the standard library's root
     /// (`stdlib_root`, empty for none) known: every other file is the
@@ -521,7 +556,50 @@ type struct PackageRoots {
             declarations:   [],
             libraries:      [],
             entry_points:   [],
+            natives:        [],
         };
+    }
+
+    /// Add the C library `library` that `declarer`, the package named
+    /// `package_name`, declares.
+    add_native(mut &this, declarer: ModulePackage, package_name: Str, library: Str, intern: mut InternTable*) -> void {
+        // Two packages may have one name, and theirs stay two modules.
+        const segment: String = package_name.replace("-", "_");
+        mut name: String = segment.clone();
+        mut distinct: i64 = 1;
+        while (this.native_named(name.as_str(), library)) {
+            distinct++;
+            name = f"{segment}_{distinct}";
+        }
+        const path: String = f"{name}::vendor::{library}";
+        this.natives.push(NativeModule {
+            declarer: declarer, library: String::from_str(library), directory: f"{name}/{library}",
+            path: intern.intern(path.as_str()), path_text: path, file: String::new(), file_key: String::new(),
+        });
+    }
+
+    private native_named(&this, package_segment: Str, library: Str) -> boolean {
+        const directory: String = f"{package_segment}/{library}";
+        for (mut i: i64 = 0; i < this.natives.length(); i++) {
+            if (this.natives[i].directory == directory) { return true; }
+        }
+        return false;
+    }
+
+    /// The index in `natives` of the C library the path `written` names in a
+    /// file of `writer`: `vendor::<name>` for a library that package itself
+    /// declares, and -1 for every other path, a `vendor::` path of the
+    /// machine's registry included.
+    native_library(&this, writer: &ModulePackage, written: Str) -> i64 {
+        match (written.strip_prefix("vendor::")) {
+            Option::Some(name) => {
+                for (mut i: i64 = 0; i < this.natives.length(); i++) {
+                    if (this.natives[i].library.as_str() == name && this.natives[i].declarer.is(writer)) { return i; }
+                }
+            }
+            Option::None => { }
+        }
+        return -1;
     }
 
     /// Whether `file` is a package's root file: one of the program's entry
@@ -557,6 +635,14 @@ type struct PackageRoots {
     package_of(&this, file: Path) -> ModulePackage {
         if ((!this.vendor_root.is_empty() && file.starts_with(this.vendor_root.as_path()))
                 || (!this.vendor_cache_root.is_empty() && file.starts_with(this.vendor_cache_root.as_path()))) {
+            if (this.natives.length() > 0) {
+                const key: String = ModuleGraph::module_key(file.as_str());
+                for (mut i: i64 = 0; i < this.natives.length(); i++) {
+                    if (this.natives[i].file_key == key) {
+                        return ModulePackage::of(ModuleOrigin::Vendor, this.natives[i].directory.clone(), this.natives[i].path_text.clone());
+                    }
+                }
+            }
             // Both places name a library's bindings file `<Name>.cryo`.
             return ModulePackage::of(ModuleOrigin::Vendor, String::from_str(file.stem().unwrap_or(Str::new(""))), String::new());
         }
@@ -575,7 +661,9 @@ type struct PackageRoots {
     /// `target`.  The standard library names only its own files.  Every
     /// other package names its own, the standard library's, a vendored
     /// library's, and those of the dependencies its own cryoconfig
-    /// declares (`declares`) and no others; a package never names the
+    /// declares (`declares`) and no others.  The bindings of a C library a
+    /// package declares are that package's alone, and stand in for the
+    /// vendored library of the same name there.  A package never names the
     /// program that uses it, so a program's file of the same path or
     /// namespace cannot stand in for one of the package's own.
     may_name(&this, writer: &ModulePackage, target: &ModulePackage) -> boolean {
@@ -585,10 +673,25 @@ type struct PackageRoots {
                 match (target.origin) {
                     ModuleOrigin::Local  => { writer.origin == ModuleOrigin::Local }
                     ModuleOrigin::Dep    => { this.declares(writer, target) }
+                    ModuleOrigin::Vendor => { this.may_name_vendored(writer, target) }
                     _                    => { true }
                 }
             }
         };
+    }
+
+    /// `may_name` for a `target` that is a C library's bindings.
+    private may_name_vendored(&this, writer: &ModulePackage, target: &ModulePackage) -> boolean {
+        if (target.is(writer)) { return true; }
+        for (mut i: i64 = 0; i < this.natives.length(); i++) {
+            const native: &NativeModule = &this.natives[i];
+            if (target.is_native()) {
+                if (native.path_text == target.identity) { return native.declarer.is(writer); }
+            } else if (native.library == target.origin_name && native.declarer.is(writer)) {
+                return false;
+            }
+        }
+        return !target.is_native();
     }
 
     /// Whether `writer` is the dependency `target` or a package whose
@@ -808,11 +911,19 @@ private:
     }
 
 public:
-    /// The module an import or export path names as written in source -
-    /// `import a::b;`, a braced entry's `a::b::c`, `export a::b;` and an
-    /// export's entry - when the graph holds one under that path; none
-    /// otherwise.
-    module_of_written_path(&this, written: SymbolStr) -> ModulePath {
+    /// The module an import or export path names as written in the file
+    /// `writer` - `import a::b;`, a braced entry's `a::b::c`, `export a::b;`
+    /// and an export's entry - when the graph holds one under that path; none
+    /// otherwise.  `vendor::<name>` names the C library of that name
+    /// `writer`'s package declares, by `roots`, before any other.
+    module_of_written_path(&this, written: SymbolStr, writer: Str, roots: &PackageRoots, intern: InternTable*) -> ModulePath {
+        if (roots.natives.length() > 0 && written.is_valid()) {
+            const path: Str = Str::new(intern.resolve(written));
+            if (path.starts_with("vendor::")) {
+                const native: i64 = roots.native_library(&roots.package_of(Path::from(writer)), path);
+                if (native >= 0) { return this.module_named(roots.natives[native].path); }
+            }
+        }
         return this.module_named(written);
     }
 
@@ -841,13 +952,13 @@ public:
         return this.module_named(m.qualified(leaf, intern));
     }
 
-    /// The module `<parent>::<leaf>` when a written module path and an item
-    /// name written beside it together also name a module - an imported
-    /// entry that is a sub-module, a type declared beside a module of its
-    /// own path; none otherwise.
-    module_beside_item(&this, parent: string, leaf: string, intern: mut InternTable*) -> ModulePath {
+    /// The module `<parent>::<leaf>` when a module path and an item name
+    /// written beside it in the file `writer` together also name a module -
+    /// an imported entry that is a sub-module, a type declared beside a
+    /// module of its own path; none otherwise.
+    module_beside_item(&this, parent: string, leaf: string, writer: Str, intern: mut InternTable*) -> ModulePath {
         if (intern == null) { return ModulePath::none(); }
-        return this.module_named(intern.intern(parent + "::" + leaf));
+        return this.module_of_written_path(intern.intern(parent + "::" + leaf), writer, &this.package_roots, intern);
     }
 
     /// The module the compiler imports on a program's behalf, `m`, when the

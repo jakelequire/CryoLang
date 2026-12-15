@@ -275,6 +275,200 @@ type struct VendorPin {
     }
 }
 
+/// The C source a package bundles for one of its native libraries, the
+/// `[native.<name>.bundled]` section: what is compiled when the system has
+/// no copy of the library, or the program asks for this one.
+type struct BundledSource with [Clone] {
+    /// The directory of the source, below the package's.
+    source_dir:   String;
+    /// The files compiled, each relative to `source_dir`; the last segment
+    /// of one may hold `*`, which stands for any run of characters
+    /// (`lib/common/*.c`).
+    files:        [String];
+    /// The `-I` directories, each relative to `source_dir`.
+    include_dirs: [String];
+    /// The `-D` macros, `NAME` or `NAME=VALUE`.
+    defines:      [String];
+
+    static empty() -> BundledSource {
+        return BundledSource { source_dir: String::new(), files: [], include_dirs: [], defines: [] };
+    }
+}
+
+/// Which copy of a native library a program asks for.
+type enum NativeUse with [Clone] {
+    /// The system's copy when it has one, else the bundled source.
+    SystemFirst;
+    /// `use = "system"`: the system's copy and no other.
+    System;
+    /// `use = "bundled"`: the bundled source, whatever the system has.
+    Bundled;
+}
+
+/// One `[native.<name>]` section: a C library the package uses, where a copy
+/// of it is found, and the headers its bindings are generated from.  The
+/// package's own files import them as `vendor::<name>`; the name is the
+/// package's, so two packages that each declare `zstd` have one each, and
+/// the machine's vendor registry is not asked for a name the package
+/// declares.
+type struct NativeLibrary with [Clone] {
+    name:    String;
+    /// The headers bound, as an `#include` names them.
+    headers: [String];
+    /// The libraries linked when the system's copy is used, each as `-l`
+    /// takes it.  Empty when the system's copy is never looked for.
+    system:  [String];
+    /// `None` when the package bundles no source.
+    bundled: Option<BundledSource>;
+    /// What the section's `use` asks for.  Only the program's own cryoconfig
+    /// decides it, for every package's library of this name.
+    choice:  NativeUse;
+
+    static named(name: Str) -> NativeLibrary {
+        return NativeLibrary {
+            name: String::from_str(name), headers: [], system: [],
+            bundled: Option::None, choice: NativeUse::SystemFirst,
+        };
+    }
+
+    /// Whether the section declares a library, rather than only saying with
+    /// `use` which copy of a dependency's the program wants.
+    declares(&this) -> boolean {
+        return this.headers.length() > 0 || this.system.length() > 0 || this.bundled.is_some();
+    }
+
+    /// Report what is wrong with the section, and answer how many errors
+    /// that was.  Every name and path here reaches a C compiler's command
+    /// line or the cache, so each is held to its own small alphabet, and a
+    /// path stays inside the package.
+    report_errors(&this) -> i64 {
+        const section: String = f"[native.{this.name}]";
+        mut errors: i64 = 0;
+        if (!NativeLibrary::is_identifier(this.name.as_str())) {
+            fmt::eprintln(f"error: {section}: `{this.name}` cannot be imported as `vendor::{this.name}`");
+            fmt::eprintln("  help: a native library's name is letters, digits and `_`, and does not start with a digit");
+            errors++;
+        }
+        if (!this.declares()) { return errors; }
+        if (this.headers.length() == 0) {
+            fmt::eprintln(f"error: {section} names no headers");
+            fmt::eprintln("  help: name the headers its bindings are generated from: `headers = [\"zstd.h\"]`");
+            errors++;
+        }
+        for (mut i: i64 = 0; i < this.headers.length(); i++) {
+            errors += NativeLibrary::report_path(section.as_str(), "headers", this.headers[i].as_str());
+        }
+        for (mut i: i64 = 0; i < this.system.length(); i++) {
+            if (!NativeLibrary::is_library_name(this.system[i].as_str())) {
+                fmt::eprintln(f"error: {section} system: `{this.system[i]}` is not a library's name");
+                fmt::eprintln("  help: write the name the linker takes after `-l`: `system = \"zstd\"`");
+                errors++;
+            }
+        }
+        if (this.system.length() == 0 && this.bundled.is_none()) {
+            fmt::eprintln(f"error: {section} names no copy of the library to use");
+            fmt::eprintln(f"  help: name the system's library with `system = \"...\"`, or the source the package bundles in [native.{this.name}.bundled]");
+            errors++;
+        }
+        match (&this.bundled) {
+            Option::Some(source) => {
+                const bundled: String = f"[native.{this.name}.bundled]";
+                if (source.source_dir.is_empty() || source.files.length() == 0) {
+                    fmt::eprintln(f"error: {bundled} needs both `source_dir` and `files`");
+                    fmt::eprintln("  help: `source_dir = \"native/zstd\"` and `files = [\"lib/common/*.c\"]`");
+                    errors++;
+                }
+                if (source.source_dir.length() > 0) {
+                    errors += NativeLibrary::report_path(bundled.as_str(), "source_dir", source.source_dir.as_str());
+                }
+                for (mut i: i64 = 0; i < source.files.length(); i++) {
+                    errors += NativeLibrary::report_source_file(bundled.as_str(), source.files[i].as_str());
+                }
+                for (mut i: i64 = 0; i < source.include_dirs.length(); i++) {
+                    errors += NativeLibrary::report_path(bundled.as_str(), "include_dirs", source.include_dirs[i].as_str());
+                }
+                for (mut i: i64 = 0; i < source.defines.length(); i++) {
+                    const macro_name: Str = match (source.defines[i].split_once("=")) {
+                        Option::Some(parts) => { parts.first }
+                        Option::None        => { source.defines[i].as_str() }
+                    };
+                    if (!NativeLibrary::is_identifier(macro_name)) {
+                        fmt::eprintln(f"error: {bundled} defines: `{source.defines[i]}` defines no macro");
+                        fmt::eprintln("  help: write `NAME` or `NAME=VALUE`");
+                        errors++;
+                    }
+                }
+            }
+            Option::None => { }
+        }
+        if (errors == 0 && this.choice == NativeUse::System && this.system.length() == 0) {
+            fmt::eprintln(f"error: {section} asks for the system's copy and names no `system` library");
+            errors++;
+        }
+        if (errors == 0 && this.choice == NativeUse::Bundled && this.bundled.is_none()) {
+            fmt::eprintln(f"error: {section} asks for the bundled source, and the package bundles none");
+            errors++;
+        }
+        return errors;
+    }
+
+    /// Whether `text` is a C identifier.
+    static is_identifier(text: Str) -> boolean {
+        const bytes: &Slice<u8> = text.as_bytes();
+        if (bytes.length() == 0 || bytes[0].is_digit()) { return false; }
+        for (mut i: i64 = 0; i < bytes.length(); i++) {
+            if (!(bytes[i] as char).is_alphanumeric() && bytes[i] != '_' as u8) { return false; }
+        }
+        return true;
+    }
+
+    /// Whether `text` is a name `-l` takes: letters, digits and `.`, `_`,
+    /// `+`, `-`, not starting with `-`.
+    static is_library_name(text: Str) -> boolean {
+        const bytes: &Slice<u8> = text.as_bytes();
+        if (bytes.length() == 0 || bytes[0] == '-' as u8) { return false; }
+        for (mut i: i64 = 0; i < bytes.length(); i++) {
+            const c: char = bytes[i] as char;
+            if (!c.is_alphanumeric() && c != '.' && c != '_' && c != '+' && c != '-') { return false; }
+        }
+        return true;
+    }
+
+    /// Report `path`, a value of `key` in `section`, when it is not a path
+    /// below the directory it is written from, and answer how many errors
+    /// that was.
+    static report_path(section: Str, key: Str, path: Str) -> i64 {
+        mut inside: boolean = !path.is_empty() && !path.starts_with("-")
+            && !path.starts_with("/") && !Path::is_absolute_str(path);
+        const bytes: &Slice<u8> = path.as_bytes();
+        for (mut i: i64 = 0; i < bytes.length(); i++) {
+            const c: char = bytes[i] as char;
+            if (!c.is_alphanumeric() && c != '.' && c != '_' && c != '+' && c != '-' && c != '/') { inside = false; }
+        }
+        for (segment in path.split("/")) {
+            if (segment == Str::new("..")) { inside = false; }
+        }
+        if (inside) { return 0; }
+        fmt::eprintln(f"error: {section} {key}: `{path}` is not a path inside the package");
+        fmt::eprintln("  help: write it relative, with `/`, from letters, digits and `.`, `_`, `+`, `-`, and without `..`");
+        return 1;
+    }
+
+    /// `report_path` for a value of `files`: a C or assembly file, whose
+    /// last segment may hold `*`.
+    static report_source_file(section: Str, pattern: Str) -> i64 {
+        const slash: i64 = pattern.find_last("/").unwrap_or(-1);
+        const directory: Str = pattern.byte_substring(0, slash + 1);
+        const name: String = pattern.byte_substring(slash + 1, pattern.length()).replace("*", "x");
+        const errors: i64 = NativeLibrary::report_path(section, "files", f"{directory}{name}".as_str());
+        if (errors > 0) { return errors; }
+        if (name.ends_with(".c") || name.ends_with(".s") || name.ends_with(".S")) { return 0; }
+        fmt::eprintln(f"error: {section} files: `{pattern}` is not C source");
+        fmt::eprintln("  help: a bundled library is built from `.c`, `.s` and `.S` files; name them, not a directory or an archive");
+        return 1;
+    }
+}
+
 /// A `[profile.<name>]` table: what the profile `name` sets in place of its
 /// built-in defaults.  Holds non-owning strings, so it is Copy.
 type struct ProfileTable {
@@ -431,6 +625,9 @@ type struct ProjectConfig {
     /// See `VendorPin`.
     vendor_pins: [VendorPin];
 
+    /// Every `[native.<name>]` section, in the order written.
+    natives: [NativeLibrary];
+
     /// Every `[profile.<name>]` table, in the order written.
     profile_tables: [ProfileTable];
 
@@ -495,6 +692,7 @@ type struct ProjectConfig {
             libs:         [],
             dependencies: [],
             vendor_pins:  [],
+            natives:      [],
             profile_tables: [],
             test_format:  "",
             test_color:   "",
@@ -623,6 +821,9 @@ type struct ProjectConfig {
         // Index into config.profile_tables for the current `[profile.<name>]`
         // section, or -1 when not inside one.
         mut current_profile_idx: i64 = -1;
+        // Index into config.natives for the current `[native.<name>]` or
+        // `[native.<name>.bundled]` section, or -1 when not inside one.
+        mut current_native_idx: i64 = -1;
         mut pos: i64 = 0;
         const len: i64 = content.length() as i64;
         const content_text: Str = Str::new(content);
@@ -654,6 +855,7 @@ type struct ProjectConfig {
                     // workspace form, distinct from the singular `[lib]`).
                     current_section = String::from_str(Str::new(trimmed).byte_substring(2, t_len - 2)).into_raw();
                     current_vendor_idx = -1;
+                    current_native_idx = -1;
                     if (current_section.eq("bin")) {
                         config.bins.push(BinTarget::empty());
                         current_bin_idx = config.bins.length() as i64 - 1;
@@ -675,6 +877,17 @@ type struct ProjectConfig {
                     current_lib_idx = -1;
                     current_vendor_idx = -1;
                     current_profile_idx = -1;
+                    current_native_idx = -1;
+                    match (Str::new(current_section).strip_prefix("native.")) {
+                        Option::Some(rest) => {
+                            const name: Str = rest.strip_suffix(".bundled").unwrap_or(rest);
+                            current_native_idx = config.native_section(name);
+                            if (name.length() < rest.length() && config.natives[current_native_idx].bundled.is_none()) {
+                                config.natives[current_native_idx].bundled = Option::Some(BundledSource::empty());
+                            }
+                        }
+                        Option::None => { }
+                    }
                     if (Str::new(current_section).starts_with("profile.")) {
                         const pname: string = String::from_str(
                             Str::new(current_section).byte_substring(8, current_section.length() as i64)).into_raw();
@@ -715,6 +928,11 @@ type struct ProjectConfig {
                     "triple" => { config.vendor_pins[current_vendor_idx].triple = val; }
                     _ => { ProjectConfig::report_unknown_key(current_section, key); }
                 }
+                continue;
+            }
+            if (current_native_idx >= 0) {
+                config.error_count += ProjectConfig::parse_native_key(
+                    &config.natives[current_native_idx], current_section, key, val, raw_val);
                 continue;
             }
             if (current_profile_idx >= 0) {
@@ -917,7 +1135,60 @@ type struct ProjectConfig {
                 && !Path::from(config.output_dir).is_absolute()) {
             config.output_dir = Path::from(project_root).join(config.output_dir).into_raw();
         }
+        for (mut i: i64 = 0; i < config.natives.length(); i++) {
+            config.error_count += config.natives[i].report_errors();
+        }
         return config;
+    }
+
+    /// The index in `natives` of the library `name`, added when no section
+    /// has named it yet.
+    private native_section(mut &this, name: Str) -> i64 {
+        for (mut i: i64 = 0; i < this.natives.length(); i++) {
+            if (this.natives[i].name.as_str() == name) { return i; }
+        }
+        this.natives.push(NativeLibrary::named(name));
+        return this.natives.length() - 1;
+    }
+
+    /// Read one `key = value` of `section`, `[native.<name>]` or its
+    /// `.bundled`, into `library`; returns the number of errors reported.
+    private static parse_native_key(library: mut NativeLibrary*, section: string, key: string,
+                                    val: string, raw_val: string) -> i64 {
+        mut values: [String] = [];
+        for (text in ProjectConfig::parse_string_array(raw_val)) { values.push(String::from_string(text)); }
+        if (Str::new(section).ends_with(".bundled")) {
+            match (library.bundled.as_mutable_reference()) {
+                Option::Some(source) => {
+                    match (key) {
+                        "source_dir"   => { source.source_dir = String::from_string(val); }
+                        "files"        => { source.files = values; }
+                        "include_dirs" => { source.include_dirs = values; }
+                        "defines"      => { source.defines = values; }
+                        _ => { ProjectConfig::report_unknown_key(section, key); }
+                    }
+                }
+                Option::None => { }
+            }
+            return 0;
+        }
+        match (key) {
+            "headers" => { library.headers = values; }
+            "system"  => { library.system = values; }
+            "use"     => {
+                match (val) {
+                    "system"  => { library.choice = NativeUse::System; }
+                    "bundled" => { library.choice = NativeUse::Bundled; }
+                    _ => {
+                        fmt::eprintln(f"error: [{section}] use: `{val}` is not a copy of the library");
+                        fmt::eprintln("  help: write `use = \"system\"` or `use = \"bundled\"`, or leave it out to take the system's copy when it has one");
+                        return 1;
+                    }
+                }
+            }
+            _ => { ProjectConfig::report_unknown_key(section, key); }
+        }
+        return 0;
     }
 
     /// Build the absolute path to the entry point file.
@@ -1610,6 +1881,7 @@ implement trait Clone for struct ProjectConfig {
         mut libs_c:          [LibTarget]   = [];
         mut deps_c:          [Dependency]  = [];
         mut vendor_pins_c:   [VendorPin]   = [];
+        mut natives_c:       [NativeLibrary] = [];
         for (mut i: i64 = 0; i < this.link_system.length(); i++)   { link_system_c.push(this.link_system[i]); }
         for (mut i: i64 = 0; i < this.link_search.length(); i++)   { link_search_c.push(this.link_search[i]); }
         for (mut i: i64 = 0; i < this.link_static.length(); i++)   { link_static_c.push(this.link_static[i]); }
@@ -1627,6 +1899,7 @@ implement trait Clone for struct ProjectConfig {
         for (mut i: i64 = 0; i < this.libs.length(); i++)          { libs_c.push(this.libs[i]); }
         for (mut i: i64 = 0; i < this.dependencies.length(); i++)  { deps_c.push(this.dependencies[i].clone()); }
         for (mut i: i64 = 0; i < this.vendor_pins.length(); i++)   { vendor_pins_c.push(this.vendor_pins[i]); }
+        for (mut i: i64 = 0; i < this.natives.length(); i++)       { natives_c.push(this.natives[i].clone()); }
         mut profile_tables_c: [ProfileTable] = [];
         for (mut i: i64 = 0; i < this.profile_tables.length(); i++) { profile_tables_c.push(this.profile_tables[i]); }
         return ProjectConfig {
@@ -1668,6 +1941,7 @@ implement trait Clone for struct ProjectConfig {
             libs:          libs_c,
             dependencies:  deps_c,
             vendor_pins:   vendor_pins_c,
+            natives:       natives_c,
             profile_tables: profile_tables_c,
             test_format:   this.test_format,
             test_color:    this.test_color,

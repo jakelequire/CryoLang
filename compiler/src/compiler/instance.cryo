@@ -29,6 +29,7 @@ import compiler::resolver::stamp_check::{ StampCheck };
 import compiler::ast::{ node, declaration, dumper};
 import compiler::deps::dep_resolver::{ DepResolver, ResolveMode, ResolveOutcome };
 import compiler::deps::lockfile::{ LockedVendor, Lockfile };
+import compiler::deps::native::{ NativeCopy, NativeLibraries, NativeRequest };
 import compiler::vendor::registry::{ VendorRegistry };
 import compiler::decl_index::{ ExternDeclaration };
 import compiler::diag::diagnostic::{ Diagnostic };
@@ -1007,6 +1008,16 @@ type struct CompilerInstance {
         if (dep_outcome.failed) {
             return CompilationResult::failed(1, 0);
         }
+        // The C libraries the program and its packages declare.  A run that
+        // links nothing needs their headers and compiles none of them.
+        const generates: boolean = ctx.options.mode.codegen_enabled();
+        const natives: NativeLibraries = NativeLibraries::resolve(&config, &dep_outcome.links, &NativeRequest {
+            triple: Str::new(ctx.options.target_triple), links: generates && ctx.options.link, look_again: false,
+        });
+        if (natives.failed) { return CompilationResult::failed(1, 0); }
+        if ((generates || this.config.locked) && !natives.record(lock_path.as_path(), this.config.locked)) {
+            return CompilationResult::failed(1, 0);
+        }
         TimeTrace::span("stage", Str::new("resolve dependencies"), Str::new(config.project_name), stage_start);
         for (mut dr: i64 = 0; dr < dep_outcome.roots.length(); dr++) {
             effective_roots.push(dep_outcome.roots[dr].path);
@@ -1033,7 +1044,17 @@ type struct CompilerInstance {
             declarations: [],
             libraries: [],
             entry_points: [PathBuf::from(Str::new(root_path))],
+            natives: [],
         };
+        for (mut ni: i64 = 0; ni < natives.copies.length(); ni++) {
+            const copy: &NativeCopy = &natives.copies[ni];
+            const declarer: ModulePackage = if (copy.package.is_empty()) {
+                ModulePackage::of(ModuleOrigin::Local, String::new(), String::new())
+            } else {
+                ModulePackage::of(ModuleOrigin::Dep, copy.package_name.clone(), copy.package.clone())
+            };
+            roots.add_native(declarer, copy.package_name.as_str(), copy.library.as_str(), ctx.intern_table);
+        }
         for (mut bi: i64 = 0; bi < config.bins.length(); bi++) {
             roots.entry_points.push(CompilerInstance::under_project_root(
                 config.project_root, Str::new(config.bins[bi].entry_point)));
@@ -1076,7 +1097,7 @@ type struct CompilerInstance {
                 });
             }
         }
-        loader.set_package_roots(roots);
+        loader.set_package_roots(roots, natives.copies.clone());
 
         // Vendor libraries: `import vendor::Name` resolves against the global
         // registry, keyed on this build's effective target triple with the
@@ -1158,6 +1179,7 @@ type struct CompilerInstance {
         // binary links against them with no hand-written `[link]` flags.
         if (ctx.project_config != null) {
             loader.merge_vendor_links(ctx.project_config);
+            natives.add_links(ctx.project_config);
             // Each library the program builds from brings its own `[link]`,
             // its relative paths read from its own directory.
             for (mut dl: i64 = 0; dl < dep_outcome.links.length(); dl++) {
