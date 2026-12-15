@@ -546,11 +546,12 @@ Type               ::= Type "*"                            (* pointer, read-only
                                                               `*`, so `mut u8**` is a pointer
                                                               to writable pointers; a `mut`
                                                               no `*` follows is refused (E0100) *)
-                     | PointerMark "(" Type ")" "*" ("*")*  (* marked pointer to a pointer or
-                                                              a borrow: the group is one
-                                                              pointer or borrow type,
+                     | PointerMark "(" Type ")" "*" ("*")*  (* marked pointer to a pointer, a
+                                                              borrow or a function type: the
+                                                              group is one such type,
                                                               `mut (mut u8*)*`,
-                                                              `mut (&T)*`; any other group is
+                                                              `mut (&T)*`, `mut ((i32) -> void)*`;
+                                                              any other group is
                                                               refused (E0104), and so is one no
                                                               `*` follows (E0100) *)
                      | "&" "mut"? Type                     (* reference *)

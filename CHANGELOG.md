@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The section of a version is the body of its GitHub release.
 
+## [Unreleased]
+
+### Changed
+
+- A constant bound from a C header, by `extern module` or `cryo vendor`,
+  has the type C gives it. Integer arithmetic in a macro takes its C type:
+  `#define SIZE_UNKNOWN (0ULL - 1)` is now a `u64` holding 2^64 - 1, where
+  it was an `i32` holding -1, so a comparison with the `u64` a function
+  returns could never be true. A hexadecimal or octal literal too wide for
+  `int` is unsigned (`0xFD2FB528` is now `u32`, was `i64`), and a literal
+  with an `ll` suffix is 64 bits (`5ull` is now `u64`, was `u32`).
+  Regenerated bindings can change such a constant's type; code that cast
+  it to get the right answer keeps working.
+
+### Fixed
+
+- A writable pointer to a function pointer is written `mut ((i32) -> void)*`,
+  and `cryo vendor` writes C's `void (**)(int)` that way; it wrote a form
+  the parser refused.
+- Importing `<stdio.h>`, or one header in two modules, no longer warns
+  `W0011` once per function: two declarations of a C function clash only
+  when C passes them differently, and a clash in an imported header is
+  reported at the `extern module` statement.
+
 ## [1.0.0] - 2026-12-07
 
 Cryo 1.0, the first stable release: a statically typed, compiled systems
