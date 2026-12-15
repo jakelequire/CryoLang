@@ -66,8 +66,8 @@ if ($RemoveArchives) {
                      else { Join-Path $env:USERPROFILE ".cache\cryo" }
     }
     $archives = Join-Path $CacheRoot "archives"
-    if (Test-Path $archives) {
-        Remove-Item -Recurse -Force $archives
+    if (Test-Path -LiteralPath $archives) {
+        Remove-Item -LiteralPath $archives -Recurse -Force
         Write-Host "[ok]    removed $archives"
     }
 }
