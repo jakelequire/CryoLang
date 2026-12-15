@@ -121,6 +121,9 @@ shapes named under Changed.
   `__cryo_dealloc` links even when it, or the standard library, calls
   `__cryo_out_of_memory`; the runtime's definitions collided with the
   program's.
+- A C function's array parameter (`unsigned short state[3]`, as glibc declares
+  `erand48`) is imported as the pointer C passes. It was imported as an array
+  passed by value, so the function read its address from the elements.
 - A writable pointer to a function pointer is written `mut ((i32) -> void)*`,
   and `cryo vendor` writes C's `void (**)(int)` that way; it wrote a form
   the parser refused.
