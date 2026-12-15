@@ -1,0 +1,140 @@
+///! `Command.collect_at_most`: a child's output kept up to a limit.
+///!
+///! What is pinned: the kept bytes are the FIRST bytes of each stream, a
+///! stream that wrote exactly the limit is not reported cut while one that
+///! wrote a byte more is, and a child writing far more than a pipe holds
+///! still runs to its exit - the rest is read and thrown away, not left to
+///! block the child. The lengths come from a plain `collect` of the same
+///! command, so the shells' line endings do not enter the assertions.
+
+![config(testing)]
+namespace CryoTests::Tests::Stdlib::ProcessCollectAtMost;
+
+import std::core::result::{ Result };
+import std::core::slice::{ Slice };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::io::error::{ IoError };
+import std::process::command::{ Command, Output };
+import std::test::error::{ TestError };
+import std::test::assert::{ bail, expect, expect_equal };
+import std::future::executor::{ Executor };
+
+// A command writing `OUT-STREAM` to stdout and `ERR` to stderr.
+![target(unix)]
+function two_streams() -> Command {
+    mut c: Command = Command::new(Str::new("/bin/sh"));
+    c.argument(Str::new("-c"));
+    c.argument(Str::new("printf OUT-STREAM; printf ERR 1>&2"));
+    return c;
+}
+![target(windows)]
+function two_streams() -> Command {
+    mut c: Command = Command::new(Str::new("cmd"));
+    c.argument(Str::new("/c"));
+    c.argument(Str::new("echo OUT-STREAM& echo ERR 1>&2"));
+    return c;
+}
+
+// A command writing far more to stdout than a pipe's buffer holds, then
+// exiting 0.
+![target(unix)]
+function flood() -> Command {
+    mut c: Command = Command::new(Str::new("/bin/sh"));
+    c.argument(Str::new("-c"));
+    c.argument(Str::new("head -c 400000 /dev/zero"));
+    return c;
+}
+![target(windows)]
+function flood() -> Command {
+    mut c: Command = Command::new(Str::new("cmd"));
+    c.argument(Str::new("/c"));
+    c.argument(Str::new("for /l %i in (1,1,9000) do @echo 0123456789"));
+    return c;
+}
+
+/// Whether `kept` is the first bytes of `whole`.
+function is_prefix(kept: &Slice<u8>, whole: &Slice<u8>) -> boolean {
+    if (kept.length() > whole.length()) { return false; }
+    return kept.equals(whole.subslice(0, kept.length()));
+}
+
+async function collected() -> Result<Output, IoError> {
+    mut c: Command = two_streams();
+    return await c.collect();
+}
+
+async function collected_at_most(limit: i64) -> Result<Output, IoError> {
+    mut c: Command = two_streams();
+    return await c.collect_at_most(limit);
+}
+
+async function flooded_at_most(limit: i64) -> Result<Output, IoError> {
+    mut c: Command = flood();
+    return await c.collect_at_most(limit);
+}
+
+![test]
+function a_limit_keeps_the_first_bytes_of_each_stream() -> Result<(), TestError> {
+    mut ex: Executor = Executor::new();
+    const whole: Output = match (ex.block_on(collected())) {
+        Result::Ok(o)  => { o }
+        Result::Err(_) => { return bail(Str::new("collect failed")); }
+    };
+    const cut: Output = match (ex.block_on(collected_at_most(3))) {
+        Result::Ok(o)  => { o }
+        Result::Err(_) => { return bail(Str::new("collect_at_most failed")); }
+    };
+    expect_equal(cut.stdout().length(), 3 as i64)?;
+    expect(is_prefix(cut.stdout(), whole.stdout()), "stdout kept its first bytes")?;
+    expect(cut.stdout_truncated(), "stdout reported cut")?;
+    expect_equal(cut.stderr().length(), 3 as i64)?;
+    expect(is_prefix(cut.stderr(), whole.stderr()), "stderr kept its first bytes")?;
+    expect_equal(cut.status().exit_code().unwrap_or(-1), 0)?;
+    return expect(!whole.stdout_truncated() && !whole.stderr_truncated(), "collect cuts nothing");
+}
+
+![test]
+function a_stream_exactly_at_the_limit_is_not_cut() -> Result<(), TestError> {
+    mut ex: Executor = Executor::new();
+    const whole: Output = match (ex.block_on(collected())) {
+        Result::Ok(o)  => { o }
+        Result::Err(_) => { return bail(Str::new("collect failed")); }
+    };
+    const length: i64 = whole.stdout().length();
+    const exact: Output = match (ex.block_on(collected_at_most(length))) {
+        Result::Ok(o)  => { o }
+        Result::Err(_) => { return bail(Str::new("collect_at_most at the length failed")); }
+    };
+    expect(!exact.stdout_truncated(), "a stream of exactly the limit is not cut")?;
+    expect(exact.stdout().equals(whole.stdout()), "and is kept whole")?;
+    const short: Output = match (ex.block_on(collected_at_most(length - 1))) {
+        Result::Ok(o)  => { o }
+        Result::Err(_) => { return bail(Str::new("collect_at_most below the length failed")); }
+    };
+    expect(short.stdout_truncated(), "one byte more than the limit is cut")?;
+    return expect_equal(short.stdout().length(), length - 1);
+}
+
+![test]
+function a_child_writing_more_than_a_pipe_holds_still_exits() -> Result<(), TestError> {
+    mut ex: Executor = Executor::new();
+    const flooded: Output = match (ex.block_on(flooded_at_most(10))) {
+        Result::Ok(o)  => { o }
+        Result::Err(_) => { return bail(Str::new("collect_at_most of the flood failed")); }
+    };
+    expect_equal(flooded.stdout().length(), 10 as i64)?;
+    expect(flooded.stdout_truncated(), "the flood is reported cut")?;
+    return expect_equal(flooded.status().exit_code().unwrap_or(-1), 0);
+}
+
+![test]
+function a_negative_limit_keeps_nothing() -> Result<(), TestError> {
+    mut ex: Executor = Executor::new();
+    const nothing: Output = match (ex.block_on(collected_at_most(-5))) {
+        Result::Ok(o)  => { o }
+        Result::Err(_) => { return bail(Str::new("collect_at_most of a negative limit failed")); }
+    };
+    expect_equal(nothing.stdout().length(), 0 as i64)?;
+    return expect(nothing.stdout_truncated() && nothing.stderr_truncated(), "both streams reported cut");
+}
