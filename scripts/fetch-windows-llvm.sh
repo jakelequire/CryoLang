@@ -50,7 +50,7 @@
 # runs the full windows byte-identity self-host under wine.  Idempotent:
 # re-running with the artifacts already in place is a no-op unless --force.
 #
-# Requires (host): curl, tar (xz), zstd, unzip, llvm-readobj-20,
+# Requires (host): curl, tar (xz), zstd, unzip (not on Windows), llvm-readobj-20,
 #                  x86_64-w64-mingw32-dlltool.
 
 set -euo pipefail
@@ -196,7 +196,12 @@ fi
 if [[ -f "$MINGW_CLANG" && -f "$MINGW_AR" && "$force" -eq 0 ]]; then
     echo "[fetch-windows-llvm] llvm-mingw already present under $MINGW_PREFIX (pass --force to rebuild)"
 else
-    for tool in curl unzip; do
+    # Git Bash carries no unzip; the tar Windows ships reads a zip.
+    case "$(uname -s)" in
+        MINGW*|MSYS*) unpack=("$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf) into=-C ;;
+        *)            unpack=(unzip -q -o) into=-d ;;
+    esac
+    for tool in curl "${unpack[0]}"; do
         command -v "$tool" >/dev/null 2>&1 || { echo "error: missing required tool '$tool'" >&2; exit 1; }
     done
 
@@ -208,7 +213,7 @@ else
     verify_sha256 "${mwork}/llvm-mingw.zip" "${LLVM_MINGW_SHA256:-}" "${MINGW_ASSET}"
 
     echo "[fetch-windows-llvm] extracting llvm-mingw toolchain…"
-    unzip -q -o "${mwork}/llvm-mingw.zip" -d "$mwork"
+    "${unpack[@]}" "${mwork}/llvm-mingw.zip" "$into" "$mwork"
     # The zip wraps everything in a single versioned top-level dir; flatten it
     # into a stable, version-independent path so the committed selfhost-check
     # constants (.toolchains/llvm-mingw/bin/clang.exe) don't carry the date.
