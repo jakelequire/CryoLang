@@ -18,7 +18,7 @@
     before the old one is removed.
 
     The install holds cryo.exe, the cryoc.exe compiler it runs, the
-    cryolsp.exe language server, the LLVM DLLs they load, the standard
+    cryolsp.exe language server, the LLVM and OpenSSL DLLs they load, the standard
     library and the runtime.  The compiler finds its standard library and
     runtime beside itself; no environment variable is set.
 
@@ -199,6 +199,7 @@ try {
     }
     $top = $top[0]
     foreach ($required in @("bin\cryo.exe", "bin\cryoc.exe", "bin\cryolsp.exe", "bin\LLVM-C.dll", "bin\libclang.dll",
+                            "bin\libssl-3-x64.dll", "bin\libcrypto-3-x64.dll",
                             "stdlib\lib.cryo", "stdlib\.bin\shipped", "runtime\lib.cryo",
                             "runtime\.bin\shipped", "install-dependencies.ps1", "user-setup.ps1", "VERSION")) {
         if (-not (Test-Path (Join-Path $top.FullName $required))) {

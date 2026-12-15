@@ -1,0 +1,324 @@
+///! `cryogate registry-flow --cryo <compiler> [--stdlib DIR]`: a user's way
+///! through the package registry, from `cryo add` to an offline build, with
+///! a registry on this machine standing in for the real one.
+///!
+///! The registry starts with `gauge` 1.0.0, `dial` 0.3.0, which depends on
+///! it, and `tick` 1.0.0, which brings a C library as source.  In order:
+///!
+///!   add             `cryo add` writes each package's entry, downloads it and
+///!                   locks it; the program runs with all three, the C
+///!                   library's code among them
+///!   add refused     an unknown package, a requirement no version meets and
+///!                   one that clashes with a dependency's each leave the
+///!                   cryoconfig and the lock as they were
+///!   editing         adding and removing an entry leaves every other byte of
+///!                   the cryoconfig, its comments and its line ends included
+///!   fetch keeps     gauge 1.1.0, a yanked 1.2.0, a 1.3.0 for a later
+///!                   toolchain and a 2.0.0 are published: `cryo fetch` keeps
+///!                   1.0.0, and `cryo pkg outdated` says what there is
+///!   update          `cryo update` moves gauge to 1.1.0
+///!   pkg             search, info and tree answer
+///!   damaged         an archive that is not the one listed is not unpacked,
+///!                   and an archive published again under its old version is
+///!                   refused
+///!   offline         the registry is gone: a clean build runs, `cryo fetch`
+///!                   keeps the lock and puts back a package whose files in
+///!                   the cache were changed, `cryo update` fails and leaves
+///!                   the lock, and `cryo remove` works
+///!
+///! Exit: 0 when every step passed; 1 at the first that failed; 2 on a usage
+///! error.
+
+namespace cryogate::gates::registry_flow;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::pair::{ Pair };
+import std::core::result::{ Result };
+import std::fmt;
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+
+import cryogate::core::flow::{ ToolFlow };
+import cryogate::core::log::{ RunLogs };
+import cryogate::registry::archive::{ PackageArchive };
+import cryogate::registry::server::{ LocalRegistry };
+
+/// The flow, over one scratch directory and one registry.
+public type struct RegistryFlow {
+    flow: ToolFlow;
+    registry: LocalRegistry;
+    /// The program's directory, its cryoconfig and its lock.
+    program: String;
+    config: PathBuf;
+    lock: PathBuf;
+
+    /// Run `cryogate registry-flow` with `arguments` from index `first`.
+    public static run(logs: &RunLogs, arguments: &Array<String>, first: i64) -> i32 {
+        const opened: Result<ToolFlow, i32> = ToolFlow::open(Str::new("registry-flow"), arguments, first);
+        mut tools: ToolFlow = match (opened) {
+            Result::Ok(tools)   => { tools }
+            Result::Err(status) => { return status; }
+        };
+        const registry: LocalRegistry = match (LocalRegistry::start(f"{tools.root}/registry".as_str())) {
+            Result::Ok(registry) => { registry }
+            Result::Err(reason)  => { fmt::eprintln(f"registry-flow: FAIL - {reason}"); return 1; }
+        };
+        tools.set_variable(Str::new("CRYO_REGISTRY"), registry.url.as_str());
+        const program: String = f"{tools.root}/program";
+        mut flow: RegistryFlow = RegistryFlow {
+            flow:     tools,
+            registry: registry,
+            config:   PathBuf::from(program.as_str()).join(Str::new("cryoconfig")),
+            lock:     PathBuf::from(program.as_str()).join(Str::new("cryoconfig.lock")),
+            program:  program,
+        };
+        const done: Result<(), String> = flow.steps(logs);
+        flow.registry.stop();
+        return match (done) {
+            Result::Ok(_) => {
+                fmt::println(Str::new(
+                    "registry-flow: OK -- add, a kept pin, update, search, info, tree, outdated, refused archives, and an offline build, fetch, update and remove"));
+                0
+            }
+            Result::Err(reason) => {
+                fmt::eprintln(f"registry-flow: FAIL - {reason}");
+                1
+            }
+        };
+    }
+
+    private steps(mut &this, logs: &RunLogs) -> Result<(), String> {
+        this.publish_gauge(Str::new("1.0.0"), 10, Str::new(">=1.0.0"), false)?;
+        this.publish_dial()?;
+        this.publish_tick()?;
+        this.add(logs)?;
+        this.add_refused(logs)?;
+        this.editing(logs)?;
+
+        this.publish_gauge(Str::new("1.1.0"), 11, Str::new(">=1.0.0"), false)?;
+        this.publish_gauge(Str::new("1.2.0"), 12, Str::new(">=1.0.0"), true)?;
+        this.publish_gauge(Str::new("1.3.0"), 13, Str::new(">=99"), false)?;
+        this.publish_gauge(Str::new("2.0.0"), 20, Str::new(">=1.0.0"), false)?;
+        const pinned: String = ToolFlow::file_text(this.lock.as_path(), Str::new("fetch keeps"))?;
+        this.cryo(logs, Str::new("fetch"), Str::new("fetch keeps"), 0)?;
+        ToolFlow::unchanged(this.lock.as_path(), &pinned, Str::new("fetch keeps"))?;
+        const outdated: String = this.cryo(logs, Str::new("pkg outdated"), Str::new("outdated"), 0)?;
+        ToolFlow::holds(outdated.as_str(), Str::new("gauge 1.0.0, `cryo update` moves it to 1.1.0, the newest is 2.0.0"), Str::new("outdated"))?;
+
+        this.cryo(logs, Str::new("update"), Str::new("update"), 0)?;
+        ToolFlow::locks(this.lock.as_path(), Str::new("1.1.0"), Str::new("update"))?;
+        // gauge 1.1.0 from the program and again through dial, and tick's 5.
+        this.cryo(logs, Str::new("run"), Str::new("run at 1.1.0"), 11 + 11 + 5)?;
+
+        this.ask(logs)?;
+        this.damaged(logs)?;
+        return this.offline(logs);
+    }
+
+    /// The program is made, each package is added to it, and it runs.
+    private add(&this, logs: &RunLogs) -> Result<(), String> {
+        this.flow.exits(this.flow.cryo(this.flow.root.as_str(), Str::new("init program")), logs, Str::new("init"), 0)?;
+        this.cryo(logs, Str::new("add gauge"), Str::new("add gauge"), 0)?;
+        ToolFlow::holds(ToolFlow::file_text(this.config.as_path(), Str::new("add gauge"))?.as_str(),
+            Str::new("gauge = \"^1.0\""), Str::new("add gauge"))?;
+        this.cryo(logs, Str::new("add dial"), Str::new("add dial"), 0)?;
+        const ticked: String = this.cryo(logs, Str::new("add tick ~1.0.0"), Str::new("add tick"), 0)?;
+        ToolFlow::holds(ticked.as_str(), Str::new("`tick` of `tick`"), Str::new("add tick"))?;
+        ToolFlow::holds(ToolFlow::file_text(this.config.as_path(), Str::new("add tick"))?.as_str(),
+            Str::new("tick = \"~1.0.0\""), Str::new("add tick"))?;
+        const main: Str = Str::new("namespace Program;\n\nimport dial;\nimport gauge;\nimport tick;\n\nfunction main() -> int {\n    return gauge::value() + dial::value() + tick::value();\n}\n");
+        if (File::write_text(PathBuf::from(this.program.as_str()).join(Str::new("src")).join(Str::new("main.cryo")).as_path(), main).is_err()) {
+            return Result::Err(f"add: cannot write the program's main.cryo");
+        }
+        this.cryo(logs, Str::new("run"), Str::new("run at 1.0.0"), 10 + 10 + 5)?;
+        return Result::Ok(());
+    }
+
+    /// Each `cryo add` that cannot resolve leaves the project as it was.
+    private add_refused(&this, logs: &RunLogs) -> Result<(), String> {
+        const config: String = ToolFlow::file_text(this.config.as_path(), Str::new("add refused"))?;
+        const lock: String = ToolFlow::file_text(this.lock.as_path(), Str::new("add refused"))?;
+        const refused: Array<(string, string, string)> = [
+            ("add nothing-here", "add unknown", "no package by that name"),
+            ("add nothing-here ^1", "add unknown with a requirement", "no package by that name"),
+            ("add gauge ^7", "add unmet", "gauge"),
+            ("add gauge latest", "add malformed", "`latest` is not a version requirement"),
+            ("add Gauge", "add misnamed", "`Gauge` is not the name of a package of the registry"),
+        ];
+        for (step in refused.iterate_references()) {
+            const name: Str = Str::new(step.1);
+            const said: String = this.cryo(logs, Str::new(step.0), name, 1)?;
+            ToolFlow::holds(said.as_str(), Str::new(step.2), name)?;
+            ToolFlow::unchanged(this.config.as_path(), &config, name)?;
+            ToolFlow::unchanged(this.lock.as_path(), &lock, name)?;
+        }
+        return Result::Ok(());
+    }
+
+    /// A cryoconfig keeps what its author wrote around the entry `cryo add`
+    /// and `cryo remove` change.
+    private editing(&this, logs: &RunLogs) -> Result<(), String> {
+        const project: String = f"{this.flow.root}/edited";
+        this.flow.exits(this.flow.cryo(this.flow.root.as_str(), Str::new("init edited")), logs, Str::new("editing init"), 0)?;
+        const config: PathBuf = PathBuf::from(project.as_str()).join(Str::new("cryoconfig"));
+        const before: String = String::from_str("[project]\r\nproject_name = \"edited\"\r\noutput_dir = \"build\"\r\ntarget_type = \"executable\"\r\nsource_dir = \"src\"\r\nentry_point = \"src/main.cryo\"\r\n\r\n[dependencies] # what it uses\r\n# gauge = \"^7\" is not out yet\r\ngauge = \"^1.0\" # measured\r\n# the end\r\n\r\n[compiler]\r\n# gauge = \"not an entry\"");
+        if (File::write_text(config.as_path(), before.as_str()).is_err()) { return Result::Err(f"editing: cannot write {config.as_path().as_str()}"); }
+        const tick: Str = Str::new("gauge = \"^1.0\" # measured\r\n");
+        const steps: Array<(string, string)> = [
+            ("add tick", "gauge = \"^1.0\" # measured\r\ntick = \"^1.0\"\r\n"),
+            ("add gauge ~1.0", "gauge = \"~1.0\"\r\ntick = \"^1.0\"\r\n"),
+            ("remove tick", "gauge = \"~1.0\"\r\n"),
+            ("remove gauge", ""),
+        ];
+        for (step in steps.iterate_references()) {
+            const name: String = f"editing {step.0}";
+            this.flow.exits(this.flow.cryo(project.as_str(), Str::new(step.0)), logs, name.as_str(), 0)?;
+            const expected: String = before.as_str().replace(tick, Str::new(step.1));
+            const written: String = ToolFlow::file_text(config.as_path(), name.as_str())?;
+            if (written != expected) { return Result::Err(f"{name}: the cryoconfig reads\n{written}\nexpected:\n{expected}"); }
+        }
+        const missing: String = this.flow.exits(this.flow.cryo(project.as_str(), Str::new("remove gauge")), logs, Str::new("editing remove again"), 1)?;
+        return ToolFlow::holds(missing.as_str(), Str::new("gauge"), Str::new("editing remove again"));
+    }
+
+    /// `cryo pkg search`, `info` and `tree`, and the clash of two major
+    /// versions now that gauge has a second.
+    private ask(&this, logs: &RunLogs) -> Result<(), String> {
+        const found: String = this.cryo(logs, Str::new("pkg search gauge"), Str::new("search"), 0)?;
+        ToolFlow::holds(found.as_str(), Str::new("gauge 2.0.0  The gauge package."), Str::new("search"))?;
+        const about: String = this.cryo(logs, Str::new("pkg info gauge"), Str::new("info"), 0)?;
+        ToolFlow::holds(about.as_str(), Str::new("owners:     someone"), Str::new("info"))?;
+        ToolFlow::holds(about.as_str(), Str::new("cryo >=1.0.0 (yanked)"), Str::new("info"))?;
+        const dial: String = this.cryo(logs, Str::new("pkg info dial"), Str::new("info dial"), 0)?;
+        ToolFlow::holds(dial.as_str(), Str::new("      gauge ^1.0"), Str::new("info dial"))?;
+        const tree: String = this.cryo(logs, Str::new("pkg tree"), Str::new("tree"), 0)?;
+        ToolFlow::holds(tree.as_str().replace("\r\n", "\n").as_str(),
+            Str::new("program\n|-- gauge 1.1.0\n|-- dial 0.3.0\n|   `-- gauge 1.1.0\n`-- tick 1.0.0\n"), Str::new("tree"))?;
+
+        const config: String = ToolFlow::file_text(this.config.as_path(), Str::new("add clashing"))?;
+        const clash: String = this.cryo(logs, Str::new("add gauge ^2"), Str::new("add clashing"), 1)?;
+        ToolFlow::holds(clash.as_str(), Str::new("the program needs more than one major version of `gauge`"), Str::new("add clashing"))?;
+        return ToolFlow::unchanged(this.config.as_path(), &config, Str::new("add clashing"));
+    }
+
+    /// An archive is unpacked only when it is the one the registry lists,
+    /// and the registry's listing is believed only while it agrees with the
+    /// lock.
+    private damaged(mut &this, logs: &RunLogs) -> Result<(), String> {
+        const lock: String = ToolFlow::file_text(this.lock.as_path(), Str::new("damaged"))?;
+        this.registry.publish(Str::new("spoilt"), Str::new("1.0.0"), &RegistryFlow::library(Str::new("spoilt"), Str::new("1.0.0"), 1, Str::new("")),
+            Array::<Pair<String, String>>::new(), Str::new(">=1.0.0"), false)?;
+        const other: PackageArchive = RegistryFlow::library(Str::new("spoilt"), Str::new("1.0.0"), 2, Str::new(""));
+        this.registry.damage(Str::new("spoilt"), Str::new("1.0.0"), other.bytes().as_slice())?;
+        const refused: String = this.cryo(logs, Str::new("add spoilt"), Str::new("damaged archive"), 1)?;
+        ToolFlow::holds(refused.as_str(), Str::new("cannot get spoilt 1.0.0 from the registry: the archive"), Str::new("damaged archive"))?;
+        ToolFlow::unchanged(this.lock.as_path(), &lock, Str::new("damaged archive"))?;
+        const kept: PathBuf = PathBuf::from(this.flow.home.as_str()).join(Str::new("cache")).join(Str::new("src")).join(Str::new("registry"));
+        if (RegistryFlow::package_directory(kept.as_path(), Str::new("spoilt-"))? != String::new()) {
+            return Result::Err(String::from_str("damaged archive: its files are in the cache"));
+        }
+
+        this.publish_gauge(Str::new("1.1.0"), 99, Str::new(">=1.0.0"), false)?;
+        const replaced: String = this.cryo(logs, Str::new("update"), Str::new("replaced archive"), 1)?;
+        ToolFlow::holds(replaced.as_str(), Str::new("a published version never changes"), Str::new("replaced archive"))?;
+        return ToolFlow::unchanged(this.lock.as_path(), &lock, Str::new("replaced archive"));
+    }
+
+    /// With nothing at the registry's address, all but an update still works.
+    private offline(mut &this, logs: &RunLogs) -> Result<(), String> {
+        this.registry.stop();
+        const lock: String = ToolFlow::file_text(this.lock.as_path(), Str::new("offline"))?;
+        if (Directory::remove_all(PathBuf::from(this.program.as_str()).join(Str::new("build")).as_path()).is_err()) {
+            return Result::Err(String::from_str("offline: cannot remove the program's build directory"));
+        }
+        this.cryo(logs, Str::new("run"), Str::new("offline run"), 11 + 11 + 5)?;
+
+        const packages: PathBuf = PathBuf::from(this.flow.home.as_str()).join(Str::new("cache")).join(Str::new("src")).join(Str::new("registry"));
+        const gauge: String = RegistryFlow::package_directory(packages.as_path(), Str::new("gauge-1.1.0-"))?;
+        const source: PathBuf = packages.join(gauge.as_str()).join(Str::new("src")).join(Str::new("lib.cryo"));
+        if (File::write_text(source.as_path(), "namespace gauge;\npublic function value() -> int { return 77; }\n").is_err()) {
+            return Result::Err(f"offline: cannot change {source.as_path().as_str()}");
+        }
+        const changed: String = this.cryo(logs, Str::new("build"), Str::new("changed package build"), 1)?;
+        ToolFlow::holds(changed.as_str(), Str::new("the files of dependency 'gauge' in the cache are not those of gauge 1.1.0"), Str::new("changed package build"))?;
+        this.cryo(logs, Str::new("fetch"), Str::new("offline fetch"), 0)?;
+        ToolFlow::unchanged(this.lock.as_path(), &lock, Str::new("offline fetch"))?;
+        this.cryo(logs, Str::new("run"), Str::new("run after the fetch"), 11 + 11 + 5)?;
+
+        const unreachable_registry: String = this.cryo(logs, Str::new("update"), Str::new("offline update"), 1)?;
+        ToolFlow::holds(unreachable_registry.as_str(), Str::new("cannot ask the registry about `gauge`: cannot reach"), Str::new("offline update"))?;
+        ToolFlow::unchanged(this.lock.as_path(), &lock, Str::new("offline update"))?;
+
+        this.cryo(logs, Str::new("remove dial"), Str::new("offline remove"), 0)?;
+        const left: String = ToolFlow::file_text(this.lock.as_path(), Str::new("offline remove"))?;
+        ToolFlow::holds(left.as_str(), Str::new("\"name\": \"gauge\""), Str::new("offline remove"))?;
+        if (left.as_str().contains("\"name\": \"dial\"") || ToolFlow::file_text(this.config.as_path(), Str::new("offline remove"))?.as_str().contains("dial")) {
+            return Result::Err(f"offline remove: dial is still there\n{left}");
+        }
+        return Result::Ok(());
+    }
+
+    /// The tool run as `cryo <words>` in the program's directory for the
+    /// step `step`; its output when it exits `code`.
+    private cryo(&this, logs: &RunLogs, words: Str, step: Str, code: i32) -> Result<String, String> {
+        return this.flow.exits(this.flow.cryo(this.program.as_str(), words), logs, step, code);
+    }
+
+    /// The directory in `packages` whose name starts with `start`; empty
+    /// when there is none.
+    private static package_directory(packages: Path, start: Str) -> Result<String, String> {
+        match (Directory::entries(packages)) {
+            Result::Ok(entries) => {
+                for (entry in entries) {
+                    if (entry.name().starts_with(start)) { return Result::Ok(String::from_str(entry.name())); }
+                }
+            }
+            Result::Err(error) => { return Result::Err(f"cannot list {packages.as_str()}: {error.describe()}"); }
+        }
+        return Result::Ok(String::new());
+    }
+
+    private publish_gauge(mut &this, version: Str, value: i64, cryo: Str, yanked: boolean) -> Result<(), String> {
+        const archive: PackageArchive = RegistryFlow::library(Str::new("gauge"), version, value, Str::new(""));
+        return this.registry.publish(Str::new("gauge"), version, &archive, Array::<Pair<String, String>>::new(), cryo, yanked);
+    }
+
+    /// A package that is only another's value, passed on.
+    private publish_dial(mut &this) -> Result<(), String> {
+        mut archive: PackageArchive = PackageArchive::new();
+        archive.file(Str::new("cryoconfig"), RegistryFlow::configuration(Str::new("dial"), Str::new("0.3.0"), Str::new("gauge = \"^1.0\"\n")).as_str());
+        archive.file(Str::new("src/lib.cryo"), Str::new("namespace dial;\n\nimport gauge;\n\n/// What the gauge says.\npublic function value() -> int { return gauge::value(); }\n"));
+        return this.registry.publish(Str::new("dial"), Str::new("0.3.0"), &archive,
+            [Pair::<String, String>::new(String::from_str("gauge"), String::from_str("^1.0"))], Str::new(">=1.0.0"), false);
+    }
+
+    /// A package whose value a C function gives, which its archive holds as
+    /// source.
+    private publish_tick(mut &this) -> Result<(), String> {
+        const native: Str = Str::new("\n[native.tick]\nheaders = [\"tick.h\"]\n\n[native.tick.bundled]\nsource_dir   = \"native\"\nfiles        = [\"*.c\"]\ninclude_dirs = [\".\"]\n");
+        mut configuration: String = RegistryFlow::configuration(Str::new("tick"), Str::new("1.0.0"), Str::new(""));
+        configuration.append(native);
+        mut archive: PackageArchive = PackageArchive::new();
+        archive.file(Str::new("cryoconfig"), configuration.as_str());
+        archive.file(Str::new("src/lib.cryo"), Str::new("namespace tick;\n\nimport vendor::tick;\n\n/// What the C library counts to.\npublic function value() -> int { return vendor::tick::tick_count(); }\n"));
+        archive.file(Str::new("native/tick.h"), Str::new("int tick_count(void);\n"));
+        archive.file(Str::new("native/tick.c"), Str::new("#include \"tick.h\"\nint tick_count(void) { return 5; }\n"));
+        return this.registry.publish(Str::new("tick"), Str::new("1.0.0"), &archive, Array::<Pair<String, String>>::new(), Str::new(">=1.0.0"), false);
+    }
+
+    /// The archive of the library `name` at `version`, whose `value()` is
+    /// `value`.
+    private static library(name: Str, version: Str, value: i64, dependencies: Str) -> PackageArchive {
+        mut archive: PackageArchive = PackageArchive::new();
+        archive.file(Str::new("cryoconfig"), RegistryFlow::configuration(name, version, dependencies).as_str());
+        archive.file(Str::new("src/lib.cryo"), f"namespace {name};\n\n/// The value of release {version}.\npublic function value() -> int {{ return {value}; }}\n".as_str());
+        return archive;
+    }
+
+    private static configuration(name: Str, version: Str, dependencies: Str) -> String {
+        return f"[project]\nproject_name = \"{name}\"\noutput_dir = \"build\"\n\n[lib]\nname = \"{name}\"\nsource_dir = \"src\"\nversion = \"{version}\"\n\n[compiler]\n\n[dependencies]\n{dependencies}";
+    }
+}

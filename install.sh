@@ -288,10 +288,11 @@ prod_install() {
     chmod +x "${INSTALL_ROOT}/bin/cryo" "${INSTALL_ROOT}/bin/cryoc" 2>/dev/null || true
     log_ok "installed to ${INSTALL_ROOT}"
 
-    # Post-install verification: the installed binary must actually run.
-    local verstr
-    verstr="$("${INSTALL_ROOT}/bin/cryo" --version 2>/dev/null)" \
-        || die "post-install verification failed: '${INSTALL_ROOT}/bin/cryo --version' did not run. The download may be corrupted - re-run the installer."
+    # Post-install verification: the installed compiler must actually run.  It
+    # needs nothing of this system; `cryo` needs its OpenSSL, which
+    # install-dependencies.sh sees to.
+    "${INSTALL_ROOT}/bin/cryoc" --version >/dev/null 2>&1 \
+        || die "post-install verification failed: '${INSTALL_ROOT}/bin/cryoc --version' did not run. The download may be corrupted - re-run the installer."
 
     prod_add_path "${INSTALL_ROOT}/bin"
 
@@ -307,7 +308,7 @@ prod_install() {
         log_warn "  ${INSTALL_ROOT}/install-dependencies.sh"
     fi
     echo
-    echo "  ${verstr}"
+    "${INSTALL_ROOT}/bin/cryo" --version 2>/dev/null | sed 's/^/  /'
     echo "  open a new shell (or source your rc) to put cryo on PATH"
     echo "  which install runs:  cryo version --verbose"
     echo "  uninstall:           curl -fsSL https://cryolang.org/install.sh | bash -s -- --uninstall"

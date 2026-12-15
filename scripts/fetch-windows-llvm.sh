@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 #
 # fetch-windows-llvm - provision a wine-runnable Windows toolchain for the Cryo
-# compiler's windows-gnu cross-build + self-host.
+# compiler's windows-gnu cross-build + self-host, and the OpenSSL the `cryo`
+# tool links.
 #
-# Two pieces land under the repo's gitignored .toolchains/:
+# Three pieces land under the repo's gitignored .toolchains/:
 #
 #   1. .toolchains/llvm-win/ - the LLVM-C API the compiler links against.
 #      A windows-gnu cross-build of cryo.exe must resolve the ~192 LLVM-C
@@ -31,18 +32,25 @@
 #      LLVM-C symbols come from the import lib in (1), and llvm_bindings.h is
 #      self-contained (no system #includes).
 #
+#   3. .toolchains/openssl-win/ - OpenSSL's DLLs, their mingw import libraries
+#      and its license, from MSYS2's mingw64 package.  The `cryo` tool reaches
+#      the package registry over TLS through them.
+#
 # Output (default prefix .toolchains/, override with CRYO_WIN_LLVM_PREFIX /
-# CRYO_WIN_MINGW_PREFIX):
+# CRYO_WIN_MINGW_PREFIX / CRYO_WIN_OPENSSL_PREFIX):
 #     <llvm-win>/lib/libLLVM-C.dll.a - link against this (`-lLLVM-C`)
 #     <llvm-win>/bin/LLVM-C.dll - ship next to cryo.exe (runtime dep)
 #     <llvm-mingw>/bin/clang.exe - CRYO_CC (preprocess + link driver)
 #     <llvm-mingw>/bin/llvm-ar.exe - CRYO_AR (archiver, wine-runnable)
+#     <openssl-win>/lib/lib{ssl,crypto}.dll.a - the tool links against these
+#     <openssl-win>/bin/lib{ssl,crypto}-3-x64.dll - ship next to cryo.exe
+#     <openssl-win>/LICENSE - ships with them
 #
 # `cryogate selfhost` points CRYO_CC/CRYO_AR at the llvm-mingw bits and
 # runs the full windows byte-identity self-host under wine.  Idempotent:
 # re-running with the artifacts already in place is a no-op unless --force.
 #
-# Requires (host): curl, tar (xz), unzip, llvm-readobj-20,
+# Requires (host): curl, tar (xz), zstd, unzip, llvm-readobj-20,
 #                  x86_64-w64-mingw32-dlltool.
 
 set -euo pipefail
@@ -59,6 +67,10 @@ URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSI
 MINGW_ASSET="llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-x86_64.zip"
 MINGW_URL="https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/${MINGW_ASSET}"
 
+# OpenSSL: MSYS2's mingw64 package.
+OPENSSL_ASSET="mingw-w64-x86_64-openssl-${OPENSSL_WIN_VERSION}-any.pkg.tar.zst"
+OPENSSL_URL="https://repo.msys2.org/mingw/mingw64/${OPENSSL_ASSET}"
+
 # Default install lives under the repo's gitignored .toolchains/ so the
 # committed [link.windows] block can reference llvm-win with a stable
 # repo-relative path (`../.toolchains/llvm-win/lib`, resolved from the
@@ -66,6 +78,7 @@ MINGW_URL="https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="${CRYO_WIN_LLVM_PREFIX:-$ROOT/.toolchains/llvm-win}"
 MINGW_PREFIX="${CRYO_WIN_MINGW_PREFIX:-$ROOT/.toolchains/llvm-mingw}"
+OPENSSL_PREFIX="${CRYO_WIN_OPENSSL_PREFIX:-$ROOT/.toolchains/openssl-win}"
 READOBJ="${LLVM_READOBJ:-llvm-readobj-20}"
 DLLTOOL="${DLLTOOL:-x86_64-w64-mingw32-dlltool}"
 
@@ -73,7 +86,7 @@ force=0
 for arg in "$@"; do
     case "$arg" in
         -f|--force) force=1 ;;
-        -h|--help)  sed -n '3,46p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)  sed -n '3,55p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown arg: $arg (try --help)" >&2; exit 1 ;;
     esac
 done
@@ -209,6 +222,36 @@ else
     echo "  archiver:      $MINGW_AR     (CRYO_AR)"
 fi
 
+# ---------------------------------------------------------------------------
+# Part 3: OpenSSL (.toolchains/openssl-win) - the cryo tool's TLS
+# ---------------------------------------------------------------------------
+# The version is part of what is there, so a new pin replaces an older copy.
+if [[ "$(cat "${OPENSSL_PREFIX}/VERSION" 2>/dev/null)" = "$OPENSSL_WIN_VERSION" && "$force" -eq 0 ]]; then
+    echo "[fetch-windows-llvm] openssl-win ${OPENSSL_WIN_VERSION} already present under $OPENSSL_PREFIX (pass --force to rebuild)"
+else
+    for tool in curl tar zstd; do
+        command -v "$tool" >/dev/null 2>&1 || { echo "error: missing required tool '$tool'" >&2; exit 1; }
+    done
+    owork="$(mktemp -d)"
+    trap 'rm -rf "${work:-}" "${mwork:-}" "$owork"' EXIT
+
+    echo "[fetch-windows-llvm] downloading ${OPENSSL_ASSET} (~8 MB)…"
+    curl -L --fail --progress-bar -o "${owork}/openssl.tar.zst" "$OPENSSL_URL"
+    verify_sha256 "${owork}/openssl.tar.zst" "${OPENSSL_WIN_SHA256:-}" "${OPENSSL_ASSET}"
+
+    zstd -dc "${owork}/openssl.tar.zst" | tar xf - -C "$owork" \
+        mingw64/bin/libssl-3-x64.dll mingw64/bin/libcrypto-3-x64.dll \
+        mingw64/lib/libssl.dll.a mingw64/lib/libcrypto.dll.a \
+        mingw64/share/licenses/openssl/LICENSE
+    rm -rf "$OPENSSL_PREFIX"
+    mkdir -p "${OPENSSL_PREFIX}/bin" "${OPENSSL_PREFIX}/lib"
+    cp "${owork}"/mingw64/bin/lib*.dll "${OPENSSL_PREFIX}/bin/"
+    cp "${owork}"/mingw64/lib/lib*.dll.a "${OPENSSL_PREFIX}/lib/"
+    cp "${owork}/mingw64/share/licenses/openssl/LICENSE" "${OPENSSL_PREFIX}/LICENSE"
+    echo "$OPENSSL_WIN_VERSION" > "${OPENSSL_PREFIX}/VERSION"
+    echo "[fetch-windows-llvm] openssl-win done: ${OPENSSL_PREFIX}"
+fi
+
 cat <<EOF
 
 [link.windows] in compiler/cryoconfig is already wired for this:
@@ -217,7 +260,8 @@ cat <<EOF
   system = ["LLVM-C", "clang"]
   search = ["../.toolchains/llvm-win/lib"]
 
-Ship BOTH DLLs next to cryo.exe at runtime: LLVM-C.dll and libclang.dll.
+Ship next to cryo.exe at runtime: LLVM-C.dll and libclang.dll, which cryoc.exe
+loads, and libssl-3-x64.dll and libcrypto-3-x64.dll, which cryo.exe loads.
 
 Cross-build + self-host under wine:
 

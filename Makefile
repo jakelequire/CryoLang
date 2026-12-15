@@ -133,6 +133,8 @@ WIN_LLVM_DLL := $(ROOT)/.toolchains/llvm-win/bin/LLVM-C.dll
 # libclang, so a cryoc.exe cross-build needs both alongside LLVM-C.
 WIN_CLANG_LIB := $(ROOT)/.toolchains/llvm-win/lib/libclang.dll.a
 WIN_CLANG_DLL := $(ROOT)/.toolchains/llvm-win/bin/libclang.dll
+# OpenSSL's import lib: the cryo tool's, for std::net::tls.
+WIN_SSL_LIB   := $(ROOT)/.toolchains/openssl-win/lib/libssl.dll.a
 
 # C-side helpers for the ABI tests.  Compiled with the host cc to a
 # static archive that `tests/cryoconfig` links by verbatim path - see
@@ -205,7 +207,7 @@ EXT_ID        := cryolang.cryo-analyzer
 EXT_VSIX      := $(EXT_DIR)/cryo-analyzer.vsix
 
 .DEFAULT_GOAL := help
-.PHONY: help cryo cryoc cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check check-fast lsp-check tool-check cross-check vendor-check deps-flow api-index api-index-check doc-coverage-check doc-coverage-update doc-snippets-check examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
+.PHONY: help cryo cryoc cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check check-fast lsp-check tool-check cross-check vendor-check deps-flow registry-flow api-index api-index-check doc-coverage-check doc-coverage-update doc-snippets-check examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
         pin-impl pin-linux-impl pin-windows-impl _pin-windows-do verify-pin verify-pin-clean incremental-check \
         install uninstall clean lsp install-lsp cryogate cryosmith cryosmith-selftest smith-corpus-pin smith-coverage release release-linux release-windows release-extension install-check
 
@@ -222,7 +224,8 @@ Build
                          with the commit it was built from (`cryo stamp`,
                          which is what `cryo version` reports; the stamp
                          rewrites a region of the binary, so no object
-                         changes).
+                         changes).  The tool's packages are downloaded into
+                         the user's package cache the first time.
   make cryoc             The compiler alone.
   make cryo-exe          Cross-build compiler/build/cryoc.exe and cryo.exe
                          from Linux, and stamp them.
@@ -257,8 +260,8 @@ Tests and gates
                          runtime-abi-check, CryoSmith's pinned corpora
                          (tests/smith-corpus and tests/smith-corpus-swarm,
                          built in .verify/smith-corpus and
-                         .verify/smith-corpus-swarm), deps-flow and
-                         check-fast run
+                         .verify/smith-corpus-swarm), deps-flow,
+                         registry-flow and check-fast run
                          concurrently and their objects are hashed
                          (ARGS="--baseline HEAD --require-identical";
                          --baseline-stdlib builds the baseline against
@@ -337,6 +340,10 @@ Tests and gates
                          fetch, run, test, a kept pin, update and an offline
                          build against a git repository on this machine;
                          the package cache is a scratch directory, removed.
+  make registry-flow     Packages added to a program, fetched, updated and
+                         removed, and an offline build, against a package
+                         registry on this machine; the package cache is a
+                         scratch directory, removed.
   make verify-freestanding  The runtime's freestanding acceptance check
                          (from a Windows host, run inside WSL).
   make runtime-abi-check The lang-item registry (runtime/abi/lang_items.def)
@@ -522,10 +529,11 @@ STAGE2_INPUTS := $(CRYO_SOURCES) $(ROOT)/compiler/cryoconfig $(wildcard $(ROOT)/
                  $(RUNTIME_SOURCES) $(STAGE2_PIN) $(wildcard $(ROOT)/.git/index)
 
 # The tool compiles the compiler's library with its own sources, so it is out
-# of date whenever the compiler is.
+# of date whenever the compiler is.  Its lock is one more input once a fetch has
+# written it.
 TOOL_DIR      := $(ROOT)/tools/CryoTool
 TOOL_BUILT    := $(TOOL_DIR)/build/cryo
-TOOL_INPUTS   := $(STAGE2_INPUTS) $(call rwildcard,$(TOOL_DIR)/src,*.cryo) $(TOOL_DIR)/cryoconfig
+TOOL_INPUTS   := $(STAGE2_INPUTS) $(call rwildcard,$(TOOL_DIR)/src,*.cryo) $(TOOL_DIR)/cryoconfig $(wildcard $(TOOL_DIR)/cryoconfig.lock)
 
 cryo: $(STAGE2_FILE) $(TOOL_FILE)
 
@@ -533,10 +541,13 @@ cryoc: $(STAGE2_FILE)
 
 # The pin builds the tool, as it builds the compiler, and the tool is then
 # placed beside the compiler it runs.  The order-only prerequisite makes the
-# directory, and a tool there always has a compiler to run.
+# directory, and a tool there always has a compiler to run.  The fetch puts the
+# packages the tool's lock pins in the user's cache, and reaches the network
+# only for one that is not there yet.
 ifeq ($(HOST_OS),windows)
 $(TOOL_EXE): $(TOOL_INPUTS) | $(STAGE2_EXE)
 	@echo "==> Building the cryo tool via bin/cryo.exe"
+	@cd tools/CryoTool && "$(subst /,\,$(PIN_EXE))" fetch
 	@cd tools/CryoTool && "$(subst /,\,$(PIN_EXE))" build --profile=$(CRYO_PROFILE)
 	@copy /y /b "$(subst /,\,$(TOOL_BUILT)).exe" "$(subst /,\,$(TOOL_EXE))" >NUL
 	@"$(subst /,\,$(PIN_EXE))" stamp "$(TOOL_EXE)" --profile=$(CRYO_PROFILE) --exclude=$(STAMP_EXCLUDE)
@@ -545,6 +556,7 @@ $(TOOL_EXE): $(TOOL_INPUTS) | $(STAGE2_EXE)
 else
 $(TOOL): $(TOOL_INPUTS) | $(STAGE2)
 	@echo "==> Building the cryo tool via bin/cryo"
+	@cd tools/CryoTool && "$(PIN)" fetch
 	@cd tools/CryoTool && "$(PIN)" build --profile=$(CRYO_PROFILE)
 	@cp -f "$(TOOL_BUILT)" "$(TOOL)"
 	@"$(PIN)" stamp "$(TOOL)" --profile=$(CRYO_PROFILE) --exclude=$(STAMP_EXCLUDE)
@@ -606,6 +618,7 @@ cryo-exe: cryo
 	@command -v ld.lld-20 >/dev/null 2>&1 || { echo "ERROR: ld.lld-20 not found (install lld-20); WIN_LINK_CC links with it."; exit 1; }
 	@test -f "$(WIN_LLVM_LIB)" || { echo "ERROR: windows libLLVM-C import lib missing at"; echo "       $(WIN_LLVM_LIB)"; echo "       Run: scripts/fetch-windows-llvm.sh"; exit 1; }
 	@test -f "$(WIN_CLANG_LIB)" || { echo "ERROR: windows libclang import lib missing at"; echo "       $(WIN_CLANG_LIB)"; echo "       Run: scripts/fetch-windows-llvm.sh"; exit 1; }
+	@test -f "$(WIN_SSL_LIB)" || { echo "ERROR: windows OpenSSL import lib missing at"; echo "       $(WIN_SSL_LIB)"; echo "       Run: scripts/fetch-windows-llvm.sh"; exit 1; }
 	@echo "==> Cross-building cryoc.exe and cryo.exe ($(WIN_TRIPLE)) via the self-hosted compiler"
 	@cd compiler && CRYO_CC="$(WIN_LINK_CC)" "$(STAGE2)" build --target=$(WIN_TRIPLE) --no-incremental --profile=$(CRYO_PROFILE)
 	@"$(PIN)" stamp "$(STAGE2_EXE)" --profile=$(CRYO_PROFILE) --exclude=$(STAMP_EXCLUDE)
@@ -959,11 +972,16 @@ vendor-check: $(STAGE2_FILE) $(CRYOGATE)
 deps-flow: $(STAGE2_FILE) $(TOOL_FILE) $(CRYOGATE)
 	@$(CRYOGATE_COMMAND) deps-flow --cryo "$(STAGE2_FILE)" --stdlib "$(ROOT)/stdlib"
 
+# The same against a package registry on this machine (`cryogate
+# registry-flow`): `cryo add`, `fetch`, `update`, `remove` and `pkg`.
+registry-flow: $(STAGE2_FILE) $(TOOL_FILE) $(CRYOGATE)
+	@$(CRYOGATE_COMMAND) registry-flow --cryo "$(STAGE2_FILE)" --stdlib "$(ROOT)/stdlib"
+
 # ---- one verification run ----------------------------------------------
 # Build once, then run census, examples, lsp-check, tool-check, cross-check,
 # incremental-instance-check, incremental-runtime-check, runtime-abi-check,
-# CryoSmith's pinned corpus (tests/smith-corpus), deps-flow and check-fast at the same
-# time, and hash the objects the census and examples compiled.
+# CryoSmith's pinned corpus (tests/smith-corpus), deps-flow, registry-flow and
+# check-fast at the same time, and hash the objects the census and examples compiled.
 # ARGS="--baseline HEAD" also compares those objects against a compiler built
 # from HEAD's compiler/src (in a clone under .verify/, cached), which is the
 # evidence that a change moved no compiled output.  `cryogate verify`.

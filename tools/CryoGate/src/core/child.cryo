@@ -369,6 +369,13 @@ public type struct Running {
         return Option::Some(this.complete(ended, true));
     }
 
+    /// End a job that would not end by itself, with every process it
+    /// started when it roots a tree.
+    public stop(mut &this) -> void {
+        if (this.ended.is_none()) { this.end_child(); }
+        for (copy in this.copies.iterate_references()) { copy.stop(); }
+    }
+
     /// Why a pipe's copy failed, the first copy's failure first.
     private output_lost(&this) -> Option<String> {
         for (copy in this.copies.iterate_references()) {
@@ -469,10 +476,13 @@ public type struct Job {
     }
 
     /// For a compiler job: name the C driver it links with where the host
-    /// needs it named, `CRYO_CC=gcc` on Windows unless cryogate inherited
-    /// a choice.  Elsewhere the compiler's own default stands.
+    /// needs it named, on Windows the one cryogate inherited in `CRYO_CC`,
+    /// else `gcc`, by its absolute path (`LibrarySearch::c_driver`).
+    /// Elsewhere the compiler's own default stands.
     ![target(windows)]
-    public default_c_compiler(mut &this) -> void { this.default_variable(Str::new("CRYO_CC"), Str::new("gcc")); }
+    public default_c_compiler(mut &this) -> void {
+        this.set_variable(Str::new("CRYO_CC"), LibrarySearch::c_driver(env::var(Str::new("PATH")).unwrap_or(String::new()).as_str()).as_str());
+    }
     ![target(unix)]
     public default_c_compiler(mut &this) -> void { }
 
@@ -654,17 +664,16 @@ public type struct LibrarySearch {
     /// the compiler and its libraries, first when one is given, so a program
     /// the compiler builds and runs that links the compiler library loads
     /// the same copies, then the inherited one less every directory holding
-    /// either library.
+    /// either library, then, for a home holding both, the C driver's own
+    /// directory: the programs a driver starts load its libraries from PATH,
+    /// and the home's copies of the two are found before any there.
     public static variables(home: Option<Path>) -> Array<Pair<String, String>> {
         const inherited: String = match (env::var(Str::new("PATH"))) {
             Option::Some(value) => { value }
             Option::None        => { String::new() }
         };
         mut variables: Array<Pair<String, String>> = Array::<Pair<String, String>>::new();
-        mut drivers: Array<Str> = Array::<Str>::new();
-        drivers.push(Str::new("gcc"));
-        variables.push(Pair::new(String::from_str(Str::new("CRYO_CC")),
-                                 LibrarySearch::named_program(inherited.as_str(), Str::new("CRYO_CC"), &drivers)));
+        variables.push(Pair::new(String::from_str(Str::new("CRYO_CC")), LibrarySearch::c_driver(inherited.as_str())));
         mut archivers: Array<Str> = Array::<Str>::new();
         archivers.push(Str::new("ar"));
         archivers.push(Str::new("llvm-ar"));
@@ -676,8 +685,22 @@ public type struct LibrarySearch {
             Option::None            => { String::new() }
         };
         search.append(LibrarySearch::search_path_without(inherited.as_str(), Str::new(";"), &LibrarySearch::libraries()).as_str());
+        if (home.is_some() && LibrarySearch::holds_both(home.unwrap())) {
+            match (Path::from(variables[0].second.as_str()).parent()) {
+                Option::Some(directory) => { if (!directory.as_str().is_empty()) { search.append(f";{directory.as_str()}".as_str()); } }
+                Option::None            => { }
+            }
+        }
         variables.push(Pair::new(String::from_str(Str::new("PATH")), search));
         return variables;
+    }
+
+    /// Whether `home` holds every library a compiler in it loads.
+    private static holds_both(home: Path) -> boolean {
+        for (library in LibrarySearch::libraries().iterate_references()) {
+            if (!home.join(*library).as_path().is_file()) { return false; }
+        }
+        return true;
     }
 
     /// The libraries a Windows compiler loads, by file name.
@@ -701,6 +724,14 @@ public type struct LibrarySearch {
             if (!supplies) { kept.push(String::from_str(entry)); }
         }
         return Text::joined(&kept, separator);
+    }
+
+    /// The C driver a compiler run with the search path `search` links and
+    /// compiles C with: the one `CRYO_CC` names, else `gcc`.
+    public static c_driver(search: Str) -> String {
+        mut drivers: Array<Str> = Array::<Str>::new();
+        drivers.push(Str::new("gcc"));
+        return LibrarySearch::named_program(search, Str::new("CRYO_CC"), &drivers);
     }
 
     /// The program a compiler runs for the role the variable `variable`

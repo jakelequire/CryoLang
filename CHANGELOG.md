@@ -11,11 +11,16 @@ The section of a version is the body of its GitHub release.
 ### Added
 
 - A dependency can be a package of the registry: `cryo-tar = "^0.1"` under
-  `[dependencies]`, or `{ version = "^0.1" }`. A build takes its version from
-  `cryoconfig.lock` and its files from the cache. `cryo fetch` records in the
-  lock a package the cache already holds; it does not download one yet. The
+  `[dependencies]`, or `{ version = "^0.1" }`. `cryo fetch` chooses a version
+  every requirement accepts, downloads it, and checks it against its SHA-256;
+  `cryo update` moves it to the newest accepted. A build takes the version from
+  `cryoconfig.lock` and the files from the cache, and never downloads. The
   lock of such a project is schema 4, and the first fetch takes what
   `cryopkg.lock` recorded; any other project's lock stays schema 3.
+- `cryo add <name>` and `cryo remove <name>` change `[dependencies]`, leaving
+  the rest of the cryoconfig as it was written, and fetch. `cryo pkg search`,
+  `info`, `tree` and `outdated` ask about packages. `--registry URL` or
+  `CRYO_REGISTRY` names another registry.
 - A package declares the C libraries it uses in `[native.<name>]` sections:
   the headers to bind, the system's library, and the C source to build when
   the system has none. Its own files import one as `vendor::<name>`, and a
@@ -36,6 +41,10 @@ The section of a version is the body of its GitHub release.
   `cryoc` for everything else, so every command works as it did. A script
   that copies `cryo` alone out of an install must copy `cryoc` with it.
   `cryo version --verbose` reports both programs.
+- On Linux the `cryo` command loads the system's OpenSSL 3, and needs glibc
+  2.34 or newer; `cryoc` and `cryolsp` are static, as before. The installer
+  offers to install OpenSSL where it is missing, and the `.deb` depends on it.
+  On Windows its two DLLs are installed beside `cryo.exe`.
 - A constant bound from a C header, by `extern module` or `cryo vendor`,
   has the type C gives it. Integer arithmetic in a macro takes its C type:
   `#define SIZE_UNKNOWN (0ULL - 1)` is now a `u64` holding 2^64 - 1, where
@@ -48,6 +57,9 @@ The section of a version is the body of its GitHub release.
 
 ### Fixed
 
+- `cryo fetch` fetches a git commit the lock names when this machine's cached
+  copy of the repository is older than the commit, as after pulling a
+  colleague's `cryo update`. It failed, and said to run `cryo fetch`.
 - `import vendor::Name as alias;` imports the library; it was refused, naming
   no module (E0502).
 - Two pre-releases of one version order number by number: `1.0.0-rc.10` is

@@ -897,6 +897,24 @@ its `$` line alone, and `make tool-check ARGS=--record` writes what the tool
 answers now; the diff is then the change to review. `--against <cryo>`
 answers with another installation's `cryo` instead of the one just built.
 
+### Dependencies and the registry
+
+Two gates run the `cryo` just built as a user would, each with a scratch
+package cache and nothing fetched over a network:
+
+- `make deps-flow` (`cryogate deps-flow`) makes a library and a program with
+  `cryo init` and takes a dependency from a git repository on this machine
+  through fetch, run, test, update and an offline build.
+- `make registry-flow` (`cryogate registry-flow`) starts a package registry on
+  this machine, publishes packages to it, one of them with a C library, and
+  takes a program through `cryo add`, `fetch`, `update`, `remove`, every
+  `cryo pkg` command and an offline build. It also publishes an archive whose
+  bytes are not the listed ones, and replaces a published one, and both must be
+  refused.
+
+Each file's header in `tools/CryoGate/src/gates/` lists its steps. Both are
+gates of `make verify`.
+
 ## 10. The language server's tests
 
 `make lsp-check` (`cryogate lsp`) builds `tools/CryoLSP` with the compiler

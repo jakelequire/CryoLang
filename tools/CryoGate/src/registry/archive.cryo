@@ -1,0 +1,86 @@
+///! A package's archive, as the registry keeps it: a tar of the package's
+///! files under `package/`, in a zstd frame.  The frame's blocks are stored,
+///! not compressed: every zstd decoder reads them, and the gate runner needs
+///! no compressor.
+
+namespace cryogate::registry::archive;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+
+/// An archive being written.
+public type struct PackageArchive {
+    tar: Array<u8>;
+
+    /// The size of a tar's records.
+    const RECORD: i64 = 512;
+
+    /// The most bytes one zstd block holds.
+    const BLOCK: i64 = 131072;
+
+    public static new() -> PackageArchive {
+        return PackageArchive { tar: Array::<u8>::new() };
+    }
+
+    /// Add the file `package/<path>` holding `text`.
+    public file(mut &this, path: Str, text: Str) -> void {
+        mut header: Array<u8> = Array::<u8>::new();
+        PackageArchive::field(&header, f"package/{path}".as_str(), 100);
+        PackageArchive::field(&header, "0000644", 8);
+        PackageArchive::field(&header, "0000000", 8);
+        PackageArchive::field(&header, "0000000", 8);
+        PackageArchive::field(&header, f"{text.length():011o}".as_str(), 12);
+        PackageArchive::field(&header, "00000000000", 12);
+        // The checksum counts its own field as spaces.
+        const checksum_at: i64 = header.length();
+        PackageArchive::field(&header, "        ", 8);
+        PackageArchive::field(&header, "0", 1);
+        PackageArchive::field(&header, "", 100);
+        PackageArchive::field(&header, "ustar", 6);
+        PackageArchive::field(&header, "00", 2);
+        PackageArchive::field(&header, "", PackageArchive::RECORD - header.length());
+        mut sum: i64 = 0;
+        for (byte in header.as_slice().iter()) { sum += byte as i64; }
+        const written: String = f"{sum:06o}";
+        for (mut i: i64 = 0; i < 6; i++) { header[checksum_at + i] = written.as_bytes()[i]; }
+        header[checksum_at + 6] = 0;
+        this.tar.append(header.as_slice());
+        PackageArchive::field(&this.tar, text, (text.length() + PackageArchive::RECORD - 1) / PackageArchive::RECORD * PackageArchive::RECORD);
+    }
+
+    /// The archive's bytes.
+    public bytes(&this) -> Array<u8> {
+        mut contents: Array<u8> = this.tar.clone();
+        PackageArchive::field(&contents, "", 2 * PackageArchive::RECORD);
+        // The frame's magic number, then a descriptor that says its content
+        // is one segment whose size is in the next four bytes.
+        mut frame: Array<u8> = [0x28, 0xB5, 0x2F, 0xFD, 0xA0];
+        PackageArchive::little_endian(&frame, contents.length(), 4);
+        mut at: i64 = 0;
+        while (at < contents.length()) {
+            const rest: i64 = contents.length() - at;
+            const size: i64 = if (rest > PackageArchive::BLOCK) { PackageArchive::BLOCK } else { rest };
+            const last: i64 = if (size == rest) { 1 } else { 0 };
+            PackageArchive::little_endian(&frame, size * 8 + last, 3);
+            frame.append(contents.as_slice().subslice(at, at + size));
+            at += size;
+        }
+        return frame;
+    }
+
+    /// Append `text` to `out`, then zero bytes up to `width`.
+    private static field(out: mut &Array<u8>, text: Str, width: i64) -> void {
+        out.append(text.as_bytes());
+        for (mut i: i64 = text.length(); i < width; i++) { out.push(0); }
+    }
+
+    /// Append `value` in `width` bytes, the lowest first.
+    private static little_endian(out: mut &Array<u8>, value: i64, width: i64) -> void {
+        mut rest: i64 = value;
+        for (mut i: i64 = 0; i < width; i++) {
+            out.push((rest % 256) as u8);
+            rest = rest / 256;
+        }
+    }
+}
