@@ -19,7 +19,7 @@ upward, and no two files of one layer import each other in a cycle.
 
 | layer | owns | may use |
 |---|---|---|
-| `core/` | child processes, the scheduler, the heavy-run lock, run logs, the command-line parser, host facts, git, WSL, directory listings, text helpers, the unit-suite judge | the stdlib |
+| `core/` | child processes, the scheduler, the heavy-run lock, run logs, the command-line parser, host facts, git, WSL, directory listings, text helpers, the unit-suite judge, what a project's build reported | the stdlib |
 | `corpus/` | the test corpus as read from disk and from a runner's output: the roster golden, `![target]` gates, discovery and merging (`roster`); a census run's reading and what the golden pins on this host (`census`) | core |
 | `baseline/` | verify's baseline: what git lists, a compiler's identity and the host's toolchain, each program's record key, the baseline compiler's key, the clone it is built in, the bounded cache of homes | core |
 | `verify/` | verify's decisions: the declaration files, object populations and owners, the runtime archives' members, a program's record and the sealed store both sides keep records in, the judges, the object comparison | core, corpus |
@@ -35,8 +35,9 @@ upward, and no two files of one layer import each other in a cycle.
 | `smith/run/` | the programs built and run under each configuration, as corpus-check and smith-diff both do it | core, smith's decisions |
 | `negative/` | the compile-fail suite's `//~` annotations: the diagnostics a run anchors in a file, the lines that pin them, and the two-way check | core |
 | `abi/` | the runtime's ABI: the lang-item registry's rows and what each configuration must define, the symbols an archive's members define, the `__cryo_` names the sources spell | core |
-| `lsp/` | the language server's checks: reading a message, the wire (framing, URIs, UTF-16 positions), a fixture's `checks.json` and markers, each kind of check's judgement of an answer, a server build's report | core |
+| `lsp/` | the language server's checks: reading a message, the wire (framing, URIs, UTF-16 positions), a fixture's `checks.json` and markers, each kind of check's judgement of an answer | core |
 | `lsp/run/` | the language server run itself: one running server, its streams read by two threads, and the protocol and fixture checks against it | core, the lsp decisions |
+| `tool/` | the `cryo` tool's checks: its recorded transcript read, made comparable and compared, the libraries it must not link | core |
 | `gates/` | one file per subcommand: its command line, the children it runs, the lines it prints, its exit code | every layer above; **never another gate** |
 | `main.cryo`, `selftest.cryo`, `probe.cryo`, `heavy.cryo` | the entry point and the subcommands that are not gates (`selftest`, its child `probe`, `heavy`) | everything |
 
@@ -49,7 +50,7 @@ compiler; `verify/run/` is where verify's children are started, so
 `gates/verify.cryo` stays the command line only.  `selfhost/` is ordered
 the same way: stages, trees, archives, digest, mirror, arms, judges, then
 its `run/` (arm, wsl); `incremental/` too: edits, snapshots, then its
-`run/` (matrix); `lsp/`: reading, wire, fixture, judges, build, then its
+`run/` (matrix); `lsp/`: reading, wire, fixture, judges, then its
 `run/` (server, smoke); and `smith/`: corpus, difference, pinned, known,
 reduction, selftest, crash, farm, coverage, then its `run/` (programs).
 

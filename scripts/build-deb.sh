@@ -8,7 +8,7 @@
 # The package installs the release tree as /usr/lib/cryo, its licenses moved
 # to /usr/share/doc/cryo where Debian keeps them (the copyright file names
 # Cryo's and the linked LLVM's), the manual pages scripts/packaging/*.1, with
-# /usr/bin/cryo and /usr/bin/cryolsp linking into it: the compiler finds its
+# /usr/bin/cryo, cryoc and cryolsp linking into it: the compiler finds its
 # stdlib and runtime beside the binary the link names, and the tree is
 # marked shipped, so a build only reads it and builds any archive it lacks
 # in the user's cache.  The C toolchain every link needs is a dependency, so
@@ -44,7 +44,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "${work}/tree"
 tar -xzf "$TARBALL" -C "${work}/tree" --strip-components=1
-for required in bin/cryo bin/cryolsp stdlib/.bin/shipped runtime/.bin/shipped VERSION LICENSE \
+for required in bin/cryo bin/cryoc bin/cryolsp stdlib/.bin/shipped runtime/.bin/shipped VERSION LICENSE \
                 THIRD_PARTY_LICENSES/LLVM-LICENSE.txt; do
     [ -e "${work}/tree/${required}" ] || { echo "error: the tarball holds no ${required}" >&2; exit 1; }
 done
@@ -56,7 +56,7 @@ VERSION="$(printf '%s' "$RELEASE" | sed 's/-/~/')-${REVISION}"
 # no release ships it.
 DEPENDS="gcc, libc6-dev"
 SUFFIX=""
-needed="$(readelf -d "${work}/tree/bin/cryo" | grep NEEDED || true)"
+needed="$(readelf -d "${work}/tree/bin/cryoc" | grep NEEDED || true)"
 case "$needed" in *libLLVM*) DEPENDS="${DEPENDS}, libllvm20"; SUFFIX="-dynamic" ;; esac
 case "$needed" in *libclang*) DEPENDS="${DEPENDS}, libclang1-20"; SUFFIX="-dynamic" ;; esac
 package="${work}/package"
@@ -66,8 +66,7 @@ mv "${work}/tree" "${package}/usr/lib/cryo"
 mv "${package}/usr/lib/cryo/LICENSE" "${work}/LICENSE"
 third_party="${work}/THIRD_PARTY_LICENSES"
 mv "${package}/usr/lib/cryo/THIRD_PARTY_LICENSES" "$third_party"
-ln -s ../lib/cryo/bin/cryo "${package}/usr/bin/cryo"
-ln -s ../lib/cryo/bin/cryolsp "${package}/usr/bin/cryolsp"
+for binary in cryo cryoc cryolsp; do ln -s "../lib/cryo/bin/${binary}" "${package}/usr/bin/${binary}"; done
 
 llvm_license="${third_party}/LLVM-LICENSE.txt"
 {
@@ -80,10 +79,10 @@ llvm_license="${third_party}/LLVM-LICENSE.txt"
     echo "Copyright: 2025-2026 Jacob LeQuire"
     echo "License: Apache-2.0"
     echo
-    echo "Files: usr/lib/cryo/bin/cryo usr/lib/cryo/bin/cryolsp"
+    echo "Files: usr/lib/cryo/bin/cryoc usr/lib/cryo/bin/cryolsp"
     echo "Copyright: 2003-2025 LLVM Project contributors"
     echo "License: Apache-2.0 with LLVM exception"
-    echo "Comment: cryo and cryolsp link LLVM and libclang.  The LLVM Project's"
+    echo "Comment: cryoc and cryolsp link LLVM and libclang.  The LLVM Project's"
     echo " whole license, with its legacy terms and the notices of the third-party"
     echo " code it holds, is /usr/share/doc/cryo/THIRD_PARTY_LICENSES/LLVM-LICENSE.txt."
     echo
@@ -103,7 +102,7 @@ llvm_license="${third_party}/LLVM-LICENSE.txt"
 } > "${package}/usr/share/doc/cryo/copyright"
 cp -r "$third_party" "${package}/usr/share/doc/cryo/THIRD_PARTY_LICENSES"
 mkdir -p "${package}/usr/share/man/man1"
-for page in cryo cryolsp; do
+for page in cryo cryoc cryolsp; do
     gzip -9n < "${ROOT}/scripts/packaging/${page}.1" > "${package}/usr/share/man/man1/${page}.1.gz"
 done
 # A release's binaries are linked statically on purpose, LLVM's zlib with
@@ -111,10 +110,13 @@ done
 if [ -z "$SUFFIX" ]; then
     mkdir -p "${package}/usr/share/lintian/overrides"
     {
-        echo "# cryo and cryolsp are self-contained by design: LLVM, libclang and"
-        echo "# the libraries they use (zlib among them) are linked in."
-        for binary in cryo cryolsp; do
+        echo "# The programs are self-contained by design: in cryoc and cryolsp,"
+        echo "# LLVM, libclang and the libraries they use (zlib among them) are"
+        echo "# linked in."
+        for binary in cryo cryoc cryolsp; do
             echo "cryo: statically-linked-binary [usr/lib/cryo/bin/${binary}]"
+        done
+        for binary in cryoc cryolsp; do
             echo "cryo: embedded-library zlib [usr/lib/cryo/bin/${binary}]"
         done
     } > "${package}/usr/share/lintian/overrides/cryo"
@@ -139,12 +141,12 @@ Section: devel
 Priority: optional
 Homepage: https://cryolang.org
 Description: compiler for the Cryo programming language
- The Cryo compiler, its standard library and runtime, and the cryolsp
- language server.  Programs are linked with the system's C compiler.
+ The cryo build tool, the cryoc compiler, its standard library and
+ runtime, and the cryolsp language server.  Programs are linked with the system's C compiler.
 EOF
 
 chmod -R u=rwX,go=rX "$package"
-chmod 0755 "${package}/usr/lib/cryo/bin/cryo" "${package}/usr/lib/cryo/bin/cryolsp" "${package}/usr/lib/cryo/install-dependencies.sh"
+chmod 0755 "${package}/usr/lib/cryo/bin/cryo" "${package}/usr/lib/cryo/bin/cryoc" "${package}/usr/lib/cryo/bin/cryolsp" "${package}/usr/lib/cryo/install-dependencies.sh"
 mkdir -p "$DIST"
 deb="${DIST}/cryo_${VERSION}_amd64${SUFFIX}.deb"
 dpkg-deb --root-owner-group -Zxz --build "$package" "$deb"

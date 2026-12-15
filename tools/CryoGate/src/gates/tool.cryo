@@ -1,0 +1,237 @@
+///! `cryogate tool --cryo <compiler> [--record] [--against <cryo>]
+///! [--min-commands N]`: build tools/CryoTool with the compiler under test,
+///! then hold the tool it linked to what the two programs promise together.
+///!
+///!   libraries   the tool's bytes name neither LLVM nor libclang
+///!               (`tool/libraries`)
+///!   transcript  with the compiler under test beside it, the tool answers
+///!               every command line of tests/fixtures/tool/transcript as it
+///!               is recorded there (`tool/transcript`): what it prints on
+///!               either stream, and its exit status
+///!
+///! The command lines run in order in a scratch copy of tests/fixtures/tool,
+///! with a scratch package cache.  The build starts cold, into `build/gate`
+///! below the project, and counts only when the compiler stated the
+///! population it built.
+///!
+///! `--record` writes each answer into the transcript instead of comparing
+///! it.  `--against` runs the transcript with the `cryo` at that path, from
+///! another release, and builds nothing.
+///!
+///! Exit: 0 when the tool built and every answer is the recorded one; 1
+///! otherwise; 2 on a usage error.
+
+namespace cryogate::gates::tool;
+
+import std::collections::array::{ Array };
+import std::core::pair::{ Pair };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::fmt;
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::fs::temporary::{ TemporaryDirectory };
+
+import cryogate::core::child::{ Completion, Job };
+import cryogate::core::host::{ Host };
+import cryogate::core::log::{ RunLogs };
+import cryogate::core::options::{ Options, Parsed };
+import cryogate::core::project_build::{ ProjectBuild };
+import cryogate::core::tree::{ Tree };
+import cryogate::tool::libraries::{ ToolLibraries };
+import cryogate::tool::transcript::{ Transcript, TranscriptStep };
+
+/// The `cryo` tool's gate.
+public type struct ToolGate {
+    repository: PathBuf;
+    /// The tool that answers.
+    tool: String;
+    /// The directory the transcript runs in, spelled with `/`.
+    work: String;
+
+    /// Run `cryogate tool` with `arguments` from index `first`.
+    public static run(repository: Path, logs: &RunLogs, arguments: &Array<String>, first: i64) -> i32 {
+        mut options: Options = Options::new(Str::new("cryogate tool --cryo <compiler> [--record] [--against <cryo>] [--min-commands N]"));
+        options.valued(Str::new("--cryo"));
+        options.valued(Str::new("--against"));
+        options.valued(Str::new("--min-commands"));
+        options.flag(Str::new("--record"));
+        const parsed: Parsed = match (options.parse(arguments, first)) {
+            Result::Ok(parsed)  => { parsed }
+            Result::Err(reason) => { fmt::eprintln(f"cryogate tool: {reason.as_str()}"); return 2; }
+        };
+        const given: Option<Str> = parsed.value(Str::new("--cryo"));
+        if (given.is_none() || !parsed.positionals().is_empty() || parsed.separated()) {
+            fmt::eprintln(f"cryogate tool: usage: {options.usage()}");
+            return 2;
+        }
+        const minimum: i64 = match (parsed.value(Str::new("--min-commands"))) {
+            Option::Some(text) => {
+                match (i64::try_from(text)) {
+                    Result::Ok(count) => { count }
+                    Result::Err(_)    => { fmt::eprintln(f"cryogate tool: --min-commands takes a count, not {text}"); return 2; }
+                }
+            }
+            Option::None => { ToolGate::MINIMUM_COMMANDS }
+        };
+        const compiler: String = Host::absolute(given.unwrap());
+        const answered: Result<String, String> = ToolGate::judged(repository, logs, compiler.as_str(), parsed.value(Str::new("--against")),
+                                                                  parsed.has(Str::new("--record")), minimum);
+        return match (answered) {
+            Result::Ok(summary) => { fmt::println(f"tool-check: OK -- {summary.as_str()}"); 0 }
+            Result::Err(reason) => { fmt::println(f"tool-check: FAIL -- {reason.as_str()}"); 1 }
+        };
+    }
+
+    /// Build or take the tool, run the transcript with it, and compare or
+    /// record the answers.
+    private static judged(repository: Path, logs: &RunLogs, compiler: Str, against: Option<Str>, record: boolean, minimum: i64) -> Result<String, String> {
+        const fixture: PathBuf = repository.join(Str::new("tests/fixtures/tool"));
+        const recorded: PathBuf = fixture.join(Str::new("transcript"));
+        const text: String = match (File::read_text(recorded.as_path())) {
+            Result::Ok(text)   => { text }
+            Result::Err(error) => { return Result::Err(f"cannot read {recorded.as_path().as_str()}: {error.describe()}"); }
+        };
+        const expected: Transcript = Transcript::read(text.as_str())?;
+        if (expected.commands() < minimum) {
+            return Result::Err(f"the transcript holds {expected.commands()} command line(s), expected at least {minimum}");
+        }
+        const scratch: TemporaryDirectory = match (TemporaryDirectory::create()) {
+            Result::Ok(directory) => { directory }
+            Result::Err(error)    => { return Result::Err(f"cannot create a scratch directory: {error.describe()}"); }
+        };
+        mut built: String = String::new();
+        const tool: String = match (against) {
+            Option::Some(path) => { Host::absolute(path) }
+            Option::None => {
+                const place: Pair<String, String> = ToolGate::build(repository, logs, compiler, scratch.path())?;
+                built = place.second.clone();
+                place.first.clone()
+            }
+        };
+        if (!Path::from(tool.as_str()).is_file()) { return Result::Err(f"no tool at {tool.as_str()}"); }
+        const work: PathBuf = scratch.path().join(Str::new("work"));
+        Tree::copy(fixture.as_path(), work.as_path(), &Array::<String>::new())?;
+        const gate: ToolGate = ToolGate {
+            repository: PathBuf::from(repository.as_str()),
+            tool:       tool,
+            work:       Host::absolute(work.as_path().as_str()).as_str().replace("\\", "/"),
+        };
+        const answers: Transcript = gate.answers(logs, &expected)?;
+        if (record) {
+            return match (File::write_text(recorded.as_path(), answers.render().as_str())) {
+                Result::Ok(_)      => { Result::Ok(f"{answers.commands()} command line(s) of {gate.tool.as_str()} recorded in {recorded.as_path().as_str()}") }
+                Result::Err(error) => { Result::Err(f"cannot write {recorded.as_path().as_str()}: {error.describe()}") }
+            };
+        }
+        mut differing: i64 = 0;
+        for (mut index: i64 = 0; index < expected.steps.length(); index++) {
+            const step: &TranscriptStep = expected.steps.get_reference(index).unwrap();
+            match (step.difference(answers.steps.get_reference(index).unwrap())) {
+                Option::Some(difference) => { differing++; fmt::println(f"tool-check: `{step.command.as_str()}`: {difference.as_str()}"); }
+                Option::None             => { }
+            }
+        }
+        if (differing != 0) { return Result::Err(f"{differing} of {expected.commands()} command line(s) are not answered as recorded"); }
+        return Result::Ok(f"{built.as_str()}{expected.commands()} command line(s) answered as recorded");
+    }
+
+    /// The tool built cold by `compiler` and put in `scratch`'s `bin` with
+    /// the compiler beside it, and what the build and the library check say
+    /// of it.
+    private static build(repository: Path, logs: &RunLogs, compiler: Str, scratch: Path) -> Result<Pair<String, String>, String> {
+        if (!Path::from(compiler).is_file()) { return Result::Err(f"compiler binary not found: {compiler} (run `make cryo` first)"); }
+        const project: PathBuf = repository.join(Str::new("tools/CryoTool"));
+        const output: PathBuf = project.join(Str::new("build/gate"));
+        if (output.as_path().exists() && Directory::remove_all(output.as_path()).is_err()) {
+            return Result::Err(f"could not clear {output.as_path().as_str()}; a warm build compiles nothing and reports success");
+        }
+        mut job: Job = Job::new(compiler);
+        job.argument(Str::new("build"));
+        job.argument(Str::new("--build-dir=build/gate"));
+        job.directory(project.as_path().as_str());
+        job.set_variable(Str::new("CRYO_STDLIB"), Host::stdlib_directory(repository).as_str());
+        job.default_c_compiler();
+        job.log_to(logs.file(Str::new("tool-build")).as_str());
+        const done: Completion = job.run();
+        const build: ProjectBuild = ProjectBuild::read(done.output().as_str());
+        if (!done.outcome.succeeded()) {
+            for (mut index: i64 = 0; index < build.errors.length() && index < 40; index++) { fmt::println(f"        | {build.errors.get_reference(index).unwrap().as_str()}"); }
+            return Result::Err(f"the tool does not build with the compiler under test ({done.outcome.describe().as_str()}); see {done.log.as_str()}");
+        }
+        if (!build.counted) { return Result::Err(f"the build stated no population; see {done.log.as_str()}"); }
+        const linked: PathBuf = output.join(Host::executable_name(Str::new("cryo")).as_str());
+        const bytes: Array<u8> = match (File::read_bytes(linked.as_path())) {
+            Result::Ok(bytes)  => { bytes }
+            Result::Err(error) => { return Result::Err(f"cannot read the tool at {linked.as_path().as_str()}: {error.describe()}"); }
+        };
+        match (ToolLibraries::linked(&bytes)) {
+            Option::Some(name) => { return Result::Err(f"the tool holds `{name}`: it links the compiler's code generator or C importer, which only `cryoc` may"); }
+            Option::None       => { }
+        }
+        const beside: PathBuf = scratch.join(Str::new("bin"));
+        if (Directory::create_all(beside.as_path()).is_err()) { return Result::Err(f"cannot create {beside.as_path().as_str()}"); }
+        const tool: PathBuf = beside.join(Host::executable_name(Str::new("cryo")).as_str());
+        const placed: PathBuf = beside.join(Host::executable_name(Str::new("cryoc")).as_str());
+        if (File::copy(linked.as_path(), tool.as_path()).is_err() || File::copy(Path::from(compiler), placed.as_path()).is_err()) {
+            return Result::Err(f"cannot copy the tool and the compiler into {beside.as_path().as_str()}");
+        }
+        return Result::Ok(Pair::new(String::from_str(tool.as_path().as_str()), f"{build.described().as_str()}, no LLVM in it; "));
+    }
+
+    /// What the tool answers to each command line of `expected`, in order.
+    private answers(&this, logs: &RunLogs, expected: &Transcript) -> Result<Transcript, String> {
+        const places: Array<Pair<String, String>> = this.places();
+        mut directory: String = this.work.clone();
+        mut steps: Array<TranscriptStep> = Array::<TranscriptStep>::new();
+        mut number: i64 = 0;
+        for (step in expected.steps.iterate_references()) {
+            number++;
+            mut answer: TranscriptStep = TranscriptStep {
+                preamble: step.preamble.clone(), command: step.command.clone(), output: Array::<String>::new(), exit: 0,
+            };
+            match (step.directory()) {
+                Option::Some(name) => {
+                    directory = if (name == Str::new(".")) { this.work.clone() } else { f"{this.work.as_str()}/{name}" };
+                    steps.push(answer);
+                    continue;
+                }
+                Option::None => { }
+            }
+            mut job: Job = Job::new(this.tool.as_str());
+            for (argument in step.arguments().iterate_references()) { job.argument(argument.as_str()); }
+            job.directory(directory.as_str());
+            job.set_variable(Str::new("CRYO_HOME"), f"{this.work.as_str()}/home".as_str());
+            job.set_variable(Str::new("CRYO_STDLIB"), Host::stdlib_directory(this.repository.as_path()).as_str());
+            job.set_variable(Str::new("CRYO_RUNTIME"), this.repository.join(Str::new("runtime")).as_path().as_str());
+            // A compiler loads the libraries beside the pins.
+            job.default_c_compiler();
+            job.load_libraries_beside(this.repository.join(Str::new("bin/cryo")).as_path().as_str());
+            job.log_to(logs.file(f"tool-{number}".as_str()).as_str());
+            const done: Completion = job.run();
+            match (done.outcome.exit_code()) {
+                Option::Some(code) => { answer.exit = code; }
+                Option::None       => { return Result::Err(f"`{step.command.as_str()}` {done.outcome.describe().as_str()}; see {done.log.as_str()}"); }
+            }
+            answer.output = Transcript::comparable(done.output().as_str(), &places);
+            steps.push(answer);
+        }
+        return Result::Ok(Transcript { steps: steps });
+    }
+
+    /// The directories an answer may name, and what each is written as.
+    private places(&this) -> Array<Pair<String, String>> {
+        mut places: Array<Pair<String, String>> = Array::<Pair<String, String>>::new();
+        places.push(Pair::new(this.work.clone(), String::from_str(Str::new("<work>"))));
+        const stdlib: String = Host::stdlib_directory(this.repository.as_path());
+        places.push(Pair::new(stdlib.as_str().replace("\\", "/"), String::from_str(Str::new("<stdlib>"))));
+        return places;
+    }
+
+    /// The command lines the transcript holds at least, so a file cut short
+    /// does not pass.
+    const MINIMUM_COMMANDS: i64 = 40;
+}

@@ -194,6 +194,10 @@ To learn the language, take the tour at [cryolang.org/learn](https://cryolang.or
 
 `cryo help` lists every command, and `cryo help <command>` shows its flags.
 
+`cryo` runs the compiler, `cryoc`, which is installed beside it. `cryoc` takes
+the same commands except `init`, `fetch` and `update`, and never uses the
+network.
+
 ---
 
 ## Project configuration
@@ -277,15 +281,15 @@ compiler. See [its README](./tools/CryoAnalyzer/README.md).
 ```bash
 git clone --filter=blob:none https://github.com/jakelequire/CryoLang.git
 cd CryoLang
-make cryo              # build the compiler from compiler/src with the pinned bin/cryo
+make cryo              # build the compiler and the cryo tool with the pinned bin/cryo
 make test-census       # run the test suites and check their counts
 make selfhost-check    # the compiler rebuilds itself to identical bytes, Linux and Windows
 make lsp               # build the language server into bin/
 make help              # every target, and everything each one changes
 ```
 
-`make install` (`./install.sh --dev`) links the repository's compiler and
-standard library into your `PATH` instead of downloading a release.
+`make install` builds both programs and links them and the standard library
+into your `PATH` (`./install.sh --dev`) instead of downloading a release.
 
 The pinned compiler, `bin/cryo`, is a Linux binary linked dynamically
 against LLVM 20 (`libLLVM.so.20.1`, `libclang-20.so.20`) and glibc 2.38 or
@@ -318,6 +322,7 @@ CryoLang/
 +-- stdlib/         the standard library
 +-- runtime/        the runtime library every program links: entry, panics, checks
 +-- tools/
+|   +-- CryoTool/         the `cryo` tool, which runs the compiler
 |   +-- CryoLSP/          the language server
 |   +-- CryoAnalyzer/     the VS Code extension
 |   +-- CryoGate/         the repository's test and release gates

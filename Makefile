@@ -14,10 +14,13 @@ ROOT       := $(CURDIR)
 MAKEFLAGS  += --no-builtin-rules --no-builtin-variables
 .SUFFIXES:
 PIN        := $(ROOT)/bin/cryo
-STAGE2     := $(ROOT)/compiler/build/cryo
+# The compiler under test, and the `cryo` tool beside it: the tool runs the
+# compiler in its own directory, so the two are placed together.
+STAGE2     := $(ROOT)/compiler/build/cryoc
+TOOL       := $(ROOT)/compiler/build/cryo
 
 # Every .cryo the self-hosted compiler is built from.  The stage-2 file rules
-# below depend on these so an existing `compiler/build/cryo[.exe]` is treated
+# below depend on these so an existing `compiler/build/cryoc[.exe]` is treated
 # as stale once any source changes: without prerequisites Make considers the
 # binary up to date merely because it exists, and `make test` then gates a
 # stale compiler while reporting green.  Pure-Make recursion (no `$(shell)`)
@@ -64,7 +67,7 @@ else
 endif
 
 # ---- Windows cross-build/pin ------------------------------------------
-# cryo.exe is cross-built with the mingw-w64 toolchain and linked against
+# cryoc.exe is cross-built with the mingw-w64 toolchain and linked against
 # the windows libLLVM-C import lib fetched into .toolchains/llvm-win by
 # scripts/fetch-windows-llvm.sh.  The link is dynamic (LLVM-C.dll), mirroring
 # how bin/cryo expects a system libLLVM-20.so.
@@ -77,7 +80,8 @@ OTHER_OS_TRIPLE := x86_64-pc-linux-gnu
 else
 OTHER_OS_TRIPLE := x86_64-pc-windows-gnu
 endif
-STAGE2_EXE   := $(ROOT)/compiler/build/cryo.exe
+STAGE2_EXE   := $(ROOT)/compiler/build/cryoc.exe
+TOOL_EXE     := $(ROOT)/compiler/build/cryo.exe
 PIN_EXE      := $(ROOT)/bin/cryo.exe
 
 # The triple a NATIVE build resolves to, asked of the pinned compiler.
@@ -116,7 +120,7 @@ endif
 endif
 MINGW_GCC    := x86_64-w64-mingw32-gcc
 MINGW_STRIP  := x86_64-w64-mingw32-strip
-# The link driver for the cross build of cryo.exe: clang driving lld over the
+# The link driver for the cross build of both programs: clang driving lld over the
 # same mingw-w64 sysroot, not mingw gcc's GNU ld.  The GNU ld that Ubuntu's
 # binutils-mingw-w64 ships (2.41.90) emits a 32-bit base relocation over every
 # thread-local's section-relative offset, so the loader adds the ASLR delta to
@@ -126,7 +130,7 @@ WIN_LINK_CC  := clang-20 --target=x86_64-w64-mingw32 -fuse-ld=lld
 WIN_LLVM_LIB := $(ROOT)/.toolchains/llvm-win/lib/libLLVM-C.dll.a
 WIN_LLVM_DLL := $(ROOT)/.toolchains/llvm-win/bin/LLVM-C.dll
 # libclang import lib + DLL: the C-import engine (Compiler::Bindgen) links
-# libclang, so a cryo.exe cross-build needs both alongside LLVM-C.
+# libclang, so a cryoc.exe cross-build needs both alongside LLVM-C.
 WIN_CLANG_LIB := $(ROOT)/.toolchains/llvm-win/lib/libclang.dll.a
 WIN_CLANG_DLL := $(ROOT)/.toolchains/llvm-win/bin/libclang.dll
 
@@ -201,7 +205,7 @@ EXT_ID        := cryolang.cryo-analyzer
 EXT_VSIX      := $(EXT_DIR)/cryo-analyzer.vsix
 
 .DEFAULT_GOAL := help
-.PHONY: help cryo cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check check-fast lsp-check cross-check vendor-check deps-flow api-index api-index-check doc-coverage-check doc-coverage-update doc-snippets-check examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
+.PHONY: help cryo cryoc cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check check-fast lsp-check tool-check cross-check vendor-check deps-flow api-index api-index-check doc-coverage-check doc-coverage-update doc-snippets-check examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
         pin-impl pin-linux-impl pin-windows-impl _pin-windows-do verify-pin verify-pin-clean incremental-check \
         install uninstall clean lsp install-lsp cryogate cryosmith cryosmith-selftest smith-corpus-pin smith-coverage release release-linux release-windows release-extension install-check
 
@@ -212,12 +216,16 @@ define HELP_TEXT
 Cryo build targets.  ARGS="..." passes arguments through where noted.
 
 Build
-  make cryo              Stage-2 compiler from the pin, then stamped with the
-                         commit it was built from (`cryo stamp`, which is what
-                         `cryo version` reports; the stamp rewrites a region
-                         of the binary, so no object changes).
-  make cryo-exe          Cross-build compiler/build/cryo.exe from Linux, and
-                         stamp it.
+  make cryo              Both programs from the pin: the stage-2 compiler
+                         compiler/build/cryoc, and the `cryo` tool
+                         (tools/CryoTool) placed beside it, then each stamped
+                         with the commit it was built from (`cryo stamp`,
+                         which is what `cryo version` reports; the stamp
+                         rewrites a region of the binary, so no object
+                         changes).
+  make cryoc             The compiler alone.
+  make cryo-exe          Cross-build compiler/build/cryoc.exe and cryo.exe
+                         from Linux, and stamp them.
   make lsp               Build tools/CryoLSP from the current tree with the pin
                          and install it as bin/cryolsp.
   make install-lsp       lsp, the server's behavioural checks on the installed
@@ -243,7 +251,8 @@ Tests and gates
                          collect project must have run at least one test.
   make roster-check      The discovered roster against tests/test-roster.txt
                          (ARGS=--merge after adding, --update after removing).
-  make verify            Build once; census, examples, lsp-check, cross-check,
+  make verify            Build once; census, examples, lsp-check, tool-check,
+                         cross-check,
                          incremental-instance-check, incremental-runtime-check,
                          runtime-abi-check, CryoSmith's pinned corpora
                          (tests/smith-corpus and tests/smith-corpus-swarm,
@@ -293,6 +302,10 @@ Tests and gates
                          (into its own directory; installs nothing), and
                          the binary passes its behavioural checks
                          (`cryogate lsp`).
+  make tool-check        tools/CryoTool builds with the compiler under test,
+                         links no LLVM, and answers every command line of
+                         its recorded transcript as recorded (`cryogate
+                         tool`; ARGS=--record writes the transcript).
   make warnings-check    compiler/, the stdlib and the runtime build with
                          -Werror under the compiler under test, the stdlib
                          under both panic strategies and the runtime in each
@@ -301,7 +314,8 @@ Tests and gates
                          build-logs/); DELETES the host's prebuilt stdlib
                          archives first (into build-logs/).
   make cross-check       runtime (each configuration), stdlib, compiler,
-                         CryoLSP, CryoGate and CryoSmith for the other OS's triple,
+                         the tool, CryoLSP, CryoGate and CryoSmith for the
+                         other OS's triple,
                          objects only
                          (ARGS=--triple=...).
   make examples          Build every examples/ project.
@@ -347,7 +361,8 @@ Tests and gates
                          its text says (`cryogate doc-snippets`).
 
 Pins and release
-  make pin               Refresh bin/cryo and bin/cryo.exe and their sidecars
+  make pin               Refresh bin/cryo and bin/cryo.exe, each a copy of the
+                         compiler (compiler/build/cryoc), and their sidecars
                          (Windows host: through WSL).
   make verify-pin        Each pin matches its sidecar's sha256 and is stamped
                          with the commit the sidecar names, both name the
@@ -356,7 +371,8 @@ Pins and release
   make verify-pin-clean  The same, and the pins were built from a clean tree.
   make release           The host's release: release-linux, or on Windows
                          release-windows.
-  make release-linux     dist/ tarball with a static, stamped cryo (Linux host).
+  make release-linux     dist/ tarball with a static, stamped cryo and cryoc
+                         (Linux host).
   make release-windows   dist/ zip (cross-built on a POSIX host; Git Bash
                          builds it natively on Windows).
   make release-extension dist/ .vsix of tools/CryoAnalyzer at the release's
@@ -371,7 +387,8 @@ Pins and release
                          archives it does not ship) and after an upgrade, a
                          build with no C toolchain refused with E0705,
                          uninstall (`cryogate install-check`).
-  make install           Symlink bin/cryo and the stdlib into a prefix (POSIX);
+  make install           Symlink the built cryo and cryoc and the stdlib into a
+                         prefix (POSIX);
                          on Windows, install.ps1 installs ARCHIVE=<zip>.
   make uninstall         Remove those symlinks; on Windows, install.ps1
                          -Uninstall.
@@ -445,13 +462,13 @@ endif
 # runtime/.bin/<triple>/, the first time it needs each, so nothing here builds
 # either.
 #
-# The linked compiler is then stamped (`cryo stamp`) with the checkout it was
+# Each program is then stamped (`cryo stamp`) with the checkout it was
 # built from, which is what `cryo version` reports.  The stamp is a region of
 # the binary rewritten in place, so no object changes.  The pin outputs are
 # excluded from the dirty check, as `cryogate pin` excludes them from its own:
 # a pin refresh rewrites bin/ between stamping its two halves.
 #
-# `cryo` names the binary, and the binary's rule runs only when a prerequisite
+# `cryo` names the two binaries, and the compiler's rule runs only when a prerequisite
 # is newer than it - any .cryo under compiler/src or stdlib, the compiler's
 # cryoconfig and C headers, the runtime, the pin -
 # so a build with nothing changed launches no compiler.  `.git/index` is a
@@ -463,9 +480,11 @@ STAMP_EXCLUDE := bin/cryo,bin/cryo.pin.txt,bin/cryo.exe,bin/cryo.exe.pin.txt
 RUNTIME_SOURCES := $(call rwildcard,$(ROOT)/runtime,*.cryo) $(ROOT)/runtime/cryoconfig
 ifeq ($(HOST_OS),windows)
 STAGE2_FILE := $(STAGE2_EXE)
+TOOL_FILE   := $(TOOL_EXE)
 STAGE2_PIN  := $(PIN_EXE)
 else
 STAGE2_FILE := $(STAGE2)
+TOOL_FILE   := $(TOOL)
 STAGE2_PIN  := $(PIN)
 endif
 
@@ -502,24 +521,53 @@ endif
 STAGE2_INPUTS := $(CRYO_SOURCES) $(ROOT)/compiler/cryoconfig $(wildcard $(ROOT)/compiler/*.h) \
                  $(RUNTIME_SOURCES) $(STAGE2_PIN) $(wildcard $(ROOT)/.git/index)
 
-cryo: $(STAGE2_FILE)
+# The tool compiles the compiler's library with its own sources, so it is out
+# of date whenever the compiler is.
+TOOL_DIR      := $(ROOT)/tools/CryoTool
+TOOL_BUILT    := $(TOOL_DIR)/build/cryo
+TOOL_INPUTS   := $(STAGE2_INPUTS) $(call rwildcard,$(TOOL_DIR)/src,*.cryo) $(TOOL_DIR)/cryoconfig
+
+cryo: $(STAGE2_FILE) $(TOOL_FILE)
+
+cryoc: $(STAGE2_FILE)
+
+# The pin builds the tool, as it builds the compiler, and the tool is then
+# placed beside the compiler it runs.  The order-only prerequisite makes the
+# directory, and a tool there always has a compiler to run.
+ifeq ($(HOST_OS),windows)
+$(TOOL_EXE): $(TOOL_INPUTS) | $(STAGE2_EXE)
+	@echo "==> Building the cryo tool via bin/cryo.exe"
+	@cd tools/CryoTool && "$(subst /,\,$(PIN_EXE))" build --profile=$(CRYO_PROFILE)
+	@copy /y /b "$(subst /,\,$(TOOL_BUILT)).exe" "$(subst /,\,$(TOOL_EXE))" >NUL
+	@"$(subst /,\,$(PIN_EXE))" stamp "$(TOOL_EXE)" --profile=$(CRYO_PROFILE) --exclude=$(STAMP_EXCLUDE)
+	@copy /b "$(subst /,\,$(TOOL_EXE))" +,, "$(subst /,\,$(TOOL_EXE))" >NUL
+	@echo "==> cryo tool built: $(TOOL_EXE)"
+else
+$(TOOL): $(TOOL_INPUTS) | $(STAGE2)
+	@echo "==> Building the cryo tool via bin/cryo"
+	@cd tools/CryoTool && "$(PIN)" build --profile=$(CRYO_PROFILE)
+	@cp -f "$(TOOL_BUILT)" "$(TOOL)"
+	@"$(PIN)" stamp "$(TOOL)" --profile=$(CRYO_PROFILE) --exclude=$(STAMP_EXCLUDE)
+	@touch "$(TOOL)"
+	@echo "==> cryo tool built: $(TOOL)"
+endif
 
 ifeq ($(HOST_OS),windows)
 $(STAGE2_EXE): $(STAGE2_INPUTS)
-	@echo "==> Building self-hosted cryo via bin/cryo.exe"
+	@echo "==> Building self-hosted cryoc via bin/cryo.exe"
 	@cd compiler && "$(subst /,\,$(PIN_EXE))" build --profile=$(CRYO_PROFILE)
 	@"$(subst /,\,$(PIN_EXE))" stamp "$(STAGE2_EXE)" --profile=$(CRYO_PROFILE) --exclude=$(STAMP_EXCLUDE)
 	@copy /b "$(subst /,\,$(STAGE2_EXE))" +,, "$(subst /,\,$(STAGE2_EXE))" >NUL
-	@echo "==> Self-hosted cryo built: $(STAGE2_EXE)"
+	@echo "==> Self-hosted cryoc built: $(STAGE2_EXE)"
 else
 $(STAGE2): $(STAGE2_INPUTS)
-	@echo "==> Building self-hosted cryo via bin/cryo"
+	@echo "==> Building self-hosted cryoc via bin/cryo"
 	@cd compiler && "$(PIN)" build --profile=$(CRYO_PROFILE)
 	@"$(PIN)" stamp "$(STAGE2)" --profile=$(CRYO_PROFILE) --exclude=$(STAMP_EXCLUDE)
 	@touch "$(STAGE2)"
-	@echo "==> Self-hosted cryo built: $(STAGE2)"
+	@echo "==> Self-hosted cryoc built: $(STAGE2)"
 
-# On a POSIX host `cryo.exe` is the cross build `cryo-exe` makes; a target
+# On a POSIX host `cryoc.exe` is the cross build `cryo-exe` makes; a target
 # depending on it builds the native compiler first, as it always has.
 $(STAGE2_EXE): $(CRYO_SOURCES)
 	@$(MAKE) --no-print-directory cryo
@@ -527,7 +575,9 @@ endif
 
 # ---- unified pin refresh ----------------------------------------------
 # `make pin` is the single canonical entry point: it refreshes both
-# bin/cryo (Linux ELF) and bin/cryo.exe (Windows PE), routing through
+# bin/cryo (Linux ELF) and bin/cryo.exe (Windows PE) from the compiler
+# (compiler/build/cryoc; the tool is built from source with the pin and is
+# not pinned), routing through
 # the right toolchain for whichever host you're on.
 #
 #   Linux host:   builds native cryo, then cross-builds cryo.exe via the
@@ -543,10 +593,10 @@ endif
 #                 work cleanly inside WSL.  Fails loudly with an
 #                 install hint if WSL isn't present.
 #
-# `cryo-exe` (the cross-build of cryo.exe alone) remains available for
-# scripts that want just the Windows binary without touching bin/cryo.
+# `cryo-exe` (the cross-build of cryoc.exe and cryo.exe) remains available
+# for scripts that want just the Windows binaries without touching bin/cryo.
 
-# Cross-compile the self-hosted compiler to cryo.exe (mingw-w64 + the
+# Cross-compile both programs to cryoc.exe and cryo.exe (mingw-w64 + the
 # .toolchains/llvm-win import lib).  Requires the cross toolchain + the
 # fetched windows libLLVM-C; prints an actionable hint and fails if absent.
 # The self-hosted compiler builds the runtime for the windows triple itself,
@@ -556,10 +606,13 @@ cryo-exe: cryo
 	@command -v ld.lld-20 >/dev/null 2>&1 || { echo "ERROR: ld.lld-20 not found (install lld-20); WIN_LINK_CC links with it."; exit 1; }
 	@test -f "$(WIN_LLVM_LIB)" || { echo "ERROR: windows libLLVM-C import lib missing at"; echo "       $(WIN_LLVM_LIB)"; echo "       Run: scripts/fetch-windows-llvm.sh"; exit 1; }
 	@test -f "$(WIN_CLANG_LIB)" || { echo "ERROR: windows libclang import lib missing at"; echo "       $(WIN_CLANG_LIB)"; echo "       Run: scripts/fetch-windows-llvm.sh"; exit 1; }
-	@echo "==> Cross-building cryo.exe ($(WIN_TRIPLE)) via the self-hosted compiler"
+	@echo "==> Cross-building cryoc.exe and cryo.exe ($(WIN_TRIPLE)) via the self-hosted compiler"
 	@cd compiler && CRYO_CC="$(WIN_LINK_CC)" "$(STAGE2)" build --target=$(WIN_TRIPLE) --no-incremental --profile=$(CRYO_PROFILE)
 	@"$(PIN)" stamp "$(STAGE2_EXE)" --profile=$(CRYO_PROFILE) --exclude=$(STAMP_EXCLUDE)
-	@echo "==> cryo.exe: $(STAGE2_EXE)"
+	@cd tools/CryoTool && CRYO_CC="$(WIN_LINK_CC)" "$(STAGE2)" build --target=$(WIN_TRIPLE) --no-incremental --profile=$(CRYO_PROFILE)
+	@cp -f "$(TOOL_BUILT).exe" "$(TOOL_EXE)"
+	@"$(PIN)" stamp "$(TOOL_EXE)" --profile=$(CRYO_PROFILE) --exclude=$(STAMP_EXCLUDE)
+	@echo "==> cryoc.exe: $(STAGE2_EXE), cryo.exe: $(TOOL_EXE)"
 
 ifeq ($(HOST_OS),windows)
 # Windows host: refresh both pins by delegating to WSL.  The Linux
@@ -818,7 +871,8 @@ incremental-check: cryo $(CRYOGATE)
 # ---- test suite -------------------------------------------------------
 # Rebuilds the stage-2 compiler when it is missing or older than its sources
 # (the $(STAGE2) file rule), then drives `cryo test` against the tests/
-# project.  See tests/cryoconfig and docs/testing.md for the
+# project; the tool beside the compiler runs the projects' `fetch`, `update`
+# and `init` steps.  See tests/cryoconfig and docs/testing.md for the
 # project layout and the framework surface (`![test]`, `![ignore]`,
 # `![should_panic]`).  Pass arguments through with `make test ARGS=...`
 # (e.g. `make test ARGS="--ignored some_filter"`).
@@ -844,12 +898,12 @@ $(TEST_STARTUP_HELPERS_A): $(TEST_STARTUP_HELPERS_C)
 ifeq ($(HOST_OS),windows)
 # Native Windows host: recipes run under cmd, which can't execute a quoted
 # forward-slash path and needs the `.exe` the native build emits - so the
-# stage-2 compiler is `compiler\build\cryo.exe` (backslashes, suffix), built
+# stage-2 compiler is `compiler\build\cryoc.exe` (backslashes, suffix), built
 # through the host-branched `cryo` target above.  $(STAGE2_EXE) is a file
 # target, so the compiler is rebuilt only when an input is newer, matching the
 # Linux semantics.
 STAGE2_EXE_WIN := $(subst /,\,$(STAGE2_EXE))
-test: $(STAGE2_EXE) $(TEST_HELPERS_A)
+test: $(STAGE2_EXE) $(TOOL_EXE) $(TEST_HELPERS_A)
 	@cd tests && "$(STAGE2_EXE_WIN)" test $(ARGS)
 
 test-list: $(STAGE2_EXE) $(TEST_HELPERS_A)
@@ -858,10 +912,10 @@ test-list: $(STAGE2_EXE) $(TEST_HELPERS_A)
 roster-check: $(STAGE2_EXE) $(TEST_HELPERS_A) $(CRYOGATE)
 	@$(CRYOGATE_COMMAND) roster --cryo "$(STAGE2_FILE)" $(ARGS)
 
-test-census: $(STAGE2_EXE) $(TEST_HELPERS_A) $(CRYOGATE)
+test-census: $(STAGE2_EXE) $(TOOL_EXE) $(TEST_HELPERS_A) $(CRYOGATE)
 	@$(CRYOGATE_HEAVY) $(CRYOGATE_COMMAND) census --cryo "$(STAGE2_FILE)" -- $(ARGS)
 else
-test: $(STAGE2) $(TEST_HELPERS_A) $(TEST_CPP_HELPERS_A) $(TEST_STARTUP_HELPERS_A)
+test: $(STAGE2) $(TOOL) $(TEST_HELPERS_A) $(TEST_CPP_HELPERS_A) $(TEST_STARTUP_HELPERS_A)
 	@cd tests && "$(STAGE2)" test $(ARGS)
 
 test-list: $(STAGE2) $(TEST_HELPERS_A) $(TEST_CPP_HELPERS_A) $(TEST_STARTUP_HELPERS_A)
@@ -881,7 +935,7 @@ roster-check: $(STAGE2) $(TEST_HELPERS_A) $(TEST_CPP_HELPERS_A) $(TEST_STARTUP_H
 # ran against the roster golden.  Use it wherever the run is being taken as
 # evidence; `make test` stays for the working loop, where a pattern filter is
 # the point.  ARGS are passed to `cryo test`.  `cryogate census`.
-test-census: $(STAGE2) $(TEST_HELPERS_A) $(TEST_CPP_HELPERS_A) $(TEST_STARTUP_HELPERS_A) $(CRYOGATE)
+test-census: $(STAGE2) $(TOOL) $(TEST_HELPERS_A) $(TEST_CPP_HELPERS_A) $(TEST_STARTUP_HELPERS_A) $(CRYOGATE)
 	@$(CRYOGATE_HEAVY) $(CRYOGATE_COMMAND) census --cryo "$(STAGE2_FILE)" -- $(ARGS)
 endif
 
@@ -902,11 +956,11 @@ vendor-check: $(STAGE2_FILE) $(CRYOGATE)
 # The dependency flow from `cryo init` to an offline build, against a git
 # repository on this machine and a scratch package cache (`cryogate
 # deps-flow`).  Needs `git` on PATH.
-deps-flow: $(STAGE2_FILE) $(CRYOGATE)
+deps-flow: $(STAGE2_FILE) $(TOOL_FILE) $(CRYOGATE)
 	@$(CRYOGATE_COMMAND) deps-flow --cryo "$(STAGE2_FILE)" --stdlib "$(ROOT)/stdlib"
 
 # ---- one verification run ----------------------------------------------
-# Build once, then run census, examples, lsp-check, cross-check,
+# Build once, then run census, examples, lsp-check, tool-check, cross-check,
 # incremental-instance-check, incremental-runtime-check, runtime-abi-check,
 # CryoSmith's pinned corpus (tests/smith-corpus), deps-flow and check-fast at the same
 # time, and hash the objects the census and examples compiled.
@@ -980,6 +1034,15 @@ check-fast: verify-selftest verify-pin cryosmith-selftest
 # price of the coverage, and CI pays nothing extra: `make cryo` runs first.
 lsp-check: $(STAGE2_FILE) $(CRYOGATE)
 	@$(CRYOGATE_COMMAND) lsp --cryo "$(STAGE2_FILE)" $(ARGS)
+
+# The `cryo` tool is the other program built on the compiler's library, so
+# it too is built by the compiler under test and not only by the pin.  The
+# gate also holds what the split promises: the tool links no LLVM, and it
+# answers the command lines recorded in tools/CryoTool/transcript as they
+# were recorded (`cryogate tool`; ARGS=--record rewrites the transcript from
+# the program given by --against).
+tool-check: $(STAGE2_FILE) $(CRYOGATE)
+	@$(CRYOGATE_COMMAND) tool --cryo "$(STAGE2_FILE)" $(ARGS)
 
 # The compiler's own source and the whole stdlib build with no warning.  A
 # stdlib warning is reported only by the build that MAKES the archive, so the
@@ -1167,7 +1230,7 @@ endif
 # ---- release packaging -------------------------------------------------
 # Build distributable archives under dist/.  `release` does the host
 # platform; on Linux `release-windows` cross-builds the windows zip.
-# Linux ships a static `cryo` (--release-static); see scripts/build-release.sh
+# Linux ships a static `cryoc` (--release-static) and `cryo`; see scripts/build-release.sh
 # for the static-link env knobs (musl under Alpine).  The recipe shell on
 # Windows is cmd, so the script is handed to Git's `sh`; the Linux release
 # is built on a Linux host.
@@ -1211,7 +1274,7 @@ else
 endif
 
 # ---- dev install via symlink (the repo-local toolchain) ----------------
-# `make install` is the DEV install: symlink the committed bin/cryo +
+# `make install` is the DEV install: symlink the built cryo, cryoc and
 # stdlib into a prefix.  End users instead run the production downloader:
 #   curl -fsSL https://cryolang.org/install.sh | bash
 # Windows has no symlinked dev install: install.ps1 puts a release zip in
@@ -1229,7 +1292,7 @@ endif
 uninstall:
 	@powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Uninstall $(ARGS)
 else
-install:
+install: cryo
 	@./install.sh --dev
 
 uninstall:
@@ -1238,7 +1301,7 @@ endif
 
 # ---- clean ------------------------------------------------------------
 # Every output the targets above write inside the tree, for every triple:
-# the compiler, the stdlib and runtime archives, the LSP build and its
+# the compiler, the tool, the stdlib and runtime archives, the LSP build and its
 # installed copy, the test helper archives, the test suite's and the
 # examples' build directories, the namespace-index caches the compile-fail
 # suite's single-file checks keep in tests/tests/negative/.bin, the gates' state (.verify/ with its cached
@@ -1255,6 +1318,7 @@ clean:
 	@if exist stdlib\.bin rmdir /s /q stdlib\.bin
 	@if exist runtime\.bin rmdir /s /q runtime\.bin
 	@if exist tools\CryoLSP\build rmdir /s /q tools\CryoLSP\build
+	@if exist tools\CryoTool\build rmdir /s /q tools\CryoTool\build
 	@if exist tools\CryoGate\build rmdir /s /q tools\CryoGate\build
 	@if exist tools\CryoSmith\build rmdir /s /q tools\CryoSmith\build
 	@if exist bin\cryolsp.exe del /q bin\cryolsp.exe
@@ -1262,12 +1326,12 @@ clean:
 	@del /q tests\helpers\*.o tests\helpers\*.a 2>NUL || rem
 	@for %%d in (tests\build tests\tests\negative\.bin .verify .cross-check build-logs dist) do @if exist %%d rmdir /s /q %%d
 	@for /d %%p in (examples\* tests\tests\projects\*) do @if exist %%p\build rmdir /s /q %%p\build
-	@for %%d in (compiler\build stdlib\.bin runtime\.bin tools\CryoLSP\build tools\CryoGate\build tools\CryoSmith\build bin\cryolsp.exe) do @if exist %%d (echo clean: %%d is still there; a running process holds a file in it & exit /b 1)
+	@for %%d in (compiler\build stdlib\.bin runtime\.bin tools\CryoLSP\build tools\CryoTool\build tools\CryoGate\build tools\CryoSmith\build bin\cryolsp.exe) do @if exist %%d (echo clean: %%d is still there; a running process holds a file in it & exit /b 1)
 else
 clean:
 	@echo "==> Cleaning build outputs, test and example builds, and gate state"
 	@rm -rf compiler/build stdlib/.bin runtime/.bin
-	@rm -rf tools/CryoLSP/build tools/CryoGate/build tools/CryoSmith/build
+	@rm -rf tools/CryoLSP/build tools/CryoTool/build tools/CryoGate/build tools/CryoSmith/build
 	@rm -f bin/cryolsp bin/cryolsp.exe
 	@rm -f $(TEST_HELPERS_DIR)/*.o $(TEST_HELPERS_DIR)/*.a
 	@rm -rf tests/build tests/tests/negative/.bin .verify .cross-check build-logs dist

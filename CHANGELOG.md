@@ -16,6 +16,11 @@ The section of a version is the body of its GitHub release.
 
 ### Changed
 
+- The compiler is a program of its own, `cryoc`, installed beside `cryo`.
+  `cryo` answers `init`, `fetch`, `update`, `version` and `help`, and runs
+  `cryoc` for everything else, so every command works as it did. A script
+  that copies `cryo` alone out of an install must copy `cryoc` with it.
+  `cryo version --verbose` reports both programs.
 - A constant bound from a C header, by `extern module` or `cryo vendor`,
   has the type C gives it. Integer arithmetic in a macro takes its C type:
   `#define SIZE_UNKNOWN (0ULL - 1)` is now a `u64` holding 2^64 - 1, where

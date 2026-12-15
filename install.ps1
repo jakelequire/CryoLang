@@ -17,10 +17,10 @@
     An existing install is replaced whole: the new tree is put in place
     before the old one is removed.
 
-    The install holds cryo.exe, the cryolsp.exe language server, the LLVM
-    DLLs they load, the standard library and the runtime.  The compiler
-    finds its standard library and runtime beside itself; no environment
-    variable is set.
+    The install holds cryo.exe, the cryoc.exe compiler it runs, the
+    cryolsp.exe language server, the LLVM DLLs they load, the standard
+    library and the runtime.  The compiler finds its standard library and
+    runtime beside itself; no environment variable is set.
 
     Compiling a program links it with a C toolchain.  After installing, the
     installer builds a hello-world with the installed compiler; when that
@@ -198,7 +198,7 @@ try {
         Die "unexpected archive layout (expected exactly one top-level directory, found $($top.Count))."
     }
     $top = $top[0]
-    foreach ($required in @("bin\cryo.exe", "bin\cryolsp.exe", "bin\LLVM-C.dll", "bin\libclang.dll",
+    foreach ($required in @("bin\cryo.exe", "bin\cryoc.exe", "bin\cryolsp.exe", "bin\LLVM-C.dll", "bin\libclang.dll",
                             "stdlib\lib.cryo", "stdlib\.bin\shipped", "runtime\lib.cryo",
                             "runtime\.bin\shipped", "install-dependencies.ps1", "user-setup.ps1", "VERSION")) {
         if (-not (Test-Path (Join-Path $top.FullName $required))) {

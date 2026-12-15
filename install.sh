@@ -9,8 +9,8 @@
 #     Downloads the Linux x86_64 release tarball from GitHub Releases (or
 #     takes a local one with --archive), verifies its sha256, installs it
 #     into ~/.cryo, and adds ~/.cryo/bin to PATH via your shell rc.  An
-#     existing install is replaced whole.  The shipped `cryo` and `cryolsp`
-#     are static binaries.  No repo checkout required.
+#     existing install is replaced whole.  The shipped `cryo`, `cryoc`
+#     and `cryolsp` are static binaries.  No repo checkout required.
 #
 #     Compiling a program links it with a C compiler.  After installing, the
 #     installer builds a hello-world with the installed compiler; when that
@@ -19,10 +19,9 @@
 #
 #   DEV (--dev) - for working in a cloned repo:
 #       ./install.sh --dev
-#     Symlinks the pinned <repo>/bin/cryo + <repo>/stdlib into a prefix
-#     (default /usr/local).  This is what `make install` runs.  The pin is
-#     put in place first by scripts/fetch-pin.sh: from the cache, or
-#     downloaded from the repository's `pins` release.
+#     Symlinks the `cryo` and `cryoc` that `make cryo` built in
+#     <repo>/compiler/build, and <repo>/stdlib, into a prefix (default
+#     /usr/local).  `make install` builds them and runs this.
 #
 # The compiler finds its stdlib and runtime beside itself
 # (<bindir>/../stdlib, <bindir>/../runtime); no environment variable is set.
@@ -272,7 +271,7 @@ prod_install() {
 
     # Refuse to install a tarball that doesn't contain what we expect.
     local required
-    for required in bin/cryo bin/cryolsp stdlib/lib.cryo stdlib/.bin/shipped runtime/lib.cryo \
+    for required in bin/cryo bin/cryoc bin/cryolsp stdlib/lib.cryo stdlib/.bin/shipped runtime/lib.cryo \
                     runtime/.bin/shipped install-dependencies.sh VERSION; do
         [ -e "${tmp}/stage/${required}" ] \
             || die "archive is missing ${required} - corrupted or unexpected layout, refusing to install."
@@ -284,7 +283,7 @@ prod_install() {
     [ -e "$INSTALL_ROOT" ] && mv "$INSTALL_ROOT" "${INSTALL_ROOT}.old"
     mv "${tmp}/stage" "$INSTALL_ROOT"
     rm -rf "${INSTALL_ROOT}.old"
-    chmod +x "${INSTALL_ROOT}/bin/cryo" 2>/dev/null || true
+    chmod +x "${INSTALL_ROOT}/bin/cryo" "${INSTALL_ROOT}/bin/cryoc" 2>/dev/null || true
     log_ok "installed to ${INSTALL_ROOT}"
 
     # Post-install verification: the installed binary must actually run.
@@ -365,15 +364,16 @@ prod_uninstall() {
 }
 
 # ============================================================================
-# DEV MODE - symlink the repo's pinned binary + stdlib (the old behavior)
+# DEV MODE - symlink the programs this checkout built, and its stdlib
 # ============================================================================
 dev_run() {
     [ -z "$PREFIX" ] && PREFIX="/usr/local"
 
-    local SCRIPT_PATH REPO_ROOT SRC_BIN SRC_STDLIB SRC_LSP
+    local SCRIPT_PATH REPO_ROOT SRC_BIN SRC_COMPILER SRC_STDLIB SRC_LSP
     SCRIPT_PATH="$(readlink -f "$0")"
     REPO_ROOT="$(dirname "$SCRIPT_PATH")"
-    SRC_BIN="${REPO_ROOT}/bin/cryo"
+    SRC_BIN="${REPO_ROOT}/compiler/build/cryo"
+    SRC_COMPILER="${REPO_ROOT}/compiler/build/cryoc"
     SRC_STDLIB="${REPO_ROOT}/stdlib"
     SRC_LSP=""
     if [ -x "${REPO_ROOT}/bin/cryolsp" ]; then
@@ -383,8 +383,9 @@ dev_run() {
     fi
     [ -f "${REPO_ROOT}/Makefile" ] || die "could not find Makefile at ${REPO_ROOT} - run --dev from a cloned repo (install.sh next to the Makefile)."
 
-    local DEST_BIN DEST_LSP DEST_SHARE DEST_STDLIB
+    local DEST_BIN DEST_COMPILER DEST_LSP DEST_SHARE DEST_STDLIB
     DEST_BIN="${PREFIX}/bin/cryo"
+    DEST_COMPILER="${PREFIX}/bin/cryoc"
     DEST_LSP="${PREFIX}/bin/cryolsp"
     DEST_SHARE="${PREFIX}/share/cryo"
     DEST_STDLIB="${DEST_SHARE}/stdlib"
@@ -402,10 +403,11 @@ dev_run() {
     run() { if [ $USE_SUDO -eq 1 ]; then sudo "$@"; else "$@"; fi; }
 
     if [ "$ACTION" = "install" ]; then
-        sh "${REPO_ROOT}/scripts/fetch-pin.sh" "$SRC_BIN" || die "could not put the pinned compiler in place at $SRC_BIN (see above)."
+        [ -x "$SRC_BIN" ] && [ -x "$SRC_COMPILER" ] || die "$SRC_BIN and $SRC_COMPILER are not built - run \`make cryo\` first."
         [ -f "$SRC_STDLIB/lib.cryo" ] || die "$SRC_STDLIB/lib.cryo not found - is the stdlib in place?"
         echo "Dev install (symlinks):"
         echo "  ${DEST_BIN} → ${SRC_BIN}"
+        echo "  ${DEST_COMPILER} → ${SRC_COMPILER}"
         [ $INSTALL_LSP -eq 1 ] && [ -n "$SRC_LSP" ] && echo "  ${DEST_LSP} → ${SRC_LSP}"
         echo "  ${DEST_STDLIB} → ${SRC_STDLIB}"
         echo "  Prefix: ${PREFIX}"
@@ -430,6 +432,8 @@ dev_run() {
         run mkdir -p "$(dirname "$DEST_BIN")" "$DEST_SHARE"
         run ln -sfn "$SRC_BIN" "$DEST_BIN"
         log_ok "linked: ${DEST_BIN}"
+        run ln -sfn "$SRC_COMPILER" "$DEST_COMPILER"
+        log_ok "linked: ${DEST_COMPILER}"
         if [ $INSTALL_LSP -eq 1 ] && [ -n "$SRC_LSP" ]; then
             run ln -sfn "$SRC_LSP" "$DEST_LSP"; log_ok "linked: ${DEST_LSP}"
         fi
@@ -440,7 +444,7 @@ dev_run() {
         echo "${GREEN}${BOLD}Done.${RESET}  (dev symlink install)"
         command -v cryo >/dev/null 2>&1 || log_warn "add to PATH: export PATH=\"$(dirname "$DEST_BIN"):\$PATH\""
     else
-        for p in "$DEST_BIN" "$DEST_LSP" "$DEST_STDLIB"; do
+        for p in "$DEST_BIN" "$DEST_COMPILER" "$DEST_LSP" "$DEST_STDLIB"; do
             { [ -L "$p" ] || [ -e "$p" ]; } && run rm -f "$p" && log_ok "removed: ${p}"
         done
         [ -d "$DEST_SHARE" ] && [ -z "$(ls -A "$DEST_SHARE" 2>/dev/null || true)" ] && run rmdir "$DEST_SHARE"
