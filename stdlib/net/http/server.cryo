@@ -1,10 +1,13 @@
-///! HTTP server: non-blocking, one connection at a time, HTTP/1.1
-///! keep-alive within a connection.
+///! HTTP server: non-blocking, HTTP/1.1 keep-alive within a connection.
 ///!
-///! `.run()` is an `async` method and needs an `Executor` (its reactor is
-///! what the accept and the per-connection reads register with). Connections
-///! are still served one at a time: this layer is on the async transport, not
-///! yet concurrent across connections.
+///! `.run()` and `.run_concurrent()`, and their `_on` forms that serve a
+///! listener the caller bound, are `async` methods and need an
+///! `Executor` (its reactor is what the accept and the per-connection reads
+///! register with). `.run()` serves one connection at a time, so a slow
+///! handler or a slow peer holds up every client behind it.
+///! `.run_concurrent()` serves each connection in a task of its own, so one
+///! connection waiting on its peer or its handler holds up no other; the
+///! handler then runs on several of the executor's workers at once.
 ///!
 ///! Two public entry-points:
 ///!
@@ -26,14 +29,18 @@
 ///!
 ///! `.with_read_timeout(timeout)` caps how long one request may take to
 ///! arrive, which is what keeps a peer dribbling a request out a byte at a
-///! time from pinning the connection — and, since connections are served one
-///! at a time, the accept loop behind it. `Duration::zero()` disables the cap.
+///! time from pinning the connection — and, under `.run()`, the accept loop
+///! behind it. `Duration::zero()` disables the cap.
 ///!
 ///! A read that hits the cap is abandoned, and abandoning an in-flight read
 ///! closes the connection: the transport is left holding a closed placeholder
 ///! while the read future owns the real socket. The cap is therefore a hard
 ///! close, not a recoverable error, so nothing after it can reply on that
 ///! socket.
+///!
+///! `.with_body_limit(bytes)` caps the body of one request; a request whose
+///! body is larger is answered 413 and its connection closed, without the
+///! body being read when the request declares its length.
 ///!
 ///! `.run()` never completes normally, returning only on a fatal
 ///! listener-level error (e.g. EMFILE). Per-connection failures (parse
@@ -45,10 +52,12 @@
 ///! 1.1 (which defaults to close), the read times out, or the
 ///! `MAX_REQUESTS_PER_CONNECTION` cap is hit.  Pipelining is not
 ///! supported: one request, one response, sequential.
+
 namespace std::net::http::server;
 
 import std::core::option::{ Option };
 import std::core::result::{ Result };
+import std::core::mem;
 import std::io::error::{ IoError, IoErrorKind };
 import std::io::traits;
 import std::io::buffered::{ BufferedStream };
@@ -57,6 +66,7 @@ import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::net::address::socket_address::{ SocketAddress };
 import std::net::socket::tcp::{ TcpAccept, TcpAccepted, TcpListener, TcpStream };
+import std::net::http::request;
 import std::net::http::request::{ Request };
 import std::net::http::response::{ Response };
 import std::net::http::status::{ StatusCode };
@@ -66,6 +76,7 @@ import std::future::poll;
 import std::future::waker;
 import std::future::traits;
 import std::future::combinator::{ Elapsed, Futures };
+import std::future::executor::{ Task };
 import std::time::duration::{ Duration };
 
 /// Hard cap on requests served per accepted connection.  Without this
@@ -96,26 +107,18 @@ public const DEFAULT_READ_TIMEOUT_SECONDS: u64 = 30;
 /// ```
 public type struct HttpServer {
     private addr:     SocketAddress;
-    /// Set when built with `new`. `None` when using a Router.
-    private handler:  Option<(Request) -> Response>;
-    /// Non-null when built with `with_router`. Takes priority over `handler`.
-    /// Owned by the caller; the Router must outlive this server.
-    private router:   Router*;
     private on_ready: Option<() -> void>;
-    /// Deadline applied to each request read.  Zero disables; defaults to
-    /// `DEFAULT_READ_TIMEOUT_SECONDS` seconds.
-    private read_timeout: Duration;
+    /// What each connection is served with.
+    private service:  ConnectionService;
 
     /// Build a server with a raw handler function. The handler receives
     /// every request and must produce a `Response`; all routing logic
     /// lives inside the handler.
     public static new(addr: SocketAddress, handler: (Request) -> Response) -> HttpServer {
         return HttpServer {
-            addr:              addr,
-            handler:           Option::Some(handler),
-            router:            null,
-            on_ready:          Option::None,
-            read_timeout:      Duration::from_seconds(DEFAULT_READ_TIMEOUT_SECONDS)
+            addr:     addr,
+            on_ready: Option::None,
+            service:  ConnectionService::new(Option::Some(handler), null)
         };
     }
 
@@ -123,11 +126,9 @@ public type struct HttpServer {
     /// router must outlive the server (declare both in the same scope).
     public static with_router(addr: SocketAddress, router: mut &Router) -> HttpServer {
         return HttpServer {
-            addr:              addr,
-            handler:           Option::None,
-            router:            router,
-            on_ready:          Option::None,
-            read_timeout:      Duration::from_seconds(DEFAULT_READ_TIMEOUT_SECONDS)
+            addr:     addr,
+            on_ready: Option::None,
+            service:  ConnectionService::new(Option::None, router)
         };
     }
 
@@ -148,14 +149,26 @@ public type struct HttpServer {
     /// Reaching the cap closes the connection outright rather than answering
     /// with a 408 -- see the module doc for why a timed-out read cannot reply.
     public with_read_timeout(mut &this, timeout: Duration) -> mut &HttpServer {
-        this.read_timeout = timeout;
+        this.service.read_timeout = timeout;
+        return &this;
+    }
+
+    /// Accept request bodies of at most `bytes` bytes; the default is
+    /// `request::MAX_BODY`, and a limit below zero accepts only empty
+    /// bodies. A request with a larger body is answered 413 Payload Too
+    /// Large and its connection closed, and a body whose length the request
+    /// declares is refused before any of it is read, so a request costs at
+    /// most what the limit allows.
+    public with_body_limit(mut &this, bytes: i64) -> mut &HttpServer {
+        this.service.body_limit = if (bytes < 0) { 0 } else { bytes };
         return &this;
     }
 
     // lifecycle
 
-    /// Bind to `this.addr` and serve requests forever. Returns `Err`
-    /// only on a fatal listener error (e.g. EMFILE, ENFILE).
+    /// Bind to `this.addr` and serve requests forever, one connection at a
+    /// time. Returns `Err` only on a fatal listener error (e.g. EMFILE,
+    /// ENFILE).
     public async run(mut &this) -> Result<(), IoError> {
         const l: TcpListener = TcpListener::bind(this.addr)?;
         return await this.run_on(l);
@@ -171,6 +184,35 @@ public type struct HttpServer {
     /// connection it produced, so the loop reclaims it each time round
     /// rather than borrowing it across the suspension.
     public async run_on(mut &this, listener: TcpListener) -> Result<(), IoError> {
+        return await this.serve_listener(listener, false);
+    }
+
+    /// Bind to `this.addr` and serve requests forever, each connection in a
+    /// task of its own on the executor running this one: a connection whose
+    /// peer is slow, or whose handler takes long, holds up no other, up to
+    /// as many handlers at once as the executor has workers. The handler or
+    /// router is called from those tasks concurrently, so what it reads and
+    /// writes outside the request must be safe to share between threads.
+    /// Returns `Err` only on a fatal listener error (e.g. EMFILE, ENFILE).
+    public async run_concurrent(mut &this) -> Result<(), IoError> {
+        const l: TcpListener = TcpListener::bind(this.addr)?;
+        return await this.serve_listener(l, true);
+    }
+
+    /// Serve on a listener the caller already bound, each connection in a
+    /// task of its own as `run_concurrent` serves them: the form to reach
+    /// for when the port matters and `this.addr` cannot name it, as with
+    /// `run_on`.
+    public async run_concurrent_on(mut &this, listener: TcpListener) -> Result<(), IoError> {
+        return await this.serve_listener(listener, true);
+    }
+
+    // internals
+
+    /// Accept connections on `listener` forever and serve each: in a task
+    /// of its own when `concurrent`, otherwise here, to its end, before the
+    /// next is accepted.
+    private async serve_listener(mut &this, listener: TcpListener, concurrent: boolean) -> Result<(), IoError> {
         mut l: TcpListener = listener;
         match (this.on_ready) {
             Option::Some(cb) => { cb(); }
@@ -184,19 +226,51 @@ public type struct HttpServer {
                     // The connection is MOVED into the exchange rather than
                     // lent to it: a future may not hold the address of a
                     // local in the frame that spawned it, and moving it in
-                    // makes it that future's own storage.
-                    await this.serve_connection(BufferedStream::<TcpStream>::of(stream));
+                    // makes it that future's own storage. The service is a
+                    // copy for the same reason.
+                    if (concurrent) {
+                        // The task runs on after its handle is dropped.
+                        mem::drop(Task::spawn(
+                            ConnectionService::serve(this.service, BufferedStream::<TcpStream>::of(stream))));
+                    } else {
+                        await ConnectionService::serve(this.service, BufferedStream::<TcpStream>::of(stream));
+                    }
                 }
                 Result::Err(err) => { return Result::Err(err); }
             }
         }
     }
+}
 
-    // internals
+/// What one connection is served with: the handler or router, and the
+/// limits on what a request may take. Copied into each connection's
+/// exchange, so the exchange owns everything it reads.
+private type struct ConnectionService {
+    /// Set when built with `new`. `None` when using a Router.
+    handler:      Option<(Request) -> Response>;
+    /// Non-null when built with `with_router`. Takes priority over `handler`.
+    /// Owned by the caller; the Router must outlive the server.
+    router:       Router*;
+    /// Deadline applied to each request read.  Zero disables; defaults to
+    /// `DEFAULT_READ_TIMEOUT_SECONDS` seconds.
+    read_timeout: Duration;
+    /// The most bytes a request's body may hold.
+    body_limit:   i64;
+
+    /// A service calling `handler`, or `router` when it is not null, with
+    /// the default read timeout and body limit.
+    static new(handler: Option<(Request) -> Response>, router: Router*) -> ConnectionService {
+        return ConnectionService {
+            handler:      handler,
+            router:       router,
+            read_timeout: Duration::from_seconds(DEFAULT_READ_TIMEOUT_SECONDS),
+            body_limit:   request::MAX_BODY
+        };
+    }
 
     /// Route `req` to the router (if set) or the raw handler.
     /// Consumes the request regardless of which path is taken.
-    private dispatch(&this, req: Request) -> Response {
+    dispatch(&this, req: Request) -> Response {
         if (this.router != null) {
             return this.router.dispatch(req);
         }
@@ -217,25 +291,26 @@ public type struct HttpServer {
     /// reached.  A FIRST request that cannot be read is answered 400, or 501
     /// when it is one the server does not implement (`Unsupported`, a
     /// transfer coding other than chunked); failures on follow-up requests are taken as "peer gave up" and close
-    /// silently.  Write failures (peer gone) end the connection.  The accept
-    /// loop always continues.
+    /// silently.  A request whose body is past the limit is answered 413,
+    /// first or not, and the connection closed, since the rest of its body
+    /// is unread.  Write failures (peer gone) end the connection.
     ///
-    /// Takes the connection BY VALUE. The framing reads are methods on it and
-    /// a future may only re-address its own RECEIVER between polls, so the
-    /// connection has to be storage this future owns rather than the accept
-    /// loop's local.
+    /// Takes the service and the connection BY VALUE. The framing reads are
+    /// methods on the connection and a future may only re-address its own
+    /// RECEIVER between polls, so the connection has to be storage this
+    /// future owns rather than the accept loop's local, and the future may
+    /// outlive the accept loop's frame when it runs as a task of its own.
     ///
     /// One buffer serves the WHOLE connection, and it persists across
     /// keep-alive iterations: bytes of the NEXT request that arrived in the
     /// same fill as the previous body are still there to be parsed, not lost.
-    private async serve_connection(mut &this, conn: BufferedStream<TcpStream>) -> void {
+    static async serve(service: ConnectionService, conn: BufferedStream<TcpStream>) -> void {
         mut c: BufferedStream<TcpStream> = conn;
         mut served: u64 = 0;
         loop {
             served = served + 1;
-
             // The read is capped so one peer dribbling a request out a byte at
-            // a time cannot pin this connection (and, since connections are
+            // a time cannot pin this connection (and, when connections are
             // served one at a time, the accept loop behind it) forever.
             // A zero `read_timeout` disables the cap.
             //
@@ -245,24 +320,23 @@ public type struct HttpServer {
             // The cap is therefore a hard close, not a recoverable error --
             // nothing after it can reply on this socket, so the timeout arm
             // returns rather than trying to write a 408.
-            mut got: Result<Request, IoError> =
+            mut got: Result<Option<Request>, IoError> =
                 Result::Err(IoError::new(IoErrorKind::TimedOut, 0));
-            if (!this.read_timeout.is_zero()) {
-                const capped: Result<Result<Request, IoError>, Elapsed> =
-                    await Futures::timeout(this.read_timeout, c.read_request());
+            if (!service.read_timeout.is_zero()) {
+                const capped: Result<Result<Option<Request>, IoError>, Elapsed> =
+                    await Futures::timeout(service.read_timeout, c.read_request_within(service.body_limit));
                 match (capped) {
                     Result::Ok(inner) => { got = inner; }
                     Result::Err(_)    => { return; }
                 }
             } else {
-                got = await c.read_request();
+                got = await c.read_request_within(service.body_limit);
             }
-
             match (got) {
-                Result::Ok(req) => {
+                Result::Ok(Option::Some(req)) => {
                     mut request_local: Request = req;
                     const keep_alive: boolean = should_keep_alive(&request_local, served);
-                    mut response: Response = this.dispatch(request_local);
+                    mut response: Response = service.dispatch(request_local);
                     if (!keep_alive) {
                         response.headers.insert(
                             Str::new("Connection"),
@@ -281,6 +355,22 @@ public type struct HttpServer {
                         Result::Err(_) => { return; }
                     }
                     if (!keep_alive) { return; }
+                }
+                Result::Ok(Option::None) => {
+                    mut too_large: Response = Response::text(
+                        StatusCode::payload_too_large(),
+                        StatusCode::payload_too_large().reason_phrase()
+                    );
+                    too_large.headers.insert(Str::new("Connection"), Str::new("close"));
+                    match (too_large.encode_into(c.pending())) {
+                        Result::Ok(_)  => { }
+                        Result::Err(_) => { return; }
+                    }
+                    match (await c.flush()) {
+                        Result::Ok(_)  => { }
+                        Result::Err(_) => { }
+                    }
+                    return;
                 }
                 Result::Err(refused) => {
                     // Only a refused FIRST request is worth answering; a

@@ -1,0 +1,259 @@
+///! `cryo pkg`: asking about the registry's packages and the project's.  The
+///! subcommands that put a package there are `tool::publishing`'s.
+///!
+///!   search <query>   the packages that match
+///!   info <name>      one package and its versions
+///!   tree             what the project depends on, as its lock pins it
+///!   outdated         the registry packages that have a newer version
+
+namespace tool::package_commands;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::fmt;
+import std::fs::path::{ Path, PathBuf };
+import compiler::command_line::arguments::{ ParsedArgs };
+import compiler::deps::dep_resolver::{ DepResolver, LibraryRequest, ResolveMode, ResolveOutcome };
+import compiler::deps::registry_index::{ PublishedPackage };
+import compiler::deps::semver::{ Version };
+import tool::dependencies::{ Dependencies };
+import tool::publishing::{ Publishing };
+import tool::registry::{ Package, Registry, SearchMatch, SearchPage };
+
+type struct PackageCommands {
+    /// How many packages a search shows unless `--limit` says, and the most
+    /// it may say.
+    const SEARCH_LIMIT: i64 = 20;
+    const MOST_SEARCHED: i64 = 100;
+
+    /// Run the subcommand `arguments` names.
+    static run(arguments: &ParsedArgs) -> int {
+        const count: int = arguments.positional_count();
+        const name: Str = Str::new(arguments.positional_at(0));
+        if (name == "search" && count == 2) { return PackageCommands::search(arguments); }
+        if (name == "info" && count == 2) { return PackageCommands::info(arguments); }
+        if (name == "tree" && count == 1) { return PackageCommands::tree(arguments); }
+        if (name == "outdated" && count == 1) { return PackageCommands::outdated(arguments); }
+        match (Publishing::run(arguments)) {
+            Option::Some(status) => { return status; }
+            Option::None         => { }
+        }
+        fmt::eprintln("Error: usage: cryo pkg search <query> | info <name> | tree | outdated | pack [dir]");
+        fmt::eprintln("              | login [token] | logout | publish [dir] | yank <name> <version>");
+        fmt::eprintln("              | deprecate <name> <message> | owner <name>");
+        fmt::eprintln("help: `cryo help pkg` says what each does");
+        return 1;
+    }
+
+    private static search(arguments: &ParsedArgs) -> int {
+        mut limit: i64 = PackageCommands::SEARCH_LIMIT;
+        if (arguments.has_arg("limit")) {
+            limit = match (i64::try_from(Str::new(arguments.get_value("limit")))) {
+                Result::Ok(given) => { given }
+                Result::Err(_)    => { 0 }
+            };
+            if (limit < 1 || limit > PackageCommands::MOST_SEARCHED) {
+                fmt::eprintln(f"Error: --limit takes a number from 1 to {PackageCommands::MOST_SEARCHED}, not `{arguments.get_value("limit")}`.");
+                return 1;
+            }
+        }
+        const page: SearchPage = match (Registry::chosen(arguments).search(Str::new(arguments.positional_at(1)),
+                                                                          Str::new(arguments.get_value("category")), limit)) {
+            Result::Ok(page) => { page }
+            Result::Err(why) => { fmt::eprintln(f"error: cannot search the registry: {why}"); return 1; }
+        };
+        if (page.packages.is_empty()) {
+            fmt::println("No package matches.");
+            return 0;
+        }
+        mut headings: Array<String> = Array::new();
+        mut widest: i64 = 0;
+        for (found in page.packages.iterate_references()) {
+            const heading: String = match (&found.latest_version) {
+                Option::Some(version) => { f"{found.name} {version}" }
+                Option::None          => { found.name.clone() }
+            };
+            if (heading.length() > widest) { widest = heading.length(); }
+            headings.push(heading);
+        }
+        for (mut i: i64 = 0; i < headings.length(); i++) {
+            const found: &SearchMatch = &page.packages[i];
+            mut line: String = headings[i].clone();
+            while (line.length() < widest + 2) { line.append(" "); }
+            line.append(found.description.clone().unwrap_or(String::new()));
+            if (found.deprecated.unwrap_or(false)) { line.append(" (deprecated)"); }
+            fmt::println(line.as_str().trim_end());
+        }
+        const more: i64 = page.total - page.packages.length();
+        if (more > 0) { fmt::println(f"... and {more} more: search for more words, or pass --limit"); }
+        return 0;
+    }
+
+    private static info(arguments: &ParsedArgs) -> int {
+        const name: Str = Str::new(arguments.positional_at(1));
+        const package: Package = match (Registry::chosen(arguments).package(name)) {
+            Result::Ok(package) => { package }
+            Result::Err(why)    => { fmt::eprintln(f"error: cannot ask the registry about `{name}`: {why}"); return 1; }
+        };
+        fmt::println(f"{package.name}");
+        PackageCommands::print_field("", &package.description);
+        match (&package.deprecation) {
+            Option::Some(deprecation) => { fmt::println(f"  deprecated: {deprecation.message}"); }
+            Option::None              => { }
+        }
+        PackageCommands::print_field("repository: ", &package.repository);
+        PackageCommands::print_field("license:    ", &package.license);
+        PackageCommands::print_list("keywords:   ", &package.keywords);
+        PackageCommands::print_list("categories: ", &package.categories);
+        mut owners: Array<String> = Array::new();
+        for (owner in package.owners.iterate_references()) { owners.push(owner.login.clone()); }
+        PackageCommands::print_list("owners:     ", &Option::Some(owners));
+        fmt::println("  versions:");
+        for (version in package.versions.iterate_references()) {
+            mut line: String = f"    {version.version}  {version.archive_bytes} bytes";
+            match (&version.cryo_requirement) {
+                Option::Some(requirement) => { line.append(f", cryo {requirement}"); }
+                Option::None              => { }
+            }
+            if (version.yanked) {
+                line.append(" (yanked");
+                match (&version.yank_reason) {
+                    Option::Some(reason) => { line.append(f": {reason}"); }
+                    Option::None         => { }
+                }
+                line.append(")");
+            }
+            fmt::println(line.as_str());
+            for (dependency in version.dependencies.iterate_references()) {
+                fmt::println(f"      {dependency.package_name} {dependency.requirement}");
+            }
+        }
+        return 0;
+    }
+
+    private static print_field(label: Str, value: &Option<String>) -> void {
+        match (value) {
+            Option::Some(text) => { if (!text.is_empty()) { fmt::println(f"  {label}{text}"); } }
+            Option::None       => { }
+        }
+    }
+
+    private static print_list(label: Str, values: &Option<Array<String>>) -> void {
+        match (values) {
+            Option::Some(listed) => {
+                mut text: String = String::new();
+                for (value in listed.iterate_references()) {
+                    if (!text.is_empty()) { text.append(", "); }
+                    text.append(value.as_str());
+                }
+                if (!text.is_empty()) { fmt::println(f"  {label}{text}"); }
+            }
+            Option::None => { }
+        }
+    }
+
+    /// The project's dependencies as a build takes them, from the lock and
+    /// the cache; `None` once a failure is reported.
+    private static locked_requests(project: &Dependencies) -> Option<[LibraryRequest]> {
+        const lock: PathBuf = Path::from(project.config.project_root).join("cryoconfig.lock");
+        const outcome: ResolveOutcome = DepResolver::resolve(&project.config, ResolveMode::Build, lock.as_path());
+        if (outcome.failed) { return Option::None; }
+        return Option::Some(outcome.requests.clone());
+    }
+
+    private static tree(arguments: &ParsedArgs) -> int {
+        const opened: Option<Dependencies> = Dependencies::open(Registry::chosen(arguments));
+        if (opened.is_none()) { return 1; }
+        const project: Dependencies = opened.unwrap();
+        const requests: Option<[LibraryRequest]> = PackageCommands::locked_requests(&project);
+        if (requests.is_none()) { return 1; }
+        fmt::println(f"{project.config.project_name}");
+        mut above: Array<String> = Array::new();
+        PackageCommands::print_branches(requests.as_reference().unwrap(), "the program", "", &above);
+        return 0;
+    }
+
+    /// Print what `requester` asks for, each at the version it is built at
+    /// and with what it asks for in turn.  `requester` is the start of a
+    /// request's: a build holds one version of each library, so the name
+    /// alone says which.  `above` holds the packages a branch is under: one
+    /// that comes round to itself is named and not followed.
+    private static print_branches(requests: &[LibraryRequest], requester: Str, indent: Str, above: mut &Array<String>) -> void {
+        mut asked: Array<i64> = Array::new();
+        for (mut i: i64 = 0; i < requests.length(); i++) {
+            if (requests[i].requester.as_str().starts_with(requester)) { asked.push(i); }
+        }
+        for (mut i: i64 = 0; i < asked.length(); i++) {
+            const request: &LibraryRequest = &requests[asked[i]];
+            const last: boolean = i + 1 == asked.length();
+            const branch: Str = if (last) { "`-- " } else { "|-- " };
+            const origin: String = if (request.is_registry()) { String::new() } else { f" ({request.source})" };
+            mut built: String = request.version.clone();
+            for (other in requests.iterate_references()) {
+                if (other.library == request.library && other.commit == request.walked) { built = other.version.clone(); }
+            }
+            fmt::println(f"{indent}{branch}{request.library_name} {built}{origin}");
+            if (above.contains(&request.library)) { continue; }
+            above.push(request.library.clone());
+            const deeper: String = f"{indent}{if (last) { "    " } else { "|   " }}";
+            PackageCommands::print_branches(requests, f"`{request.library_name}` ".as_str(), deeper.as_str(), above);
+            above.pop();
+        }
+    }
+
+    private static outdated(arguments: &ParsedArgs) -> int {
+        const opened: Option<Dependencies> = Dependencies::open(Registry::chosen(arguments));
+        if (opened.is_none()) { return 1; }
+        mut project: Dependencies = opened.unwrap();
+        const found: Option<[LibraryRequest]> = PackageCommands::locked_requests(&project);
+        if (found.is_none()) { return 1; }
+        const requests: [LibraryRequest] = found.unwrap();
+        const toolchain: Version = Dependencies::toolchain();
+        mut seen: Array<String> = Array::new();
+        mut lines: i64 = 0;
+        for (request in requests.iterate_references()) {
+            if (!request.is_registry() || seen.contains(&request.name)) { continue; }
+            seen.push(request.name.clone());
+            if (!project.ask_about(request.name.as_str())) { return 1; }
+            mut requirements: [String] = [];
+            mut direct: boolean = false;
+            for (other in requests.iterate_references()) {
+                if (other.library != request.library) { continue; }
+                requirements.push(other.requirement.clone());
+                if (other.from_program) { direct = true; }
+            }
+            const published: PublishedPackage = project.known(request.name.as_str()).published();
+            const any: [String] = [String::from_str("*")];
+            const accepted: String = PackageCommands::newer(&published, &requirements, &toolchain, request.version.as_str());
+            const newest: String = PackageCommands::newer(&published, &any, &toolchain, request.version.as_str());
+            if (accepted.is_empty() && newest.is_empty()) { continue; }
+            lines += 1;
+            mut line: String = f"{request.name} {request.version}";
+            if (!accepted.is_empty()) { line.append(f", `cryo update` moves it to {accepted}"); }
+            if (!newest.is_empty() && newest != accepted) { line.append(f", the newest is {newest}"); }
+            if (!direct) { line.append(" (asked for by a dependency)"); }
+            fmt::println(line.as_str());
+        }
+        if (lines == 0) { fmt::println("Every registry package is at its newest version."); }
+        return 0;
+    }
+
+    /// The newest version of `published` that `requirements` all accept,
+    /// when it is newer than `current`; empty when it is not.
+    private static newer(published: &PublishedPackage, requirements: &[String], toolchain: &Version, current: Str) -> String {
+        match (published.newest(requirements, toolchain)) {
+            Option::Some(found) => {
+                const version: Version = Version::parse(found.version.as_str()).unwrap();
+                match (Version::parse(current)) {
+                    Option::Some(locked) => { if (version.compare(&locked) > 0) { return found.version.clone(); } }
+                    Option::None         => { }
+                }
+            }
+            Option::None => { }
+        }
+        return String::new();
+    }
+}

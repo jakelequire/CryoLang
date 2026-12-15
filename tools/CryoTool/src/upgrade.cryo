@@ -1,0 +1,226 @@
+///! `cryo upgrade`: replace this install with the newest release of Cryo.
+///!
+///! The installer of the release being installed does the work: it knows what
+///! that release holds, downloads it, checks its SHA-256, and puts it in place
+///! only once it is whole.  This command finds the release, and the install it
+///! runs from.
+
+namespace tool::upgrade;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::encoding::json::{ FromJson };
+import std::env;
+import std::ffi::libc;
+import std::fmt;
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::fs::temporary::{ TemporaryDirectory };
+import std::net::http::{ Method, Request, Response };
+import std::process::command::{ Command };
+import compiler::command_line::arguments::{ ParsedArgs };
+import compiler::deps::semver::{ Version };
+import compiler::utils::build_stamp::{ BuildStamp };
+import tool::web_service::{ WebService };
+
+/// What GitHub says of a release.
+type struct Release with [FromJson] {
+    tag_name: String;
+}
+
+/// How the running `cryo` came to be where it is, which says who may replace
+/// it.
+type enum Installation {
+    /// A release the installer or its MSI put in the directory named.
+    Installer(PathBuf);
+    /// The `.deb`, whose files are the package manager's.
+    DebianPackage;
+    /// Built from a checkout.
+    Source;
+}
+
+implement enum Installation {
+    /// Where the `.deb` puts the install.
+    const DEBIAN_ROOT: string = "/usr/lib/cryo";
+
+    /// The installation the program at `executable` is in: a release has its
+    /// `VERSION` beside `bin/`.
+    static of(executable: Path) -> Installation {
+        const root: Path = match (executable.parent().and_then((bin: Path) -> Option<Path> { return bin.parent(); })) {
+            Option::Some(root) => { root }
+            Option::None       => { return Installation::Source; }
+        };
+        if (!root.join("VERSION").as_path().is_file()) { return Installation::Source; }
+        if (root.as_str() == Installation::DEBIAN_ROOT) { return Installation::DebianPackage; }
+        return Installation::Installer(PathBuf::from(root.as_str()));
+    }
+
+    /// Whether there is a release here to replace.
+    is_release(&this) -> boolean {
+        return match (this) {
+            Installation::Source => { false }
+            _                    => { true }
+        };
+    }
+}
+
+type struct Upgrade {
+    /// GitHub's API for the repository Cryo is released from.
+    const DEFAULT_SOURCE: string = "https://api.github.com/repos/jakelequire/CryoLang";
+
+    /// The variable naming another, which the install check points at a
+    /// server of its own.
+    const SOURCE_VARIABLE: string = "CRYO_UPGRADE_SOURCE";
+
+    /// Run `cryo upgrade` with `arguments` and return its exit status.
+    static run(arguments: &ParsedArgs) -> int {
+        if (arguments.positional_count() > 0) {
+            fmt::eprintln("Error: `cryo upgrade` upgrades Cryo itself and takes no name.");
+            fmt::eprintln("help: `cryo update` moves a project's dependencies to their newest versions");
+            return 1;
+        }
+        // Another command's flag, `--dry-run` say, asks for what this does not
+        // do, and is not passed over.
+        match (arguments.first_flag_besides("check")) {
+            Option::Some(flag) => {
+                fmt::eprintln(f"Error: `cryo upgrade` takes no `--{flag}`.");
+                fmt::eprintln("help: `cryo upgrade --check` says whether a newer release is out, and changes nothing");
+                return 1;
+            }
+            Option::None => { }
+        }
+        return match (Upgrade::perform(arguments.has_flag("check"))) {
+            Result::Ok(status) => { status }
+            Result::Err(why)   => {
+                fmt::eprintln(f"Error: {why}");
+                1
+            }
+        };
+    }
+
+    /// Say whether a newer release is out and, unless `only_check`, install it.
+    private static perform(only_check: boolean) -> Result<int, String> {
+        const executable: String = match (env::current_executable()) {
+            Option::Some(path) => { path }
+            Option::None       => { return Result::Err(String::from_str("cannot tell where this program is installed")); }
+        };
+        const installation: Installation = Installation::of(Path::from(executable.as_str()));
+        if (!only_check && !installation.is_release()) {
+            return Result::Err(f"{executable} was built from source, so there is no release to replace\nhelp: update the checkout it was built in and build it again");
+        }
+
+        const source: WebService = WebService::at(env::var(Upgrade::SOURCE_VARIABLE).unwrap_or(String::from_str(Upgrade::DEFAULT_SOURCE)).as_str());
+        if (!source.is_private()) {
+            return Result::Err(f"{source.base} is not an https:// address, and an installer is not run from anything else");
+        }
+        const running: Version = Upgrade::running();
+        const newest: Version = Upgrade::newest(&source)?;
+        const order: i64 = running.compare(&newest);
+        if (order == 0) {
+            fmt::println(f"cryo {running.text()} is the newest release.");
+            return Result::Ok(0);
+        }
+        if (order > 0) {
+            fmt::println(f"cryo {running.text()} is newer than the newest release, {newest.text()}.");
+            return Result::Ok(0);
+        }
+        if (only_check) {
+            fmt::println(f"cryo {newest.text()} is out; this is {running.text()}.");
+            if (installation.is_release()) { fmt::println("To upgrade: cryo upgrade"); }
+            return Result::Ok(0);
+        }
+        match (installation) {
+            Installation::Installer(root) => { return Upgrade::install(&source, &running, &newest, root.as_path()); }
+            Installation::DebianPackage   => {
+                const version: String = newest.text();
+                const package: String = f"cryo_{version}-1_amd64.deb";
+                mut how: String = f"this Cryo was installed from its .deb, so `apt` upgrades it to {version}:\n";
+                how.append(f"  curl -fsSLO https://github.com/jakelequire/CryoLang/releases/download/v{version}/{package}\n");
+                how.append(f"  sudo apt install ./{package}");
+                return Result::Err(how);
+            }
+            Installation::Source => { return Result::Ok(1); }
+        }
+    }
+
+    /// The version of this program.
+    private static running() -> Version {
+        const label: Str = BuildStamp::PRERELEASE;
+        const written: String = if (label.is_empty()) { String::from_str(BuildStamp::VERSION) } else { f"{BuildStamp::VERSION}-{label}" };
+        return Version::parse(written.as_str()).expect("the version a build is given is a version");
+    }
+
+    /// The newest release `source` lists; a pre-release is not one.
+    private static newest(source: &WebService) -> Result<Version, String> {
+        const release: Release = source.read::<Release>(&source.get("/releases/latest")?)?;
+        return Version::of_tag(release.tag_name.as_str()).ok_or(f"{source.base} names its newest release `{release.tag_name}`, which is not a version");
+    }
+
+    /// Replace the install at `root`, `from`, with `to`, and return the
+    /// installer's exit status.
+    private static install(source: &WebService, from: &Version, to: &Version, root: Path) -> Result<int, String> {
+        mut request: Request = Request::new(Method::Get, f"/contents/{Upgrade::installer_name()}?ref=v{to.text()}".as_str());
+        // The file itself, not a description of it.
+        request.headers.insert("Accept", "application/vnd.github.raw+json");
+        const installer: Response = source.send(request)?;
+        const scratch: TemporaryDirectory = match (TemporaryDirectory::create()) {
+            Result::Ok(scratch) => { scratch }
+            Result::Err(error)  => { return Result::Err(f"cannot make a temporary directory: {error}"); }
+        };
+        const script: PathBuf = scratch.path().join(Upgrade::installer_name());
+        match (File::write_bytes(script.as_path(), installer.body.as_slice())) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { return Result::Err(f"cannot write {script.as_path().as_str()}: {error}"); }
+        }
+        fmt::println(f"Upgrading cryo {from.text()} to {to.text()} in {root.as_str()}");
+        // What the tool printed comes before what the installer prints.
+        libc::fflush(null);
+        const command: Command = Upgrade::installer(script.as_path(), to, root);
+        return match (command.status()) {
+            Result::Ok(status) => {
+                if (!status.success()) { fmt::eprintln(f"Error: the installer of cryo {to.text()} reported a problem; what it printed says which."); }
+                Result::Ok(status.shell_status() as int)
+            }
+            Result::Err(error) => { Result::Err(f"cannot start the installer: {error}") }
+        };
+    }
+
+    ![target(unix)]
+    private static installer_name() -> string { return "install.sh"; }
+
+    ![target(windows)]
+    private static installer_name() -> string { return "install.ps1"; }
+
+    /// The command that runs the installer `script` over the install at
+    /// `root`.
+    ![target(unix)]
+    private static installer(script: Path, to: &Version, root: Path) -> Command {
+        mut command: Command = Command::new("bash");
+        command.argument(script.as_str());
+        command.argument("--upgrade");
+        command.argument(f"--version={to.text()}".as_str());
+        command.argument(f"--prefix={root.as_str()}".as_str());
+        return command;
+    }
+
+    ![target(windows)]
+    private static installer(script: Path, to: &Version, root: Path) -> Command {
+        const system_root: String = env::var("SystemRoot").unwrap_or(String::from_str("C:\\Windows"));
+        mut command: Command = Command::new(f"{system_root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".as_str());
+        // A newer PowerShell's value hides Windows PowerShell's own modules
+        // from it, `Get-FileHash` among them.
+        command.env_remove("PSModulePath");
+        const arguments: [string] = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"];
+        for (argument in arguments) { command.argument(argument); }
+        command.argument(script.as_str());
+        command.argument("-Upgrade");
+        command.argument("-Version");
+        command.argument(to.text().as_str());
+        command.argument("-Prefix");
+        command.argument(root.as_str());
+        return command;
+    }
+}

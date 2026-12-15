@@ -38,8 +38,15 @@
 ///!              dependency step
 ///!   upgrade    installing again replaces the install with the archive's
 ///!              files and keeps the cache
-///!   uninstall  removes the install and the archives it built, and leaves
-///!              the shell's rc file as it was before the install
+///!   own upgrade  `cryo upgrade`, run from the install against releases
+///!              served on this machine: `--check` names the newer one and
+///!              changes nothing; a download that is not there, and one whose
+///!              SHA-256 is not the published one, fail and leave the install
+///!              and the shell's rc file as they were; and a whole one
+///!              replaces the install while its `cryo` runs, twice
+///!   uninstall  removes the install, what upgrades left of those before it
+///!              and the archives it built, and leaves the shell's rc file
+///!              as it was before the install
 ///!
 ///! Exit: 0 when every step passed; 1 at the first that failed; 2 on a
 ///! usage error.
@@ -65,13 +72,15 @@ import cryogate::core::child::{ Completion, Job };
 import cryogate::core::host::{ Host };
 import cryogate::core::log::{ RunLogs };
 import cryogate::core::tree::{ Tree };
+import cryogate::registry::server::{ LocalRegistry };
 import cryogate::release::install::{ InstallLayout };
 
 /// The install check, over one scratch directory.
 public type struct InstallCheck {
     archive: String;
     installer: String;
-    /// The install root the installer is given.
+    /// The install root the installer is given: its name holds what a shell
+    /// splits and what it reads as a pattern.
     prefix: String;
     /// The user's home and cache for every child.
     home: String;
@@ -82,6 +91,11 @@ public type struct InstallCheck {
     empty: String;
     /// Where the check extracts the archive itself, to know its files.
     unpacked: String;
+    /// What the server the install upgrades itself from serves.
+    site: String;
+
+    /// The version that server publishes, newer than any there is.
+    const NEWER: string = "999.0.0";
 
     /// Run `cryogate install-check` with `arguments` from index `first`.
     public static run(repository: Path, logs: &RunLogs, arguments: &Array<String>, first: i64) -> i32 {
@@ -113,17 +127,18 @@ public type struct InstallCheck {
         const check: InstallCheck = InstallCheck {
             archive:   Host::absolute(archive.as_str()),
             installer: Host::absolute(installer.as_str()),
-            prefix:    f"{root.as_str()}/prefix",
+            prefix:    f"{root.as_str()}/an [install]/cryo [1]",
             home:      f"{root.as_str()}/home",
             cache:     f"{root.as_str()}/cache",
             program:   f"{root.as_str()}/program",
             empty:     f"{root.as_str()}/empty",
             unpacked:  f"{root.as_str()}/unpacked",
+            site:      f"{root.as_str()}/site",
         };
         return match (check.steps(logs)) {
             Result::Ok(_) => {
                 fmt::println(Str::new(
-                    "install-check: OK -- refused a prefix that was not an install, installed, built, ran and tested a program, kept the install read-only, refused a build with no toolchain, upgraded and uninstalled"));
+                    "install-check: OK -- refused a prefix that was not an install, installed, built, ran and tested a program, kept the install read-only, refused a build with no toolchain, upgraded, upgraded itself and uninstalled"));
                 0
             }
             Result::Err(reason) => { InstallCheck::fail(reason) }
@@ -223,6 +238,9 @@ public type struct InstallCheck {
         if (!InstallLayout::names_root(reported.output().as_str(), this.prefix.as_str(), Host::os())) {
             return Result::Err(f"`cryo version --verbose` does not name the install at {this.prefix.as_str()}");
         }
+        if (!reported.output().as_str().contains("\ncryoc version ")) {
+            return Result::Err(f"`cryo version --verbose` does not report the compiler beside the tool; its log: {reported.log.as_str()}");
+        }
         const release: String = InstallCheck::read(Path::from(this.prefix.as_str()).join(Str::new("VERSION")).as_path())?;
         const announced: String = f"cryo version {release.as_str().trim()}+";
         mut short_version: Job = this.compiler_job();
@@ -282,15 +300,98 @@ public type struct InstallCheck {
         }
         fmt::println("install-check: upgrade ok -- the install replaced, the cache kept");
 
+        // own upgrade
+        mut site: LocalRegistry = LocalRegistry::start(this.site.as_str())?;
+        const upgraded: Result<(), String> = this.upgrades_itself(logs, &site, &shipped);
+        site.stop();
+        upgraded?;
+        fmt::println("install-check: own upgrade ok -- a missing and a damaged download left the install as it was, and a whole one replaced it twice, its cryo running");
+
         // uninstall
         if (!this.ran(logs, this.removal_job(), Str::new("uninstall")).outcome.succeeded()) { return Result::Err(String::from_str(Str::new("the uninstall failed"))); }
         if (Path::from(this.prefix.as_str()).exists()) { return Result::Err(String::from_str(Str::new("the uninstall left the install in place"))); }
+        const none: Array<String> = Array::<String>::new();
+        const left: Array<String> = Tree::names(Path::from(this.prefix.as_str()).parent().unwrap(), &none)?;
+        if (left.length() > 0) { return Result::Err(f"the uninstall left `{left.get_reference(0).unwrap().as_str()}` beside the install, of an upgrade"); }
         if (this.archives().as_path().exists()) { return Result::Err(String::from_str(Str::new("the uninstall left the archives in the user's cache"))); }
         if (InstallCheck::read(this.rc_file().as_path())? != rc_before) {
             return Result::Err(String::from_str(Str::new("the uninstall left the shell's rc file changed")));
         }
         fmt::println("install-check: uninstall ok -- the install, its archives and its PATH block removed");
         return Result::Ok(());
+    }
+
+    /// `cryo upgrade` from the install, with `site` standing in for GitHub.
+    private upgrades_itself(&this, logs: &RunLogs, site: &LocalRegistry, shipped: &Array<Pair<String, String>>) -> Result<(), String> {
+        const windows: boolean = Host::os() == Str::new("windows");
+        const script: string = if (windows) { "install.ps1" } else { "install.sh" };
+        const archive: String = if (windows) { f"cryo-{InstallCheck::NEWER}-windows-x86_64.zip" } else { f"cryo-{InstallCheck::NEWER}-linux-x86_64.tar.gz" };
+        const files: String = f"{this.site.as_str()}/files";
+        const downloads: String = f"{files}/jakelequire/CryoLang/releases/download/v{InstallCheck::NEWER}";
+        // The installer as it is published, but for where it downloads from.
+        const published: String = InstallCheck::read(Path::from(this.installer.as_str()))?;
+        const local: String = published.replace("https://github.com/", f"{site.url}/".as_str());
+        if (local == published) { return Result::Err(f"{this.installer.as_str()} names no https://github.com/ to download from"); }
+        const bytes: Array<u8> = match (File::read_bytes(Path::from(this.archive.as_str()))) {
+            Result::Ok(bytes)  => { bytes }
+            Result::Err(error) => { return Result::Err(f"cannot read {this.archive.as_str()}: {error.describe()}"); }
+        };
+        const digest: String = Sha256::digest(bytes.as_slice()).to_hex();
+        const written: boolean = Directory::create_all(Path::from(f"{files}/releases".as_str())).is_ok()
+            && Directory::create_all(Path::from(f"{files}/contents".as_str())).is_ok()
+            && Directory::create_all(Path::from(downloads.as_str())).is_ok()
+            && File::write_text(Path::from(f"{files}/releases/latest".as_str()), f"{{\"tag_name\": \"v{InstallCheck::NEWER}\"}}".as_str()).is_ok()
+            && File::write_text(Path::from(f"{files}/contents/{script}".as_str()), local.as_str()).is_ok();
+        if (!written) { return Result::Err(f"cannot write the releases to serve below {files}"); }
+        const rc_before: String = InstallCheck::read(this.rc_file().as_path())?;
+
+        const asked: Completion = this.ran(logs, this.upgrade_job(site, true), Str::new("upgrade-check"));
+        if (!asked.outcome.succeeded() || !asked.output().as_str().contains(f"cryo {InstallCheck::NEWER} is out".as_str())) {
+            return Result::Err(f"`cryo upgrade --check` did not say that {InstallCheck::NEWER} is out ({asked.outcome.describe().as_str()}); its log: {asked.log.as_str()}");
+        }
+        this.holds_the_archive(shipped, Str::new("after `cryo upgrade --check`"))?;
+
+        const missing: Completion = this.ran(logs, this.upgrade_job(site, false), Str::new("upgrade-missing"));
+        if (missing.outcome.succeeded()) { return Result::Err(String::from_str("`cryo upgrade` succeeded with nothing to download")); }
+        this.holds_the_archive(shipped, Str::new("after an upgrade whose download was not there"))?;
+
+        const other: String = Sha256::digest(Str::new("another archive").as_bytes()).to_hex();
+        const damaged_served: boolean = File::write_bytes(Path::from(f"{downloads}/{archive}".as_str()), bytes.as_slice()).is_ok()
+            && File::write_text(Path::from(f"{downloads}/{archive}.sha256".as_str()), f"{other}  {archive}\n".as_str()).is_ok();
+        if (!damaged_served) { return Result::Err(f"cannot write the archive to serve below {downloads}"); }
+        const damaged: Completion = this.ran(logs, this.upgrade_job(site, false), Str::new("upgrade-damaged"));
+        if (damaged.outcome.succeeded() || !damaged.output().as_str().contains("checksum mismatch")) {
+            return Result::Err(f"`cryo upgrade` did not refuse an archive whose SHA-256 is not the published one ({damaged.outcome.describe().as_str()}); its log: {damaged.log.as_str()}");
+        }
+        this.holds_the_archive(shipped, Str::new("after an upgrade whose download was damaged"))?;
+
+        if (!File::write_text(Path::from(f"{downloads}/{archive}.sha256".as_str()), f"{digest}  {archive}\n".as_str()).is_ok()) {
+            return Result::Err(f"cannot write the checksum to serve below {downloads}");
+        }
+        for (step in ["upgrade-first", "upgrade-second"]) {
+            // A file no release holds is gone once the install is replaced.
+            const stray: PathBuf = Path::from(this.prefix.as_str()).join(Str::new("stdlib/replaced.txt"));
+            if (!File::write_text(stray.as_path(), Str::new("the install before\n")).is_ok()) { return Result::Err(f"cannot write {stray.as_path().as_str()}"); }
+            const done: Completion = this.ran(logs, this.upgrade_job(site, false), Str::new(step));
+            if (!done.outcome.succeeded()) {
+                return Result::Err(f"`cryo upgrade` failed ({step}, {done.outcome.describe().as_str()}); its log: {done.log.as_str()}");
+            }
+            this.holds_the_archive(shipped, Str::new("after `cryo upgrade`"))?;
+        }
+        if (InstallCheck::read(this.rc_file().as_path())? != rc_before) {
+            return Result::Err(String::from_str("`cryo upgrade` changed the shell's rc file"));
+        }
+        return Result::Ok(());
+    }
+
+    /// A job running the installed `cryo upgrade`, with `--check` when
+    /// `only_check`.
+    private upgrade_job(&this, site: &LocalRegistry, only_check: boolean) -> Job {
+        mut job: Job = this.compiler_job();
+        job.argument(Str::new("upgrade"));
+        if (only_check) { job.argument(Str::new("--check")); }
+        job.set_variable(Str::new("CRYO_UPGRADE_SOURCE"), site.url.as_str());
+        return job;
     }
 
     /// Run the installer over the archive; `step` names its log.
@@ -300,11 +401,12 @@ public type struct InstallCheck {
             job.argument(Str::new("-Archive"));
             job.argument(this.archive.as_str());
             job.argument(Str::new("-Prefix"));
-            job.argument(this.prefix.as_str());
+            // With the separator a completed path ends in.
+            job.argument(f"{this.prefix.as_str()}/".as_str());
             job.argument(Str::new("-NoModifyPath"));
         } else {
             job.argument(f"--archive={this.archive.as_str()}".as_str());
-            job.argument(f"--prefix={this.prefix.as_str()}".as_str());
+            job.argument(f"--prefix={this.prefix.as_str()}/".as_str());
         }
         const done: Completion = this.ran(logs,job, step);
         if (done.outcome.succeeded()) { return Result::Ok(()); }

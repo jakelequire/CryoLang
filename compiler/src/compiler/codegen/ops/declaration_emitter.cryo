@@ -418,8 +418,9 @@ type struct DeclarationEmitter {
         if (node.generic_params.length() > 0 || node.is_intrinsic) {
             return;
         }
-        // An instance nothing reaches is in no module.
-        if (this.ctx.decl_index.omits(node.overload_entry)) { return; }
+        // An instance nothing reaches is in no module, and a weak definition
+        // another module's replaces is called as that module's is.
+        if (!this.ctx.decl_index.emits_definition(node.overload_entry)) { return; }
 
         const ctx_ptr: CompilationContext* = this.ctx;
         const intern: InternTable* = ctx_ptr.intern_table;
@@ -453,15 +454,6 @@ type struct DeclarationEmitter {
                 fn_name = "__cryo_user_main";
             }
         }
-        // `![no_mangle]` / `![symbol("...")]`: emit under the requested symbol
-        // instead of the mangled name.  `declare_method` (:966) and
-        // `declare_extern_block` (:1375) already honor this; `declare_function`
-        // historically did not, so the directive silently no-opped on free
-        // function definitions.  `main` keeps its C-runtime-mandated name above.
-        if (!is_program_main && node.has_link_name) {
-            fn_name = node.link_name;
-        }
-
         // Build the LLVM function type via the ABI seam.  Phase 1 + 2:
         // the classifier promotes >16-byte aggregates to `Indirect`
         // (sret on returns, byval on params), so the produced LLVM
@@ -758,8 +750,9 @@ type struct DeclarationEmitter {
         if (func.is_self_returning_default || func.is_lazy_self_growing) {
             return;
         }
-        // An instance nothing reaches is in no module.
-        if (this.ctx.decl_index.omits(func.overload_entry)) { return; }
+        // As for a function: left out when nothing reaches it, or when
+        // another module's definition replaces it.
+        if (!this.ctx.decl_index.emits_definition(func.overload_entry)) { return; }
 
         const intern: InternTable* = this.get_intern();
 
@@ -767,15 +760,10 @@ type struct DeclarationEmitter {
         // once from this node, and every caller's pin names the same entry.
         const mangled_sym: SymbolStr = this.method_symbol(node_decl);
         if (!mangled_sym.is_valid()) { return; }
-        // `![symbol("sym")]` overrides the LLVM symbol name ONLY (the C++ binding
-        // generator uses it to pin a non-virtual C++ method to its mangled
-        // Itanium symbol, e.g. `_ZNK5Point3sumEv`).  Cryo call sites resolve the
-        // method through the `this.functions` registry below (keyed on
-        // `mangled_sym`, pointing at this fn_val), so the override is invisible
-        // to callers - it just renames the linked symbol, exactly like the
-        // extern-block path in `declare_extern_block`.
-        mut fn_name: string = intern.resolve(mangled_sym);
-        if (func.has_link_name) { fn_name = func.link_name; }
+        // A method marked `![symbol("sym")]` or `![no_mangle]` was registered
+        // under that symbol, so the entry's symbol is already the one it
+        // links as, here and in every module that calls it.
+        const fn_name: string = intern.resolve(mangled_sym);
 
         // Build LLVM function type.  Non-static methods prepend a `this` pointer.
         //
@@ -1317,22 +1305,31 @@ type struct DeclarationEmitter {
             && LType::kind_of(ty.raw) == LTypeKind::Array) {
             init = this.try_const_array(ExpressionNode::array_of(init_expr), ty);
         }
+        // A function's name, `mut handler: (i32) -> void = on_signal;`: its
+        // address is a constant the link fixes.
+        if (!init.is_valid() && init_expr != null
+            && LType::kind_of(ty.raw) == LTypeKind::Pointer) {
+            init = this.const_pointer(ty, init_expr);
+        }
         // An initializer none of the folds above answers - a call, a value
         // read from another global - is computed when the program starts:
         // the storage holds zero until then, and is never marked constant,
         // since a store into a constant global is one the optimizer may
-        // read past.
+        // read past.  Which initializers are static data is
+        // `ConstEval.holds_static_value`'s answer, which analysis refuses a
+        // thread-local or a freestanding program's global by (E0646, E0648),
+        // so the folds above must build exactly what it accepts: a global
+        // built otherwise would be refused, or started, behind analysis's
+        // back.
         const started: boolean = !init.is_valid() && init_expr != null;
-        // Each thread's copy of a thread-local starts from the global's
-        // static data; a value computed at program start would reach the
-        // main thread's copy only, and every other thread would read zero.
-        if (started && node.is_thread_local) {
-            this.refuse_computed_thread_local(node, init_expr);
-        }
-        // A freestanding entry calls `main` directly, and nothing runs the
-        // constructors that would compute the value.
-        if (started && !node.is_thread_local && this.ctx.options.freestanding()) {
-            this.refuse_freestanding_computed_global(node, init_expr);
+        if (node.initializer != null
+            && this.const_eval().holds_static_value(node.initializer, node.resolved_type) == started) {
+            this.diag.emit_error_at_span(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
+                fmt::format("codegen: global `%s`: code generation %s an initializer analysis judged %s",
+                    this.resolve(node.name),
+                    if (started) { "could not build" } else { "built" },
+                    if (started) { "static data" } else { "computed at program start" }),
+                node.initializer.span);
         }
         if (!init.is_valid()) {
             init = LType::const_null(ty);
@@ -1354,30 +1351,6 @@ type struct DeclarationEmitter {
         }
 
         this.globals.register(this.global_cache_slot(node), global);
-    }
-
-    /// E0646 at a `![thread_local]` global whose initializer is not a
-    /// constant the program can carry as static data.
-    refuse_computed_thread_local(&this, node: VarDecl*, init_expr: ExpressionNode*) -> void {
-        const name: string = this.resolve(node.name);
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0646_THREAD_LOCAL_NOT_CONSTANT,
-            fmt::format("thread-local `%s` is initialized by a value computed at program start", name));
-        d = d.at_with_label(init_expr.span, "not a constant");
-        d = d.with_note("every thread's copy of a thread-local starts from its initializer as static data; a computed value would reach the main thread's copy only");
-        d = d.help("initialize it with a constant (a number, `null`, a string literal, or array and struct literals of those writing every field) and assign the computed value on each thread that reads it");
-        this.diag.emit(d);
-    }
-
-    /// E0648 at a global of a freestanding build whose initializer is not a
-    /// constant the program can carry as static data.
-    refuse_freestanding_computed_global(&this, node: VarDecl*, init_expr: ExpressionNode*) -> void {
-        const name: string = this.resolve(node.name);
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0648_FREESTANDING_GLOBAL_NOT_CONSTANT,
-            fmt::format("global `%s` of a freestanding program is initialized by a value computed at program start", name));
-        d = d.at_with_label(init_expr.span, "not a constant");
-        d = d.with_note("a freestanding program's entry calls `main` directly, and nothing computes a global's value before it");
-        d = d.help("initialize it with a constant (a number, `null`, a string literal, or array and struct literals of those writing every field) and assign the computed value at the start of `main`");
-        this.diag.emit(d);
     }
 
     /// The function that computes the module's started globals, opened with
@@ -2225,13 +2198,19 @@ type struct DeclarationEmitter {
     try_const_struct(&this, mapper: TypeMapper*, layout: Type*,
                      sl: StructExpr*, ty: LType) -> LValue {
         if (sl == null) { return LValue::null(); }
-        const n: u32 = llvm::LLVMCountStructElementTypes(ty.raw);
-        if (n == 0 || mapper == null || layout == null) { return LValue::null(); }
+        if (mapper == null || layout == null) { return LValue::null(); }
         // Every field initialized.  A partial literal declines: filling only
         // some fields here would silently define the rest as zero.
         mut field_count: i64 = -1;
         if (layout.kind == TypeKind::Struct) { field_count = layout.as_struct().fields.length(); }
         if (field_count < 0 || sl.field_inits.length() != field_count) { return LValue::null(); }
+        // A struct with no fields has one value, and its literal writes
+        // every field there is.  One whose fields all take no storage still
+        // has values to compute, which may run code, so it declines.
+        const n: u32 = llvm::LLVMCountStructElementTypes(ty.raw);
+        if (n == 0) {
+            return if (field_count == 0) { LType::const_null(ty) } else { LValue::null() };
+        }
         const buf: mut void* = libc::malloc((n as u64) * 8);
         const slots: mut (mut void*)* = buf as mut (mut void*)*;
         // Zero every element first, so any padding element is a well-formed
@@ -2306,10 +2285,11 @@ type struct DeclarationEmitter {
         return LValue::null();
     }
 
-    /// A constant pointer of type `ty` from a `null` literal or a string
-    /// literal (the address of its interned bytes), with one cast around the
-    /// literal peeled, as `"..." as u8*` is written; any other expression is
-    /// not a pointer constant here, and answers an invalid value.
+    /// A constant pointer of type `ty` from a `null` literal, a string
+    /// literal (the address of its interned bytes) or a function's name (its
+    /// address), with one cast around it peeled, as `"..." as u8*` is
+    /// written; any other expression is not a pointer constant here, and
+    /// answers an invalid value.
     ///
     /// A string literal must answer its address rather than decline: a
     /// declined global is zeroed and filled in by the startup constructor,
@@ -2319,6 +2299,10 @@ type struct DeclarationEmitter {
         const ce: CastExpr* = ExpressionNode::cast_of(expr);
         if (ce != null) {
             expr = ce.expression;
+        }
+        const pinned: CalleePin = ConstEval::named_function(expr);
+        if (pinned.is_some()) {
+            return this.resolver.resolve_pinned(pinned);
         }
         const lit: LiteralExpr* = ExpressionNode::literal_of(expr);
         if (lit == null) { return LValue::null(); }

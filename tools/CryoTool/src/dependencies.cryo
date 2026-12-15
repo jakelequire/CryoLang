@@ -1,0 +1,349 @@
+///! Dependencies
+///!
+///! `cryo fetch`, `update`, `add` and `remove`: resolving the project's
+///! `[dependencies]` and the C libraries it and they declare, downloading
+///! what the cache does not hold, and writing its `cryoconfig.lock`.
+
+namespace tool::dependencies;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::fmt;
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::io::error::{ IoError };
+import compiler::command_line::arguments::{ ParsedArgs };
+import compiler::deps::dep_resolver::{ DepResolver, ResolveMode, ResolveOutcome, ResolveSession };
+import compiler::deps::native::{ NativeLibraries, NativeRequest };
+import compiler::deps::registry_index::{ PublishedPackage, RegistryNeeds };
+import compiler::deps::semver::{ Requirement, Version };
+import compiler::project_config::{ DepKind, ProjectConfig };
+import compiler::utils::build_stamp::{ BuildStamp };
+import tool::configuration_text::{ ConfigurationText };
+import tool::package_store::{ PackageStore };
+import tool::registry::{ Package, Registry };
+
+/// The project in the current directory, and the registry its packages
+/// come from.
+type struct Dependencies {
+    config:   ProjectConfig;
+    /// The path of its cryoconfig.
+    path:     String;
+    registry: Registry;
+    /// What the registry has said of each package asked about.
+    packages: Array<Package>;
+
+    /// The project in the current directory or the nearest above it; `None`
+    /// once the reason there is none is reported.
+    static open(registry: Registry) -> Option<Dependencies> {
+        const path: string = ProjectConfig::find_cryoconfig(".");
+        if (path.length() == 0) {
+            fmt::eprintf("Error: no cryoconfig found in this directory.\n");
+            fmt::eprintf("       run `cryo init` first to scaffold a project.\n");
+            return Option::None;
+        }
+        const config: ProjectConfig = ProjectConfig::parse(path);
+        if (config.error_count > 0) {
+            fmt::eprintf("cryoconfig has %lld schema error(s); fix them before fetching.\n", config.error_count);
+            return Option::None;
+        }
+        return Option::Some(Dependencies {
+            config: config, path: String::from_str(Str::new(path)), registry: registry, packages: Array::new(),
+        });
+    }
+
+    /// `cryo fetch`: resolve every dependency, keeping what the lock pins
+    /// while each entry still accepts it, and put every file a build needs
+    /// in the cache.
+    static fetch(arguments: &ParsedArgs) -> int {
+        return Dependencies::run(arguments, ResolveMode::Fetch);
+    }
+
+    /// `cryo update`: like `fetch`, with nothing kept: every dependency
+    /// moves to the newest its entry accepts.
+    static update(arguments: &ParsedArgs) -> int {
+        return Dependencies::run(arguments, ResolveMode::Update);
+    }
+
+    private static run(arguments: &ParsedArgs, mode: ResolveMode) -> int {
+        const opened: Option<Dependencies> = Dependencies::open(Registry::chosen(arguments));
+        if (opened.is_none()) { return 1; }
+        mut project: Dependencies = opened.unwrap();
+        return if (project.resolve(mode)) { 0 } else { 1 };
+    }
+
+    /// `cryo add NAME [REQUIREMENT]`: write the entry and fetch it.  With no
+    /// requirement the entry accepts the newest version and those that do
+    /// not break it.
+    static add(arguments: &ParsedArgs) -> int {
+        const count: int = arguments.positional_count();
+        if (count < 1 || count > 2) {
+            fmt::eprintln("Error: name one package to add: `cryo add <name> [requirement]`.");
+            return 1;
+        }
+        const opened: Option<Dependencies> = Dependencies::open(Registry::chosen(arguments));
+        if (opened.is_none()) { return 1; }
+        mut project: Dependencies = opened.unwrap();
+        const name: Str = Str::new(arguments.positional_at(0));
+        if (!ProjectConfig::is_package_name(name)) {
+            fmt::eprintln(f"Error: `{name}` is not the name of a package of the registry.");
+            fmt::eprintln("help: a package's name is 1 to 64 characters of `a`-`z`, `0`-`9` and `-`, not starting with `-`");
+            return 1;
+        }
+        for (dependency in project.config.dependencies.iterate_references()) {
+            if (dependency.name.as_str() != name) { continue; }
+            match (dependency.kind) {
+                DepKind::Registry => { }
+                _ => {
+                    fmt::eprintln(f"Error: {project.path} already has a dependency `{name}`, which is not from the registry.");
+                    fmt::eprintln(f"help: take it out first with `cryo remove {name}`");
+                    return 1;
+                }
+            }
+        }
+        const requirement: Option<String> = if (count == 2) { Dependencies::checked_requirement(Str::new(arguments.positional_at(1))) }
+            else { project.requirement_for_newest(name) };
+        if (requirement.is_none() || !project.change_entry(name, &requirement)) { return 1; }
+        fmt::println(f"Added `{name} = \"{requirement.as_reference().unwrap()}\"` to {project.path}");
+        return 0;
+    }
+
+    /// `cryo remove NAME`: take the entry out and write the lock without it.
+    static remove(arguments: &ParsedArgs) -> int {
+        if (arguments.positional_count() != 1) {
+            fmt::eprintln("Error: name one dependency to remove: `cryo remove <name>`.");
+            return 1;
+        }
+        const opened: Option<Dependencies> = Dependencies::open(Registry::chosen(arguments));
+        if (opened.is_none()) { return 1; }
+        mut project: Dependencies = opened.unwrap();
+        const name: Str = Str::new(arguments.positional_at(0));
+        mut found: boolean = false;
+        for (dependency in project.config.dependencies.iterate_references()) {
+            if (dependency.name.as_str() == name) { found = true; }
+        }
+        if (!found) {
+            fmt::eprintln(f"Error: {project.path} has no dependency `{name}`.");
+            return 1;
+        }
+        const nothing: Option<String> = Option::None;
+        if (!project.change_entry(name, &nothing)) { return 1; }
+        fmt::println(f"Removed `{name}` from {project.path}");
+        return 0;
+    }
+
+    /// Write the entry `name` with `requirement`, or take it out when there
+    /// is none, and fetch what the cryoconfig then asks for.  When that fails
+    /// the cryoconfig and the lock are put back as they were, so that a
+    /// change that does not resolve is not left half made.
+    private change_entry(mut &this, name: Str, requirement: &Option<String>) -> boolean {
+        const path: String = this.path.clone();
+        const file: Path = Path::from(path.as_str());
+        const before: String = match (File::read_text(file)) {
+            Result::Ok(text)   => { text }
+            Result::Err(error) => { fmt::eprintln(f"Error: cannot read {path}: {error}"); return false; }
+        };
+        const lock: PathBuf = this.lock_path();
+        const lock_before: Option<String> = if (lock.as_path().exists()) {
+            match (File::read_text(lock.as_path())) {
+                Result::Ok(text)   => { Option::Some(text) }
+                Result::Err(error) => { fmt::eprintln(f"Error: cannot read {lock.as_path().as_str()}: {error}"); return false; }
+            }
+        } else { Option::None };
+        mut edited: ConfigurationText = ConfigurationText::of(before.as_str());
+        match (requirement) {
+            Option::Some(written) => { edited.set_dependency(name, written.as_str()); }
+            Option::None          => { edited.remove_dependency(name); }
+        }
+        match (File::write_text(file, edited.text().as_str())) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { fmt::eprintln(f"Error: cannot write {path}: {error}"); return false; }
+        }
+        this.config = ProjectConfig::parse(path.clone().into_raw());
+        if (this.config.error_count == 0 && this.resolve(ResolveMode::Fetch)) { return true; }
+        match (File::write_text(file, before.as_str())) {
+            Result::Ok(_)      => { fmt::eprintln(f"note: {path} is as it was"); }
+            Result::Err(error) => { fmt::eprintln(f"Error: cannot put {path} back as it was: {error}"); }
+        }
+        mut restored: Result<(), IoError> = Result::Ok(());
+        match (&lock_before) {
+            Option::Some(text) => { restored = File::write_text(lock.as_path(), text.as_str()); }
+            Option::None       => { if (lock.as_path().exists()) { restored = File::remove(lock.as_path()); } }
+        }
+        match (restored) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { fmt::eprintln(f"Error: cannot put {lock.as_path().as_str()} back as it was: {error}"); }
+        }
+        return false;
+    }
+
+    /// The project's lock, beside its cryoconfig.
+    private lock_path(&this) -> PathBuf {
+        return Path::from(this.config.project_root).join("cryoconfig.lock");
+    }
+
+    /// `text`, when it is a version requirement; `None` once it is reported
+    /// that it is not.
+    private static checked_requirement(text: Str) -> Option<String> {
+        if (Requirement::parse(text).is_some()) { return Option::Some(String::from_str(text.trim())); }
+        fmt::eprintln(f"Error: `{text}` is not a version requirement.");
+        fmt::eprintln("help: write the versions accepted as a cryoconfig does: `^1.2`, `~1.2.3`, `>=1.0, <2`");
+        return Option::None;
+    }
+
+    /// The requirement that accepts the newest version of `name` and every
+    /// later one that does not break it; `None` once the reason there is none
+    /// is reported.
+    private requirement_for_newest(mut &this, name: Str) -> Option<String> {
+        if (!this.ask_about(name)) { return Option::None; }
+        const published: PublishedPackage = this.known(name).published();
+        const any: [String] = [String::from_str("*")];
+        match (published.newest(&any, &Dependencies::toolchain())) {
+            Option::Some(newest) => {
+                const version: Version = Version::parse(newest.version.as_str()).unwrap();
+                // Below 0.1.0 every version breaks the one before it.
+                if (version.major == 0 && version.minor == 0) { return Option::Some(f"^{version.text()}"); }
+                return Option::Some(f"^{version.major}.{version.minor}");
+            }
+            Option::None => {
+                fmt::eprintln(f"Error: {name} has no version to choose: each is yanked or a pre-release.");
+                fmt::eprintln(f"help: name the versions to accept, `cryo add {name} <requirement>`; `cryo pkg info {name}` lists them");
+                return Option::None;
+            }
+        }
+    }
+
+    /// Resolve the project in `mode`, asking the registry for what the
+    /// resolution cannot go on without; whether it succeeded.
+    private resolve(mut &this, mode: ResolveMode) -> boolean {
+        const lock: PathBuf = this.lock_path();
+        const nothing: boolean = this.config.dependencies.length() == 0 && this.config.natives.length() == 0;
+        // A lock that names what the project no longer asks for is written
+        // again without it.
+        if (nothing && !lock.as_path().exists()) {
+            fmt::println(f"No dependencies declared in {this.path}; nothing to do.");
+            return true;
+        }
+        mut session: ResolveSession = ResolveSession::open(&this.config, mode, lock.as_path());
+        mut outcome: ResolveOutcome = DepResolver::resolve_in(&session, &this.config, mode, lock.as_path());
+        while (!outcome.failed && !outcome.needs.is_empty()) {
+            if (!this.supply(&session, &outcome.needs)) {
+                fmt::println("Dependency resolution failed.");
+                return false;
+            }
+            outcome = DepResolver::resolve_in(&session, &this.config, mode, lock.as_path());
+        }
+        if (outcome.failed) {
+            fmt::println("Dependency resolution failed.");
+            return false;
+        }
+
+        // Every library is looked for now, and a bundled one compiled, so a
+        // build after this one needs neither.
+        const natives: NativeLibraries = NativeLibraries::resolve(&this.config, &outcome.links,
+            &NativeRequest { triple: Str::new(this.config.target_triple), links: true, look_again: true });
+        if (natives.failed) { return false; }
+        natives.record(lock.as_path(), false);
+        for (mut i: i64 = 0; i < natives.copies.length(); i++) {
+            match (&natives.copies[i].locked) {
+                Option::Some(entry) => { fmt::println(f"`{entry.library}` of `{entry.package}` on {entry.target}: {entry.describe()}"); }
+                Option::None        => { }
+            }
+        }
+        this.warn_of_chosen(&outcome);
+
+        const verb: string = match (mode) {
+            ResolveMode::Update => { "Updated" }
+            _                   => { "Fetched" }
+        };
+        const entries: i64 = outcome.lock.packages.length() + outcome.lock.registry.length();
+        const ending: string = if (entries == 1) { "y" } else { "ies" };
+        fmt::println(f"{verb} {entries} dependency entr{ending}; lockfile written to {lock.as_path().as_str()}");
+        return true;
+    }
+
+    /// Get what `needs` names: each package's versions into the session, and
+    /// each archive's files into the cache.  Whether all of it was got; what
+    /// was not is reported.
+    private supply(mut &this, session: mut ResolveSession*, needs: &RegistryNeeds) -> boolean {
+        mut supplied: boolean = true;
+        for (name in needs.versions.iterate_references()) {
+            if (!this.ask_about(name.as_str())) { supplied = false; continue; }
+            session.index.packages.push(this.known(name.as_str()).published());
+        }
+        for (package in needs.archives.iterate_references()) {
+            match (PackageStore::install(&this.registry, package)) {
+                Result::Ok(_)    => { session.unpacked.push(package.checksum.clone()); }
+                Result::Err(why) => {
+                    fmt::eprintln(f"error: cannot get {package.name} {package.version} from the registry: {why}");
+                    supplied = false;
+                }
+            }
+        }
+        return supplied;
+    }
+
+    /// Ask the registry about `name`, once; whether it answered.
+    ask_about(mut &this, name: Str) -> boolean {
+        for (package in this.packages.iterate_references()) {
+            if (package.name.as_str() == name) { return true; }
+        }
+        match (this.registry.package(name)) {
+            Result::Ok(package) => {
+                if (package.name.as_str() == name) { this.packages.push(package); return true; }
+                fmt::eprintln(f"error: asked about the package `{name}`, {this.registry.service.base} answered about `{package.name}`");
+            }
+            Result::Err(why) => { fmt::eprintln(f"error: cannot ask the registry about `{name}`: {why}"); }
+        }
+        return false;
+    }
+
+    /// What the registry said of `name`, which `ask_about` got.
+    known(&this, name: Str) -> &Package {
+        for (package in this.packages.iterate_references()) {
+            if (package.name.as_str() == name) { return package; }
+        }
+        unreachable();
+    }
+
+    /// Pass on what the registry says of the chosen packages it was asked
+    /// about: that one is deprecated, or a version yanked or made for another
+    /// toolchain.
+    private warn_of_chosen(&this, outcome: &ResolveOutcome) -> void {
+        const toolchain: Version = Dependencies::toolchain();
+        for (chosen in outcome.lock.registry.iterate_references()) {
+            for (package in this.packages.iterate_references()) {
+                if (package.name != chosen.name) { continue; }
+                match (&package.deprecation) {
+                    Option::Some(deprecation) => { fmt::eprintln(f"warning: {package.name} is deprecated: {deprecation.message}"); }
+                    Option::None              => { }
+                }
+                for (version in package.versions.iterate_references()) {
+                    if (version.version != chosen.version) { continue; }
+                    if (version.yanked) {
+                        const reason: String = version.yank_reason.clone().unwrap_or(String::from_str("its owners took it back"));
+                        fmt::eprintln(f"warning: {package.name} {version.version} is yanked: {reason}");
+                    }
+                    const needed: String = version.cryo_requirement.clone().unwrap_or(String::new());
+                    match (Requirement::parse(needed.as_str())) {
+                        Option::Some(requirement) => {
+                            if (!requirement.satisfied_by(&toolchain)) {
+                                fmt::eprintln(f"warning: {package.name} {version.version} says it needs cryo {needed}, and this is {toolchain.text()}");
+                            }
+                        }
+                        Option::None => { }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The version of this toolchain, which a package's `[package] cryo` is
+    /// held against.
+    static toolchain() -> Version {
+        return Version::parse(Str::new(BuildStamp::VERSION)).unwrap();
+    }
+}

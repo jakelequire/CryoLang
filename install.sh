@@ -9,8 +9,9 @@
 #     Downloads the Linux x86_64 release tarball from GitHub Releases (or
 #     takes a local one with --archive), verifies its sha256, installs it
 #     into ~/.cryo, and adds ~/.cryo/bin to PATH via your shell rc.  An
-#     existing install is replaced whole.  The shipped `cryo` and `cryolsp`
-#     are static binaries.  No repo checkout required.
+#     existing install is replaced whole.  The shipped `cryoc` and
+#     `cryolsp` are static binaries, and `cryo` loads the system's OpenSSL
+#     3.  No repo checkout required.
 #
 #     Compiling a program links it with a C compiler.  After installing, the
 #     installer builds a hello-world with the installed compiler; when that
@@ -19,10 +20,11 @@
 #
 #   DEV (--dev) - for working in a cloned repo:
 #       ./install.sh --dev
-#     Symlinks the pinned <repo>/bin/cryo + <repo>/stdlib into a prefix
-#     (default /usr/local).  This is what `make install` runs.  The pin is
-#     put in place first by scripts/fetch-pin.sh: from the cache, or
-#     downloaded from the repository's `pins` release.
+#     Copies the `cryo` and `cryoc` that `make cryo` built into a prefix
+#     (default /usr/local), and symlinks <repo>/stdlib there.  They are
+#     copied because a program finds its stdlib from the directory its own
+#     file is in, and <repo>/compiler/build has none beside it.  `make
+#     install` builds them and runs this; run it again after a change.
 #
 # The compiler finds its stdlib and runtime beside itself
 # (<bindir>/../stdlib, <bindir>/../runtime); no environment variable is set.
@@ -39,10 +41,12 @@
 #       --uninstall       Remove the install, the PATH rc block, and the
 #                         archives it built in the user's cache
 #       --no-modify-path  Don't touch shell rc files (print the line instead)
+#       --upgrade         What `cryo upgrade` runs: replace the install at
+#                         --prefix without asking, and leave PATH alone
 #   DEV (--dev):
-#       --prefix=DIR      Symlink prefix (default: /usr/local)
+#       --prefix=DIR      Install prefix (default: /usr/local)
 #       --no-lsp          Skip the cryolsp symlink
-#       --uninstall       Remove the dev symlinks
+#       --uninstall       Remove what the dev install put there
 #   COMMON:
 #   -y, --yes             Don't ask: confirm the install, and install a
 #                         missing C compiler
@@ -97,7 +101,7 @@ print_banner() {
 }
 
 usage() {
-    sed -n '3,48p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,54p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
 }
 
@@ -112,6 +116,7 @@ INSTALL_LSP=1
 REQ_VERSION=""
 ARCHIVE=""
 MODIFY_PATH=1
+UPGRADE=0
 
 for arg in "$@"; do
     case $arg in
@@ -122,6 +127,7 @@ for arg in "$@"; do
         --version=*)      REQ_VERSION="${arg#--version=}" ;;
         --no-lsp)         INSTALL_LSP=0 ;;
         --no-modify-path) MODIFY_PATH=0 ;;
+        --upgrade)        UPGRADE=1 ;;
         --uninstall)      ACTION="uninstall" ;;
         -h|--help)        usage ;;
         *)                die "unknown argument: $arg (try --help)" ;;
@@ -200,11 +206,23 @@ prod_add_path() {
     log_info "open a new shell or run:  source ${rc/#$HOME/\~}"
 }
 
+# Put back an install that was moved aside and that nothing replaced: the swap
+# failed, or this run or an earlier one was stopped in it.
+prod_restore() {
+    if [ ! -e "$INSTALL_ROOT" ] && [ -e "${INSTALL_ROOT}.old" ]; then mv -T "${INSTALL_ROOT}.old" "$INSTALL_ROOT"; fi
+}
+
+prod_leave() {
+    prod_restore || true
+    rm -rf "$tmp" ${incoming:+"$incoming"}
+}
+
 prod_install() {
     command -v tar  >/dev/null 2>&1 || die "tar is required."
     command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required."
 
-    # `tmp` is global: the EXIT trap that removes it runs after this returns.
+    # `tmp` and `incoming` are global: the EXIT trap that removes them runs
+    # after this returns.
     local target ver tarball url source
     target="$(prod_detect_target)"
     if [ -n "$ARCHIVE" ]; then
@@ -225,20 +243,23 @@ prod_install() {
     prod_refuse_foreign "$INSTALL_ROOT"
     prod_refuse_foreign "${INSTALL_ROOT}.old"
 
-    echo "This installer will:"
-    echo "  • install ${source}"
-    echo "  • verify its sha256 checksum"
-    echo "  • replace the Cryo install at ${INSTALL_ROOT} with it, if there is one"
-    echo "  • add ${INSTALL_ROOT}/bin to PATH via your shell rc"
-    echo "  • check that this machine links programs, and offer to install a C compiler if not"
-    echo
-    if [ $ASSUME_YES -ne 1 ] && [ -t 0 ]; then
-        read -r -p "Continue? [Y/n] " reply
-        case "$reply" in n|N|no|NO) die "cancelled" ;; *) : ;; esac
+    if [ $UPGRADE -eq 0 ]; then
+        echo "This installer will:"
+        echo "  • install ${source}"
+        echo "  • verify its sha256 checksum"
+        echo "  • replace the Cryo install at ${INSTALL_ROOT} with it, if there is one"
+        echo "  • add ${INSTALL_ROOT}/bin to PATH via your shell rc"
+        echo "  • check that this machine links programs, and offer to install a C compiler if not"
+        echo
+        if [ $ASSUME_YES -ne 1 ] && [ -t 0 ]; then
+            read -r -p "Continue? [Y/n] " reply
+            case "$reply" in n|N|no|NO) die "cancelled" ;; *) : ;; esac
+        fi
     fi
 
     tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
+    incoming=""
+    trap prod_leave EXIT
 
     if [ -n "$ARCHIVE" ]; then
         cp "$ARCHIVE" "${tmp}/${tarball}"
@@ -263,16 +284,14 @@ prod_install() {
         log_ok "checksum verified"
     fi
 
-    # Extract into a staging dir (tarball wraps everything in one top dir),
-    # then atomically swap it into place so an upgrade never leaves a
-    # half-written install.
+    # Extract into a staging dir (tarball wraps everything in one top dir).
     log_info "extracting"
     mkdir -p "${tmp}/stage"
     tar -xzf "${tmp}/${tarball}" -C "${tmp}/stage" --strip-components=1
 
     # Refuse to install a tarball that doesn't contain what we expect.
     local required
-    for required in bin/cryo bin/cryolsp stdlib/lib.cryo stdlib/.bin/shipped runtime/lib.cryo \
+    for required in bin/cryo bin/cryoc bin/cryolsp stdlib/lib.cryo stdlib/.bin/shipped runtime/lib.cryo \
                     runtime/.bin/shipped install-dependencies.sh VERSION; do
         [ -e "${tmp}/stage/${required}" ] \
             || die "archive is missing ${required} - corrupted or unexpected layout, refusing to install."
@@ -280,19 +299,27 @@ prod_install() {
     ver="$(cat "${tmp}/stage/VERSION")"
 
     mkdir -p "$(dirname "$INSTALL_ROOT")"
+    # The temporary directory may be on another filesystem, from which a move
+    # is a copy that can fail part way.  So the new tree is completed beside
+    # the install first, and the two renames that follow replace it whole.
+    incoming="$(mktemp -d "${INSTALL_ROOT}.new.XXXXXX")" && mv "${tmp}/stage" "${incoming}/tree" \
+        || die "could not write the new install beside ${INSTALL_ROOT}, so it is unchanged."
+    # The compiler needs nothing of this system; `cryo` needs its OpenSSL,
+    # which install-dependencies.sh sees to.
+    "${incoming}/tree/bin/cryoc" --version >/dev/null 2>&1 \
+        || die "the new cryoc does not start on this machine, so ${INSTALL_ROOT} is unchanged."
+    prod_restore
     rm -rf "${INSTALL_ROOT}.old"
-    [ -e "$INSTALL_ROOT" ] && mv "$INSTALL_ROOT" "${INSTALL_ROOT}.old"
-    mv "${tmp}/stage" "$INSTALL_ROOT"
+    if [ -e "$INSTALL_ROOT" ]; then
+        mv -T "$INSTALL_ROOT" "${INSTALL_ROOT}.old" \
+            || die "could not move ${INSTALL_ROOT} aside, so it is unchanged."
+    fi
+    mv -T "${incoming}/tree" "$INSTALL_ROOT" \
+        || die "could not put the new install at ${INSTALL_ROOT}, so what was there before stays."
     rm -rf "${INSTALL_ROOT}.old"
-    chmod +x "${INSTALL_ROOT}/bin/cryo" 2>/dev/null || true
     log_ok "installed to ${INSTALL_ROOT}"
 
-    # Post-install verification: the installed binary must actually run.
-    local verstr
-    verstr="$("${INSTALL_ROOT}/bin/cryo" --version 2>/dev/null)" \
-        || die "post-install verification failed: '${INSTALL_ROOT}/bin/cryo --version' did not run. The download may be corrupted - re-run the installer."
-
-    prod_add_path "${INSTALL_ROOT}/bin"
+    [ $UPGRADE -eq 1 ] || prod_add_path "${INSTALL_ROOT}/bin"
 
     local linked=1 dependency_arguments=()
     [ $ASSUME_YES -eq 1 ] && dependency_arguments=(--yes)
@@ -305,8 +332,10 @@ prod_install() {
         log_warn "cryo ${ver} is installed, but cannot link programs until this succeeds:"
         log_warn "  ${INSTALL_ROOT}/install-dependencies.sh"
     fi
+    if [ $UPGRADE -eq 1 ]; then [ $linked -eq 1 ]; return; fi
     echo
-    echo "  ${verstr}"
+    # `cryo` does not start where OpenSSL is missing, which is reported above.
+    "${INSTALL_ROOT}/bin/cryo" --version 2>/dev/null | sed 's/^/  /' || true
     echo "  open a new shell (or source your rc) to put cryo on PATH"
     echo "  which install runs:  cryo version --verbose"
     echo "  uninstall:           curl -fsSL https://cryolang.org/install.sh | bash -s -- --uninstall"
@@ -365,15 +394,16 @@ prod_uninstall() {
 }
 
 # ============================================================================
-# DEV MODE - symlink the repo's pinned binary + stdlib (the old behavior)
+# DEV MODE - the programs this checkout built, and a symlink to its stdlib
 # ============================================================================
 dev_run() {
     [ -z "$PREFIX" ] && PREFIX="/usr/local"
 
-    local SCRIPT_PATH REPO_ROOT SRC_BIN SRC_STDLIB SRC_LSP
+    local SCRIPT_PATH REPO_ROOT SRC_BIN SRC_COMPILER SRC_STDLIB SRC_LSP
     SCRIPT_PATH="$(readlink -f "$0")"
     REPO_ROOT="$(dirname "$SCRIPT_PATH")"
-    SRC_BIN="${REPO_ROOT}/bin/cryo"
+    SRC_BIN="${REPO_ROOT}/compiler/build/cryo"
+    SRC_COMPILER="${REPO_ROOT}/compiler/build/cryoc"
     SRC_STDLIB="${REPO_ROOT}/stdlib"
     SRC_LSP=""
     if [ -x "${REPO_ROOT}/bin/cryolsp" ]; then
@@ -383,8 +413,9 @@ dev_run() {
     fi
     [ -f "${REPO_ROOT}/Makefile" ] || die "could not find Makefile at ${REPO_ROOT} - run --dev from a cloned repo (install.sh next to the Makefile)."
 
-    local DEST_BIN DEST_LSP DEST_SHARE DEST_STDLIB
+    local DEST_BIN DEST_COMPILER DEST_LSP DEST_SHARE DEST_STDLIB
     DEST_BIN="${PREFIX}/bin/cryo"
+    DEST_COMPILER="${PREFIX}/bin/cryoc"
     DEST_LSP="${PREFIX}/bin/cryolsp"
     DEST_SHARE="${PREFIX}/share/cryo"
     DEST_STDLIB="${DEST_SHARE}/stdlib"
@@ -402,16 +433,17 @@ dev_run() {
     run() { if [ $USE_SUDO -eq 1 ]; then sudo "$@"; else "$@"; fi; }
 
     if [ "$ACTION" = "install" ]; then
-        sh "${REPO_ROOT}/scripts/fetch-pin.sh" "$SRC_BIN" || die "could not put the pinned compiler in place at $SRC_BIN (see above)."
+        [ -x "$SRC_BIN" ] && [ -x "$SRC_COMPILER" ] || die "$SRC_BIN and $SRC_COMPILER are not built - run \`make cryo\` first."
         [ -f "$SRC_STDLIB/lib.cryo" ] || die "$SRC_STDLIB/lib.cryo not found - is the stdlib in place?"
-        echo "Dev install (symlinks):"
-        echo "  ${DEST_BIN} → ${SRC_BIN}"
+        echo "Dev install (the programs copied, the rest symlinked):"
+        echo "  ${DEST_BIN} from ${SRC_BIN}"
+        echo "  ${DEST_COMPILER} from ${SRC_COMPILER}"
         [ $INSTALL_LSP -eq 1 ] && [ -n "$SRC_LSP" ] && echo "  ${DEST_LSP} → ${SRC_LSP}"
         echo "  ${DEST_STDLIB} → ${SRC_STDLIB}"
         echo "  Prefix: ${PREFIX}"
         echo
     else
-        echo "Dev uninstall: remove symlinks under ${PREFIX}"
+        echo "Dev uninstall: remove the programs and symlinks under ${PREFIX}"
         echo
     fi
 
@@ -428,8 +460,12 @@ dev_run() {
 
     if [ "$ACTION" = "install" ]; then
         run mkdir -p "$(dirname "$DEST_BIN")" "$DEST_SHARE"
-        run ln -sfn "$SRC_BIN" "$DEST_BIN"
-        log_ok "linked: ${DEST_BIN}"
+        # Removed first: the one there may be a symlink, or running.
+        run rm -f "$DEST_BIN" "$DEST_COMPILER"
+        run cp "$SRC_BIN" "$DEST_BIN"
+        log_ok "copied: ${DEST_BIN}"
+        run cp "$SRC_COMPILER" "$DEST_COMPILER"
+        log_ok "copied: ${DEST_COMPILER}"
         if [ $INSTALL_LSP -eq 1 ] && [ -n "$SRC_LSP" ]; then
             run ln -sfn "$SRC_LSP" "$DEST_LSP"; log_ok "linked: ${DEST_LSP}"
         fi
@@ -437,10 +473,10 @@ dev_run() {
         log_ok "linked: ${DEST_STDLIB}"
         "$DEST_BIN" --version >/dev/null 2>&1 && log_ok "cryo --version: $("$DEST_BIN" --version)" || log_warn "binary in place but --version failed."
         echo
-        echo "${GREEN}${BOLD}Done.${RESET}  (dev symlink install)"
+        echo "${GREEN}${BOLD}Done.${RESET}  (dev install)"
         command -v cryo >/dev/null 2>&1 || log_warn "add to PATH: export PATH=\"$(dirname "$DEST_BIN"):\$PATH\""
     else
-        for p in "$DEST_BIN" "$DEST_LSP" "$DEST_STDLIB"; do
+        for p in "$DEST_BIN" "$DEST_COMPILER" "$DEST_LSP" "$DEST_STDLIB"; do
             { [ -L "$p" ] || [ -e "$p" ]; } && run rm -f "$p" && log_ok "removed: ${p}"
         done
         [ -d "$DEST_SHARE" ] && [ -z "$(ls -A "$DEST_SHARE" 2>/dev/null || true)" ] && run rmdir "$DEST_SHARE"
@@ -451,12 +487,15 @@ dev_run() {
 # ============================================================================
 # Dispatch
 # ============================================================================
-print_banner
+[ $UPGRADE -eq 1 ] || print_banner
 
 if [ "$MODE" = "dev" ]; then
     dev_run
 else
     INSTALL_ROOT="${PREFIX:-$HOME/.cryo}"
+    # What is put beside the install is named after it.
+    while [ "${INSTALL_ROOT%/}" != "$INSTALL_ROOT" ]; do INSTALL_ROOT="${INSTALL_ROOT%/}"; done
+    [ -n "$INSTALL_ROOT" ] || die "/ is the whole file system. Name a directory with --prefix=<dir>."
     case "$ACTION" in
         install)   prod_install ;;
         uninstall) prod_uninstall ;;

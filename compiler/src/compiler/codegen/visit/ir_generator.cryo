@@ -1467,7 +1467,14 @@ type struct IRGeneratorVisitor {
     /// Materialize a struct literal `{ field: value, ... }` into a stack alloca
     /// and store each field.  Gives the alloca's address as a place; rvalue
     /// users load through it.
-    codegen_struct_literal(mut &this, struct_type: TypeRef, field_names: [SymbolStr], field_pins: [MemberPin], field_values: [LValue], value_types: [TypeRef], site_span: SourceSpan) -> Emitted {
+    ///
+    /// Each field is stored as soon as its value is computed, in the order
+    /// the literal writes them.  A wide aggregate value is then still read
+    /// unchanged from the place it was loaded from when it is stored, and is
+    /// copied from there as bytes; held across a later field's code - a
+    /// second array literal's fill loop - it would be stored as one value,
+    /// whose cost in the backend grows far faster than its width.
+    codegen_struct_literal(mut &this, struct_type: TypeRef, node: StructExpr*, site_span: SourceSpan) -> Emitted {
         mut out: Emitted = Emitted::none();
         const ty: LType = this.cg.type_mapper.map_type(struct_type);
         if (!ty.is_valid()) {
@@ -1506,11 +1513,12 @@ type struct IRGeneratorVisitor {
         if (ult != null && ult.kind == TypeKind::Struct) {
             const ust: StructType* = ult.as_struct();
             if (ust.is_union) {
-                if (field_pins.length() == 1) {
+                if (node.field_inits.length() == 1) {
+                    const union_value: LValue = this.dispatch.codegen_rvalue(&this, node.field_inits[0].value);
                     // The active member is the one sema pinned on the
                     // initializer.
                     mut ufidx: i64 = -1;
-                    match (field_pins[0]) {
+                    match (node.field_inits[0].pin) {
                         MemberPin::Field(ui) => { if (ui < ust.fields.length()) { ufidx = ui; } }
                         _                       => { }
                     }
@@ -1520,7 +1528,7 @@ type struct IRGeneratorVisitor {
                         if (uflty.is_valid()) {
                             const ucast: LValue = this.cg.builder.build_bitcast(
                                 alloca, LType::pointer_to(uflty), "unioninit");
-                            this.cg.builder.build_store(field_values[0], ucast);
+                            this.cg.builder.build_store(union_value, ucast);
                         }
                     }
                 }
@@ -1535,9 +1543,11 @@ type struct IRGeneratorVisitor {
         // Each initializer carries the coordinates of the field it names, and
         // the slot is computed from them by the routine the body was built
         // from.  Nothing here searches a field list by the name.
-        for (mut i: i64 = 0; i < field_pins.length(); i++) {
+        for (mut i: i64 = 0; i < node.field_inits.length(); i++) {
+            const init: FieldInit = node.field_inits[i];
+            mut val: LValue = this.dispatch.codegen_rvalue(&this, init.value);
             mut p_index: i64 = -1;
-            match (field_pins[i]) {
+            match (init.pin) {
                 MemberPin::Field(ix) => { p_index = ix; }
                 _                    => { }
             }
@@ -1554,19 +1564,18 @@ type struct IRGeneratorVisitor {
                 this.cg.diag.emit_error_at_span(
                     ErrorCode::E0638_INVALID_STRUCT_INITIALIZATION,
                     fmt::format("codegen: struct literal field `%s` has no slot in the resolved struct type (no field pin from sema, or the type did not monomorphize to a concrete layout)",
-                           this.cg.resolve(field_names[i])),
+                           this.cg.resolve(init.field_name)),
                     site_span);
                 continue;
             }
             const slot: u32 = pin_slot as u32;
             const gep: LValue = this.cg.builder.build_struct_gep(ty, alloca, slot, "field");
-            mut val: LValue = field_values[i];
             if (val.is_valid()) {
                 // The value at the field's type: a narrower number widens
                 // to it, or a full slot would hold stale upper bytes.
                 const field_llvm_ty: mut void* = llvm::LLVMStructGetTypeAtIndex(ty.raw, slot);
                 if (field_llvm_ty != null) {
-                    val = this.cg.expr_ops.convert_number(val, value_types[i], LType { raw: field_llvm_ty });
+                    val = this.cg.expr_ops.convert_number(val, init.value.resolved_type, LType { raw: field_llvm_ty });
                 }
             }
             this.cg.builder.build_store(val, gep);
@@ -1887,19 +1896,7 @@ type struct IRGeneratorVisitor {
         // Use the sema-tagged `resolved_type`: it is the type sema resolved the
         // literal to from the name layer's stamp, and codegen does not resolve
         // the spelling again.
-        const type_ref: TypeRef = e.resolved_type;
-        mut field_names: [SymbolStr] = [];
-        mut field_pins: [MemberPin] = [];
-        mut field_values: [LValue] = [];
-        mut value_types: [TypeRef] = [];
-        for (mut i: i64 = 0; i < node.field_inits.length(); i++) {
-            const init: FieldInit = node.field_inits[i];
-            field_names.push(init.field_name);
-            field_pins.push(init.pin);
-            field_values.push(this.dispatch.codegen_rvalue(&this,init.value));
-            value_types.push(init.value.resolved_type);
-        }
-        return this.codegen_struct_literal(type_ref, field_names, field_pins, field_values, value_types, e.span);
+        return this.codegen_struct_literal(e.resolved_type, node, e.span);
     }
 
     /// Array literal: delegate to ArrayLitEmitter, which handles all three

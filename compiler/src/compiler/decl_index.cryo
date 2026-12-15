@@ -211,8 +211,8 @@ type struct ExternDeclaration {
     symbol:       SymbolStr;
     /// The declaration's own key, which a report names.
     key:          SymbolStr;
-    /// Its function type's key.
-    signature:    u64;
+    /// Its function type.
+    signature:    TypeRef;
     /// Where it is written.
     span:         SourceSpan;
     /// Whether a module of the package being built declares it.
@@ -439,6 +439,11 @@ private:
     // function its roots reach names them, so no module defines or
     // declares them (`compiler::codegen::reachable_instances`).
     omitted_symbols:       HashSet<u32, GlobalAllocator, FnvHasher>;
+
+    // The entries, by slot, of the `![weak]` definitions another module's
+    // definition of the link name replaces (`compiler::link_names`).  Not by
+    // symbol: the two entries have one.
+    yielded_entries:       HashSet<u32, GlobalAllocator, FnvHasher>;
 public:
 
     // --- Module reachability and declaration visibility --------------------
@@ -511,6 +516,7 @@ public:
             symbol_arena:          null,
             symbols_settled:       false,
             omitted_symbols:       HashSet::<u32, GlobalAllocator, FnvHasher>::new(),
+            yielded_entries:       HashSet::<u32, GlobalAllocator, FnvHasher>::new(),
             prelude_modules:    [],
             refused_methods:    HashMap::<FamilySlot, boolean, GlobalAllocator, FnvHasher>::new(),
             overload_tag:       g_overload_index_tags,
@@ -773,9 +779,10 @@ public:
         this.inline_bodies.insert(this.slot_of(id) as u32, body);
     }
 
-    /// The `![inline]` body entry `id` names, if it was recorded.
+    /// The `![inline]` body entry `id` names, if it was recorded and is the
+    /// one a call runs.
     inline_body(&this, id: OverloadId) -> Option<InlineBody> {
-        if (!id.is_valid()) { return Option::None; }
+        if (!id.is_valid() || this.yields(id)) { return Option::None; }
         return this.inline_bodies.get(&(this.slot_of(id) as u32));
     }
 
@@ -790,6 +797,22 @@ public:
         if (this.omitted_symbols.length() == 0 || !id.is_valid()) { return false; }
         return this.omitted_symbols.contains(&this.entry_symbol(id).spelling().id);
     }
+
+    /// Leave entry `id`'s `![weak]` definition out: another module's
+    /// definition of its link name is the one every call runs.
+    yield_definition(mut &this, id: OverloadId) -> void {
+        if (id.is_valid()) { this.yielded_entries.insert(this.slot_of(id) as u32); }
+    }
+
+    /// Whether another module's definition replaces entry `id`'s.
+    yields(&this, id: OverloadId) -> boolean {
+        if (this.yielded_entries.length() == 0 || !id.is_valid()) { return false; }
+        const slot: u32 = this.slot_of(id) as u32;
+        return this.yielded_entries.contains(&slot);
+    }
+
+    /// Whether the module entry `id` is written in emits its definition.
+    emits_definition(&this, id: OverloadId) -> boolean { return !this.omits(id) && !this.yields(id); }
 
     /// The method entry `id` was registered for; null when it names a
     /// function or no node.
@@ -1032,20 +1055,21 @@ public:
     note_extern_symbol(mut &this, sym: SymbolStr, key: SymbolStr, func_type_ref: TypeRef,
                        span: SourceSpan, local: boolean) -> void {
         this.extern_declarations.push(ExternDeclaration {
-            symbol: sym, key: key, signature: func_type_ref.key(), span: span, local: local,
+            symbol: sym, key: key, signature: func_type_ref, span: span, local: local,
             differs_from: SymbolStr::empty(),
         });
     }
 
     /// Every extern block declaration of the package being built whose C
-    /// symbol another recorded declaration gives a different Cryo signature
-    /// (W0011), each with the first such other declaration in source order
-    /// as `differs_from`, sorted by where they are written.  The answer reads
-    /// every declaration of the build, so it is the same whatever order the
-    /// modules registered theirs in.  An identical redeclaration shares the
-    /// interned function type and is not a clash; an intrinsic reaching the
-    /// same symbol is not an extern block and is not recorded.
-    extern_signature_clashes(&this) -> [ExternDeclaration] {
+    /// symbol another recorded declaration gives a signature C sees as
+    /// different (`TypeArena.same_at_the_c_boundary`) (W0011), each with the
+    /// first such other declaration in source order as `differs_from`, sorted
+    /// by where they are written.  The answer reads every declaration of the
+    /// build, so it is the same whatever order the modules registered theirs
+    /// in.  A redeclaration C sees as the same - the same header imported in
+    /// two modules, a `char*` written `u8*` - is not a clash; an intrinsic
+    /// reaching the same symbol is not an extern block and is not recorded.
+    extern_signature_clashes(&this, arena: TypeArena*) -> [ExternDeclaration] {
         mut ordered: [ExternDeclaration] = [];
         for (mut i: i64 = 0; i < this.extern_declarations.length(); i++) { ordered.push(this.extern_declarations[i]); }
         ordered.sort_by((left: &ExternDeclaration, right: &ExternDeclaration) -> Ordering {
@@ -1058,7 +1082,8 @@ public:
         for (mut i: i64 = 0; i < ordered.length(); i++) {
             if (!ordered[i].local) { continue; }
             for (mut j: i64 = 0; j < ordered.length(); j++) {
-                if (ordered[j].symbol.id == ordered[i].symbol.id && ordered[j].signature != ordered[i].signature) {
+                if (ordered[j].symbol.id == ordered[i].symbol.id
+                    && !arena.same_at_the_c_boundary(ordered[j].signature, ordered[i].signature)) {
                     mut clash: ExternDeclaration = ordered[i];
                     clash.differs_from = ordered[j].key;
                     clashes.push(clash);
@@ -1334,12 +1359,13 @@ public:
             // codegen (see method_receiver_kind).
             const span: SourceSpan = if (func_decl.has_name_span()) { func_decl.name_span } else { func_decl.span };
             // A method bound with `![symbol("sym")]` (the C++ binding generator)
-            // resolves to the foreign mangled symbol, not the Cryo mangling - so
+            // resolves to the foreign mangled symbol, and one marked
+            // `![no_mangle]` to its bare name, not the Cryo mangling - so
             // register THAT as the DI symbol, making every consuming module emit
             // it for the cross-module extern.  Read from the parsed directive on
             // the MethodDecl (DirectiveProcessing runs later than this pass).
-            // Empty for an ordinary method -> Cryo mangling, byte-unchanged.
-            const link_str: string = method_decl.link_directive_symbol();
+            // Empty for an ordinary method -> Cryo mangling.
+            const link_str: string = method_decl.link_directive_symbol(intern.resolve(func.name));
             // The entry is the declaration's identity: stamped on the node
             // so every consumer holding the node - the definition emitter,
             // a call sema or mono binds to it - reads the symbol and

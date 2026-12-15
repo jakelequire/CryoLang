@@ -39,7 +39,8 @@ trap 'rm -rf "$work"' EXIT
 unzip -q "$ZIP" -d "${work}/zip"
 tree="$(find "${work}/zip" -mindepth 1 -maxdepth 1 -type d)"
 [ "$(printf '%s\n' "$tree" | wc -l)" -eq 1 ] || { echo "error: the zip does not hold exactly one top directory" >&2; exit 1; }
-for required in bin/cryo.exe bin/cryolsp.exe bin/LLVM-C.dll bin/libclang.dll stdlib/.bin/shipped runtime/.bin/shipped \
+for required in bin/cryo.exe bin/cryoc.exe bin/cryolsp.exe bin/LLVM-C.dll bin/libclang.dll \
+                bin/libssl-4-x64.dll bin/libcrypto-4-x64.dll stdlib/.bin/shipped runtime/.bin/shipped \
                 install-dependencies.ps1 user-setup.ps1 VERSION LICENSE; do
     [ -e "${tree}/${required}" ] || { echo "error: the zip holds no ${required}" >&2; exit 1; }
 done

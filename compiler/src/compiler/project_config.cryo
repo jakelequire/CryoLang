@@ -15,6 +15,7 @@ import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::ffi::libc;
 import std::core::mem;
+import std::core::slice::{ Slice };
 import compiler::utils::keyword::{ Keyword };
 import compiler::deps::git_url::{ GitUrl };
 import compiler::deps::semver::{ Requirement, Version };
@@ -138,6 +139,9 @@ type enum DepKind with [Clone] {
     /// Remote git repository fetched into the global cryo cache and
     /// pinned by `cryoconfig.lock`.
     Git;
+    /// A package of the registry, named by the entry's key, unpacked in the
+    /// global cryo cache and pinned by `cryoconfig.lock`.
+    Registry;
     /// Schema error.  The parser emitted a diagnostic; downstream
     /// resolution treats this as a hard failure.
     Invalid;
@@ -171,11 +175,17 @@ implement enum GitRefKind {
     }
 }
 
-/// One entry in `[dependencies]`.  Two forms are accepted:
+/// One entry in `[dependencies]`.  Three forms are accepted:
 ///
+///   <name> = "<requirement>"
+///   <name> = { version = "<requirement>" }
 ///   <name> = { path = "<rel>" [, version = "<requirement>"] }
 ///   <name> = { git  = "<url>" [, (tag | branch | rev) = "<ref>"]
 ///              [, version = "<requirement>"] [, subdir = "<sub>"] }
+///
+/// **Registry deps**, the first form however it is written, are the
+/// package of that name in the registry.  `cryoconfig.lock` pins its version
+/// and its archive's checksum, and a build reads its files from the cache.
 ///
 /// **Path deps** are resolved against the consumer's project root and
 /// must contain their own `cryoconfig`.
@@ -188,7 +198,8 @@ implement enum GitRefKind {
 /// `version` never selects a commit: it is a requirement the library's own
 /// `[lib] version` must meet, checked on every fetch and build.
 ///
-/// The name is local to the cryoconfig that writes it: an import names a
+/// The name of a path or git entry is local to the cryoconfig that writes
+/// it, and a registry entry's is the package's.  Either way an import names a
 /// dependency's modules by the namespaces its files declare.
 type struct Dependency with [Clone] {
     name:  String;
@@ -196,14 +207,14 @@ type struct Dependency with [Clone] {
 
     // ---- Path deps ----
     /// Filesystem path relative to the consumer's project root.
-    /// Empty for git deps.
+    /// Empty for git and registry deps.
     path:  String;
 
     // ---- Git deps ----
-    /// `https://...`, `git@...:...`, etc.  Empty for path deps.
+    /// `https://...`, `git@...:...`, etc.  Empty for path and registry deps.
     git_url:  String;
     /// Which of `tag`/`branch`/`rev` was supplied; `None` for none of them
-    /// (the default branch) and for path deps.
+    /// (the default branch) and for path and registry deps.
     ref_kind: GitRefKind;
     /// The literal value of whichever ref-key was supplied.
     ref_val:  String;
@@ -218,7 +229,7 @@ type struct Dependency with [Clone] {
     static named(name: str::Str) -> Dependency {
         return Dependency {
             name:     String::from_str(name),
-            kind:     DepKind::Path,  // overwritten by parse_inline_table_into_dep
+            kind:     DepKind::Path,  // overwritten by parse_dependency_value
             path:     String::new(),
             git_url:  String::new(),
             ref_kind: GitRefKind::None,
@@ -227,6 +238,14 @@ type struct Dependency with [Clone] {
             subdir:   String::new(),
         };
     }
+}
+
+/// One `[dependencies]` entry, as an edge between packages: the package
+/// whose cryoconfig writes it and the package it names, each by identity.
+/// The program's identity is the empty string.
+type struct PackageDeclaration {
+    declarer: String;
+    declared: String;
 }
 
 /// One `[vendor.<Name>]` project pin.  Locks `import vendor::<Name>` for this
@@ -253,6 +272,200 @@ type struct VendorPin {
 
     static empty(name: string) -> VendorPin {
         return VendorPin { name: name, triple: "" };
+    }
+}
+
+/// The C source a package bundles for one of its native libraries, the
+/// `[native.<name>.bundled]` section: what is compiled when the system has
+/// no copy of the library, or the program asks for this one.
+type struct BundledSource with [Clone] {
+    /// The directory of the source, below the package's.
+    source_dir:   String;
+    /// The files compiled, each relative to `source_dir`; the last segment
+    /// of one may hold `*`, which stands for any run of characters
+    /// (`lib/common/*.c`).
+    files:        [String];
+    /// The `-I` directories, each relative to `source_dir`.
+    include_dirs: [String];
+    /// The `-D` macros, `NAME` or `NAME=VALUE`.
+    defines:      [String];
+
+    static empty() -> BundledSource {
+        return BundledSource { source_dir: String::new(), files: [], include_dirs: [], defines: [] };
+    }
+}
+
+/// Which copy of a native library a program asks for.
+type enum NativeUse with [Clone] {
+    /// The system's copy when it has one, else the bundled source.
+    SystemFirst;
+    /// `use = "system"`: the system's copy and no other.
+    System;
+    /// `use = "bundled"`: the bundled source, whatever the system has.
+    Bundled;
+}
+
+/// One `[native.<name>]` section: a C library the package uses, where a copy
+/// of it is found, and the headers its bindings are generated from.  The
+/// package's own files import them as `vendor::<name>`; the name is the
+/// package's, so two packages that each declare `zstd` have one each, and
+/// the machine's vendor registry is not asked for a name the package
+/// declares.
+type struct NativeLibrary with [Clone] {
+    name:    String;
+    /// The headers bound, as an `#include` names them.
+    headers: [String];
+    /// The libraries linked when the system's copy is used, each as `-l`
+    /// takes it.  Empty when the system's copy is never looked for.
+    system:  [String];
+    /// `None` when the package bundles no source.
+    bundled: Option<BundledSource>;
+    /// What the section's `use` asks for.  Only the program's own cryoconfig
+    /// decides it, for every package's library of this name.
+    choice:  NativeUse;
+
+    static named(name: Str) -> NativeLibrary {
+        return NativeLibrary {
+            name: String::from_str(name), headers: [], system: [],
+            bundled: Option::None, choice: NativeUse::SystemFirst,
+        };
+    }
+
+    /// Whether the section declares a library, rather than only saying with
+    /// `use` which copy of a dependency's the program wants.
+    declares(&this) -> boolean {
+        return this.headers.length() > 0 || this.system.length() > 0 || this.bundled.is_some();
+    }
+
+    /// Report what is wrong with the section, and answer how many errors
+    /// that was.  Every name and path here reaches a C compiler's command
+    /// line or the cache, so each is held to its own small alphabet, and a
+    /// path stays inside the package.
+    report_errors(&this) -> i64 {
+        const section: String = f"[native.{this.name}]";
+        mut errors: i64 = 0;
+        if (!NativeLibrary::is_identifier(this.name.as_str())) {
+            fmt::eprintln(f"error: {section}: `{this.name}` cannot be imported as `vendor::{this.name}`");
+            fmt::eprintln("  help: a native library's name is letters, digits and `_`, and does not start with a digit");
+            errors++;
+        }
+        if (!this.declares()) { return errors; }
+        if (this.headers.length() == 0) {
+            fmt::eprintln(f"error: {section} names no headers");
+            fmt::eprintln("  help: name the headers its bindings are generated from: `headers = [\"zstd.h\"]`");
+            errors++;
+        }
+        for (mut i: i64 = 0; i < this.headers.length(); i++) {
+            errors += NativeLibrary::report_path(section.as_str(), "headers", this.headers[i].as_str());
+        }
+        for (mut i: i64 = 0; i < this.system.length(); i++) {
+            if (!NativeLibrary::is_library_name(this.system[i].as_str())) {
+                fmt::eprintln(f"error: {section} system: `{this.system[i]}` is not a library's name");
+                fmt::eprintln("  help: write the name the linker takes after `-l`: `system = \"zstd\"`");
+                errors++;
+            }
+        }
+        if (this.system.length() == 0 && this.bundled.is_none()) {
+            fmt::eprintln(f"error: {section} names no copy of the library to use");
+            fmt::eprintln(f"  help: name the system's library with `system = \"...\"`, or the source the package bundles in [native.{this.name}.bundled]");
+            errors++;
+        }
+        match (&this.bundled) {
+            Option::Some(source) => {
+                const bundled: String = f"[native.{this.name}.bundled]";
+                if (source.source_dir.is_empty() || source.files.length() == 0) {
+                    fmt::eprintln(f"error: {bundled} needs both `source_dir` and `files`");
+                    fmt::eprintln("  help: `source_dir = \"native/zstd\"` and `files = [\"lib/common/*.c\"]`");
+                    errors++;
+                }
+                if (source.source_dir.length() > 0) {
+                    errors += NativeLibrary::report_path(bundled.as_str(), "source_dir", source.source_dir.as_str());
+                }
+                for (mut i: i64 = 0; i < source.files.length(); i++) {
+                    errors += NativeLibrary::report_source_file(bundled.as_str(), source.files[i].as_str());
+                }
+                for (mut i: i64 = 0; i < source.include_dirs.length(); i++) {
+                    errors += NativeLibrary::report_path(bundled.as_str(), "include_dirs", source.include_dirs[i].as_str());
+                }
+                for (mut i: i64 = 0; i < source.defines.length(); i++) {
+                    const macro_name: Str = match (source.defines[i].split_once("=")) {
+                        Option::Some(parts) => { parts.first }
+                        Option::None        => { source.defines[i].as_str() }
+                    };
+                    if (!NativeLibrary::is_identifier(macro_name)) {
+                        fmt::eprintln(f"error: {bundled} defines: `{source.defines[i]}` defines no macro");
+                        fmt::eprintln("  help: write `NAME` or `NAME=VALUE`");
+                        errors++;
+                    }
+                }
+            }
+            Option::None => { }
+        }
+        if (errors == 0 && this.choice == NativeUse::System && this.system.length() == 0) {
+            fmt::eprintln(f"error: {section} asks for the system's copy and names no `system` library");
+            errors++;
+        }
+        if (errors == 0 && this.choice == NativeUse::Bundled && this.bundled.is_none()) {
+            fmt::eprintln(f"error: {section} asks for the bundled source, and the package bundles none");
+            errors++;
+        }
+        return errors;
+    }
+
+    /// Whether `text` is a C identifier.
+    static is_identifier(text: Str) -> boolean {
+        const bytes: &Slice<u8> = text.as_bytes();
+        if (bytes.length() == 0 || bytes[0].is_digit()) { return false; }
+        for (mut i: i64 = 0; i < bytes.length(); i++) {
+            if (!(bytes[i] as char).is_alphanumeric() && bytes[i] != '_' as u8) { return false; }
+        }
+        return true;
+    }
+
+    /// Whether `text` is a name `-l` takes: letters, digits and `.`, `_`,
+    /// `+`, `-`, not starting with `-`.
+    static is_library_name(text: Str) -> boolean {
+        const bytes: &Slice<u8> = text.as_bytes();
+        if (bytes.length() == 0 || bytes[0] == '-' as u8) { return false; }
+        for (mut i: i64 = 0; i < bytes.length(); i++) {
+            const c: char = bytes[i] as char;
+            if (!c.is_alphanumeric() && c != '.' && c != '_' && c != '+' && c != '-') { return false; }
+        }
+        return true;
+    }
+
+    /// Report `path`, a value of `key` in `section`, when it is not a path
+    /// below the directory it is written from, and answer how many errors
+    /// that was.
+    static report_path(section: Str, key: Str, path: Str) -> i64 {
+        mut inside: boolean = !path.is_empty() && !path.starts_with("-")
+            && !path.starts_with("/") && !Path::is_absolute_str(path);
+        const bytes: &Slice<u8> = path.as_bytes();
+        for (mut i: i64 = 0; i < bytes.length(); i++) {
+            const c: char = bytes[i] as char;
+            if (!c.is_alphanumeric() && c != '.' && c != '_' && c != '+' && c != '-' && c != '/') { inside = false; }
+        }
+        for (segment in path.split("/")) {
+            if (segment == Str::new("..")) { inside = false; }
+        }
+        if (inside) { return 0; }
+        fmt::eprintln(f"error: {section} {key}: `{path}` is not a path inside the package");
+        fmt::eprintln("  help: write it relative, with `/`, from letters, digits and `.`, `_`, `+`, `-`, and without `..`");
+        return 1;
+    }
+
+    /// `report_path` for a value of `files`: a C or assembly file, whose
+    /// last segment may hold `*`.
+    static report_source_file(section: Str, pattern: Str) -> i64 {
+        const slash: i64 = pattern.find_last("/").unwrap_or(-1);
+        const directory: Str = pattern.byte_substring(0, slash + 1);
+        const name: String = pattern.byte_substring(slash + 1, pattern.length()).replace("*", "x");
+        const errors: i64 = NativeLibrary::report_path(section, "files", f"{directory}{name}".as_str());
+        if (errors > 0) { return errors; }
+        if (name.ends_with(".c") || name.ends_with(".s") || name.ends_with(".S")) { return 0; }
+        fmt::eprintln(f"error: {section} files: `{pattern}` is not C source");
+        fmt::eprintln("  help: a bundled library is built from `.c`, `.s` and `.S` files; name them, not a directory or an archive");
+        return 1;
     }
 }
 
@@ -366,7 +579,8 @@ type struct ProjectConfig {
     /// per platform without the host build dragging the wrong libs into
     /// a cross-compile.  Same three roles (system -> `-l`, search ->
     /// `-L`, static -> verbatim path) as the common set.  Consumed in
-    /// `run_linking` (codegen/passes.cryo) after the common loops.
+    /// `run_linking` (codegen/passes.cryo), each role after the common
+    /// set's.
     link_system_unix:     [string];
     link_search_unix:     [string];
     link_static_unix:     [string];
@@ -410,6 +624,9 @@ type struct ProjectConfig {
     /// for that library.  Empty when the project pins no vendor libs.
     /// See `VendorPin`.
     vendor_pins: [VendorPin];
+
+    /// Every `[native.<name>]` section, in the order written.
+    natives: [NativeLibrary];
 
     /// Every `[profile.<name>]` table, in the order written.
     profile_tables: [ProfileTable];
@@ -475,6 +692,7 @@ type struct ProjectConfig {
             libs:         [],
             dependencies: [],
             vendor_pins:  [],
+            natives:      [],
             profile_tables: [],
             test_format:  "",
             test_color:   "",
@@ -603,6 +821,9 @@ type struct ProjectConfig {
         // Index into config.profile_tables for the current `[profile.<name>]`
         // section, or -1 when not inside one.
         mut current_profile_idx: i64 = -1;
+        // Index into config.natives for the current `[native.<name>]` or
+        // `[native.<name>.bundled]` section, or -1 when not inside one.
+        mut current_native_idx: i64 = -1;
         mut pos: i64 = 0;
         const len: i64 = content.length() as i64;
         const content_text: Str = Str::new(content);
@@ -634,6 +855,7 @@ type struct ProjectConfig {
                     // workspace form, distinct from the singular `[lib]`).
                     current_section = String::from_str(Str::new(trimmed).byte_substring(2, t_len - 2)).into_raw();
                     current_vendor_idx = -1;
+                    current_native_idx = -1;
                     if (current_section.eq("bin")) {
                         config.bins.push(BinTarget::empty());
                         current_bin_idx = config.bins.length() as i64 - 1;
@@ -655,6 +877,17 @@ type struct ProjectConfig {
                     current_lib_idx = -1;
                     current_vendor_idx = -1;
                     current_profile_idx = -1;
+                    current_native_idx = -1;
+                    match (Str::new(current_section).strip_prefix("native.")) {
+                        Option::Some(rest) => {
+                            const name: Str = rest.strip_suffix(".bundled").unwrap_or(rest);
+                            current_native_idx = config.native_section(name);
+                            if (name.length() < rest.length() && config.natives[current_native_idx].bundled.is_none()) {
+                                config.natives[current_native_idx].bundled = Option::Some(BundledSource::empty());
+                            }
+                        }
+                        Option::None => { }
+                    }
                     if (Str::new(current_section).starts_with("profile.")) {
                         const pname: string = String::from_str(
                             Str::new(current_section).byte_substring(8, current_section.length() as i64)).into_raw();
@@ -695,6 +928,11 @@ type struct ProjectConfig {
                     "triple" => { config.vendor_pins[current_vendor_idx].triple = val; }
                     _ => { ProjectConfig::report_unknown_key(current_section, key); }
                 }
+                continue;
+            }
+            if (current_native_idx >= 0) {
+                config.error_count += ProjectConfig::parse_native_key(
+                    &config.natives[current_native_idx], current_section, key, val, raw_val);
                 continue;
             }
             if (current_profile_idx >= 0) {
@@ -855,12 +1093,13 @@ type struct ProjectConfig {
                     }
                 }
                 "dependencies" => {
+                    // KEY = "REQ"                             (registry dep)
                     // KEY = { path = "..." }                  (path dep)
                     // KEY = { git = "...", version = "..." }  (git dep)
                     config.dependencies.push(Dependency::named(str::Str::from(key)));
                     const idx: i64 = config.dependencies.length() as i64 - 1;
                     config.error_count = config.error_count
-                        + ProjectConfig::parse_inline_table_into_dep(raw_val, &config.dependencies[idx]);
+                        + ProjectConfig::parse_dependency_value(raw_val, &config.dependencies[idx]);
                 }
                 "profile" => {
                     // `[profile] default = "debug"|"release"` selects the
@@ -896,7 +1135,60 @@ type struct ProjectConfig {
                 && !Path::from(config.output_dir).is_absolute()) {
             config.output_dir = Path::from(project_root).join(config.output_dir).into_raw();
         }
+        for (mut i: i64 = 0; i < config.natives.length(); i++) {
+            config.error_count += config.natives[i].report_errors();
+        }
         return config;
+    }
+
+    /// The index in `natives` of the library `name`, added when no section
+    /// has named it yet.
+    private native_section(mut &this, name: Str) -> i64 {
+        for (mut i: i64 = 0; i < this.natives.length(); i++) {
+            if (this.natives[i].name.as_str() == name) { return i; }
+        }
+        this.natives.push(NativeLibrary::named(name));
+        return this.natives.length() - 1;
+    }
+
+    /// Read one `key = value` of `section`, `[native.<name>]` or its
+    /// `.bundled`, into `library`; returns the number of errors reported.
+    private static parse_native_key(library: mut NativeLibrary*, section: string, key: string,
+                                    val: string, raw_val: string) -> i64 {
+        mut values: [String] = [];
+        for (text in ProjectConfig::parse_string_array(raw_val)) { values.push(String::from_string(text)); }
+        if (Str::new(section).ends_with(".bundled")) {
+            match (library.bundled.as_mutable_reference()) {
+                Option::Some(source) => {
+                    match (key) {
+                        "source_dir"   => { source.source_dir = String::from_string(val); }
+                        "files"        => { source.files = values; }
+                        "include_dirs" => { source.include_dirs = values; }
+                        "defines"      => { source.defines = values; }
+                        _ => { ProjectConfig::report_unknown_key(section, key); }
+                    }
+                }
+                Option::None => { }
+            }
+            return 0;
+        }
+        match (key) {
+            "headers" => { library.headers = values; }
+            "system"  => { library.system = values; }
+            "use"     => {
+                match (val) {
+                    "system"  => { library.choice = NativeUse::System; }
+                    "bundled" => { library.choice = NativeUse::Bundled; }
+                    _ => {
+                        fmt::eprintln(f"error: [{section}] use: `{val}` is not a copy of the library");
+                        fmt::eprintln("  help: write `use = \"system\"` or `use = \"bundled\"`, or leave it out to take the system's copy when it has one");
+                        return 1;
+                    }
+                }
+            }
+            _ => { ProjectConfig::report_unknown_key(section, key); }
+        }
+        return 0;
     }
 
     /// Build the absolute path to the entry point file.
@@ -1150,6 +1442,36 @@ type struct ProjectConfig {
         return checks;
     }
 
+    /// Derive a namespace identifier from a project name, its first letter
+    /// upper-case when `capitalized`.
+    ///
+    /// Examples:  `hello` -> `Hello` (or `hello`), `my-app` -> `My_app`
+    /// (or `my_app`), `123foo` -> `Foo` (leading non-letters dropped),
+    /// `--` -> `Main` (no usable chars -> fallback).
+    ///
+    /// The first emitted byte is always an ASCII letter; subsequent bytes
+    /// keep letters/digits/underscores and rewrite `-` / space to `_`.
+    /// Anything else is dropped.  The output compiles as-is even when the
+    /// input contains characters the Cryo parser would reject in an
+    /// identifier.
+    static derive_namespace(name: Str, capitalized: boolean) -> String {
+        mut out: String = String::with_capacity(name.length());
+        for (byte in name.as_bytes().iter()) {
+            const ch: char = byte as char;
+            if (out.is_empty()) {
+                // First byte: only letters allowed.  Digits, symbols and
+                // hyphens at the start are skipped.
+                if (ch.is_alpha()) { out.push_byte(if (capitalized) { ch.to_ascii_uppercase() as u8 } else { ch as u8 }); }
+            } else if (ch.is_alphanumeric() || ch == '_') {
+                out.push_byte(ch as u8);
+            } else if (ch == '-' || ch == ' ') {
+                out.push_byte('_' as u8);
+            }
+        }
+        if (out.is_empty()) { return String::from_string("Main"); }
+        return out;
+    }
+
     /// Search for a cryoconfig file starting from `start_dir` and walking upward.
     /// Returns the path to the cryoconfig file, or "" if not found.
     static find_cryoconfig(start_dir_text: string) -> string {
@@ -1272,12 +1594,31 @@ type struct ProjectConfig {
         fmt::eprintln(f"warning: [{section}] ignores unknown key '{key}'");
     }
 
+    /// Parse a `[dependencies]` value, a quoted version requirement or an
+    /// inline table, into `dep`; returns the number of errors reported.  A
+    /// quoted requirement means what the table `{ version = "..." }` does.
+    static parse_dependency_value(raw_text: string, dep: mut Dependency*) -> i64 {
+        const value: Str = Str::new(raw_text).trim();
+        if (!value.starts_with("\"")) { return ProjectConfig::parse_inline_table_into_dep(raw_text, dep); }
+        // A comment may follow the closing quote, as it may a table's brace.
+        mut end: i64 = value.length();
+        match (value.byte_substring(1, value.length()).find("\"")) {
+            Option::Some(closing) => {
+                if (value.byte_substring(closing + 2, value.length()).trim().starts_with("#")) { end = closing + 2; }
+            }
+            Option::None => { }
+        }
+        const table: String = f"{{ version = {value.byte_substring(0, end)} }}";
+        return ProjectConfig::parse_inline_table_into_dep(table.into_raw(), dep);
+    }
+
     /// Parse a `[dependencies]` inline-table value into the supplied
     /// Dependency and validate the schema.  Returns the number of errors
     /// detected; the caller forwards that into `ProjectConfig.error_count`.
     ///
     /// Accepted shapes:
     ///
+    ///   { version = "<requirement>" }
     ///   { path = "<rel>" }
     ///   { git  = "<url>", (version | tag | branch | rev) = "<v>"
     ///                     [, subdir = "<sub>"] }
@@ -1397,8 +1738,20 @@ type struct ProjectConfig {
             errors += 1;
         }
 
-        if (!saw_path && !saw_git) {
-            fmt::eprintln(f"error: dependency '{dep.name}' must specify either `path = \"...\"` or `git = \"...\"`");
+        // An entry naming neither a `path` nor a `git` repository is a
+        // package of the registry, which only its version selects.
+        const in_registry: boolean = !saw_path && !saw_git;
+        if (in_registry && (saw_tag || saw_branch || saw_rev || saw_subdir)) {
+            fmt::eprintln(f"error: dependency '{dep.name}' uses `tag`/`branch`/`rev`/`subdir` without `git` (those are git-only)");
+            fmt::eprintln(f"  help: name the repository, `git = \"...\"`, or write `{dep.name} = \"<version>\"` for the registry's package of that name");
+            errors += 1;
+        } else if (in_registry && !saw_version) {
+            fmt::eprintln(f"error: dependency '{dep.name}' does not say where it comes from");
+            fmt::eprintln(f"  help: write `{dep.name} = \"<version>\"` for a package of the registry, `{{ path = \"...\" }}` for a directory, or `{{ git = \"...\" }}` for a repository");
+            errors += 1;
+        } else if (in_registry && !ProjectConfig::is_package_name(dep.name.as_str())) {
+            fmt::eprintln(f"error: dependency '{dep.name}' is not the name of a package of the registry");
+            fmt::eprintln("  help: a package's name is 1 to 64 characters of `a`-`z`, `0`-`9` and `-`, not starting with `-`; an entry of any other name says its `path` or its `git`");
             errors += 1;
         }
 
@@ -1422,7 +1775,7 @@ type struct ProjectConfig {
                     fmt::eprintln(f"  help: write `version = \"{meant.text()}\"`, which accepts {meant.text()} and the later versions that do not break it");
                 }
                 Option::None => {
-                    fmt::eprintln("  help: a requirement is a version, whole or in part, after an optional `^`, `~` or `=`: `version = \"0.1\"`, `version = \"^1.2.3\"`, `version = \"~1.2\"`");
+                    fmt::eprintln("  help: a requirement is a version, whole or in part, after an optional `^`, `~`, `=`, `>`, `>=`, `<` or `<=`: `\"0.1\"`, `\"^1.2.3\"`, `\"~1.2\"`; `\">=1.2, <1.5\"` joins two, and `\"^1 || ^2\"` accepts either");
                 }
             }
             errors += 1;
@@ -1466,7 +1819,7 @@ type struct ProjectConfig {
                 errors += 1;
             }
         } else {
-            dep.kind = DepKind::Invalid;
+            dep.kind = DepKind::Registry;
         }
 
         if (errors > 0) {
@@ -1474,6 +1827,19 @@ type struct ProjectConfig {
         }
 
         return errors;
+    }
+
+    /// Whether `name` is one the registry gives a package: 1 to 64
+    /// characters of `a`-`z`, `0`-`9` and `-`, not starting with `-`.  It
+    /// names a directory of the cache, so nothing else may reach it.
+    static is_package_name(name: Str) -> boolean {
+        const bytes: &Slice<u8> = name.as_bytes();
+        if (bytes.length() < 1 || bytes.length() > 64 || bytes[0] == '-' as u8) { return false; }
+        for (mut i: i64 = 0; i < bytes.length(); i++) {
+            const lower: boolean = bytes[i] >= 'a' as u8 && bytes[i] <= 'z' as u8;
+            if (!lower && !bytes[i].is_digit() && bytes[i] != '-' as u8) { return false; }
+        }
+        return true;
     }
 
     /// Heuristic: does this look like a URL the user accidentally put in
@@ -1515,6 +1881,7 @@ implement trait Clone for struct ProjectConfig {
         mut libs_c:          [LibTarget]   = [];
         mut deps_c:          [Dependency]  = [];
         mut vendor_pins_c:   [VendorPin]   = [];
+        mut natives_c:       [NativeLibrary] = [];
         for (mut i: i64 = 0; i < this.link_system.length(); i++)   { link_system_c.push(this.link_system[i]); }
         for (mut i: i64 = 0; i < this.link_search.length(); i++)   { link_search_c.push(this.link_search[i]); }
         for (mut i: i64 = 0; i < this.link_static.length(); i++)   { link_static_c.push(this.link_static[i]); }
@@ -1532,6 +1899,7 @@ implement trait Clone for struct ProjectConfig {
         for (mut i: i64 = 0; i < this.libs.length(); i++)          { libs_c.push(this.libs[i]); }
         for (mut i: i64 = 0; i < this.dependencies.length(); i++)  { deps_c.push(this.dependencies[i].clone()); }
         for (mut i: i64 = 0; i < this.vendor_pins.length(); i++)   { vendor_pins_c.push(this.vendor_pins[i]); }
+        for (mut i: i64 = 0; i < this.natives.length(); i++)       { natives_c.push(this.natives[i].clone()); }
         mut profile_tables_c: [ProfileTable] = [];
         for (mut i: i64 = 0; i < this.profile_tables.length(); i++) { profile_tables_c.push(this.profile_tables[i]); }
         return ProjectConfig {
@@ -1573,6 +1941,7 @@ implement trait Clone for struct ProjectConfig {
             libs:          libs_c,
             dependencies:  deps_c,
             vendor_pins:   vendor_pins_c,
+            natives:       natives_c,
             profile_tables: profile_tables_c,
             test_format:   this.test_format,
             test_color:    this.test_color,

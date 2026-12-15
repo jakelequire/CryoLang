@@ -1,0 +1,818 @@
+///! Native Libraries
+///!
+///! Finds a copy of each C library the build's packages declare in a
+///! `[native.<name>]` section: the system's, where the target's C compiler
+///! finds its headers and its linker the library, else the C source the
+///! package bundles, compiled into a static archive in the cache.  No code of
+///! a package runs: the section lists files, and the C compiler that links
+///! the program compiles them.
+///!
+///! `cryo fetch` and every build ask here, so a build after a fetch finds
+///! everything in the cache.  Layout under `<cache_root>/native/`:
+///!
+///!   <package>-<library>-<key>/lib<library>.a  - a bundled library built for
+///!                                one target by one compiler
+///!   found/<key>.json           - where a system library was found, reused
+///!                                while the headers it names are unchanged
+
+namespace compiler::deps::native;
+
+import compiler::deps::cache::{ Cache };
+import compiler::deps::content::{ PackageContent };
+import compiler::deps::dep_resolver::{ DependencyLinks };
+import compiler::deps::lockfile::{ LockedNative, Lockfile };
+import compiler::project_config::{ BundledSource, NativeLibrary, NativeUse, ProjectConfig };
+import compiler::toolchain::{ Archiver, CompilerDriver, DriverFacts, ExecutablePath, HostTriple };
+import compiler::utils::directory_lock::{ DirectoryLock };
+import compiler::utils::log::{ Log, LogArea };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::encoding::json;
+import std::encoding::value::{ Object, Value };
+import std::env;
+import std::fmt;
+import std::fs::directory::{ Directory, DirectoryEntries };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::hash::{ Sha256 };
+import std::process;
+import std::process::child::{ Child };
+import std::process::command::{ Command, Output, Stdio };
+import std::thread;
+
+/// A bundled build's lock older than this was left by a process that died.
+const BUILD_LOCK_EXPIRY_SECONDS: i64 = 3600;
+
+/// Folded into a bundled archive's key: raised when what is built from the
+/// same source changes.
+const BUNDLED_BUILD_VERSION: i64 = 1;
+
+/// What a build asks of its packages' native libraries.
+type struct NativeRequest {
+    /// The target triple; empty for this machine's.
+    triple:     Str;
+    /// Whether the program is linked here, so that a bundled library has to
+    /// be compiled.  A run that stops before the link needs only headers.
+    links:      boolean;
+    /// Whether to look for a system library again although an earlier
+    /// answer is kept, as `cryo fetch` does.
+    look_again: boolean;
+}
+
+/// One package's C library with the copy this build uses.
+type struct NativeCopy with [Clone] {
+    /// The declaring package's identity (`DepKey`); empty for the program.
+    package:      String;
+    /// The declaring package's name.
+    package_name: String;
+    /// The library's name, `[native.<name>]`.
+    library:      String;
+    /// The headers to bind: the system's copies by their whole paths, a
+    /// bundled library's as the section names them.
+    headers:      [String];
+    /// The directory a bundled library's headers and include directories are
+    /// below; empty for a system one.
+    source_path:  String;
+    include_dirs: [String];
+    defines:      [String];
+    /// The C driver asked, whose own include directories the headers'
+    /// `#include` lines are read with; empty when the target has none here.
+    driver:       String;
+    triple:       String;
+    /// What the program links: `-l` names with their `-L` directories, or
+    /// the bundled library's archive.
+    system:       [String];
+    search:       [String];
+    archive:      String;
+    /// What the lock records; `None` when no C compiler was there to ask
+    /// which copy a build would use.
+    locked:       Option<LockedNative>;
+}
+
+/// Where the system keeps its copy of a library.
+type struct SystemCopy with [Clone] {
+    headers: [String];
+    /// `-I` directories `pkg-config` names.
+    include: [String];
+    /// `-L` directories `pkg-config` names.
+    search:  [String];
+    version: String;
+}
+
+/// The native libraries of a build.
+type struct NativeLibraries {
+    copies: [NativeCopy];
+    failed: boolean;
+
+    /// Find a copy of every library the program and its `packages` declare.
+    /// Each one that has none is reported, and `failed` says there was one.
+    static resolve(program: &ProjectConfig, packages: &[DependencyLinks], request: &NativeRequest) -> NativeLibraries {
+        mut found: NativeLibraries = NativeLibraries { copies: [], failed: false };
+        mut sections: i64 = program.natives.length();
+        for (mut p: i64 = 0; p < packages.length(); p++) { sections += packages[p].config.natives.length(); }
+        if (sections == 0) { return found; }
+        const default_driver: string = CompilerDriver::default_for(request.triple);
+        const named: string = if (default_driver.length() == 0) { "" } else { CompilerDriver::or_default(default_driver) };
+        const driver: string = if (ExecutablePath::of_command(named).length() == 0) { "" } else { named };
+        for (mut i: i64 = 0; i < program.natives.length(); i++) {
+            const library: &NativeLibrary = &program.natives[i];
+            if (library.declares()) {
+                found.add(library, library.choice, program, Path::from(program.project_root), Str::new(""), program.project_name, driver, request);
+            } else if (!NativeLibraries::declared_by_a_package(library.name.as_str(), packages)) {
+                fmt::eprintln(f"error: [native.{library.name}] chooses a copy of a library no package of this program declares");
+                fmt::eprintln("  help: remove the section, or name the library's `headers` to declare it here");
+                found.failed = true;
+            }
+        }
+        for (mut p: i64 = 0; p < packages.length(); p++) {
+            const package: &DependencyLinks = &packages[p];
+            const directory: PathBuf = if (Path::is_absolute_str(package.directory.as_str())) { PathBuf::from(package.directory.as_str()) }
+                else { Path::from(program.project_root).join(package.directory.as_str()) };
+            const name: Str = if (package.config.lib.is_present()) { Str::new(package.config.lib.name) } else { package.name.as_str() };
+            for (mut i: i64 = 0; i < package.config.natives.length(); i++) {
+                const library: &NativeLibrary = &package.config.natives[i];
+                if (!library.declares()) { continue; }
+                found.add(library, NativeLibraries::choice_of(program, library.name.as_str()), program,
+                    directory.as_path(), package.package.as_str(), name.as_pointer() as string, driver, request);
+            }
+        }
+        return found;
+    }
+
+    /// The copy the program asks for of every package's library `name`.
+    static choice_of(program: &ProjectConfig, name: Str) -> NativeUse {
+        for (mut i: i64 = 0; i < program.natives.length(); i++) {
+            if (program.natives[i].name.as_str() == name) { return program.natives[i].choice; }
+        }
+        return NativeUse::SystemFirst;
+    }
+
+    private static declared_by_a_package(name: Str, packages: &[DependencyLinks]) -> boolean {
+        for (mut p: i64 = 0; p < packages.length(); p++) {
+            for (mut i: i64 = 0; i < packages[p].config.natives.length(); i++) {
+                const library: &NativeLibrary = &packages[p].config.natives[i];
+                if (library.name.as_str() == name && library.declares()) { return true; }
+            }
+        }
+        return false;
+    }
+
+    /// Find the copy of `library`, declared by the package in `directory`,
+    /// and add it, or report that there is none.
+    private add(mut &this, library: &NativeLibrary, choice: NativeUse, program: &ProjectConfig, directory: Path,
+                package: Str, package_name_text: string, driver: string, request: &NativeRequest) -> void {
+        const package_name: Str = Str::new(package_name_text);
+        const target: String = HostTriple::system_of(request.triple);
+        const shown: String = f"the C library `{library.name}`, which {NativeLibraries::package_shown(package, package_name)} uses";
+        mut copy: NativeCopy = NativeCopy {
+            package: String::from_str(package), package_name: String::from_str(package_name),
+            library: library.name.clone(), headers: [], source_path: String::new(), include_dirs: [], defines: [],
+            driver: String::from_string(driver), triple: String::from_str(request.triple),
+            system: [], search: [], archive: String::new(), locked: Option::None,
+        };
+        mut reason: String = String::new();
+        if (choice != NativeUse::Bundled && library.system.length() > 0) {
+            const required: boolean = choice == NativeUse::System || library.bundled.is_none();
+            const answer: Result<SystemCopy, String> = if (driver.length() == 0) {
+                Result::Err(f"there is no C compiler here for {target} to look for it with")
+            } else {
+                NativeLibraries::system_copy(library, program, driver, target.as_str(), request.look_again, required)
+            };
+            match (answer) {
+                Result::Ok(system) => {
+                    copy.headers = system.headers.clone();
+                    copy.include_dirs = system.include.clone();
+                    copy.search = system.search.clone();
+                    copy.system = library.system.clone();
+                    copy.locked = Option::Some(LockedNative {
+                        package: copy.package_name.clone(), library: copy.library.clone(), target: target,
+                        source: String::from("system"), version: system.version.clone(),
+                    });
+                    this.copies.push(copy);
+                    return;
+                }
+                Result::Err(why) => { reason = why; }
+            }
+        }
+        const bundled: Option<&BundledSource> = library.bundled.as_reference();
+        if (choice == NativeUse::System || bundled.is_none()) {
+            this.failed = true;
+            if (library.system.length() == 0 || choice == NativeUse::Bundled) {
+                const asked: string = if (choice == NativeUse::System) { "system's copy" } else { "bundled source" };
+                fmt::eprintln(f"error: the program asks for the {asked} of {shown}, and the package names none");
+                fmt::eprintln(f"  help: remove `use` from [native.{library.name}] in the program's cryoconfig");
+                return;
+            }
+            fmt::eprintln(f"error: this system has no copy of {shown}");
+            fmt::eprintln(f"  note: {reason}");
+            if (bundled.is_some()) {
+                fmt::eprintln("  note: the package bundles the library's source, and the program's `use = \"system\"` rules it out");
+            } else {
+                fmt::eprintln("  note: the package bundles no source to build it from");
+            }
+            fmt::eprintln(f"  help: {NativeLibraries::install_help(library)}");
+            return;
+        }
+        match (this.use_bundled(&copy, library, bundled.unwrap(), directory, target.as_str(), request.links)) {
+            Result::Ok(_)      => { this.copies.push(copy); }
+            Result::Err(error) => {
+                this.failed = true;
+                fmt::eprintln(f"error: cannot build {shown}, from its bundled source: {error}");
+            }
+        }
+    }
+
+    /// The package as a message names it.
+    private static package_shown(package: Str, name: Str) -> String {
+        return if (package.is_empty()) { String::from("the program") } else { f"the package `{name}`" };
+    }
+
+    /// How to install the system's copy of `library`.
+    ![target(windows)]
+    private static install_help(library: &NativeLibrary) -> String {
+        return f"install it where the C compiler looks: in MSYS2 the package is usually `mingw-w64-x86_64-{library.system[0]}`; or name its directory in the program's `[link] search`";
+    }
+
+    ![target(unix)]
+    private static install_help(library: &NativeLibrary) -> String {
+        return f"install its development package, usually named `lib{library.system[0]}-dev` (apt) or `{library.system[0]}-devel` (dnf); or name its directory in the program's `[link] search`";
+    }
+
+
+    // The system's copy
+
+    /// Where the target's C compiler finds `library`'s headers and its linker
+    /// the library, or why it does not.  The answer is kept, and taken again
+    /// while the headers it names are unchanged; an answer that there is no
+    /// copy is kept only for a library with another way to be satisfied
+    /// (`required` false), and `look_again` asks whatever is kept.
+    private static system_copy(library: &NativeLibrary, program: &ProjectConfig, driver: string, target: Str,
+                               look_again: boolean, required: boolean) -> Result<SystemCopy, String> {
+        const host: boolean = target == HostTriple::system_of(Str::new(""));
+        const search: [String] = NativeLibraries::program_search(program, target.ends_with("windows"));
+        const kept_in: PathBuf = NativeLibraries::directory("found");
+        mut question: Sha256 = Sha256::new();
+        NativeLibraries::fold(&question, target);
+        NativeLibraries::fold(&question, Str::new(DriverFacts::identity(driver)));
+        NativeLibraries::fold_all(&question, &library.headers);
+        NativeLibraries::fold_all(&question, &library.system);
+        NativeLibraries::fold_all(&question, &search);
+        for (variable in ["CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"]) {
+            NativeLibraries::fold(&question, Str::new(CompilerDriver::named_by_environment(variable)));
+        }
+        mut key: String = question.finish().to_hex();
+        key.truncate(32);
+        const kept: PathBuf = kept_in.join(f"{key}.json".as_str());
+        if (!look_again) {
+            match (NativeLibraries::kept_answer(kept.as_path())) {
+                Option::Some(answer) => {
+                    if (answer.is_ok() || !required) { return answer; }
+                }
+                Option::None => { }
+            }
+        }
+        const answer: Result<SystemCopy, String> = NativeLibraries::look_for(library, &search, driver, host,
+            kept_in.join(f"{key}-{process::id()}".as_str()).as_path());
+        NativeLibraries::keep_answer(kept.as_path(), &answer);
+        return answer;
+    }
+
+    /// The directories the program's `[link]` sections add to the linker's
+    /// search for a build of its target.
+    private static program_search(program: &ProjectConfig, windows: boolean) -> [String] {
+        mut directories: [String] = [];
+        const overlay: &[string] = if (windows) { &program.link_search_windows } else { &program.link_search_unix };
+        for (mut i: i64 = 0; i < program.link_search.length() + overlay.length(); i++) {
+            const written: string = if (i < program.link_search.length()) { program.link_search[i] }
+                else { overlay[i - program.link_search.length()] };
+            directories.push(String::from_string(written));
+        }
+        return directories;
+    }
+
+    /// Ask `driver` for the library: each header is preprocessed, which names
+    /// the file an `#include` of it reads, and an empty program is linked
+    /// with every `-l`.  `scratch` begins the names of the files this writes,
+    /// all removed.
+    private static look_for(library: &NativeLibrary, search: &[String], driver: string, host: boolean,
+                            scratch: Path) -> Result<SystemCopy, String> {
+        mut copy: SystemCopy = SystemCopy { headers: [], include: [], search: [], version: String::new() };
+        // `pkg-config` describes this machine's libraries, which are not
+        // another target's.
+        if (host) { copy.ask_pkg_config(library.system[0].as_str()); }
+        const probe: String = f"{scratch.as_str()}.c";
+        const program: String = f"{scratch.as_str()}.exe";
+        const answer: Result<(), String> = copy.find_with(library, search, driver, probe.as_str(), program.as_str());
+        NativeLibraries::remove_file(Path::from(probe.as_str()));
+        NativeLibraries::remove_file(Path::from(program.as_str()));
+        answer?;
+        return Result::Ok(copy);
+    }
+
+    /// The answer kept in `path`; `None` when there is none, or when a header
+    /// it names has changed or gone.
+    private static kept_answer(path: Path) -> Option<Result<SystemCopy, String>> {
+        const text: String = match (File::read_text(path)) {
+            Result::Ok(read) => { read }
+            Result::Err(_)   => { return Option::None; }
+        };
+        const root: Value = match (json::Json::parse(text.as_str())) {
+            Result::Ok(value) => { value }
+            Result::Err(_)    => { return Option::None; }
+        };
+        const reason: String = Lockfile::jstr(&root, Str::new("reason"));
+        if (reason.length() > 0) { return Option::Some(Result::Err(reason)); }
+        const copy: SystemCopy = SystemCopy {
+            headers: NativeLibraries::texts(&root, Str::new("headers")),
+            include: NativeLibraries::texts(&root, Str::new("include")),
+            search:  NativeLibraries::texts(&root, Str::new("search")),
+            version: Lockfile::jstr(&root, Str::new("version")),
+        };
+        if (copy.headers.length() == 0
+                || NativeLibraries::stamp(&copy.headers) != Lockfile::jstr(&root, Str::new("stamp"))) { return Option::None; }
+        return Option::Some(Result::Ok(copy));
+    }
+
+    /// Keep `answer` in `path`.  One that cannot be written is asked again by
+    /// the next build.
+    private static keep_answer(path: Path, answer: &Result<SystemCopy, String>) -> void {
+        mut root: Object = Object::new();
+        match (answer) {
+            Result::Ok(copy) => {
+                root.put("headers", NativeLibraries::text_list(&copy.headers));
+                root.put("include", NativeLibraries::text_list(&copy.include));
+                root.put("search",  NativeLibraries::text_list(&copy.search));
+                root.put("version", Value::from(copy.version.as_str()));
+                root.put("stamp",   Value::from(NativeLibraries::stamp(&copy.headers).as_str()));
+            }
+            Result::Err(reason) => { root.put("reason", Value::from(reason.as_str())); }
+        }
+        const document: Value = Value::Object(root);
+        // Written aside and renamed, so a concurrent build reads a whole file.
+        const partial: String = f"{path.as_str()}.partial-{process::id()}";
+        match (File::write_text(Path::from(partial.as_str()), json::Json::to_text(&document).as_str())) {
+            Result::Ok(_)  => { }
+            Result::Err(_) => { return; }
+        }
+        match (Path::from(partial.as_str()).rename_to(path)) {
+            Result::Ok(_)  => { }
+            Result::Err(_) => { NativeLibraries::remove_file(Path::from(partial.as_str())); }
+        }
+    }
+
+    /// The length and modification time of each of `files`, on one line.
+    private static stamp(files: &[String]) -> String {
+        mut text: String = String::new();
+        for (mut i: i64 = 0; i < files.length(); i++) {
+            match (Path::from(files[i].as_str()).metadata()) {
+                Result::Ok(found) => { text.append(f"{found.length()}@{found.modified_seconds()} "); }
+                Result::Err(_)    => { text.append("gone "); }
+            }
+        }
+        return text;
+    }
+
+    private static texts(root: &Value, key: Str) -> [String] {
+        mut texts: [String] = [];
+        match (root.get(key)) {
+            Option::Some(list) => {
+                for (mut i: i64 = 0; i < list.length(); i++) {
+                    match (list.at(i)) {
+                        Option::Some(item) => {
+                            match (item.as::<Str>()) {
+                                Option::Some(text) => { texts.push(String::from_str(text)); }
+                                Option::None       => { }
+                            }
+                        }
+                        Option::None => { }
+                    }
+                }
+            }
+            Option::None => { }
+        }
+        return texts;
+    }
+
+    private static text_list(texts: &[String]) -> Value {
+        mut values: Array<Value> = Array::<Value>::new();
+        for (mut i: i64 = 0; i < texts.length(); i++) { values.push(Value::from(texts[i].as_str())); }
+        return Value::Array(values);
+    }
+
+
+    // The bundled source
+
+    /// Make `copy` the library built from `source`, below the package's
+    /// `directory`: its headers, and when `compile`, its archive, compiled
+    /// now unless the cache holds it.
+    private use_bundled(&this, copy: mut NativeCopy*, library: &NativeLibrary, source: &BundledSource, directory: Path,
+                        target: Str, compile: boolean) -> Result<(), String> {
+        const written: PathBuf = directory.join(source.source_dir.as_str());
+        if (!written.as_path().is_directory()) {
+            return Result::Err(f"the package has no directory `{source.source_dir}`");
+        }
+        // The compiler runs in this directory, and the cache is named from
+        // it, so both are whole paths.
+        const root: PathBuf = match (written.as_path().canonicalize()) {
+            Result::Ok(whole)  => { whole }
+            Result::Err(error) => { return Result::Err(f"{error}"); }
+        };
+        const content: String = PackageContent::of_directory(root.as_path())?;
+        const files: [String] = NativeLibraries::source_files(root.as_path(), source)?;
+        copy.headers = library.headers.clone();
+        copy.source_path = String::from_str(root.as_path().as_str());
+        copy.include_dirs = source.include_dirs.clone();
+        copy.defines = source.defines.clone();
+        const driver: string = copy.driver.as_c_string() as string;
+        if (driver.length() > 0) {
+            copy.locked = Option::Some(LockedNative {
+                package: copy.package_name.clone(), library: copy.library.clone(), target: String::from_str(target),
+                source: String::from("bundled"), version: content.clone(),
+            });
+        }
+        if (!compile) { return Result::Ok(()); }
+        if (driver.length() == 0) { return Result::Err(f"there is no C compiler here for {target}; install one, or set CRYO_CC to it"); }
+
+        mut question: Sha256 = Sha256::new();
+        NativeLibraries::fold(&question, f"{BUNDLED_BUILD_VERSION}".as_str());
+        NativeLibraries::fold(&question, target);
+        NativeLibraries::fold(&question, Str::new(DriverFacts::identity(driver)));
+        NativeLibraries::fold(&question, content.as_str());
+        NativeLibraries::fold_all(&question, &files);
+        NativeLibraries::fold_all(&question, &source.include_dirs);
+        NativeLibraries::fold_all(&question, &source.defines);
+        mut key: String = question.finish().to_hex();
+        key.truncate(16);
+        const entry: String = f"{NativeLibraries::file_name(copy.package_name.as_str())}-{copy.library}-{key}";
+        const built: PathBuf = NativeLibraries::directory(entry.as_str());
+        const archive: PathBuf = built.join(f"lib{copy.library}.a".as_str());
+        copy.archive = String::from_str(archive.as_path().as_str());
+        if (archive.as_path().is_file()) { return Result::Ok(()); }
+        mut lock: DirectoryLock = DirectoryLock::new(f"{built.as_path().as_str()}.lock".as_str(),
+            "to compile a bundled C library", BUILD_LOCK_EXPIRY_SECONDS);
+        lock.take()?;
+        // Another process may have built it while this one waited.
+        const outcome: Result<(), String> = if (archive.as_path().is_file()) { Result::Ok(()) } else {
+            NativeLibraries::compile(copy, source, &files, target, built.as_path(), archive.as_path())
+        };
+        lock.release();
+        return outcome;
+    }
+
+    /// Compile `files` and archive their objects into `archive`, in the
+    /// directory `built`, whose lock is held.  The archive is named last, so
+    /// one that is there is whole.
+    private static compile(copy: &NativeCopy, source: &BundledSource, files: &[String], target: Str,
+                           built: Path, archive: Path) -> Result<(), String> {
+        const driver: string = copy.driver.as_c_string() as string;
+        fmt::eprintln(f"note: compiling the bundled C source of `{copy.library}` ({copy.package_name}) for {target} with `{ExecutablePath::program_word(driver)}`");
+        const root: Path = Path::from(copy.source_path.as_str());
+        const at_once: i64 = thread::available_parallelism() as i64;
+        mut running: [Child] = [];
+        mut failed: i64 = -1;
+        mut objects: [String] = [];
+        for (mut i: i64 = 0; i < files.length(); i++) { objects.push(f"{i}.o"); }
+        // Files are started in order and waited for in order, `at_once` of
+        // them running.
+        for (mut i: i64 = 0; i < files.length() + at_once; i++) {
+            if (i < files.length() && failed < 0) {
+                mut compiler: Command = NativeLibraries::compile_command(driver, source, root, target,
+                    files[i].as_str(), built.join(objects[i].as_str()).as_path());
+                // A failure is asked for again below, where its output is
+                // read; what a child writes here is not wanted.
+                compiler.stdout(Stdio::Null).stderr(Stdio::Null);
+                match (compiler.spawn()) {
+                    Result::Ok(child)  => { running.push(child); }
+                    Result::Err(error) => { failed = i; Log::debug(LogArea::Deps, f"cannot start {driver}: {error}"); }
+                }
+            }
+            const waited: i64 = i - at_once;
+            if (waited < 0 || waited >= running.length()) { continue; }
+            const succeeded: boolean = match (running[waited].wait()) {
+                Result::Ok(status) => { status.success() }
+                Result::Err(_)     => { false }
+            };
+            if (!succeeded && (failed < 0 || waited < failed)) { failed = waited; }
+        }
+        if (failed >= 0) {
+            mut again: Command = NativeLibraries::compile_command(driver, source, root, target,
+                files[failed].as_str(), built.join(objects[failed].as_str()).as_path());
+            return match (again.output()) {
+                Result::Ok(output) => {
+                    const said: String = if (output.status().success()) { String::from("it was stopped, and compiles the file when asked again; build again") }
+                        else { String::from_utf8_lossy(output.stderr()) };
+                    Result::Err(f"`{driver}` did not compile {files[failed]}:\n{said}")
+                }
+                Result::Err(error) => { Result::Err(f"cannot start `{driver}`: {error}") }
+            };
+        }
+        mut archiver: Command = CompilerDriver::command(Archiver::pick());
+        archiver.current_directory(built.as_str());
+        const partial: String = String::from("partial.a");
+        NativeLibraries::remove_file(built.join(partial.as_str()).as_path());
+        archiver.argument("rcs").argument(partial.as_str());
+        for (mut i: i64 = 0; i < objects.length(); i++) { archiver.argument(objects[i].as_str()); }
+        match (archiver.output()) {
+            Result::Ok(output) => {
+                if (!output.status().success()) {
+                    return Result::Err(f"`{Archiver::pick()}` could not archive it:\n{String::from_utf8_lossy(output.stderr())}");
+                }
+            }
+            Result::Err(error) => { return Result::Err(f"cannot start the archiver `{Archiver::pick()}`: {error}"); }
+        }
+        for (mut i: i64 = 0; i < objects.length(); i++) { NativeLibraries::remove_file(built.join(objects[i].as_str()).as_path()); }
+        return match (built.join(partial.as_str()).as_path().rename_to(archive)) {
+            Result::Ok(_)      => { Result::Ok(()) }
+            Result::Err(error) => { Result::Err(f"{error}") }
+        };
+    }
+
+    /// The command that compiles `file`.  It runs in the source directory and
+    /// names the file from there, so a path the source expands (`__FILE__`)
+    /// is the same from any copy of the package.
+    private static compile_command(driver: string, source: &BundledSource, root: Path, target: Str,
+                                   file: Str, object: Path) -> Command {
+        mut compiler: Command = CompilerDriver::command(driver);
+        compiler.current_directory(root.as_str());
+        compiler.argument("-O2").argument("-c");
+        // A program is a position-independent executable except on Windows,
+        // where all code is and the driver warns of the flag.
+        if (!target.ends_with("windows")) { compiler.argument("-fPIC"); }
+        for (mut i: i64 = 0; i < source.include_dirs.length(); i++) {
+            compiler.argument(f"-I{source.include_dirs[i]}".as_str());
+        }
+        for (mut i: i64 = 0; i < source.defines.length(); i++) {
+            compiler.argument(f"-D{source.defines[i]}".as_str());
+        }
+        compiler.argument(file).argument("-o").argument(object.as_str());
+        return compiler;
+    }
+
+    /// The files `source` lists, each relative to `root`, in byte order and
+    /// once each.  An entry that names no file is refused.
+    static source_files(root: Path, source: &BundledSource) -> Result<[String], String> {
+        mut files: [String] = [];
+        for (mut i: i64 = 0; i < source.files.length(); i++) {
+            const written: Str = source.files[i].as_str();
+            const slash: i64 = written.find_last("/").unwrap_or(-1);
+            const directory: Str = written.byte_substring(0, slash + 1);
+            const pattern: Str = written.byte_substring(slash + 1, written.length());
+            const inside: PathBuf = if (directory.is_empty()) { PathBuf::from(root.as_str()) } else { root.join(directory) };
+            mut matched: boolean = false;
+            match (Directory::entries(inside.as_path())) {
+                Result::Ok(found) => {
+                    mut entries: DirectoryEntries = found;
+                    for (entry in entries) {
+                        if (!entry.is_file() || !NativeLibraries::name_matches(entry.name(), pattern)) { continue; }
+                        matched = true;
+                        const file: String = f"{directory}{entry.name()}";
+                        if (!files.contains(&file)) { files.push(file); }
+                    }
+                }
+                Result::Err(_) => { }
+            }
+            if (!matched) { return Result::Err(f"`{written}` names no file of `{source.source_dir}`"); }
+        }
+        files.sort();
+        return Result::Ok(files);
+    }
+
+    /// Whether the file name `name` is one `pattern` stands for: the same
+    /// text, with each `*` any run of characters, an empty one included.
+    static name_matches(name: Str, pattern: Str) -> boolean {
+        const star: i64 = pattern.find_byte('*' as u8).unwrap_or(-1);
+        if (star < 0) { return name == pattern; }
+        if (!name.starts_with(pattern.byte_substring(0, star))) { return false; }
+        const after: Str = pattern.byte_substring(star + 1, pattern.length());
+        for (mut at: i64 = star; at <= name.length(); at++) {
+            if (NativeLibraries::name_matches(name.byte_substring(at, name.length()), after)) { return true; }
+        }
+        return false;
+    }
+
+    /// Add what each library is linked by to `config`'s link arrays.
+    add_links(&this, config: mut ProjectConfig*) -> void {
+        for (mut c: i64 = 0; c < this.copies.length(); c++) {
+            const copy: &NativeCopy = &this.copies[c];
+            // The arrays outlive these libraries, so each text is its own.
+            for (mut i: i64 = 0; i < copy.search.length(); i++) { config.link_search.push(copy.search[i].clone().into_raw()); }
+            for (mut i: i64 = 0; i < copy.system.length(); i++) { config.link_system.push(copy.system[i].clone().into_raw()); }
+            if (!copy.archive.is_empty()) { config.link_static.push(copy.archive.clone().into_raw()); }
+        }
+    }
+
+
+    // The lock
+
+    /// Record in the lock at `lock_path` how each library was satisfied, or,
+    /// when `locked`, refuse one the lock records otherwise or not at all.
+    /// Entries of other systems are kept, and those of a library no package
+    /// declares any more are dropped.  Returns false only when `locked`
+    /// refused.
+    record(&this, lock_path: Path, locked: boolean) -> boolean {
+        mut lock: Lockfile = Lockfile::read(lock_path);
+        mut changed: boolean = false;
+        mut refused: boolean = false;
+        if (!locked) {
+            mut kept: [LockedNative] = [];
+            for (mut i: i64 = 0; i < lock.native.length(); i++) {
+                mut declared: boolean = false;
+                for (mut c: i64 = 0; c < this.copies.length(); c++) {
+                    if (this.copies[c].package_name == lock.native[i].package && this.copies[c].library == lock.native[i].library) { declared = true; }
+                }
+                if (declared) { kept.push(lock.native[i].clone()); } else { changed = true; }
+            }
+            lock.native = kept;
+        }
+        for (mut c: i64 = 0; c < this.copies.length(); c++) {
+            const now: LockedNative = match (&this.copies[c].locked) {
+                Option::Some(entry) => { entry.clone() }
+                Option::None        => { continue; }
+            };
+            mut at: i64 = -1;
+            for (mut i: i64 = 0; i < lock.native.length(); i++) {
+                if (lock.native[i].is_for(&now)) { at = i; }
+            }
+            if (at >= 0 && lock.native[at].source == now.source && lock.native[at].version == now.version) { continue; }
+            if (locked) {
+                refused = true;
+                if (at < 0) {
+                    fmt::eprintln(f"error: --locked: {lock_path.as_str()} does not record how `{now.library}` of `{now.package}` is satisfied on {now.target}");
+                    fmt::eprintln("  help: run `cryo fetch` or a build without --locked there, and commit the lock");
+                } else {
+                    fmt::eprintln(f"error: --locked: `{now.library}` of `{now.package}` is satisfied on {now.target} by {now.describe()}, and {lock_path.as_str()} records {lock.native[at].describe()}");
+                    fmt::eprintln(f"  help: `use` in the program's [native.{now.library}] chooses the copy; a build without --locked records the one found");
+                }
+                continue;
+            }
+            changed = true;
+            if (at < 0) { lock.native.push(now); continue; }
+            fmt::eprintln(f"note: `{now.library}` of `{now.package}` is now {now.describe()}, and was {lock.native[at].describe()}; updating {lock_path.as_str()}");
+            lock.native[at] = now;
+        }
+        if (changed && !Lockfile::write(lock_path, &lock)) {
+            fmt::eprintln(f"warning: could not record the native libraries in {lock_path.as_str()}");
+        }
+        return !refused;
+    }
+
+
+    // Shared
+
+    /// `<cache_root>/native/<name>`, created, as a whole path: the C compiler
+    /// runs in another directory.
+    private static directory(name: Str) -> PathBuf {
+        const written: PathBuf = Cache::cache_root().join("native").join(name);
+        Cache::create_directory(written.as_path());
+        return match (written.as_path().canonicalize()) {
+            Result::Ok(whole) => { whole }
+            Result::Err(_)    => { written }
+        };
+    }
+
+    /// `name` as part of a file's name: each byte but a letter, a digit, `-`
+    /// and `_` written `_`.
+    static file_name(name: Str) -> String {
+        mut out: String = String::new();
+        const bytes: &Slice<u8> = name.as_bytes();
+        for (mut i: i64 = 0; i < bytes.length(); i++) {
+            const c: char = bytes[i] as char;
+            out.push_byte(if (c.is_alphanumeric() || c == '-' || c == '_') { bytes[i] } else { '_' as u8 });
+        }
+        return out;
+    }
+
+    private static remove_file(path: Path) -> void {
+        match (File::remove(path)) { _ => { } }
+    }
+
+    /// Fold `text` into `question` with its length, so two texts are never
+    /// read as two others.
+    private static fold(question: mut &Sha256, text: Str) -> void {
+        question.update(f"{text.length()}:".as_bytes());
+        question.update(text.as_bytes());
+    }
+
+    private static fold_all(question: mut &Sha256, texts: &[String]) -> void {
+        question.update(f"{texts.length()};".as_bytes());
+        for (mut i: i64 = 0; i < texts.length(); i++) { NativeLibraries::fold(question, texts[i].as_str()); }
+    }
+}
+
+implement struct SystemCopy {
+    /// Take what `pkg-config` says of the library `-l<name>`, when it is
+    /// installed and knows one: a module is named for the library, with or
+    /// without `lib`.
+    private ask_pkg_config(mut &this, name: Str) -> void {
+        if (ExecutablePath::find("pkg-config").length() == 0) { return; }
+        const prefixed: String = f"lib{name}";
+        for (module_name in [prefixed.as_str(), name]) {
+            const version: Option<String> = SystemCopy::pkg_config("--modversion", module_name);
+            if (version.is_none()) { continue; }
+            this.version = String::from_str(version.unwrap().as_str().trim());
+            this.take_directories("--cflags-only-I", "-I", module_name);
+            this.take_directories("--libs-only-L", "-L", module_name);
+            return;
+        }
+    }
+
+    private take_directories(mut &this, option: string, flag: string, module_name: Str) -> void {
+        const text: String = SystemCopy::pkg_config(option, module_name).unwrap_or(String::new());
+        for (word in text.split_whitespace()) {
+            match (word.strip_prefix(flag)) {
+                Option::Some(directory) => {
+                    if (flag == "-I") { this.include.push(String::from_str(directory)); }
+                    else { this.search.push(String::from_str(directory)); }
+                }
+                Option::None => { }
+            }
+        }
+    }
+
+    /// What `pkg-config <option> <module>` prints; `None` when it knows no
+    /// such module.
+    private static pkg_config(option: string, module_name: Str) -> Option<String> {
+        mut asked: Command = Command::new("pkg-config");
+        asked.argument(option).argument(module_name);
+        match (asked.output()) {
+            Result::Ok(answer) => {
+                if (answer.status().success()) { return Option::Some(String::from_utf8_lossy(answer.stdout())); }
+            }
+            Result::Err(_) => { }
+        }
+        return Option::None;
+    }
+
+    /// Find each header of `library` and link against it with `driver`,
+    /// writing `probe` and `program`; the error says which was not found.
+    private find_with(mut &this, library: &NativeLibrary, search: &[String], driver: string,
+                      probe: Str, program: Str) -> Result<(), String> {
+        const shown: string = ExecutablePath::program_word(driver);
+        for (mut i: i64 = 0; i < library.headers.length(); i++) {
+            const header: Str = library.headers[i].as_str();
+            SystemCopy::write_probe(probe, f"#include <{header}>\n".as_str())?;
+            mut reader: Command = CompilerDriver::command(driver);
+            for (mut d: i64 = 0; d < this.include.length(); d++) { reader.argument(f"-I{this.include[d]}".as_str()); }
+            reader.argument("-M").argument(probe);
+            const listing: Output = match (reader.output()) {
+                Result::Ok(output) => { output }
+                Result::Err(error) => { return Result::Err(f"`{shown}` does not start: {error}"); }
+            };
+            match (if (listing.status().success()) { SystemCopy::listed_header(String::from_utf8_lossy(listing.stdout()).as_str(), header) } else { Option::None }) {
+                Option::Some(path) => { this.headers.push(path); }
+                Option::None       => { return Result::Err(f"`{shown}` finds no header `{header}`"); }
+            }
+        }
+        SystemCopy::write_probe(probe, "int main(void) { return 0; }\n")?;
+        mut linker: Command = CompilerDriver::command(driver);
+        linker.argument(probe).argument("-o").argument(program);
+        for (mut i: i64 = 0; i < search.length(); i++) { linker.argument(f"-L{search[i]}".as_str()); }
+        for (mut i: i64 = 0; i < this.search.length(); i++) { linker.argument(f"-L{this.search[i]}".as_str()); }
+        mut names: String = String::new();
+        for (mut i: i64 = 0; i < library.system.length(); i++) {
+            linker.argument(f"-l{library.system[i]}".as_str());
+            names.append(f" -l{library.system[i]}");
+        }
+        match (linker.output()) {
+            Result::Ok(output) => {
+                if (output.status().success()) { return Result::Ok(()); }
+                return Result::Err(f"`{shown}` finds the headers and cannot link with{names}");
+            }
+            Result::Err(error) => { return Result::Err(f"`{shown}` does not start: {error}"); }
+        }
+    }
+
+    private static write_probe(path: Str, text: Str) -> Result<(), String> {
+        return match (File::write_text(Path::from(path), text)) {
+            Result::Ok(_)      => { Result::Ok(()) }
+            Result::Err(error) => { Result::Err(f"{error}") }
+        };
+    }
+
+    /// The file an `#include` of `header` read, in the make rule `listing`:
+    /// the first prerequisite whose path ends in the header's.  A rule writes
+    /// a space in a path as `\ `, and `\` before a line's end continues it.
+    static listed_header(listing: Str, header: Str) -> Option<String> {
+        mut words: [String] = [String::new()];
+        const bytes: &Slice<u8> = listing.as_bytes();
+        for (mut i: i64 = 0; i < bytes.length(); i++) {
+            const c: char = bytes[i] as char;
+            const next: char = if (i + 1 < bytes.length()) { bytes[i + 1] as char } else { '\n' };
+            if (c == '\\' && next == ' ') {
+                words[words.length() - 1].push_byte(' ' as u8);
+                i++;
+            } else if (c == '\\' && next != '\n' && next != '\r') {
+                words[words.length() - 1].push_byte('/' as u8);
+            } else if (c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\\') {
+                if (words[words.length() - 1].length() > 0) { words.push(String::new()); }
+            } else {
+                words[words.length() - 1].push_byte(bytes[i]);
+            }
+        }
+        const ending: String = f"/{header}";
+        for (mut i: i64 = 0; i < words.length(); i++) {
+            if (words[i].ends_with(ending.as_str())) { return Option::Some(words[i].clone()); }
+        }
+        return Option::None;
+    }
+}

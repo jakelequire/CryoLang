@@ -73,9 +73,13 @@ type struct Judged {
     }
 
     private static project_moves(names: Str, a: Str, b: Str) -> i64 {
+        return Judged::refused_project_moves(names, Str::new(""), a, b);
+    }
+
+    private static refused_project_moves(names: Str, refused: Str, a: Str, b: Str) -> i64 {
         mut left: HashMap<String, String> = Judged::map(a);
         mut right: HashMap<String, String> = Judged::map(b);
-        return VerifyJudges::project_moves(&Judged::list(names), &left, &right).length();
+        return VerifyJudges::project_moves(&Judged::list(names), &Judged::list(refused), &left, &right).length();
     }
 
     private static archive_module_moves(names: Str, a: Str, b: Str) -> i64 {
@@ -221,6 +225,68 @@ function a_program_run_for_a_compiler_with_its_libraries_beside_it_loads_the_hom
     return expect(job.run().outcome.succeeded(), Str::new("a program linking the compiler library found no copy of its libraries"));
 }
 
+/// A C file compiles in a job of a baseline home holding its libraries,
+/// also when the C driver shares its directory with one of them (msys's
+/// mingw64\bin holds gcc and libclang.dll): the programs a driver starts
+/// load libraries of that directory from PATH.
+![target(windows)]
+![test]
+function a_c_file_compiles_for_a_compiler_with_its_libraries_beside_it() -> Result<(), TestError> {
+    const root: PathBuf = Checkout::root()?;
+    const scratch: TemporaryDirectory = match (TemporaryDirectory::create()) {
+        Result::Ok(directory) => { directory }
+        Result::Err(error)    => { return Result::Err(TestError::other(error.describe())); }
+    };
+    const home: Path = scratch.path();
+    for (name in LibrarySearch::libraries().iterate_references()) {
+        Checkout::place(root.join(Str::new("bin")).join(*name).as_path(), home.join(*name).as_path())?;
+    }
+    const source: PathBuf = home.join(Str::new("one.c"));
+    match (File::write_text(source.as_path(), Str::new("int one(void) { return 1; }\n"))) {
+        Result::Ok(_)      => { }
+        Result::Err(error) => { return Result::Err(TestError::other(error.describe())); }
+    }
+    const variables: Array<Pair<String, String>> = LibrarySearch::variables(Option::Some(home));
+    expect_equal(variables[0].first.as_str(), Str::new("CRYO_CC"))?;
+    mut job: Job = VerifyChild::job(variables[0].second.as_str(), Str::new(""), Str::new(""), Option::Some(home.join(Str::new("cryoc.exe")).as_path().as_str()));
+    job.argument(Str::new("-c"));
+    job.argument(source.as_path().as_str());
+    job.argument(Str::new("-o"));
+    job.argument(home.join(Str::new("one.o")).as_path().as_str());
+    job.log_to(home.join(Str::new("one.log")).as_path().as_str());
+    return expect(job.run().outcome.succeeded(), Str::new("the C driver did not compile a file"));
+}
+
+/// The tree's programs and the baseline's name the C driver alike: what a
+/// package's C source is compiled with names the directory its objects are
+/// kept in, so two spellings of one driver read as objects only one side
+/// has.
+![target(windows)]
+![test]
+function both_sides_name_the_c_driver_alike() -> Result<(), TestError> {
+    const root: PathBuf = Checkout::root()?;
+    const scratch: TemporaryDirectory = match (TemporaryDirectory::create()) {
+        Result::Ok(directory) => { directory }
+        Result::Err(error)    => { return Result::Err(TestError::other(error.describe())); }
+    };
+    const homes: Array<Option<Str>> = [Option::None, Option::Some(root.join(Str::new("bin/cryo.exe")).as_path().as_str())];
+    mut named: Array<String> = Array::<String>::new();
+    for (home in homes) {
+        const log: PathBuf = scratch.path().join(f"{named.length()}.log".as_str());
+        mut job: Job = VerifyChild::job(Str::new("cmd.exe"), Str::new(""), Str::new(""), home);
+        job.argument(Str::new("/c"));
+        job.argument(Str::new("echo %CRYO_CC%"));
+        job.log_to(log.as_path().as_str());
+        expect(job.run().outcome.succeeded(), Str::new("cmd.exe did not run"))?;
+        named.push(match (File::read_text(log.as_path())) {
+            Result::Ok(text)   => { text }
+            Result::Err(error) => { return Result::Err(TestError::other(error.describe())); }
+        });
+    }
+    expect(named[0].as_str().contains("gcc"), named[0].as_str())?;
+    return expect_equal(named[0].as_str(), named[1].as_str());
+}
+
 ![test]
 function a_started_compiling_project_is_refused_by_the_baseline_and_built_by_the_tree() -> Result<(), TestError> {
     expect_equal(Judged::builds(1, Str::new("error[E0203]: x"), 0, Str::new(""), false), 0)?;
@@ -245,7 +311,7 @@ function a_gate_passes_on_its_exit_code_and_its_own_verdict_line() -> Result<(),
     expect_equal(GateVerdict::of(census, Str::new("everything fine\n"), 0).ok, false)?;
     expect_equal(GateVerdict::of(census, Str::new("test-census: OK\ntest-census: FAIL -- two\n"), 0).ok, false)?;
     expect_equal(GateVerdict::of(census, Str::new("  test-census: OK -- indented\n"), 0).ok, false)?;
-    const fast: &GateCommand = &gates[9];
+    const fast: &GateCommand = &gates[11];
     expect_equal(fast.name.as_str(), Str::new("fast"))?;
     const quoted: GateVerdict = GateVerdict::of(fast, Str::new("\"check-fast: OK (all)\"\n"), 0);
     expect_equal(quoted.line.as_str(), Str::new("check-fast: OK (all)"))?;
@@ -268,14 +334,19 @@ function a_gates_command_line_fills_in_the_compiler_and_the_stdlib() -> Result<(
         Str::new("cryogate examples --cryo C --stdlib S"))?;
     expect_equal(Text::joined(&gates[2].command(Str::new("C"), Str::new("S")), Str::new(" ")).as_str(),
         Str::new("cryogate lsp --cryo C"))?;
-    expect_equal(Text::joined(&gates[6].command(Str::new("C"), Str::new("S")), Str::new(" ")).as_str(),
-        Str::new("cryogate abi --cryo C"))?;
-    expect_equal(gates[7].name.as_str(), Str::new("smith"))?;
+    expect_equal(Text::joined(&gates[3].command(Str::new("C"), Str::new("S")), Str::new(" ")).as_str(),
+        Str::new("cryogate tool --cryo C"))?;
     expect_equal(Text::joined(&gates[7].command(Str::new("C"), Str::new("S")), Str::new(" ")).as_str(),
+        Str::new("cryogate abi --cryo C"))?;
+    expect_equal(gates[8].name.as_str(), Str::new("smith"))?;
+    expect_equal(Text::joined(&gates[8].command(Str::new("C"), Str::new("S")), Str::new(" ")).as_str(),
         Str::new("cryogate corpus-check --cryo C --stdlib S --work .verify/smith-corpus --expect tests/smith-corpus --interpret"))?;
-    expect_equal(gates[8].name.as_str(), Str::new("deps"))?;
-    return expect_equal(Text::joined(&gates[8].command(Str::new("C"), Str::new("S")), Str::new(" ")).as_str(),
-        Str::new("cryogate deps-flow --cryo C --stdlib S"));
+    expect_equal(gates[9].name.as_str(), Str::new("deps"))?;
+    expect_equal(Text::joined(&gates[9].command(Str::new("C"), Str::new("S")), Str::new(" ")).as_str(),
+        Str::new("cryogate deps-flow --cryo C --stdlib S"))?;
+    expect_equal(gates[10].name.as_str(), Str::new("registry"))?;
+    return expect_equal(Text::joined(&gates[10].command(Str::new("C"), Str::new("S")), Str::new(" ")).as_str(),
+        Str::new("cryogate registry-flow --cryo C --stdlib S"));
 }
 
 ![test]
@@ -285,7 +356,7 @@ function the_swarm_corpus_is_no_gate_of_verify() -> Result<(), TestError> {
         const line: String = Text::joined(&gate.arguments, Str::new(" "));
         expect(gate.name.as_str() != Str::new("smith-swarm") && !line.as_str().contains("smith-corpus-swarm"), line.as_str())?;
     }
-    return expect(gates.length() == 10, Str::new("ten gates: census, examples, lsp, cross, incr, relink, abi, smith, deps, fast"));
+    return expect(gates.length() == 12, Str::new("twelve gates: census, examples, lsp, tool, cross, incr, relink, abi, smith, deps, registry, fast"));
 }
 
 ![test]
@@ -377,7 +448,7 @@ function another_projects_moved_object_is_still_compared() -> Result<(), TestErr
     const q: Str = Str::new("tests/tests/projects/q/");
     mut left: HashMap<String, String> = Judged::map(f"{p}a.o=1;{q}a.o=1".as_str());
     mut right: HashMap<String, String> = Judged::map(f"{p}a.o=2;{q}a.o=2".as_str());
-    expect_equal(VerifyJudges::project_moves(&Judged::list(Str::new("moved:p")), &left, &right).length(), 0)?;
+    expect_equal(VerifyJudges::project_moves(&Judged::list(Str::new("moved:p")), &Array::<String>::new(), &left, &right).length(), 0)?;
     const kept: String = f"{q}a.o";
     return expect(left.length() == 1 && right.length() == 1 && left.contains_key(&kept) && right.contains_key(&kept),
         Str::new("only the declared project's objects are removed"));
@@ -458,7 +529,7 @@ type struct Comparing {
     private static nothing_declared() -> DeclaredChanges {
         return DeclaredChanges {
             names: Array::<String>::new(), units: Array::<Pair<String, String>>::new(),
-            moved_projects: Array::<String>::new(), moved_examples: Array::<String>::new(),
+            moved_projects: Array::<String>::new(), refused_projects: Array::<String>::new(), moved_examples: Array::<String>::new(),
             moved_modules: Array::<String>::new(), deleted_modules: Array::<String>::new(),
             moved_instances: Array::<String>::new(), moved_synthesized: Array::<String>::new(),
             moved_members: Array::<String>::new(), archive_files: Array::<String>::new(), problems: Array::<String>::new(),
@@ -600,6 +671,49 @@ function a_project_declared_moved_must_move_one_of_its_objects() -> Result<(), T
     expect_equal(Judged::project_moves(Str::new("moved:p"), f"{prefix}a.o=1".as_str(), f"{prefix}a.o=1".as_str()), 1)?;
     expect_equal(Judged::project_moves(Str::new("moved:p"), Str::new(""), Str::new("")), 1)?;
     return expect_equal(Judged::project_moves(Str::new("moved:p"), f"{prefix}a.o=1".as_str(), f"{prefix}a.o=1;{prefix}b.o=1".as_str()), 0);
+}
+
+/// A project the tree refuses before code generation may have objects in
+/// the baseline alone; one the tree does not refuse may not, nor may a
+/// refused one with objects in neither run or in the tree's alone.
+![test]
+function a_refused_project_declared_moved_may_have_objects_in_the_baseline_alone() -> Result<(), TestError> {
+    const prefix: Str = Str::new("tests/tests/projects/p/");
+    const baseline: String = f"{prefix}a.o=1";
+    expect_equal(Judged::refused_project_moves(Str::new("moved:p"), Str::new("moved:p"), baseline.as_str(), Str::new("")), 0)?;
+    expect_equal(Judged::refused_project_moves(Str::new("moved:p"), Str::new(""), baseline.as_str(), Str::new("")), 1)?;
+    expect_equal(Judged::refused_project_moves(Str::new("moved:p"), Str::new("moved:p"), Str::new(""), Str::new("")), 1)?;
+    expect_equal(Judged::refused_project_moves(Str::new("moved:p"), Str::new("moved:p"), Str::new(""), baseline.as_str()), 1)?;
+    return expect_equal(Judged::refused_project_moves(Str::new("moved:p"), Str::new("moved:p"), baseline.as_str(), baseline.as_str()), 1);
+}
+
+/// A `moved:` project's test that reads `"outcome": "compile_fail"` is one
+/// the tree refuses; any other outcome, or no test, is not.
+![test]
+function a_moved_project_is_refused_by_its_test_only_as_compile_fail() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = match (TemporaryDirectory::create()) {
+        Result::Ok(directory) => { directory }
+        Result::Err(error)    => { return Result::Err(TestError::other(error.describe())); }
+    };
+    const projects: PathBuf = scratch.path().join(Str::new("tests/tests/projects"));
+    const tests: [Pair<Str, Str>] = [
+        Pair::new(Str::new("r"), Str::new("{ \"outcome\": \"compile_fail\" }")),
+        Pair::new(Str::new("b"), Str::new("{ \"outcome\": \"build\" }")),
+    ];
+    for (test in tests.iterate_references()) {
+        const project: PathBuf = projects.join(test.first);
+        match (Directory::create_all(project.as_path())) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { return Result::Err(TestError::other(error.describe())); }
+        }
+        match (File::write_text(project.join(Str::new("test.json")).as_path(), test.second)) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { return Result::Err(TestError::other(error.describe())); }
+        }
+    }
+    expect(Declarations::refused_by_its_test(scratch.path(), Str::new("moved:r")), Str::new("a compile_fail project read as not refused"))?;
+    expect(!Declarations::refused_by_its_test(scratch.path(), Str::new("moved:b")), Str::new("a build project read as refused"))?;
+    return expect(!Declarations::refused_by_its_test(scratch.path(), Str::new("moved:missing")), Str::new("a project with no test read as refused"));
 }
 
 ![test]

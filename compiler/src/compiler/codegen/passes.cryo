@@ -23,7 +23,7 @@ import compiler::module_graph::{ ModuleInfo, ModuleOrigin };
 import compiler::artifacts::{ IROutput, LinkedOutput };
 import compiler::build_manifest::{ ContentHasher };
 import compiler::prebuilt_stdlib::{ PrebuiltStdlib };
-import compiler::toolchain::{ DriverFacts, ExecutablePath };
+import compiler::toolchain::{ Archiver, CompilerDriver, DriverFacts, ExecutablePath };
 import compiler::diag::{ diagnostic, ErrorCode, sink, snapshot };
 import compiler::ast::node::{ ProgramNode };
 import compiler::passes::pass_id::{ PassResult };
@@ -99,7 +99,7 @@ type struct LinkerConfig {
     /// `resolve_effective_triple` value (empty falls back to host).  Today:
     ///
     ///   - SysV-amd64 host (linux/macos): `cc -lm`, no suffix.
-    ///   - x86_64 windows-gnu: the driver `windows_gnu_link_driver` names
+    ///   - x86_64 windows-gnu: the driver `windows_gnu_default` names
     ///     (clang + lld on a POSIX host), `-lm`, `.exe` suffix.
     ///     mingw-w64 ships its own libc/libm equivalents; no C++ runtime to
     ///     pull in for cross-compiled cryo programs.
@@ -124,7 +124,7 @@ type struct LinkerConfig {
                 && Str::new(triple).contains("gnu")
                 && Str::new(triple).contains("x86_64")) {
             return LinkerConfig {
-                default_driver:     LinkerConfig::windows_gnu_link_driver(),
+                default_driver:     CompilerDriver::windows_gnu_default(),
                 // `-lws2_32` for std::net (Winsock), `-lntdll` for the
                 // async reactor (its readiness backend polls `\Device\Afd`
                 // through the NT layer) and `-lcrypt32` for std::net::tls
@@ -149,35 +149,14 @@ type struct LinkerConfig {
         };
     }
 
-    /// The C driver this target links with.  `CRYO_CC` overrides everything,
-    /// mirroring `pick_archiver`'s `CRYO_AR`.  With no override the driver is
-    /// the first candidate found on `PATH` (`ExecutablePath`), searched once
-    /// per process (`ToolchainProbe`); nothing is launched to find it:
-    ///
-    ///   1. The target's `default_driver` wins whenever it's on `PATH`.
-    ///      This is the historic choice on every host where it exists - `cc`
-    ///      on a POSIX host, `x86_64-w64-mingw32-gcc` on a Linux->windows
-    ///      cross - so existing flows and selfhost byte-identity are unchanged
-    ///      (on Linux/CI `cc` is present, so the fallback never fires).
-    ///   2. Only when the default is ABSENT do we probe further.  This is the
-    ///      native mingw/MSYS2 case: `host_linker_config` asks for `cc`, but a
-    ///      stock box ships `gcc`/`clang` instead.  `gcc` is tried before
-    ///      `clang` because on a mingw host `gcc` links gnu-ABI objects
-    ///      natively while a bare `clang` may default to the msvc target.
-    ///   3. A cross driver (`*-mingw32-*`) that's missing has no sane host
-    ///      substitute, so we DON'T fall back for it - the original name is
-    ///      kept so the link error names the absent cross toolchain.
+    /// The C driver this target links with, by `CompilerDriver::or_default`'s
+    /// rule; `PATH` is searched once per process (`ToolchainProbe`).
     link_driver(&this) -> string {
-        match (env::var(Str::new("CRYO_CC"))) {
-            Option::Some(v) => {
-                const env_val: string = v.into_raw();
-                if (env_val.length() > 0) { return env_val; }
-            }
-            Option::None => {}
-        }
+        const named: string = CompilerDriver::named_by_environment("CRYO_CC");
+        if (named.length() > 0) { return named; }
         this.hold_probe();
         if (g_toolchain_probe.launchable_driver.length() == 0) {
-            g_toolchain_probe.launchable_driver = LinkerConfig::first_launchable_driver(this.default_driver);
+            g_toolchain_probe.launchable_driver = CompilerDriver::first_launchable(this.default_driver);
         }
         return g_toolchain_probe.launchable_driver;
     }
@@ -229,18 +208,6 @@ type struct LinkerConfig {
         };
     }
 
-    /// The first driver on `PATH` for `default_driver`, by the order
-    /// `link_driver` gives.  Every answer is a literal.
-    static first_launchable_driver(default_driver_text: string) -> string {
-        const default_driver: string = default_driver_text;
-        if (ExecutablePath::of_command(default_driver_text).length() > 0) { return default_driver; }
-        if (!Str::new(default_driver).contains("mingw")) {
-            if (ExecutablePath::find("gcc").length() > 0)   { return "gcc"; }
-            if (ExecutablePath::find("clang").length() > 0) { return "clang"; }
-            if (ExecutablePath::find("cc").length() > 0)    { return "cc"; }
-        }
-        return default_driver;
-    }
 
     /// The host-build `LinkerConfig`: what to run when the user did NOT pass
     /// `--target=...` (or passed one that matches the host).  Gated on the
@@ -270,22 +237,6 @@ type struct LinkerConfig {
         };
     }
 
-    /// The driver a build for x86_64 windows-gnu links with when that is
-    /// not the host.  A POSIX-hosted compiler drives clang at the mingw
-    /// target with lld: binutils-mingw-w64's GNU ld (2.41 on Ubuntu 24.04)
-    /// places a base relocation over every thread-local's section-relative
-    /// offset, so once the loader moves the image the program faults on its
-    /// first thread-local access, and lld does not.  `CRYO_CC` overrides
-    /// either (`link_driver`).
-    ![target(unix)]
-    static windows_gnu_link_driver() -> string {
-        return "clang-20 --target=x86_64-w64-mingw32 -fuse-ld=lld";
-    }
-
-    ![target(windows)]
-    static windows_gnu_link_driver() -> string {
-        return "x86_64-w64-mingw32-gcc";
-    }
 
     ![target(windows)]
     static host_linker_config() -> LinkerConfig {
@@ -1115,12 +1066,6 @@ type struct CodegenPasses {
 
         const target: EmitTarget = CodegenPasses::resolve_emit_target(ctx);
 
-        // IRText is the only kind that doesn't go through LLVM's target-machine
-        // emit path; it's a pure text dump of the module IR.
-        if (target.is_ir_text) {
-            return CodegenPasses::emit_ir_text(ctx, target.emit_path);
-        }
-
         // Resolve the effective triple here too; the object format
         // (ELF / COFF / Mach-O) is selected by the target machine, so
         // a stale host machine here would silently undo the cross-
@@ -1140,6 +1085,13 @@ type struct CodegenPasses {
             tm.dispose();
             CodegenPasses::report_optimization_failure(ctx, target.emit_path);
             return PassResult::failure(1);
+        }
+        // IR text is the module as the object would be emitted from it: after
+        // the optimization pipeline for the build's level, so `-o x.ll` shows
+        // what `--opt-level` and `--release` do to the code.
+        if (target.is_ir_text) {
+            tm.dispose();
+            return CodegenPasses::emit_ir_text(ctx, target.emit_path);
         }
         const emitted: Result<(), String> = tm.emit_to_file(mod, target.emit_path, target.emit_type);
         tm.dispose();
@@ -1215,9 +1167,9 @@ type struct CodegenPasses {
         return obj_path;
     }
 
-    /// Dump the LLVM module to a `.ll` text file at `path`.  Skips the
-    /// target machine entirely; IR text is target-independent and the
-    /// only failure mode is filesystem (permissions, missing parent).
+    /// Dump the LLVM module, already run through the optimization
+    /// pipeline, to a `.ll` text file at `path`; the only failure mode is
+    /// the filesystem (permissions, missing parent).
     static emit_ir_text(ctx: mut CompilationContext*, path_text: string) -> PassResult {
         const path: string = path_text;
         const mod_ref: mut void* = ctx.artifacts.ir.llvm_module;
@@ -1402,40 +1354,41 @@ type struct CodegenPasses {
                 cmd.append(Str::new(" -nostartfiles -nostdlib -static"));
             }
         }
-        // Project-configured linking ([link] in cryoconfig).  -L and -l are
-        // single-token args with the value glued to the flag, so the
-        // quoting goes around the value only.  `search` -> -L (extra dirs for
-        // resolving `system` libs), `system` -> -l, `static` -> the archive
-        // path passed to the linker verbatim.
+        // Project-configured linking ([link] in cryoconfig), with its per-OS
+        // overlay ([link.unix] / [link.windows]) after the common set, so a
+        // project can carry platform-divergent libs (e.g. the windows-gnu
+        // LLVM import lib + its lib dir vs the host's `-lLLVM-20` under
+        // /usr/lib/llvm-20/lib) without the wrong set leaking into a
+        // cross-compile.  The OS is read off the effective triple; anything
+        // that isn't windows is treated as unix (the host line and every
+        // other supported triple today).  `[link.unix]` names the host's
+        // shared libraries, which a fully static link refuses;
+        // `[link.release-static]` names their static equivalents, and
+        // llvm-config's component set (spliced in below) stands for the
+        // shared libLLVM.
+        //
+        // `search` -> -L (extra dirs for resolving `system` libs), `static`
+        // -> the archive path passed to the linker verbatim, `system` -> -l.
+        // A linker reads each archive and library once, in order, keeping
+        // only what an earlier input needs, so every section's `static`
+        // archives come before every section's `system` libraries: an
+        // archive calls into a system library far more often than the
+        // reverse, and a library searched before the archive that needs it
+        // resolves nothing.  -L and -l are single-token args with the value
+        // glued to the flag, so the quoting goes around the value only.
+        const windows_link: boolean = Str::new(effective_triple).contains("windows");
+        const os_search: &[string] = if (windows_link) { &cfg.link_search_windows }
+            else { if (ctx.options.static_link) { &cfg.link_search_release_static } else { &cfg.link_search_unix } };
+        const os_static: &[string] = if (windows_link) { &cfg.link_static_windows }
+            else { if (ctx.options.static_link) { &cfg.link_static_release_static } else { &cfg.link_static_unix } };
+        const os_system: &[string] = if (windows_link) { &cfg.link_system_windows }
+            else { if (ctx.options.static_link) { &cfg.link_system_release_static } else { &cfg.link_system_unix } };
         CodegenPasses::append_link_values(&cmd, " -L", &cfg.link_search);
-        CodegenPasses::append_link_values(&cmd, " -l", &cfg.link_system);
+        CodegenPasses::append_link_values(&cmd, " -L", os_search);
         CodegenPasses::append_link_values(&cmd, " ", &cfg.link_static);
-        // Per-OS overlay ([link.unix] / [link.windows]).  Appended after
-        // the common set, so a project can carry platform-divergent libs
-        // (e.g. the windows-gnu LLVM import lib + its lib dir vs the host's
-        // `-lLLVM-20` under /usr/lib/llvm-20/lib) without the wrong set
-        // leaking into a cross-compile.  The OS is read off the effective
-        // triple; anything that isn't windows is treated as unix (the host
-        // line and every other supported triple today).  Same flag shapes
-        // as the common loops above: search -> -L, system -> -l, static
-        // -> verbatim path.
-        if (Str::new(effective_triple).contains("windows")) {
-            CodegenPasses::append_link_values(&cmd, " -L", &cfg.link_search_windows);
-            CodegenPasses::append_link_values(&cmd, " -l", &cfg.link_system_windows);
-            CodegenPasses::append_link_values(&cmd, " ", &cfg.link_static_windows);
-        } else if (ctx.options.static_link) {
-            // `[link.unix]` names the host's shared libraries, which a fully
-            // static link refuses; `[link.release-static]` names their static
-            // equivalents, and llvm-config's component set (spliced in below)
-            // stands for the shared libLLVM.
-            CodegenPasses::append_link_values(&cmd, " -L", &cfg.link_search_release_static);
-            CodegenPasses::append_link_values(&cmd, " -l", &cfg.link_system_release_static);
-            CodegenPasses::append_link_values(&cmd, " ", &cfg.link_static_release_static);
-        } else {
-            CodegenPasses::append_link_values(&cmd, " -L", &cfg.link_search_unix);
-            CodegenPasses::append_link_values(&cmd, " -l", &cfg.link_system_unix);
-            CodegenPasses::append_link_values(&cmd, " ", &cfg.link_static_unix);
-        }
+        CodegenPasses::append_link_values(&cmd, " ", os_static);
+        CodegenPasses::append_link_values(&cmd, " -l", &cfg.link_system);
+        CodegenPasses::append_link_values(&cmd, " -l", os_system);
         // `--release-static`: splice the static libLLVM component set
         // (`-L<libdir> -lLLVMCore ... -lrt -ldl -lm -lz -lzstd -lxml2`) from
         // llvm-config in place of the dynamic `-lLLVM-20` skipped above.
@@ -1621,7 +1574,7 @@ type struct CodegenPasses {
         // honours double quotes.  The tool token is left unquoted (as
         // `c_header_import` leaves `cc`) so a quoted-path first token can't
         // trip cmd's outer-quote-stripping rule.
-        const ar: string = CodegenPasses::pick_archiver();
+        const ar: string = Archiver::pick();
         if (ExecutablePath::of_command(ar).length() == 0) {
             ctx.emit_diagnostic(CodegenPasses::missing_toolchain("no archiver to bundle the library with",
                 ar, "CRYO_AR", Str::new("none of `ar`, `llvm-ar` and `llvm-ar-20` is on PATH"), true));
@@ -1838,28 +1791,6 @@ type struct CodegenPasses {
         return sbuf;
     }
 
-    /// Pick the static archiver binary.  `CRYO_AR` overrides everything,
-    /// mirroring `LinkerConfig::link_driver`'s `CRYO_CC` knob - this is what lets a
-    /// Windows-hosted `cryo.exe` under wine point at an `llvm-ar.exe` it can
-    /// launch, since the host's ELF `ar` cannot run there.  With no override
-    /// the first of `ar`, `llvm-ar`, `llvm-ar-20` found on `PATH` is used
-    /// (`ExecutablePath`; nothing is launched to find it): `ar` is there on
-    /// every POSIX host and on a mingw box, where binutils ships it.
-    static pick_archiver() -> string {
-        match (env::var(Str::new("CRYO_AR"))) {
-            Option::Some(v) => {
-                // Returned as-is, so persist it: `into_raw` yields an owned
-                // NUL-terminated `string` (empty is treated as unset below).
-                const env_val: string = v.into_raw();
-                if (env_val.length() > 0) { return env_val; }
-            }
-            Option::None => {}
-        }
-        if (ExecutablePath::find("ar").length() > 0)         { return "ar"; }
-        if (ExecutablePath::find("llvm-ar").length() > 0)    { return "llvm-ar"; }
-        if (ExecutablePath::find("llvm-ar-20").length() > 0) { return "llvm-ar-20"; }
-        return "ar";
-    }
 
     /// Resolve the `llvm-config` binary used to derive the static-link lib set
     /// for `--release-static`.  `CRYO_LLVM_CONFIG` overrides; default

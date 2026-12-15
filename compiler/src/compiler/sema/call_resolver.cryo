@@ -34,7 +34,7 @@ import compiler::types::{
 };
 import compiler::resolver::{ symbol_str, intern_table, qualified_name, mangled_name };
 import compiler::ast::{
-    declaration, expression, LiteralKind, MemberPin, NamedAnnotation, node, statement, TraitBound, TraitRef, TypeAnnotation,
+    ArgBinding, declaration, expression, LiteralKind, MemberPin, NamedAnnotation, node, statement, TraitBound, TraitRef, TypeAnnotation,
     Visibility
 };
 import compiler::ast::node_locator::{ annotation_span };
@@ -432,6 +432,47 @@ type struct CallResolver {
         *chosen = null;
         const obj_type: TypeRef = visitor.resolve_receiver(member.object);
         if (!obj_type.is_valid()) { return []; }
+        // A receiver with no method or field of the name reaches the method
+        // through `Deref`, as the call itself will (`try_deref_coercion`), so
+        // its arguments are typed against the `Target`'s method: a list
+        // literal in a `[virtual &Trait]` parameter is a list of trait objects
+        // there as on the target.  The step is the coercion's own, repeated
+        // while the place reached has none of the name either.
+        mut place: mut ExpressionNode* = member.object;
+        mut on_type: TypeRef = obj_type;
+        mut steps: i32 = 0;
+        while (steps < 6 && !this.receiver_names(on_type, member.member)) {
+            place = this.member.deref_place(visitor, place);
+            if (place == null) { return []; }
+            on_type = place.resolved_type;
+            steps += 1;
+        }
+        return this.method_param_types_on(visitor, call, member, on_type, arg_count, chosen);
+    }
+
+    /// Whether a method or field named `leaf` is the receiver's own - an
+    /// inherent or trait method of the type behind any references and
+    /// pointers, or a field of it - so a call of that name is answered
+    /// without a `Deref` step.  A receiver that is no struct or enum names
+    /// whatever it names without one.
+    receiver_names(&this, receiver: TypeRef, leaf: SymbolStr) -> boolean {
+        const base_ref: TypeRef = this.binding.peel_all_indirection(receiver);
+        const base_t: Type* = this.arena.lookup(base_ref);
+        if (base_t == null) { return true; }
+        if (base_t.kind != TypeKind::Struct && base_t.kind != TypeKind::Enum
+                && base_t.kind != TypeKind::InstantiatedType) {
+            return true;
+        }
+        if (this.ctx.decl_index.methods_named(FamilyOwner::Type(this.types.method_owner_ref(base_ref)), leaf).length() > 0) {
+            return true;
+        }
+        return this.member.field_of(base_ref, leaf).found();
+    }
+
+    /// `lookup_method_param_types` for a receiver of type `obj_type`.
+    method_param_types_on(mut &this, visitor: mut SemaVisitor*, call: CallExpr*,
+                          member: MemberAccessExpr*, obj_type: TypeRef, arg_count: i64,
+                          chosen: mut (DeclarationNode*)*) -> [TypeRef] {
         mut base_ref: TypeRef = obj_type;
         mut base_t: Type* = this.arena.lookup(obj_type);
         mut depth: i32 = 0;
@@ -4691,6 +4732,8 @@ type struct CallResolver {
                 this.report_generic_tie(visitor, call, member, base_ref, base_t,
                     methods_ref, &arg_types, tmpl, owner_inst, false, sel.chosen);
             }
+            this.report_hidden_trait_method(visitor, call, member, base_ref, base_t,
+                methods_ref, &arg_types, tmpl, sel);
             this.pin_minted_method(call, sel, base_ref);
             return this.commit_selection(visitor, call, sel);
         }
@@ -5040,6 +5083,55 @@ type struct CallResolver {
         d = d.with_note_at(fmt::format("candidate #2: `%s`, generic", leaf),
             if (f2_decl.has_name_span()) { f2_decl.name_span } else { f2_decl.span });
         d = d.help("a method is not preferred for being non-generic; rename one of them");
+        this.ctx.emit_diagnostic(d);
+    }
+
+    /// W0019 at a call the receiver's own method `sel` answered while a
+    /// trait implemented for the receiver offers a method of the same name
+    /// that the arguments bind to as well.  The type's own method is the
+    /// one called; the warning names both and the qualified call that
+    /// reaches each, so a method added to a type cannot silently take over
+    /// a call a trait's method used to answer.  A receiver that still names
+    /// a generic body's parameters is asked in each copy of the body.
+    report_hidden_trait_method(mut &this, visitor: SemaVisitor*, call: CallExpr*, member: MemberAccessExpr*,
+                               base_ref: TypeRef, base_t: Type*, methods_ref: &Slice<MethodInfo>,
+                               arg_types: &[TypeRef], tmpl: const TemplateEntry*, sel: Selection) -> void {
+        const own_decl: DeclarationNode* = sel.chosen;
+        const own: MethodDecl* = DeclarationNode::method_of(own_decl);
+        if (own == null || own.func == null || this.state.in_implicit_conversion) { return; }
+        if (this.types.contains_generic_param(sel.recv)) { return; }
+        mut offered: Selection = Selection::none();
+        offered.owner_inst = sel.owner_inst;
+        offered.recv = sel.recv;
+        if (!this.select_in_set(visitor, call, member, base_ref, base_t, methods_ref,
+                arg_types, tmpl, DefId::invalid(), true, &offered)) { return; }
+        const hidden: MethodDecl* = DeclarationNode::method_of(offered.chosen);
+        if (hidden == null || hidden.func == null) { return; }
+        const trait_def: DefId = DeclarationNode::fn_of(hidden.func).origin_trait;
+        if (!trait_def.is_valid()) { return; }
+        const leaf: string = this.intern.resolve(member.member);
+        const trait_leaf: string = this.intern.shown(this.ctx.defs.leaf_of(trait_def));
+        const recv_shown: string = this.ctx.type_resolver.message_display(sel.recv);
+        // The type's own method is reached by its owner's name: a declared
+        // type's leaf, a primitive's own spelling.
+        const own_fn: FunctionDecl* = DeclarationNode::fn_of(own.func);
+        const own_def: DefId = if (own_fn.def.is_valid()) { own_fn.def } else { own_fn.copy_of };
+        if (!own_def.is_valid()) { return; }
+        const owner_leaf: string = if (base_t.kind == TypeKind::Struct || base_t.kind == TypeKind::Enum) {
+            this.intern.shown(this.ctx.defs.leaf_of(this.ctx.defs.parent_of(own_def)))
+        } else {
+            this.ctx.type_resolver.message_display(base_ref)
+        };
+        const args_text: string = this.receiver_call_args_text(call, member);
+        mut d: Diagnostic = Diagnostic::warning(ErrorCode::W0019_TRAIT_METHOD_HIDDEN,
+            f"`{leaf}` calls `{recv_shown}`'s own method, not `{trait_leaf}::{leaf}`");
+        d = d.at_with_label(call.callee.span,
+            f"`{owner_leaf}::{leaf}` is called here; `{trait_leaf}::{leaf}`, implemented for `{recv_shown}`, accepts these arguments too");
+        const own_span: SourceSpan = if (own.func.has_name_span()) { own.func.name_span } else { own.func.span };
+        d = d.with_note_at(f"`{owner_leaf}::{leaf}`, the type's own method", own_span);
+        const hidden_span: SourceSpan = if (hidden.func.has_name_span()) { hidden.func.name_span } else { hidden.func.span };
+        d = d.with_note_at(f"`{trait_leaf}::{leaf}`, the trait's method", hidden_span);
+        d = d.help(f"a type's own method is chosen over a trait's method of the same name; name the one meant: `{trait_leaf}::{leaf}({args_text})` for the trait's, or `{owner_leaf}::{leaf}({args_text})` for the type's own");
         this.ctx.emit_diagnostic(d);
     }
 
@@ -11316,7 +11408,39 @@ type struct CallResolver {
             sema_copy_type_refs(&et.variants[vi].payload_types)
         };
         this.check_args_against_params(visitor, &call.arguments, payload.as_slice());
+        this.borrow_values_for_reference_payloads(call, payload.as_slice());
         return true;
+    }
+
+    /// A value given for a payload that is a reference to its type is
+    /// borrowed, as an argument is for a reference parameter: the payload
+    /// holds the value's address (`autoref`).  A payload outlives the
+    /// construction, so a borrow it holds is written out (`&value`), and
+    /// one left unwritten warns (W0023); a later release refuses it.
+    borrow_values_for_reference_payloads(mut &this, call: CallExpr*, payload: &Slice<TypeRef>) -> void {
+        for (mut i: i64 = 0; i < call.arguments.length() && i < payload.length(); i++) {
+            const arg: mut ExpressionNode* = call.arguments[i];
+            if (arg == null || !arg.resolved_type.is_valid()) { continue; }
+            const pt: Type* = this.arena.lookup(payload[i]);
+            if (pt == null || pt.kind != TypeKind::Reference) { continue; }
+            const referent: TypeRef = pt.as_reference().referent;
+            const at: Type* = this.arena.lookup(arg.resolved_type);
+            if (at == null) { continue; }
+            if ((at.kind == TypeKind::Reference || at.kind == TypeKind::Pointer)
+                    && !arg.resolved_type.equals(referent)) {
+                continue;
+            }
+            if (!this.checker.is_same_type(arg.resolved_type, referent)) { continue; }
+            arg.autoref = true;
+            arg.arg_binding = ArgBinding::Borrowed;
+            const shown: string = this.ctx.type_resolver.message_display(payload[i]);
+            mut d: Diagnostic = Diagnostic::warning(ErrorCode::W0023_PAYLOAD_BORROWS_UNWRITTEN,
+                f"this value is borrowed for a payload of type `{shown}`");
+            d = d.at_with_label(arg.span, "the payload holds this value's address, not the value");
+            d = d.help("write the borrow: a value given where a variant's payload is a reference will be refused in a later release");
+            d = d.suggest(Suggestion::machine_applicable(arg.span.start_point(), "&", "borrow it"));
+            this.ctx.emit_diagnostic(d);
+        }
     }
 
     /// E0307 at each recorded variant still typed as its generic enum: no

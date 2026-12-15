@@ -1,0 +1,177 @@
+///! The package registry, as its HTTP API answers it.
+///!
+///! Reading needs no account and sends no token; a change is made with the
+///! API token of one who may make it.  Every failure is a sentence for the person
+///! who ran the command, naming the registry asked.
+
+namespace tool::registry;
+
+import std::env;
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::encoding::json::{ FromJson };
+import std::encoding::percent::{ PercentEncoding };
+import std::hash::sha256::{ Sha256 };
+import std::net::http::{ Method, Request, Response };
+import compiler::command_line::arguments::{ ParsedArgs };
+import compiler::deps::registry_index::{ PublishedPackage, PublishedVersion };
+import tool::web_service::{ WebService };
+
+/// A package, every version it has published, and who owns it.
+type struct Package with [FromJson] {
+    name:        String;
+    description: Option<String>;
+    repository:  Option<String>;
+    license:     Option<String>;
+    keywords:    Option<Array<String>>;
+    categories:  Option<Array<String>>;
+    /// Set when its owners have deprecated it.
+    deprecation: Option<Deprecation>;
+    /// Newest first.
+    versions:    Array<PackageVersion>;
+    owners:      Array<Owner>;
+
+    /// The package as a resolution reads it.
+    published(&this) -> PublishedPackage {
+        mut versions: [PublishedVersion] = [];
+        for (version in this.versions.iterate_references()) {
+            versions.push(PublishedVersion {
+                version:  version.version.clone(),
+                checksum: f"sha256-{version.archive_sha256}",
+                yanked:   version.yanked,
+                cryo:     version.cryo_requirement.clone().unwrap_or(String::new()),
+            });
+        }
+        return PublishedPackage { name: this.name.clone(), versions: versions };
+    }
+}
+
+type struct Deprecation with [FromJson] {
+    /// What to use instead.
+    message: String;
+}
+
+type struct PackageVersion with [FromJson] {
+    version:          String;
+    archive_sha256:   String;
+    archive_bytes:    i64;
+    cryo_requirement: Option<String>;
+    yanked:           boolean;
+    /// Why its owners yanked it, when they said.
+    yank_reason:      Option<String>;
+    dependencies:     Array<PackageDependency>;
+}
+
+type struct PackageDependency with [FromJson] {
+    package_name: String;
+    requirement:  String;
+}
+
+type struct Owner with [FromJson] {
+    login: String;
+}
+
+/// A page of the packages a search found, and how many there are in all.
+type struct SearchPage with [FromJson] {
+    packages: Array<SearchMatch>;
+    total:    i64;
+}
+
+type struct SearchMatch with [FromJson] {
+    name:           String;
+    description:    Option<String>;
+    latest_version: Option<String>;
+    deprecated:     Option<boolean>;
+}
+
+/// What a change sends.
+type enum Upload {
+    Nothing;
+    Json(String);
+    /// A package's archive and its SHA-256, 64 hex digits, which the registry
+    /// checks what arrives against.
+    Archive(Array<u8>, String);
+}
+
+/// The registry a command talks to.
+type struct Registry {
+    service: WebService;
+
+    /// The registry used when nothing names another.
+    const DEFAULT_BASE: string = "https://api.pkg.cryolang.org";
+
+    /// The registry `--registry` names, else `CRYO_REGISTRY`, else
+    /// `CRYOPKG_REGISTRY`, the variable `cryopkg` reads, else the default.
+    static chosen(arguments: &ParsedArgs) -> Registry {
+        mut named: String = String::from_str(Str::new(arguments.get_value("registry")).trim());
+        const variables: [string] = ["CRYO_REGISTRY", "CRYOPKG_REGISTRY"];
+        for (variable in variables) {
+            if (!named.is_empty()) { break; }
+            named = String::from_str(env::var(Str::new(variable)).unwrap_or(String::new()).as_str().trim());
+        }
+        if (named.is_empty()) { named = String::from_str(Str::new(Registry::DEFAULT_BASE)); }
+        return Registry { service: WebService::at(named.as_str()) };
+    }
+
+    /// The package `name`, with every version of it.
+    package(&this, name: Str) -> Result<Package, String> {
+        const body: Array<u8> = this.service.get(f"/api/v1/packages/{PercentEncoding::encode_component(name)}".as_str())?;
+        return this.service.read::<Package>(&body);
+    }
+
+    /// The packages whose name, description or keywords match `query`, at
+    /// most `limit` of them, in the category `category` unless it is empty.
+    search(&this, query: Str, category: Str, limit: i64) -> Result<SearchPage, String> {
+        mut path: String = f"/api/v1/packages?q={PercentEncoding::encode_component(query)}&per_page={limit}";
+        if (!category.is_empty()) { path.append(f"&category={PercentEncoding::encode_component(category)}"); }
+        const body: Array<u8> = this.service.get(path.as_str())?;
+        return this.service.read::<SearchPage>(&body);
+    }
+
+    /// The archive of `name` at `version`, refused unless its SHA-256 is
+    /// `digest`, 64 hex digits.
+    archive(&this, name: Str, version: Str, digest: Str) -> Result<Array<u8>, String> {
+        const path: String = f"/api/v1/packages/{PercentEncoding::encode_component(name)}/{PercentEncoding::encode_component(version)}/download";
+        const body: Array<u8> = this.service.get(path.as_str())?;
+        const arrived: String = Sha256::digest(body.as_slice()).to_hex();
+        if (arrived.as_str() != digest) {
+            return Result::Err(f"the archive {this.service.base} sent has the SHA-256 {arrived}, and it should be {digest}");
+        }
+        return Result::Ok(body);
+    }
+
+    /// The account `token` is for.
+    account(&this, token: Str) -> Result<Owner, String> {
+        const answer: Response = this.change(Method::Get, "/api/v1/me", token, Upload::Nothing)?;
+        return this.service.read::<Owner>(&answer.body);
+    }
+
+    /// Send `method` to `path` with `upload`, as the account `token` is for,
+    /// and answer what the registry does when that is 2xx.  A token is a
+    /// password, so it never crosses a network unencrypted.
+    change(&this, method: Method, path: Str, token: Str, upload: Upload) -> Result<Response, String> {
+        if (!this.service.is_private()) {
+            return Result::Err(f"{this.service.base} is not an https:// address, and an API token is not sent over anything else");
+        }
+        mut request: Request = Request::new(method, path);
+        request.headers.insert("Authorization", f"Bearer {token}".as_str());
+        match (upload) {
+            Upload::Nothing => { }
+            Upload::Json(text) => {
+                request.headers.insert("Content-Type", "application/json");
+                mut body: Array<u8> = Array::new();
+                body.append(text.as_bytes());
+                request.set_body(body);
+            }
+            Upload::Archive(bytes, digest) => {
+                request.headers.insert("Content-Type", "application/zstd");
+                request.headers.insert("X-Checksum-Sha256", digest.as_str());
+                request.set_body(bytes);
+            }
+        }
+        return this.service.send(request);
+    }
+}

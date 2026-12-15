@@ -1351,6 +1351,92 @@ public:
         return size;
     }
 
+    /// Whether two types are the same to C, which sees representations and
+    /// not names: every pointer is one pointer whatever it points at (a
+    /// `string`, a borrow, a function value and a `va_list` are pointers
+    /// there too), an integer or a floating type is its width, an enum of
+    /// unit variants is the integer it is passed as, and a record
+    /// passed by value is its fields in order.  Two functions are the same
+    /// when their returns, their parameters and their variadic marks are.
+    /// So the same header imported twice, whose records are two nominal
+    /// types, and a header's `char*` against another binding's `u8*`, are
+    /// the same; an `i32` against an `i64` is not.
+    same_at_the_c_boundary(&this, left: TypeRef, right: TypeRef) -> boolean {
+        const l: TypeRef = this.follow_alias(left);
+        const r: TypeRef = this.follow_alias(right);
+        if (l.key() == r.key()) { return true; }
+        const lt: Type* = this.lookup(l);
+        const rt: Type* = this.lookup(r);
+        if (lt == null || rt == null) { return false; }
+        // Two function types are compared part by part, so a signature is
+        // never mistaken for the pointer a function value is.
+        if (lt.kind == TypeKind::Function && rt.kind == TypeKind::Function) {
+            const lf: FunctionType* = lt.as_function();
+            const rf: FunctionType* = rt.as_function();
+            if (lf.is_variadic != rf.is_variadic || lf.param_types.length() != rf.param_types.length()) { return false; }
+            if (!this.same_at_the_c_boundary(lf.return_type, rf.return_type)) { return false; }
+            for (mut i: i64 = 0; i < lf.param_types.length(); i++) {
+                if (!this.same_at_the_c_boundary(lf.param_types[i], rf.param_types[i])) { return false; }
+            }
+            return true;
+        }
+        if (this.is_pointer_at_the_c_boundary(lt) && this.is_pointer_at_the_c_boundary(rt)) { return true; }
+        const left_width: u64 = this.integer_width_at_the_c_boundary(lt);
+        const right_width: u64 = this.integer_width_at_the_c_boundary(rt);
+        if (left_width > 0 || right_width > 0) { return left_width == right_width; }
+        if (lt.kind != rt.kind) { return false; }
+        if (lt.kind == TypeKind::Float) {
+            return match (lt.float_kind()) {
+                FloatKind::F32 => { match (rt.float_kind()) { FloatKind::F32 => { true } FloatKind::F64 => { false } } }
+                FloatKind::F64 => { match (rt.float_kind()) { FloatKind::F32 => { false } FloatKind::F64 => { true } } }
+            };
+        }
+        if (lt.kind == TypeKind::Array) {
+            const la: ArrayType* = lt.as_array();
+            const ra: ArrayType* = rt.as_array();
+            return la.size == ra.size && this.same_at_the_c_boundary(la.element, ra.element);
+        }
+        if (lt.kind == TypeKind::Struct) {
+            const ls: StructType* = lt.as_struct();
+            const rs: StructType* = rt.as_struct();
+            if (ls.is_union != rs.is_union || ls.repr_packed != rs.repr_packed
+                || ls.min_alignment != rs.min_alignment || ls.fields.length() != rs.fields.length()) {
+                return false;
+            }
+            for (mut i: i64 = 0; i < ls.fields.length(); i++) {
+                if (!this.same_at_the_c_boundary(ls.fields[i].field_type, rs.fields[i].field_type)) { return false; }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// Whether C passes a value of the type `t` as a pointer.
+    is_pointer_at_the_c_boundary(&this, t: Type*) -> boolean {
+        return t.kind == TypeKind::Pointer || t.kind == TypeKind::Reference || t.kind == TypeKind::String
+            || t.kind == TypeKind::Function || t.kind == TypeKind::VaList;
+    }
+
+    /// The width in bits of the integer C passes a value of the type `t` as,
+    /// or 0 for a type C does not pass as an integer.  An enum of unit
+    /// variants is its discriminant: the base type it declares
+    /// (`type enum Mode : i32`), or a 32-bit `int` as a C enumeration is.
+    integer_width_at_the_c_boundary(&this, t: Type*) -> u64 {
+        if (t.kind == TypeKind::Int) { return t.int_kind().bit_width(); }
+        if (t.kind != TypeKind::Enum || !this.is_unit_only_enum(t.as_enum())) { return 0; }
+        const base: Type* = this.lookup(this.follow_alias(t.as_enum().discriminant_type));
+        if (base != null && base.kind == TypeKind::Int) { return base.int_kind().bit_width(); }
+        return 32;
+    }
+
+    /// Whether no variant of the enum `e` carries a payload.
+    is_unit_only_enum(&this, e: EnumType*) -> boolean {
+        for (mut i: i64 = 0; i < e.variants.length(); i++) {
+            if (e.variants[i].payload_types.length() > 0) { return false; }
+        }
+        return true;
+    }
+
     /// Append to `out` each closure type within `ty` that borrows from the
     /// frame it was made in (`StructType.borrows_frame`): `ty` itself, or one
     /// reached through a type argument, a pointee, an element or a member of

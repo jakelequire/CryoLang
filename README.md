@@ -2,7 +2,7 @@
   <img src="./assets/cryo-logo-1.png" alt="Cryo" width="180"/>
   <h1>The Cryo Programming Language</h1>
   <p><i>A statically typed, compiled systems language with a self-hosted compiler and an LLVM 20 backend.</i></p>
-  <h3><b>1.0.0</b></h3>
+  <h3><b>1.1.0</b></h3>
   <p>
     <a href="https://github.com/jakelequire/CryoLang/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/jakelequire/CryoLang/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"/></a>
   </p>
@@ -32,7 +32,7 @@ compiler, builds the compiler in `compiler/src`, and that compiler rebuilding
 itself gives byte-identical output on Linux and Windows. The standard library,
 the language server, the formatter and the test tools are written in Cryo too.
 
-**What 1.0 checks.** Ownership, moves and destructors are checked at compile
+**What is checked.** Ownership, moves and destructors are checked at compile
 time; borrowing is designed and documented, and its enforcement arrives in 1.x.
 Until then a program can keep a reference past its owner, change a value while
 a reference to it is read, and use a raw pointer outside `unsafe`.
@@ -93,22 +93,27 @@ MSI or a downloaded `cryo.exe` with "Windows protected your PC". To run it
 anyway, choose **More info**, then **Run anyway**. A browser may also flag
 the download as uncommon; keep it from the browser's download list.
 
+The `cryo` command reaches the package registry through OpenSSL. Windows
+installs carry OpenSSL 4.1. On Linux it is the system's, so `cryo` runs on a
+system with OpenSSL 3 and glibc 2.34 or newer, such as Ubuntu 22.04, Debian 12,
+Fedora or RHEL 9.
+
 A compiled program is linked by a C toolchain. The installer builds and runs a
 test program with the installed compiler, and if that fails it offers to
-install what is missing: `gcc` and the C library headers through your package
-manager on Linux, llvm-mingw for your user through `winget` on Windows. Run the
+install what is missing: OpenSSL 3, `gcc` and the C library headers through your
+package manager on Linux, llvm-mingw for your user through `winget` on Windows. Run the
 same check again with `~/.cryo/install-dependencies.sh`
 (`install-dependencies.ps1` on Windows). A build that finds no C toolchain
 stops with error E0705, which names that command.
 
 Each release also ships:
 
-- **Debian / Ubuntu:** `cryo_1.0.0-1_amd64.deb`. Download it and install it
+- **Debian / Ubuntu:** `cryo_1.1.0-1_amd64.deb`. Download it and install it
   with `apt`, which installs into `/usr/lib/cryo`, links `cryo` and `cryolsp`
-  into `/usr/bin`, and pulls in `gcc` and the C library headers:
+  into `/usr/bin`, and pulls in `gcc`, the C library headers and OpenSSL 3:
   ```bash
-  curl -fsSLO https://github.com/jakelequire/CryoLang/releases/download/v1.0.0/cryo_1.0.0-1_amd64.deb
-  sudo apt install ./cryo_1.0.0-1_amd64.deb
+  curl -fsSLO https://github.com/jakelequire/CryoLang/releases/download/v1.1.0/cryo_1.1.0-1_amd64.deb
+  sudo apt install ./cryo_1.1.0-1_amd64.deb
   ```
 - **Windows:** `cryo-<version>-windows-x86_64.msi`, a per-user install with a
   setup wizard. It asks for the install location (`%USERPROFILE%\.cryo` by
@@ -121,17 +126,23 @@ Open a new shell and run `cryo version --verbose`. It names the binary that
 ran and the standard library it uses, so it tells you which install is on your
 `PATH`.
 
-Running the installer again upgrades: the new tree replaces the old one. It
-only replaces or removes a directory that is empty or holds a Cryo install. To
-install a given version, or to uninstall (the install, its `PATH` entry and the
+`cryo upgrade` replaces the install with the newest release once it has
+downloaded it and checked its SHA-256, and `cryo upgrade --check` only says
+whether there is one. Cryo never looks for a release unless you run that. An
+install the `.deb` or the MSI made is upgraded by installing the newer one, and
+the command says how.
+
+Running the installer again upgrades too. It only replaces or removes a
+directory that is empty or holds a Cryo install. To install a given version, or
+to uninstall (the install, its `PATH` entry and the
 libraries it built in your cache):
 
 ```bash
-curl -fsSL https://cryolang.org/install.sh | bash -s -- --version=1.0.0
+curl -fsSL https://cryolang.org/install.sh | bash -s -- --version=1.1.0
 curl -fsSL https://cryolang.org/install.sh | bash -s -- --uninstall
 ```
 ```powershell
-& ([scriptblock]::Create((irm https://cryolang.org/install.ps1))) -Version 1.0.0
+& ([scriptblock]::Create((irm https://cryolang.org/install.ps1))) -Version 1.1.0
 & ([scriptblock]::Create((irm https://cryolang.org/install.ps1))) -Uninstall
 ```
 
@@ -185,14 +196,24 @@ To learn the language, take the tour at [cryolang.org/learn](https://cryolang.or
 | `cryo test [filter]` | Build and run the project's `![test]` functions. |
 | `cryo check <file>` | Report a file's errors and warnings without generating code. |
 | `cryo fmt [--check]` | Lay out the `.cryo` files below the current directory: indentation, trailing space and blank lines. |
+| `cryo add <name>` | Add a package of the registry to the project, and fetch it. |
+| `cryo remove <name>` | Take a dependency out of the project. |
 | `cryo fetch` | Fetch the `[dependencies]` and write `cryoconfig.lock`. |
 | `cryo update` | Resolve every dependency again, ignoring the lock file. |
+| `cryo pkg` | Search the package registry (`search`, `info`), and show the project's packages (`tree`, `outdated`). |
+| `cryo pkg publish` | Put a library on the registry, once signed in with `cryo pkg login`; `cryo help pkg` lists what its owners can do there. |
 | `cryo vendor` | Register a C library for `import vendor::Name`. |
+| `cryo upgrade` | Replace this install with the newest release of Cryo (`--check`: only say whether there is one). |
 | `cryo interpret <file>` | Run a file without compiling it (experimental; it stops at constructs it does not cover). |
 | `cryo demangle <symbol>` | Decode a mangled Cryo symbol. |
 | `cryo version` | Print the version (`--verbose`: the binary, the standard library, LLVM, the target). |
 
 `cryo help` lists every command, and `cryo help <command>` shows its flags.
+
+`cryo` runs the compiler, `cryoc`, which is installed beside it. `cryoc` takes
+the same commands except those that work on a project's dependencies or on the
+install (`init`, `add`, `remove`, `fetch`, `update`, `pkg`, `upgrade`), and
+never uses the network.
 
 ---
 
@@ -218,9 +239,11 @@ system = ["sqlite3"]                   # system libraries, linked as -lsqlite3
 geometry = { git = "https://github.com/example/geometry.git", tag = "v0.1.0" }
 ```
 
-A dependency is a git repository pinned by `version`, `tag`, `branch` or
-`rev`. `cryo fetch` resolves them, writes `cryoconfig.lock` with each
-dependency's commit and content hash, and caches the sources under
+A dependency is a git repository at a `tag`, `branch` or `rev`, a directory
+(`path`), or a package of the registry at a version requirement
+(`name = "^0.1"`, which `cryo add name` writes). `cryo fetch` resolves and
+downloads them, writes `cryoconfig.lock` with each dependency's version and
+content hash, and caches the sources under
 `$CRYO_HOME` (else `$XDG_CACHE_HOME/cryo`, else `~/.cache/cryo`). More targets
 are declared with `[lib]` and `[[bin]]`. `cryo help config` lists every key,
 and [section 23 of the reference](./docs/cryo.md#23-project-configuration-cryoconfig)
@@ -277,24 +300,28 @@ compiler. See [its README](./tools/CryoAnalyzer/README.md).
 ```bash
 git clone --filter=blob:none https://github.com/jakelequire/CryoLang.git
 cd CryoLang
-make cryo              # build the compiler from compiler/src with the pinned bin/cryo
+make cryo              # build the compiler and the cryo tool with the pinned bin/cryo
 make test-census       # run the test suites and check their counts
 make selfhost-check    # the compiler rebuilds itself to identical bytes, Linux and Windows
 make lsp               # build the language server into bin/
 make help              # every target, and everything each one changes
 ```
 
-`make install` (`./install.sh --dev`) links the repository's compiler and
-standard library into your `PATH` instead of downloading a release.
+`make install` builds both programs and puts them in `/usr/local`, with a link
+to this checkout's standard library (`./install.sh --dev`), instead of
+downloading a release.
 
 The pinned compiler, `bin/cryo`, is a Linux binary linked dynamically
 against LLVM 20 (`libLLVM.so.20.1`, `libclang-20.so.20`) and glibc 2.38 or
 newer. On Debian or Ubuntu, `llvm-20`, `clang-20` and `libclang-20-dev` run it;
 rebuilding the compiler also needs `llvm-20-dev`, and a release build
-(`make release`, one static binary) needs `libpolly-20-dev` and `libzstd-dev`
-too. `make` and a C toolchain are needed in every case. On Windows,
+(`make release`, with a static compiler) needs `libpolly-20-dev` and
+`libzstd-dev` too. The `cryo` tool links OpenSSL (`libssl-dev`), and building it
+the first time downloads the two packages it uses. `make` and a C toolchain are
+needed in every case. On Windows,
 `bin/cryo.exe` needs `LLVM-C.dll` and `libclang.dll` beside it, which
-`scripts/fetch-windows-llvm.sh` downloads, and a mingw `gcc` for the link.
+`scripts/fetch-windows-llvm.sh` downloads, and a mingw `gcc` for the link, with
+OpenSSL (MSYS2's `mingw-w64-x86_64-openssl`).
 [`CONTRIBUTING.md`](./CONTRIBUTING.md) has the details. To report a security issue, see
 [`SECURITY.md`](./SECURITY.md).
 
@@ -318,6 +345,7 @@ CryoLang/
 +-- stdlib/         the standard library
 +-- runtime/        the runtime library every program links: entry, panics, checks
 +-- tools/
+|   +-- CryoTool/         the `cryo` tool, which runs the compiler
 |   +-- CryoLSP/          the language server
 |   +-- CryoAnalyzer/     the VS Code extension
 |   +-- CryoGate/         the repository's test and release gates
@@ -333,10 +361,11 @@ CryoLang/
 
 ## Status
 
-1.0.0 is the first stable release. The release notes are in
-[CHANGELOG.md](./CHANGELOG.md).
+1.1.0 is the newest release. It adds the package registry to `cryo`, lets a
+package bring the C library it binds, and splits the compiler from the `cryo`
+command. The release notes are in [CHANGELOG.md](./CHANGELOG.md).
 
-Not in 1.0:
+Not in it yet:
 
 - Borrow checking, as described at the top of this file; the design is in
   section 15.5 of the reference.
@@ -346,9 +375,8 @@ Not in 1.0:
 - Backtraces on panic; debug information beyond function-level line tables.
 - Asynchronous file and pipe I/O.
 - `unsafe function` and `unsafe implement`.
-- A package registry: dependencies come from git.
 
-[`compiler/docs/roadmap.md`](./compiler/docs/roadmap.md) holds the work planned after 1.0.
+[`compiler/docs/roadmap.md`](./compiler/docs/roadmap.md) holds the work planned next.
 
 ---
 

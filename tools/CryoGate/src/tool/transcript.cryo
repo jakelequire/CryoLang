@@ -1,0 +1,185 @@
+///! The `cryo` tool's transcript: command lines, and what each answered.
+///!
+///! The file is the list of command lines as well as their answers, read in
+///! order and run in one directory:
+///!
+///!   # text            a comment, kept when the file is recorded again
+///!   $ cd <directory>  the commands after it run there; `cd .` is the top
+///!   $ cryo <words>    a command line, split at whitespace
+///!   | text            a line it printed, on either stream
+///!   = <status>        what it exited with
+///!
+///! An answer is made comparable before it is written or compared: the
+///! directories a run used, a version and a build's module counts are named,
+///! not spelled, and a program's `.exe` is left out, so the same transcript is
+///! answered on both hosts and by every build.
+
+namespace cryogate::tool::transcript;
+
+import std::collections::array::{ Array };
+import std::core::pair::{ Pair };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+
+import cryogate::core::text::{ Text };
+
+/// One command line of a transcript and what it answered.
+public type struct TranscriptStep {
+    /// The comment and blank lines before it.
+    public preamble: Array<String>;
+    /// The command line, without the `$ `.
+    public command: String;
+    /// The lines it printed, made comparable.
+    public output: Array<String>;
+    /// What it exited with.
+    public exit: i32;
+
+    /// The directory a `cd` step names; `None` for a command line.
+    public directory(&this) -> Option<Str> { return this.command.as_str().strip_prefix("cd "); }
+
+    /// The arguments of a command line, after the program's name.
+    public arguments(&this) -> Array<String> {
+        mut words: Array<String> = Array::<String>::new();
+        mut first: boolean = true;
+        for (word in this.command.as_str().split_whitespace()) {
+            if (!first) { words.push(String::from_str(word)); }
+            first = false;
+        }
+        return words;
+    }
+
+    /// Where `found`'s answer first departs from this one's, or `None` when
+    /// the two answers are the same.
+    public difference(&this, found: &TranscriptStep) -> Option<String> {
+        mut index: i64 = 0;
+        while (index < this.output.length() || index < found.output.length()) {
+            const expected: Str = if (index < this.output.length()) { this.output.get_reference(index).unwrap().as_str() } else { Str::new("<nothing more>") };
+            const printed: Str = if (index < found.output.length()) { found.output.get_reference(index).unwrap().as_str() } else { Str::new("<nothing more>") };
+            if (expected != printed || index >= this.output.length() || index >= found.output.length()) {
+                return Option::Some(f"line {index + 1} of its answer: recorded `{expected}`, printed `{printed}`");
+            }
+            index++;
+        }
+        if (this.exit != found.exit) { return Option::Some(f"it exited {found.exit}, recorded {this.exit}"); }
+        return Option::None;
+    }
+}
+
+/// A whole transcript.
+public type struct Transcript {
+    public steps: Array<TranscriptStep>;
+
+    /// The transcript `text` holds, or what is wrong with it.
+    public static read(text: Str) -> Result<Transcript, String> {
+        mut steps: Array<TranscriptStep> = Array::<TranscriptStep>::new();
+        mut preamble: Array<String> = Array::<String>::new();
+        mut number: i64 = 0;
+        for (line in Text::lines(text).iterate_references()) {
+            number++;
+            const whole: Str = line.as_str();
+            if (whole.is_empty() || whole.starts_with("#")) { preamble.push(line.clone()); continue; }
+            match (whole.strip_prefix("$ ")) {
+                Option::Some(command) => {
+                    steps.push(TranscriptStep {
+                        preamble: preamble, command: String::from_str(command), output: Array::<String>::new(), exit: 0,
+                    });
+                    preamble = Array::<String>::new();
+                    continue;
+                }
+                Option::None => { }
+            }
+            if (steps.is_empty()) { return Result::Err(f"line {number} answers no command line: {whole}"); }
+            const last: i64 = steps.length() - 1;
+            if (whole == Str::new("|")) { steps[last].output.push(String::new()); continue; }
+            match (whole.strip_prefix("| ")) {
+                Option::Some(printed) => { steps[last].output.push(String::from_str(printed)); continue; }
+                Option::None          => { }
+            }
+            const status: Option<i32> = match (whole.strip_prefix("= ")) {
+                Option::Some(digits) => { match (i32::try_from(digits)) { Result::Ok(code) => { Option::Some(code) } Result::Err(_) => { Option::None } } }
+                Option::None         => { Option::None }
+            };
+            match (status) {
+                Option::Some(code) => { steps[last].exit = code; }
+                Option::None       => { return Result::Err(f"line {number} is no comment, command line, answer or status: {whole}"); }
+            }
+        }
+        return Result::Ok(Transcript { steps: steps });
+    }
+
+    /// The transcript as its file holds it.
+    public render(&this) -> String {
+        mut text: String = String::new();
+        for (step in this.steps.iterate_references()) {
+            for (line in step.preamble.iterate_references()) { text.append(f"{line.as_str()}\n".as_str()); }
+            text.append(f"$ {step.command.as_str()}\n".as_str());
+            if (step.directory().is_some()) { continue; }
+            for (line in step.output.iterate_references()) {
+                text.append(if (line.is_empty()) { Str::new("|\n") } else { f"| {line.as_str()}\n".as_str() });
+            }
+            text.append(f"= {step.exit}\n".as_str());
+        }
+        return text;
+    }
+
+    /// The command lines, less the `cd` steps.
+    public commands(&this) -> i64 {
+        mut count: i64 = 0;
+        for (step in this.steps.iterate_references()) { if (step.directory().is_none()) { count++; } }
+        return count;
+    }
+
+    /// The lines of `output` made comparable: `\` read as `/`, each
+    /// directory of `places` written as its name, `.exe` left out, the
+    /// version a line announces written `<version>`, a build's module counts
+    /// `<n>`, and no blanks at a line's end or at the answer's.  `places` pairs a directory, spelled
+    /// with `/`, with its name; one inside another comes before it.
+    public static comparable(output: Str, places: &Array<Pair<String, String>>) -> Array<String> {
+        mut lines: Array<String> = Array::<String>::new();
+        for (line in Text::lines(output).iterate_references()) {
+            mut text: String = line.as_str().replace("\\", "/");
+            for (place in places.iterate_references()) {
+                text = text.as_str().replace(place.first.as_str(), place.second.as_str());
+            }
+            text = text.as_str().replace(".exe", "");
+            for (announcement in Transcript::announcements().iterate_references()) {
+                match (text.as_str().strip_prefix(*announcement)) {
+                    Option::Some(rest) => {
+                        if (!rest.is_empty() && rest.byte_at(0).unwrap().is_digit()) { text = f"{*announcement}<version>"; }
+                    }
+                    Option::None => { }
+                }
+            }
+            if (text.as_str().starts_with("Building ")) { text = Transcript::uncounted(text.as_str()); }
+            lines.push(String::from_str(text.as_str().trim_end()));
+        }
+        while (!lines.is_empty() && lines.get_reference(lines.length() - 1).unwrap().is_empty()) {
+            const _: String = lines.remove(lines.length() - 1);
+        }
+        return lines;
+    }
+
+    /// What stands before a version on a line that opens with one: the two
+    /// programs' version lines, then the line their help opens with.
+    private static announcements() -> Array<Str> {
+        mut announcements: Array<Str> = Array::<Str>::new();
+        announcements.push(Str::new("cryo version "));
+        announcements.push(Str::new("cryoc version "));
+        announcements.push(Str::new("cryo "));
+        announcements.push(Str::new("cryoc "));
+        return announcements;
+    }
+
+    /// `line` with each number written `<n>`: how many modules of the
+    /// standard library a build reads differs between hosts, and changes
+    /// with the library.
+    private static uncounted(line: Str) -> String {
+        mut words: Array<String> = Array::<String>::new();
+        for (word in line.split_whitespace()) {
+            words.push(String::from_str(if (Text::is_digits(word)) { Str::new("<n>") } else { word }));
+        }
+        return Text::joined(&words, Str::new(" "));
+    }
+}

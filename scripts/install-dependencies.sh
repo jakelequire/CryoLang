@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 #
-# Cryo - make sure this machine can link the programs Cryo compiles.
+# Cryo - make sure this machine can run Cryo and link the programs it compiles.
 #
 # Shipped at the root of every Linux install, and run by install.sh after
 # it puts the files in place.  The check is the real thing: the installed
-# compiler builds and runs a hello-world.  When that fails for want of a C
-# compiler or the C library's development files, this offers to install
-# them with the system's package manager, and checks again.
+# compiler builds and runs a hello-world.  When that fails for want of
+# OpenSSL 3, which the `cryo` command loads, of a C compiler, or of the C
+# library's development files, this offers to install them with the system's
+# package manager, and checks again.
 #
 # Usage: install-dependencies.sh [--yes]
 #   -y, --yes   install what is missing without asking
@@ -46,14 +47,14 @@ builds_a_program() {
     return 1
 }
 
-# The package manager, and the packages that give it a C compiler and the C
-# library's development files.
+# The package manager, and the packages that give it OpenSSL 3, a C compiler
+# and the C library's development files.
 package_command() {
-    if command -v apt-get >/dev/null 2>&1; then echo "apt-get install -y gcc libc6-dev"
-    elif command -v dnf >/dev/null 2>&1;   then echo "dnf install -y gcc glibc-devel"
-    elif command -v zypper >/dev/null 2>&1; then echo "zypper --non-interactive install gcc glibc-devel"
-    elif command -v pacman >/dev/null 2>&1; then echo "pacman -S --needed --noconfirm gcc"
-    elif command -v apk >/dev/null 2>&1;    then echo "apk add gcc musl-dev"
+    if command -v apt-get >/dev/null 2>&1; then echo "apt-get install -y libssl3 gcc libc6-dev"
+    elif command -v dnf >/dev/null 2>&1;   then echo "dnf install -y openssl-libs gcc glibc-devel"
+    elif command -v zypper >/dev/null 2>&1; then echo "zypper --non-interactive install libopenssl3 gcc glibc-devel"
+    elif command -v pacman >/dev/null 2>&1; then echo "pacman -S --needed --noconfirm openssl gcc"
+    elif command -v apk >/dev/null 2>&1;    then echo "apk add libssl3 libcrypto3 gcc musl-dev"
     fi
 }
 
@@ -62,21 +63,26 @@ if builds_a_program; then
     exit 0
 fi
 
-# The compiler reports E0705 when it finds no C compiler to link with; any
-# other failure is not one a toolchain install answers.
-if ! printf '%s\n' "$REPORT" | grep -q 'E0705'; then
-    echo "[error]   the installed compiler could not build a test program, and not for want of a C compiler:" >&2
+# The loader names the library it did not find, and the compiler reports E0705
+# when it finds no C compiler to link with; any other failure is not one an
+# install of packages answers.  What is missing is said in one line; the report
+# is shown only when what follows fails.
+if printf '%s\n' "$REPORT" | grep -qE 'lib(ssl|crypto)\.so\.3'; then
+    MISSING="OpenSSL 3"
+    echo "[info]    OpenSSL 3 is not installed yet; the cryo command loads it to reach the package registry"
+elif printf '%s\n' "$REPORT" | grep -q 'E0705'; then
+    MISSING="a C compiler"
+    echo "[info]    no C compiler is installed yet; Cryo links the programs it builds with one"
+else
+    echo "[error]   the installed compiler could not build a test program, and not for want of OpenSSL or a C compiler:" >&2
     printf '%s\n' "$REPORT" | tail -n 12 | sed 's/^/            /' >&2
     exit 1
 fi
-# No C compiler is what a fresh system lacks, so it is said in one line; the
-# compiler's own report is shown only when what follows fails.
-echo "[info]    no C compiler is installed yet; Cryo links the programs it builds with one"
 
 INSTALL="$(package_command)"
 if [ -z "$INSTALL" ]; then
     echo "[error]   no package manager this script knows (apt, dnf, zypper, pacman, apk) is installed;" >&2
-    echo "          install a C compiler (gcc or clang) and the C library's development files, then run" >&2
+    echo "          install OpenSSL 3, a C compiler (gcc or clang) and the C library's development files, then run" >&2
     echo "          ${ROOT}/install-dependencies.sh again" >&2
     exit 1
 fi
@@ -85,7 +91,7 @@ UPDATE=""
 case "$INSTALL" in apt-get*) UPDATE="apt-get update" ;; esac
 if [ "$(id -u)" -ne 0 ]; then
     command -v sudo >/dev/null 2>&1 \
-        || { echo "[error]   installing the C compiler needs root, and sudo is not installed: run as root: ${INSTALL}" >&2; exit 1; }
+        || { echo "[error]   installing ${MISSING} needs root, and sudo is not installed: run as root: ${INSTALL}" >&2; exit 1; }
     INSTALL="sudo ${INSTALL}"
     [ -z "$UPDATE" ] || UPDATE="sudo ${UPDATE}"
 fi
@@ -93,16 +99,16 @@ fi
 if [ $ASSUME_YES -ne 1 ]; then
     # Asked on the terminal itself, so it works under `curl ... | bash` too.
     if ! { exec 3<>/dev/tty; } 2>/dev/null; then
-        echo "[error]   Cryo needs a C compiler to link programs, and there is no terminal to ask on." >&2
+        echo "[error]   Cryo needs ${MISSING}, and there is no terminal to ask on." >&2
         echo "          Run again with --yes to let it run: ${INSTALL}" >&2
         exit 1
     fi
-    printf 'Cryo needs a C compiler to link programs.  Run "%s" now? [Y/n] ' "$INSTALL" >&3
+    printf 'Cryo needs %s.  Run "%s" now? [Y/n] ' "$MISSING" "$INSTALL" >&3
     read -r reply <&3 || reply="n"
     exec 3>&-
     case "$reply" in
         ""|y|Y|yes|YES) ;;
-        *) echo "[error]   not installed; Cryo cannot link programs until a C compiler is installed" >&2; exit 1 ;;
+        *) echo "[error]   not installed; Cryo cannot build programs until ${MISSING} is installed" >&2; exit 1 ;;
     esac
 fi
 
@@ -117,6 +123,6 @@ if builds_a_program; then
     echo "[ok]      this machine links Cryo programs"
     exit 0
 fi
-echo "[error]   the C compiler is installed, and the installed compiler still cannot link a program:" >&2
+echo "[error]   the packages are installed, and the installed compiler still cannot build a program:" >&2
 printf '%s\n' "$REPORT" | tail -n 12 | sed 's/^/            /' >&2
 exit 1

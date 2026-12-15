@@ -7,7 +7,8 @@
 ///!                  commit from its bare clone, and returns the source roots the
 ///!                  module loader should scan.  No network, no
 ///!                  lockfile writes; everything must already be
-///!                  resolved.
+///!                  resolved.  A registry package's files are read from
+///!                  the cache the same way.
 ///!
 ///!   - Fetch mode:  resolves git deps against their remotes,
 ///!                  re-using existing lockfile entries when their
@@ -15,7 +16,14 @@
 ///!                  commit's files, and writes a fresh lockfile.
 ///!
 ///!   - Update mode: like Fetch but ignores existing lockfile entries
-///!                  entirely; every git dep is re-resolved.
+///!                  entirely; every git dep and every registry package is
+///!                  resolved again.
+///!
+///! The registry is not asked here.  A Fetch or an Update that has to know a
+///! package's versions, or needs a package the cache does not hold, stops
+///! and names it (`ResolveOutcome.needs`); the caller supplies it and
+///! resolves again in the same `ResolveSession`, which remembers what was
+///! settled.
 ///!
 ///! Recursion: the resolver follows the `[dependencies]` of every
 ///! dep it visits.  Cycles are broken by tracking visited project
@@ -25,22 +33,27 @@
 ///! library makes a `LibraryRequest`; `choose` refuses requests for two
 ///! major versions and takes the newest version every requirement accepts,
 ///! and the graph is walked again until each library is built at its choice.
+///! An entry naming a git repository or a path names one version of its
+///! library, and the choice is among those; an entry naming a registry
+///! package names every version the registry lists, and a fetch keeps the one
+///! the lock records while every requirement accepts it.
 
 namespace compiler::deps::dep_resolver;
 
 import std::fs::path::{ Path, PathBuf };
 import std::collections::string::{ String };
 import std::fmt;
-import compiler::project_config::{ Dependency, DepKind, GitRefKind, ProjectConfig };
+import compiler::project_config::{ Dependency, DepKind, GitRefKind, PackageDeclaration, ProjectConfig };
 import compiler::deps::{ cache, git, semver, lockfile };
 import std::collections::str;
 import compiler::deps::cache::{ Cache };
 import compiler::deps::content::{ PackageContent };
 import compiler::deps::git::{ Git };
 import compiler::deps::git_url::{ GitUrl };
-import compiler::module_graph::{ PackageDeclaration };
-import compiler::deps::lockfile::{ LockedDep, LockedVendor, Lockfile };
+import compiler::deps::lockfile::{ LockedDep, LockedPackage, LockedVendor, Lockfile };
+import compiler::deps::registry_index::{ PublishedPackage, RegistryIndex, RegistryNeeds };
 import compiler::deps::semver::{ Requirement, Version };
+import compiler::utils::build_stamp::{ BuildStamp };
 import compiler::utils::directory_lock::{ DirectoryLock };
 
 
@@ -76,13 +89,18 @@ type struct DepRoot {
     library: boolean;
 }
 
-/// The `[link]` sections of one package the walk entered, with the
-/// directory its relative paths are written from.
+/// The cryoconfig of one package the walk entered, whose `[link]` and
+/// `[native.<name>]` sections the program's build reads, with the directory
+/// its relative paths are written from.
 type struct DependencyLinks {
+    /// The package's identity (`DepKey`).
+    package:   String;
+    /// The `[dependencies]` entry's name that reached the package first.
+    name:      String;
     /// The package's directory in `DepRoot.path`'s form: relative to the
     /// consumer for a path dependency, absolute for a git one.
     directory: String;
-    /// The package's cryoconfig, whose `link_*` sections are its own.
+    /// The package's cryoconfig.
     config:    ProjectConfig;
 }
 
@@ -92,7 +110,8 @@ type struct DependencyLinks {
 /// one library are settled together (`DepResolver::choose`).
 type struct LibraryRequest with [Clone] {
     /// The library's identity: a git repository's `GitUrl::canonical` and
-    /// subdir, or a path package's `DepKey`.
+    /// subdir, a path package's `DepKey`, or `registry:` and a registry
+    /// package's name.
     library: String;
     /// The name its `[lib]` gives it.
     library_name: String;
@@ -105,7 +124,8 @@ type struct LibraryRequest with [Clone] {
     /// The cryoconfig that writes the entry.
     config: String;
     /// The entry's source, as a cryoconfig writes it: `git = "<url>"` and its
-    /// ref, or `path = "<path>"`.
+    /// ref, or `path = "<path>"`; empty for a registry package, which its
+    /// name and `version` say.
     source: String;
     /// Where the version was read: the URL and commit, or the directory.
     shown: String;
@@ -113,7 +133,8 @@ type struct LibraryRequest with [Clone] {
     requirement: String;
     /// The `[lib] version` of what the entry's own ref or path names.
     version: String;
-    /// The commit the entry's own ref names; empty for a path dependency.
+    /// The commit the entry's own ref names; empty for a path dependency
+    /// and a registry package.
     commit: String;
     /// The commit the walk built for it: the library's chosen one, once
     /// there is a choice, else its own.
@@ -145,9 +166,15 @@ type struct LibraryRequest with [Clone] {
         }
     }
 
+    /// Whether the library is a package of the registry.
+    is_registry(&this) -> boolean {
+        return this.library.as_str().starts_with("registry:");
+    }
+
     /// The entry, as its cryoconfig would write it to take `source` with the
     /// requirement `requirement`.
     rewritten(&this, source: str::Str, requirement: str::Str) -> String {
+        if (source.length() == 0) { return f"{this.name} = \"{requirement}\""; }
         return f"{this.name} = {{ {source}, version = \"{requirement}\" }}";
     }
 }
@@ -170,6 +197,10 @@ type struct ResolveOutcome {
     requests: [LibraryRequest];
     /// True <=> at least one dep failed to resolve.
     failed: boolean;
+    /// What the resolution stopped for.  When there is anything in it, the
+    /// rest is only what was reached, no lock is written, and the caller
+    /// supplies it and resolves again.
+    needs:  RegistryNeeds;
     /// The lockfile produced by Fetch/Update.  In Build mode this is
     /// just the file we read in (returned for caller convenience).
     lock:   Lockfile;
@@ -181,6 +212,7 @@ type struct ResolveOutcome {
             declarations: [],
             requests:     [],
             failed:       false,
+            needs:        RegistryNeeds::none(),
             lock:         Lockfile::empty(),
         };
     }
@@ -196,6 +228,115 @@ type struct ResolveOutcome {
             declared: String::from_str(declared),
         });
     }
+}
+
+/// What one build, fetch or update knows while it resolves: what the locks
+/// said when it began, what it has pinned, and what the registry has
+/// answered.  A fetch that stops for the registry resolves again in the same
+/// session, so no repository is fetched twice.
+type struct ResolveSession {
+    /// The lock the resolution may keep to.  Empty for an update.
+    existing: Lockfile;
+    /// Whether `existing`'s registry packages came from a `cryopkg.lock`.
+    took_cryopkg_lock: boolean;
+    /// The registry packages the lock on disk records, an update's too: the
+    /// archive of a published version never changes, so its checksum holds
+    /// whichever version is chosen again.
+    recorded: [LockedPackage];
+    /// Every git entry and every registry version pinned so far, so that
+    /// walking the graph again fetches, extracts and hashes nothing again.
+    pinned: Lockfile;
+    /// What the registry has answered.
+    index: RegistryIndex;
+    /// The version each registry package is taken at, by name.
+    selected: [LockedPackage];
+    /// The archives unpacked into the cache in this session, by checksum.
+    unpacked: [String];
+    /// What this walk needs from the registry.
+    needs: RegistryNeeds;
+
+    /// The session of a resolution in `mode`, with `lock_path` the project's
+    /// lock.  An update ignores what the lock pins.  A fetch whose lock has
+    /// no registry packages takes those of the `cryopkg.lock` beside it.
+    static open(top_config: const ProjectConfig*, mode: ResolveMode, lock_path: Path) -> ResolveSession {
+        mut on_disk: Lockfile = Lockfile::read(lock_path);
+        mut took_cryopkg_lock: boolean = false;
+        if (mode != ResolveMode::Build && on_disk.registry.length() == 0) {
+            took_cryopkg_lock = on_disk.take_cryopkg_lock(Path::from(top_config.project_root).join("cryopkg.lock").as_path());
+        }
+        const recorded: [LockedPackage] = on_disk.registry.clone();
+        return ResolveSession {
+            existing:          if (mode == ResolveMode::Update) { Lockfile::empty() } else { on_disk },
+            took_cryopkg_lock: took_cryopkg_lock,
+            recorded:          recorded,
+            pinned:            Lockfile::empty(),
+            index:             RegistryIndex::new(),
+            selected:          [],
+            unpacked:          [],
+            needs:             RegistryNeeds::none(),
+        };
+    }
+
+    /// The version the registry package `name` is taken at, or null before
+    /// there is one.
+    selection(&this, name: str::Str) -> const LockedPackage* {
+        for (mut i: i64 = 0; i < this.selected.length(); i++) {
+            if (this.selected[i].name.as_str() == name) { return &this.selected[i]; }
+        }
+        return null;
+    }
+
+    /// Take the registry package `package.name` at `package.version`.
+    select(mut &this, package: LockedPackage) -> void {
+        for (mut i: i64 = 0; i < this.selected.length(); i++) {
+            if (this.selected[i].name == package.name) {
+                this.selected[i] = package;
+                return;
+            }
+        }
+        this.selected.push(package);
+    }
+
+    /// The version of the registry package `name` that meets every one of
+    /// `requirements`: the one the lock pins, while it does, and otherwise
+    /// the newest the registry lists.  `Unknown` when the registry has not
+    /// been asked, which this records.
+    version_for(mut &this, name: str::Str, requirements: &[String]) -> VersionAnswer {
+        const locked: const LockedPackage* = this.existing.find_package(name);
+        if (locked != null) {
+            mut kept: boolean = true;
+            for (requirement in requirements.iterate_references()) {
+                if (!DepResolver::accepts(requirement.as_str(), locked.version.as_str())) { kept = false; }
+            }
+            if (kept) { return VersionAnswer::Found(locked.clone()); }
+        }
+        const published: const PublishedPackage* = this.index.find(name);
+        if (published == null) {
+            this.needs.want_versions(name);
+            return VersionAnswer::Unknown;
+        }
+        const toolchain: Version = Version::parse(str::Str::new(BuildStamp::VERSION)).unwrap();
+        return match (published.newest(requirements, &toolchain)) {
+            Option::Some(newest) => {
+                VersionAnswer::Found(LockedPackage {
+                    name:     String::from_str(name),
+                    version:  newest.version.clone(),
+                    checksum: newest.checksum.clone(),
+                    content:  String::new(),
+                })
+            }
+            Option::None => { VersionAnswer::NoneMeets }
+        };
+    }
+}
+
+/// What `ResolveSession::version_for` answers.
+type enum VersionAnswer {
+    Found(LockedPackage);
+    /// The registry lists no version every requirement accepts.
+    NoneMeets;
+    /// The registry has not been asked.
+    Unknown;
 }
 
 
@@ -230,20 +371,21 @@ type struct DepResolver {
     ///
     /// `lock_path` is the path to `cryoconfig.lock` next to the consumer's
     /// cryoconfig.  In Build mode we read it; in Fetch/Update we (re)write
-    /// it.
+    /// it.  A Build needs nothing more than the lock and the cache; a Fetch
+    /// or an Update may stop for the registry, so its caller keeps a session
+    /// (`resolve_in`).
     static resolve(top_config: ProjectConfig*,
                      mode: ResolveMode,
                      lock_path: Path) -> ResolveOutcome {
-        // Existing lockfile drives Build mode and seeds Fetch mode's
-        // "reuse the entry if spec unchanged" optimization.  Update
-        // ignores it entirely.
-        mut existing: Lockfile = match (mode) {
-            ResolveMode::Update => { Lockfile::empty() }
-            _ => { Lockfile::read(lock_path) }
-        };
-        // Every git entry pinned by this run, so that walking the graph
-        // again fetches and extracts nothing again.
-        mut pinned: Lockfile = Lockfile::empty();
+        mut session: ResolveSession = ResolveSession::open(top_config, mode, lock_path);
+        return DepResolver::resolve_in(&session, top_config, mode, lock_path);
+    }
+
+    /// `resolve`, in a session opened for the same project and mode.
+    static resolve_in(session: mut ResolveSession*,
+                        top_config: ProjectConfig*,
+                        mode: ResolveMode,
+                        lock_path: Path) -> ResolveOutcome {
         // The request whose version each library is built at.
         mut chosen: [LibraryRequest] = [];
         mut outcome: ResolveOutcome = ResolveOutcome::empty();
@@ -252,36 +394,54 @@ type struct DepResolver {
         // A build holds one version of each library, and the version chosen
         // decides which dependencies that library brings in.  So the graph
         // is walked with the choices the walk before it made, until every
-        // library is built at the version chosen for it.  Each choice is the
-        // newest version some entry names, so a graph settles within as many
-        // walks as there are entries pinned, and one that does not is
+        // library is built at the version chosen for it.  A choice is nearly
+        // always a version no walk before took, and so pins an entry; a
+        // graph whose choices keep going back to versions already left is
         // refused rather than walked for ever.
         mut walks: i64 = 0;
         while (true) {
             outcome = ResolveOutcome::empty();
             new_lock = Lockfile::empty();
+            session.needs = RegistryNeeds::none();
             mut visited: [DepKey] = [];
-            DepResolver::walk_deps(top_config, str::Str::from(""), Path::from(""), true, mode, &existing, &pinned, &chosen, &new_lock, &visited, &outcome);
-            // The requests a failed walk did make are settled too, so every
-            // refusal is reported at once.
-            match (DepResolver::choose(&outcome.requests)) {
-                Option::Some(choice) => { chosen = choice; }
-                Option::None         => { outcome.failed = true; }
+            DepResolver::walk_deps(top_config, str::Str::from(""), Path::from(""), true, mode, session, &chosen, &new_lock, &visited, &outcome);
+            // A registry package is moved to the version its requirements
+            // choose before anything is refused: what the version it was
+            // walked at asks for is not asked for by the one it moves to.
+            const moved: Option<LibraryRequest> = if (mode == ResolveMode::Build) { Option::None }
+                else { DepResolver::select_packages(&outcome.requests, session) };
+            if (moved.is_none()) {
+                if (!outcome.failed && !session.needs.is_empty()) { break; }
+                // The requests a failed walk did make are settled too, so every
+                // refusal is reported at once.
+                match (DepResolver::choose(&outcome.requests)) {
+                    Option::Some(choice) => { chosen = choice; }
+                    Option::None         => { outcome.failed = true; }
+                }
             }
             if (outcome.failed) { break; }
-            const unsettled: Option<LibraryRequest> = DepResolver::built_elsewhere(&outcome.requests, &chosen);
+            const unsettled: Option<LibraryRequest> = if (moved.is_some()) { moved } else { DepResolver::built_elsewhere(&outcome.requests, &chosen) };
             if (unsettled.is_none()) { break; }
             walks += 1;
-            if (walks > pinned.packages.length() + 1) {
+            if (walks > 2 * (session.pinned.packages.length() + session.pinned.registry.length() + 1)) {
                 const request: LibraryRequest = unsettled.unwrap();
                 fmt::eprintln(f"error: the dependencies do not settle on one version of `{request.library_name}`: each version chosen for it brings in entries that choose another");
-                fmt::eprintln(f"  help: name, in each cryoconfig that asks for `{request.library_name}`, a `branch`, `tag` or `rev` whose version meets every requirement on it");
+                if (request.is_registry()) {
+                    fmt::eprintln(f"  help: ask for one version of it in the program's cryoconfig, `{request.rewritten("", f"={request.version}".as_str())}`");
+                } else {
+                    fmt::eprintln(f"  help: name, in each cryoconfig that asks for `{request.library_name}`, a `branch`, `tag` or `rev` whose version meets every requirement on it");
+                }
                 outcome.failed = true;
                 break;
             }
         }
+        outcome.needs = session.needs.clone();
+        if (!outcome.failed && !outcome.needs.is_empty()) { return outcome; }
         if (!outcome.failed && mode != ResolveMode::Build) {
             DepResolver::report_unified(&outcome.requests, &chosen);
+            for (package in new_lock.registry.iterate_references()) {
+                fmt::println(f"[deps] {package.name} {package.version} from the registry");
+            }
         }
 
         // Write the lockfile only on the success path of Fetch/Update.
@@ -290,34 +450,24 @@ type struct DepResolver {
         const should_write: boolean = !outcome.failed
             && (mode == ResolveMode::Fetch || mode == ResolveMode::Update);
         if (should_write) {
-            // The lockfile has two independently-managed sections: `packages`
-            // (this resolver) and `vendor` (the build's reproducibility pins).
-            // We only rebuilt `packages`, so carry the on-disk `vendor` section
-            // over verbatim instead of clobbering it with our empty one.
+            // `vendor` and `native` are recorded by others - a build, and
+            // what resolves the packages' native libraries - so the on-disk
+            // sections are carried over.
             const disk: Lockfile = Lockfile::read(lock_path);
+            for (mut ni: i64 = 0; ni < disk.native.length(); ni++) {
+                new_lock.native.push(disk.native[ni].clone());
+            }
             for (mut vi: i64 = 0; vi < disk.vendor.length(); vi++) {
                 new_lock.vendor.push(disk.vendor[vi].clone());
             }
-            Lockfile::write(lock_path, &new_lock);
+            if (!Lockfile::write(lock_path, &new_lock)) {
+                outcome.failed = true;
+            } else if (session.took_cryopkg_lock && new_lock.registry.length() > 0) {
+                fmt::println("[deps] cryoconfig.lock now records what cryopkg.lock did; cryopkg.lock is not read again and can be deleted");
+            }
         }
 
-        // Each arm consumes BOTH lockfiles: one is moved into the outcome,
-        // the other is moved into a throwaway local so scope-exit drop glue
-        // reclaims it. Returning a match-expression that moved only one
-        // binding per arm left the other moved on some paths but not others,
-        // so its drop was suppressed on the path it survived - a leak (Build
-        // leaked new_lock; Fetch/Update leaked existing). Lockfile has no
-        // user `drop`, so we rely on glue via the discard binding.
-        match (mode) {
-            ResolveMode::Build => {
-                mut _discard: Lockfile = new_lock;
-                outcome.lock = existing;
-            }
-            _ => {
-                mut _discard: Lockfile = existing;
-                outcome.lock = new_lock;
-            }
-        }
+        outcome.lock = if (mode == ResolveMode::Build) { session.existing.clone() } else { new_lock };
         return outcome;
     }
 
@@ -339,16 +489,15 @@ type struct DepResolver {
     ///
     /// Cycle detection keys deps by their directory; see `DepKey`.
     ///
-    /// `pinned` holds every git entry this run has pinned, and `chosen` the
-    /// request each library's version is taken from, empty on the first
-    /// walk (see `resolve`).
+    /// `session` holds what this run has pinned, and `chosen` the request
+    /// each library's version is taken from, empty on the first walk (see
+    /// `resolve_in`).
     static walk_deps(cfg: const ProjectConfig*,
                        declarer: str::Str,
                        base: Path,
                        on_this_machine: boolean,
                        mode: ResolveMode,
-                       existing: Lockfile*,
-                       pinned: mut Lockfile*,
+                       session: mut ResolveSession*,
                        chosen: &[LibraryRequest],
                        new_lock: mut Lockfile*,
                        visited: mut [DepKey]*,
@@ -364,10 +513,13 @@ type struct DepResolver {
                     outcome.failed = true;
                 }
                 DepKind::Path => {
-                    DepResolver::resolve_path_dep(cfg, declarer, base, on_this_machine, dep, mode, existing, pinned, chosen, new_lock, visited, outcome);
+                    DepResolver::resolve_path_dep(cfg, declarer, base, on_this_machine, dep, mode, session, chosen, new_lock, visited, outcome);
                 }
                 DepKind::Git => {
-                    DepResolver::resolve_git_dep(cfg, declarer, base, on_this_machine, dep, mode, existing, pinned, chosen, new_lock, visited, outcome);
+                    DepResolver::resolve_git_dep(cfg, declarer, base, on_this_machine, dep, mode, session, chosen, new_lock, visited, outcome);
+                }
+                DepKind::Registry => {
+                    DepResolver::resolve_registry_dep(cfg, declarer, base, dep, mode, session, chosen, new_lock, visited, outcome);
                 }
             }
         }
@@ -383,7 +535,11 @@ type struct DepResolver {
             else { f"`{str::Str::from(cfg.lib.name)}` {str::Str::from(cfg.lib.version)}" };
         const config: String = if (base.is_empty()) { String::from_str(str::Str::new("cryoconfig")) }
             else { String::from_str(base.join("cryoconfig").as_path().as_str()) };
-        mut source: String = if (commit.length() > 0) { f"git = \"{dep.git_url}\"" } else { f"path = \"{dep.path}\"" };
+        mut source: String = match (dep.kind) {
+            DepKind::Git      => { f"git = \"{dep.git_url}\"" }
+            DepKind::Registry => { String::new() }
+            _                 => { f"path = \"{dep.path}\"" }
+        };
         const ref_key: str::Str = GitRefKind::key_name(dep.ref_kind);
         if (ref_key.length() > 0) { source.append(f", {ref_key} = \"{dep.ref_val}\""); }
         return LibraryRequest {
@@ -411,8 +567,7 @@ type struct DepResolver {
                               on_this_machine: boolean,
                               dep: const Dependency*,
                               mode: ResolveMode,
-                              existing: Lockfile*,
-                              pinned: mut Lockfile*,
+                              session: mut ResolveSession*,
                               chosen: &[LibraryRequest],
                               new_lock: mut Lockfile*,
                               visited: mut [DepKey]*,
@@ -458,7 +613,7 @@ type struct DepResolver {
         const package_base: PathBuf = if (base.is_empty()) { PathBuf::from(dep.path.as_str()) }
             else { base.join(dep.path.as_str()) };
         DepResolver::harvest_roots(&dep_cfg, package_base.as_path(), dep.name.as_str(), key.val.as_str(), outcome);
-        DepResolver::walk_deps(&dep_cfg, key.val.as_str(), package_base.as_path(), on_this_machine, mode, existing, pinned, chosen, new_lock, visited, outcome);
+        DepResolver::walk_deps(&dep_cfg, key.val.as_str(), package_base.as_path(), on_this_machine, mode, session, chosen, new_lock, visited, outcome);
     }
 
     /// The identity of the package `dep` names, in `directory`, recorded as
@@ -491,8 +646,7 @@ type struct DepResolver {
                              on_this_machine: boolean,
                              dep: const Dependency*,
                              mode: ResolveMode,
-                             existing: Lockfile*,
-                             pinned: mut Lockfile*,
+                             session: mut ResolveSession*,
                              chosen: &[LibraryRequest],
                              new_lock: mut Lockfile*,
                              visited: mut [DepKey]*,
@@ -511,7 +665,7 @@ type struct DepResolver {
         const ref_kind: str::Str = GitRefKind::key_name(dep.ref_kind);
         // An entry this run has pinned already is not fetched, extracted or
         // checked again.
-        const earlier: const LockedDep* = pinned.find(url, ref_kind, dep.ref_val.as_str());
+        const earlier: const LockedDep* = session.pinned.find(url, ref_kind, dep.ref_val.as_str());
         mut found_entry: Option<LockedDep> = Option::None;
         if (earlier != null) {
             found_entry = Option::Some(earlier.clone());
@@ -528,7 +682,7 @@ type struct DepResolver {
                     return;
                 }
             }
-            found_entry = DepResolver::cached_commit(dep, mode, existing);
+            found_entry = DepResolver::cached_commit(dep, mode, &session.existing);
             lock.release();
         }
         mut entry: LockedDep = match (found_entry) {
@@ -552,7 +706,7 @@ type struct DepResolver {
                 const selected: String = if (ref_kind.length() > 0) { f"{ref_kind} {dep.ref_val}" } else { String::from_str(str::Str::new("default branch")) };
                 fmt::println(f"[deps] {dep.name} {entry.version} from {dep.git_url} ({selected}, commit {sha.as_str().byte_substring(0, 12)})");
             }
-            pinned.packages.push(entry.clone());
+            session.pinned.packages.push(entry.clone());
         }
         if (mode != ResolveMode::Build && new_lock.find(url, ref_kind, dep.ref_val.as_str()) == null) {
             new_lock.packages.push(entry);
@@ -569,13 +723,13 @@ type struct DepResolver {
         const walked: String = request.walked.clone();
         outcome.requests.push(request);
         if (walked == sha) {
-            DepResolver::enter_git_package(declarer, local_repository, dep, dep_root.as_path(), &dep_cfg, mode, existing, pinned, chosen, new_lock, visited, outcome);
+            DepResolver::enter_cached_package(declarer, local_repository, dep, dep_root.as_path(), &dep_cfg, mode, session, chosen, new_lock, visited, outcome);
             return;
         }
         const walked_root: PathBuf = DepResolver::package_directory(dep, walked.as_str());
         match (DepResolver::package_config(dep, walked_root.as_path())) {
             Option::Some(walked_cfg) => {
-                DepResolver::enter_git_package(declarer, local_repository, dep, walked_root.as_path(), &walked_cfg, mode, existing, pinned, chosen, new_lock, visited, outcome);
+                DepResolver::enter_cached_package(declarer, local_repository, dep, walked_root.as_path(), &walked_cfg, mode, session, chosen, new_lock, visited, outcome);
             }
             Option::None => { outcome.failed = true; }
         }
@@ -605,30 +759,196 @@ type struct DepResolver {
         return Option::Some(parsed);
     }
 
-    /// Walk into the package git dependency `dep` is built from, in
-    /// `directory` with the cryoconfig `dep_cfg`: once per directory, which
-    /// is one commit of one repository, its roots harvested by their
-    /// absolute paths, since the consumer's root says nothing about where
-    /// the cache is.
-    static enter_git_package(declarer: str::Str,
-                             local_repository: boolean,
-                             dep: const Dependency*,
-                             directory: Path,
-                             dep_cfg: const ProjectConfig*,
-                             mode: ResolveMode,
-                             existing: Lockfile*,
-                             pinned: mut Lockfile*,
-                             chosen: &[LibraryRequest],
-                             new_lock: mut Lockfile*,
-                             visited: mut [DepKey]*,
-                             outcome: mut ResolveOutcome*) -> void {
+    /// Registry dep: the package of the entry's own name, from its files in
+    /// the cache.  A build takes the version `cryoconfig.lock` records, and
+    /// refuses a package the lock does not name or the cache does not hold.
+    /// A fetch or an update takes the version this run has selected for the
+    /// package, or selects one for this entry; what it has to know or have
+    /// from the registry first is left in `session.needs`, and the entry is
+    /// not entered.  A package comes from the registry, so what it names in
+    /// turn is held to what a remote package may name.
+    static resolve_registry_dep(cfg: const ProjectConfig*,
+                                declarer: str::Str,
+                                base: Path,
+                                dep: const Dependency*,
+                                mode: ResolveMode,
+                                session: mut ResolveSession*,
+                                chosen: &[LibraryRequest],
+                                new_lock: mut Lockfile*,
+                                visited: mut [DepKey]*,
+                                outcome: mut ResolveOutcome*) -> void {
+        const taken: Option<LockedPackage> = if (mode == ResolveMode::Build) { DepResolver::locked_package(dep, session, outcome) }
+            else { DepResolver::selected_package(dep, session, outcome) };
+        if (taken.is_none()) { return; }
+        // A package this run has checked already is not hashed again.
+        const earlier: const LockedPackage* = session.pinned.find_package_version(taken.as_reference().unwrap());
+        const found: Option<LockedPackage> = if (earlier != null) { Option::Some(earlier.clone()) }
+            else { DepResolver::cached_package(dep, mode, session, taken.unwrap(), outcome) };
+        if (found.is_none()) { return; }
+        const entry: LockedPackage = found.unwrap();
+        const directory: PathBuf = Cache::package_dir_for(entry.name.as_str(), entry.version.as_str(), entry.digest().unwrap());
+        const own: Option<ProjectConfig> = DepResolver::package_config(dep, directory.as_path());
+        if (own.is_none()) { outcome.failed = true; return; }
+        const dep_cfg: ProjectConfig = own.unwrap();
+        match (DepResolver::library_version(dep, &dep_cfg, directory.as_path(), String::new())) {
+            Option::Some(version) => {
+                if (version != entry.version) {
+                    fmt::eprintln(f"error: dependency '{dep.name}' is locked at version {entry.version}, and the package's cryoconfig says version {version}");
+                    fmt::eprintln(f"  note: {directory.as_path().as_str()} holds the package");
+                    outcome.failed = true;
+                    return;
+                }
+            }
+            Option::None => { outcome.failed = true; return; }
+        }
+        if (earlier == null) { session.pinned.registry.push(entry.clone()); }
+        if (mode != ResolveMode::Build && new_lock.find_package(entry.name.as_str()) == null) {
+            new_lock.registry.push(entry.clone());
+        }
+        outcome.requests.push(DepResolver::request_of(cfg, declarer, base, dep, f"registry:{entry.name}", &dep_cfg,
+            String::from_str(str::Str::new("the package cryoconfig.lock records")), String::new()));
+        DepResolver::enter_cached_package(declarer, false, dep, directory.as_path(), &dep_cfg, mode, session, chosen, new_lock, visited, outcome);
+    }
+
+    /// The entry of registry dependency `dep` in the lock a build reads;
+    /// `None` once the failure is reported.
+    static locked_package(dep: const Dependency*, session: const ResolveSession*, outcome: mut ResolveOutcome*) -> Option<LockedPackage> {
+        const locked: const LockedPackage* = session.existing.find_package(dep.name.as_str());
+        if (locked == null) {
+            fmt::eprintln(f"error: dependency '{dep.name}' is a registry package that cryoconfig.lock does not record; run `cryo fetch`");
+            outcome.failed = true;
+            return Option::None;
+        }
+        return Option::Some(locked.clone());
+    }
+
+    /// The version a fetch or an update takes registry dependency `dep` at:
+    /// the one this run has selected, or else the one its own requirement
+    /// chooses, selected now.  `None` when the registry has to be asked, and
+    /// once the failure is reported when no version meets the requirement.
+    static selected_package(dep: const Dependency*, session: mut ResolveSession*, outcome: mut ResolveOutcome*) -> Option<LockedPackage> {
+        const name: str::Str = dep.name.as_str();
+        const selected: const LockedPackage* = session.selection(name);
+        if (selected != null) { return Option::Some(selected.clone()); }
+        match (session.version_for(name, &[dep.version_requirement.clone()])) {
+            VersionAnswer::Found(package) => {
+                session.select(package.clone());
+                return Option::Some(package);
+            }
+            VersionAnswer::NoneMeets => {
+                fmt::eprintln(f"error: the registry has no version of `{name}` that meets {dep.version_requirement}");
+                DepResolver::report_published(name, session);
+                outcome.failed = true;
+                return Option::None;
+            }
+            VersionAnswer::Unknown => { return Option::None; }
+        }
+    }
+
+    /// Say which versions of the package `name` the registry lists.
+    static report_published(name: str::Str, session: const ResolveSession*) -> void {
+        const published: const PublishedPackage* = session.index.find(name);
+        if (published == null) { return; }
+        mut listed: String = String::new();
+        for (version in published.versions.iterate_references()) {
+            if (listed.length() > 0) { listed.append(", "); }
+            listed.append(version.version.as_str());
+            if (version.yanked) { listed.append(" (yanked)"); }
+        }
+        fmt::eprintln(f"  note: the registry lists {listed}");
+    }
+
+    /// `taken`, the version registry dependency `dep` is taken at, with its
+    /// files in the cache and checked against the content hash it records; a
+    /// fetch fills in the hash of an entry that records none.  A fetch that
+    /// finds no files, or files that are not the recorded ones, asks for the
+    /// archive and answers `None`; so does any failure, once reported.
+    static cached_package(dep: const Dependency*, mode: ResolveMode, session: mut ResolveSession*, taken: LockedPackage,
+                          outcome: mut ResolveOutcome*) -> Option<LockedPackage> {
+        const building: boolean = mode == ResolveMode::Build;
+        mut entry: LockedPackage = taken;
+        const digest: Option<str::Str> = entry.digest();
+        if (digest.is_none()) {
+            fmt::eprintln(f"error: lockfile entry for '{dep.name}' holds the version `{entry.version}` and the checksum `{entry.checksum}`, which are not a version and a SHA-256");
+            fmt::eprintln("  help: restore cryoconfig.lock from version control, or remove the entry and run `cryo fetch`");
+            outcome.failed = true;
+            return Option::None;
+        }
+        for (recorded in session.recorded.iterate_references()) {
+            if (recorded.name == entry.name && recorded.version == entry.version && recorded.checksum != entry.checksum) {
+                fmt::eprintln(f"error: the registry's archive of {entry.name} {entry.version} has the checksum {entry.checksum}, and cryoconfig.lock records {recorded.checksum}");
+                fmt::eprintln("  note: a published version never changes, so one of the two is not what it says it is");
+                outcome.failed = true;
+                return Option::None;
+            }
+        }
+        const unpacked: boolean = session.unpacked.contains(&entry.checksum);
+        const directory: PathBuf = Cache::package_dir_for(entry.name.as_str(), entry.version.as_str(), digest.unwrap());
+        if (!directory.as_path().exists()) {
+            if (building) {
+                fmt::eprintln(f"error: the files of dependency '{dep.name}' {entry.version} are not in the cache; run `cryo fetch`");
+                outcome.failed = true;
+            } else {
+                session.needs.want_archive(&entry);
+            }
+            return Option::None;
+        }
+        if (building && entry.content.length() == 0) {
+            fmt::eprintln(f"error: lockfile entry for '{dep.name}' records no content hash; run `cryo fetch`");
+            outcome.failed = true;
+            return Option::None;
+        }
+        match (PackageContent::of_directory(directory.as_path())) {
+            Result::Ok(content) => {
+                if (entry.content.length() > 0 && content != entry.content) {
+                    if (!building && !unpacked) {
+                        session.needs.want_archive(&entry);
+                        return Option::None;
+                    }
+                    fmt::eprintln(f"error: the files of dependency '{dep.name}' in the cache are not those of {entry.name} {entry.version}, which cryoconfig.lock pins");
+                    fmt::eprintln(f"  note: {directory.as_path().as_str()} hashes to {content}; the lock records {entry.content}");
+                    if (building) {
+                        fmt::eprintln("  help: run `cryo fetch`, which downloads the package again");
+                    } else {
+                        fmt::eprintln("  help: the files were just unpacked from the archive the lock records, so the lock's `content` is wrong: restore cryoconfig.lock from version control");
+                    }
+                    outcome.failed = true;
+                    return Option::None;
+                }
+                entry.content = content;
+            }
+            Result::Err(why) => {
+                fmt::eprintln(f"error: cannot check the files of dependency '{dep.name}' in the cache: {why}");
+                outcome.failed = true;
+                return Option::None;
+            }
+        }
+        return Option::Some(entry);
+    }
+
+    /// Walk into the package `dep` is built from, in `directory` of the
+    /// cache with the cryoconfig `dep_cfg`: once per directory, which is one
+    /// commit of one repository or one version of a registry package, its
+    /// roots harvested by their absolute paths, since the consumer's root
+    /// says nothing about where the cache is.
+    static enter_cached_package(declarer: str::Str,
+                                local_repository: boolean,
+                                dep: const Dependency*,
+                                directory: Path,
+                                dep_cfg: const ProjectConfig*,
+                                mode: ResolveMode,
+                                session: mut ResolveSession*,
+                                chosen: &[LibraryRequest],
+                                new_lock: mut Lockfile*,
+                                visited: mut [DepKey]*,
+                                outcome: mut ResolveOutcome*) -> void {
         const found: Option<DepKey> = DepResolver::key_declared_by(declarer, dep, directory, outcome);
         if (found.is_none()) { return; }
         const key: DepKey = found.unwrap();
         if (visited.contains(&key)) { return; }
         visited.push(key.clone());
         DepResolver::harvest_roots(dep_cfg, directory, dep.name.as_str(), key.val.as_str(), outcome);
-        DepResolver::walk_deps(dep_cfg, key.val.as_str(), directory, local_repository, mode, existing, pinned, chosen, new_lock, visited, outcome);
+        DepResolver::walk_deps(dep_cfg, key.val.as_str(), directory, local_repository, mode, session, chosen, new_lock, visited, outcome);
     }
 
     /// The lock entry of git dependency `dep`, whose commit's files are
@@ -710,10 +1030,11 @@ type struct DepResolver {
                 // clone, so the content a lock records always comes from git
                 // and never from a cache that was changed.  A reused pin
                 // needs the bare clone then too (a committed lock on a fresh
-                // cache), but not its remote refs refreshed.
+                // cache), and its remote refs refreshed only when the clone is
+                // older than the commit (a lock another machine moved on).
                 const kept: boolean = reused && recorded.length() > 0 && Git::is_extracted(url, sha.as_str())
                     && PackageContent::of_directory(Cache::extraction_dir_for(url, sha.as_str()).as_path()).unwrap_or(String::new()) == recorded;
-                if (!kept && !Git::ensure_bare_clone(url, !reused)) {
+                if (!kept && !Git::ensure_bare_clone(url, !reused || !Git::holds_commit(url, sha.as_str()))) {
                     return Option::None;
                 }
                 if (!reused) {
@@ -815,6 +1136,34 @@ type struct DepResolver {
 
 
     // One version of each library
+
+    /// Select, for each registry package `requests` name, the version every
+    /// requirement on it chooses (`ResolveSession::version_for`).  A request
+    /// for one whose selection moved, so that the graph has to be walked
+    /// again; `None` when none did.  A package no version of which meets
+    /// every requirement keeps its selection, which `choose` then refuses.
+    static select_packages(requests: &[LibraryRequest], session: mut ResolveSession*) -> Option<LibraryRequest> {
+        mut moved: Option<LibraryRequest> = Option::None;
+        mut settled: [String] = [];
+        for (mut i: i64 = 0; i < requests.length(); i++) {
+            if (!requests[i].is_registry() || settled.contains(&requests[i].library)) { continue; }
+            settled.push(requests[i].library.clone());
+            mut requirements: [String] = [];
+            for (mut j: i64 = i; j < requests.length(); j++) {
+                if (requests[j].library == requests[i].library) { requirements.push(requests[j].requirement.clone()); }
+            }
+            match (session.version_for(requests[i].name.as_str(), &requirements)) {
+                VersionAnswer::Found(package) => {
+                    if (package.version != requests[i].version) {
+                        session.select(package);
+                        moved = Option::Some(requests[i].clone());
+                    }
+                }
+                VersionAnswer::NoneMeets | VersionAnswer::Unknown => { }
+            }
+        }
+        return moved;
+    }
 
     /// The request each library is built at, one per library, in the order
     /// the walk first reached it; `None` once every failure is reported.
@@ -971,6 +1320,10 @@ type struct DepResolver {
     static report_unaccepted(request: const LibraryRequest*) -> void {
         fmt::eprintln(f"error: dependency '{request.name}' requires version {request.requirement}, and {request.shown} is version {request.version}");
         const accepted: String = request.version_series();
+        if (request.source.length() == 0) {
+            fmt::eprintln(f"  help: to accept version {request.version}, write `{request.rewritten("", accepted.as_str())}` in {request.config}");
+            return;
+        }
         fmt::eprintln(f"  help: to accept version {request.version}, write `{request.rewritten(request.source.as_str(), accepted.as_str())}`; or name a `branch`, `tag` or `rev` whose cryoconfig says a version that meets {request.requirement}");
     }
 
@@ -1005,14 +1358,17 @@ type struct DepResolver {
     /// joined onto `base`: the form the loader expects, relative for a path
     /// dependency (the loader prefixes the consumer's root) and absolute for
     /// a git one.  Each root is tagged with `package`, the dependency's
-    /// identity.  The package's `[link]` sections are kept beside them, with
-    /// `base` as the directory they are written from.
+    /// identity.  The package's cryoconfig is kept beside them, with `base`
+    /// as the directory its paths are written from.
     static harvest_roots(dep_cfg: const ProjectConfig*,
                            base: Path,
                            dep_name: str::Str,
                            package: str::Str,
                            outcome: mut ResolveOutcome*) -> void {
-        outcome.links.push(DependencyLinks { directory: String::from_str(base.as_str()), config: dep_cfg.clone() });
+        outcome.links.push(DependencyLinks {
+            package: String::from_str(package), name: String::from_str(dep_name),
+            directory: String::from_str(base.as_str()), config: dep_cfg.clone(),
+        });
         // `DepRoot` is string-typed: it feeds the loader's scan list and
         // `ModuleInfo.origin_name`, which are.
         const name: string = String::from_str(dep_name).into_raw();

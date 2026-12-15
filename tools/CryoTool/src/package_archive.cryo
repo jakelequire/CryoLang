@@ -1,0 +1,353 @@
+///! A library packed as the registry takes it: its files under `package/` in
+///! a tar archive compressed with zstd.  The same files always give the same
+///! bytes, so an archive's SHA-256 names what is in it.
+///!
+///! A package is source: what another machine needs to build it is in the
+///! archive or declared in its cryoconfig.  So a library holding a compiled
+///! library, or importing a C library only this machine's `cryo vendor`
+///! knows, is refused here, where its author can still change it.
+
+namespace tool::package_archive;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::encoding::toml::{ FromToml };
+import std::fs::directory::{ Directory, DirectoryEntries };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::hash::sha256::{ Sha256 };
+import std::io::cursor::{ Cursor };
+import compiler::diag::sink::{ DiagnosticSink };
+import compiler::lex::{ Token, TokenType };
+import compiler::lex::lexer::{ Lexer };
+import compiler::project_config::{ DepKind, ProjectConfig };
+import Tar::{ Writer };
+import Zstd::{ Encoder };
+import tool::package_store::{ PackageStore };
+
+/// The parts of a cryoconfig that say what is packed, beside those the
+/// compiler reads.
+type struct PackingKeys with [FromToml] {
+    project: Option<ProjectKeys>;
+    package: Option<PackageKeys>;
+}
+
+type struct ProjectKeys with [FromToml] {
+    output_dir: Option<String>;
+}
+
+type struct PackageKeys with [FromToml] {
+    /// Paths below the library, with `/`, left out with all they hold.
+    exclude: Option<Array<String>>;
+}
+
+/// An archive packed from a library.
+type struct PackedArchive {
+    bytes:  Array<u8>;
+    /// The SHA-256 of `bytes`, 64 hex digits.
+    digest: String;
+    /// The path of each file it holds, below the library.
+    files:  Array<String>;
+}
+
+/// A library on this machine, to be packed.
+type struct PackagedLibrary {
+    directory:       String;
+    config:          ProjectConfig;
+    /// Its build directory, which is never packed, below `directory`.
+    build_directory: String;
+    /// What `[package] exclude` names.
+    excluded:        Array<String>;
+
+    /// The zstd level archives are packed at: slow to pack, small to
+    /// download, and as fast to unpack as any other.
+    const COMPRESSION_LEVEL: i32 = 19;
+
+    /// The largest archive the registry takes: 16 MiB.
+    const MOST_ARCHIVE_BYTES: i64 = 16777216;
+
+    /// Where `cryopkg` keeps the packages it installs into a project for Cryo
+    /// 1.0.  An entry whose `path` is there is the registry's.
+    const INSTALLED_PACKAGES: string = ".cryo/packages";
+
+    /// The library in `directory`, whose cryoconfig needs a `[lib]` with a
+    /// name the registry takes and a version.  What is wrong with a key is
+    /// reported as it is read, and the failure then says only which file.
+    static open(directory: Str) -> Result<PackagedLibrary, String> {
+        const file: PathBuf = Path::from(directory).join("cryoconfig");
+        const path: String = String::from_str(file.as_path().as_str());
+        if (!file.as_path().is_file()) { return Result::Err(f"no cryoconfig in {directory}"); }
+        const config: ProjectConfig = ProjectConfig::parse(path.clone().into_raw());
+        if (config.error_count > 0) { return Result::Err(f"{path} has {config.error_count} schema error(s)"); }
+        if (!config.lib.is_present()) { return Result::Err(f"only a library is packed, and {path} has no [lib]"); }
+        const name: Str = Str::new(config.lib.name);
+        if (!ProjectConfig::is_package_name(name)) {
+            return Result::Err(f"`{name}` is not a package's name: that is 1 to 64 characters of `a`-`z`, `0`-`9` and `-`, not starting with `-`");
+        }
+        if (config.lib.version.length() == 0) { return Result::Err(f"the [lib] of {path} has no version"); }
+
+        const text: String = match (File::read_text(file.as_path())) {
+            Result::Ok(text)   => { text }
+            Result::Err(error) => { return Result::Err(f"cannot read {path}: {error}"); }
+        };
+        const keys: PackingKeys = match (PackingKeys::from_toml(text.as_str())) {
+            Result::Ok(keys)   => { keys }
+            Result::Err(error) => { return Result::Err(f"cannot read {path}: {error}"); }
+        };
+        mut build_directory: String = String::from_str("build");
+        match (&keys.project) {
+            Option::Some(project) => {
+                match (&project.output_dir) {
+                    Option::Some(written) => { build_directory = PackagedLibrary::below(written.as_str()); }
+                    Option::None          => { }
+                }
+            }
+            Option::None => { }
+        }
+        mut excluded: Array<String> = Array::new();
+        match (&keys.package) {
+            Option::Some(package) => {
+                match (&package.exclude) {
+                    Option::Some(paths) => {
+                        for (written in paths.iterate_references()) { excluded.push(PackagedLibrary::below(written.as_str())); }
+                    }
+                    Option::None => { }
+                }
+            }
+            Option::None => { }
+        }
+        return Result::Ok(PackagedLibrary {
+            directory: String::from_str(directory), config: config, build_directory: build_directory, excluded: excluded,
+        });
+    }
+
+    name(&this) -> Str { return Str::new(this.config.lib.name); }
+
+    version(&this) -> Str { return Str::new(this.config.lib.version); }
+
+    /// The archive's file name.
+    archive_name(&this) -> String { return f"{this.name()}-{this.version()}.tar.zst"; }
+
+    /// Where `publish` leaves the archive: in the build directory.
+    build_path(&this) -> PathBuf {
+        return Path::from(this.config.output_dir).join(this.archive_name().as_str());
+    }
+
+    /// The dependency that keeps the library from being published, and why:
+    /// the registry takes only dependencies it holds itself, which it can
+    /// promise are still there.
+    unpublishable_dependency(&this) -> Option<String> {
+        for (dependency in this.config.dependencies.iterate_references()) {
+            match (dependency.kind) {
+                DepKind::Registry => { continue; }
+                _                 => { }
+            }
+            if (dependency.path.as_str() == f"{PackagedLibrary::INSTALLED_PACKAGES}/{dependency.name}".as_str()) { continue; }
+            return Option::Some(f"its dependency `{dependency.name}` is not a package of the registry");
+        }
+        return Option::None;
+    }
+
+    /// Pack the library.  `output`, the file the archive is to be written to,
+    /// is left out when it is one of the library's.
+    pack(&this, output: Path) -> Result<PackedArchive, String> {
+        const entries: Array<String> = this.entries(output)?;
+        const problems: Array<String> = this.problems(&entries);
+        if (!problems.is_empty()) {
+            mut all: String = String::new();
+            for (problem in problems.iterate_references()) {
+                if (!all.is_empty()) { all.append("\n       "); }
+                all.append(problem.as_str());
+            }
+            return Result::Err(all);
+        }
+
+        mut archive: Cursor = Cursor::empty();
+        mut files: Array<String> = Array::new();
+        {
+            mut encoder: Encoder<Cursor> = match (Encoder::new(&archive, PackagedLibrary::COMPRESSION_LEVEL)) {
+                Result::Ok(encoder) => { encoder }
+                Result::Err(error)  => { return Result::Err(f"cannot compress the archive: {error}"); }
+            };
+            {
+                mut writer: Writer<Encoder<Cursor>> = Writer::new(&encoder);
+                writer.set_reproducible(true);
+                for (entry in entries.iterate_references()) {
+                    const on_disk: PathBuf = Path::from(this.directory.as_str()).join(entry.as_str());
+                    match (writer.append_file(f"{PackageStore::ARCHIVE_ROOT}/{entry}".as_str(), on_disk.as_path())) {
+                        Result::Ok(_)      => { }
+                        Result::Err(error) => { return Result::Err(f"cannot pack {entry}: {error}"); }
+                    }
+                    if (!on_disk.as_path().is_directory()) { files.push(entry.clone()); }
+                }
+                match (writer.finish()) {
+                    Result::Ok(_)      => { }
+                    Result::Err(error) => { return Result::Err(f"cannot pack the library: {error}"); }
+                }
+            }
+            match (encoder.finish()) {
+                Result::Ok(_)      => { }
+                Result::Err(error) => { return Result::Err(f"cannot compress the archive: {error}"); }
+            }
+        }
+        const bytes: Array<u8> = archive.into_inner();
+        if (bytes.length() > PackagedLibrary::MOST_ARCHIVE_BYTES) {
+            return Result::Err(f"the archive is {bytes.length()} bytes, and the registry takes at most {PackagedLibrary::MOST_ARCHIVE_BYTES}: leave large files out with `[package] exclude`");
+        }
+        const digest: String = Sha256::digest(bytes.as_slice()).to_hex();
+        return Result::Ok(PackedArchive { bytes: bytes, digest: digest, files: files });
+    }
+
+    /// What `[package] exclude` names that is not there: a misspelt path
+    /// leaves out nothing, and what it was to leave out is published.
+    missing_exclusions(&this) -> Array<String> {
+        mut missing: Array<String> = Array::new();
+        for (path in this.excluded.iterate_references()) {
+            if (!Path::from(this.directory.as_str()).join(path.as_str()).as_path().exists()) { missing.push(path.clone()); }
+        }
+        return missing;
+    }
+
+    /// The path of every file and directory packed, below the library, each
+    /// directory before what it holds and its entries in byte order.
+    private entries(&this, output: Path) -> Result<Array<String>, String> {
+        const written: Option<PathBuf> = output.canonicalize().ok();
+        mut found: Array<String> = Array::new();
+        // The entries still to visit; those of a directory are pushed last
+        // first, so that they come off in order.
+        mut pending: Array<String> = [String::new()];
+        while (!pending.is_empty()) {
+            const relative: String = pending.pop().unwrap();
+            const on_disk: PathBuf = Path::from(this.directory.as_str()).join(relative.as_str());
+            if (!relative.is_empty()) {
+                if (PackagedLibrary::is_file_at(on_disk.as_path(), &written)) { continue; }
+                found.push(relative.clone());
+                if (!on_disk.as_path().is_directory()) { continue; }
+            }
+            const listed: DirectoryEntries = match (Directory::entries(on_disk.as_path())) {
+                Result::Ok(listed) => { listed }
+                Result::Err(error) => { return Result::Err(f"cannot list {on_disk.as_path().as_str()}: {error}"); }
+            };
+            mut children: Array<String> = Array::new();
+            for (entry in listed) {
+                const child: String = if (relative.is_empty()) { String::from_str(entry.name()) } else { f"{relative}/{entry.name()}" };
+                if (this.leaves_out(child.as_str())) { continue; }
+                if (entry.is_symlink()) {
+                    return Result::Err(f"{child} is a link, and a package holds only files and directories: put what it points to there, or leave it out with `[package] exclude`");
+                }
+                children.push(child);
+            }
+            children.sort();
+            children.reverse();
+            for (child in children.iterate_references()) { pending.push(child.clone()); }
+        }
+        return Result::Ok(found);
+    }
+
+    /// Whether the entry at `relative` stays out of the archive: git's
+    /// directory, or the file a submodule has in its place, at any depth, the build's directory, the packages `cryopkg` installed, an archive
+    /// packed before at the library's top, and what the cryoconfig excludes.
+    private leaves_out(&this, relative: Str) -> boolean {
+        if (relative == ".git" || relative.ends_with("/.git")) { return true; }
+        if (relative == ".cryo" || relative == this.build_directory.as_str()) { return true; }
+        if (!relative.contains("/") && relative.ends_with(".tar.zst")) { return true; }
+        for (path in this.excluded.iterate_references()) {
+            if (relative == path.as_str()) { return true; }
+        }
+        return false;
+    }
+
+    /// What keeps `entries` from being built on another machine.
+    private problems(&this, entries: &Array<String>) -> Array<String> {
+        mut problems: Array<String> = Array::new();
+        const source: String = PackagedLibrary::below(Str::new(this.config.lib.source_dir));
+        for (entry in entries.iterate_references()) {
+            const path: Str = entry.as_str();
+            const on_disk: PathBuf = Path::from(this.directory.as_str()).join(path);
+            if (on_disk.as_path().is_directory()) { continue; }
+            if (PackagedLibrary::is_compiled(on_disk.as_path().file_name().unwrap_or(""))) {
+                problems.push(f"{path} is a compiled library, and a package is source: bundle the C source in `[native.<name>.bundled]`, or leave the file out with `[package] exclude`");
+                continue;
+            }
+            const compiled_in: boolean = source.is_empty() || path.starts_with(f"{source}/".as_str());
+            if (!compiled_in || !path.ends_with(".cryo")) { continue; }
+            for (library in PackagedLibrary::vendor_imports(on_disk.as_path()).iterate_references()) {
+                if (this.declares(library.as_str())) { continue; }
+                problems.push(f"{path} imports `vendor::{library}`, which only this machine's `cryo vendor` knows: declare it in `[native.{library}]` (`cryo help config`)");
+            }
+        }
+        return problems;
+    }
+
+    private declares(&this, library: Str) -> boolean {
+        for (native in this.config.natives.iterate_references()) {
+            if (native.name.as_str() == library && native.declares()) { return true; }
+        }
+        return false;
+    }
+
+    /// The names the Cryo file at `path` imports as `vendor::<name>`.  A file
+    /// that cannot be read imports nothing here, and packing it then fails.
+    private static vendor_imports(path: Path) -> Array<String> {
+        mut names: Array<String> = Array::new();
+        const text: String = File::read_text(path).unwrap_or(String::new());
+        mut reports: DiagnosticSink = DiagnosticSink::new();
+        mut lexer: Lexer = Lexer::new(String::from_str(path.as_str()).into_raw(), text.into_raw(), &reports);
+        const tokens: [Token] = lexer.lex_for_parsing();
+        for (mut i: i64 = 0; i + 3 < tokens.length(); i++) {
+            const is_import: boolean = tokens[i].kind == TokenType::KwImport || tokens[i].kind == TokenType::KwExport;
+            if (!is_import || Str::new(tokens[i + 1].lexeme) != "vendor" || tokens[i + 2].kind != TokenType::ColonColon) { continue; }
+            if (tokens[i + 3].kind != TokenType::LBrace) {
+                names.push(String::from_string(tokens[i + 3].lexeme));
+                continue;
+            }
+            // `import vendor::{ a, b::{ .. } }`: each entry starts after the
+            // brace or a comma of the outer list.
+            mut depth: i64 = 0;
+            for (mut k: i64 = i + 3; k + 1 < tokens.length(); k++) {
+                if (tokens[k].kind == TokenType::LBrace) { depth += 1; }
+                if (tokens[k].kind == TokenType::RBrace) { depth -= 1; }
+                if (depth == 0) { break; }
+                const starts: boolean = tokens[k].kind == TokenType::LBrace || tokens[k].kind == TokenType::Comma;
+                if (depth == 1 && starts && tokens[k + 1].kind == TokenType::Identifier) {
+                    names.push(String::from_string(tokens[k + 1].lexeme));
+                }
+            }
+        }
+        return names;
+    }
+
+    /// Whether a file of this name is an archive or a shared library:
+    /// `libz.a`, `z.lib`, `z.dll`, `libz.dylib`, `libz.so`, `libz.so.1.3`.
+    private static is_compiled(name: Str) -> boolean {
+        const endings: [string] = [".a", ".lib", ".dll", ".dylib", ".so"];
+        for (ending in endings) {
+            if (name.ends_with(Str::new(ending))) { return true; }
+        }
+        return match (name.split_once(".so.")) {
+            Option::Some(parts) => { !parts.second.is_empty() && parts.second.as_bytes()[0].is_digit() }
+            Option::None        => { false }
+        };
+    }
+
+    private static is_file_at(path: Path, file: &Option<PathBuf>) -> boolean {
+        return match (file) {
+            Option::Some(named) => {
+                path.file_name() == named.as_path().file_name()
+                    && path.canonicalize().unwrap_or(PathBuf::new()).as_path().as_str() == named.as_path().as_str()
+            }
+            Option::None => { false }
+        };
+    }
+
+    /// `written`, a path of a cryoconfig, as entries are named: without a
+    /// leading `./` or a trailing `/`, and empty for the library itself.
+    private static below(written: Str) -> String {
+        const clean: String = Path::from(written.trim()).normalize().as_path().as_str().replace("\\", "/");
+        if (clean == ".") { return String::new(); }
+        return clean;
+    }
+}

@@ -1,0 +1,168 @@
+///! The names a program gives its own functions at the link.
+///!
+///! A definition marked `![no_mangle]` or `![symbol("...")]` is emitted under
+///! the name written instead of its mangled one, and nothing keeps two such
+///! names apart.  Two definitions of one module under one name would share one
+///! function of the backend's, so a call of either would run one body, with the
+///! other's arguments; two modules' would collide at the link.  Each is refused
+///! where it is written (E0253).
+///!
+///! A `![weak]` definition beside another module's is the exception: it is left
+///! out, and its callers call the other.  The linker cannot be left to choose,
+///! since a Windows object's weak definition does not give way to a plain one.
+
+namespace compiler::link_names;
+
+import compiler::ast::declaration::{ DeclarationNode, DeclKind, FunctionDecl, ImplBlock, MethodDecl };
+import compiler::ast::node::{ ProgramNode };
+import compiler::compilation_context::{ CompilationContext };
+import compiler::decl_index::{ DeclarationIndex, OverloadId };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import std::collections::str::{ Str };
+import std::fmt;
+
+/// One function or method the program defines under a name it wrote.
+type struct NamedDefinition {
+    /// The name it is linked under.
+    link_name: string;
+    /// The name it is declared with.
+    name:      string;
+    /// Its registered signature, which tells two definitions apart.
+    entry:     OverloadId;
+    /// Where it is written.
+    span:      SourceSpan;
+    /// The module it is written in.
+    module_index: u32;
+    /// Whether it is `![weak]`: another module's definition of the name
+    /// replaces it.
+    weak:      boolean;
+    /// Whether it is an instance's copy, which the link folds with any other
+    /// weak definition of the name and which is emitted only when reached.
+    instance:  boolean;
+
+    /// Whether the program cannot hold both this definition and `other`.
+    /// A weak definition may stand beside one another module gives, and only
+    /// there: a module holds one function of a name, weak or not.
+    clashes_with(&this, other: &NamedDefinition) -> boolean {
+        if (this.entry.equals(other.entry) || Str::new(this.link_name) != Str::new(other.link_name)) { return false; }
+        return this.module_index == other.module_index || !(this.weak || other.weak);
+    }
+
+    /// Whether `other`, in another module, replaces this weak definition.
+    yields_to(&this, other: &NamedDefinition) -> boolean {
+        return this.weak && !other.weak && !other.instance && this.module_index != other.module_index
+            && Str::new(this.link_name) == Str::new(other.link_name);
+    }
+
+    /// Whether both are copies of one written definition: each instance of a
+    /// generic type holds its methods.
+    copies_the_same(&this, other: &NamedDefinition) -> boolean {
+        return Str::new(this.span.file) == Str::new(other.span.file)
+            && this.span.start_line == other.span.start_line
+            && this.span.start_col == other.span.start_col;
+    }
+}
+
+/// The definitions of a program linked under a name it wrote, in module
+/// order and then as written.
+type struct LinkNames {
+    definitions: [NamedDefinition];
+
+    /// Refuse every definition of the program linked under a name an earlier
+    /// one has (E0253), and leave out each weak one another module's
+    /// replaces.  Run once every generic instance is in its module, so the
+    /// copies the program makes of one definition are compared too.
+    static settle(ctx: mut CompilationContext*) -> void {
+        mut names: LinkNames = LinkNames { definitions: [] };
+        for (mut module_index: u32 = 0; module_index < ctx.module_graph.module_count(); module_index++) {
+            const root: ProgramNode* = ctx.module_graph.get_module_ast(module_index);
+            if (root != null) { names.collect(ctx, root, module_index); }
+        }
+        for (mut later: i64 = 1; later < names.definitions.length(); later++) {
+            for (mut earlier: i64 = 0; earlier < later; earlier++) {
+                if (!names.definitions[later].clashes_with(&names.definitions[earlier])) { continue; }
+                LinkNames::report(ctx, &names.definitions[earlier], &names.definitions[later]);
+                break;
+            }
+        }
+        const index: mut DeclarationIndex* = ctx.decl_index;
+        for (mut i: i64 = 0; i < names.definitions.length(); i++) {
+            for (mut j: i64 = 0; j < names.definitions.length(); j++) {
+                if (!names.definitions[i].yields_to(&names.definitions[j])) { continue; }
+                index.yield_definition(names.definitions[i].entry);
+                break;
+            }
+        }
+    }
+
+    /// Take the definitions of the module whose tree is `root`: those code
+    /// generation emits, so no template's.
+    private collect(mut &this, ctx: CompilationContext*, root: ProgramNode*, module_index: u32) -> void {
+        for (mut i: i64 = 0; i < root.statements.length(); i++) {
+            const declaration: DeclarationNode* = root.statements[i].as_decl();
+            if (declaration == null) { continue; }
+            match (declaration.kind) {
+                // An instance of a generic function is linked under a name of
+                // its own, whatever its template is marked with.
+                DeclKind::Function(node) => { if (!node.is_specialization) { this.take(ctx, declaration, module_index); } }
+                DeclKind::Struct(node) => {
+                    if (node.generic_params.length() == 0) { this.take_methods(ctx, &node.methods, module_index); }
+                }
+                DeclKind::Union(node) => {
+                    if (node.generic_params.length() == 0) { this.take_methods(ctx, &node.methods, module_index); }
+                }
+                DeclKind::Impl(node) => {
+                    if (!node.is_template() && ctx.generic_registry.template_of(node.target_def()) == null) {
+                        this.take_methods(ctx, &node.methods, module_index);
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+
+    private take_methods(mut &this, ctx: CompilationContext*, methods: &[DeclarationNode*], module_index: u32) -> void {
+        for (mut i: i64 = 0; i < methods.length(); i++) {
+            const method: MethodDecl* = DeclarationNode::method_of(methods[i]);
+            if (method != null && method.func != null) { this.take(ctx, method.func, module_index); }
+        }
+    }
+
+    /// Take the function `declaration` when it is defined here under a name
+    /// the program wrote.  The program's `main` is one: the entry point is
+    /// linked as `main`.
+    private take(mut &this, ctx: CompilationContext*, declaration: DeclarationNode*, module_index: u32) -> void {
+        const function_: FunctionDecl* = DeclarationNode::fn_of(declaration);
+        if (function_ == null || function_.body == null || function_.generic_params.length() > 0) { return; }
+        const is_entry: boolean = function_.def.is_valid() && function_.def.equals(ctx.entry_fn)
+            && !ctx.options.mode.skip_user_main();
+        if (!is_entry && !function_.has_link_name) { return; }
+        this.definitions.push(NamedDefinition {
+            link_name: if (is_entry) { "main" } else { function_.link_name },
+            name:      ctx.resolve_str(function_.name),
+            entry:     function_.overload_entry,
+            span:      if (declaration.has_name_span()) { declaration.name_span } else { declaration.span },
+            module_index: module_index,
+            weak:      function_.is_weak,
+            instance:  function_.is_specialization,
+        });
+    }
+
+    private static report(ctx: mut CompilationContext*, earlier: &NamedDefinition, later: &NamedDefinition) -> void {
+        if (later.copies_the_same(earlier)) {
+            mut copied: Diagnostic = Diagnostic::error(ErrorCode::E0253_LINK_NAME_TAKEN,
+                f"`{later.name}` is compiled more than once, and every copy would be linked as `{later.link_name}`");
+            copied = copied.at_with_label(later.span, "each copy of this is a function of its own");
+            copied = copied.with_note("a generic type's method is compiled for each instance of the type");
+            ctx.emit_diagnostic(copied.help("remove the directive that names it; a function that calls one copy can have the name"));
+            return;
+        }
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0253_LINK_NAME_TAKEN,
+            f"two functions are linked as `{later.link_name}`, and a call of either would run only one of them");
+        diag = diag.at_with_label(later.span, f"`{later.name}` takes a name already given");
+        diag = diag.with_note_at(f"`{earlier.name}` is linked as `{earlier.link_name}` here", earlier.span);
+        ctx.emit_diagnostic(diag.help("give one of them another name with `![symbol(\"...\")]`, or remove the directive that names it"));
+    }
+}

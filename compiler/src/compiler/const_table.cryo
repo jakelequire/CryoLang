@@ -53,10 +53,13 @@
 
 namespace compiler::const_table;
 
-import compiler::ast::{ declaration, expression, LiteralKind, node, TypeAnnotation };
+import compiler::ast::{ declaration, expression, LiteralKind, MemberPin, node, TypeAnnotation };
 import compiler::resolver::{ symbol_str, intern_table };
 import compiler::resolver::res::{ Res, ResBase, ResSlot, DefTable, DefId, DefKey };
-import compiler::types::{ type_ref, arena, IntegerKind };
+import compiler::types::{ type_ref, arena, IntegerKind, TypeKind };
+import compiler::types::compound::{ ArrayType, ReferenceType };
+import compiler::types::user_defined::{ StructType };
+import compiler::types::generic::{ InstantiatedType };
 import compiler::diag::{ ErrorCode };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::types::type_base::{ Type };
@@ -65,8 +68,8 @@ import std::collections::hashmap::{ HashMap };
 import std::fmt;
 import compiler::ast::declaration::{ DeclarationNode, EnumDecl, EnumVariant };
 import compiler::ast::expression::{
-    AlignofExpr, BinaryExpr, CastExpr, ExpressionNode, IdentifierExpr,
-    LiteralExpr, ScopeResolutionExpr, SizeofExpr, UnaryExpr
+    AlignofExpr, BinaryExpr, CalleePin, CastExpr, ExpressionNode, IdentifierExpr,
+    LiteralExpr, ScopeResolutionExpr, SizeofExpr, UnaryExpr, StructExpr, ArrayExpr
 };
 import compiler::lex::{ TokenType };
 import compiler::lex::lexer::{ Lexer };
@@ -688,6 +691,17 @@ type struct ConstantValue {
 }
 
 
+/// How a global's type is represented, as far as static data is concerned
+/// (`ConstEval.static_form_of`).
+type enum StaticForm {
+    Integer;
+    Floating;
+    Pointer;
+    Array;
+    Record;
+    Other;
+}
+
 /// Everything a compile-time integer fold is allowed to consult.
 ///
 /// A null capability is a NARROWER ENVIRONMENT, not a different rule.  Sema
@@ -918,6 +932,157 @@ type struct ConstEval {
         // Anything else this environment can evaluate is integer-valued
         // (a named integer constant, an enum variant, `sizeof`), promoted.
         return ConstEval::promoted(this.fold_value(expr));
+    }
+
+    /// Whether `expr` initializes a global of type `ty` as static data, a
+    /// value the program image carries, rather than one computed when the
+    /// program starts.  Code generation builds the global's initializer
+    /// from exactly what this accepts, and analysis refuses a thread-local
+    /// or a freestanding program's global it does not accept, so the two
+    /// cannot disagree about a global.
+    ///
+    /// A cast around a literal is looked through (`"..." as u8*`); then an
+    /// integer, boolean or floating literal of a matching type is static
+    /// data, and anything else is what an element of an aggregate may be
+    /// (`holds_static_element`).  Needs the arena: the answer depends on
+    /// the type's representation, and `sizeof` on its layout.
+    holds_static_value(&this, expr: ExpressionNode*, ty: TypeRef) -> boolean {
+        if (expr == null || this.arena == null) { return false; }
+        mut value: ExpressionNode* = expr;
+        const cast: CastExpr* = ExpressionNode::cast_of(value);
+        if (cast != null && ExpressionNode::literal_of(cast.expression) != null) {
+            value = cast.expression;
+        }
+        const form: StaticForm = this.static_form_of(ty);
+        const literal: LiteralExpr* = ExpressionNode::literal_of(value);
+        if (literal != null) {
+            const integer_literal: boolean =
+                literal.literal_kind == LiteralKind::Integer || literal.literal_kind == LiteralKind::Boolean;
+            if (form == StaticForm::Integer && integer_literal) { return true; }
+            if (form == StaticForm::Floating && literal.literal_kind == LiteralKind::Float) { return true; }
+        }
+        if (form == StaticForm::Record) {
+            return this.holds_static_record(ExpressionNode::struct_of(value), this.arena.lookup(ty));
+        }
+        return this.holds_static_element(value, ty);
+    }
+
+    /// Whether `expr` is static data for an element of type `ty` inside an
+    /// aggregate initializer: an integer or a real the folders answer, a
+    /// `null` or string literal for a pointer (one cast around it looked
+    /// through), or an array or struct literal whose every element is.
+    holds_static_element(&this, expr: ExpressionNode*, ty: TypeRef) -> boolean {
+        if (expr == null) { return false; }
+        return match (this.static_form_of(ty)) {
+            StaticForm::Integer  => { this.fold(expr).is_some() }
+            StaticForm::Floating => { this.fold_real(expr).is_some() }
+            StaticForm::Pointer  => { ConstEval::is_pointer_constant(expr) }
+            StaticForm::Array    => { this.holds_static_array(ExpressionNode::array_of(expr), ty) }
+            StaticForm::Record   => {
+                const literal: StructExpr* = ExpressionNode::struct_of(expr);
+                literal != null && this.holds_static_record(literal, this.arena.lookup(expr.resolved_type))
+            }
+            StaticForm::Other    => { false }
+        };
+    }
+
+    /// Whether `expr` is a `null` or string literal, or names a function,
+    /// one cast around it looked through: each is an address the link
+    /// fixes.
+    static is_pointer_constant(expr: ExpressionNode*) -> boolean {
+        mut value: ExpressionNode* = expr;
+        const cast: CastExpr* = ExpressionNode::cast_of(value);
+        if (cast != null) { value = cast.expression; }
+        if (ConstEval::named_function(value).is_some()) { return true; }
+        const literal: LiteralExpr* = ExpressionNode::literal_of(value);
+        return literal != null
+            && (literal.literal_kind == LiteralKind::Null || literal.literal_kind == LiteralKind::String);
+    }
+
+    /// The function `expr` names as a value - a bare or a qualified name
+    /// sema pinned to one - or `None` for any other expression.
+    static named_function(expr: ExpressionNode*) -> CalleePin {
+        const identifier: IdentifierExpr* = ExpressionNode::identifier_of(expr);
+        if (identifier != null) { return identifier.resolved_callee; }
+        const path: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(expr);
+        if (path != null) { return path.resolved_callee; }
+        return CalleePin::None;
+    }
+
+    /// Whether the struct literal `literal` is static data for `layout`: a
+    /// struct (not a union, whose storage is one block no field literal
+    /// fills), every field written once at the field sema pinned, each
+    /// field static data for the field's type.
+    holds_static_record(&this, literal: StructExpr*, layout: Type*) -> boolean {
+        if (literal == null || layout == null || layout.kind != TypeKind::Struct) { return false; }
+        const record: StructType* = layout.as_struct();
+        const field_count: i64 = record.fields.length();
+        if (literal.field_inits.length() != field_count) { return false; }
+        if (record.is_union && field_count > 0) { return false; }
+        for (mut i: i64 = 0; i < literal.field_inits.length(); i++) {
+            const field: i64 = match (literal.field_inits[i].pin) {
+                MemberPin::Field(index) => { index }
+                _                       => { -1 }
+            };
+            if (field < 0 || field >= field_count) { return false; }
+            if (!this.holds_static_element(literal.field_inits[i].value, record.fields[field].field_type)) { return false; }
+        }
+        return true;
+    }
+
+    /// Whether the array literal `literal` is static data for the array type
+    /// `ty`: one element repeated, or as many as the type's length, each
+    /// static data for the element type.  An array of no elements declines.
+    holds_static_array(&this, literal: ArrayExpr*, ty: TypeRef) -> boolean {
+        const t: Type* = this.representation(ty);
+        if (literal == null || t == null || t.kind != TypeKind::Array) { return false; }
+        const array: ArrayType* = t.as_array();
+        if (array.size <= 0) { return false; }
+        const repeated: boolean = literal.repeat_count_expr != null || literal.repeat_count > 0;
+        if (repeated) {
+            return literal.elements.length() == 1 && this.holds_static_element(literal.elements[0], array.element);
+        }
+        if (literal.elements.length() != array.size) { return false; }
+        for (mut i: i64 = 0; i < literal.elements.length(); i++) {
+            if (!this.holds_static_element(literal.elements[i], array.element)) { return false; }
+        }
+        return true;
+    }
+
+    /// How a value of type `ty` is represented, as far as static data is
+    /// concerned: an integer (a boolean, a `char` and an enum stored as its
+    /// tag among them), a real, a pointer (a string, a function value and a
+    /// borrow among them), an array, a struct, or something else.
+    static_form_of(&this, ty: TypeRef) -> StaticForm {
+        const t: Type* = this.representation(ty);
+        if (t == null) { return StaticForm::Other; }
+        if (t.kind == TypeKind::Reference && t.as_reference().wide) {
+            return this.static_form_of(t.as_reference().referent);
+        }
+        if (t.kind == TypeKind::Enum && !t.as_enum().lowers_to_its_tag()) {
+            return StaticForm::Other;
+        }
+        return match (t.kind) {
+            TypeKind::Int | TypeKind::Bool | TypeKind::Char | TypeKind::Enum => { StaticForm::Integer }
+            TypeKind::Float => { StaticForm::Floating }
+            TypeKind::String | TypeKind::Pointer | TypeKind::Function | TypeKind::Reference => { StaticForm::Pointer }
+            TypeKind::Array => { StaticForm::Array }
+            TypeKind::Struct => { StaticForm::Record }
+            _ => { StaticForm::Other }
+        };
+    }
+
+    /// The type a value of type `ty` is stored as: `ty` with every alias and
+    /// every generic instantiation it names followed to the type it stands
+    /// for, or null when one of them stands for nothing yet.
+    representation(&this, ty: TypeRef) -> Type* {
+        mut t: Type* = this.arena.lookup(this.arena.follow_alias(ty));
+        while (t != null && t.kind == TypeKind::InstantiatedType) {
+            const instance: InstantiatedType* = t.as_instantiated();
+            if (!instance.has_resolved_type()) { return null; }
+            t = this.arena.lookup(this.arena.follow_alias(instance.resolved_type));
+        }
+        return t;
     }
 
     /// A folded integer as a real.

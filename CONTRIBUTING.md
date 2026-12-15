@@ -9,13 +9,14 @@ section 25 of `docs/cryo.md` says what a 1.x release keeps stable.
 |---|---|
 | `compiler/` | Self-hosted compiler (written in Cryo). **Active.** |
 | `stdlib/` | Standard library (written in Cryo). **Active.** |
+| `tools/CryoTool/` | The `cryo` tool: the commands that set up a project and fetch its dependencies, and the launcher of the compiler, `cryoc`. Built via `make cryo`. **Active.** |
 | `tools/CryoLSP/` | Language Server Protocol implementation. Built via `make lsp`. **Active.** |
 | `tools/CryoAnalyzer/` | VS Code extension front-end for `cryolsp`. Built and installed via `make install-lsp`. **Active.** |
 
 ## Building
 
 ```bash
-make cryo                # build the compiler (compiler/build/cryo) with bin/cryo
+make cryo                # build the compiler and the tool (compiler/build/cryoc and cryo) with bin/cryo
 make test-census         # the unit, compile-fail and project suites, counts checked
 make check-fast          # the test tools' own tests and the pins' integrity
 make verify              # every gate at once; with a baseline, proves what a change moved
@@ -23,8 +24,8 @@ make selfhost-check      # the compiler rebuilds itself to identical bytes, Linu
 make help                # every target, and everything each one changes
 ```
 
-`make install` (`./install.sh --dev`) links the repository's compiler and
-standard library into your `PATH`. `docs/testing.md` says how to add a test
+`make install` builds `cryo` and `cryoc` and puts them in `/usr/local`, with a
+link to the checkout's standard library (`./install.sh --dev`). `docs/testing.md` says how to add a test
 and what each gate proves.
 
 ### Pinned binary (`bin/cryo`)
@@ -145,8 +146,8 @@ Use the GitHub issue tracker. The bug-report template asks for:
   `$CRYO_HOME/stdlib`, the directory beside the binary, the project's
   `stdlib_root`, then `<project>/../stdlib`, in that order
   (`cryo help stdlib`).
-- No package registry: dependencies come from git, with a lock file and a
-  content-addressed cache.
+- Packages are published to the registry with the `cryopkg` program; `cryo`
+  finds, adds and downloads them.
 - Cross-compilation is between x86-64 Linux and x86-64 Windows only.
   Either host compiles for the other with `--target=<triple>`; linking a
   Windows program on Linux needs mingw-w64.

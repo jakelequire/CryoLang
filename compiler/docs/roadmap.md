@@ -5,9 +5,9 @@ order within a section is roughly the order the work is expected to land.
 What 1.0 keeps stable while this lands is in
 [section 25 of the reference](https://cryolang.org/docs/language/stability).
 
-## Known limitations in 1.0
+## Known limitations
 
-Four defects are known and left open for 1.0. Each has a workaround, and
+Four defects of 1.0 are known and still open. Each has a workaround, and
 each is a program that is refused or a program that compiles when it should
 not, never a miscompile of a program 1.0 accepts.
 
@@ -97,7 +97,7 @@ release as a warning, so programs can move to it, and becomes an error at
 
 | phase | rules | 1.x warning | 2.0 error |
 |---|---|---|---|
-| 2 | the operations that need `unsafe` - a raw pointer read or written, a call to a foreign function - refused outside an `unsafe` block; `unsafe function` and `unsafe implement` arrive with it | `W0019` | `E0462` |
+| 2 | the operations that need `unsafe` - a raw pointer read or written, a call to a foreign function - refused outside an `unsafe` block; `unsafe function` and `unsafe implement` arrive with it | `W0024` | `E0462` |
 | 3 | views: a reference kept only where it cannot outlive its owner, and the collections handing out `&T` instead of `T*` | `W0020` | `E0461` |
 | 4 | loans: a place not moved, released or assigned while a reference to it is used, and shared-or-writable at every loan | `W0021`, `W0022` | `E0450`, `E0451` |
 
@@ -142,26 +142,15 @@ A forced unwind will also release what the frame that catches it owns.
   the process with no report, and output still buffered is lost. A fatal
   signal handler on its own stack will report the crash as Windows does,
   flush, and end the process with the signal.
-- **A program's own allocator on Windows (1.0.x).** A Windows program that
-  defines `__cryo_alloc` fails to link once anything names
-  `__cryo_out_of_memory` (the program itself, or the standard library in
-  every hosted build): that pulls in the runtime's allocator, whose
-  definitions do not yield to the program's there as they do on Linux. A
-  program's own allocator will replace the runtime's on both systems.
 - Backtraces with symbols on panic, and fuller debug information.
 - Smaller programs: a Windows program still links parts of the runtime it
   never uses.
 
 ## Standard library
 
-- **HTTP server concurrency.** `HttpServer` serves one connection at a time
-  with a synchronous handler. It will serve each connection as its own task,
-  with read and write timeouts and a request-body limit set per server
-  (today a fixed 16 MiB).
-- `TcpStream::peer_address` and `local_address`.
-- A lossy UTF-8 decode that replaces invalid sequences.
-- `Command` output collected up to a limit.
-- `Arc` implements `Deref`.
+- **HTTP server handlers.** A handler is a synchronous function, so one that
+  waits holds up the thread it runs on. Handlers will be asynchronous, and a
+  server will take a write timeout beside its read timeout.
 - An owned result returned by a method called through a reference is
   accepted in async code (it is refused today with E0455).
 - Interior-mutability types, Unicode tables, asynchronous file and pipe I/O
@@ -202,8 +191,6 @@ A forced unwind will also release what the frame that catches it owns.
   glibc. A musl build, or one linked dynamically against the system glibc,
   is planned.
 - **macOS and ARM64.**
-- **A package registry.** Dependencies come from git today, pinned by a lock
-  file. A registry will let a dependency be named by version.
 - Two major versions of one library in one build.
 
 ## Testing

@@ -1,0 +1,348 @@
+///! Arguments
+///!
+///! A command's arguments, read: flags, `--key=value` settings, `-D`
+///! defines and positionals, and the flags any command accepts.
+
+namespace compiler::command_line::arguments;
+
+import std::fmt;
+import std::core::pair;
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::ffi::libc;
+
+type struct Argument {
+    name:          string;
+    description:   string;
+    default_value: string;
+}
+
+type struct ParsedArgs {
+private:
+    // Small associative lists backed by `[Pair<string, Argument>]`.
+    // Argument counts are in the low single digits for any realistic
+    // CLI invocation, so the linear scan is fine and the cache-locality
+    // wins over a `HashMap`.  Equality on the key goes through the
+    // `string` `Eq` impl (byte-level compare).
+    args:        [pair::Pair<string, Argument>];
+    flags:       [pair::Pair<string, Argument>];
+    defines:     [pair::Pair<string, Argument>];
+    positionals: [Argument];
+
+public:
+    /// Fresh `ParsedArgs` with empty argument lists.  Construction lives here,
+    /// inside the declaring type, because the four lists are `private` - only
+    /// `ParsedArgs`' own methods may name them in a literal (E0353).  Callers
+    /// like `ArgumentParser::parse` populate the result through the public
+    /// `set_*` / `add_*` methods below.
+    static new() -> ParsedArgs {
+        return ParsedArgs {
+            args:        [],
+            flags:       [],
+            defines:     [],
+            positionals: [],
+        };
+    }
+
+    set_arg(mut &this, key: string, arg: Argument) -> void {
+        for (mut i: i64 = 0; i < this.args.length(); i++) {
+            if (this.args[i].first.equals(&key)) {
+                this.args[i].second = arg;
+                return;
+            }
+        }
+        this.args.push(pair::Pair::<string, Argument>::new(key, arg));
+    }
+
+
+    has_arg(&this, key: string) -> boolean {
+        for (mut i: i64 = 0; i < this.args.length(); i++) {
+            if (this.args[i].first.equals(&key)) { return true; }
+        }
+        return false;
+    }
+
+    /// Returns the string value of a `--key=value` arg, or empty
+    /// string if the key wasn't provided.
+    get_value(&this, key: string) -> string {
+        for (mut i: i64 = 0; i < this.args.length(); i++) {
+            if (this.args[i].first.equals(&key)) {
+                return this.args[i].second.default_value;
+            }
+        }
+        return "";
+    }
+
+    /// Upsert a `-DKEY=value` define.  Mirrors `set_arg`/`set_flag` so callers
+    /// don't need to reach into the private `defines` array directly.
+    set_define(mut &this, key: string, arg: Argument) -> void {
+        for (mut i: i64 = 0; i < this.defines.length(); i++) {
+            if (this.defines[i].first.equals(&key)) {
+                this.defines[i].second = arg;
+                return;
+            }
+        }
+        this.defines.push(pair::Pair::<string, Argument>::new(key, arg));
+    }
+
+    set_flag(mut &this, key: string, value: string) -> void {
+        const flag: Argument = Argument {
+            name:          key,
+            description:   "",
+            default_value: value,
+        };
+        for (mut i: i64 = 0; i < this.flags.length(); i++) {
+            if (this.flags[i].first.equals(&key)) {
+                this.flags[i].second = flag;
+                return;
+            }
+        }
+        this.flags.push(pair::Pair::<string, Argument>::new(key, flag));
+    }
+
+    has_flag(&this, key: string) -> boolean {
+        for (mut i: i64 = 0; i < this.flags.length(); i++) {
+            if (this.flags[i].first.equals(&key)) { return true; }
+        }
+        return false;
+    }
+
+    add_positional(mut &this, value: string) -> void {
+        const arg: Argument = Argument {
+            name:          value,
+            description:   "",
+            default_value: "",
+        };
+        this.positionals.push(arg);
+    }
+
+    positional_count(&this) -> int {
+        return this.positionals.length() as int;
+    }
+
+    input_file(&this) -> string {
+        if (this.positionals.length() > 0) {
+            return this.positionals[0].name;
+        }
+        return "";
+    }
+
+    /// The i-th positional argument (0-based), or "" when out of range.
+    /// Used by multi-positional commands such as `cryo vendor <sub> <arg>`.
+    positional_at(&this, i: int) -> string {
+        if (i >= 0 && i < this.positionals.length() as int) {
+            return this.positionals[i].name;
+        }
+        return "";
+    }
+
+    /// Reject malformed flags before dispatch.  Returns true when the parsed
+    /// flags are acceptable; on the first problem it prints a diagnostic to
+    /// stderr (matching the CLI's plain `Error:` style) and returns false, so
+    /// the caller exits non-zero.  Three checks:
+    ///   1. every flag must be in the known union (`is_known_flag`) - catches
+    ///      typos like `--relese` that would otherwise be silently ignored -
+    ///      unless the command hands undeclared options on
+    ///      (`forwards_undeclared`), where the program they reach judges them;
+    ///   2. a flag that takes no value must not carry one: `--dry-run=true`
+    ///      is not read as `--dry-run`, so accepting it would run the command
+    ///      without what it asks for;
+    ///   3. `--output=`/`--target=` must carry a non-empty value - an empty
+    ///      value would otherwise be silently accepted (dropping `-o`, etc.).
+    /// `-D` defines live in a separate list and are intentionally not checked.
+    validate(&this, forwards_undeclared: boolean) -> boolean {
+        for (mut i: i64 = 0; i < this.flags.length(); i++) {
+            const key: string = this.flags[i].first;
+            if (!forwards_undeclared && !ArgumentParser::is_known_flag(key)) {
+                fmt::eprintf("Error: unknown flag '--%s'. Run 'cryo help flags' for the list.\n", key);
+                return false;
+            }
+        }
+        for (mut i: i64 = 0; i < this.args.length(); i++) {
+            const key: string = this.args[i].first;
+            if (!forwards_undeclared && !ArgumentParser::is_known_flag(key)) {
+                fmt::eprintf("Error: unknown flag '--%s'. Run 'cryo help flags' for the list.\n", key);
+                return false;
+            }
+            if (ArgumentParser::takes_no_value(key)) {
+                fmt::eprintf("Error: flag '--%s' takes no value.\n", key);
+                return false;
+            }
+            const value: string = this.args[i].second.default_value;
+            const is_empty: boolean = value == "";
+            const is_target_or_output: boolean =
+                key == "output" || key == "o" || key == "target";
+            if (is_empty && is_target_or_output) {
+                fmt::eprintf("Error: flag '--%s' requires a non-empty value.\n", key);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// The first flag given, with a value or without, that is not `only`.
+    first_flag_besides(&this, only: string) -> Option<string> {
+        for (flag in this.flags.iterate_references()) {
+            if (!flag.first.equals(&only)) { return Option::Some(flag.first); }
+        }
+        for (argument in this.args.iterate_references()) {
+            if (!argument.first.equals(&only)) { return Option::Some(argument.first); }
+        }
+        return Option::None;
+    }
+
+    /// Every flag and `--key=value` argument the compiler declares no flag
+    /// for, written back as given (`--key`, `-k`, `--key=value`), each after
+    /// a space: what `cryo test` hands the test binary unread.
+    undeclared_options(&this) -> String {
+        mut out: String = String::new();
+        for (mut i: i64 = 0; i < this.flags.length(); i++) {
+            const key: string = this.flags[i].first;
+            if (ArgumentParser::is_known_flag(key)) { continue; }
+            const dashes: string = if (key.length() == 1) { "-" } else { "--" };
+            out.append(fmt::format(" %s%s", dashes, key).as_str());
+        }
+        for (mut i: i64 = 0; i < this.args.length(); i++) {
+            const key: string = this.args[i].first;
+            if (ArgumentParser::is_known_flag(key)) { continue; }
+            out.append(fmt::format(" --%s=%s", key, this.args[i].second.default_value).as_str());
+        }
+        return out;
+    }
+}
+
+type struct ArgumentParser {
+    /// Parses command-line arguments starting from the given index in argv.
+    /// Flags (starting with '-') go into the flags map, `-D` prefixed args
+    /// go into defines, and everything else is collected as a positional.
+    static parse(argc: int, argv: string*, start: int) -> ParsedArgs {
+        mut result: ParsedArgs = ParsedArgs::new();
+
+        for (mut i: int = start; i < argc; i++) {
+            const arg: string = argv[i];
+            const len: int = arg.length() as int;
+
+            // -D defines: -DFOO=bar or -DFOO (defaults to "true")
+            if (len > 2 && Str::new(arg).starts_with("-D")) {
+                const define_str: string = arg + 2;
+                const define_arg: Argument = Argument {
+                    name:          define_str,
+                    description:   "",
+                    default_value: "true",
+                };
+                result.set_define(define_str, define_arg);
+                continue;
+            }
+
+            // Flags: anything starting with '-'
+            if (len >= 2 && Str::new(arg).starts_with("-")) {
+                // Detect `--key=value` form: split on '=' and store
+                // as a value-bearing arg in the `args` map.  The bare
+                // `--key` form (no '=') stays as a boolean flag.
+                mut eq_idx: int = -1;
+                for (mut k: int = 0; k < len; k++) {
+                    if (arg[k] == '=') { eq_idx = k; break; }
+                }
+                if (eq_idx > 0) {
+                    const key_buf: mut u8* = libc::malloc((eq_idx + 1) as u64);
+                    libc::memcpy(key_buf, arg as void*, eq_idx as u64);
+                    const key_term: mut u8* = key_buf + (eq_idx as i64);
+                    *key_term = 0;
+                    const raw_key: string = key_buf as string;
+                    const name: string = ArgumentParser::normalize_flag_name(raw_key);
+                    const value: string = arg + ((eq_idx + 1) as i64);
+                    result.set_arg(name, Argument {
+                        name:          name,
+                        description:   "",
+                        default_value: value,
+                    });
+                    continue;
+                }
+                const name: string = ArgumentParser::normalize_flag_name(arg);
+                // Two-token form for value-bearing flags (e.g. `-o foo.o`,
+                // `--output foo.o`).  When the next argv token exists and
+                // doesn't itself look like a flag, consume it as the value.
+                // Paths starting with '-' must use the `=` form instead.
+                if (ArgumentParser::flag_takes_value(name) && (i + 1) < argc) {
+                    const peek: string = argv[i + 1];
+                    const peek_len: int = peek.length() as int;
+                    const peek_is_flag: boolean = peek_len >= 1 && peek[0] == '-';
+                    if (!peek_is_flag) {
+                        result.set_arg(name, Argument {
+                            name:          name,
+                            description:   "",
+                            default_value: peek,
+                        });
+                        i++;
+                        continue;
+                    }
+                }
+                result.set_flag(name, "true");
+                continue;
+            }
+
+            // Positional argument
+            result.add_positional(arg);
+        }
+
+        return result;
+    }
+
+    /// Returns true for flags that take a value, so the parser can
+    /// consume the next argv token as the value (`-o foo.o`).  The
+    /// `=` form (`-o=foo.o`) works for any flag and goes through a
+    /// different code path above.
+    static flag_takes_value(name: string) -> boolean {
+        return name == "o" || name == "output" || name == "codegen-threads"
+            || name == "panic" || name == "log" || name == "log-file"
+            || name == "name" || name == "step-limit"
+            || name == "registry" || name == "category" || name == "limit"
+            || name == "reason" || name == "add" || name == "remove";
+    }
+
+    /// True for every flag any command, the test runner, or the build
+    /// scripts accept - the UNION across all commands (names are already
+    /// dash-stripped by `normalize_flag_name`).  `ParsedArgs::validate`
+    /// hard-rejects anything not here, so this list MUST stay in sync with
+    /// the flags commands actually read via `has_flag`/`has_arg`: a missing entry would reject a VALID flag and
+    /// break real invocations (incl. CI / the selfhost scripts).  It is a
+    /// single union rather than a per-command list, so a valid flag used on
+    /// the wrong command is tolerated; a typo (`--relese`) is not.
+    static is_known_flag(name: string) -> boolean {
+        return match (name) {
+            "help" | "h" | "version" | "v" | "debug" | "quiet" | "q"
+            | "ast" | "emit-llvm" | "stdlib" | "build-dir" | "target"
+            | "output" | "o" | "opt-level" | "debug-info" | "g"
+            | "no-std" | "no-runtime" | "no-incremental" | "no-link" | "locked" | "release" | "dev" | "profile"
+            | "release-static" | "ignored" | "list" | "exact" | "nocapture"
+            | "show-output" | "jobs" | "timeout" | "format" | "color" | "suite"
+            | "codegen-threads" | "panic" | "overflow-checks" | "triple" | "verbose" | "exclude"
+            | "log" | "log-file" | "time-trace" | "Werror" | "apply-fixes"
+            | "name" | "library" | "step-limit" | "check"
+            | "registry" | "category" | "limit" | "dry-run" | "undo" | "reason" | "add" | "remove" => { true }
+            _ => { false }
+        };
+    }
+
+    /// True for the known flags that are on when written and off when not,
+    /// and have no `--flag=value` form.
+    static takes_no_value(name: string) -> boolean {
+        return match (name) {
+            "quiet" | "q" | "ast" | "emit-llvm" | "no-std" | "no-runtime" | "no-incremental" | "no-link"
+            | "locked" | "release" | "dev" | "release-static" | "ignored" | "list" | "exact" | "nocapture"
+            | "show-output" | "verbose" | "apply-fixes" | "library" | "check" | "dry-run" | "undo" => { true }
+            _ => { false }
+        };
+    }
+
+    /// Strips leading '--' or '-' from a flag string.
+    static normalize_flag_name(name: string) -> string {
+        if (Str::new(name).starts_with("--")) {
+            return name + 2;
+        }
+        if (Str::new(name).starts_with("-")) {
+            return name + 1;
+        }
+        return name;
+    }
+}

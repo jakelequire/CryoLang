@@ -1,0 +1,114 @@
+///! Bindings of the C libraries packages declare
+///!
+///! A package's `[native.<name>]` library is bound from the headers of the
+///! copy the build uses (`NativeLibraries`), the first time one of the
+///! package's files imports `vendor::<name>`.  The generated file is kept
+///! under `<cache_root>/vendor/native/<key>/`, the key everything that names
+///! which headers are read and how, and is generated again when a header it
+///! was generated from changes.
+
+namespace compiler::vendor::native_bindings;
+
+import compiler::bindgen::generator::{ VendorGenerator };
+import compiler::deps::native::{ NativeCopy };
+import compiler::toolchain::{ CompilerDriver, DriverFacts };
+import compiler::utils::directory_lock::{ DirectoryLock };
+import compiler::vendor::registry::{ VendorRegistry };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fmt;
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::hash::{ Sha256 };
+
+/// A generation's lock older than this was left by a process that died.
+const BINDINGS_LOCK_EXPIRY_SECONDS: i64 = 600;
+
+type struct NativeBindings {
+    /// The generated bindings of `copy`, brought up to date; `None` when
+    /// they cannot be generated, which is reported.
+    static refresh(copy: &NativeCopy) -> Option<PathBuf> {
+        // The target and the compiler whose system headers are read decide
+        // the bindings as the headers do.
+        const driver: string = copy.driver.as_c_string() as string;
+        const target: String = if (driver.length() > 0) { f"{copy.triple}\n{DriverFacts::identity(driver)}" } else { copy.triple.clone() };
+        mut question: Sha256 = Sha256::new();
+        question.update(f"{copy.library}\n{copy.source_path}\n{target}\n".as_bytes());
+        for (list in [&copy.headers, &copy.include_dirs, &copy.defines]) {
+            question.update(f"{list.length()}\n".as_bytes());
+            for (mut i: i64 = 0; i < list.length(); i++) { question.update(f"{list[i]}\n".as_bytes()); }
+        }
+        mut key: String = question.finish().to_hex();
+        key.truncate(32);
+        const directory: PathBuf = VendorRegistry::vendor_root().join("native").join(key.as_str());
+        match (Directory::create_all(directory.as_path())) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { return NativeBindings::refuse(copy, f"{error}".as_str()); }
+        }
+        mut lock: DirectoryLock = DirectoryLock::new(f"{directory.as_path().as_str()}.lock".as_str(),
+            "to generate a C library's bindings", BINDINGS_LOCK_EXPIRY_SECONDS);
+        match (lock.take()) {
+            Result::Ok(_)    => { }
+            Result::Err(why) => { return NativeBindings::refuse(copy, why.as_str()); }
+        }
+        const file: PathBuf = directory.join(f"{copy.library}.cryo".as_str());
+        const outcome: Result<(), String> = NativeBindings::generate_stale(copy, driver, target.as_str(), directory.as_path(), file.as_path());
+        lock.release();
+        return match (outcome) {
+            Result::Ok(_)    => { Option::Some(file) }
+            Result::Err(why) => { NativeBindings::refuse(copy, why.as_str()) }
+        };
+    }
+
+    private static refuse(copy: &NativeCopy, why: Str) -> Option<PathBuf> {
+        fmt::eprintln(f"error: cannot generate the bindings of the C library `{copy.library}` of `{copy.package_name}`: {why}");
+        return Option::None;
+    }
+
+    /// Generate `file` unless it was generated from what its headers hold
+    /// now.  `directory`'s lock is held.
+    private static generate_stale(copy: &NativeCopy, driver: string, target: Str, directory: Path, file: Path) -> Result<(), String> {
+        const key_file: PathBuf = directory.join("provenance");
+        if (file.exists()) {
+            match (File::read_text(key_file.as_path())) {
+                Result::Ok(recorded) => { if (recorded == NativeBindings::provenance(copy, target, file)) { return Result::Ok(()); } }
+                Result::Err(_)       => { }
+            }
+        }
+        // libclang reads the headers as the target's C compiler does: for its
+        // triple, and with its system directories after libclang's own.
+        mut arguments: [String] = [];
+        if (!copy.triple.is_empty()) { arguments.push(f"--target={copy.triple}"); }
+        if (driver.length() > 0) {
+            const empty: PathBuf = directory.join("empty.c");
+            NativeBindings::write(empty.as_path(), "")?;
+            for (found in CompilerDriver::include_directories(driver, empty.as_path())) {
+                arguments.push(String::from("-idirafter"));
+                arguments.push(found);
+            }
+        }
+        mut inputs: [String] = [];
+        const banner: String = f"/// Generated from the C headers of `{copy.library}`, which `{copy.package_name}` declares in its\n/// cryoconfig, and again when one of them changes. DO NOT EDIT.\n";
+        const text: String = VendorGenerator::generate(copy.library.as_str(), banner.as_str(), copy.source_path.as_str(),
+            &copy.headers, &copy.include_dirs, &copy.defines, &arguments, &inputs, "c", "");
+        if (text.is_empty()) { return Result::Err(String::from("none of its headers could be read")); }
+        NativeBindings::write(file, text.as_str())?;
+        VendorGenerator::write_depfile(file.as_str(), &inputs);
+        return NativeBindings::write(key_file.as_path(), NativeBindings::provenance(copy, target, file).as_str());
+    }
+
+    /// What `file` was generated from: the bytes of every header it read and
+    /// how they were read.
+    private static provenance(copy: &NativeCopy, target: Str, file: Path) -> String {
+        return VendorGenerator::provenance_key(copy.source_path.as_str(), &copy.headers, &copy.include_dirs,
+            &copy.defines, target, file.as_str(), "c");
+    }
+
+    private static write(path: Path, text: Str) -> Result<(), String> {
+        return match (File::write_text(path, text)) {
+            Result::Ok(_)      => { Result::Ok(()) }
+            Result::Err(error) => { Result::Err(f"cannot write {path.as_str()}: {error}") }
+        };
+    }
+}

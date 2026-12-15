@@ -29,6 +29,7 @@ import compiler::resolver::stamp_check::{ StampCheck };
 import compiler::ast::{ node, declaration, dumper};
 import compiler::deps::dep_resolver::{ DepResolver, ResolveMode, ResolveOutcome };
 import compiler::deps::lockfile::{ LockedVendor, Lockfile };
+import compiler::deps::native::{ NativeCopy, NativeLibraries, NativeRequest };
 import compiler::vendor::registry::{ VendorRegistry };
 import compiler::decl_index::{ ExternDeclaration };
 import compiler::diag::diagnostic::{ Diagnostic };
@@ -36,6 +37,7 @@ import compiler::diag::fix_applier::{ FixApplier };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::diag::source_span::{ ProgramFileNames, SourceSpan };
 import compiler::lex::lexer;
+import compiler::link_names::{ LinkNames };
 import compiler::utils;
 import compiler::utils::log::{ Log, LogArea, LogLevel };
 import compiler::utils::time_trace::{ TimeTrace };
@@ -68,7 +70,7 @@ import compiler::compilation_context::{
 };
 import compiler::compile_mode::{ CompileMode };
 import compiler::diag::{ ErrorCode };
-import compiler::module_graph::{ ModuleInfo, ModuleOrigin, ModulePackage, PackageDeclaration, PackageLibrary, PackageRoots };
+import compiler::module_graph::{ ModuleInfo, ModuleOrigin, ModulePackage, PackageLibrary, PackageRoots };
 import compiler::module_loader::{ ModuleLoader, PathLine };
 import compiler::passes::pass_id::{ PassID, PassResult, Provision, ProvisionSet };
 import compiler::passes::pass_registry::{ PassRegistry };
@@ -305,9 +307,9 @@ type struct ProjectBuild {
 //   7. <project_root>/../stdlib           - legacy: project-relative
 //   8. ../stdlib                          - legacy: cwd-relative
 //
-// (2)/(3) are the recommended cross-platform mechanism: `install.sh`
-// writes `CRYO_HOME` into the user's shell rc, and every install (Linux,
-// macOS, other) finds the stdlib without needing `/proc/self/exe`.
+// (2)/(3) are what a user or a packager sets to name a stdlib: no installer
+// sets them, since an install's stdlib is found beside its binary, by
+// (4)/(5).  They need no `/proc/self/exe`.
 // (4)/(5) resolve the running binary's own location so an in-tree or
 // symlink install (`/usr/local/bin/cryo` -> `<repo>/bin/cryo`, or a
 // `bin/cryo.exe` sitting beside `stdlib/`) finds the repo's stdlib with
@@ -1007,6 +1009,16 @@ type struct CompilerInstance {
         if (dep_outcome.failed) {
             return CompilationResult::failed(1, 0);
         }
+        // The C libraries the program and its packages declare.  A run that
+        // links nothing needs their headers and compiles none of them.
+        const generates: boolean = ctx.options.mode.codegen_enabled();
+        const natives: NativeLibraries = NativeLibraries::resolve(&config, &dep_outcome.links, &NativeRequest {
+            triple: Str::new(ctx.options.target_triple), links: generates && ctx.options.link, look_again: false,
+        });
+        if (natives.failed) { return CompilationResult::failed(1, 0); }
+        if ((generates || this.config.locked) && !natives.record(lock_path.as_path(), this.config.locked)) {
+            return CompilationResult::failed(1, 0);
+        }
         TimeTrace::span("stage", Str::new("resolve dependencies"), Str::new(config.project_name), stage_start);
         for (mut dr: i64 = 0; dr < dep_outcome.roots.length(); dr++) {
             effective_roots.push(dep_outcome.roots[dr].path);
@@ -1033,7 +1045,17 @@ type struct CompilerInstance {
             declarations: [],
             libraries: [],
             entry_points: [PathBuf::from(Str::new(root_path))],
+            natives: [],
         };
+        for (mut ni: i64 = 0; ni < natives.copies.length(); ni++) {
+            const copy: &NativeCopy = &natives.copies[ni];
+            const declarer: ModulePackage = if (copy.package.is_empty()) {
+                ModulePackage::of(ModuleOrigin::Local, String::new(), String::new())
+            } else {
+                ModulePackage::of(ModuleOrigin::Dep, copy.package_name.clone(), copy.package.clone())
+            };
+            roots.add_native(declarer, copy.package_name.as_str(), copy.library.as_str(), ctx.intern_table);
+        }
         for (mut bi: i64 = 0; bi < config.bins.length(); bi++) {
             roots.entry_points.push(CompilerInstance::under_project_root(
                 config.project_root, Str::new(config.bins[bi].entry_point)));
@@ -1076,7 +1098,7 @@ type struct CompilerInstance {
                 });
             }
         }
-        loader.set_package_roots(roots);
+        loader.set_package_roots(roots, natives.copies.clone());
 
         // Vendor libraries: `import vendor::Name` resolves against the global
         // registry, keyed on this build's effective target triple with the
@@ -1121,7 +1143,7 @@ type struct CompilerInstance {
             // Flush deferred diagnostics so the user actually SEES the
             // reason discovery failed (E0500 module-not-found, parse
             // errors during quick-scan, etc.).  Without this, the
-            // normal end-of-pipeline flush at line ~395 never runs
+            // normal end-of-pipeline flush never runs
             // because we early-return here, and the user gets only
             // the bare "Module discovery failed" line with no
             // underlying cause.  Mode-gated like the main flush:
@@ -1146,7 +1168,7 @@ type struct CompilerInstance {
             // LSP JSON-RPC stream when the daemon embeds the compiler.
             fmt::eprintf("error: module discovery failed\n");
             // Deactivate the arena in case LSP mode activated it early (above);
-            // no-op on the build path, which activates only at ~1396.  Keeps the
+            // no-op on the build path, which activates it only once the frontend has run.  Keeps the
             // active flag from leaking past this pre-frontend early return.
             compiler::ast::node_arena::cryo_alloc_arena_set_active(false);
             return CompilationResult::failed(ctx.diagnostics.error_count, ctx.diagnostics.warning_count);
@@ -1158,6 +1180,7 @@ type struct CompilerInstance {
         // binary links against them with no hand-written `[link]` flags.
         if (ctx.project_config != null) {
             loader.merge_vendor_links(ctx.project_config);
+            natives.add_links(ctx.project_config);
             // Each library the program builds from brings its own `[link]`,
             // its relative paths read from its own directory.
             for (mut dl: i64 = 0; dl < dep_outcome.links.length(); dl++) {
@@ -1620,7 +1643,7 @@ type struct CompilerInstance {
         // heap-leaked CompilationContext.  Placed AFTER the up-to-date
         // short-circuit and every pre-pass error return (those stay inactive)
         // and AFTER the cross-reset survivors are built (the ProjectConfig
-        // clone at ~844, ctx.options.stdlib_root at ~879).  Deactivated before result
+        // clone and ctx.options.stdlib_root, both above).  Deactivated before result
         // construction below (success) and in `project_failure_release` (every
         // pass-failure path), so the active flag never leaks past a target.
         compiler::ast::node_arena::cryo_alloc_arena_set_active(true);
@@ -1743,6 +1766,7 @@ type struct CompilerInstance {
         }
 
         ctx.settle_object_instances();
+        LinkNames::settle(ctx);
         if (ctx.diagnostics.has_errors()) {
             return this.project_failure_release(ctx, ast_buf);
         }
@@ -1786,10 +1810,14 @@ type struct CompilerInstance {
                 PassID::TypeLowering,
             ]);
         } else {
+            // Type lowering lays types out and refuses what only layouts
+            // can judge; it rewrites nothing, so a mode that runs the
+            // program itself still refuses what a build refuses.
             pipeline.set_passes([
                 PassID::GenericValidation,
                 PassID::MoveCheck,
                 PassID::DeadCodeAnalysis,
+                PassID::TypeLowering,
             ]);
         }
         {
@@ -1879,10 +1907,12 @@ type struct CompilerInstance {
 
         // A program starts at its entry file's `main`, so a build linking an
         // executable from a program that declares none is refused here
-        // rather than by the linker.  A library has no entry point, a single
-        // object is not linked, and a test build supplies its own `main`.
+        // rather than by the linker.  A library has no entry point, a build
+        // that stops at its objects (`-o x.o`, `--no-link`) is linked by
+        // someone else, who names the entry, and a test build supplies its
+        // own `main`.
         if (!phase6_failed && ctx.options.mode.codegen_enabled() && config.requires_entry_point()
-            && !ctx.options.output.is_unlinked_artifact() && !ctx.options.mode.skip_user_main()
+            && CodegenPasses::links(ctx) && !ctx.options.mode.skip_user_main()
             && !ctx.entry_fn.is_valid()) {
             ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0366_MISSING_MAIN,
                     fmt::format("`%s` declares no `main`, where a program starts", ctx.entry_file))
@@ -2815,17 +2845,17 @@ type struct CompilerInstance {
     }
 
     /// Warn (W0011) at each extern block declaration of the package being
-    /// built whose C symbol another extern block declares with a different
-    /// Cryo signature: an ABI hazard the program carries whichever one a call
-    /// names, since at most one of them matches the C definition.  An
-    /// identical redeclaration (two modules each writing the libc prototype
-    /// they need) says nothing.
+    /// built whose C symbol another extern block declares with a signature C
+    /// sees as different: an ABI hazard the program carries whichever one a call
+    /// names, since at most one of them matches the C definition.  A
+    /// redeclaration C sees as the same (two modules each writing the libc
+    /// prototype they need, or importing the same header) says nothing.
     ///
     /// Reported here, once every module's declarations are registered, so
     /// the reports come in one place and one order whatever order the
     /// modules registered theirs in.
     static check_extern_signature_clashes(ctx: mut CompilationContext*) -> void {
-        const clashes: [ExternDeclaration] = ctx.decl_index.extern_signature_clashes();
+        const clashes: [ExternDeclaration] = ctx.decl_index.extern_signature_clashes(ctx.type_arena);
         for (mut i: i64 = 0; i < clashes.length(); i++) {
             const clash: ExternDeclaration = clashes[i];
             mut diag: Diagnostic = Diagnostic::warning(
@@ -3212,9 +3242,9 @@ type struct CompilerInstance {
             Option::None => {}
         }
 
-        // 2. + 3. Install-root env var.  install.sh writes CRYO_HOME into
-        // the user's shell rc; the stdlib lives under it at either
-        // `<CRYO_HOME>/stdlib` (the simple layout install.sh creates today)
+        // 2. + 3. Install-root env var, set by a user or a packager and by
+        // no installer; the stdlib lives under it at either
+        // `<CRYO_HOME>/stdlib` (the layout of an install)
         // or `<CRYO_HOME>/share/cryo/stdlib` (FHS layout, in case packagers
         // pick that).  Cross-platform; does not depend on /proc/self/exe.
         match (env::var(Str::new("CRYO_HOME"))) {

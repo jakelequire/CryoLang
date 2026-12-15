@@ -1,0 +1,146 @@
+///! The API tokens `cryo pkg login` keeps: one for each registry, in a file
+///! only this user reads.  A token is sent to the registry it was given for
+///! and to no other, so naming another registry on a command line never
+///! hands it over.
+
+namespace tool::registry_tokens;
+
+import std::collections::btree_map::{ BTreeMap };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::encoding::json::{ FromJson, ToJson };
+import std::env;
+import std::ffi::libc;
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::io::error::{ IoError };
+import compiler::deps::cache::{ Cache };
+
+/// What the file holds.
+type struct KeptTokens with [FromJson, ToJson] {
+    /// The token of each registry, by its base URL.
+    tokens: BTreeMap<String, String>;
+}
+
+type struct RegistryTokens {
+    /// The token to act with at the registry `base`: `CRYO_TOKEN`, else
+    /// `CRYOPKG_TOKEN`, the variable `cryopkg` reads, else the one kept for
+    /// it; `None` when there is none.
+    static of(base: Str) -> Result<Option<String>, String> {
+        const variables: [string] = ["CRYO_TOKEN", "CRYOPKG_TOKEN"];
+        for (variable in variables) {
+            const given: String = env::var(Str::new(variable)).unwrap_or(String::new());
+            if (!given.as_str().trim().is_empty()) { return Result::Ok(Option::Some(String::from_str(given.as_str().trim()))); }
+        }
+        const kept: KeptTokens = RegistryTokens::read(RegistryTokens::file()?.as_path())?;
+        return Result::Ok(match (kept.tokens.get_reference(&String::from_str(base))) {
+            Option::Some(token) => { Option::Some(token.clone()) }
+            Option::None        => { Option::None }
+        });
+    }
+
+    /// Keep `token` for the registry `base`, in place of any kept before,
+    /// and answer the file it is in.
+    static keep(base: Str, token: Str) -> Result<PathBuf, String> {
+        const file: PathBuf = RegistryTokens::file()?;
+        mut kept: KeptTokens = RegistryTokens::read(file.as_path())?;
+        kept.tokens.insert(String::from_str(base), String::from_str(token));
+        RegistryTokens::write(file.as_path(), &kept)?;
+        return Result::Ok(file);
+    }
+
+    /// Forget the token kept for the registry `base`, and answer whether
+    /// there was one.
+    static forget(base: Str) -> Result<boolean, String> {
+        const file: PathBuf = RegistryTokens::file()?;
+        mut kept: KeptTokens = RegistryTokens::read(file.as_path())?;
+        if (kept.tokens.remove(&String::from_str(base)).is_none()) { return Result::Ok(false); }
+        RegistryTokens::write(file.as_path(), &kept)?;
+        return Result::Ok(true);
+    }
+
+    private static read(file: Path) -> Result<KeptTokens, String> {
+        if (!file.exists()) { return Result::Ok(KeptTokens { tokens: BTreeMap::new() }); }
+        const text: String = match (File::read_text(file)) {
+            Result::Ok(text)   => { text }
+            Result::Err(error) => { return Result::Err(f"cannot read {file.as_str()}: {error}"); }
+        };
+        return match (KeptTokens::from_json(text.as_str())) {
+            Result::Ok(kept)   => { Result::Ok(kept) }
+            Result::Err(error) => { Result::Err(f"cannot read {file.as_str()}: {error}") }
+        };
+    }
+
+    /// Write `kept` in place of `file`.  What is written is its owner's alone
+    /// before a token is in it, and takes the file's place whole, so the
+    /// tokens kept before are still there when the writing fails.
+    private static write(file: Path, kept: &KeptTokens) -> Result<(), String> {
+        match (file.parent()) {
+            Option::Some(directory) => {
+                match (Directory::create_all(directory)) {
+                    Result::Ok(_)      => { }
+                    Result::Err(error) => { return Result::Err(f"cannot create {directory.as_str()}: {error}"); }
+                }
+            }
+            Option::None => { }
+        }
+        const partial: PathBuf = PathBuf::from(f"{file.as_str()}.partial".as_str());
+        mut written: Result<(), IoError> = File::write_text(partial.as_path(), "");
+        if (written.is_ok()) { written = RegistryTokens::restrict_to_owner(partial.as_path()); }
+        if (written.is_ok()) { written = File::write_text(partial.as_path(), f"{kept.to_json()}\n".as_str()); }
+        if (written.is_ok()) { written = partial.as_path().rename_to(file); }
+        return match (written) {
+            Result::Ok(_)      => { Result::Ok(()) }
+            Result::Err(error) => { Result::Err(f"cannot write {file.as_str()}: {error}") }
+        };
+    }
+
+    /// The file the tokens are in: `registry-tokens.json` in `CRYO_HOME`
+    /// when it is set, else in the user's directory for settings.  It is not
+    /// in the cache, which a user may delete to get space back.
+    private static file() -> Result<PathBuf, String> {
+        const name: string = "registry-tokens.json";
+        match (Cache::variable_with_suffix("CRYO_HOME", "")) {
+            Option::Some(home) => { return Result::Ok(home.as_path().join(name)); }
+            Option::None       => { }
+        }
+        return match (RegistryTokens::settings_directory()) {
+            Option::Some(directory) => { Result::Ok(directory.as_path().join(name)) }
+            Option::None            => { Result::Err(String::from_str("no directory to keep a token in: set CRYO_HOME, or pass the token in CRYO_TOKEN")) }
+        };
+    }
+
+    ![target(windows)]
+    private static settings_directory() -> Option<PathBuf> {
+        return Cache::variable_with_suffix("LOCALAPPDATA", "/cryo");
+    }
+
+    ![target(unix)]
+    private static settings_directory() -> Option<PathBuf> {
+        match (Cache::variable_with_suffix("XDG_CONFIG_HOME", "/cryo")) {
+            Option::Some(directory) => { return Option::Some(directory); }
+            Option::None            => { }
+        }
+        return Cache::variable_with_suffix("HOME", "/.config/cryo");
+    }
+
+    /// Let nobody but its owner read or write the file at `path`.
+    ![target(unix)]
+    private static restrict_to_owner(path: Path) -> Result<(), IoError> {
+        const name: String = String::with_null(path.as_str());
+        // 384 is 0600.
+        if (libc::chmod(name.as_pointer(), 384) != 0) { return Result::Err(IoError::from_errno(libc::errno())); }
+        return Result::Ok(());
+    }
+
+    /// The file takes its directory's permissions.  The local application
+    /// data of a user is closed to other users; a `CRYO_HOME` elsewhere is
+    /// as open as the user made it.
+    ![target(windows)]
+    private static restrict_to_owner(path: Path) -> Result<(), IoError> {
+        return Result::Ok(());
+    }
+}

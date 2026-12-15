@@ -107,11 +107,31 @@ implement enum CLiteralKind {
     }
 }
 
-/// A C integer constant: its value, and whether its type suffix makes it
-/// unsigned.
+/// A C integer constant: its value, whether its type suffix makes it
+/// unsigned or `long long`, and whether it is written in decimal.
 private type struct CInteger {
-    magnitude:   u64;
-    is_unsigned: boolean;
+    magnitude:    u64;
+    is_unsigned:  boolean;
+    is_long_long: boolean;
+    is_decimal:   boolean;
+
+    /// The Cryo type of the constant, by C's rule for an integer literal:
+    /// the first type of its list that holds the value.  A decimal constant
+    /// with no `u` stays signed; a hexadecimal or octal one may be unsigned
+    /// (`0xFD2FB528` is an `unsigned int`); `ll` starts the list at 64 bits
+    /// (`0ULL` is an `unsigned long long`).  A single `l` is read as no
+    /// suffix, since `long` is 32 bits on one target and 64 on another.
+    cryo_type(&this) -> string {
+        const fits_32_signed: boolean = !this.is_long_long && this.magnitude <= i32::MAX as u64;
+        const fits_32_unsigned: boolean = !this.is_long_long && this.magnitude <= u32::MAX as u64;
+        if (this.is_unsigned) {
+            return if (fits_32_unsigned) { "u32" } else { "u64" };
+        }
+        if (fits_32_signed) { return "i32"; }
+        if (!this.is_decimal && fits_32_unsigned) { return "u32"; }
+        if (this.magnitude <= i64::MAX as u64) { return "i64"; }
+        return "u64";
+    }
 
     /// Read an integer constant as C lexes it: `0x` hexadecimal, `0b`
     /// binary, a bare leading `0` octal, else decimal, up to its type suffix
@@ -145,9 +165,11 @@ private type struct CInteger {
         }
         const type_suffix: Str = spelling.byte_substring(suffix, spelling.length());
         return CInteger {
-            magnitude:   magnitude,
-            is_unsigned: type_suffix.find_byte('u' as u8).is_some()
-                      || type_suffix.find_byte('U' as u8).is_some(),
+            magnitude:    magnitude,
+            is_unsigned:  type_suffix.find_byte('u' as u8).is_some()
+                       || type_suffix.find_byte('U' as u8).is_some(),
+            is_long_long: type_suffix.contains(Str::new("ll")) || type_suffix.contains(Str::new("LL")),
+            is_decimal:   radix == 10,
         };
     }
 }
@@ -783,7 +805,7 @@ type struct Importer {
         mut params: [DeclarationNode*] = [];
         for (mut i: i32 = 0; i < nargs; i++) {
             const arg: CXCursor = clang::clang_Cursor_getArgument(cursor, i as u32);
-            const ptype: mut TypeAnnotation* = this.types.map(clang::clang_getCursorType(arg));
+            const ptype: mut TypeAnnotation* = this.types.map_parameter(clang::clang_getCursorType(arg));
             const pname: SymbolStr = arg.intern_arg_name(i, this.ctx);
             mut pnode: mut VarDecl* = VarDecl::new(pname);
             const pnode_decl: DeclarationNode* = DeclarationNode::of(DeclKind::Variable(pnode), SourceSpan::none());
@@ -1005,7 +1027,7 @@ type struct Importer {
         const nargs: i32 = clang::clang_Cursor_getNumArguments(cursor);
         for (mut i: i32 = 0; i < nargs; i++) {
             const arg: CXCursor = clang::clang_Cursor_getArgument(cursor, i as u32);
-            const ptype: mut TypeAnnotation* = this.types.map(clang::clang_getCursorType(arg));
+            const ptype: mut TypeAnnotation* = this.types.map_parameter(clang::clang_getCursorType(arg));
             const pname: SymbolStr = arg.intern_arg_name(i, this.ctx);
             mut pnode: mut VarDecl* = VarDecl::new(pname);
             const pnode_decl: DeclarationNode* = DeclarationNode::of(DeclKind::Variable(pnode), SourceSpan::none());
@@ -1683,23 +1705,17 @@ type struct Importer {
             return;
         }
 
-        // Integer literal.  Pick the narrowest type that holds the value,
-        // mirroring C integer-literal typing; emit the value as a u64 decimal
-        // (negative -> two's-complement, truncated at codegen).
+        // Integer literal: typed by C's rule for the literal, which a minus
+        // in front keeps (`-1ULL` is an `unsigned long long`).  The value is
+        // written as a u64 decimal, a negative one as its two's complement,
+        // which the cast to the constant's type takes back; an unsigned
+        // 32-bit one is negated within its 32 bits.
         const literal: CInteger = CInteger::parse(Str::new(spell));
-        const has_u: boolean = literal.is_unsigned;
-        const mag: u64 = literal.magnitude;
-        mut type_name: string = "i32";
-        mut value_u64: u64 = mag;
+        const type_name: string = literal.cryo_type();
+        mut value_u64: u64 = literal.magnitude;
         if (neg) {
-            const sval: i64 = (mag as i64).wrapping_negate();
-            value_u64 = sval as u64;
-            type_name = if (sval >= i32::MIN as i64) { "i32" } else { "i64" };
-        } else if (has_u) {
-            type_name = if (mag <= u32::MAX as u64) { "u32" } else { "u64" };
-        } else {
-            type_name = if (mag <= i32::MAX as u64) { "i32" }
-                        else { if (mag <= i64::MAX as u64) { "i64" } else { "u64" } };
+            value_u64 = (literal.magnitude as i64).wrapping_negate() as u64;
+            if (type_name.eq("u32")) { value_u64 = value_u64 & (u32::MAX as u64); }
         }
         const itext: string = fmt::format("%llu", value_u64).into_raw();
         mut ilit: mut ExpressionNode* =
@@ -2200,14 +2216,14 @@ type struct Importer {
         return true;
     }
 
-    /// W4: bind a constant-arithmetic macro whose replacement is a same-operator
-    /// chain over numeric literals / bound consts, e.g. `#define DEG2RAD (PI/180.0f)`
-    /// or a flag-combine `#define GN_FLAGS (1 | 2 | 4)`.  The value is folded at
-    /// import time to a single literal const - sidestepping both the unsupported
-    /// global const-references-const init and any serializer change.  An integer
-    /// fold is tried first (covers bitwise flag combines + enum-constant operands),
-    /// then a float fold.  Mixed operators (`a + b * c`) decline to avoid a
-    /// precedence bug; the chain must be a single repeated operator.
+    /// W4: bind a floating constant-arithmetic macro whose replacement is a
+    /// same-operator chain over numeric literals and bound constants, at
+    /// least one of them floating, e.g. `#define DEG2RAD (PI/180.0f)`.  The
+    /// value is folded at import time to a single f64 literal const.  Mixed
+    /// operators (`a + b * c`) decline rather than get precedence wrong.  A
+    /// chain of integers declines too: its type is C's (`(0ULL - 1)` is an
+    /// `unsigned long long`, `(1 | 2)` an `int`), which the constant-folding
+    /// probe asks the C compiler for instead of re-deriving it here.
     try_emit_arith_macro(mut &this, name_sym: SymbolStr, name_str: string,
                          toks: CXToken*, ntok: u32) -> boolean {
         // Strip balanced outer parens from the replacement (tokens 1..ntok-1).
@@ -2223,7 +2239,7 @@ type struct Importer {
         }
         // operand (op operand)* => an odd token count, with one repeated
         // operator (so a left-assoc fold is exact).  A single operand is allowed
-        // (a parenthesized literal/const, e.g. `#define X (5)`).
+        // (a parenthesized literal/const, e.g. `#define X (5.0)`).
         const count: i64 = hi - lo + 1;
         if (count < 1 || count % 2 == 0) { return false; }
         mut op: string = "";
@@ -2235,58 +2251,15 @@ type struct Importer {
             p = p + 2;
         }
 
-        if (this.fold_int_chain(name_sym, toks, lo, hi, op)) { return true; }
-        if (this.fold_float_chain(name_sym, toks, lo, hi, op)) { return true; }
-        return false;
-    }
-
-    /// Fold an integer operand chain (all operands resolve to an i64 via int
-    /// literal / int macro const / enum constant) under a single bitwise or
-    /// arithmetic operator.  Emits a narrowest-fitting integer const.  Returns
-    /// false if any operand isn't integral or the operator isn't integer-valid.
-    fold_int_chain(mut &this, name_sym: SymbolStr, toks: CXToken*,
-                   lo: i64, hi: i64, op: string) -> boolean {
-        mut acc: i64 = 0;
-        mut first: boolean = true;
-        mut p: i64 = lo;
-        while (p <= hi) {
-            mut v: i64 = 0;
-            if (!this.arith_operand_int(*(toks + p), &v)) { return false; }
-            if (first) { acc = v; first = false; }
-            else if (op.eq("|"))  { acc = acc | v; }
-            else if (op.eq("&"))  { acc = acc & v; }
-            else if (op.eq("^"))  { acc = acc ^ v; }
-            else if (op.eq("+"))  { acc = acc + v; }
-            else if (op.eq("-"))  { acc = acc - v; }
-            else if (op.eq("*"))  { acc = acc * v; }
-            else if (op.eq("<<")) { acc = acc << v; }
-            else if (op.eq(">>")) { acc = acc >> v; }
-            else if (op.eq("/"))  { if (v == 0) { return false; } acc = acc / v; }
-            else if (op.eq("%"))  { if (v == 0) { return false; } acc = acc % v; }
-            else { return false; }
-            p = p + 2;
-        }
-        const type_name: string =
-            if (acc >= i32::MIN as i64 && acc <= i32::MAX as i64) { "i32" } else { "i64" };
-        const text: string = fmt::format("%llu", acc as u64).into_raw();
-        mut ilit: mut ExpressionNode* = ExpressionNode::literal(text, LiteralKind::Integer, SourceSpan::none());
-        this.emit_alias_const(name_sym, this.types.prim(type_name), ilit);
-        this.record_macro_const(name_sym, type_name, text, false);
-        return true;
-    }
-
-    /// Fold a float operand chain (operands resolve to f64) under `+ - * /`.
-    /// Emits an f64 const.  Returns false if any operand isn't numeric or the
-    /// operator isn't float-valid.
-    fold_float_chain(mut &this, name_sym: SymbolStr, toks: CXToken*,
-                     lo: i64, hi: i64, op: string) -> boolean {
         mut acc: f64 = 0.0;
-        mut first: boolean = true;
-        mut p: i64 = lo;
+        mut any_floating: boolean = false;
+        p = lo;
         while (p <= hi) {
             mut v: f64 = 0.0;
-            if (!this.arith_operand(*(toks + p), &v)) { return false; }
-            if (first) { acc = v; first = false; }
+            mut floating: boolean = false;
+            if (!this.arith_operand(*(toks + p), &v, &floating)) { return false; }
+            any_floating = any_floating || floating;
+            if (p == lo) { acc = v; }
             else if (op.eq("+")) { acc = acc + v; }
             else if (op.eq("-")) { acc = acc - v; }
             else if (op.eq("*")) { acc = acc * v; }
@@ -2294,6 +2267,7 @@ type struct Importer {
             else { return false; }
             p = p + 2;
         }
+        if (!any_floating) { return false; }
         const text: string = match (CFloat::literal_text(acc)) {
             Option::Some(t) => { t }
             Option::None    => { return false; }
@@ -2304,38 +2278,11 @@ type struct Importer {
         return true;
     }
 
-    /// Resolve a single operand token to an i64: an integer literal (base-0 C
-    /// lexing), a bound INT macro const, or an enum constant.  Returns false for
-    /// a float/text literal or a float macro const (the float path handles those).
-    arith_operand_int(&this, tok: CXToken, out: mut i64*) -> boolean {
-        const k: i32 = clang::clang_getTokenKind(tok);
-        const sp: string = tok.spelling(this.tu, this.ctx);
-        if (k == clang::TOKEN_LITERAL) {
-            if (CLiteralKind::of(Str::new(sp)) != CLiteralKind::Integer) { return false; }
-            *out = CInteger::parse(Str::new(sp)).magnitude as i64;
-            return true;
-        }
-        if (k == clang::TOKEN_IDENTIFIER) {
-            const tsym: SymbolStr = this.ctx.intern_table.intern(sp);
-            for (mut i: i64 = 0; i < this.ec_names.length(); i++) {
-                if (this.ec_names[i].equals(tsym)) { *out = this.ec_values[i]; return true; }
-            }
-            for (mut i: i64 = 0; i < this.mac_names.length(); i++) {
-                if (this.mac_names[i].equals(tsym) && !this.mac_floats[i]) {
-                    // An integer macro's text is the unsigned decimal it was bound as.
-                    *out = u64::parse_radix(Str::new(this.mac_texts[i]).as_bytes(), 10)
-                               .unwrap_or(0) as i64;
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
     /// Resolve a single arithmetic operand token to an f64: a numeric literal
-    /// or a bound macro const referenced by name.  Returns false for anything
-    /// else, and for a literal or const whose value cannot be read.
-    arith_operand(&this, tok: CXToken, out: mut f64*) -> boolean {
+    /// or a bound macro const referenced by name, and say whether it is a
+    /// floating one.  Returns false for anything else, and for a literal or
+    /// const whose value cannot be read.
+    arith_operand(&this, tok: CXToken, out: mut f64*, floating: mut boolean*) -> boolean {
         const k: i32 = clang::clang_getTokenKind(tok);
         const sp: string = tok.spelling(this.tu, this.ctx);
         if (k == clang::TOKEN_LITERAL) {
@@ -2346,7 +2293,7 @@ type struct Importer {
                 return true;
             }
             match (CFloat::parse(sp)) {
-                Option::Some(constant) => { *out = constant.value; return true; }
+                Option::Some(constant) => { *out = constant.value; *floating = true; return true; }
                 Option::None => { return false; }
             }
         }
@@ -2354,6 +2301,7 @@ type struct Importer {
             const tsym: SymbolStr = this.ctx.intern_table.intern(sp);
             for (mut i: i64 = 0; i < this.mac_names.length(); i++) {
                 if (!this.mac_names[i].equals(tsym)) { continue; }
+                *floating = this.mac_floats[i];
                 // A bound const's text is a literal this importer wrote.
                 match (f64::try_from(Str::new(this.mac_texts[i]))) {
                     Result::Ok(value) => { *out = value; return true; }
