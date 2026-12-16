@@ -1,0 +1,130 @@
+/// Comparing what the move check refuses in a module with what the ownership
+/// check of its MIR does, for `--compare-ownership`.  A development switch:
+/// it says on standard error where the two differ, and how many reports they
+/// agree on, and changes nothing the build does.
+
+namespace compiler::passes::ownership_comparison;
+
+import compiler::ast::bodies::{ Body };
+import compiler::ast::declaration::{ FunctionDecl, VarDecl };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::body::{ HirBody };
+import compiler::hir::lowering::{ HirLowering, LoweringFailure };
+import compiler::mir::body::{ MirBody };
+import compiler::mir::builder::{ MirBuilder };
+import compiler::mir::ownership_check::{ OwnershipCheck };
+import std::collections::string::{ String };
+import std::fmt;
+
+type struct OwnershipComparison {
+    ctx:   mut CompilationContext*;
+    /// What the ownership check refuses, each once however many instances
+    /// of a template it stands in.
+    found: [Diagnostic];
+
+    /// Compare the active module's, the move check having reported what
+    /// follows the first `before` of the build's diagnostics.
+    static run(ctx: mut CompilationContext*, before: i64) -> void {
+        mut comparison: OwnershipComparison = OwnershipComparison { ctx: ctx, found: [] };
+        const globals: &Slice<VarDecl*> = ctx.bodies.globals_of_module(ctx.active_module_index);
+        for (mut i: i64 = 0; i < globals.length(); i++) { comparison.take(HirLowering::lower_global(ctx, globals[i])); }
+        const bodies: &Slice<Body> = ctx.bodies.of_module(ctx.active_module_index);
+        for (mut i: i64 = 0; i < bodies.length(); i++) {
+            const function_: FunctionDecl* = bodies[i].declaration();
+            if (bodies[i].is_template() || function_.is_self_returning_default || function_.is_lazy_self_growing) { continue; }
+            comparison.take(HirLowering::lower_function(ctx, function_));
+        }
+        comparison.compare(before);
+    }
+
+    private take(mut &this, lowered: Result<HirBody, LoweringFailure>) -> void {
+        match (lowered) {
+            Result::Ok(source) => {
+                const body: MirBody = MirBuilder::build(this.ctx, &source);
+                mut refused: [Diagnostic] = [];
+                OwnershipCheck::run(this.ctx, &source, &body, &refused);
+                refused.reverse();
+                loop {
+                    match (refused.pop()) {
+                        Option::Some(diagnostic) => {
+                            if (!OwnershipComparison::holds(&this.found, &diagnostic)) { this.found.push(diagnostic); }
+                        }
+                        Option::None => { break; }
+                    }
+                }
+            }
+            Result::Err(failure) => { OwnershipComparison::say("no body", failure.span, f"{failure.reason} has no HIR"); }
+        }
+    }
+
+    /// A module neither refuses anything of is passed over in silence.
+    private compare(&this, before: i64) -> void {
+        const reported: &[Diagnostic] = &this.ctx.diagnostics.diagnostics;
+        mut tree: [Diagnostic*] = [];
+        for (mut i: i64 = before; i < reported.length(); i++) { tree.push(&reported[i]); }
+        mut agreed: i64 = 0;
+        for (mut i: i64 = 0; i < tree.length(); i++) {
+            mut same: boolean = false;
+            for (mut j: i64 = 0; j < this.found.length(); j++) {
+                if (!OwnershipComparison::beside(tree[i], &this.found[j])) { continue; }
+                same = true;
+                const wanted: String = OwnershipComparison::text(tree[i]);
+                const written: String = OwnershipComparison::text(&this.found[j]);
+                if (wanted != written) {
+                    OwnershipComparison::say("worded otherwise", tree[i].span, f"{wanted}\n    and  {written}");
+                } else {
+                    agreed++;
+                }
+            }
+            if (!same) { OwnershipComparison::say("tree only", tree[i].span, OwnershipComparison::text(tree[i])); }
+        }
+        for (mut j: i64 = 0; j < this.found.length(); j++) {
+            mut same: boolean = false;
+            for (mut i: i64 = 0; i < tree.length(); i++) { same = same || OwnershipComparison::beside(tree[i], &this.found[j]); }
+            if (!same) { OwnershipComparison::say("mir only", this.found[j].span, OwnershipComparison::text(&this.found[j])); }
+        }
+        if (agreed > 0) { fmt::eprintln(f"ownership: the same: {agreed} reports"); }
+    }
+
+    private static holds(found: &[Diagnostic], diagnostic: &Diagnostic) -> boolean {
+        for (mut i: i64 = 0; i < found.length(); i++) {
+            if (OwnershipComparison::alike(&found[i], diagnostic)) { return true; }
+        }
+        return false;
+    }
+
+    private static alike(first: &Diagnostic, second: &Diagnostic) -> boolean {
+        return first.code == second.code && first.span.same_as(&second.span);
+    }
+
+    /// Whether both refuse the same on one line, which is what a program's
+    /// tests say of a report.
+    private static beside(first: &Diagnostic, second: &Diagnostic) -> boolean {
+        return first.code == second.code && first.span.file == second.span.file && first.span.start_line == second.span.start_line;
+    }
+
+    /// Everything a report says, on one line.
+    private static text(diagnostic: &Diagnostic) -> String {
+        mut whole: String = f"E{diagnostic.code.to_u32()} {diagnostic.message}";
+        for (mut i: i64 = 0; i < diagnostic.labels.length(); i++) {
+            const span: SourceSpan = diagnostic.labels[i].span;
+            whole.append(f" | {span.start_line}:{span.start_col}-{span.end_line}:{span.end_col} {diagnostic.labels[i].message}");
+        }
+        for (mut i: i64 = 0; i < diagnostic.children.length(); i++) {
+            whole.append(" | ");
+            whole.append(OwnershipComparison::text(&diagnostic.children[i]));
+        }
+        for (mut i: i64 = 0; i < diagnostic.suggestions.length(); i++) {
+            whole.append(" | suggests ");
+            whole.append(&diagnostic.suggestions[i].message);
+        }
+        return whole;
+    }
+
+    private static say(what: string, at: SourceSpan, text: String) -> void {
+        fmt::eprintln(f"ownership: {what}: {at.file}:{at.start_line}:{at.start_col}: {text}");
+    }
+}

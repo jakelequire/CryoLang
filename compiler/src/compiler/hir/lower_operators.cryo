@@ -8,7 +8,7 @@ import compiler::diag::source_span::{ SourceSpan };
 import compiler::hir::body::{ ExpressionId, HirStatement, HirStatementKind, LocalId, LocalKind, ScopeId, ScopeKind };
 import compiler::hir::conversion::{ Conversion };
 import compiler::hir::expression::{
-    BinaryOperation, BorrowOrigin, HirBlock, HirCall, HirCallee, HirExpressionKind, HirIf, HirLiteral, UnaryOperation
+    BinaryOperation, BorrowOrigin, DereferenceOrigin, HirBlock, HirCall, HirCallee, HirExpressionKind, HirIf, HirLiteral, UnaryOperation
 };
 import compiler::hir::lowering::{ HirLowering, LoweringFailure };
 import compiler::lex::{ TokenType };
@@ -236,7 +236,7 @@ implement struct HirLowering {
         return match (unary.op.kind) {
             TokenType::PlusPlus | TokenType::MinusMinus => { this.step(node, unary, wanted) }
             TokenType::Amp     => { this.address_of(node, unary) }
-            TokenType::Star    => { this.dereference(node, unary) }
+            TokenType::Star    => { this.dereference(node, unary, DereferenceOrigin::Written) }
             TokenType::Minus   => {
                 if (is_negative_numeric_literal_expr(node)) {
                     return this.literal(node, ExpressionNode::literal_of(unary.operand), true);
@@ -253,27 +253,31 @@ implement struct HirLowering {
         };
     }
 
-    /// `&operand`, as the reference or the pointer it is wanted as.
+    /// `&operand`, as the reference or the pointer it is wanted as.  One
+    /// used as a raw pointer is never a reference on the way: it may be
+    /// taken of storage that holds no value yet.
     private address_of(mut &this, node: ExpressionNode*, unary: UnaryExpr*) -> Result<ExpressionId, LoweringFailure> {
         const place: ExpressionId = this.expression(unary.operand)?;
         const wanted: TypeRef = this.arena.concrete(node.resolved_type);
-        if (this.arena.pointee_of(wanted).equals(this.type_of(place))) {
+        if (!unary.borrowed_as_pointer && this.arena.pointee_of(wanted).equals(this.type_of(place))) {
             return Result::Ok(this.add(HirExpressionKind::Borrow(place, BorrowOrigin::Written), wanted, node));
         }
         const address: ExpressionId = this.add(HirExpressionKind::Borrow(place, BorrowOrigin::Written),
             this.arena.get_pointer_to(this.type_of(place)), node);
+        if (this.arena.kind_of(wanted) == TypeKind::Reference) { return Result::Ok(address); }
         return this.converted(address, wanted, node);
     }
 
-    /// `*operand`.  On the receiver of a method that borrows it, which is
-    /// already typed as the value it reaches, `*` reaches no further.
-    private dereference(mut &this, node: ExpressionNode*, unary: UnaryExpr*) -> Result<ExpressionId, LoweringFailure> {
+    /// `*operand`, or what an index operator's call leads to.  On the
+    /// receiver of a method that borrows it, which is already typed as the
+    /// value it reaches, `*` reaches no further.
+    dereference(mut &this, node: ExpressionNode*, unary: UnaryExpr*, origin: DereferenceOrigin) -> Result<ExpressionId, LoweringFailure> {
         const operand: ExpressionId = this.expression(unary.operand)?;
         if (this.type_of(operand).equals(this.arena.concrete(node.resolved_type))) { return Result::Ok(operand); }
         if (this.kind_of(operand) == TypeKind::String) {
             const address: ExpressionId = this.converted(operand, this.arena.get_pointer_to(this.arena.get_u8()), unary.operand)?;
-            return this.converted(this.dereferenced(address, node)?, node.resolved_type, node);
+            return this.converted(this.followed(address, origin, node)?, node.resolved_type, node);
         }
-        return this.dereferenced(operand, node);
+        return this.followed(operand, origin, node);
     }
 }

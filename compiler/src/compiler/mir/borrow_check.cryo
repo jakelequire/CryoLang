@@ -1,0 +1,657 @@
+/// What is refused because something still points into a value: a reference
+/// returned to storage the return releases, a value moved while a closure
+/// borrows it or after it was polled, and a borrow kept of a temporary its
+/// statement releases.
+
+namespace compiler::mir::borrow_check;
+
+import compiler::ast::declaration::{ DeclarationNode, MethodDecl };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::body::{
+    ExpressionId, HirBody, HirLocal, HirPatternKind, HirStatementKind, LocalId, LocalKind, PatternId, ScopeKind
+};
+import compiler::hir::expression::{ HirBlock, HirCall, HirCallee, HirExpression, HirExpressionKind };
+import compiler::mir::body::{ MirBody, MirLocal, MirLocalId };
+import compiler::mir::dataflow::{ Flow, FlowAnalysis, FlowJoin };
+import compiler::mir::instruction::{ MirOperand, MirPlace, MirProjection, MirRvalue, MirStatement, MirStatementKind, MirTerminatorKind };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId };
+import compiler::types::{ TypeKind };
+import compiler::types::ownership::{ OwnershipQuery };
+import compiler::types::trait_checker::{ TraitChecker };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::utils::bit_set::{ BitSet };
+import std::collections::string::{ String };
+import std::fmt;
+
+/// A named local of the body, borrowed by the statement at `position` of
+/// `block`.
+type struct FrameBorrow {
+    name:     LocalId;
+    block:    i64;
+    position: i64;
+}
+
+/// Which borrows of the body's own locals each address that may become the
+/// result may be: a number for each pair of a local that holds one and a
+/// borrow.
+type struct ReferenceFlow {
+    body:    MirBody*;
+    borrows: [FrameBorrow];
+    /// By local, its position among those that hold such an address.
+    holders: [Option<i64>];
+    held_by: i64;
+
+    /// The local whose address `value` is, or was made of.
+    static source_of(value: &MirRvalue) -> Option<MirLocalId> {
+        match (value) {
+            MirRvalue::Use(operand) | MirRvalue::Convert(operand, _) => {
+                match (&operand) {
+                    MirOperand::Copy(read) | MirOperand::Move(read) | MirOperand::Take(read) => {
+                        return if (read.projections.is_empty()) { Option::Some(read.local) } else { Option::None };
+                    }
+                    MirOperand::Constant(_) => { }
+                }
+            }
+            // What an address leads to is borrowed as long as what the
+            // address was made of.
+            MirRvalue::AddressOf(borrowed) if (!borrowed.projections.is_empty() && borrowed.projections[0].equals(MirProjection::Dereference)) => {
+                return Option::Some(borrowed.local);
+            }
+            _ => { }
+        }
+        return Option::None;
+    }
+
+    private pair(&this, holder: i64, borrow: i64) -> i64 { return holder * this.borrows.length() + borrow; }
+
+    private holder(&this, place: &MirPlace) -> Option<i64> {
+        return if (place.projections.is_empty()) { this.holders[place.local.index as i64] } else { Option::None };
+    }
+
+    private clear(&this, held: mut &BitSet, holder: i64) -> void {
+        for (mut b: i64 = 0; b < this.borrows.length(); b++) { held.remove(this.pair(holder, b)); }
+    }
+
+    /// The first borrow `held` says the result may be.
+    returned(&this, held: &BitSet) -> Option<i64> {
+        const holder: i64 = this.holders[MirLocalId::result().index as i64]?;
+        for (mut b: i64 = 0; b < this.borrows.length(); b++) {
+            if (held.contains(this.pair(holder, b))) { return Option::Some(b); }
+        }
+        return Option::None;
+    }
+}
+
+implement trait FlowAnalysis for ReferenceFlow {
+    join(&this) -> FlowJoin { return FlowJoin::Any; }
+
+    entry(&this) -> BitSet { return BitSet::empty(this.held_by * this.borrows.length()); }
+
+    statement(&this, held: mut &BitSet, block: i64, position: i64) -> void {
+        match (&this.body.blocks[block].statements[position].kind) {
+            MirStatementKind::Assign(place, value) => {
+                const holder: i64 = match (this.holder(&place)) {
+                    Option::Some(found) => { found }
+                    Option::None        => { return; }
+                };
+                const source: Option<i64> = match (ReferenceFlow::source_of(&value)) {
+                    Option::Some(local) => { this.holders[local.index as i64] }
+                    Option::None        => { Option::None }
+                };
+                for (mut b: i64 = 0; b < this.borrows.length(); b++) {
+                    const borrows_here: boolean = this.borrows[b].block == block && this.borrows[b].position == position;
+                    const carried: boolean = match (source) {
+                        Option::Some(from) => { held.contains(this.pair(from, b)) }
+                        Option::None       => { false }
+                    };
+                    if (borrows_here || carried) { held.insert(this.pair(holder, b)); } else { held.remove(this.pair(holder, b)); }
+                }
+            }
+            MirStatementKind::StorageLive(local) => {
+                match (this.holders[local.index as i64]) {
+                    Option::Some(holder) => { this.clear(held, holder); }
+                    Option::None         => { }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    terminator(&this, held: mut &BitSet, block: i64) -> void { }
+
+    completed(&this, held: mut &BitSet, block: i64) -> void {
+        match (&this.body.blocks[block].terminator.kind) {
+            MirTerminatorKind::Call(call) => {
+                match (this.holder(&call.destination)) {
+                    Option::Some(holder) => { this.clear(held, holder); }
+                    Option::None         => { }
+                }
+            }
+            _ => { }
+        }
+    }
+}
+
+/// A local a closure borrows, or a future that was polled.
+type struct Pinned {
+    name: LocalId;
+    /// Where the closure is written, or the call is.
+    span: SourceSpan;
+    /// The place whose address is taken there.
+    place: ExpressionId;
+    /// The closure's type; none for a future.
+    closure: Option<TypeRef>;
+}
+
+/// Which locals have storage, and after them which futures were polled.
+type struct PinnedFlow {
+    body:   MirBody*;
+    pinned: [Pinned];
+}
+
+implement trait FlowAnalysis for PinnedFlow {
+    join(&this) -> FlowJoin { return FlowJoin::Any; }
+
+    entry(&this) -> BitSet {
+        mut held: BitSet = BitSet::empty(this.body.locals.length() + this.pinned.length());
+        for (mut i: i64 = 1; i <= this.body.argument_count as i64; i++) { held.insert(i); }
+        return held;
+    }
+
+    statement(&this, held: mut &BitSet, block: i64, position: i64) -> void {
+        match (&this.body.blocks[block].statements[position].kind) {
+            MirStatementKind::StorageLive(local) => { held.insert(local.index as i64); }
+            MirStatementKind::StorageDead(local) => { held.remove(local.index as i64); }
+            MirStatementKind::Assign(_, value)   => {
+                match (&value) {
+                    MirRvalue::AddressOf(place) => {
+                        for (mut i: i64 = 0; i < this.pinned.length(); i++) {
+                            match (place.expression) {
+                                Option::Some(named) if (named.equals(this.pinned[i].place)) => { held.insert(this.body.locals.length() + i); }
+                                _ => { }
+                            }
+                        }
+                    }
+                    _ => { }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    terminator(&this, held: mut &BitSet, block: i64) -> void { }
+
+    completed(&this, held: mut &BitSet, block: i64) -> void { }
+}
+
+type struct BorrowCheck {
+    ctx:     mut CompilationContext*;
+    source:  HirBody*;
+    body:    MirBody*;
+    refused: mut &[Diagnostic];
+
+    /// Add what is refused in `body`, built from `source`, to `refused`.
+    static run(ctx: mut CompilationContext*, source: HirBody*, body: MirBody*, refused: mut &[Diagnostic]) -> void {
+        mut check: BorrowCheck = BorrowCheck { ctx: ctx, source: source, body: body, refused: refused };
+        check.kept_temporaries();
+        check.returned_references();
+        check.pinned_moves();
+    }
+
+    private type_of(&this, id: ExpressionId) -> TypeRef { return this.source.expression(id).value_type; }
+
+    private spelling(&this, local: LocalId) -> string { return this.ctx.intern_table.resolve(this.source.local(local).name); }
+
+    // ---- Returned references ----
+
+    private returned_references(mut &this) -> void {
+        if (!this.is_address(this.source.result)) { return; }
+        mut flow: ReferenceFlow = ReferenceFlow { body: this.body, borrows: [], holders: [], held_by: 0 };
+        const returned: BitSet = this.returned_through();
+        for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
+            flow.holders.push(if (returned.contains(i)) { Option::Some(flow.held_by) } else { Option::None });
+            if (returned.contains(i)) { flow.held_by += 1; }
+        }
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) {
+                match (&this.body.blocks[b].statements[s].kind) {
+                    MirStatementKind::Assign(holder, value) if (flow.holder(&holder).is_some()) => {
+                        match (&value) {
+                            MirRvalue::AddressOf(place) => {
+                                match (this.frame_local(&place)) {
+                                    Option::Some(name) => { flow.borrows.push(FrameBorrow { name: name, block: b, position: s }); }
+                                    Option::None       => { }
+                                }
+                            }
+                            _ => { }
+                        }
+                    }
+                    _ => { }
+                }
+            }
+        }
+        if (flow.borrows.is_empty()) { return; }
+        const solved: Flow = Flow::solve(this.body, &flow);
+        mut reported: [SourceSpan] = [];
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            mut held: BitSet = match (solved.start(b)) {
+                Option::Some(known) => { known }
+                Option::None        => { continue; }
+            };
+            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) {
+                flow.statement(&held, b, s);
+                const gives_result: boolean = match (&this.body.blocks[b].statements[s].kind) {
+                    MirStatementKind::Assign(place, _) => { place.projections.is_empty() && place.local.equals(MirLocalId::result()) }
+                    _                                  => { false }
+                };
+                if (!gives_result) { continue; }
+                match (flow.returned(&held)) {
+                    Option::Some(borrow) => { this.refuse_returned(&flow.borrows[borrow], this.body.blocks[b].statements[s].origin.span, &reported); }
+                    Option::None         => { }
+                }
+            }
+        }
+    }
+
+    /// The locals an address may go through on its way to being the result.
+    private returned_through(&this) -> BitSet {
+        mut through: BitSet = BitSet::empty(this.body.locals.length());
+        through.insert(MirLocalId::result().index as i64);
+        mut settled: boolean = false;
+        while (!settled) {
+            settled = true;
+            for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+                for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) {
+                    match (&this.body.blocks[b].statements[s].kind) {
+                        MirStatementKind::Assign(place, value) if (place.projections.is_empty() && through.contains(place.local.index as i64)) => {
+                            match (ReferenceFlow::source_of(&value)) {
+                                Option::Some(source) if (!through.contains(source.index as i64) && this.is_followed(source)) => {
+                                    through.insert(source.index as i64);
+                                    settled = false;
+                                }
+                                _ => { }
+                            }
+                        }
+                        _ => { }
+                    }
+                }
+            }
+        }
+        return through;
+    }
+
+    /// Whether what the local points at is asked after: a raw pointer the
+    /// program names is the program's to keep right.
+    private is_followed(&this, id: MirLocalId) -> boolean {
+        const local: &MirLocal = this.body.local(id);
+        return match (this.ctx.type_arena.kind_of(local.local_type)) {
+            TypeKind::Reference => { true }
+            TypeKind::Pointer   => { local.is_temporary() }
+            _                   => { false }
+        };
+    }
+
+    /// Where the borrow the statement `borrow` names makes is written.
+    private borrowed_at(&this, borrow: &FrameBorrow) -> SourceSpan {
+        const statement: &MirStatement = &this.body.blocks[borrow.block].statements[borrow.position];
+        const borrowed: Option<ExpressionId> = match (&statement.kind) {
+            MirStatementKind::Assign(_, value) => {
+                match (&value) {
+                    MirRvalue::AddressOf(place) => { place.expression }
+                    _                           => { Option::None }
+                }
+            }
+            _ => { Option::None }
+        };
+        for (mut i: i64 = 0; i < this.source.expressions.length(); i++) {
+            match (&this.source.expressions[i].kind) {
+                HirExpressionKind::Borrow(place, _) if (borrowed == Option::Some(place)) => { return this.source.expressions[i].span; }
+                _ => { }
+            }
+        }
+        return statement.origin.span;
+    }
+
+    private is_address(&this, t: TypeRef) -> boolean {
+        const kind: TypeKind = this.ctx.type_arena.kind_of(t);
+        return kind == TypeKind::Reference || kind == TypeKind::Pointer;
+    }
+
+    /// The local of the body `place` is in, as the source names it; none
+    /// for a temporary, a closure's capture, or storage behind an address.
+    private frame_local(&this, place: &MirPlace) -> Option<LocalId> {
+        if (this.has_dereference(place)) { return Option::None; }
+        mut at: ExpressionId = place.expression?;
+        mut named: Option<LocalId> = Option::None;
+        while (named.is_none()) {
+            match (&this.source.expression(at).kind) {
+                HirExpressionKind::Local(written)                                   => { named = Option::Some(written); }
+                HirExpressionKind::Field(inner, _) | HirExpressionKind::Index(inner, _) => { at = inner; }
+                _                                                                   => { return Option::None; }
+            }
+        }
+        const name: LocalId = named?;
+        const local: &HirLocal = this.source.local(name);
+        if (!local.name.is_valid()) { return Option::None; }
+        return match (local.kind) {
+            LocalKind::Alias | LocalKind::Synthetic => { Option::None }
+            _                                       => { Option::Some(name) }
+        };
+    }
+
+    private has_dereference(&this, place: &MirPlace) -> boolean {
+        for (mut i: i64 = 0; i < place.projections.length(); i++) {
+            if (place.projections[i].equals(MirProjection::Dereference)) { return true; }
+        }
+        return false;
+    }
+
+    /// E0455: the value returned, made at `at`, may be `borrow`.
+    private refuse_returned(mut &this, borrow: &FrameBorrow, at: SourceSpan, reported: mut &[SourceSpan]) -> void {
+        const returned: SourceSpan = this.returned_around(at);
+        for (mut i: i64 = 0; i < reported.length(); i++) {
+            if (reported[i].same_as(&returned)) { return; }
+        }
+        reported.push(returned);
+        const name: string = this.spelling(borrow.name);
+        mut diagnostic: Diagnostic = Diagnostic::error(ErrorCode::E0455_DANGLING_POINTER,
+            f"cannot return a reference to `{name}`, which is released when this function returns")
+            .at_with_label(returned, f"`{name}` is owned by this function");
+        const made: SourceSpan = this.borrowed_at(borrow);
+        if (made.start_line != returned.start_line || made.start_col != returned.start_col) {
+            diagnostic = diagnostic.also_at(made, "the reference is made here");
+        }
+        const passed: boolean = match (this.source.local(borrow.name).kind) { LocalKind::Parameter => { true } _ => { false } };
+        diagnostic = if (passed) {
+            diagnostic.help(f"return the value itself, or take `{name}` by reference, so that the caller owns what is returned")
+        } else {
+            diagnostic.help("return the value itself, or a reference into storage the caller owns")
+        };
+        this.refused.push(diagnostic);
+    }
+
+    /// Where the returned expression that `at` lies in is written.
+    private returned_around(&this, at: SourceSpan) -> SourceSpan {
+        mut closest: SourceSpan = at;
+        mut found: boolean = false;
+        for (mut i: i64 = 0; i < this.source.expressions.length(); i++) {
+            match (&this.source.expressions[i].kind) {
+                HirExpressionKind::Return(leaving) => {
+                    match (leaving.value) {
+                        Option::Some(value) => {
+                            const whole: SourceSpan = this.source.expression(value).span;
+                            if (at.within(&whole) && (!found || whole.within(&closest))) {
+                                closest = whole;
+                                found = true;
+                            }
+                        }
+                        Option::None => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+        return closest;
+    }
+
+    // ---- Values that must stay where they are ----
+
+    private pinned_moves(mut &this) -> void {
+        mut flow: PinnedFlow = PinnedFlow { body: this.body, pinned: [] };
+        for (mut i: i64 = 0; i < this.source.expressions.length(); i++) {
+            match (&this.source.expressions[i].kind) {
+                HirExpressionKind::Closure(captures) => { this.borrowed_by_closure(&this.source.expressions[i], &captures, &flow.pinned); }
+                HirExpressionKind::Call(call)        => { this.polled(&this.source.expressions[i], &call, &flow.pinned); }
+                _ => { }
+            }
+        }
+        if (flow.pinned.is_empty()) { return; }
+        const solved: Flow = Flow::solve(this.body, &flow);
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            if (this.body.blocks[b].cleanup) { continue; }
+            mut held: BitSet = match (solved.start(b)) {
+                Option::Some(known) => { known }
+                Option::None        => { continue; }
+            };
+            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) {
+                this.moved(this.body.blocks[b].statements[s].kind.operands(), &flow, &held);
+                flow.statement(&held, b, s);
+            }
+            this.moved(this.body.blocks[b].terminator.kind.operands(), &flow, &held);
+        }
+    }
+
+    /// Add the locals the closure `made` borrows: each it names, and each
+    /// that a closure it holds does.
+    private borrowed_by_closure(&this, made: &HirExpression, captures: &[ExpressionId], pinned: mut &[Pinned]) -> void {
+        for (mut i: i64 = 0; i < captures.length(); i++) {
+            match (&this.source.expression(captures[i]).kind) {
+                HirExpressionKind::Borrow(place, _) => {
+                    match (&this.source.expression(place).kind) {
+                        HirExpressionKind::Local(name) if (!this.ctx.is_copy(this.type_of(place))) => {
+                            pinned.push(Pinned { name: name, span: made.span, place: place, closure: Option::Some(made.value_type) });
+                        }
+                        _ => { }
+                    }
+                }
+                _ => {
+                    mut held: [TypeRef] = [];
+                    this.ctx.type_arena.frame_borrowing_closures(this.type_of(captures[i]), &held);
+                    const known: i64 = pinned.length();
+                    for (mut h: i64 = 0; h < held.length(); h++) {
+                        for (mut p: i64 = 0; p < known; p++) {
+                            match (pinned[p].closure) {
+                                Option::Some(inner) if (inner.equals(held[h])) => {
+                                    pinned.push(Pinned { name: pinned[p].name, span: pinned[p].span, place: pinned[p].place, closure: Option::Some(made.value_type) });
+                                }
+                                _ => { }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Add the local `call`, written as `made`, polls, when it polls one.
+    private polled(&this, made: &HirExpression, call: &HirCall, pinned: mut &[Pinned]) -> void {
+        const future: DefId = this.ctx.generic_registry.wellknown(LangItem::Future);
+        const polls: boolean = match (&call.callee) {
+            HirCallee::Function(entry) => {
+                const method: MethodDecl* = DeclarationNode::method_of(this.ctx.decl_index.entry_decl(entry));
+                future.is_valid() && method != null && DeclarationNode::fn_of(method.func).origin_trait.equals(future)
+            }
+            _ => { false }
+        };
+        if (!polls || call.arguments.is_empty()) { return; }
+        match (&this.source.expression(call.arguments[0]).kind) {
+            HirExpressionKind::Borrow(place, _) => {
+                match (&this.source.expression(place).kind) {
+                    HirExpressionKind::Local(name) => {
+                        pinned.push(Pinned { name: name, span: made.span, place: place, closure: Option::None });
+                    }
+                    _ => { }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    /// `operands` are read where `held` holds.
+    private moved(mut &this, operands: [MirOperand*], flow: &PinnedFlow, held: &BitSet) -> void {
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            match (operands[i]) {
+                MirOperand::Copy(place) => { this.moved_out_of(&place, true, flow, held); }
+                MirOperand::Move(place) => { this.moved_out_of(&place, false, flow, held); }
+                _ => { }
+            }
+        }
+    }
+
+    private moved_out_of(mut &this, place: &MirPlace, copied: boolean, flow: &PinnedFlow, held: &BitSet) -> void {
+        const read: ExpressionId = match (place.expression) {
+            Option::Some(written) => { written }
+            Option::None          => { return; }
+        };
+        const name: LocalId = match (&this.source.expression(read).kind) {
+            HirExpressionKind::Local(named) => { named }
+            _                               => { return; }
+        };
+        const at: SourceSpan = this.source.expression(read).span;
+        const spelled: string = this.spelling(name);
+        for (mut i: i64 = 0; i < flow.pinned.length(); i++) {
+            const pinned: &Pinned = &flow.pinned[i];
+            if (!pinned.name.equals(name)) { continue; }
+            match (pinned.closure) {
+                Option::Some(closure) if (!copied && this.can_run(closure, held)) => {
+                    this.refused.push(Diagnostic::error(ErrorCode::E0457_NON_COPY_CAPTURE, f"cannot move `{spelled}` while a closure borrows it")
+                        .at_with_label(at, f"`{spelled}` is moved here")
+                        .also_at(pinned.span, f"this closure borrows `{spelled}` and can still run")
+                        .with_note("a closure written without `move` borrows each captured value that is not `Copy`, so the value has to stay where it is while the closure can run")
+                        .help(f"to keep the move, make the closure own `{spelled}`: a `move` closure takes what it captures where it is made"));
+                    return;
+                }
+                Option::None if (held.contains(this.body.locals.length() + i)) => {
+                    this.refused.push(Diagnostic::error(ErrorCode::E0459_MOVED_AFTER_POLL, f"future `{spelled}` is moved after it has been polled")
+                        .at_with_label(at, "moved here")
+                        .also_at(pinned.span, "polled here, fixing its address")
+                        .help_with_example("a future may hold a pointer into its own storage once it has run, so it must stay put; hand it over before the first poll rather than after",
+                            "const f = work();\nconst result = block_on(f);   // or spawn(f), Futures::join(a, b)"));
+                    return;
+                }
+                _ => { }
+            }
+        }
+    }
+
+    /// Whether some local that has storage where `held` holds may hold the
+    /// closure.
+    private can_run(&this, closure: TypeRef, held: &BitSet) -> boolean {
+        for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
+            if (!held.contains(i)) { continue; }
+            mut holds: [TypeRef] = [];
+            this.ctx.type_arena.frame_borrowing_closures(this.body.locals[i].local_type, &holds);
+            for (mut h: i64 = 0; h < holds.length(); h++) {
+                if (holds[h].equals(closure)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    // ---- Borrows of temporaries ----
+
+    private kept_temporaries(mut &this) -> void {
+        for (mut i: i64 = 0; i < this.source.expressions.length(); i++) {
+            match (&this.source.expressions[i].kind) {
+                HirExpressionKind::Block(block) => { this.declared_borrows(&block); }
+                HirExpressionKind::Assign(place, value) => {
+                    if (!this.may_carry_borrow(this.type_of(place))) { continue; }
+                    const temporary: ExpressionId = match (this.borrowed_temporary(value)) {
+                        Option::Some(made) => { made }
+                        Option::None       => { continue; }
+                    };
+                    const at: SourceSpan = this.source.expression(place).span;
+                    match (&this.source.expression(place).kind) {
+                        HirExpressionKind::Local(name) => {
+                            const spelled: string = this.spelling(name);
+                            this.refuse_kept(f"`{spelled}`", at, f"`{spelled}` keeps the borrow", temporary, "this assignment", "the assignment ends");
+                        }
+                        _ => {
+                            this.refuse_kept(String::from("the place assigned"), at, String::from("this place keeps the borrow"), temporary, "this assignment", "the assignment ends");
+                        }
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+
+    private declared_borrows(mut &this, block: &HirBlock) -> void {
+        for (mut s: i64 = 0; s < block.statements.length(); s++) {
+            match (&block.statements[s].kind) {
+                HirStatementKind::Let(pattern, value) => {
+                    const name: LocalId = match (&this.source.pattern(pattern).kind) {
+                        HirPatternKind::Binding(local, _) => { local }
+                        _                                 => { continue; }
+                    };
+                    const given: ExpressionId = match (value) {
+                        Option::Some(written) => { written }
+                        Option::None          => { continue; }
+                    };
+                    // The temporaries of a declaration that keeps them live
+                    // as long as the local.
+                    const kept: boolean = match (this.source.scope(block.statements[s].scope).kind) {
+                        ScopeKind::BlockTemporaries => { true }
+                        _                           => { false }
+                    };
+                    const local: &HirLocal = this.source.local(name);
+                    if (kept || !this.may_carry_borrow(local.local_type)) { continue; }
+                    const spelled: string = this.spelling(name);
+                    match (this.borrowed_temporary(given)) {
+                        Option::Some(temporary) => {
+                            this.refuse_kept(f"`{spelled}`", local.name_span, f"`{spelled}` keeps the borrow", temporary, "its declaration", "the declaration ends");
+                        }
+                        Option::None => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+
+    /// E0460: `subject`, written at `keeper`, would point into `temporary`.
+    private refuse_kept(mut &this, subject: String, keeper: SourceSpan, label: String, temporary: ExpressionId, statement: string, ends: string) -> void {
+        mut diagnostic: Diagnostic = Diagnostic::error(ErrorCode::E0460_BORROWED_TEMPORARY_RELEASED,
+            f"{subject} would point into a temporary that is released at the end of {statement}")
+            .at_with_label(this.source.expression(temporary).span, f"this temporary is borrowed, and released when {ends}");
+        if (keeper.has_location()) { diagnostic = diagnostic.also_at(keeper, label); }
+        this.refused.push(diagnostic.help("bind the temporary to a local of its own first, and borrow that local"));
+    }
+
+    /// Whether a value of type `t` could carry a borrow on: it has room for
+    /// an address, and owns nothing that would make it a value of its own.
+    private may_carry_borrow(&this, t: TypeRef) -> boolean {
+        return !OwnershipQuery::cannot_hold_address(this.ctx.type_arena, this.ctx.generic_registry, t) && !this.ctx.needs_release(t);
+    }
+
+    /// The owning temporary that `value` borrows, reached through values
+    /// that could carry the borrow on to it.
+    private borrowed_temporary(&this, value: ExpressionId) -> Option<ExpressionId> {
+        match (&this.source.expression(value).kind) {
+            HirExpressionKind::Call(call) => {
+                for (mut i: i64 = 0; i < call.arguments.length(); i++) {
+                    const found: Option<ExpressionId> = this.carried_temporary(call.arguments[i]);
+                    if (found.is_some()) { return found; }
+                }
+                return Option::None;
+            }
+            HirExpressionKind::Borrow(place, _)    => { return this.released_temporary(place); }
+            HirExpressionKind::Convert(address, _) => { return this.carried_temporary(address); }
+            _ => { return Option::None; }
+        }
+    }
+
+    private carried_temporary(&this, value: ExpressionId) -> Option<ExpressionId> {
+        return if (this.may_carry_borrow(this.type_of(value))) { this.borrowed_temporary(value) } else { Option::None };
+    }
+
+    /// The value nothing names that `place` lies in, when it has something
+    /// to release, or the one an address on the way to `place` borrows.
+    private released_temporary(&this, place: ExpressionId) -> Option<ExpressionId> {
+        mut at: ExpressionId = place;
+        loop {
+            match (&this.source.expression(at).kind) {
+                HirExpressionKind::Field(owner, _)         => { at = owner; }
+                HirExpressionKind::Dereference(address, _) => { return this.carried_temporary(address); }
+                HirExpressionKind::Call(_) | HirExpressionKind::Struct(_) | HirExpressionKind::Variant(_, _) => {
+                    return if (this.ctx.needs_release(this.type_of(at))) { Option::Some(at) } else { Option::None };
+                }
+                _ => { return Option::None; }
+            }
+        }
+    }
+}

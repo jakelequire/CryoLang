@@ -65,15 +65,22 @@ type enum MoveEffect {
     /// The second holds what the first did, part by part, and the first
     /// nothing.
     Passes(MovePathId, MovePathId);
+    /// The path is lent to what may give it its value, and does where no
+    /// part of it was moved away before.
+    Lends(MovePathId);
 }
 
 type struct MovePaths {
     ctx:   mut CompilationContext*;
     body:  MirBody*;
     paths: [MovePath];
+    /// Each place written that is, or is in, an element of an array at an
+    /// index known beforehand.
+    elements: [MirPlace];
 
     static of(ctx: mut CompilationContext*, body: MirBody*) -> MovePaths {
-        mut made: MovePaths = MovePaths { ctx: ctx, body: body, paths: [] };
+        mut made: MovePaths = MovePaths { ctx: ctx, body: body, paths: [], elements: [] };
+        made.find_elements();
         for (mut i: i64 = 0; i < body.locals.length(); i++) {
             made.add(MirPlace::of(MirLocalId { index: i as u32 }), body.locals[i].local_type, Option::None);
         }
@@ -161,6 +168,18 @@ type struct MovePaths {
         }
     }
 
+    /// Whether `part` is `whole` or part of it.
+    covers(&this, whole: MovePathId, part: MovePathId) -> boolean {
+        mut at: MovePathId = part;
+        while (!at.equals(whole)) {
+            match (this.path(at).parent) {
+                Option::Some(parent) => { at = parent; }
+                Option::None         => { return false; }
+            }
+        }
+        return true;
+    }
+
     /// Whether `id` is what one of an enum's variants holds.
     is_variant(&this, id: MovePathId) -> boolean {
         return match (this.path(id).parent) {
@@ -177,6 +196,55 @@ type struct MovePaths {
             if (place.projections[place.projections.length() - 1].equals(step)) { return Option::Some(parts[i]); }
         }
         return Option::None;
+    }
+
+    private find_elements(mut &this) -> void {
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            const block: &MirBlock = &this.body.blocks[b];
+            for (mut s: i64 = 0; s < block.statements.length(); s++) {
+                match (&block.statements[s].kind) {
+                    MirStatementKind::Assign(place, _) => { this.element(&place); }
+                    _                                  => { }
+                }
+            }
+            match (&block.terminator.kind) {
+                MirTerminatorKind::Call(call) => { this.element(&call.destination); }
+                _                             => { }
+            }
+        }
+    }
+
+    private element(mut &this, written: &MirPlace) -> void {
+        for (mut i: i64 = 0; i < written.projections.length(); i++) {
+            match (written.projections[i]) {
+                MirProjection::ConstantIndex(_) => {
+                    this.elements.push(written.same());
+                    return;
+                }
+                _ => { }
+            }
+        }
+    }
+
+    /// Whether the body writes each of the `size` elements of the array at
+    /// `array` by itself.
+    private fills(&this, array: &MirPlace, size: i64) -> boolean {
+        if (size > this.elements.length()) { return false; }
+        mut filled: BitSet = BitSet::empty(size);
+        mut left: i64 = size;
+        const steps: i64 = array.projections.length();
+        for (mut i: i64 = 0; i < this.elements.length(); i++) {
+            const written: &MirPlace = &this.elements[i];
+            if (!written.starts_with(array) || written.projections.length() == steps) { continue; }
+            match (written.projections[steps]) {
+                MirProjection::ConstantIndex(index) if (!filled.contains(index as i64)) => {
+                    filled.insert(index as i64);
+                    left--;
+                }
+                _ => { }
+            }
+        }
+        return left == 0;
     }
 
     /// Give each part of `whole` a path, if it has parts that can come and
@@ -199,7 +267,9 @@ type struct MovePaths {
                 for (mut i: i64 = 0; i < t.as_tuple().elements.length(); i++) { this.add_part(whole, MirProjection::Field(i)); }
             }
             TypeKind::Array => {
-                if (!this.path(whole).owns) { return; }
+                // An array with nothing to release is followed by its
+                // elements only where they may all be given one by one.
+                if (!this.path(whole).owns && !this.fills(&this.path(whole).place, t.as_array().size)) { return; }
                 for (mut i: i64 = 0; i < t.as_array().size; i++) { this.add_part(whole, MirProjection::ConstantIndex(i as u64)); }
             }
             TypeKind::Enum => {
@@ -271,7 +341,12 @@ type struct MovePaths {
                     // What a raw pointer is made to is given its value
                     // through it.
                     MirRvalue::AddressOf(reached) => {
-                        if (this.ctx.type_arena.kind_of(this.body.type_of_place(this.ctx.type_arena, &place)) == TypeKind::Pointer) { this.written(&reached, &effects); }
+                        if (this.ctx.type_arena.kind_of(this.body.type_of_place(this.ctx.type_arena, &place)) == TypeKind::Pointer) {
+                            match (this.find(&reached)) {
+                                MoveLookup::Path(lent) if (this.path(lent).owns) => { effects.push(MoveEffect::Lends(lent)); }
+                                _                                                => { this.written(&reached, &effects); }
+                            }
+                        }
                     }
                     _ => { }
                 }
@@ -322,6 +397,13 @@ type struct MovePaths {
             MirTerminatorKind::Call(call) => { this.written(&call.destination, &effects); }
             _ => { }
         }
+        return effects;
+    }
+
+    /// What reading `operand` does.
+    effects_of_operand(&this, operand: MirOperand*) -> [MoveEffect] {
+        mut effects: [MoveEffect] = [];
+        this.moves([operand], &effects);
         return effects;
     }
 
@@ -377,6 +459,7 @@ type struct MovePaths {
         match (effect) {
             MoveEffect::Gains(path) => { this.mark(held, path, true); }
             MoveEffect::Loses(path) => { this.mark(held, path, false); }
+            MoveEffect::Lends(_)    => { }
             MoveEffect::Narrows(whole, variant) => {
                 held.remove(whole.index as i64);
                 for (mut i: i64 = 0; i < this.path(whole).children.length(); i++) {
@@ -414,6 +497,20 @@ type struct MovePaths {
             if (!this.holds_whole(held, known.children[i])) { return false; }
         }
         return true;
+    }
+
+    /// A part of `path`, not all of which is among `held`, that is itself
+    /// missing: `path` when its value is, else the first such part of it.
+    missing_part(&this, held: &BitSet, path: MovePathId) -> MovePathId {
+        const known: &MovePath = this.path(path);
+        match (known.kind) {
+            MovePathKind::Parts => { }
+            _                   => { if (!held.contains(path.index as i64)) { return path; } }
+        }
+        for (mut i: i64 = 0; i < known.children.length(); i++) {
+            if (!this.holds_whole(held, known.children[i])) { return this.missing_part(held, known.children[i]); }
+        }
+        return path;
     }
 
     /// Whether everything `path` would release whole is among `held`: all of

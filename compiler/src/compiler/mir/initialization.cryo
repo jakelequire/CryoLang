@@ -5,8 +5,16 @@ namespace compiler::mir::initialization;
 
 import compiler::mir::body::{ MirBlock, MirBody, MirLocalId };
 import compiler::mir::dataflow::{ Flow, FlowAnalysis, FlowJoin };
-import compiler::mir::move_paths::{ MoveEffect, MovePaths };
+import compiler::mir::instruction::{ MirOperand };
+import compiler::mir::move_paths::{ MoveEffect, MovePathId, MovePaths };
 import compiler::utils::bit_set::{ BitSet };
+
+/// Where an instruction stands: a statement by its position in its block, or
+/// the block's end, one past the last of them.
+type struct MirPoint {
+    block:    i64;
+    position: i64;
+}
 
 /// What each instruction of a body does to its paths.
 type struct MoveEffects {
@@ -26,8 +34,90 @@ type struct MoveEffects {
             made.terminators.push(paths.effects_of_terminator(&block.terminator.kind));
             made.completions.push(paths.effects_of_completion(&block.terminator.kind));
         }
+        made.fill(body, paths);
         return made;
     }
+
+    /// Each place lent to what may fill it, and no part of which was moved
+    /// away on some way there, is given its value.
+    private fill(mut &this, body: MirBody*, paths: &MovePaths) -> void {
+        mut filled: [MirPoint] = [];
+        for (mut b: i64 = 0; b < this.statements.length(); b++) {
+            for (mut s: i64 = 0; s < this.statements[b].length(); s++) {
+                if (MoveEffects::lent(&this.statements[b][s]).is_some()) { filled.push(MirPoint { block: b, position: s }); }
+            }
+        }
+        if (filled.is_empty()) { return; }
+        const taken: MovedAway = MovedAway { body: body, paths: paths, effects: &this };
+        const flow: Flow = Flow::solve(body, &taken);
+        for (mut i: i64 = filled.length() - 1; i >= 0; i--) {
+            mut gone: BitSet = match (flow.start(filled[i].block)) {
+                Option::Some(known) => { known }
+                Option::None        => { continue; }
+            };
+            for (mut s: i64 = 0; s < filled[i].position; s++) { taken.statement(&gone, filled[i].block, s); }
+            const path: MovePathId = MoveEffects::lent(&this.statements[filled[i].block][filled[i].position]).unwrap();
+            if (paths.holds_any_owner(&gone, path)) { filled.remove(i); }
+        }
+        for (mut i: i64 = 0; i < filled.length(); i++) {
+            const effects: mut &[MoveEffect] = &this.statements[filled[i].block][filled[i].position];
+            const path: MovePathId = MoveEffects::lent(effects).unwrap();
+            effects.push(MoveEffect::Gains(path));
+        }
+    }
+
+    private static lent(effects: &[MoveEffect]) -> Option<MovePathId> {
+        for (mut i: i64 = 0; i < effects.length(); i++) {
+            match (effects[i]) {
+                MoveEffect::Lends(path) => { return Option::Some(path); }
+                _                       => { }
+            }
+        }
+        return Option::None;
+    }
+}
+
+/// The paths whose values were moved out of them, on some way there, and
+/// not given back.
+type struct MovedAway {
+    body:    MirBody*;
+    paths:   MovePaths*;
+    effects: MoveEffects*;
+
+    private follow(&this, gone: mut &BitSet, operands: [MirOperand*], effects: &[MoveEffect]) -> void {
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            const moved: [MoveEffect] = this.paths.effects_of_operand(operands[i]);
+            for (mut e: i64 = 0; e < moved.length(); e++) {
+                match (moved[e]) {
+                    MoveEffect::Loses(path) => { this.paths.apply(gone, MoveEffect::Gains(path)); }
+                    _                       => { }
+                }
+            }
+        }
+        for (mut e: i64 = 0; e < effects.length(); e++) {
+            match (effects[e]) {
+                MoveEffect::Gains(path)                           => { this.paths.apply(gone, MoveEffect::Loses(path)); }
+                MoveEffect::Loses(path) if (operands.is_empty())  => { this.paths.apply(gone, MoveEffect::Loses(path)); }
+                _                                                 => { }
+            }
+        }
+    }
+}
+
+implement trait FlowAnalysis for MovedAway {
+    join(&this) -> FlowJoin { return FlowJoin::Any; }
+
+    entry(&this) -> BitSet { return BitSet::empty(this.paths.paths.length()); }
+
+    statement(&this, held: mut &BitSet, block: i64, position: i64) -> void {
+        this.follow(held, this.body.blocks[block].statements[position].kind.operands(), &this.effects.statements[block][position]);
+    }
+
+    terminator(&this, held: mut &BitSet, block: i64) -> void {
+        this.follow(held, this.body.blocks[block].terminator.kind.operands(), &this.effects.terminators[block]);
+    }
+
+    completed(&this, held: mut &BitSet, block: i64) -> void { this.follow(held, [], &this.effects.completions[block]); }
 }
 
 /// The paths that hold their values, followed through a body.
@@ -102,6 +192,14 @@ type struct InitializationWalk {
     terminator(&this, held: mut &Held, block: i64) -> void {
         this.surely.terminator(&held.surely, block);
         this.possibly.terminator(&held.possibly, block);
+    }
+
+    /// What the statement at `position` of `block` does, or the block's end
+    /// one past the last of them.
+    effects_at(&this, block: i64, position: i64) -> &[MoveEffect] {
+        const effects: MoveEffects* = this.surely.effects;
+        if (position == effects.statements[block].length()) { return &effects.terminators[block]; }
+        return &effects.statements[block][position];
     }
 
     apply(&this, held: mut &Held, effect: MoveEffect) -> void {

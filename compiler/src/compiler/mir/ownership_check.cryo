@@ -1,0 +1,529 @@
+/// What ownership refuses in a body: a value used where some way there has
+/// given it none or has moved it away.
+
+namespace compiler::mir::ownership_check;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::clone_hint::{ CloneHint };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Applicability, Suggestion };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::body::{ ExpressionId, HirBody, HirLocal, LocalId };
+import compiler::hir::expression::{ BinaryOperation, HirExpression, HirExpressionKind };
+import compiler::mir::body::{ MirBlock, MirBlockId, MirBody, MirLocalId };
+import compiler::mir::borrow_check::{ BorrowCheck };
+import compiler::mir::move_out_check::{ MoveOutCheck };
+import compiler::mir::initialization::{ Held, InitializationWalk, MirPoint, MoveEffects };
+import compiler::mir::instruction::{
+    MirAssemblyValue, MirOperand, MirPlace, MirProjection, MirRvalue, MirStatementKind, MirTerminatorKind
+};
+import compiler::mir::move_paths::{ MoveEffect, MoveLookup, MovePathId, MovePaths };
+import compiler::types::{ TypeKind };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::utils::bit_set::{ BitSet };
+import std::collections::string::{ String };
+import std::core::mem;
+
+/// What a use does with the place it names.
+type enum PlaceUse {
+    Read;
+    Move;
+    Borrow;
+}
+
+/// Why a place holds no value.
+type enum Absence {
+    /// The local was declared without one.
+    Unset(MirLocalId);
+    /// It was moved out of the place, on a pass of a loop before this one
+    /// when it is `carried`.
+    Moved(MirPlace, boolean);
+}
+
+/// The name a use starts at.
+type struct UsedName {
+    local: LocalId;
+    span:  SourceSpan;
+    /// The path of what it names.
+    path:  MovePathId;
+}
+
+type struct OwnershipReport {
+    diagnostic: Diagnostic;
+    /// Where the value the use lacks was moved, for a report made once for
+    /// that move, at the first use after it.
+    moved_at:   SourceSpan;
+}
+
+type struct OwnershipCheck {
+    ctx:    mut CompilationContext*;
+    source: HirBody*;
+    body:   MirBody*;
+    paths:  MovePaths*;
+    /// What may not be moved out of where it is, whatever the flow.
+    kept:   MoveOutCheck*;
+    walk:   InitializationWalk;
+    /// In the order of the source.
+    found:  [OwnershipReport];
+
+    /// Add what is refused in `body`, built from `source`, and in the
+    /// lambdas written in it to `refused`.
+    static run(ctx: mut CompilationContext*, source: HirBody*, body: MirBody*, refused: mut &[Diagnostic]) -> void {
+        const paths: MovePaths = MovePaths::of(ctx, body);
+        const effects: MoveEffects = MoveEffects::of(body, &paths);
+        const kept: MoveOutCheck = MoveOutCheck::over(ctx, source, body);
+        mut check: OwnershipCheck = OwnershipCheck {
+            ctx: ctx, source: source, body: body, paths: &paths, kept: &kept, walk: InitializationWalk::over(body, &paths, &effects), found: [],
+        };
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            // What unwinds only releases.
+            if (!body.blocks[b].cleanup) { check.block(b); }
+        }
+        for (mut i: i64 = 0; i < kept.refused.length(); i++) { refused.push(kept.refused[i].diagnostic.clone()); }
+        check.found.reverse();
+        loop {
+            match (check.found.pop()) {
+                Option::Some(report) => {
+                    const whole: OwnershipReport = report;
+                    refused.push(whole.diagnostic);
+                }
+                Option::None         => { break; }
+            }
+        }
+        BorrowCheck::run(ctx, source, body, refused);
+        for (mut i: i64 = 0; i < body.nested.length(); i++) { OwnershipCheck::run(ctx, &source.nested[i], &body.nested[i], refused); }
+    }
+
+    private block(mut &this, index: i64) -> void {
+        const block: &MirBlock = &this.body.blocks[index];
+        mut held: Held = this.walk.start(index);
+        for (mut s: i64 = 0; s < block.statements.length(); s++) {
+            this.statement(&block.statements[s].kind, &held, MirPoint { block: index, position: s });
+            this.walk.statement(&held, index, s);
+        }
+        this.terminator(&block.terminator.kind, &held, MirPoint { block: index, position: block.statements.length() });
+    }
+
+    private statement(mut &this, statement: &MirStatementKind, held: mut &Held, at: MirPoint) -> void {
+        this.operands(statement.operands(), held, at);
+        match (statement) {
+            MirStatementKind::Assign(place, value) => {
+                match (&value) {
+                    MirRvalue::AddressOf(borrowed)  => { this.borrowed(&borrowed, this.type_of(&place), held, at); }
+                    MirRvalue::Discriminant(tested) => { this.used(&tested, PlaceUse::Read, held, at); }
+                    _ => { }
+                }
+                this.written(&place, held, at);
+            }
+            MirStatementKind::Assembly(assembly)   => {
+                for (mut i: i64 = 0; i < assembly.operands.length(); i++) {
+                    match (&assembly.operands[i].value) {
+                        MirAssemblyValue::ReadWrite(place) => { this.used(&place, PlaceUse::Read, held, at); }
+                        MirAssemblyValue::Write(place)     => { this.written(&place, held, at); }
+                        MirAssemblyValue::Read(_)          => { }
+                    }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    private terminator(mut &this, terminator: &MirTerminatorKind, held: mut &Held, at: MirPoint) -> void {
+        this.operands(terminator.operands(), held, at);
+        match (terminator) {
+            MirTerminatorKind::Call(call) => { this.written(&call.destination, held, at); }
+            _ => { }
+        }
+    }
+
+    private type_of(&this, place: &MirPlace) -> TypeRef { return this.body.type_of_place(this.ctx.type_arena, place); }
+
+    // ---- Uses ----
+
+    /// Each of an instruction's operands is read after the ones before it
+    /// are moved.
+    private operands(mut &this, operands: [MirOperand*], held: mut &Held, at: MirPoint) -> void {
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            match (operands[i]) {
+                MirOperand::Copy(place) | MirOperand::Take(place) => { this.used(&place, PlaceUse::Read, held, at); }
+                MirOperand::Move(place) => {
+                    this.used(&place, PlaceUse::Move, held, at);
+                    const moved: [MoveEffect] = this.paths.effects_of_operand(operands[i]);
+                    for (mut e: i64 = 0; e < moved.length(); e++) { this.walk.apply(held, moved[e]); }
+                }
+                MirOperand::Constant(_) => { }
+            }
+        }
+    }
+
+    /// The path that says whether the storage `place` starts in, as far as
+    /// the first address or computed index on the way, holds its value.
+    private path_of(&this, place: &MirPlace) -> MovePathId {
+        const stored: MirPlace = place.before_address();
+        return match (this.paths.find(&stored)) {
+            MoveLookup::Path(path) | MoveLookup::Within(path) => { path }
+            MoveLookup::Beyond => { MovePaths::of_local(place.local) }
+        };
+    }
+
+    /// `place` is used as it stands.
+    private used(mut &this, place: &MirPlace, how: PlaceUse, held: &Held, at: MirPoint) -> void {
+        const path: MovePathId = this.path_of(place);
+        if (this.paths.holds_whole(&held.surely, path)) { return; }
+        const missing: MovePathId = this.paths.missing_part(&held.surely, path);
+        this.refuse(place, how, this.absence(missing, at));
+    }
+
+    /// The address of `place` is taken as a `taken`.  One taken as a raw
+    /// pointer may be what gives the place its value, or reach only the
+    /// parts of it that remain.
+    private borrowed(mut &this, place: &MirPlace, taken: TypeRef, held: &Held, at: MirPoint) -> void {
+        const path: MovePathId = this.path_of(place);
+        if (this.paths.holds_whole(&held.surely, path)) { return; }
+        const why: Absence = this.absence(this.paths.missing_part(&held.surely, path), at);
+        const raw: boolean = this.ctx.type_arena.kind_of(taken) == TypeKind::Pointer;
+        match (&why) {
+            Absence::Unset(_) if (raw)       => { return; }
+            Absence::Moved(gone, _) if (raw && !this.paths.covers(this.path_of(&gone), path)) => { return; }
+            _ => { }
+        }
+        this.refuse(place, PlaceUse::Borrow, why);
+    }
+
+    /// `place` is given a value.  What it is part of may hold none yet, but
+    /// not be gone.
+    private written(mut &this, place: &MirPlace, held: &Held, at: MirPoint) -> void {
+        const reached: MirPlace = place.before_address();
+        if (reached.projections.length() < place.projections.length()) {
+            match (place.projections[reached.projections.length()]) {
+                MirProjection::Dereference => {
+                    this.used(&reached, PlaceUse::Read, held, at);
+                    return;
+                }
+                _ => { }
+            }
+        }
+        if (reached.projections.is_empty()) { return; }
+        const path: MovePathId = this.path_of(place);
+        if (this.paths.holds_whole(&held.surely, path)) { return; }
+        const why: Absence = this.absence(this.paths.missing_part(&held.surely, path), at);
+        match (&why) {
+            Absence::Moved(gone, _) if (gone.projections.length() < reached.projections.length()) => { this.refuse(place, PlaceUse::Read, why); }
+            _ => { }
+        }
+    }
+
+    // ---- Why a value is not there ----
+
+    /// Why `missing`, which some way to `at` leaves without its value, has
+    /// none: what is nearest on a way there that goes round no loop again,
+    /// or else on one that does.
+    private absence(&this, missing: MovePathId, at: MirPoint) -> Absence {
+        match (this.search(missing, at, false)) {
+            Option::Some(found) => { return found; }
+            Option::None        => { }
+        }
+        return match (this.search(missing, at, true)) {
+            Option::Some(found) => { found }
+            Option::None        => { Absence::Unset(this.paths.path(missing).place.local) }
+        };
+    }
+
+    private search(&this, missing: MovePathId, at: MirPoint, around: boolean) -> Option<Absence> {
+        mut seen: BitSet = BitSet::empty(this.body.blocks.length());
+        mut pending: [MirPoint] = [at];
+        for (mut next: i64 = 0; next < pending.length(); next++) {
+            const from: MirPoint = pending[next];
+            mut ended: boolean = false;
+            for (mut position: i64 = from.position - 1; position >= 0 && !ended; position--) {
+                match (this.taken_by(missing, from.block, position, around)) {
+                    Option::Some(found) => { return Option::Some(found); }
+                    Option::None        => { }
+                }
+                ended = this.gives(this.walk.effects_at(from.block, position), missing);
+            }
+            if (ended) { continue; }
+            for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+                // The blocks stand in the order control reaches them, so
+                // only a loop goes back.
+                if ((b >= from.block && !around) || seen.contains(b) || !this.leads(b, from.block, missing)) { continue; }
+                seen.insert(b);
+                pending.push(MirPoint { block: b, position: this.body.blocks[b].statements.length() + 1 });
+            }
+        }
+        return Option::None;
+    }
+
+    /// Whether control can go from `block` to `next` with `missing` not
+    /// given its value on the way.
+    private leads(&this, block: i64, next: i64, missing: MovePathId) -> boolean {
+        const terminator: &MirTerminatorKind = &this.body.blocks[block].terminator.kind;
+        const after: [MirBlockId] = terminator.successors();
+        for (mut i: i64 = 0; i < after.length(); i++) {
+            if (after[i].index as i64 != next) { continue; }
+            if (terminator.unwinds_to(after[i]) || !this.gives(&this.walk.surely.effects.completions[block], missing)) { return true; }
+        }
+        return false;
+    }
+
+    private gives(&this, effects: &[MoveEffect], missing: MovePathId) -> boolean {
+        for (mut i: i64 = 0; i < effects.length(); i++) {
+            match (effects[i]) {
+                MoveEffect::Gains(given) if (this.paths.covers(given, missing)) => { return true; }
+                _ => { }
+            }
+        }
+        return false;
+    }
+
+    /// What the instruction there takes `missing` away by, if it does.
+    private taken_by(&this, missing: MovePathId, block: i64, position: i64, around: boolean) -> Option<Absence> {
+        const ends: boolean = position == this.body.blocks[block].statements.length();
+        const operands: [MirOperand*] = if (ends) {
+            this.body.blocks[block].terminator.kind.operands()
+        } else {
+            this.body.blocks[block].statements[position].kind.operands()
+        };
+        for (mut i: i64 = operands.length() - 1; i >= 0; i--) {
+            const taken: [MoveEffect] = this.paths.effects_of_operand(operands[i]);
+            for (mut e: i64 = 0; e < taken.length(); e++) {
+                const takes: boolean = match (taken[e]) {
+                    MoveEffect::Loses(gone)          => { this.paths.covers(gone, missing) }
+                    MoveEffect::Narrows(whole, kept) => { this.paths.covers(whole, missing) && !this.paths.covers(kept, missing) }
+                    _                                => { false }
+                };
+                if (takes) { return Option::Some(Absence::Moved(operands[i].place().unwrap(), around)); }
+            }
+        }
+        if (ends) { return Option::None; }
+        return match (&this.body.blocks[block].statements[position].kind) {
+            MirStatementKind::StorageLive(local) if (this.paths.covers(MovePaths::of_local(local), missing)) => {
+                Option::Some(Absence::Unset(local))
+            }
+            _ => { Option::None }
+        };
+    }
+
+    // ---- Names ----
+
+    /// The name the place `place` is written with starts at.  None for a
+    /// value nothing names.
+    private name_of(&this, place: &MirPlace) -> Option<UsedName> {
+        mut at: ExpressionId = place.expression?;
+        mut steps: i64 = place.projections.length();
+        loop {
+            const node: &HirExpression = this.source.expression(at);
+            match (&node.kind) {
+                HirExpressionKind::Local(local) if (!this.source.local(local).name.is_valid() && this.kept.aliased[local.index as i64].is_some()) => {
+                    at = this.kept.aliased[local.index as i64].unwrap();
+                }
+                HirExpressionKind::Local(local) => {
+                    const named: MirPlace = place.up_to(if (steps > 0) { steps } else { 0 });
+                    return Option::Some(UsedName { local: local, span: node.span, path: this.path_of(&named) });
+                }
+                HirExpressionKind::Field(owner, _) => {
+                    at = owner;
+                    steps--;
+                }
+                HirExpressionKind::Index(array, _) => {
+                    at = array;
+                    steps--;
+                }
+                HirExpressionKind::Dereference(address, _) => {
+                    at = address;
+                    steps--;
+                }
+                HirExpressionKind::Copy(inner) | HirExpressionKind::Move(inner) | HirExpressionKind::Convert(inner, _) => { at = inner; }
+                HirExpressionKind::Binary(BinaryOperation::Advance, base, _) => { at = base; }
+                _ => { return Option::None; }
+            }
+        }
+    }
+
+    private spelling(&this, name: &UsedName) -> string {
+        return this.ctx.intern_table.resolve(this.source.local(name.local).name);
+    }
+
+    private field_name(&this, place: &MirPlace) -> String {
+        const last: i64 = place.projections.length() - 1;
+        const owner: Type* = this.ctx.type_arena.lookup(this.body.type_at(this.ctx.type_arena, place, last));
+        return match (place.projections[last]) {
+            MirProjection::Field(field) if (owner != null && owner.kind == TypeKind::Struct) => {
+                String::from(this.ctx.intern_table.shown(owner.as_struct().fields[field].decl_name()))
+            }
+            MirProjection::Field(field) => { f"{field}" }
+            _ => { String::new() }
+        };
+    }
+
+    /// Whether a value of type `t` is made of anything: one that is not is
+    /// whole with nothing written to it.
+    private has_members(&this, t: TypeRef) -> boolean {
+        const held: Type* = this.ctx.type_arena.lookup(t);
+        return match (held.kind) {
+            TypeKind::Struct => { held.as_struct().is_union || !held.as_struct().fields.is_empty() }
+            TypeKind::Array  => { held.as_array().size != 0 }
+            _                => { true }
+        };
+    }
+
+    // ---- Reports ----
+
+    private report(mut &this, diagnostic: Diagnostic, moved_at: SourceSpan) -> void {
+        mut at: i64 = this.found.length();
+        for (mut i: i64 = 0; i < this.found.length(); i++) {
+            const other: &OwnershipReport = &this.found[i];
+            const earlier: boolean = other.diagnostic.span.starts_before(&diagnostic.span);
+            if (other.diagnostic.code == diagnostic.code && other.diagnostic.span.same_as(&diagnostic.span)) { return; }
+            if (moved_at.has_location() && other.moved_at.same_as(&moved_at)) {
+                if (earlier) { return; }
+                this.found.remove(i);
+                i--;
+                at--;
+                continue;
+            }
+            if (!earlier && at > i) { at = i; }
+        }
+        this.found.push(OwnershipReport { diagnostic: diagnostic, moved_at: moved_at });
+        for (mut i: i64 = this.found.length() - 1; i > at; i--) { mem::swap(&this.found[i], &this.found[i - 1]); }
+    }
+
+    /// `place`, used as `how` says, holds no value there because of `why`.
+    private refuse(mut &this, place: &MirPlace, how: PlaceUse, why: Absence) -> void {
+        const name: UsedName = match (this.name_of(place)) {
+            Option::Some(named) => { named }
+            Option::None        => {
+                this.ctx.ice_at("a value with no name is used where it holds nothing", this.body.local(place.local).span);
+                return;
+            }
+        };
+        match (&why) {
+            Absence::Unset(local)         => { this.refuse_unset(&name, local, how); }
+            Absence::Moved(gone, carried) => { this.refuse_moved(&name, place, how, &gone, carried); }
+        }
+    }
+
+    /// E0219: what `name` names is used where some way there has given it no
+    /// value.
+    private refuse_unset(mut &this, name: &UsedName, local: MirLocalId, how: PlaceUse) -> void {
+        const declared: &HirLocal = this.source.local(name.local);
+        if (!this.has_members(declared.local_type)) { return; }
+        const borrowed: boolean = match (how) { PlaceUse::Borrow => { true } _ => { false } };
+        const what: string = if (borrowed) { "reference to" } else { "use of" };
+        mut diagnostic: Diagnostic = Diagnostic::error(ErrorCode::E0219_UNINITIALIZED_VAR,
+            f"{what} `{this.spelling(name)}`, which is not initialised on every path here")
+            .at_with_label(name.span, if (borrowed) { "borrowed here" } else { "used here" })
+            .also_at(this.body.local(local).span, "declared here without a value");
+        if (declared.value_point.has_location()) {
+            diagnostic = diagnostic.suggest(Suggestion::single(declared.value_point, " = <value>",
+                "give it a value where it is declared", Applicability::HasPlaceholders));
+        }
+        const copied: boolean = this.ctx.is_copy(declared.local_type);
+        diagnostic = diagnostic.help(if (borrowed) {
+            "a reference always names a value; give the variable one on every path first, or pass a raw pointer (`T*`) to a function that fills it"
+        } else { if (copied) {
+            "give the variable a value on every path before this use; a buffer filled slot by slot is declared with one (`[0; N]`)"
+        } else {
+            "give the variable a value on every path before this use"
+        } });
+        this.report(diagnostic, SourceSpan::none());
+    }
+
+    /// E0452: `place`, which starts at `name`, is used after `gone` was
+    /// moved out of it or with it.
+    private refuse_moved(mut &this, name: &UsedName, place: &MirPlace, how: PlaceUse, gone: &MirPlace, carried: boolean) -> void {
+        const taken: MovePathId = this.path_of(gone);
+        const site: ExpressionId = gone.expression.unwrap();
+        if (this.kept.refuses(site)) { return; }
+        const moved_at: SourceSpan = this.source.expression(site).span;
+        const spelled: string = this.spelling(name);
+        const same: boolean = taken.equals(name.path);
+        if (!same && this.paths.covers(taken, name.path)) {
+            this.report(Diagnostic::error(ErrorCode::E0452_USE_AFTER_MOVE, f"use of `{spelled}` after the value it lies in was moved")
+                .at_with_label(name.span, "used here, inside a value already moved")
+                .also_at(moved_at, "the value the pattern took it from is moved here")
+                .help("use what the pattern bound before the value it lies in is moved, or give the bound values away and not the whole value"), SourceSpan::none());
+            return;
+        }
+        // What a pattern's name takes is the whole it was matched in.
+        const by_name: boolean = match (&this.source.expression(site).kind) {
+            HirExpressionKind::Local(local) => { !local.equals(name.local) }
+            _                               => { false }
+        };
+        const part: boolean = !same && !by_name;
+        if (carried) {
+            this.report(MoveOutCheck::carried(if (part) { f"{spelled}.{this.field_name(gone)}" } else { String::from(spelled) },
+                if (by_name) { name.span } else { moved_at }), moved_at);
+            return;
+        }
+        if (part) {
+            this.refuse_partly_moved(name, place, how, gone, moved_at);
+            return;
+        }
+        match (this.closure_taking(site)) {
+            Option::Some(closure) => {
+                this.report(Diagnostic::error(ErrorCode::E0452_USE_AFTER_MOVE, f"use of moved value `{spelled}`")
+                    .at_with_label(name.span, "value used here after move")
+                    .also_at(closure, f"`{spelled}` was moved into this `move` closure")
+                    .help(f"a `move` closure owns what it captures; to keep `{spelled}`, capture a clone made before the closure, or leave out `move` so the closure borrows it"),
+                    SourceSpan::none());
+                return;
+            }
+            Option::None => { }
+        }
+        const refused: Diagnostic = Diagnostic::error(ErrorCode::E0452_USE_AFTER_MOVE, f"use of moved value `{spelled}`")
+            .at_with_label(name.span, "value used here after move")
+            .also_at(moved_at, "value moved here");
+        this.report(CloneHint::with_clone(this.ctx, refused, this.source.local(name.local).local_type, moved_at, true), moved_at);
+    }
+
+    /// E0452: `place` is used after `gone`, a part of what `name` names, was
+    /// moved out.
+    private refuse_partly_moved(mut &this, name: &UsedName, place: &MirPlace, how: PlaceUse, gone: &MirPlace, moved_at: SourceSpan) -> void {
+        const spelled: string = this.spelling(name);
+        const whole: boolean = this.path_of(place).equals(name.path);
+        const at: SourceSpan = this.source.expression(place.expression.unwrap()).span;
+        match (how) {
+            PlaceUse::Borrow if (whole) => {
+                this.report(Diagnostic::error(ErrorCode::E0452_USE_AFTER_MOVE, f"reference to partially-moved value `{spelled}`")
+                    .at_with_label(at, "borrowed here after one of its fields was moved out")
+                    .also_at(moved_at, "field moved out here")
+                    .help("a reference names the whole value; give the moved field a new value first, or borrow the fields that remain"),
+                    SourceSpan::none());
+            }
+            _ if (whole) => {
+                this.report(Diagnostic::error(ErrorCode::E0452_USE_AFTER_MOVE, f"use of partially-moved value `{spelled}`")
+                    .at_with_label(name.span, "value moved here after one of its fields was already moved out")
+                    .help("a value with a moved-out field cannot be moved or consumed as a whole"), SourceSpan::none());
+            }
+            _ => {
+                const refused: Diagnostic = Diagnostic::error(ErrorCode::E0452_USE_AFTER_MOVE, f"field `{this.field_name(gone)}` moved out of a value more than once")
+                    .at_with_label(at, "this field was already moved out of the value (double free)")
+                    .also_at(moved_at, "first moved out here")
+                    .help("a value can be moved out of a given field only once");
+                this.report(CloneHint::with_clone(this.ctx, refused, this.type_of(gone), moved_at, true), SourceSpan::none());
+            }
+        }
+    }
+
+    /// Where the closure is written whose captures took the value `moved`
+    /// names.
+    private closure_taking(&this, moved: ExpressionId) -> Option<SourceSpan> {
+        for (mut i: i64 = 0; i < this.source.expressions.length(); i++) {
+            match (&this.source.expressions[i].kind) {
+                HirExpressionKind::Closure(captures) => {
+                    for (mut c: i64 = 0; c < captures.length(); c++) {
+                        match (&this.source.expression(captures[c]).kind) {
+                            HirExpressionKind::Move(captured) if (captured.equals(moved)) => { return Option::Some(this.source.expressions[i].span); }
+                            _ => { }
+                        }
+                    }
+                }
+                _ => { }
+            }
+        }
+        return Option::None;
+    }
+}

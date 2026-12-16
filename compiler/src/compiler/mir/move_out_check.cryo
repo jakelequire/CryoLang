@@ -1,0 +1,679 @@
+/// What may not be moved out of where it is: a value whose storage something
+/// else still releases.  The answer follows from how the place is written
+/// and not from the way control came, so it is asked of the typed tree.
+
+namespace compiler::mir::move_out_check;
+
+import compiler::ast::declaration::{ FunctionDecl };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::clone_hint::{ CloneHint };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::body::{
+    BodyOwner, ExpressionId, HirBody, HirLocal, HirPattern, HirPatternKind, HirStatementKind, LocalId, LocalKind, PatternId
+};
+import compiler::hir::expression::{ BinaryOperation, DereferenceOrigin, HirExpression, HirExpressionKind };
+import compiler::mir::body::{ MirBlock, MirBody };
+import compiler::mir::instruction::{ MirOperand };
+import compiler::types::{ TypeKind };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::collections::string::{ String };
+import std::fmt;
+
+/// Code that runs on some of the ways through what it is written in: a
+/// branch, an arm, a loop's pass.
+type struct Region {
+    /// What it is written in; itself for the body's own.
+    outer:   i64;
+    /// Whether it is what a loop evaluates again before every pass.
+    repeats: boolean;
+}
+
+/// What a `match` arm's pattern names without holding: a part of the
+/// subject, where it lies.
+type struct PatternPart {
+    subject: ExpressionId;
+    /// The outermost value it lies in whose type has a destructor.
+    keeper:  Option<TypeRef>;
+    /// Whether the `match` is used as a value.
+    yields:  boolean;
+}
+
+/// A field of a local that is no pattern's name.
+type struct FieldOfLocal {
+    local: LocalId;
+    owner: ExpressionId;
+    field: i64;
+}
+
+type struct MoveOutRefusal {
+    diagnostic: Diagnostic;
+    /// The place that was to be moved; none for an arm whose pattern leaves
+    /// something nothing would release.
+    place:      Option<ExpressionId>;
+}
+
+type struct MoveOutCheck {
+    ctx:      mut CompilationContext*;
+    source:   HirBody*;
+    /// What `source` was built into, which says whether a loop comes to a
+    /// move again.
+    body:     MirBody*;
+    regions:  [Region];
+    /// By local, the region it is declared in.
+    declared: [i64];
+    /// By local, the part a pattern's name stands for.
+    parts:    [Option<PatternPart>];
+    /// By local, the place another name stands for.
+    aliased:  [Option<ExpressionId>];
+    refused:  [MoveOutRefusal];
+
+    static over(ctx: mut CompilationContext*, source: HirBody*, body: MirBody*) -> MoveOutCheck {
+        mut check: MoveOutCheck = MoveOutCheck {
+            ctx: ctx, source: source, body: body, regions: [Region { outer: 0, repeats: false }], declared: [], parts: [], aliased: [], refused: [],
+        };
+        for (mut i: i64 = 0; i < source.locals.length(); i++) {
+            check.declared.push(0);
+            check.parts.push(Option::None);
+            check.aliased.push(Option::None);
+        }
+        check.walk(source.value, 0);
+        return check;
+    }
+
+    /// E0463: an arm that takes its subject apart releases each part a `_`
+    /// of its pattern stands for, and one with several `patterns` is not
+    /// told at its end which of them matched.
+    private alternatives(mut &this, patterns: &[PatternId]) -> void {
+        for (mut p: i64 = 0; p < patterns.length(); p++) {
+            match (this.unreleased(patterns[p])) {
+                Option::Some(wildcard) => {
+                    this.refused.push(MoveOutRefusal {
+                        diagnostic: Diagnostic::error(ErrorCode::E0463_UNRELEASED_ALTERNATIVE_ELEMENT,
+                                "this arm gives away a value its pattern bound, but a `_` in one of its alternatives stands for a value nothing would release")
+                            .at_with_label(wildcard, "needs releasing, and only the alternative that matched could release it")
+                            .help("write each alternative as an arm of its own: an arm that gives a value away releases every element its `_`s stand for"),
+                        place: Option::None,
+                    });
+                    return;
+                }
+                Option::None => { }
+            }
+        }
+    }
+
+    /// The first `_` in the pattern that stands for a value to release.
+    private unreleased(&this, pattern: PatternId) -> Option<SourceSpan> {
+        const written: &HirPattern = this.source.pattern(pattern);
+        match (&written.kind) {
+            HirPatternKind::Wildcard => {
+                return if (this.ctx.needs_release(written.matched_type)) { Option::Some(written.span) } else { Option::None };
+            }
+            HirPatternKind::Variant(_, payload) => {
+                for (mut i: i64 = 0; i < payload.length(); i++) {
+                    const found: Option<SourceSpan> = this.unreleased(payload[i]);
+                    if (found.is_some()) { return found; }
+                }
+            }
+            HirPatternKind::Fields(fields) => {
+                for (mut i: i64 = 0; i < fields.length(); i++) {
+                    const found: Option<SourceSpan> = this.unreleased(fields[i].pattern);
+                    if (found.is_some()) { return found; }
+                }
+            }
+            _ => { }
+        }
+        return Option::None;
+    }
+
+    /// Whether the move out of `place` was refused.
+    refuses(&this, place: ExpressionId) -> boolean {
+        for (mut i: i64 = 0; i < this.refused.length(); i++) {
+            match (this.refused[i].place) {
+                Option::Some(kept) if (kept.equals(place)) => { return true; }
+                _ => { }
+            }
+        }
+        return false;
+    }
+
+    // ---- The body ----
+
+    private region(mut &this, outer: i64, repeats: boolean) -> i64 {
+        this.regions.push(Region { outer: outer, repeats: repeats });
+        return this.regions.length() - 1;
+    }
+
+    private walk(mut &this, id: ExpressionId, region: i64) -> void {
+        const node: &HirExpression = this.source.expression(id);
+        match (&node.kind) {
+            HirExpressionKind::Move(place) => {
+                this.walk(place, region);
+                this.moved(place, region, false);
+            }
+            HirExpressionKind::If(choice) => {
+                this.walk(choice.condition, region);
+                const then: i64 = this.region(region, false);
+                this.walk(choice.then, then);
+                this.walk_some(choice.otherwise, region);
+            }
+            HirExpressionKind::Match(chosen) => {
+                this.walk(chosen.subject, region);
+                this.moved(chosen.subject, region, true);
+                const yields: boolean = this.ctx.type_arena.kind_of(node.value_type) != TypeKind::Void;
+                for (mut a: i64 = 0; a < chosen.arms.length(); a++) {
+                    const arm: i64 = this.region(region, false);
+                    for (mut p: i64 = 0; p < chosen.arms[a].patterns.length(); p++) {
+                        this.bind(chosen.arms[a].patterns[p], PatternPart { subject: chosen.subject, keeper: Option::None, yields: yields }, arm);
+                    }
+                    match (chosen.arms[a].guard) {
+                        Option::Some(guard) => { this.walk(guard, arm); }
+                        Option::None        => { }
+                    }
+                    this.walk(chosen.arms[a].body, arm);
+                    if (chosen.arms[a].takes && chosen.arms[a].patterns.length() > 1) { this.alternatives(&chosen.arms[a].patterns); }
+                }
+            }
+            HirExpressionKind::Loop(repeated) => {
+                this.pass(repeated.body, region);
+                match (repeated.next) {
+                    Option::Some(next) => {
+                        const again: i64 = this.region(region, true);
+                        this.walk(next, again);
+                    }
+                    Option::None => { }
+                }
+            }
+            HirExpressionKind::Block(block) => {
+                for (mut s: i64 = 0; s < block.statements.length(); s++) {
+                    match (&block.statements[s].kind) {
+                        HirStatementKind::Let(pattern, value) => {
+                            match (value) {
+                                Option::Some(given) => { this.walk(given, region); }
+                                Option::None        => { }
+                            }
+                            this.declare(pattern, region);
+                        }
+                        HirStatementKind::Alias(name, place)  => {
+                            this.walk(place, region);
+                            this.declared[name.index as i64] = region;
+                            this.aliased[name.index as i64] = Option::Some(place);
+                        }
+                        HirStatementKind::Expression(run)     => { this.walk(run, region); }
+                    }
+                }
+                match (block.value) {
+                    Option::Some(value) => { this.walk(value, region); }
+                    Option::None        => { }
+                }
+            }
+            _ => {
+                const read: [ExpressionId] = node.kind.children();
+                for (mut i: i64 = 0; i < read.length(); i++) { this.walk(read[i], region); }
+            }
+        }
+    }
+
+    private walk_some(mut &this, id: Option<ExpressionId>, outer: i64) -> void {
+        match (id) {
+            Option::Some(written) => {
+                const region: i64 = this.region(outer, false);
+                this.walk(written, region);
+            }
+            Option::None => { }
+        }
+    }
+
+    /// One pass of a loop.  One that stands under a condition is a choice
+    /// and no block, and the condition is evaluated before every pass.
+    private pass(mut &this, body: ExpressionId, region: i64) -> void {
+        match (&this.source.expression(body).kind) {
+            HirExpressionKind::If(guarded) => {
+                const again: i64 = this.region(region, true);
+                this.walk(guarded.condition, again);
+                const then: i64 = this.region(region, false);
+                this.walk(guarded.then, then);
+            }
+            _ => {
+                const inside: i64 = this.region(region, false);
+                this.walk(body, inside);
+            }
+        }
+    }
+
+    /// The locals of `pattern` are declared in `region`.
+    private declare(mut &this, pattern: PatternId, region: i64) -> void {
+        match (&this.source.pattern(pattern).kind) {
+            HirPatternKind::Binding(local, _) => { this.declared[local.index as i64] = region; }
+            HirPatternKind::Test(local, _)    => { this.declared[local.index as i64] = region; }
+            HirPatternKind::Variant(_, held)  => {
+                for (mut i: i64 = 0; i < held.length(); i++) { this.declare(held[i], region); }
+            }
+            HirPatternKind::Fields(fields)    => {
+                for (mut i: i64 = 0; i < fields.length(); i++) { this.declare(fields[i].pattern, region); }
+            }
+            _ => { }
+        }
+    }
+
+    /// The names of `pattern`, which matches the part `matched` says.
+    private bind(mut &this, pattern: PatternId, matched: PatternPart, region: i64) -> void {
+        const inside: PatternPart = PatternPart {
+            subject: matched.subject,
+            keeper: if (matched.keeper.is_none() && this.ctx.destructor_of(this.source.pattern(pattern).matched_type) != null) {
+                Option::Some(this.source.pattern(pattern).matched_type)
+            } else { matched.keeper },
+            yields: matched.yields,
+        };
+        match (&this.source.pattern(pattern).kind) {
+            HirPatternKind::Binding(local, _) => {
+                this.declared[local.index as i64] = region;
+                this.parts[local.index as i64] = Option::Some(matched);
+            }
+            HirPatternKind::Test(local, _)    => {
+                this.declared[local.index as i64] = region;
+                this.parts[local.index as i64] = Option::Some(matched);
+            }
+            HirPatternKind::Variant(_, held)  => {
+                for (mut i: i64 = 0; i < held.length(); i++) { this.bind(held[i], inside, region); }
+            }
+            HirPatternKind::Fields(fields)    => {
+                for (mut i: i64 = 0; i < fields.length(); i++) { this.bind(fields[i].pattern, inside, region); }
+            }
+            _ => { }
+        }
+    }
+
+    /// Whether `region`, or one it is written in that `outer` is not, is
+    /// evaluated again before every pass of a loop.
+    private repeated(&this, region: i64, outer: i64) -> boolean {
+        mut at: i64 = region;
+        while (at != outer && at != 0) {
+            if (this.regions[at].repeats) { return true; }
+            at = this.regions[at].outer;
+        }
+        return false;
+    }
+
+    /// Whether control can come back to the move out of `place`: a loop
+    /// whose body always leaves it tests its condition once.
+    private comes_again(&this, place: ExpressionId) -> boolean {
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            const block: &MirBlock = &this.body.blocks[b];
+            mut moves: boolean = MoveOutCheck::moves(block.terminator.kind.operands(), place);
+            for (mut s: i64 = 0; s < block.statements.length(); s++) { moves = moves || MoveOutCheck::moves(block.statements[s].kind.operands(), place); }
+            if (moves && this.body.comes_back_to(b)) { return true; }
+        }
+        return false;
+    }
+
+    private static moves(operands: [MirOperand*], place: ExpressionId) -> boolean {
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            match (operands[i]) {
+                MirOperand::Move(moved) => {
+                    match (moved.expression) {
+                        Option::Some(written) if (written.equals(place)) => { return true; }
+                        _ => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+        return false;
+    }
+
+    // ---- What is moved ----
+
+    private type_of(&this, id: ExpressionId) -> TypeRef { return this.source.expression(id).value_type; }
+
+    private span_of(&this, id: ExpressionId) -> SourceSpan { return this.source.expression(id).span; }
+
+    private refuse(mut &this, diagnostic: Diagnostic, place: ExpressionId) -> void {
+        this.refused.push(MoveOutRefusal { diagnostic: diagnostic, place: Option::Some(place) });
+    }
+
+    /// The value at `place` is moved out of it in `region`; or it is
+    /// `matched` by value, which takes it as a move does where the arms name
+    /// only parts of it.
+    private moved(mut &this, place: ExpressionId, region: i64, matched: boolean) -> void {
+        if (this.ctx.is_copy(this.type_of(place))) { return; }
+        match (&this.source.expression(place).kind) {
+            HirExpressionKind::Local(local)                 => { if (!matched) { this.local(place, local, region); } }
+            HirExpressionKind::Field(owner, field)          => { this.field(place, owner, field, region, matched); }
+            HirExpressionKind::Index(_, _)                  => { this.element(place, "an element out of an array"); }
+            HirExpressionKind::Dereference(address, origin) => { this.dereference(place, address, origin, matched); }
+            _ => { }
+        }
+    }
+
+    private owns(&this, place: ExpressionId) -> boolean { return this.ctx.needs_release(this.type_of(place)); }
+
+    private local(mut &this, place: ExpressionId, local: LocalId, region: i64) -> void {
+        const known: &HirLocal = this.source.local(local);
+        const name: string = this.ctx.intern_table.resolve(known.name);
+        match (known.kind) {
+            LocalKind::Alias if (known.name.is_valid()) => {
+                const span: SourceSpan = this.span_of(place);
+                const refused: Diagnostic = Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, f"cannot move captured `{name}` out of a closure")
+                    .at_with_label(span, "moving the capture out here leaves the closure's owner of it to release it again (double free)")
+                    .with_note("a closure keeps what it captures for every call: a `move` closure releases it when the closure is released, and any other closure borrows it from its owner");
+                this.refuse(CloneHint::with_clone(this.ctx, refused, this.type_of(place), span, true), place);
+                return;
+            }
+            _ => { }
+        }
+        if (this.repeated(region, this.declared[local.index as i64]) && this.comes_again(place)) {
+            this.refuse(MoveOutCheck::carried(f"{name}", this.span_of(place)), place);
+            return;
+        }
+        match (&this.parts[local.index as i64]) {
+            Option::Some(part) => { this.part(place, &part); }
+            Option::None       => { }
+        }
+    }
+
+    /// E0452: a value moved on one pass of a loop is used on the next.
+    static carried(spelled: String, at: SourceSpan) -> Diagnostic {
+        return Diagnostic::error(ErrorCode::E0452_USE_AFTER_MOVE, f"value `{spelled}` moved inside a loop is used again on the next iteration")
+            .at_with_label(at, "moved here, then re-read on the next iteration (double free)")
+            .help_with_example(
+                "declare the value inside the loop, reassign it after the move, or move out of a per-iteration binding",
+                "while (...) {\n    const item = <a new value each iteration>;\n    consume(item);\n}");
+    }
+
+    /// E0453: the part of a subject a pattern names, given away.
+    private part(mut &this, place: ExpressionId, part: &PatternPart) -> void {
+        const span: SourceSpan = this.span_of(place);
+        match (part.keeper) {
+            Option::Some(keeper) => {
+                const owner: string = this.ctx.type_resolver.message_display(keeper);
+                const refused: Diagnostic = Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, f"cannot move a payload out of `{owner}`, which owns a destructor")
+                    .at_with_label(span, f"giving this away takes the `{owner}` apart, but its `drop` runs over the whole value")
+                    .help("a value whose type implements `Drop` is never taken apart: borrow the payload, or clone it; a `match` on a borrow (`match (&value)`) binds the payloads without owning them");
+                this.refuse(CloneHint::with_clone(this.ctx, refused, this.type_of(place), span, true), place);
+                return;
+            }
+            Option::None => { }
+        }
+        if (!part.yields) { return; }
+        const taken: FieldOfLocal = match (this.field_of_local(part.subject)) {
+            Option::Some(named) => { named }
+            Option::None        => { return; }
+        };
+        const owner: string = this.ctx.intern_table.resolve(this.source.local(taken.local).name);
+        const field: String = this.field_name(taken.owner, taken.field);
+        const refused: Diagnostic = Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, f"cannot move a payload out of `{owner}.{field}` in a `match` used as a value")
+            .at_with_label(span, f"giving this away moves it out of `{owner}.{field}`, which `{owner}` still releases (double free)")
+            .also_at(this.span_of(part.subject), "the arms bind the payload in the field itself")
+            .help_with_example("move the field into a local of its own first, and match on that", f"const {field} = {owner}.{field};")
+            .help("or match on a borrow of the field and clone what you keep");
+        this.refuse(CloneHint::with_clone(this.ctx, refused, this.type_of(place), span, true), place);
+    }
+
+    // ---- Fields ----
+
+    private field_of_local(&this, place: ExpressionId) -> Option<FieldOfLocal> {
+        return match (&this.source.expression(place).kind) {
+            HirExpressionKind::Field(owner, field) => {
+                match (&this.source.expression(owner).kind) {
+                    HirExpressionKind::Local(local) if (this.parts[local.index as i64].is_none()) => {
+                        Option::Some(FieldOfLocal { local: local, owner: owner, field: field })
+                    }
+                    _ => { Option::None }
+                }
+            }
+            _ => { Option::None }
+        };
+    }
+
+    /// The field at `field` of the value at `owner`, as it is written.
+    private field_name(&this, owner: ExpressionId, field: i64) -> String {
+        const held: Type* = this.ctx.type_arena.lookup(this.type_of(owner));
+        if (held.kind != TypeKind::Struct) { return f"{field}"; }
+        return String::from(this.ctx.intern_table.shown(held.as_struct().fields[field].decl_name()));
+    }
+
+    /// The name of the local at `place`, or of the one it is reached
+    /// through; `otherwise` for a place no local leads straight to.
+    private name_at(&this, place: ExpressionId, otherwise: string) -> string {
+        return match (&this.source.expression(place).kind) {
+            HirExpressionKind::Local(local)                                  => { this.ctx.intern_table.resolve(this.source.local(local).name) }
+            HirExpressionKind::Copy(read)                                    => { this.name_at(read, otherwise) }
+            HirExpressionKind::Dereference(address, DereferenceOrigin::Implied) => { this.name_at(address, otherwise) }
+            _ => { otherwise }
+        };
+    }
+
+    private field(mut &this, place: ExpressionId, owner: ExpressionId, field: i64, region: i64, matched: boolean) -> void {
+        const span: SourceSpan = this.span_of(place);
+        const named: String = this.field_name(owner, field);
+        mut root: ExpressionId = owner;
+        mut owned: boolean = true;
+        mut kept_whole: boolean = this.ctx.destructor_of(this.type_of(owner)) != null;
+        loop {
+            match (&this.source.expression(root).kind) {
+                HirExpressionKind::Field(inner, _)       => { root = inner; }
+                HirExpressionKind::Index(inner, _)       => { root = inner; owned = false; }
+                HirExpressionKind::Dereference(inner, _) => { root = inner; owned = false; }
+                HirExpressionKind::Copy(inner)           => { root = inner; }
+                _ => { break; }
+            }
+            if (owned && this.ctx.destructor_of(this.type_of(root)) != null) { kept_whole = true; }
+        }
+        match (&this.source.expression(root).kind) {
+            HirExpressionKind::Local(local) => {
+                const known: &HirLocal = this.source.local(local);
+                match (known.kind) {
+                    LocalKind::Alias if (known.name.is_valid()) => {
+                        this.refuse(Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, f"cannot move field `{named}` out of a closure's capture")
+                            .at_with_label(span, "moving the field out here leaves the closure's owner of the capture to release it again (double free)")
+                            .with_note("a closure keeps what it captures for every call: a `move` closure releases it when the closure is released, and any other closure borrows it from its owner")
+                            .help("borrow the field, or move a clone of it"), place);
+                        return;
+                    }
+                    _ => { }
+                }
+                if (owned) {
+                    this.field_of_owned(place, owner, named, region);
+                    return;
+                }
+            }
+            HirExpressionKind::Global(_) => { }
+            _ if (owned && kept_whole)   => {
+                const refused: Diagnostic = Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, f"cannot move field `{named}` out of a value that owns a destructor")
+                    .at_with_label(span, "the destructor is run over the whole value when the statement ends, this field with it")
+                    .help("borrow the field, or clone it; a value whose type implements `Drop` is never taken apart");
+                this.refuse(CloneHint::with_clone(this.ctx, refused, this.type_of(place), span, true), place);
+                return;
+            }
+            _ => { }
+        }
+        if (!this.owns(place)) { return; }
+        if (this.released_by_destructor(owner)) {
+            this.refuse(Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, f"cannot move field `{named}` out of `this` in a destructor")
+                .at_with_label(span, "the field is released again when the destructor returns (double free)")
+                .help("leave the field alone: it is released when `drop` returns; to release it earlier, swap a replacement into it with `std::core::mem::swap` and drop what comes out"), place);
+            return;
+        }
+        if (this.is_owning_array(this.type_of(place))) {
+            const refused: Diagnostic = Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, "cannot move an owning array out of a value that owns a destructor")
+                .at_with_label(span, "copying this array field out aliases the buffer the source still owns (double free)")
+                .help("borrow it, and type what holds it `&[T]`; or clone it when an owned copy is required");
+            this.refuse(CloneHint::with_clone(this.ctx, refused, this.type_of(place), span, true), place);
+            return;
+        }
+        match (this.kept_by_another(owner)) {
+            Option::Some(reached) => { this.field_of_another(place, owner, named, reached, matched); }
+            Option::None          => { }
+        }
+    }
+
+    private is_owning_array(&this, t: TypeRef) -> boolean {
+        const held: Type* = this.ctx.type_arena.lookup(t);
+        return held.kind == TypeKind::Array || this.ctx.type_arena.default_array_element_of(held).is_valid();
+    }
+
+    /// The field `named` moved out of a value this body holds and releases:
+    /// allowed, and followed, where it runs whenever the local it is of was
+    /// declared and nothing releases that whole.
+    private field_of_owned(mut &this, place: ExpressionId, owner: ExpressionId, named: String, region: i64) -> void {
+        const span: SourceSpan = this.span_of(place);
+        const held: Type* = this.ctx.type_arena.lookup(this.type_of(owner));
+        const keeps: boolean = this.ctx.destructor_of(this.type_of(owner)) != null;
+        const spelled: string = this.name_at(owner, "owner");
+        mut headline: String = f"cannot move field `{named}` out of a value that drops it at scope exit";
+        mut label: String = String::from("moving this field out leaves the source to drop it again at scope exit (double free)");
+        if (keeps) {
+            headline = f"cannot move field `{named}` out of a value that owns a destructor";
+        } else {
+            match (this.field_of_local(place)) {
+                Option::Some(taken) if (held.kind == TypeKind::Struct && !held.as_struct().is_union) => {
+                    const home: i64 = this.declared[taken.local.index as i64];
+                    if (this.owns(place)) {
+                        if (this.repeated(region, home)) {
+                            if (!this.comes_again(place)) { return; }
+                            this.refuse(MoveOutCheck::carried(f"{spelled}.{named}", span), place);
+                            return;
+                        }
+                        if (region == home) { return; }
+                    }
+                    if (region != home) {
+                        headline = f"cannot move field `{named}` out of `{spelled}` on only some paths";
+                        label = f"moved only when this runs, so `{spelled}` cannot tell at scope exit whether to drop `{named}` (double free)";
+                    }
+                }
+                _ => { }
+            }
+        }
+        this.refuse(Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, headline)
+            .at_with_label(span, label)
+            .help_with_example("swap the field out with `std::core::mem::swap`, leaving a valid value to be dropped in place; or use a `Copy` field type",
+                f"mut taken = <a value to leave behind>;\nstd::core::mem::swap(&taken, &{spelled}.{named});"), place);
+    }
+
+    /// The field `named` moved out of a value whose storage something else
+    /// releases, `reached` as it says.
+    private field_of_another(mut &this, place: ExpressionId, owner: ExpressionId, named: String, reached: string, matched: boolean) -> void {
+        if (!matched && this.ctx.type_arena.kind_of(this.type_of(owner)) == TypeKind::Tuple) {
+            this.element(place, "a position out of a tuple");
+            return;
+        }
+        const span: SourceSpan = this.span_of(place);
+        const refused: Diagnostic = if (matched) {
+            Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, f"cannot match field `{named}` by value {reached}")
+                .at_with_label(span, "the match takes its own copy of the field and drops it; the storage it is in still drops it too (double free)")
+                .help("match on a borrow of the field instead, so the arms read it without owning it; if this really is a take, swap a replacement in with `std::core::mem::swap` first")
+        } else {
+            Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, f"cannot move field `{named}` out {reached}")
+                .at_with_label(span, "this copies the field's owning handle into a second owner; the storage it is in still drops it too (double free)")
+                .help("borrow the field or clone it; or take it by value from an owned receiver (`mut this`)")
+                .help_with_example("if this really is a take, take it with `std::core::pointer::read` and write a new value over the storage it leaves",
+                    f"const taken = std::core::pointer::read(&{this.name_at(owner, "owner")}.{named});\nstd::core::pointer::write(&{this.name_at(owner, "owner")}.{named}, <a value to leave behind>);")
+        };
+        this.refuse(CloneHint::with_bound(this.ctx, refused, this.type_of(place)), place);
+    }
+
+    /// How the value at `place` is reached where another releases it; none
+    /// for one this body holds.
+    private kept_by_another(&this, place: ExpressionId) -> Option<string> {
+        return match (&this.source.expression(place).kind) {
+            HirExpressionKind::Field(owner, _)                              => { this.kept_by_another(owner) }
+            HirExpressionKind::Index(_, _)                                  => { Option::Some("of an element") }
+            HirExpressionKind::Dereference(_, DereferenceOrigin::Element)   => { Option::Some("of an element") }
+            HirExpressionKind::Dereference(_, _)                            => { Option::Some("through a pointer or reference") }
+            _ => { Option::None }
+        };
+    }
+
+    /// Whether the value at `place` is released when the destructor this
+    /// body is returns: its receiver, or a part of that.
+    private released_by_destructor(&this, place: ExpressionId) -> boolean {
+        mut at: ExpressionId = place;
+        loop {
+            match (&this.source.expression(at).kind) {
+                HirExpressionKind::Field(owner, _) => { at = owner; }
+                _                                  => { break; }
+            }
+        }
+        if (!this.is_receiver(at)) { return false; }
+        const destructor: FunctionDecl* = this.ctx.destructor_of(this.type_of(at));
+        return match (this.source.owner) {
+            BodyOwner::Function(entry) => { destructor != null && destructor.overload_entry.equals(entry) }
+            _                          => { false }
+        };
+    }
+
+    /// Whether `place` is the value a method that borrows it was called on.
+    private is_receiver(&this, place: ExpressionId) -> boolean {
+        const address: ExpressionId = match (&this.source.expression(place).kind) {
+            HirExpressionKind::Dereference(reached, DereferenceOrigin::Implied) => { reached }
+            _ => { return false; }
+        };
+        const named: ExpressionId = match (&this.source.expression(address).kind) {
+            HirExpressionKind::Copy(read) => { read }
+            _ => { return false; }
+        };
+        return match (&this.source.expression(named).kind) {
+            HirExpressionKind::Local(local) => {
+                match (this.source.local(local).kind) {
+                    LocalKind::Receiver => { true }
+                    _                   => { false }
+                }
+            }
+            _ => { false }
+        };
+    }
+
+    // ---- Elements and addresses ----
+
+    /// `taken` is moved where what it is an element of still releases it.
+    private element(mut &this, place: ExpressionId, taken: string) -> void {
+        if (!this.owns(place)) { return; }
+        const span: SourceSpan = this.span_of(place);
+        const refused: Diagnostic = Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, f"cannot move {taken} that owns a destructor")
+            .at_with_label(span, "copying this element out leaves the storage it is in to drop it again (double free)")
+            .help("borrow the element instead, and type what holds it `&T`; or clone it when an owned copy is required");
+        this.refuse(CloneHint::with_clone(this.ctx, refused, this.type_of(place), span, true), place);
+    }
+
+    private dereference(mut &this, place: ExpressionId, address: ExpressionId, origin: DereferenceOrigin, matched: boolean) -> void {
+        if (!this.owns(place)) { return; }
+        const span: SourceSpan = this.span_of(place);
+        const held: TypeRef = this.type_of(place);
+        match (origin) {
+            DereferenceOrigin::Element => {
+                match (&this.source.expression(address).kind) {
+                    // What a raw pointer leads to is the program's to manage.
+                    HirExpressionKind::Binary(BinaryOperation::Advance, _, _) => { }
+                    _ => { this.element(place, "an element out of an array"); }
+                }
+            }
+            DereferenceOrigin::Written => {
+                const refused: Diagnostic = Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, "cannot move a value that owns a destructor out of a pointer")
+                    .at_with_label(span, "reading the pointee by value copies its owning handle; the storage this points at is still dropped by its owner (double free)")
+                    .help("borrow it instead (read a field, or call a method that borrows its receiver with `&this`), or clone it")
+                    .help_with_example("if this really is a take - the storage is yours to empty, or you overwrite it straight after - write it as one with `pointer::read`",
+                        f"const taken = pointer::read({this.name_at(address, "p")});");
+                this.refuse(CloneHint::with_clone(this.ctx, refused, held, span, false), place);
+            }
+            DereferenceOrigin::Implied => {
+                // A `match` on an address looks at what it leads to.
+                if (matched) { return; }
+                if (this.is_receiver(place)) {
+                    const refused: Diagnostic = Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, f"cannot move `{this.name_at(address, "this")}` out through a reference")
+                        .at_with_label(span, "this copies the value's owning handle into a second owner; the storage it refers to still drops it too (double free)")
+                        .help("clone it, or take it by value (`mut this` for a receiver) when the method is meant to consume it");
+                    this.refuse(CloneHint::with_clone(this.ctx, refused, held, span, true), place);
+                    return;
+                }
+                this.refuse(Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE, "cannot move a value that owns a destructor out of a pointer")
+                    .at_with_label(span, "the method takes its receiver by value, so the call reads the pointee out by value; the storage this points at is still dropped by its owner (double free)")
+                    .help("call a method that borrows its receiver (`&this`) instead, or clone the value first")
+                    .help_with_example("if this really is a take - the storage is yours to empty, or you overwrite it straight after - take the value with `pointer::read` and call the method on it",
+                        f"pointer::read({this.name_at(address, "p")}).<method>(...)"), place);
+            }
+        }
+    }
+}
