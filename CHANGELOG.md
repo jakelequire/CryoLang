@@ -98,6 +98,9 @@ constant.
 - Two functions given one link name, by `![no_mangle]` or `![symbol]`, are
   refused (`E0253`). They compiled, and a call of either ran only one of
   them; with two overloads of one name it got the wrong arguments too.
+- A Windows program has 8 MiB of stack for its main thread and for each thread
+  started with no size of its own, whichever linker links it. It had 1 or 2 MiB,
+  by the linker's default.
 - A flag that takes no value is refused with one: `--locked=true` was ignored,
   and the build ran as though `--locked` had not been written.
 
