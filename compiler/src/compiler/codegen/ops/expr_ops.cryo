@@ -30,6 +30,7 @@ import compiler::types::{
     arena, compound, FloatKind, IntegerKind, type_base, type_ref, TypeKind, user_defined
 };
 import compiler::resolver::{ symbol_str, intern_table };
+import compiler::hir::expression::{ BinaryOperation };
 import compiler::lex::{ TokenType };
 import std::core::pair::{ Pair };
 import compiler::types::generic_registry::{ GenericRegistry };
@@ -497,9 +498,8 @@ type struct ExprOps {
     // String comparison
 
     /// Compare two i8* string values using strcmp.
-    /// Returns i1: true if equal (==) or not equal (!=).
-    codegen_string_compare(mut &this, lhs: LValue, rhs: LValue,
-                           op_kind: TokenType) -> LValue {
+    /// Returns i1: whether they are `equal`, or whether they are not.
+    codegen_string_compare(mut &this, lhs: LValue, rhs: LValue, equal: boolean) -> LValue {
         // `string == null` / `string != null` must NOT call strcmp;
         // strcmp dereferences both operands, so passing a null operand
         // is undefined behaviour (typically a segfault).  Detect the
@@ -508,7 +508,7 @@ type struct ExprOps {
         const lhs_is_null: i32 = llvm::LLVMIsNull(lhs.raw);
         const rhs_is_null: i32 = llvm::LLVMIsNull(rhs.raw);
         if (lhs_is_null != 0 || rhs_is_null != 0) {
-            const pred: LIntPredicate = if (op_kind == TokenType::EqualEqual) { LIntPredicate::EQ } else { LIntPredicate::NE };
+            const pred: LIntPredicate = if (equal) { LIntPredicate::EQ } else { LIntPredicate::NE };
             return this.builder.build_icmp(pred, lhs, rhs, "strnullcmp");
         }
 
@@ -540,7 +540,7 @@ type struct ExprOps {
         libc::free(arg_buf);
 
         const zero: LValue = LType::const_int(LType::i32(), 0, false);
-        if (op_kind == TokenType::EqualEqual) {
+        if (equal) {
             return this.builder.build_icmp(LIntPredicate::EQ, cmp_result, zero, "streq");
         } else {
             return this.builder.build_icmp(LIntPredicate::NE, cmp_result, zero, "strne");
@@ -765,7 +765,7 @@ type struct ExprOps {
     /// the sret slot when applicable.  The `callee_type` must equal
     /// `plan.llvm_fn_type`.
     codegen_call_with_plan(mut &this, callee: LValue, callee_type: LType,
-                           plan: SignaturePlan, args: [Pair<LValue, TypeRef>],
+                           plan: &SignaturePlan, args: [Pair<LValue, TypeRef>],
                            name: string) -> LValue {
         const sret_pointee: LType = if (plan.sret_slot) {
             plan.return_plan.pointee_ty
@@ -797,14 +797,14 @@ type struct ExprOps {
 
             const call_val: LValue = this.codegen_call_direct(
                 callee, callee_type, marshalled, "");
-            this.abi.apply_call_site_attrs_from_plan(call_val, &plan);
+            this.abi.apply_call_site_attrs_from_plan(call_val, plan);
 
             return this.builder.build_load(sret_pointee, slot, name);
         }
 
         const call_val: LValue = this.codegen_call_direct(
             callee, callee_type, args, name);
-        this.abi.apply_call_site_attrs_from_plan(call_val, &plan);
+        this.abi.apply_call_site_attrs_from_plan(call_val, plan);
         return call_val;
     }
 
@@ -1108,6 +1108,110 @@ type struct ExprOps {
         const fty: LType = LType::function_type(LType::i32(), param_buf, 5, false);
         libc::free(param_buf);
         return llvm_module.add_function(MangledName::new("__cryo_personality_v0"), fty);
+    }
+
+    /// Lower the `try_catch(body, data)` catch_unwind primitive at `span`.  `body` is an
+    /// opaque `(void*) -> void` trampoline (the stdlib `catch_unwind` wrapper
+    /// builds it, capturing the real body fn-ptr + the result slot in `data`),
+    /// so this lowering needs no knowledge of the caught value's type.
+    ///
+    /// Under `--panic=unwind`:
+    ///   invoke body(data) to cu.cont unwind cu.lpad
+    /// cu.cont:  br cu.done                        ; body returned normally
+    /// cu.lpad:  landingpad {ptr,i32} catch null   ; a panic unwound to here
+    ///           br cu.done
+    /// cu.done:  %caught = phi i1 [false,cu.cont],[true,cu.lpad]
+    /// yielding `%caught` (boolean).  The pad is catch-all + UNCONDITIONAL (it
+    /// never inspects the selector): every Cryo panic that unwinds this far is
+    /// caught.  Attaching a catch clause here is what makes this frame the
+    /// Itanium phase-1 handler, so the intermediate frames' cleanup landing
+    /// pads actually run their drops in phase 2.
+    ///
+    /// `catch_unwind` requires `--panic=unwind`: it is meaningless under the
+    /// abort strategy (a panic terminates the process rather than unwinding, so
+    /// there is nothing to catch), and the abort runtime's payload accessors are
+    /// inert.  Off `--panic=unwind` this is a compile error rather than a catch
+    /// that could never be taken.  A program that calls no `catch_unwind` never
+    /// reaches here (the stdlib `catch_unwind` is generic and uninstantiated
+    /// unless a program calls it), so its IR carries no catch.
+    emit_try_catch(mut &this, body: LValue, data: LValue, span: SourceSpan) -> LValue {
+        if (!this.ctx.options.unwinds()) {
+            this.diag.emit_error_at_span(ErrorCode::E0600_CODEGEN_FAILED,
+                "`catch_unwind` requires the unwinding panic strategy; rebuild with `--panic=unwind` (or set `panic = \"unwind\"` in cryoconfig). Under `--panic=abort` a panic terminates the process, so there is nothing to catch.",
+                span);
+            return LValue::null();
+        }
+
+        // Trampoline LLVM type: `void (ptr)`.
+        const ptr_ty: LType = LType::pointer_to(LType::i8());
+        const param_buf: mut void* = libc::malloc(8);
+        const param_slots: mut (mut void*)* = param_buf as mut (mut void*)*;
+        param_slots[0] = ptr_ty.raw;
+        const body_fty: LType = LType::function_type(LType::void_type(), param_buf, 1, false);
+        libc::free(param_buf);
+
+        const arg_buf: mut void* = libc::malloc(8);
+        const arg_slots: mut (mut void*)* = arg_buf as mut (mut void*)*;
+        arg_slots[0] = data.raw;
+
+        const bool_ty: LType = LType::i1();
+
+        const cur_fn: LValue = this.builder.get_insert_block().get_parent();
+
+        const cont_bb: LBasicBlock = LBasicBlock::append(cur_fn, "cu.cont");
+        const lpad_bb: LBasicBlock = LBasicBlock::append(cur_fn, "cu.lpad");
+        const done_bb: LBasicBlock = LBasicBlock::append(cur_fn, "cu.done");
+
+        // Any function with a landing pad needs the personality attached.
+        const pers: LValue = ExprOps::get_or_decl_personality(this.llvm_module);
+        if (pers.is_valid()) { cur_fn.set_personality_fn(pers); }
+
+        // `invoke` is a terminator; the builder must be repositioned to a real
+        // block before any further emission (done below at cont_bb).
+        this.builder.build_invoke(body_fty, body, arg_buf, 1, cont_bb, lpad_bb, "");
+        libc::free(arg_buf);
+
+        const false_val: LValue = LType::const_int(bool_ty, 0, false);
+        const true_val: LValue = LType::const_int(bool_ty, 1, false);
+
+        // Normal edge: body returned; nothing was caught.
+        this.builder.position_at_end(cont_bb);
+        this.builder.build_br(done_bb);
+
+        // Unwind edge: catch-all landing pad.  The landingpad must be the first
+        // non-phi instruction in the block.  No `set_cleanup` - the catch
+        // clause alone makes this the phase-1 handler.
+        this.builder.position_at_end(lpad_bb);
+        const lpad_ty: LType = ExprOps::landingpad_type();
+        const lp: LValue = this.builder.build_landing_pad(lpad_ty, 1, "cu.eh");
+        lp.add_clause(LType::const_pointer_null(ptr_ty));
+        // The catch has taken the panic: the runtime's `__cryo_panic_caught`
+        // ends its unwind, so a panic raised after this is not one raised
+        // while another unwinds.  Only here: an unwinder may install the
+        // handler's pad before it runs the cleanups below it.
+        const caught_ty: LType = LType::function_type(LType::void_type(), null, 0, false);
+        mut caught_fn: LValue = this.llvm_module.get_named_function(MangledName::new("__cryo_panic_caught"));
+        if (!caught_fn.is_valid()) {
+            caught_fn = this.llvm_module.add_function(MangledName::new("__cryo_panic_caught"), caught_ty);
+        }
+        this.builder.build_call(caught_ty, caught_fn, null, 0, "");
+        this.builder.build_br(done_bb);
+
+        // Merge: caught flag.
+        this.builder.position_at_end(done_bb);
+        const phi: LValue = this.builder.build_phi(bool_ty, "cu.caught");
+        const vals_buf: mut void* = libc::malloc(16);
+        const vals: mut (mut void*)* = vals_buf as mut (mut void*)*;
+        vals[0] = false_val.raw;
+        vals[1] = true_val.raw;
+        const blks_buf: mut void* = libc::malloc(16);
+        const blks: mut (mut void*)* = blks_buf as mut (mut void*)*;
+        blks[0] = cont_bb.raw;
+        blks[1] = lpad_bb.raw;
+        phi.add_incoming(vals_buf, blks_buf, 2);
+        libc::free(vals_buf);
+        libc::free(blks_buf);
+        return phi;
     }
 
     /// The `{ ptr, i32 }` landing-pad result type (exception object pointer +
@@ -1565,7 +1669,7 @@ type struct ExprOps {
         //   `+` string + int    -> pointer advancement (GEP over i8)
         if (t_kind == TypeKind::String) {
             if (op_kind == TokenType::EqualEqual || op_kind == TokenType::ExclaimEqual) {
-                out_value = this.codegen_string_compare(lhs_val, rhs_val, op_kind);
+                out_value = this.codegen_string_compare(lhs_val, rhs_val, op_kind == TokenType::EqualEqual);
                 return out_value;
             }
             if (op_kind == TokenType::Plus) {
@@ -1870,7 +1974,7 @@ type struct ExprOps {
                 t_kind == TypeKind::Int &&
                 rt != null && rt.kind == TypeKind::Int &&
                 is_signed != rhs_is_signed) {
-            return this.codegen_mixed_sign_compare(op_kind, is_signed, lhs, rhs);
+            return this.codegen_mixed_sign_compare(BinaryOperation::written_by(op_kind).unwrap(), is_signed, lhs, rhs);
         }
 
         // Integer `+`, `-` and `*` of an integer type are checked for
@@ -2035,19 +2139,6 @@ type struct ExprOps {
                op == TokenType::EqualEqual  || op == TokenType::ExclaimEqual;
     }
 
-    /// Swap a comparison operator's sense (`<`<->`>`, `<=`<->`>=`).  `==`/`!=`
-    /// are symmetric and returned unchanged.  Used to re-express an
-    /// unsigned-LHS mixed comparison from the signed operand's perspective.
-    flip_compare_op(&this, op: TokenType) -> TokenType {
-        match (op) {
-            TokenType::LAngle       => { return TokenType::RAngle; }
-            TokenType::RAngle       => { return TokenType::LAngle; }
-            TokenType::LessEqual    => { return TokenType::GreaterEqual; }
-            TokenType::GreaterEqual => { return TokenType::LessEqual; }
-            _                       => { return op; }
-        }
-    }
-
     /// Value-preserving comparison of a signed against an unsigned integer
     /// of the same (already width-normalized) LLVM width.  A negative signed
     /// value is mathematically less than EVERY unsigned value; a
@@ -2057,7 +2148,7 @@ type struct ExprOps {
     ///
     /// Note this also makes equality value-correct: `-1_i32 == 4294967295_u32`
     /// is FALSE (distinct integers) rather than bit-equal true.
-    codegen_mixed_sign_compare(mut &this, op_kind: TokenType,
+    codegen_mixed_sign_compare(mut &this, operation: BinaryOperation,
                                lhs_is_signed: boolean,
                                lhs: LValue, rhs: LValue) -> LValue {
         // Normalize to (s = signed operand, u = unsigned operand) and an
@@ -2065,11 +2156,11 @@ type struct ExprOps {
         // below is always `s <op> u`.
         mut s:  LValue    = lhs;
         mut u:  LValue    = rhs;
-        mut op: TokenType = op_kind;
+        mut op: BinaryOperation = operation;
         if (!lhs_is_signed) {
             s  = rhs;
             u  = lhs;
-            op = this.flip_compare_op(op_kind);
+            op = operation.exchanged();
         }
         const s_ty: LType = LType { raw: llvm::LLVMTypeOf(s.raw) };
         const zero: LValue = LType::const_int(s_ty, 0, false);
@@ -2079,28 +2170,28 @@ type struct ExprOps {
             this.builder.build_icmp(LIntPredicate::SGE, s, zero, "ms.nonneg");
         mut out: LValue = LValue::null();
         match (op) {
-            TokenType::LAngle => {
+            BinaryOperation::Less => {
                 const c: LValue = this.builder.build_icmp(LIntPredicate::ULT, s, u, "ms.ult");
                 out = this.builder.build_or(s_neg, c, "ms.lt");
             }
-            TokenType::LessEqual => {
+            BinaryOperation::LessEqual => {
                 const c: LValue = this.builder.build_icmp(LIntPredicate::ULE, s, u, "ms.ule");
                 out = this.builder.build_or(s_neg, c, "ms.le");
             }
-            TokenType::RAngle => {
+            BinaryOperation::Greater => {
                 const c: LValue = this.builder.build_icmp(LIntPredicate::UGT, s, u, "ms.ugt");
                 out = this.builder.build_and(s_nonneg, c, "ms.gt");
             }
-            TokenType::GreaterEqual => {
+            BinaryOperation::GreaterEqual => {
                 const c: LValue = this.builder.build_icmp(LIntPredicate::UGE, s, u, "ms.uge");
                 out = this.builder.build_and(s_nonneg, c, "ms.ge");
             }
-            TokenType::EqualEqual => {
+            BinaryOperation::Equal => {
                 // s == u  <=>  s >= 0  AND  bits equal (s<0 => s!=u since u>=0).
                 const c: LValue = this.builder.build_icmp(LIntPredicate::EQ, s, u, "ms.eqbits");
                 out = this.builder.build_and(s_nonneg, c, "ms.eq");
             }
-            TokenType::ExclaimEqual => {
+            BinaryOperation::NotEqual => {
                 const c: LValue = this.builder.build_icmp(LIntPredicate::NE, s, u, "ms.nebits");
                 out = this.builder.build_or(s_neg, c, "ms.ne");
             }
@@ -2224,9 +2315,19 @@ type struct ExprOps {
         const ok_bb: LBasicBlock = LBasicBlock::append(fn, "shift.ok");
         this.builder.build_cond_br(in_range, ok_bb, trap_bb);
 
-        // The handler takes the amount's distance from zero as a `u64`, and
-        // whether it was negative.
         this.builder.position_at_end(trap_bb);
+        mut shift_ops: [LValue] = this.shift_report(amount, amount_is_signed, width);
+        this.emit_check_failure(visitor, sched, span, MangledName::new("__cryo_panic_shift"), &shift_ops);
+
+        this.builder.position_at_end(ok_bb);
+    }
+
+    /// What the runtime's report of a shift by `amount`, which is not below
+    /// `width`, is given: the amount's distance from zero as a `u64`,
+    /// whether it was negative, and the width.
+    shift_report(&this, amount: LValue, amount_is_signed: boolean, width: u64) -> [LValue] {
+        const amount_ty: LType = amount.type_of();
+        const amount_width: u32 = llvm::LLVMGetIntTypeWidth(amount_ty.raw);
         mut negative: LValue = LType::const_int(LType::i1(), 0, false);
         mut magnitude: LValue = amount;
         if (amount_is_signed) {
@@ -2240,14 +2341,21 @@ type struct ExprOps {
         } else if (amount_width > 64) {
             magnitude = this.builder.build_trunc(magnitude, LType::i64(), "shift.magnitude64");
         }
-        mut shift_ops: [LValue] = [
+        return [
             magnitude,
             this.builder.build_zext(negative, LType::i32(), "shift.negative32"),
             LType::const_int(LType::i32(), width, false)
         ];
-        this.emit_check_failure(visitor, sched, span, MangledName::new("__cryo_panic_shift"), &shift_ops);
+    }
 
-        this.builder.position_at_end(ok_bb);
+    /// The pair of `lhs <operation> rhs` at the operands' width and whether
+    /// the true result leaves the range of the type, which `is_signed` says.
+    overflowing(mut &this, operation: OverflowOperation, lhs: LValue, rhs: LValue, is_signed: boolean) -> LValue {
+        const ty: LType = lhs.type_of();
+        const width: u32 = llvm::LLVMGetIntTypeWidth(ty.raw);
+        mut name: String = fmt::format("llvm.%s%s.with.overflow.i%u",
+            if (is_signed) { "s" } else { "u" }, operation.instruction(), width);
+        return this.intrinsics.emit_with_overflow(MangledName::new(name.as_c_string() as string), ty, lhs, rhs);
     }
 
     /// `lhs <operation> rhs` at the operands' width, checked: where the true
@@ -2257,12 +2365,7 @@ type struct ExprOps {
     /// builder at the block that continues with the result.
     emit_checked_arithmetic(mut &this, operation: OverflowOperation, lhs: LValue, rhs: LValue, is_signed: boolean,
                             visitor: mut IRGeneratorVisitor*, sched: [Stmt*]*, span: SourceSpan) -> LValue {
-        const ty: LType = LType { raw: llvm::LLVMTypeOf(lhs.raw) };
-        const width: u32 = llvm::LLVMGetIntTypeWidth(ty.raw);
-        mut name: String = fmt::format("llvm.%s%s.with.overflow.i%u",
-            if (is_signed) { "s" } else { "u" }, operation.instruction(), width);
-        const pair: LValue = this.intrinsics.emit_with_overflow(
-            MangledName::new(name.as_c_string() as string), ty, lhs, rhs);
+        const pair: LValue = this.overflowing(operation, lhs, rhs, is_signed);
         const result: LValue = this.builder.build_extract_value(pair, 0, "ovf.value");
         const overflowed: LValue = this.builder.build_extract_value(pair, 1, "ovf.flag");
 

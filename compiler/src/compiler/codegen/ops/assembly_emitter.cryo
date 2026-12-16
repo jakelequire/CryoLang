@@ -1,0 +1,153 @@
+/// Assembly Emitter
+///
+/// An `asm` block as an LLVM inline-assembly call: its template, its
+/// constraint string, its arguments, and the stores of what it leaves in
+/// registers.  Takes each operand as the value or the address it has
+/// already been evaluated to.
+
+namespace compiler::codegen::ops::assembly_emitter;
+
+import compiler::ast::statement::{ AsmConstraintKind, AsmDialect, AsmOpDir };
+import compiler::codegen::{ llvm, llvm_types };
+import compiler::codegen::llvm_types::{ LBuilder, LContext, LType, LValue };
+import compiler::hir::expression::{ AssemblyPiece };
+import std::collections::string::{ String };
+
+/// One operand of the block, evaluated.
+type struct AssemblyArgument {
+    direction:  AsmOpDir;
+    constraint: AsmConstraintKind;
+    /// The register, when the constraint names one; empty otherwise.
+    register:   string;
+    /// The type of what is read or written.
+    held:       LType;
+    /// What the instructions read, for an operand read from a register or
+    /// written into the instruction; null for any other.
+    value:      LValue;
+    /// The place the instructions read or write, or the result is stored
+    /// in; null for an operand only read.
+    address:    LValue;
+
+    private is_memory(&this) -> boolean { return this.constraint == AsmConstraintKind::Memory; }
+
+    /// The constraint of the operand, where `output` is `=` for one the
+    /// block writes and empty for one it reads.
+    private constraint_text(&this, output: string) -> String {
+        return match (this.constraint) {
+            AsmConstraintKind::Memory                  => { f"{output}*m" }
+            AsmConstraintKind::Pinned                  => { f"{output}{{{this.register}}}" }
+            AsmConstraintKind::Imm if (output == "")   => { String::from("i") }
+            _                                          => { f"{output}r" }
+        };
+    }
+}
+
+type struct AssemblyEmitter {
+    builder:     LBuilder*;
+    /// The values the call passes, and the type each `*m` operand among them
+    /// points at.
+    arguments:   [LValue];
+    pointees:    [Option<LType>];
+    constraints: [String];
+
+    /// Run `pieces` with `operands`.  LLVM numbers the operands the block
+    /// writes before those it only reads; one it both reads and writes in a
+    /// register has a second, tied to the first, that the text never names.
+    static emit(builder: LBuilder*, dialect: AsmDialect, pieces: &[AssemblyPiece], operands: &[AssemblyArgument],
+                clobbers: &[string]) -> void {
+        mut emitter: AssemblyEmitter = AssemblyEmitter { builder: builder, arguments: [], pointees: [], constraints: [] };
+        mut written: [i64] = [];
+        mut read: [i64] = [];
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            if (operands[i].direction == AsmOpDir::In) { read.push(i); } else { written.push(i); }
+        }
+        mut numbers: [i64] = [];
+        for (mut i: i64 = 0; i < operands.length(); i++) { numbers.push(0); }
+        for (mut i: i64 = 0; i < written.length(); i++) { numbers[written[i]] = i; }
+        for (mut i: i64 = 0; i < read.length(); i++) { numbers[read[i]] = written.length() + i; }
+
+        // The registers the block leaves values in are what the call returns.
+        mut results: [i64] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            const operand: &AssemblyArgument = &operands[written[i]];
+            emitter.constraints.push(operand.constraint_text("="));
+            if (operand.is_memory()) { emitter.pass(operand.address, Option::Some(operand.held)); } else { results.push(written[i]); }
+        }
+        for (mut i: i64 = 0; i < read.length(); i++) {
+            const operand: &AssemblyArgument = &operands[read[i]];
+            emitter.constraints.push(operand.constraint_text(""));
+            if (operand.is_memory()) { emitter.pass(operand.address, Option::Some(operand.held)); } else { emitter.pass(operand.value, Option::None); }
+        }
+        for (mut i: i64 = 0; i < results.length(); i++) {
+            const operand: &AssemblyArgument = &operands[results[i]];
+            if (operand.direction != AsmOpDir::InOut) { continue; }
+            emitter.constraints.push(f"{numbers[results[i]]}");
+            emitter.pass(operand.value, Option::None);
+        }
+        for (mut i: i64 = 0; i < clobbers.length(); i++) { emitter.constraints.push(f"~{{{clobbers[i]}}}"); }
+
+        const held: [LType] = AssemblyEmitter::held_by(operands, &results);
+        const returned: LValue = emitter.call(AssemblyEmitter::template(pieces, &numbers), dialect, &held);
+        for (mut i: i64 = 0; i < results.length(); i++) {
+            const value: LValue = if (results.length() == 1) { returned } else { builder.build_extract_value(returned, i as u32, "asmout") };
+            builder.build_store(value, operands[results[i]].address);
+        }
+    }
+
+    /// The text of the block, each operand written as its number.
+    static template(pieces: &[AssemblyPiece], numbers: &[i64]) -> String {
+        mut text: String = String::new();
+        for (mut i: i64 = 0; i < pieces.length(); i++) {
+            match (pieces[i]) {
+                AssemblyPiece::Text(written) => { text.append(written); }
+                AssemblyPiece::Operand(at)   => { text.append(f"${numbers[at]}"); }
+            }
+        }
+        return text;
+    }
+
+    private static held_by(operands: &[AssemblyArgument], chosen: &[i64]) -> [LType] {
+        mut held: [LType] = [];
+        for (mut i: i64 = 0; i < chosen.length(); i++) { held.push(operands[chosen[i]].held); }
+        return held;
+    }
+
+    private pass(mut &this, value: LValue, pointee: Option<LType>) -> void {
+        this.arguments.push(value);
+        this.pointees.push(pointee);
+    }
+
+    private call(&this, text: String, dialect: AsmDialect, results: &[LType]) -> LValue {
+        mut constraints: String = String::new();
+        for (mut i: i64 = 0; i < this.constraints.length(); i++) {
+            if (i > 0) { constraints.append(","); }
+            constraints.append(this.constraints[i].as_str());
+        }
+        mut passed: [LType] = [];
+        for (mut i: i64 = 0; i < this.arguments.length(); i++) { passed.push(this.arguments[i].type_of()); }
+        const returned: LType = match (results.length()) {
+            0 => { LType::void_type() }
+            1 => { results[0] }
+            _ => { LType::literal_struct(results.as_pointer() as mut void*, results.length() as u32, false) }
+        };
+        const count: u32 = this.arguments.length() as u32;
+        const signature: LType = LType::function_type(returned, passed.as_pointer() as mut void*, count, false);
+        const callee: LValue = LValue::inline_asm(signature, text.into_raw(), constraints.into_raw(), true, false,
+            if (dialect == AsmDialect::Intel) { 1 } else { 0 }, false);
+        const result: LValue = this.builder.build_call(signature, callee, this.arguments.as_pointer() as mut void*, count,
+            if (results.is_empty()) { "" } else { "asm" });
+        // A pointer says nothing of what it points at, so each `*m` argument
+        // carries it as an attribute; the first argument's is numbered one.
+        const attribute: u32 = llvm::LLVMGetEnumAttributeKindForName("elementtype", 11);
+        for (mut i: i64 = 0; i < this.pointees.length(); i++) {
+            match (this.pointees[i]) {
+                Option::Some(pointee) => {
+                    llvm::LLVMAddCallSiteAttribute(result.raw, (i + 1) as u32,
+                        llvm::LLVMCreateTypeAttribute(LContext::current().raw, attribute, pointee.raw));
+                }
+                Option::None => { }
+            }
+        }
+        return result;
+    }
+}

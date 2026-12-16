@@ -68,7 +68,7 @@ import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::decl_name::{ DeclName };
 import compiler::types::arena::{ TypeArena };
-import compiler::types::compound::{ FunctionType };
+import compiler::types::compound::{ FunctionType, ObjectType };
 import compiler::types::generic::{ InstantiatedType };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
@@ -100,6 +100,16 @@ type struct DebugInfoState {
 type struct StartedGlobals {
     nodes: [DeclarationNode*];
     slots: [LValue];
+}
+
+/// A method found in a trait object's table.
+type struct ObjectMethod {
+    function_: LValue;
+    /// The address the object holds, which the method is called on, and its
+    /// type.
+    data:      LValue;
+    receiver:  TypeRef;
+    plan:      SignaturePlan;
 }
 
 type struct DeclarationEmitter {
@@ -624,6 +634,31 @@ type struct DeclarationEmitter {
         const found: LValue = this.llvm_module.get_named_global(name);
         if (found.is_valid()) { return found; }
         return this.llvm_module.add_global(this.object_table_type(block), name);
+    }
+
+    /// The method at `slot` of `declaring_trait` on `object`, a value of
+    /// type `object_type`: the function its table holds, the address it is
+    /// called on, and the signature it is called at.  None when the table
+    /// has no such method.
+    object_method(mut &this, object: LValue, object_type: ObjectType*, declaring_trait: DefId, slot: i64) -> Option<ObjectMethod> {
+        const index: i64 = this.ctx.generic_registry.object_table_index(object_type.trait_def, declaring_trait, slot);
+        if (index < 0) { return Option::None; }
+        const method: FunctionDecl* = DeclarationNode::fn_of(this.ctx.generic_registry.get_trait_decl(declaring_trait).methods[slot]);
+        mut parameters: [TypeRef] = [];
+        for (mut i: i64 = 0; i < method.parameters.length(); i++) {
+            parameters.push(this.ctx.type_resolver.object_method_type(object_type, declaring_trait,
+                DeclarationNode::var_of(method.parameters[i]).resolved_type));
+        }
+        const plan: SignaturePlan = this.abi.classify_signature(&parameters,
+            this.ctx.type_resolver.object_method_type(object_type, declaring_trait, method.resolved_return_type), false);
+        const word: LType = LType::pointer_to(LType::i8());
+        const data: LValue = this.builder.build_extract_value(object, 0, "object.data");
+        const table: LValue = this.builder.build_extract_value(object, 1, "object.table");
+        const at: [LValue] = [LType::const_int(LType::i64(), DeclarationEmitter::object_table_word(index) as u64, false)];
+        const held: LValue = this.builder.build_gep(word, table, at.as_pointer() as mut void*, 1, "object.slot");
+        return Option::Some(ObjectMethod {
+            function_: this.builder.build_load(word, held, "object.method"), data: data, receiver: parameters[0], plan: plan,
+        });
     }
 
     /// Define `block`'s table, in the module holding the implementation,

@@ -275,7 +275,7 @@ type struct CallEmitter {
     /// `leading` goes before the call's own arguments: the receiver of a
     /// call through a trait object, nothing for any other call.
     call_through_value(mut &this, visitor: mut IRGeneratorVisitor*, e: ExpressionNode*, node: CallExpr*,
-                       fn_ptr: LValue, plan: SignaturePlan, leading: [Pair<LValue, TypeRef>]) -> Emitted {
+                       fn_ptr: LValue, plan: &SignaturePlan, leading: [Pair<LValue, TypeRef>]) -> Emitted {
         mut out: Emitted = Emitted::none();
         // The seam returns `void` when sret applies, else the Direct
         // return slot's type; a void call gets no result name.
@@ -321,29 +321,6 @@ type struct CallEmitter {
     call_through_object(mut &this, visitor: mut IRGeneratorVisitor*, e: ExpressionNode*, node: CallExpr*,
                         ma: MemberAccessExpr*, object_t: Type*) -> Emitted {
         mut out: Emitted = Emitted::none();
-        const registry: GenericRegistry* = this.cg.ctx.generic_registry;
-        const slot: i64 = ma.resolved_trait_slot;
-        const object_trait: DefId = object_t.as_object().trait_def;
-        const index: i64 = registry.object_table_index(object_trait, ma.resolved_trait, slot);
-        const decl: TraitDecl* = if (index >= 0) { registry.get_trait_decl(ma.resolved_trait) } else { null };
-        if (decl == null) {
-            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-                "internal: a call through a trait object reached code generation naming no method of the object's table");
-            diag = diag.at(e.span);
-            this.cg.diag.emit(diag);
-            return out;
-        }
-        const func: FunctionDecl* = DeclarationNode::fn_of(decl.methods[slot]);
-        const resolver: TypeResolver* = this.cg.ctx.type_resolver;
-        const object_type: ObjectType* = object_t.as_object();
-        mut param_types: [TypeRef] = [];
-        for (mut i: i64 = 0; i < func.parameters.length(); i++) {
-            param_types.push(resolver.object_method_type(object_type, ma.resolved_trait,
-                DeclarationNode::var_of(func.parameters[i]).resolved_type));
-        }
-        const plan: SignaturePlan = this.cg.abi.classify_signature(&param_types,
-            resolver.object_method_type(object_type, ma.resolved_trait, func.resolved_return_type), false);
-        if (!plan.llvm_fn_type.is_valid()) { return out; }
         mut object: LValue = this.dispatch.codegen_rvalue(visitor, ma.object);
         if (!object.is_valid()) { return out; }
         mut level: Type* = this.cg.arena_type(ma.object.resolved_type);
@@ -356,18 +333,17 @@ type struct CallEmitter {
             object = this.cg.builder.build_load(this.cg.type_mapper.map_type(inner), object, "object.through");
             level = this.cg.arena_type(inner);
         }
-        const word: LType = LType::pointer_to(LType::i8());
-        const data: LValue = this.cg.builder.build_extract_value(object, 0, "object.data");
-        const table: LValue = this.cg.builder.build_extract_value(object, 1, "object.table");
-        const index_buf: mut void* = libc::malloc(8);
-        const index_slots: mut (mut void*)* = index_buf as mut (mut void*)*;
-        index_slots[0] = LType::const_int(LType::i64(), DeclarationEmitter::object_table_word(index) as u64, false).raw;
-        const at: LValue = this.cg.builder.build_gep(word, table, index_buf, 1, "object.slot");
-        libc::free(index_buf);
-        const fn_ptr: LValue = this.cg.builder.build_load(word, at, "object.method");
-        mut leading: [Pair<LValue, TypeRef>] = [];
-        leading.push(Pair::<LValue, TypeRef>::new(data, param_types[0]));
-        return this.call_through_value(visitor, e, node, fn_ptr, plan, leading);
+        match (this.cg.decl.object_method(object, object_t.as_object(), ma.resolved_trait, ma.resolved_trait_slot)) {
+            Option::Some(method) => {
+                mut leading: [Pair<LValue, TypeRef>] = [];
+                leading.push(Pair::<LValue, TypeRef>::new(method.data, method.receiver));
+                return this.call_through_value(visitor, e, node, method.function_, &method.plan, leading);
+            }
+            Option::None => {
+                this.cg.ctx.ice_at("a call through a trait object names no method of the object's table", e.span);
+                return out;
+            }
+        }
     }
 
     /// A call's result at its source type.  When the callee returns a
@@ -495,7 +471,7 @@ type struct CallEmitter {
                         // Load the function pointer from the alloca.
                         const fn_ptr_llvm: LType = LType::pointer_to(LType::i8());
                         const fn_ptr: LValue = this.cg.builder.build_load(fn_ptr_llvm, local, "fn.ptr.load");
-                        return this.call_through_value(visitor, e, node, fn_ptr, plan, []);
+                        return this.call_through_value(visitor, e, node, fn_ptr, &plan, []);
                     }
                 }
             }
@@ -634,7 +610,7 @@ type struct CallEmitter {
                     out.is_lvalue = false;
                     return out;
                 }
-                return this.call_through_value(visitor, e, node, fn_ptr, plan, []);
+                return this.call_through_value(visitor, e, node, fn_ptr, &plan, []);
             }
 
             // `resolved_callee` is the mangled LLVM symbol selection chose;
@@ -667,7 +643,7 @@ type struct CallEmitter {
                     out.is_lvalue = false;
                     return out;
                 }
-                return this.call_through_value(visitor, e, node, fn_ptr, plan, []);
+                return this.call_through_value(visitor, e, node, fn_ptr, &plan, []);
             }
             callee_val = this.dispatch.codegen_rvalue(visitor,node.callee);
         }
@@ -1241,138 +1217,20 @@ type struct CallEmitter {
         return out;
     }
 
-    /// Lower the `try_catch(body, data)` catch_unwind primitive.  `body` is an
-    /// opaque `(void*) -> void` trampoline (the stdlib `catch_unwind` wrapper
-    /// builds it, capturing the real body fn-ptr + the result slot in `data`),
-    /// so this lowering needs no knowledge of the caught value's type.
-    ///
-    /// Under `--panic=unwind`:
-    ///   invoke body(data) to cu.cont unwind cu.lpad
-    /// cu.cont:  br cu.done                        ; body returned normally
-    /// cu.lpad:  landingpad {ptr,i32} catch null   ; a panic unwound to here
-    ///           br cu.done
-    /// cu.done:  %caught = phi i1 [false,cu.cont],[true,cu.lpad]
-    /// yielding `%caught` (boolean).  The pad is catch-all + UNCONDITIONAL (it
-    /// never inspects the selector): every Cryo panic that unwinds this far is
-    /// caught.  Attaching a catch clause here is what makes this frame the
-    /// Itanium phase-1 handler, so the intermediate frames' cleanup landing
-    /// pads (Phase C) actually run their drops in phase 2.
-    ///
-    /// `catch_unwind` requires `--panic=unwind`: it is meaningless under the
-    /// abort strategy (a panic terminates the process rather than unwinding, so
-    /// there is nothing to catch), and the abort runtime's payload accessors are
-    /// inert.  Off `--panic=unwind` this is a compile error rather than a catch
-    /// that could never be taken.  A program that calls no `catch_unwind` never
-    /// reaches here (the stdlib `catch_unwind` is generic and uninstantiated
-    /// unless a program calls it), so its IR carries no catch.
+    /// Lower the `try_catch(body, data)` catch_unwind primitive
+    /// (`ExprOps::emit_try_catch`).
     emit_catch_unwind(mut &this, visitor: mut IRGeneratorVisitor*, e: ExpressionNode*,
                       node: CallExpr*) -> Emitted {
-        mut out: Emitted = Emitted::none();
         if (node.arguments.length() != 2) {
             this.cg.diag.emit_error_at_span(ErrorCode::E0636_UNDEFINED_FUNCTION_CALL,
                 "codegen: try_catch expects exactly two arguments (body, data)",
                 e.span);
-            out.value = LValue::null();
-            out.is_lvalue = false;
-            return out;
+            return Emitted::rvalue(LValue::null());
         }
-
-        if (!this.cg.ctx.options.unwinds()) {
-            this.cg.diag.emit_error_at_span(ErrorCode::E0600_CODEGEN_FAILED,
-                "`catch_unwind` requires the unwinding panic strategy; rebuild with `--panic=unwind` (or set `panic = \"unwind\"` in cryoconfig). Under `--panic=abort` a panic terminates the process, so there is nothing to catch.",
-                e.span);
-            out.value = LValue::null();
-            out.is_lvalue = false;
-            return out;
-        }
-
-        const body_ptr: LValue = this.dispatch.codegen_rvalue(visitor, node.arguments[0]);
-        const data_ptr: LValue = this.dispatch.codegen_rvalue(visitor, node.arguments[1]);
-        if (!body_ptr.is_valid() || !data_ptr.is_valid()) {
-            out.value = LValue::null();
-            out.is_lvalue = false;
-            return out;
-        }
-
-        // Trampoline LLVM type: `void (ptr)`.
-        const ptr_ty: LType = LType::pointer_to(LType::i8());
-        const param_buf: mut void* = libc::malloc(8);
-        const param_slots: mut (mut void*)* = param_buf as mut (mut void*)*;
-        param_slots[0] = ptr_ty.raw;
-        const body_fty: LType = LType::function_type(LType::void_type(), param_buf, 1, false);
-        libc::free(param_buf);
-
-        const arg_buf: mut void* = libc::malloc(8);
-        const arg_slots: mut (mut void*)* = arg_buf as mut (mut void*)*;
-        arg_slots[0] = data_ptr.raw;
-
-        const bool_ty: LType = LType::i1();
-
-        const cur_fn: LValue = this.get_current_function();
-        if (!cur_fn.is_valid()) {
-            libc::free(arg_buf);
-            out.value = LValue::null();
-            out.is_lvalue = false;
-            return out;
-        }
-
-        const cont_bb: LBasicBlock = LBasicBlock::append(cur_fn, "cu.cont");
-        const lpad_bb: LBasicBlock = LBasicBlock::append(cur_fn, "cu.lpad");
-        const done_bb: LBasicBlock = LBasicBlock::append(cur_fn, "cu.done");
-
-        // Any function with a landing pad needs the personality attached.
-        const pers: LValue = ExprOps::get_or_decl_personality(&this.cg.llvm_module);
-        if (pers.is_valid()) { cur_fn.set_personality_fn(pers); }
-
-        // `invoke` is a terminator; the builder must be repositioned to a real
-        // block before any further emission (done below at cont_bb).
-        this.cg.builder.build_invoke(body_fty, body_ptr, arg_buf, 1, cont_bb, lpad_bb, "");
-        libc::free(arg_buf);
-
-        const false_val: LValue = LType::const_int(bool_ty, 0, false);
-        const true_val: LValue = LType::const_int(bool_ty, 1, false);
-
-        // Normal edge: body returned; nothing was caught.
-        this.cg.builder.position_at_end(cont_bb);
-        this.cg.builder.build_br(done_bb);
-
-        // Unwind edge: catch-all landing pad.  The landingpad must be the first
-        // non-phi instruction in the block.  No `set_cleanup` - the catch
-        // clause alone makes this the phase-1 handler.
-        this.cg.builder.position_at_end(lpad_bb);
-        const lpad_ty: LType = ExprOps::landingpad_type();
-        const lp: LValue = this.cg.builder.build_landing_pad(lpad_ty, 1, "cu.eh");
-        lp.add_clause(LType::const_pointer_null(ptr_ty));
-        // The catch has taken the panic: the runtime's `__cryo_panic_caught`
-        // ends its unwind, so a panic raised after this is not one raised
-        // while another unwinds.  Only here: an unwinder may install the
-        // handler's pad before it runs the cleanups below it.
-        const caught_ty: LType = LType::function_type(LType::void_type(), null, 0, false);
-        mut caught_fn: LValue = this.cg.llvm_module.get_named_function(MangledName::new("__cryo_panic_caught"));
-        if (!caught_fn.is_valid()) {
-            caught_fn = this.cg.llvm_module.add_function(MangledName::new("__cryo_panic_caught"), caught_ty);
-        }
-        this.cg.builder.build_call(caught_ty, caught_fn, null, 0, "");
-        this.cg.builder.build_br(done_bb);
-
-        // Merge: caught flag.
-        this.cg.builder.position_at_end(done_bb);
-        const phi: LValue = this.cg.builder.build_phi(bool_ty, "cu.caught");
-        const vals_buf: mut void* = libc::malloc(16);
-        const vals: mut (mut void*)* = vals_buf as mut (mut void*)*;
-        vals[0] = false_val.raw;
-        vals[1] = true_val.raw;
-        const blks_buf: mut void* = libc::malloc(16);
-        const blks: mut (mut void*)* = blks_buf as mut (mut void*)*;
-        blks[0] = cont_bb.raw;
-        blks[1] = lpad_bb.raw;
-        phi.add_incoming(vals_buf, blks_buf, 2);
-        libc::free(vals_buf);
-        libc::free(blks_buf);
-
-        out.value = phi;
-        out.is_lvalue = false;
-        return out;
+        const body: LValue = this.dispatch.codegen_rvalue(visitor, node.arguments[0]);
+        const data: LValue = this.dispatch.codegen_rvalue(visitor, node.arguments[1]);
+        if (!body.is_valid() || !data.is_valid()) { return Emitted::rvalue(LValue::null()); }
+        return Emitted::rvalue(this.cg.expr_ops.emit_try_catch(body, data, e.span));
     }
 
     /// The callee's Cryo `FunctionType` when an argument MIGHT need the Win64
