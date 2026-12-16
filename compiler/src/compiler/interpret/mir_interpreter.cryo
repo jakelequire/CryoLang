@@ -13,7 +13,7 @@ import compiler::interpret::machine::{ Located, Machine, MachineArgument };
 import compiler::interpret::memory::{ AccessFault, Address, AllocationKind, Cell, Scalar };
 import compiler::interpret::mir_frame::{ MirFrame };
 import compiler::interpret::outcome::{ Stop };
-import compiler::mir::body::{ MirBody };
+import compiler::mir::body::{ MirBody, MirLocalId };
 import compiler::resolver::decl_index::{ OverloadId };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
 import compiler::resolver::lang_item::{ LangItem };
@@ -45,6 +45,7 @@ type struct MirInterpreter {
     /// `step_limit` steps.
     static new(ctx: mut CompilationContext*, step_limit: u64) -> MirInterpreter {
         ctx.mir_bodies.link();
+        if (!ctx.options.mir_phase.drops_are_conditional()) { ctx.mir_bodies.add_releases(ctx); }
         return MirInterpreter { machine: Machine::new(ctx, step_limit), depth: 0 };
     }
 
@@ -199,21 +200,35 @@ type struct MirInterpreter {
 
     // ---- Releases ----
 
-    /// Release the value of type `t` at `place`, and whatever of it still
-    /// holds anything: its type's destructor, then its parts.  The place
-    /// holds nothing afterwards.
+    /// Release the whole value of type `t` at `place` by running the body
+    /// that releases its type.
     release(mut &this, place: Address, t: TypeRef, span: SourceSpan) -> Result<(), Stop> {
+        const body: MirBody* = this.machine.ctx.mir_bodies.release_body(t);
+        if (body == null) { return Result::Err(Machine::violation("a release of a type with nothing to release", span)); }
+        if (this.machine.ctx.destructor_of(t) != null) { this.machine.trace_release(t, span); }
+        const value: MirArgument = MirArgument {
+            value: MirValue::One(Scalar::Pointer(place)), argument_type: body.local(MirLocalId { index: 1 }).local_type,
+        };
+        this.call_body(body, [value], span)?;
+        this.machine.memory.mark_moved(place, this.machine.layout.cells(t));
+        return Result::Ok(());
+    }
+
+    /// Release what the place of type `t` at `place` still holds: by its
+    /// type's destructor and then its parts where the value is whole, else
+    /// by the parts that are there.  The place holds nothing afterwards.
+    release_held(mut &this, place: Address, t: TypeRef, span: SourceSpan) -> Result<(), Stop> {
         const cells: i64 = this.machine.layout.cells(t);
-        if (!this.machine.needs_drop(t) || !this.machine.memory.holds_any(place, cells)) { return Result::Ok(()); }
-        const destructor: FunctionDecl* = this.machine.destructor_of(t);
-        if (destructor != null) {
+        if (!this.machine.ctx.needs_release(t) || !this.machine.memory.holds_any(place, cells)) { return Result::Ok(()); }
+        const destructor: FunctionDecl* = this.machine.ctx.destructor_of(t);
+        if (destructor != null && this.machine.holds_whole(place, t, span)?) {
             this.machine.trace_release(t, span);
             const receiver: TypeRef = DeclarationNode::var_of(destructor.parameters[0]).resolved_type;
             const value: MirArgument = MirArgument { value: MirValue::One(Scalar::Pointer(place)), argument_type: receiver };
             this.call_function(destructor.overload_entry, [value], destructor.resolved_return_type, span)?;
         }
         const parts: [Located] = this.machine.parts(place, t, span)?;
-        for (mut i: i64 = 0; i < parts.length(); i++) { this.release(parts[i].address, parts[i].held, span)?; }
+        for (mut i: i64 = 0; i < parts.length(); i++) { this.release_held(parts[i].address, parts[i].held, span)?; }
         this.machine.memory.mark_moved(place, cells);
         return Result::Ok(());
     }

@@ -30,8 +30,6 @@ import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId, DefKey };
 import compiler::types::{ FloatKind, TypeKind };
 import compiler::types::arena::{ TypeArena };
-import compiler::types::ownership::{ OwnershipQuery };
-import compiler::types::trait_checker::{ TraitChecker };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
 import std::collections::hashmap::{ HashMap };
@@ -308,33 +306,6 @@ type struct Machine {
 
     // ---- Ownership ----
 
-    is_copy(&this, t: TypeRef) -> boolean {
-        return OwnershipQuery::is_copy(this.ctx.type_arena, this.ctx.generic_registry, this.ctx.intern_table, t);
-    }
-
-    needs_drop(&this, t: TypeRef) -> boolean {
-        return OwnershipQuery::needs_drop(this.ctx.type_arena, this.ctx.generic_registry, this.ctx.intern_table, t);
-    }
-
-    /// The `drop` of the `Drop` implementation for `t`, or null when `t`
-    /// has none: the implementation the trait checker selects for `t`, and
-    /// in it the method at the trait's `drop` slot.
-    destructor_of(&this, t: TypeRef) -> FunctionDecl* {
-        if (this.is_copy(t)) { return null; }
-        const drop_method: DefId = this.ctx.generic_registry.wellknown(LangItem::DropDrop);
-        if (!drop_method.is_valid()) { return null; }
-        const checker: TraitChecker = TraitChecker::new(this.ctx.type_arena, this.ctx.generic_registry,
-            this.ctx.intern_table, this.ctx.diagnostics, this.ctx.type_resolver);
-        const block: mut ImplBlock* = checker.select_impl(this.ctx.defs.parent_of(drop_method), t, 0);
-        if (block == null) { return null; }
-        const method_decl: DeclarationNode* = this.ctx.generic_registry.trait_item_method(block,
-            this.ctx.generic_registry.trait_item_position(drop_method));
-        if (method_decl == null) { return null; }
-        const method: MethodDecl* = DeclarationNode::method_of(method_decl);
-        if (method == null) { return null; }
-        return DeclarationNode::fn_of(method.func);
-    }
-
     /// Trace the destructor of a value of type `t` running for a release
     /// written at `span`.
     trace_release(mut &this, t: TypeRef, span: SourceSpan) -> void {
@@ -344,6 +315,18 @@ type struct Machine {
     /// Trace entering `function_`.
     trace_entry(mut &this, function_: FunctionDecl*) -> void {
         if (this.trace.covers(function_.body.span)) { this.errors.append(this.trace.entered(function_).as_str()); }
+    }
+
+    /// Whether every part of the value of type `t` at `place` is there.
+    holds_whole(&this, place: Address, t: TypeRef, span: SourceSpan) -> Result<boolean, Stop> {
+        const cells: i64 = this.layout.cells(t);
+        if (cells == 0) { return Result::Ok(true); }
+        if (!this.memory.holds_any(place, cells)) { return Result::Ok(false); }
+        const parts: [Located] = this.parts(place, t, span)?;
+        for (mut i: i64 = 0; i < parts.length(); i++) {
+            if (!this.holds_whole(parts[i].address, parts[i].held, span)?) { return Result::Ok(false); }
+        }
+        return Result::Ok(true);
     }
 
     /// The parts of the value of type `t` at `place` that are released
@@ -521,12 +504,14 @@ type struct Machine {
                 this.integer_result(text.length() as u64, result, span)
             }
             "vprintf" => {
-                const text: String = this.formatted(&this.listed_arguments(values, 0, span)?, 0, span)?;
+                const listed: [MachineArgument] = this.listed_arguments(values, 0, span)?;
+                const text: String = this.formatted(&listed, 0, span)?;
                 this.output.append(text.as_str());
                 this.integer_result(text.length() as u64, result, span)
             }
             "vasprintf" => {
-                const text: String = this.formatted(&this.listed_arguments(values, 1, span)?, 0, span)?;
+                const listed: [MachineArgument] = this.listed_arguments(values, 1, span)?;
+                const text: String = this.formatted(&listed, 0, span)?;
                 const block: Address = this.memory.allocate_heap(text.length() + 1);
                 this.memory.shape(block.allocation, this.layout.byte());
                 this.write_text(block, text.as_str());
@@ -732,12 +717,12 @@ type struct Machine {
     free(mut &this, address: Address, span: SourceSpan) -> Result<(), Stop> {
         if (address.is_null()) { return Result::Ok(()); }
         const allocation: i64 = address.allocation;
-        match (this.memory.allocations[allocation].kind) {
+        if (!this.memory.is_live(allocation)) {
+            return Result::Err(Machine::violation("`free` of a heap block already freed", span));
+        }
+        match (this.memory.allocation(allocation).kind) {
             AllocationKind::Heap => { }
             _ => { return Result::Err(Machine::violation("`free` of storage the allocator did not give", span)); }
-        }
-        if (!this.memory.allocations[allocation].live) {
-            return Result::Err(Machine::violation("`free` of a heap block already freed", span));
         }
         if (address.offset != 0) {
             return Result::Err(Machine::violation("`free` of an address inside a heap block", span));
@@ -753,11 +738,11 @@ type struct Machine {
         const block: Address = this.memory.allocate_heap(bytes);
         if (block.is_null() || address.is_null()) { return Result::Ok(block); }
         const old: i64 = address.allocation;
-        const element: Element = this.memory.allocations[old].element;
+        const element: Element = this.memory.allocation(old).element;
         if (element.cells > 0) {
             this.memory.shape(block.allocation, element);
-            mut cells: i64 = this.memory.allocations[old].length;
-            if (this.memory.allocations[block.allocation].length < cells) { cells = this.memory.allocations[block.allocation].length; }
+            mut cells: i64 = this.memory.allocation(old).cells.length();
+            if (this.memory.allocation(block.allocation).cells.length() < cells) { cells = this.memory.allocation(block.allocation).cells.length(); }
             const fault: AccessFault = this.memory.copy(block, Address::at(old, 0), cells);
             if (!fault.is_none()) { return Result::Err(Machine::fault(fault, span)); }
         }
@@ -770,7 +755,7 @@ type struct Machine {
     /// The byte of `address`'s allocation its cell starts at; none for a
     /// cell inside an enum's payload, an optional or a union.
     byte_offset(&this, address: Address) -> Option<i64> {
-        const element: Element = this.memory.allocations[address.allocation].element;
+        const element: Element = this.memory.allocation(address.allocation).element;
         // A block no typed access has reached holds no cells, and an
         // address into it is its start.
         const cells: i64 = if (element.cells > 0) { element.cells } else { 1 };
@@ -783,7 +768,7 @@ type struct Machine {
     /// How many cells from `address` on the next `bytes` bytes are, or why
     /// they are no whole number of them.
     private cells_spanning(&this, address: Address, bytes: i64, span: SourceSpan) -> Result<i64, Stop> {
-        const element: Element = this.memory.allocations[address.allocation].element;
+        const element: Element = this.memory.allocation(address.allocation).element;
         match (this.byte_offset(address)) {
             Option::Some(start) if (element.bytes > 0) => {
                 const end: i64 = start + bytes;
@@ -815,8 +800,8 @@ type struct Machine {
         this.shape_as_pointed(source, target_type);
         this.shape_as_pointed(target, target_type);
         this.shape_as_pointed(target, source_type);
-        this.memory.shape(target.allocation, this.memory.allocations[source.allocation].element);
-        if (this.memory.allocations[source.allocation].element.cells == 0) {
+        this.memory.shape(target.allocation, this.memory.allocation(source.allocation).element);
+        if (this.memory.allocation(source.allocation).element.cells == 0) {
             return Result::Err(Machine::not_covered("a byte copy from storage nothing typed has reached", span));
         }
         const cells: i64 = this.cells_spanning(source, bytes, span)?;
@@ -832,7 +817,7 @@ type struct Machine {
     /// Read again, as the numbers `target`'s own type holds, the `cells`
     /// whose bytes came from numbers of another type.
     private reread_numbers(mut &this, target: Address, cells: i64) -> void {
-        const element: Element = this.memory.allocations[target.allocation].element;
+        const element: Element = this.memory.allocation(target.allocation).element;
         for (mut i: i64 = 0; i < cells; i++) {
             const at: Address = target.plus(i);
             const held: TypeRef = this.layout.cell_type(element.element_type, at.offset % element.cells);
@@ -873,7 +858,7 @@ type struct Machine {
         if (bytes == 0) { return Result::Ok(()); }
         if (target.is_null()) { return Result::Err(Machine::fault(AccessFault::NullAddress, span)); }
         this.shape_as_pointed(target, target_type);
-        const element: Element = this.memory.allocations[target.allocation].element;
+        const element: Element = this.memory.allocation(target.allocation).element;
         if (element.cells == 0) { return Result::Err(Machine::not_covered("a `memset` of storage nothing typed has reached", span)); }
         const cells: i64 = this.cells_spanning(target, bytes, span)?;
         for (mut i: i64 = 0; i < cells; i++) {

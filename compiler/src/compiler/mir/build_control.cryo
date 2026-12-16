@@ -5,7 +5,7 @@ namespace compiler::mir::build_control;
 
 import compiler::ast::statement::{ AsmOpDir };
 import compiler::hir::body::{
-    ExpressionId, HirPattern, HirPatternKind, HirStatement, HirStatementKind, LoopId, PatternId, ScopeId
+    ExpressionId, HirPattern, HirPatternKind, HirStatement, HirStatementKind, LocalId, LoopId, PatternId, ScopeId
 };
 import compiler::hir::expression::{
     AssemblyPiece, HirAssembly, HirBlock, HirExpression, HirExpressionKind, HirIf, HirLiteral, HirLoop, HirReturn, UnaryOperation
@@ -63,14 +63,14 @@ implement struct MirBuilder {
     }
 
     private declaration(mut &this, pattern: PatternId, initializer: Option<ExpressionId>) -> void {
-        match (this.source.pattern(pattern).kind) {
+        match (&this.source.pattern(pattern).kind) {
             HirPatternKind::Binding(name, _) => {
                 const declared: MirLocalId = this.declare(name);
                 const scope: ScopeId = this.source.local(name).scope;
                 match (initializer) {
                     Option::Some(value) => { this.give(declared, value, scope); }
                     Option::None        => {
-                        if (this.needs_release(this.body.local(declared).local_type)) { this.schedule(scope, ScheduledKind::Release(MirPlace::of(declared))); }
+                        if (this.ctx.needs_release(this.body.local(declared).local_type)) { this.schedule(scope, ScheduledKind::Release(MirPlace::of(declared))); }
                     }
                 }
             }
@@ -90,7 +90,7 @@ implement struct MirBuilder {
             HirPatternKind::Binding(name, _) => {
                 const declared: MirLocalId = this.declare(name);
                 this.assign(MirPlace::of(declared), MirRvalue::Use(this.read(whole, taken.matched_type)));
-                if (this.needs_release(taken.matched_type)) { this.schedule(this.source.local(name).scope, ScheduledKind::Release(MirPlace::of(declared))); }
+                if (this.ctx.needs_release(taken.matched_type)) { this.schedule(this.source.local(name).scope, ScheduledKind::Release(MirPlace::of(declared))); }
             }
             HirPatternKind::Fields(parts) => {
                 for (mut i: i64 = 0; i < parts.length(); i++) { this.take_apart(parts[i].pattern, whole.field(parts[i].field)); }
@@ -109,13 +109,13 @@ implement struct MirBuilder {
     /// released after that.
     store(mut &this, target: ExpressionId, value: ExpressionId, scope: ScopeId) -> void {
         const held: TypeRef = this.type_of(target);
-        if (this.needs_release(held)) {
+        if (this.ctx.needs_release(held)) {
             const place: MirPlace = this.place(target, true);
             const made: MirLocalId = this.unscheduled(held);
             this.start_with(scope, made);
             this.give(made, value, scope);
             this.unschedule(made);
-            const displaces: boolean = this.displaces(&place);
+            const displaces: boolean = this.displaces(&place) && !this.is_taken(target);
             this.schedule_last(scope, ScheduledKind::Store(made, place, displaces));
             this.schedule_last(scope, ScheduledKind::StorageEnd(made));
             return;
@@ -145,10 +145,56 @@ implement struct MirBuilder {
         return true;
     }
 
+    /// The place `pointer::read` of the argument `id` takes a value out of.
+    taken_from(mut &this, id: ExpressionId) -> MirPlace {
+        const place: MirPlace = this.pointed_at(id);
+        this.note_taken(id, &place);
+        return place;
+    }
+
+    /// Note that the value at `place`, which `id` leads to, has another
+    /// owner.  Where that is behind a reference the bits stay, so no later
+    /// store behind the same local releases what it finds there.
+    note_taken(mut &this, id: ExpressionId, place: &MirPlace) -> void {
+        mut behind: boolean = false;
+        for (mut i: i64 = 0; i < place.projections.length(); i++) {
+            match (place.projections[i]) {
+                MirProjection::Dereference => { behind = true; }
+                _                          => { }
+            }
+        }
+        if (!behind || !this.ctx.needs_release(this.body.type_of_place(this.arena, place))) { return; }
+        match (this.root_of(id)) {
+            Option::Some(root) => { this.taken.push(root); }
+            Option::None       => { }
+        }
+    }
+
+    /// Whether a value was taken from behind the local `id` leads from.
+    private is_taken(&this, id: ExpressionId) -> boolean {
+        return match (this.root_of(id)) {
+            Option::Some(root) => { this.taken.contains(&root) }
+            Option::None       => { false }
+        };
+    }
+
+    /// The local `id` leads from: through the reference a method returns,
+    /// the one the method is called on.
+    private root_of(&this, id: ExpressionId) -> Option<LocalId> {
+        match (&this.expression(id).kind) {
+            HirExpressionKind::Local(root) => { return Option::Some(root); }
+            HirExpressionKind::Field(whole, _) | HirExpressionKind::Index(whole, _) => { return this.root_of(whole); }
+            HirExpressionKind::Dereference(read) | HirExpressionKind::Copy(read) | HirExpressionKind::Move(read)
+            | HirExpressionKind::Borrow(read, _) | HirExpressionKind::Convert(read, _) => { return this.root_of(read); }
+            HirExpressionKind::Call(call) if (!call.arguments.is_empty()) => { return this.root_of(call.arguments[0]); }
+            _ => { return Option::None; }
+        }
+    }
+
     /// Release what the place `id` holds, now.
     release_at(mut &this, id: ExpressionId) -> void {
         const place: MirPlace = this.place(id, false);
-        if (!this.needs_release(this.type_of(id))) { return; }
+        if (!this.ctx.needs_release(this.type_of(id))) { return; }
         this.consume(&MirOperand::Move(place.same()));
         this.release(place, this.unwind());
     }

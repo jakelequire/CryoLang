@@ -9,13 +9,14 @@ import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::conversion::{ Conversion };
 import compiler::hir::expression::{ BinaryOperation, UnaryOperation };
 import compiler::mir::body::{ MirBlock, MirBlockId, MirBody, MirLocalId, MirLocalKind, MirOrigin, MirPhase };
+import compiler::mir::dataflow::{ Flow, FlowAnalysis, FlowJoin };
 import compiler::mir::instruction::{
     MirAggregateKind, MirAssemblyValue, MirCall, MirCallee, MirCheck, MirConstant, MirConstantValue, MirOperand,
     MirPlace, MirProjection, MirRvalue, MirStatementKind, MirTerminatorKind, MirUnwind
 };
+import compiler::mir::printer::{ MirPrinter };
 import compiler::types::{ TypeKind };
 import compiler::types::arena::{ TypeArena };
-import compiler::types::ownership::{ OwnershipQuery };
 import compiler::types::compound::{ FunctionType };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
@@ -27,6 +28,27 @@ import std::fmt::{ Display };
 type struct MirFault {
     reason: String;
     span:   SourceSpan;
+}
+
+/// The locals whose storage is there, of those whose storage starts.
+type struct StorageFlow { body: MirBody*; }
+
+implement trait FlowAnalysis for StorageFlow {
+    join(&this) -> FlowJoin { return FlowJoin::Every; }
+
+    entry(&this) -> BitSet { return BitSet::empty(this.body.locals.length()); }
+
+    statement(&this, held: mut &BitSet, block: i64, position: i64) -> void {
+        match (&this.body.blocks[block].statements[position].kind) {
+            MirStatementKind::StorageLive(local) => { held.insert(local.index as i64); }
+            MirStatementKind::StorageDead(local) => { held.remove(local.index as i64); }
+            _ => { }
+        }
+    }
+
+    terminator(&this, held: mut &BitSet, block: i64) -> void { }
+
+    completed(&this, held: mut &BitSet, block: i64) -> void { }
 }
 
 type struct MirVerifier {
@@ -61,6 +83,14 @@ type struct MirVerifier {
             if (inner.is_some()) { return inner; }
         }
         return Option::None;
+    }
+
+    /// Report a body that breaks a rule as an error of the compiler's own.
+    static check(ctx: mut CompilationContext*, body: MirBody*) -> void {
+        match (MirVerifier::verify(ctx, body)) {
+            Option::Some(fault) => { ctx.ice_at(f"a wrong {body.phase.spelling()} body: {fault.reason}\n{MirPrinter::print(ctx, body)}", fault.span); }
+            Option::None        => { }
+        }
     }
 
     private refuse<T>(mut &this, reason: T) -> void where T: Display {
@@ -174,77 +204,34 @@ type struct MirVerifier {
 
     /// Check every instruction, knowing which storage is there at each.
     private instructions(mut &this) -> void {
-        const size: i64 = this.body.locals.length();
-        // What is live where each block starts; nothing is known of one not
-        // reached yet.
-        mut starts: [Option<BitSet>] = [];
-        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) { starts.push(Option::None); }
-        starts[0] = Option::Some(BitSet::empty(size));
-        mut left: [i64] = [0];
-        while (!left.is_empty()) {
-            const b: i64 = left.pop().unwrap();
-            this.start_at(&starts, b);
-            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) { this.follow(&this.body.blocks[b].statements[s].kind); }
-            const next: [MirBlockId] = this.body.blocks[b].terminator.kind.successors();
-            for (mut i: i64 = 0; i < next.length(); i++) {
-                const to: i64 = next[i].index as i64;
-                const changed: boolean = match (&starts[to]) {
-                    Option::Some(known) => { known.intersect(&this.live) }
-                    Option::None        => {
-                        mut first: BitSet = BitSet::empty(size);
-                        first.copy_from(&this.live);
-                        starts[to] = Option::Some(first);
-                        true
-                    }
-                };
-                if (changed) { left.push(to); }
-            }
-        }
+        const storage: StorageFlow = StorageFlow { body: this.body };
+        const flow: Flow = Flow::solve(this.body, &storage);
         for (mut b: i64 = 0; b < this.body.blocks.length() && this.fault.is_none(); b++) {
             this.block = b;
-            this.start_at(&starts, b);
+            this.live = flow.start(b).unwrap();
             for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) {
                 this.origin = this.body.blocks[b].statements[s].origin;
                 this.statement(&this.body.blocks[b].statements[s].kind);
-                this.follow(&this.body.blocks[b].statements[s].kind);
+                storage.statement(&this.live, b, s);
             }
             this.origin = this.body.blocks[b].terminator.origin;
             this.terminator(&this.body.blocks[b].terminator.kind);
         }
-        for (mut b: i64 = 0; b < this.body.blocks.length() && this.fault.is_none(); b++) { this.joins(&starts, b); }
+        for (mut b: i64 = 0; b < this.body.blocks.length() && this.fault.is_none(); b++) { this.joins(&storage, &flow, b); }
     }
 
     /// Every way into a block has the same storage there, but for the ways
     /// into cleanup, which ends none.
-    private joins(mut &this, starts: &[Option<BitSet>], block: i64) -> void {
+    private joins(mut &this, storage: &StorageFlow, flow: &Flow, block: i64) -> void {
         this.block = block;
         this.origin = this.body.blocks[block].terminator.origin;
+        this.live = flow.start(block).unwrap();
+        for (mut s: i64 = 0; s < this.body.blocks[block].statements.length(); s++) { storage.statement(&this.live, block, s); }
         const next: [MirBlockId] = this.body.blocks[block].terminator.kind.successors();
         for (mut i: i64 = 0; i < next.length(); i++) {
             const to: i64 = next[i].index as i64;
             if (this.body.blocks[to].cleanup) { continue; }
-            this.start_at(starts, block);
-            for (mut s: i64 = 0; s < this.body.blocks[block].statements.length(); s++) { this.follow(&this.body.blocks[block].statements[s].kind); }
-            match (&starts[to]) {
-                Option::Some(known) => { this.require(!this.live.intersect(&known), f"the jump to bb{to} leaves storage started that another way there does not"); }
-                Option::None        => { }
-            }
-        }
-    }
-
-    private start_at(mut &this, starts: &[Option<BitSet>], block: i64) -> void {
-        match (&starts[block]) {
-            Option::Some(known) => { this.live.copy_from(&known); }
-            Option::None        => { }
-        }
-    }
-
-    /// Change `live` as `statement` does.
-    private follow(mut &this, statement: &MirStatementKind) -> void {
-        match (statement) {
-            MirStatementKind::StorageLive(local) => { this.live.insert(local.index as i64); }
-            MirStatementKind::StorageDead(local) => { this.live.remove(local.index as i64); }
-            _ => { }
+            this.require(!this.live.copy().intersect(&flow.start(to).unwrap()), f"the jump to bb{to} leaves storage started that another way there does not");
         }
     }
 
@@ -289,7 +276,7 @@ type struct MirVerifier {
         match (operand) {
             MirOperand::Copy(place) => {
                 const held: TypeRef = this.place(&place)?;
-                this.require(this.copies(held), f"a value of type `{this.spelled(held)}`, which is not `Copy`, is copied");
+                this.require(this.ctx.is_copy(held), f"a value of type `{this.spelled(held)}`, which is not `Copy`, is copied");
                 return Option::Some(held);
             }
             MirOperand::Move(place) | MirOperand::Take(place) => { return this.place(&place); }
@@ -298,10 +285,6 @@ type struct MirVerifier {
                 return Option::Some(constant.constant_type);
             }
         }
-    }
-
-    private copies(&this, held: TypeRef) -> boolean {
-        return OwnershipQuery::is_copy(this.arena, this.ctx.generic_registry, this.ctx.intern_table, held);
     }
 
     private constant(mut &this, constant: MirConstant) -> void {
@@ -478,7 +461,6 @@ type struct MirVerifier {
                 }
             }
             MirStatementKind::Displace(local, place) => {
-                this.require(this.body.phase.drops_are_conditional(), "a value that may not be there is displaced");
                 this.used(local);
                 if (this.is_local(local)) { this.expect(this.place(&place), this.body.local(local).local_type, "the value displaced"); }
             }

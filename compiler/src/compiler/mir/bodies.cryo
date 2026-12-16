@@ -4,10 +4,16 @@ namespace compiler::mir::bodies;
 
 import compiler::hir::body::{ BodyOwner };
 import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, MethodDecl };
+import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::mir::body::{ MirBody };
+import compiler::mir::drop_glue::{ DropGlue };
+import compiler::mir::instruction::{ MirTerminatorKind };
+import compiler::mir::verifier::{ MirVerifier };
 import compiler::resolver::decl_index::{ DeclarationIndex, OverloadId };
 import compiler::resolver::res::{ DefId, DefKey, DefTable };
 import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::type_ref::{ TypeKey, TypeRef };
 import std::collections::hashmap::{ HashMap };
 
 type struct MirBodies {
@@ -20,11 +26,14 @@ type struct MirBodies {
     /// the program is whole (`link`).
     private functions: HashMap<u32, i64>;
     private globals:   HashMap<DefKey, i64>;
+    /// The bodies that release values, by the type they release.
+    private releases:  HashMap<TypeKey, i64>;
 
     static new(defs: DefTable*, index: mut DeclarationIndex*) -> MirBodies {
         return MirBodies {
             defs: defs, index: index, bodies: [],
             functions: HashMap::<u32, i64>::new(), globals: HashMap::<DefKey, i64>::new(),
+            releases: HashMap::<TypeKey, i64>::new(),
         };
     }
 
@@ -34,6 +43,7 @@ type struct MirBodies {
         const position: i64 = this.bodies.length();
         match (body.owner) {
             BodyOwner::Global(definition) => { this.globals.insert(this.defs.table_key(definition), position); }
+            BodyOwner::Release(released) => { this.releases.insert(released.table_key(), position); }
             BodyOwner::Function(_) | BodyOwner::Lambda => { }
         }
         this.bodies.push(body);
@@ -51,6 +61,40 @@ type struct MirBodies {
                 }
                 _ => { }
             }
+        }
+    }
+
+    /// Make the body that releases each type some body releases.  One made
+    /// here releases the types of its parts in turn.
+    add_releases(mut &this, ctx: mut CompilationContext*) -> void {
+        for (mut i: i64 = 0; i < this.bodies.length(); i++) {
+            mut released: [TypeRef] = [];
+            MirBodies::find_released(ctx.type_arena, &this.bodies[i], &released);
+            for (t in released) {
+                if (!ctx.needs_release(t) || this.release_body(t) != null) { continue; }
+                this.add(DropGlue::of(ctx, t));
+                MirVerifier::check(ctx, this.release_body(t));
+            }
+        }
+    }
+
+    /// Add the types `body` and the lambdas written in it release.
+    private static find_released(arena: TypeArena*, body: &MirBody, released: mut &[TypeRef]) -> void {
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            match (&body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Drop(drop) => { released.push(body.type_of_place(arena, &drop.place)); }
+                _                             => { }
+            }
+        }
+        for (mut i: i64 = 0; i < body.nested.length(); i++) { MirBodies::find_released(arena, &body.nested[i], released); }
+    }
+
+    /// The body that releases a value of type `released`, or null for one
+    /// no body releases.  Good until another body is kept.
+    release_body(&this, released: TypeRef) -> MirBody* {
+        match (this.releases.get(&released.table_key())) {
+            Option::Some(position) => { return &this.bodies[position]; }
+            Option::None           => { return null; }
         }
     }
 

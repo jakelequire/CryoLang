@@ -124,10 +124,12 @@ type enum AllocationKind {
     Heap;
 }
 
-/// One allocation: a run of cells in the memory's table.
+/// One allocation, its cells its own.
 type struct Allocation {
-    start:  i64;
-    length: i64;
+    /// The number addresses into it hold, which no other allocation of the
+    /// run has.
+    number: i64;
+    cells:  [Cell];
     live:   boolean;
     kind:   AllocationKind;
     /// The allocation's size in bytes: a heap block's as the allocator was
@@ -171,31 +173,66 @@ implement enum AccessFault {
     }
 }
 
-/// The cells and allocations of one run.
+/// The allocations of one run.
 type struct Memory {
-    cells:       [Cell];
-    allocations: [Allocation];
+    /// What is live, and the places of what has ended, which the next
+    /// allocations take.  An allocation's number holds its place in the low
+    /// half, and above it how many the place held before.
+    private places: [Allocation];
+    private free:   [i64];
+    /// What an ended allocation is seen as.
+    private ended:  Allocation;
 
     /// The most bytes a 64-bit host can address, so the largest heap block
     /// one can give.
     const ADDRESSABLE: i64 = 1 << 47;
 
+    /// The part of an allocation's number that is its place.
+    private const PLACE: i64 = (1 << 32) - 1;
+
     static new() -> Memory {
-        return Memory { cells: [], allocations: [] };
+        return Memory {
+            places: [], free: [],
+            ended: Allocation { number: -1, cells: [], live: false, kind: AllocationKind::Heap, bytes: 0, element: Element::none() },
+        };
+    }
+
+    /// The allocation `number` names.
+    allocation(&this, number: i64) -> &Allocation {
+        if (!this.is_live(number)) { return &this.ended; }
+        return &this.places[number & Memory::PLACE];
+    }
+
+    private live(mut &this, number: i64) -> mut &Allocation { return &this.places[number & Memory::PLACE]; }
+
+    private add(mut &this, element: Element, bytes: i64, kind: AllocationKind) -> i64 {
+        match (this.free.pop()) {
+            Option::Some(place) => {
+                const reused: mut &Allocation = &this.places[place];
+                reused.number += Memory::PLACE + 1;
+                reused.live = true;
+                reused.kind = kind;
+                reused.bytes = bytes;
+                reused.element = element;
+                return reused.number;
+            }
+            Option::None => {
+                const number: i64 = this.places.length();
+                this.places.push(Allocation { number: number, cells: [], live: true, kind: kind, bytes: bytes, element: element });
+                return number;
+            }
+        }
+    }
+
+    private static fill(cells: mut &[Cell], count: i64) -> void {
+        for (mut i: i64 = 0; i < count; i++) { cells.push(Cell::uninitialised()); }
     }
 
     /// A new allocation of `count` uninitialised elements of `element`.
     allocate(mut &this, element: Element, count: i64, kind: AllocationKind) -> i64 {
-        const start: i64 = this.cells.length();
-        const length: i64 = count * element.cells;
-        for (mut i: i64 = 0; i < length; i++) {
-            this.cells.push(Cell::uninitialised());
-        }
-        this.allocations.push(Allocation {
-            start: start, length: length, live: true, kind: kind,
-            bytes: count * element.bytes, element: element,
-        });
-        return this.allocations.length() - 1;
+        const made: i64 = this.add(element, count * element.bytes, kind);
+        Memory::fill(&this.live(made).cells, count * element.cells);
+        return made;
     }
 
     /// A heap block of `bytes` bytes, or null for more than a host can give.
@@ -203,70 +240,51 @@ type struct Memory {
     /// type (`shape`).
     allocate_heap(mut &this, bytes: i64) -> Address {
         if (bytes < 0 || bytes > Memory::ADDRESSABLE) { return Address::null(); }
-        this.allocations.push(Allocation {
-            start: this.cells.length(), length: 0, live: true, kind: AllocationKind::Heap,
-            bytes: bytes, element: Element::none(),
-        });
-        return Address::at(this.allocations.length() - 1, 0);
+        return Address::at(this.add(Element::none(), bytes, AllocationKind::Heap), 0);
     }
 
     /// Give the heap block `allocation`, if it has no element type yet,
     /// elements of `element`: as many as its size holds, uninitialised.
     /// Any other allocation, and a block already shaped, is left as it is.
     shape(mut &this, allocation: i64, element: Element) -> void {
-        if (allocation < 0 || element.cells <= 0 || element.bytes <= 0) { return; }
-        match (this.allocations[allocation].kind) {
+        if (!this.is_live(allocation) || element.cells <= 0 || element.bytes <= 0) { return; }
+        const block: mut &Allocation = this.live(allocation);
+        match (block.kind) {
             AllocationKind::Heap => { }
             _ => { return; }
         }
-        if (this.allocations[allocation].element.cells > 0 || !this.allocations[allocation].live) { return; }
-        const count: i64 = this.allocations[allocation].bytes / element.bytes;
-        const start: i64 = this.cells.length();
-        for (mut i: i64 = 0; i < count * element.cells; i++) {
-            this.cells.push(Cell::uninitialised());
-        }
-        this.allocations[allocation].start = start;
-        this.allocations[allocation].length = count * element.cells;
-        this.allocations[allocation].element = element;
+        if (block.element.cells > 0) { return; }
+        Memory::fill(&block.cells, block.bytes / element.bytes * element.cells);
+        block.element = element;
     }
 
     /// Make `allocation` read-only, as a string literal's bytes are.
     seal(mut &this, allocation: i64) -> void {
-        this.allocations[allocation].kind = AllocationKind::Literal;
+        this.live(allocation).kind = AllocationKind::Literal;
     }
 
     /// End `allocation`: every later access through an address into it is
-    /// refused.  The cells of the newest allocations are given back when
-    /// they are the table's last, so a run's stack does not grow without
-    /// bound.  An allocation whose cells are given back holds none from
-    /// then on: the cells it had are handed to the next allocation or heap
-    /// block made, and a range still on its record would give them back a
-    /// second time from under their new owner.
+    /// refused.  Its place is the next allocation's, under another number.
     end(mut &this, allocation: i64) -> void {
-        this.allocations[allocation].live = false;
-        mut last: i64 = this.allocations.length() - 1;
-        while (last >= 0 && !this.allocations[last].live) {
-            if (this.allocations[last].length > 0) {
-                if (this.allocations[last].start + this.allocations[last].length != this.cells.length()) { return; }
-                const keep: i64 = this.allocations[last].start;
-                while (this.cells.length() > keep) { this.cells.pop(); }
-                this.allocations[last].length = 0;
-            }
-            last = last - 1;
-        }
+        if (!this.is_live(allocation)) { return; }
+        const ended: mut &Allocation = this.live(allocation);
+        ended.live = false;
+        ended.cells = [];
+        this.free.push(allocation & Memory::PLACE);
     }
 
     /// Whether `allocation` has not ended.
     is_live(&this, allocation: i64) -> boolean {
-        return allocation >= 0 && this.allocations[allocation].live;
+        if (allocation < 0) { return false; }
+        const held: &Allocation = &this.places[allocation & Memory::PLACE];
+        return held.live && held.number == allocation;
     }
 
     /// Why `address` cannot be accessed for `cells` cells, if it cannot.
     check(&this, address: Address, cells: i64) -> AccessFault {
         if (address.is_null()) { return AccessFault::NullAddress; }
-        const a: &Allocation = &this.allocations[address.allocation];
-        if (!a.live) { return AccessFault::Ended; }
-        if (address.offset < 0 || address.offset + cells > a.length) { return AccessFault::OutOfBounds; }
+        if (!this.is_live(address.allocation)) { return AccessFault::Ended; }
+        if (address.offset < 0 || address.offset + cells > this.allocation(address.allocation).cells.length()) { return AccessFault::OutOfBounds; }
         return AccessFault::None;
     }
 
@@ -274,7 +292,7 @@ type struct Memory {
     read(&this, address: Address) -> Result<Scalar, AccessFault> {
         const fault: AccessFault = this.check(address, 1);
         if (!fault.is_none()) { return Result::Err(fault); }
-        const cell: &Cell = &this.cells[this.allocations[address.allocation].start + address.offset];
+        const cell: &Cell = &this.allocation(address.allocation).cells[address.offset];
         return match (cell.state) {
             CellState::Uninitialised => { Result::Err(AccessFault::Uninitialised) }
             CellState::Moved         => { Result::Err(AccessFault::Moved) }
@@ -286,28 +304,25 @@ type struct Memory {
     write(mut &this, address: Address, value: Scalar) -> AccessFault {
         const fault: AccessFault = this.check(address, 1);
         if (!fault.is_none()) { return fault; }
-        const allocation: &Allocation = &this.allocations[address.allocation];
-        match (allocation.kind) {
+        const written: mut &Allocation = this.live(address.allocation);
+        match (written.kind) {
             AllocationKind::Literal => { return AccessFault::ReadOnly; }
             _ => { }
         }
-        const index: i64 = allocation.start + address.offset;
-        this.cells[index] = Cell::holding(value);
+        written.cells[address.offset] = Cell::holding(value);
         return AccessFault::None;
     }
 
     /// The state of the cell at `address`, which must be accessible.
     state(&this, address: Address) -> CellState {
-        return this.cells[this.allocations[address.allocation].start + address.offset].state;
+        return this.allocation(address.allocation).cells[address.offset].state;
     }
 
     /// Mark `cells` cells from `address` as moved out.
     mark_moved(mut &this, address: Address, cells: i64) -> void {
-        const start: i64 = this.allocations[address.allocation].start + address.offset;
-        for (mut i: i64 = 0; i < cells; i++) {
-            if (this.cells[start + i].state == CellState::Holding) {
-                this.cells[start + i].state = CellState::Moved;
-            }
+        const moved: mut &Allocation = this.live(address.allocation);
+        for (mut i: i64 = address.offset; i < address.offset + cells; i++) {
+            if (moved.cells[i].state == CellState::Holding) { moved.cells[i].state = CellState::Moved; }
         }
     }
 
@@ -327,9 +342,9 @@ type struct Memory {
     run(&this, address: Address, cells: i64) -> Result<[Cell], AccessFault> {
         const fault: AccessFault = this.check(address, cells);
         if (!fault.is_none()) { return Result::Err(fault); }
-        const start: i64 = this.allocations[address.allocation].start + address.offset;
+        const held: &Allocation = this.allocation(address.allocation);
         mut found: [Cell] = [];
-        for (mut i: i64 = 0; i < cells; i++) { found.push(this.cells[start + i]); }
+        for (mut i: i64 = 0; i < cells; i++) { found.push(held.cells[address.offset + i]); }
         return Result::Ok(found);
     }
 
@@ -337,12 +352,12 @@ type struct Memory {
     put(mut &this, address: Address, values: &[Cell]) -> AccessFault {
         const fault: AccessFault = this.check(address, values.length());
         if (!fault.is_none()) { return fault; }
-        match (this.allocations[address.allocation].kind) {
+        const written: mut &Allocation = this.live(address.allocation);
+        match (written.kind) {
             AllocationKind::Literal => { return AccessFault::ReadOnly; }
             _ => { }
         }
-        const start: i64 = this.allocations[address.allocation].start + address.offset;
-        for (mut i: i64 = 0; i < values.length(); i++) { this.cells[start + i] = values[i]; }
+        for (mut i: i64 = 0; i < values.length(); i++) { written.cells[address.offset + i] = values[i]; }
         return AccessFault::None;
     }
 
@@ -355,18 +370,18 @@ type struct Memory {
         if (!from_fault.is_none()) { return from_fault; }
         const to_fault: AccessFault = this.check(target, cells);
         if (!to_fault.is_none()) { return to_fault; }
-        match (this.allocations[target.allocation].kind) {
+        const read: &Allocation = this.allocation(source.allocation);
+        const written: mut &Allocation = this.live(target.allocation);
+        match (written.kind) {
             AllocationKind::Literal => { return AccessFault::ReadOnly; }
             _ => { }
         }
-        const from: i64 = this.allocations[source.allocation].start + source.offset;
-        const to: i64 = this.allocations[target.allocation].start + target.offset;
         // Overlapping runs copy in the direction that reads each cell
         // before it is overwritten.
-        if (to > from) {
-            for (mut i: i64 = cells - 1; i >= 0; i--) { this.cells[to + i] = this.cells[from + i]; }
+        if (target.offset > source.offset) {
+            for (mut i: i64 = cells - 1; i >= 0; i--) { written.cells[target.offset + i] = read.cells[source.offset + i]; }
         } else {
-            for (mut i: i64 = 0; i < cells; i++) { this.cells[to + i] = this.cells[from + i]; }
+            for (mut i: i64 = 0; i < cells; i++) { written.cells[target.offset + i] = read.cells[source.offset + i]; }
         }
         return AccessFault::None;
     }
@@ -374,9 +389,9 @@ type struct Memory {
     /// Every heap block still live: what a run leaked.
     leaked(&this) -> i64 {
         mut count: i64 = 0;
-        for (mut i: i64 = 0; i < this.allocations.length(); i++) {
-            match (this.allocations[i].kind) {
-                AllocationKind::Heap => { if (this.allocations[i].live) { count = count + 1; } }
+        for (mut i: i64 = 0; i < this.places.length(); i++) {
+            match (this.places[i].kind) {
+                AllocationKind::Heap => { if (this.places[i].live) { count = count + 1; } }
                 _ => { }
             }
         }

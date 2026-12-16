@@ -92,6 +92,11 @@ type enum MirOperand {
 }
 
 implement enum MirOperand {
+    /// Add each of `operands` to `read`.
+    private static each(operands: &[MirOperand], read: mut &[MirOperand*]) -> void {
+        for (mut i: i64 = 0; i < operands.length(); i++) { read.push(&operands[i]); }
+    }
+
     /// The place it reads, if it reads one.
     place(&this) -> Option<MirPlace> {
         return match (this) {
@@ -174,6 +179,26 @@ type enum MirAggregateKind {
     Variant(i64);
 }
 
+implement enum MirRvalue {
+    /// The operands it reads, in order.
+    operands(&this) -> [MirOperand*] {
+        mut read: [MirOperand*] = [];
+        match (this) {
+            MirRvalue::Use(operand) | MirRvalue::Unary(_, operand) | MirRvalue::Convert(operand, _) | MirRvalue::Repeat(operand) => {
+                read.push(&operand);
+            }
+            MirRvalue::Binary(_, left, right) | MirRvalue::CheckedBinary(_, left, right) => {
+                read.push(&left);
+                read.push(&right);
+            }
+            MirRvalue::Aggregate(_, operands) | MirRvalue::Intrinsic(_, _, operands) => { MirOperand::each(&operands, &read); }
+            MirRvalue::AddressOf(_) | MirRvalue::Discriminant(_) | MirRvalue::SizeOf(_) | MirRvalue::AlignOf(_)
+            | MirRvalue::StorageSizeOf(_) => { }
+        }
+        return read;
+    }
+}
+
 // ---- Statements ----
 
 type struct MirStatement {
@@ -183,7 +208,7 @@ type struct MirStatement {
 
 type enum MirStatementKind {
     Assign(MirPlace, MirRvalue);
-    /// Move what the place holds, if it holds anything, into the local.
+    /// Move what the place holds, whatever of it that is, into the local.
     Displace(MirLocalId, MirPlace);
     /// The local's storage starts, holding nothing.
     StorageLive(MirLocalId);
@@ -196,6 +221,24 @@ type enum MirStatementKind {
 }
 
 implement enum MirStatementKind {
+    /// The operands it reads, in order.
+    operands(&this) -> [MirOperand*] {
+        mut read: [MirOperand*] = [];
+        match (this) {
+            MirStatementKind::Assign(_, value)   => { return value.operands(); }
+            MirStatementKind::Assembly(assembly) => {
+                for (mut i: i64 = 0; i < assembly.operands.length(); i++) {
+                    match (&assembly.operands[i].value) {
+                        MirAssemblyValue::Read(operand) => { read.push(&operand); }
+                        MirAssemblyValue::Write(_) | MirAssemblyValue::ReadWrite(_) => { }
+                    }
+                }
+            }
+            _ => { }
+        }
+        return read;
+    }
+
     is_nothing(&this) -> boolean {
         return match (this) {
             MirStatementKind::Nop => { true }
@@ -248,6 +291,34 @@ type enum MirTerminatorKind {
 }
 
 implement enum MirTerminatorKind {
+    /// The operands it reads, in order.
+    operands(&this) -> [MirOperand*] {
+        mut read: [MirOperand*] = [];
+        match (this) {
+            MirTerminatorKind::Switch(choice) => { read.push(&choice.value); }
+            MirTerminatorKind::Call(call)     => {
+                match (&call.callee) {
+                    MirCallee::Value(callee) => { read.push(&callee); }
+                    _                        => { }
+                }
+                MirOperand::each(&call.arguments, &read);
+            }
+            MirTerminatorKind::Assert(made)   => {
+                read.push(&made.condition);
+                match (&made.check) {
+                    MirCheck::Bounds(index, length) => {
+                        read.push(&index);
+                        read.push(&length);
+                    }
+                    MirCheck::ShiftAmount(amount, _) => { read.push(&amount); }
+                    _ => { }
+                }
+            }
+            _ => { }
+        }
+        return read;
+    }
+
     /// What a panic in it does; none for one that cannot panic.
     unwind(&this) -> Option<MirUnwind> {
         return match (this) {
@@ -282,6 +353,14 @@ implement enum MirTerminatorKind {
             _                                       => { }
         }
         return next;
+    }
+
+    /// Whether `block` is where a panic in it goes on.
+    unwinds_to(&this, block: MirBlockId) -> boolean {
+        return match (this.unwind()) {
+            Option::Some(MirUnwind::Cleanup(target)) => { target.equals(block) }
+            _                                        => { false }
+        };
     }
 
     /// Go to `blocks[b]` wherever this goes to `b`.

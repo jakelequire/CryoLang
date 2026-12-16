@@ -1,8 +1,10 @@
 ///! The text form of MIR.  Every body of a project is written as text, read
 ///! back and written again, which must give the same text, and what was read
 ///! must verify.  Then the files beside the project: each under `refused/` is
-///! a body the verifier refuses, for the reason its first line gives, and
-///! each under `cleaned/` a body and what the cleanup makes of it.
+///! a body the verifier refuses, for the reason its first line gives, each
+///! under `cleaned/` a body and what the cleanup makes of it, each under
+///! `elaborated/` a body and the same with its releases decided, and each
+///! under `releases/` the body that releases a type.
 ///!
 ///! The project read back is `mir_text_of_each_construct`, or the one whose
 ///! directory is given.
@@ -12,9 +14,12 @@ namespace Main;
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::driver::compile_mode::{ CompileMode, EmittedForm };
 import compiler::driver::instance::{ CompilerConfig, CompilerInstance, ProjectBuild };
+import compiler::hir::body::{ BodyOwner };
 import compiler::hir::names::{ NamedProgram };
 import compiler::mir::body::{ MirBody };
 import compiler::mir::cleanup::{ MirCleanup };
+import compiler::mir::drop_glue::{ DropGlue };
+import compiler::mir::elaboration::{ DropElaboration };
 import compiler::mir::parser::{ MirParser };
 import compiler::mir::printer::{ MirPrinter };
 import compiler::mir::verifier::{ MirVerifier };
@@ -135,9 +140,9 @@ type struct TextCheck {
         return files.length();
     }
 
-    /// The first body of every file of `directory` is cleaned up into its
-    /// second; how many there are.
-    cleaned_bodies(mut &this, directory: PathBuf) -> i64 {
+    /// `pass` makes the first body of every file of `directory` into its
+    /// second, which verifies; how many there are.
+    changed_bodies(mut &this, directory: PathBuf, pass: (mut CompilationContext*, mut MirBody*) -> void) -> i64 {
         const files: [PathBuf] = TextCheck::files(directory);
         for (mut i: i64 = 0; i < files.length(); i++) {
             const file: Path = files[i].as_path();
@@ -145,15 +150,49 @@ type struct TextCheck {
             mut found: Option<Pair<String, [MirBody]>> = this.read(file);
             match (&found) {
                 Option::Some(read) => {
-                    MirCleanup::run(&read.second[0]);
-                    const made: String = MirPrinter::print(this.ctx, &read.second[0]);
-                    const wanted: String = MirPrinter::print(this.ctx, &read.second[1]);
-                    if (made.as_str() != wanted.as_str()) { this.fail(file, TextCheck::difference(wanted.as_str(), made.as_str())); }
+                    pass(this.ctx, &read.second[0]);
+                    this.is_wanted(file, &read.second[0], &read.second[1]);
                 }
                 Option::None => { }
             }
         }
         return files.length();
+    }
+
+    /// The body of every file of `directory` is the one that releases its
+    /// type; how many there are.
+    release_bodies(mut &this, directory: PathBuf) -> i64 {
+        const files: [PathBuf] = TextCheck::files(directory);
+        for (mut i: i64 = 0; i < files.length(); i++) {
+            const file: Path = files[i].as_path();
+            this.checked += 1;
+            const found: Option<Pair<String, [MirBody]>> = this.read(file);
+            match (&found) {
+                Option::Some(read) => {
+                    match (read.second[0].owner) {
+                        BodyOwner::Release(released) => {
+                            const made: MirBody = DropGlue::of(this.ctx, released);
+                            this.is_wanted(file, &made, &read.second[0]);
+                        }
+                        _ => { this.fail(file, String::from("it releases no type")); }
+                    }
+                }
+                Option::None => { }
+            }
+        }
+        return files.length();
+    }
+
+    private is_wanted(mut &this, file: Path, made: &MirBody, wanted: &MirBody) -> void {
+        const made_text: String = MirPrinter::print(this.ctx, made);
+        const wanted_text: String = MirPrinter::print(this.ctx, wanted);
+        if (made_text.as_str() != wanted_text.as_str()) {
+            this.fail(file, TextCheck::difference(wanted_text.as_str(), made_text.as_str()));
+        }
+        match (MirVerifier::verify(this.ctx, made)) {
+            Option::Some(fault) => { this.fail(file, f"{fault.reason}"); }
+            Option::None        => { }
+        }
     }
 }
 
@@ -189,8 +228,11 @@ function main() -> i32 {
     fmt::println(f"bodies read back: {check.checked}");
     if (arguments.length() <= 1) {
         const refused: i64 = check.refused_bodies(PathBuf::from("refused"));
-        const cleaned: i64 = check.cleaned_bodies(PathBuf::from("cleaned"));
-        fmt::println(f"{refused} refused, {cleaned} cleaned up");
+        const cleaned: i64 = check.changed_bodies(PathBuf::from("cleaned"),
+            (_ctx: mut CompilationContext*, body: mut MirBody*) -> void { MirCleanup::run(body); });
+        const elaborated: i64 = check.changed_bodies(PathBuf::from("elaborated"), DropElaboration::run);
+        const releases: i64 = check.release_bodies(PathBuf::from("releases"));
+        fmt::println(f"{refused} refused, {cleaned} cleaned up, {elaborated} elaborated, {releases} releasing a type");
     }
     fmt::println(f"MIR text checks: {check.failed} failed");
     return if (check.failed == 0 && check.checked > 0) { 0 } else { 1 };

@@ -1,0 +1,484 @@
+/// Deciding every release before the program runs.  A `Drop` as built
+/// releases what its place still holds; here one whose place surely holds
+/// its value stays, one whose place surely holds nothing goes, and one that
+/// depends on the way control came asks a flag, set where the value comes
+/// and cleared where it goes.  A value only part of which may be left is
+/// released part by part, in the order the whole would release them.
+
+namespace compiler::mir::elaboration;
+
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::mir::body::{
+    MirBlock, MirBlockId, MirBody, MirLocal, MirLocalId, MirLocalKind, MirOrigin, MirPhase, MirScopeId
+};
+import compiler::mir::cleanup::{ MirCleanup };
+import compiler::mir::initialization::{ Held, InitializationWalk, MoveEffects };
+import compiler::mir::instruction::{
+    MirConstant, MirConstantValue, MirDrop, MirOperand, MirPlace, MirProjection, MirRvalue, MirStatement,
+    MirStatementKind, MirSwitch, MirSwitchTarget, MirTerminator, MirTerminatorKind, MirUnwind
+};
+import compiler::mir::move_paths::{ MoveEffect, MoveLookup, MovePath, MovePathId, MovePathKind, MovePaths };
+import compiler::utils::bit_set::{ BitSet };
+import std::core::mem;
+
+/// A release being decided.
+type struct ReleaseSite {
+    held:    Held;
+    unwind:  MirUnwind;
+    cleanup: boolean;
+    origin:  MirOrigin;
+}
+
+/// A block that releases all of a path.
+type struct WholeRelease {
+    block: MirBlockId;
+    path:  MovePathId;
+}
+
+type struct DropElaboration {
+    ctx:      mut CompilationContext*;
+    body:     mut MirBody*;
+    paths:    MovePaths*;
+    effects:  MoveEffects*;
+    walk:     InitializationWalk;
+    /// The paths a part of which may come or go without the rest.
+    divided:  BitSet;
+    /// The flag that says whether each path holds its value, for one that
+    /// some release asks.
+    flags:    [Option<MirLocalId>];
+    /// Every block made to release a whole path, and every one built so.
+    releases: [WholeRelease];
+
+    /// Decide the releases of `body` and of the lambdas written in it.
+    static run(ctx: mut CompilationContext*, body: mut MirBody*) -> void {
+        const paths: MovePaths = MovePaths::of(ctx, body);
+        const effects: MoveEffects = MoveEffects::of(body, &paths);
+        mut elaboration: DropElaboration = DropElaboration {
+            ctx: ctx, body: body, paths: &paths, effects: &effects, walk: InitializationWalk::over(body, &paths, &effects),
+            divided: BitSet::empty(paths.paths.length()), flags: [], releases: [],
+        };
+        for (mut i: i64 = 0; i < paths.paths.length(); i++) { elaboration.flags.push(Option::None); }
+        const built: i64 = body.blocks.length();
+        elaboration.find_divided(built);
+        for (mut b: i64 = 0; b < built; b++) { elaboration.decide(b); }
+        elaboration.flag_displaced(built);
+        for (mut b: i64 = 0; b < built; b++) { elaboration.rewrite(b); }
+        elaboration.clear_released();
+        elaboration.start_flags();
+        body.phase = MirPhase::Elaborated;
+        MirCleanup::run(body);
+        for (mut i: i64 = 0; i < body.nested.length(); i++) { DropElaboration::run(ctx, &body.nested[i]); }
+    }
+
+    private path(&this, id: MovePathId) -> &MovePath { return this.paths.path(id); }
+
+    // ---- Paths that come apart ----
+
+    /// Fill `divided`.
+    private find_divided(mut &this, built: i64) -> void {
+        for (mut b: i64 = 0; b < built; b++) {
+            mut held: Held = this.walk.start(b);
+            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) {
+                this.divide(&this.effects.statements[b][s], &held);
+                this.walk.statement(&held, b, s);
+            }
+            this.divide(&this.effects.terminators[b], &held);
+            this.walk.terminator(&held, b);
+            this.divide(&this.effects.completions[b], &held);
+        }
+        // What is displaced is in the parts it was in.
+        for (mut b: i64 = 0; b < built; b++) {
+            for (mut s: i64 = 0; s < this.effects.statements[b].length(); s++) {
+                for (mut e: i64 = 0; e < this.effects.statements[b][s].length(); e++) {
+                    match (this.effects.statements[b][s][e]) {
+                        MoveEffect::Passes(from, into) => { this.divide_alike(from, into); }
+                        _                              => { }
+                    }
+                }
+            }
+        }
+    }
+
+    private divide_alike(mut &this, from: MovePathId, into: MovePathId) -> void {
+        if (this.divided.contains(from.index as i64)) { this.divided.insert(into.index as i64); }
+        for (mut i: i64 = 0; i < this.path(into).children.length(); i++) { this.divide_alike(this.path(from).children[i], this.path(into).children[i]); }
+    }
+
+    /// Note what `effects` takes apart.
+    private divide(mut &this, effects: &[MoveEffect], held: &Held) -> void {
+        for (mut i: i64 = 0; i < effects.length(); i++) {
+            match (effects[i]) {
+                MoveEffect::Gains(part)      => { this.divide_around(part, held, true); }
+                MoveEffect::Loses(part)      => { this.divide_around(part, held, false); }
+                // A value is put in its place right after.
+                MoveEffect::Passes(part, _)  => { this.divide_around(part, held, true); }
+                MoveEffect::Narrows(_, _)    => { }
+            }
+        }
+    }
+
+    /// Everything `part` is part of comes apart when it goes, and when it
+    /// comes while the rest may not be there.
+    private divide_around(mut &this, part: MovePathId, held: &Held, comes: boolean) -> void {
+        if (!comes && !this.path(part).owns) { return; }
+        mut inner: MovePathId = part;
+        mut apart: boolean = !comes;
+        while (true) {
+            const whole: MovePathId = match (this.path(inner).parent) {
+                Option::Some(parent) => { parent }
+                Option::None         => { break; }
+            };
+            for (mut i: i64 = 0; i < this.path(whole).children.length() && !apart; i++) {
+                const other: MovePathId = this.path(whole).children[i];
+                apart = !other.equals(inner) && !this.paths.holds_whole(&held.surely, other);
+            }
+            if (apart) { this.divided.insert(whole.index as i64); }
+            inner = whole;
+        }
+    }
+
+    // ---- Releases ----
+
+    /// Decide the release `block` ends with, if it does.
+    private decide(mut &this, block: i64) -> void {
+        const end: &MirTerminator = &this.body.blocks[block].terminator;
+        const released: MoveLookup = match (&end.kind) {
+            MirTerminatorKind::Drop(drop) => { this.paths.find(&drop.place) }
+            _                             => { return; }
+        };
+        const target: MirBlockId = end.kind.successors()[0];
+        const path: MovePathId = match (released) {
+            MoveLookup::Path(found) => { found }
+            // Nothing says otherwise of a place that is not followed.
+            _                       => { return; }
+        };
+        const site: ReleaseSite = ReleaseSite {
+            held: this.walk.finish(block),
+            unwind: end.kind.unwind().unwrap(), cleanup: this.body.blocks[block].cleanup, origin: end.origin,
+        };
+        if (this.paths.holds_owners(&site.held.surely, path)) {
+            this.releases.push(WholeRelease { block: MirBlockId { index: block as u32 }, path: path });
+            return;
+        }
+        const first: MirBlockId = this.release(path, &site, target);
+        this.body.blocks[block].terminator.kind = MirTerminatorKind::Goto(first);
+    }
+
+    /// The block that releases what `path` still holds and goes on to
+    /// `after`, which may be `after` itself.
+    private release(mut &this, path: MovePathId, site: &ReleaseSite, after: MirBlockId) -> MirBlockId {
+        if (!this.paths.holds_any_owner(&site.held.possibly, path)) { return after; }
+        // A variant is no value of its own.
+        if (this.paths.is_variant(path)) { return this.release_parts(path, site, after); }
+        if (this.paths.holds_owners(&site.held.surely, path)) { return this.release_whole(path, site, after); }
+        if (!this.divided.contains(path.index as i64)) { return this.when(path, site, this.release_whole(path, site, after), after); }
+        match (this.path(path).kind) {
+            MovePathKind::Value    => { return this.when(path, site, this.release_whole(path, site, after), after); }
+            MovePathKind::Parts    => {
+                const rest: MirBlockId = this.release_parts(path, site, after);
+                if (this.ctx.destructor_of(this.path(path).held) == null) { return rest; }
+                // Its destructor runs over the whole value or not at all.
+                return this.when_whole(path, site, this.release_whole(path, site, after), rest);
+            }
+            MovePathKind::Variants => {
+                const rest: MirBlockId = this.release_parts(path, site, after);
+                if (!site.held.possibly.contains(path.index as i64)) { return rest; }
+                return this.when(path, site, this.release_whole(path, site, after), rest);
+            }
+        }
+    }
+
+    private release_parts(mut &this, path: MovePathId, site: &ReleaseSite, after: MirBlockId) -> MirBlockId {
+        mut next: MirBlockId = after;
+        for (mut i: i64 = this.path(path).children.length() - 1; i >= 0; i--) { next = this.release(this.path(path).children[i], site, next); }
+        return next;
+    }
+
+    private release_whole(mut &this, path: MovePathId, site: &ReleaseSite, after: MirBlockId) -> MirBlockId {
+        const made: MirBlockId = this.add_block(site, MirTerminatorKind::Drop(MirDrop {
+            place: this.path(path).place.same(), target: after, unwind: site.unwind,
+        }));
+        this.releases.push(WholeRelease { block: made, path: path });
+        return made;
+    }
+
+    /// The block that goes to `then` when `path` holds its value, else to
+    /// `otherwise`.
+    private when(mut &this, path: MovePathId, site: &ReleaseSite, then: MirBlockId, otherwise: MirBlockId) -> MirBlockId {
+        return this.add_block(site, MirTerminatorKind::Switch(MirSwitch {
+            value: MirOperand::Copy(MirPlace::of(this.flag(path))), targets: [MirSwitchTarget { value: 0, block: otherwise }], otherwise: then,
+        }));
+    }
+
+    /// The block that goes to `then` when every part of `path` is there,
+    /// else to `otherwise`.
+    private when_whole(mut &this, path: MovePathId, site: &ReleaseSite, then: MirBlockId, otherwise: MirBlockId) -> MirBlockId {
+        if (this.paths.holds_whole(&site.held.surely, path)) { return then; }
+        match (this.path(path).kind) {
+            MovePathKind::Parts => { }
+            _                   => { return if (site.held.possibly.contains(path.index as i64)) { this.when(path, site, then, otherwise) } else { otherwise }; }
+        }
+        mut next: MirBlockId = then;
+        for (mut i: i64 = this.path(path).children.length() - 1; i >= 0; i--) { next = this.when_whole(this.path(path).children[i], site, next, otherwise); }
+        return next;
+    }
+
+    private add_block(mut &this, site: &ReleaseSite, end: MirTerminatorKind) -> MirBlockId {
+        return this.body.add_block(MirBlock {
+            statements: [], terminator: MirTerminator { kind: end, origin: site.origin }, cleanup: site.cleanup,
+        });
+    }
+
+    // ---- Flags ----
+
+    /// The flag of `path`.
+    private flag(mut &this, path: MovePathId) -> MirLocalId {
+        match (this.flags[path.index as i64]) {
+            Option::Some(made) => { return made; }
+            Option::None       => { }
+        }
+        const made: MirLocalId = this.body.add_local(MirLocal {
+            kind: MirLocalKind::DropFlag, local_type: this.ctx.type_arena.get_bool(), mutable: true,
+            span: this.body.local(this.path(path).place.local).span,
+        });
+        this.flags[path.index as i64] = Option::Some(made);
+        return made;
+    }
+
+    /// What a release asks of a value that was displaced is asked of the
+    /// place it was in.
+    private flag_displaced(mut &this, built: i64) -> void {
+        for (mut b: i64 = 0; b < built; b++) {
+            mut held: Held = this.walk.start(b);
+            for (mut s: i64 = 0; s < this.effects.statements[b].length(); s++) {
+                for (mut e: i64 = 0; e < this.effects.statements[b][s].length(); e++) {
+                    match (this.effects.statements[b][s][e]) {
+                        MoveEffect::Passes(from, into) => { this.flag_alike(from, into, &held); }
+                        _                              => { }
+                    }
+                }
+                this.walk.statement(&held, b, s);
+            }
+        }
+    }
+
+    private flag_alike(mut &this, from: MovePathId, into: MovePathId, held: &Held) -> void {
+        if (this.flags[into.index as i64].is_some() && this.may_hold(from, held) && !this.holds(from, held)) { this.flag(from); }
+        for (mut i: i64 = 0; i < this.path(into).children.length(); i++) {
+            this.flag_alike(this.path(from).children[i], this.path(into).children[i], held);
+        }
+    }
+
+    /// Whether `path`, which comes and goes as one, surely holds its value.
+    private holds(&this, path: MovePathId, held: &Held) -> boolean {
+        return match (this.path(path).kind) {
+            MovePathKind::Parts => { this.paths.holds_whole(&held.surely, path) }
+            _                   => { held.surely.contains(path.index as i64) }
+        };
+    }
+
+    private may_hold(&this, path: MovePathId, held: &Held) -> boolean {
+        return match (this.path(path).kind) {
+            MovePathKind::Parts => { this.paths.holds_any_owner(&held.possibly, path) }
+            _                   => { held.possibly.contains(path.index as i64) }
+        };
+    }
+
+    /// Add to `statements` what `effect` does to the flags, `held` being
+    /// what is known before it.
+    private follow(&this, effect: MoveEffect, held: &Held, statements: mut &[MirStatementKind]) -> void {
+        match (effect) {
+            MoveEffect::Gains(path)             => { this.set_flags(path, true, held, statements); }
+            MoveEffect::Loses(path)             => { this.set_flags(path, false, held, statements); }
+            MoveEffect::Narrows(whole, variant) => {
+                this.set_flag(whole, false, held, statements);
+                for (mut i: i64 = 0; i < this.path(whole).children.length(); i++) {
+                    const other: MovePathId = this.path(whole).children[i];
+                    if (!other.equals(variant)) { this.set_flags(other, false, held, statements); }
+                }
+            }
+            MoveEffect::Passes(from, into)      => {
+                this.pass_flags(from, into, held, statements);
+                this.set_flags(from, false, held, statements);
+            }
+        }
+    }
+
+    /// Have the flags of `path` and of its parts say whether it holds its
+    /// value.
+    private set_flags(&this, path: MovePathId, holds: boolean, held: &Held, statements: mut &[MirStatementKind]) -> void {
+        this.set_flag(path, holds, held, statements);
+        for (mut i: i64 = 0; i < this.path(path).children.length(); i++) { this.set_flags(this.path(path).children[i], holds, held, statements); }
+    }
+
+    /// The same for `path` alone.  A flag that already says so is left.
+    private set_flag(&this, path: MovePathId, holds: boolean, held: &Held, statements: mut &[MirStatementKind]) -> void {
+        match (this.flags[path.index as i64]) {
+            Option::Some(flag) => {
+                const says: boolean = if (holds) { this.holds(path, held) } else { !this.may_hold(path, held) };
+                if (!says) { statements.push(this.assignment(flag, this.truth(holds))); }
+            }
+            Option::None => { }
+        }
+    }
+
+    private pass_flags(&this, from: MovePathId, into: MovePathId, held: &Held, statements: mut &[MirStatementKind]) -> void {
+        match (this.flags[into.index as i64]) {
+            Option::Some(flag) => {
+                const value: MirOperand = if (this.holds(from, held)) { this.truth(true) }
+                    else {
+                        if (this.may_hold(from, held)) { MirOperand::Copy(MirPlace::of(this.flags[from.index as i64].unwrap())) } else { this.truth(false) }
+                    };
+                statements.push(this.assignment(flag, value));
+            }
+            Option::None => { }
+        }
+        for (mut i: i64 = 0; i < this.path(into).children.length(); i++) {
+            this.pass_flags(this.path(from).children[i], this.path(into).children[i], held, statements);
+        }
+    }
+
+    private assignment(&this, flag: MirLocalId, value: MirOperand) -> MirStatementKind {
+        return MirStatementKind::Assign(MirPlace::of(flag), MirRvalue::Use(value));
+    }
+
+    private truth(&this, holds: boolean) -> MirOperand {
+        return MirOperand::Constant(MirConstant { value: MirConstantValue::Boolean(holds), constant_type: this.ctx.type_arena.get_bool() });
+    }
+
+    // ---- The rest of the body ----
+
+    /// Keep the flags in `block`, and decide what its stores displace.
+    private rewrite(mut &this, block: i64) -> void {
+        mut held: Held = this.walk.start(block);
+        mut built: [MirStatement] = [];
+        mem::swap(&built, &this.body.blocks[block].statements);
+        mut kept: [MirStatement] = [];
+        mut position: i64 = 0;
+        for (statement in built) {
+            const origin: MirOrigin = statement.origin;
+            mut flagged: [MirStatementKind] = [];
+            this.follow_all(&this.effects.statements[block][position], &held, &flagged);
+            match (this.displaced(&statement.kind, &held)) {
+                Option::Some(kind) => { kept.push(MirStatement { kind: kind, origin: origin }); }
+                Option::None       => { kept.push(statement); }
+            }
+            DropElaboration::append(&kept, flagged, origin);
+            this.walk.statement(&held, block, position);
+            position++;
+        }
+        const origin: MirOrigin = this.body.blocks[block].terminator.origin;
+        mut leaving: [MirStatementKind] = [];
+        this.follow_all(&this.effects.terminators[block], &held, &leaving);
+        // A release clears the flags it has asked.
+        const releases: boolean = match (&this.body.blocks[block].terminator.kind) {
+            MirTerminatorKind::Goto(_) | MirTerminatorKind::Drop(_) => { true }
+            _                                                       => { false }
+        };
+        if (!releases) { DropElaboration::append(&kept, leaving, origin); }
+        this.body.blocks[block].statements = kept;
+        this.walk.terminator(&held, block);
+        this.complete(block, &held);
+    }
+
+    /// Set the flags the end of `block` changes when it goes on.
+    private complete(mut &this, block: i64, held: &Held) -> void {
+        mut arriving: [MirStatementKind] = [];
+        this.follow_all(&this.effects.completions[block], held, &arriving);
+        if (arriving.is_empty()) { return; }
+        const target: MirBlockId = match (&this.body.blocks[block].terminator.kind) {
+            MirTerminatorKind::Call(call) => { match (call.target) { Option::Some(next) => { next } Option::None => { return; } } }
+            _                             => { return; }
+        };
+        const origin: MirOrigin = this.body.blocks[block].terminator.origin;
+        mut statements: [MirStatement] = [];
+        DropElaboration::append(&statements, arriving, origin);
+        const between: MirBlockId = this.body.add_block(MirBlock {
+            statements: statements, terminator: MirTerminator { kind: MirTerminatorKind::Goto(target), origin: origin },
+            cleanup: this.body.blocks[block].cleanup,
+        });
+        match (&this.body.blocks[block].terminator.kind) {
+            MirTerminatorKind::Call(call) => { call.target = Option::Some(between); }
+            _                             => { }
+        }
+    }
+
+    private follow_all(&this, effects: &[MoveEffect], held: &Held, statements: mut &[MirStatementKind]) -> void {
+        if (effects.is_empty()) { return; }
+        mut now: Held = held.copy();
+        for (mut i: i64 = 0; i < effects.length(); i++) {
+            this.follow(effects[i], &now, statements);
+            this.walk.apply(&now, effects[i]);
+        }
+    }
+
+    private static append(statements: mut &[MirStatement], added: [MirStatementKind], origin: MirOrigin) -> void {
+        for (kind in added) { statements.push(MirStatement { kind: kind, origin: origin }); }
+    }
+
+    /// What a store that displaces a value does instead where it surely is
+    /// there, or surely is not; none for any other statement.
+    private displaced(&this, statement: &MirStatementKind, held: &Held) -> Option<MirStatementKind> {
+        match (statement) {
+            MirStatementKind::Displace(local, place) => {
+                const whole: boolean = match (this.paths.find(&place)) {
+                    MoveLookup::Path(from) => {
+                        if (!this.paths.holds_any_owner(&held.possibly, from)) { return Option::Some(MirStatementKind::Nop); }
+                        this.paths.holds_owners(&held.surely, from)
+                    }
+                    _ => { true }
+                };
+                if (whole) { return Option::Some(MirStatementKind::Assign(MirPlace::of(local), MirRvalue::Use(MirOperand::Move(place.same())))); }
+            }
+            _ => { }
+        }
+        return Option::None;
+    }
+
+    /// Clear the flags of what each block releases whole, before it does.
+    private clear_released(mut &this) -> void {
+        for (mut i: i64 = 0; i < this.releases.length(); i++) {
+            const release: WholeRelease = this.releases[i];
+            mut cleared: [MirLocalId] = [];
+            this.find_flags(release.path, &cleared);
+            const origin: MirOrigin = this.body.block(release.block).terminator.origin;
+            for (mut f: i64 = 0; f < cleared.length(); f++) {
+                this.body.block_mutable(release.block).statements.push(MirStatement { kind: this.assignment(cleared[f], this.truth(false)), origin: origin });
+            }
+        }
+    }
+
+    private find_flags(&this, path: MovePathId, found: mut &[MirLocalId]) -> void {
+        match (this.flags[path.index as i64]) {
+            Option::Some(flag) => { found.push(flag); }
+            Option::None       => { }
+        }
+        for (mut i: i64 = 0; i < this.path(path).children.length(); i++) { this.find_flags(this.path(path).children[i], found); }
+    }
+
+    /// Give each flag what it says where the body starts, in a first block
+    /// of their own.
+    private start_flags(mut &this) -> void {
+        const held: Held = this.walk.start(0);
+        const origin: MirOrigin = MirOrigin { span: this.body.local(MirLocalId::result()).span, scope: MirScopeId { index: 0 } };
+        mut started: [MirStatement] = [];
+        for (mut i: i64 = 0; i < this.flags.length(); i++) {
+            match (this.flags[i]) {
+                Option::Some(flag) => {
+                    started.push(MirStatement { kind: this.assignment(flag, this.truth(this.holds(MovePathId { index: i as u32 }, &held))), origin: origin });
+                }
+                Option::None => { }
+            }
+        }
+        if (started.is_empty()) { return; }
+        mut moved: [MirBlockId] = [];
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) { moved.push(MirBlockId { index: b as u32 }); }
+        moved[0] = MirBlockId { index: this.body.blocks.length() as u32 };
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) { this.body.blocks[b].terminator.kind.retarget(&moved); }
+        mut first: MirBlock = MirBlock {
+            statements: started, terminator: MirTerminator { kind: MirTerminatorKind::Goto(moved[0]), origin: origin }, cleanup: false,
+        };
+        mem::swap(&first, &this.body.blocks[0]);
+        this.body.add_block(first);
+    }
+}

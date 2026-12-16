@@ -1,0 +1,118 @@
+/// Which of a body's move paths hold their values at each point: surely, on
+/// every way there, or possibly, on one of them.
+
+namespace compiler::mir::initialization;
+
+import compiler::mir::body::{ MirBlock, MirBody, MirLocalId };
+import compiler::mir::dataflow::{ Flow, FlowAnalysis, FlowJoin };
+import compiler::mir::move_paths::{ MoveEffect, MovePaths };
+import compiler::utils::bit_set::{ BitSet };
+
+/// What each instruction of a body does to its paths.
+type struct MoveEffects {
+    statements:  [[[MoveEffect]]];
+    terminators: [[MoveEffect]];
+    /// What the end of each block does besides when it goes on without
+    /// unwinding.
+    completions: [[MoveEffect]];
+
+    static of(body: MirBody*, paths: &MovePaths) -> MoveEffects {
+        mut made: MoveEffects = MoveEffects { statements: [], terminators: [], completions: [] };
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            const block: &MirBlock = &body.blocks[b];
+            mut statements: [[MoveEffect]] = [];
+            for (mut s: i64 = 0; s < block.statements.length(); s++) { statements.push(paths.effects_of_statement(&block.statements[s].kind)); }
+            made.statements.push(statements);
+            made.terminators.push(paths.effects_of_terminator(&block.terminator.kind));
+            made.completions.push(paths.effects_of_completion(&block.terminator.kind));
+        }
+        return made;
+    }
+}
+
+/// The paths that hold their values, followed through a body.
+type struct Initialization {
+    body:    MirBody*;
+    paths:   MovePaths*;
+    effects: MoveEffects*;
+    /// How what holds on several ways to a block meets.
+    meeting: FlowJoin;
+
+    private follow(&this, held: mut &BitSet, effects: &[MoveEffect]) -> void {
+        for (mut i: i64 = 0; i < effects.length(); i++) { this.paths.apply(held, effects[i]); }
+    }
+}
+
+implement trait FlowAnalysis for Initialization {
+    join(&this) -> FlowJoin { return this.meeting; }
+
+    entry(&this) -> BitSet {
+        mut held: BitSet = BitSet::empty(this.paths.paths.length());
+        for (mut i: i64 = 1; i <= this.body.argument_count as i64; i++) {
+            this.paths.apply(&held, MoveEffect::Gains(MovePaths::of_local(MirLocalId { index: i as u32 })));
+        }
+        return held;
+    }
+
+    statement(&this, held: mut &BitSet, block: i64, position: i64) -> void {
+        this.follow(held, &this.effects.statements[block][position]);
+    }
+
+    terminator(&this, held: mut &BitSet, block: i64) -> void { this.follow(held, &this.effects.terminators[block]); }
+
+    completed(&this, held: mut &BitSet, block: i64) -> void { this.follow(held, &this.effects.completions[block]); }
+}
+
+/// What is known of the paths of a body at one point of it.
+type struct Held {
+    /// Those that hold their values whichever way control came.
+    surely:   BitSet;
+    /// Those that do on some way there.
+    possibly: BitSet;
+
+    copy(&this) -> Held { return Held { surely: this.surely.copy(), possibly: this.possibly.copy() }; }
+}
+
+/// Both answers for a body, and a walk through it that knows them at each
+/// instruction.
+type struct InitializationWalk {
+    surely:   Initialization;
+    possibly: Initialization;
+    known:    Flow;
+    maybe:    Flow;
+
+    static over(body: MirBody*, paths: MovePaths*, effects: MoveEffects*) -> InitializationWalk {
+        const surely: Initialization = Initialization { body: body, paths: paths, effects: effects, meeting: FlowJoin::Every };
+        const possibly: Initialization = Initialization { body: body, paths: paths, effects: effects, meeting: FlowJoin::Any };
+        return InitializationWalk {
+            surely: surely, possibly: possibly, known: Flow::solve(body, &surely), maybe: Flow::solve(body, &possibly),
+        };
+    }
+
+    /// What is known where `block` starts, which control must reach.
+    start(&this, block: i64) -> Held {
+        return Held { surely: this.known.start(block).unwrap(), possibly: this.maybe.start(block).unwrap() };
+    }
+
+    statement(&this, held: mut &Held, block: i64, position: i64) -> void {
+        this.surely.statement(&held.surely, block, position);
+        this.possibly.statement(&held.possibly, block, position);
+    }
+
+    terminator(&this, held: mut &Held, block: i64) -> void {
+        this.surely.terminator(&held.surely, block);
+        this.possibly.terminator(&held.possibly, block);
+    }
+
+    apply(&this, held: mut &Held, effect: MoveEffect) -> void {
+        this.surely.paths.apply(&held.surely, effect);
+        this.surely.paths.apply(&held.possibly, effect);
+    }
+
+    /// What is known where the end of `block` is reached.
+    finish(&this, block: i64) -> Held {
+        mut held: Held = this.start(block);
+        for (mut s: i64 = 0; s < this.surely.effects.statements[block].length(); s++) { this.statement(&held, block, s); }
+        return held;
+    }
+}

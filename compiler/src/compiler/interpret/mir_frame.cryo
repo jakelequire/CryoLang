@@ -5,6 +5,7 @@ namespace compiler::interpret::mir_frame;
 
 import compiler::ast::declaration::{ FunctionDecl, ImplBlock };
 import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::body::{ BodyOwner };
 import compiler::hir::conversion::{ Conversion };
 import compiler::hir::expression::{ BinaryOperation };
 import compiler::interpret::float::{ FloatValue };
@@ -37,12 +38,16 @@ type struct MirFrame {
     rest:        [MachineArgument];
     /// The panic being unwound, while one is.
     unwinding:   Option<Stop>;
+    /// Where the program releases the value this body releases; none for a
+    /// body written in the program.
+    released_at: Option<SourceSpan>;
 
     /// A frame for a call of `body`.  A local whose storage no instruction
     /// starts has it throughout.
     static enter(interpreter: mut MirInterpreter*, body: MirBody*) -> MirFrame {
         mut frame: MirFrame = MirFrame {
             interpreter: interpreter, machine: &interpreter.machine, body: body, storage: [], rest: [], unwinding: Option::None,
+            released_at: Option::None,
         };
         mut started: [boolean] = [];
         started.resize(body.locals.length(), false);
@@ -76,6 +81,10 @@ type struct MirFrame {
 
     /// Run the body, its parameters given `arguments`, to its result.
     run(mut &this, arguments: &[MirArgument], span: SourceSpan) -> Result<MirValue, Stop> {
+        match (this.body.owner) {
+            BodyOwner::Release(_) => { this.released_at = Option::Some(span); }
+            _                     => { }
+        }
         const declared: i64 = this.body.argument_count as i64;
         for (mut i: i64 = declared; i < arguments.length(); i++) {
             match (&arguments[i].value) {
@@ -90,11 +99,11 @@ type struct MirFrame {
         while (true) {
             const block: &MirBlock = this.body.block(current);
             for (mut i: i64 = 0; i < block.statements.length(); i++) {
-                const at: SourceSpan = block.statements[i].origin.span;
+                const at: SourceSpan = this.released_at.unwrap_or(block.statements[i].origin.span);
                 this.machine.step(at)?;
                 this.statement(&block.statements[i].kind, at)?;
             }
-            const at: SourceSpan = block.terminator.origin.span;
+            const at: SourceSpan = this.released_at.unwrap_or(block.terminator.origin.span);
             this.machine.step(at)?;
             match (this.terminator(&block.terminator.kind, at)?) {
                 Option::Some(next) => { current = next; }
@@ -199,7 +208,7 @@ type struct MirFrame {
             MirOperand::Take(place) => {
                 const from: Located = this.place(&place, span)?;
                 const value: MirValue = this.read(&from, span)?;
-                if (!this.machine.is_copy(from.held)) { this.machine.memory.mark_moved(from.address, this.machine.layout.cells(from.held)); }
+                if (!this.machine.ctx.is_copy(from.held)) { this.machine.memory.mark_moved(from.address, this.machine.layout.cells(from.held)); }
                 return Result::Ok(value);
             }
         }
@@ -436,7 +445,10 @@ type struct MirFrame {
             MirAggregateKind::Variant(variant) => { cells.push(MirFrame::variant_cell(variant)); }
             _ => { }
         }
-        for (mut i: i64 = 0; i < operands.length(); i++) { MirFrame::append(&cells, &this.operand(&operands[i], span)?); }
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            const part: MirValue = this.operand(&operands[i], span)?;
+            MirFrame::append(&cells, &part);
+        }
         // What a smaller variant or member leaves of the whole holds nothing.
         while (cells.length() < this.machine.layout.cells(held)) { cells.push(Cell::uninitialised()); }
         return Result::Ok(if (cells.is_empty()) { MirValue::Nothing } else { MirValue::Run(cells) });
@@ -549,8 +561,9 @@ type struct MirFrame {
 
     private released(mut &this, drop: &MirDrop, span: SourceSpan) -> Result<(), Stop> {
         const from: Located = this.place(&drop.place, span)?;
-        if (!this.body.phase.drops_are_conditional() && !this.machine.memory.holds_any(from.address, this.machine.layout.cells(from.held))) {
-            return Result::Err(Machine::violation("a release of a place that holds nothing", span));
+        if (this.body.phase.drops_are_conditional()) { return this.interpreter.release_held(from.address, from.held, span); }
+        if (!this.machine.holds_whole(from.address, from.held, span)?) {
+            return Result::Err(Machine::violation("a release of a place that does not hold its whole value", span));
         }
         return this.interpreter.release(from.address, from.held, span);
     }

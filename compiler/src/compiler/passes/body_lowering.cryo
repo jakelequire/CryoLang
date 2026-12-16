@@ -3,6 +3,7 @@
 namespace compiler::passes::body_lowering;
 
 import compiler::ast::bodies::{ Body };
+import compiler::ast::node_arena::{ cryo_alloc_arena_set_active };
 import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, VarDecl };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::driver::compilation_context::{ CompilationContext };
@@ -12,6 +13,7 @@ import compiler::hir::lowering::{ HirLowering, LoweringFailure };
 import compiler::hir::printer::{ HirPrinter };
 import compiler::mir::body::{ MirBody };
 import compiler::mir::builder::{ MirBuilder };
+import compiler::mir::elaboration::{ DropElaboration };
 import compiler::mir::printer::{ MirPrinter };
 import compiler::mir::verifier::{ MirVerifier };
 import compiler::modules::module_graph::{ ModuleInfo };
@@ -34,6 +36,9 @@ type struct BodyLoweringPass {
         const needed: boolean = form.is_some() || match (ctx.options.pipeline) { BodyPipeline::Mir => { true } BodyPipeline::Tree => { false } };
         if (!needed) { return PassResult::ok(); }
         const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        // A body is let go as soon as the next form is built from it, which
+        // the arena would not give back before the target ends.
+        cryo_alloc_arena_set_active(false);
         mut pass: BodyLoweringPass = BodyLoweringPass { ctx: ctx, text: String::new() };
         const globals: &Slice<VarDecl*> = ctx.bodies.globals_of_module(ctx.active_module_index);
         for (mut i: i64 = 0; i < globals.length(); i++) { pass.take(HirLowering::lower_global(ctx, globals[i])); }
@@ -49,6 +54,7 @@ type struct BodyLoweringPass {
             Option::Some(extension) => { pass.write(extension); }
             Option::None            => { }
         }
+        cryo_alloc_arena_set_active(true);
         return PassResult::from_snapshot(ctx.diagnostics, before);
     }
 
@@ -73,10 +79,11 @@ type struct BodyLoweringPass {
     /// Build the MIR of a body, check it, and keep it when the pipeline
     /// goes on from it.
     private lower(mut &this, source: HirBody*) -> void {
-        const body: MirBody = MirBuilder::build(this.ctx, source);
-        match (MirVerifier::verify(this.ctx, &body)) {
-            Option::Some(fault) => { this.ctx.ice_at(f"the MIR builder made a wrong body: {fault.reason}\n{MirPrinter::print(this.ctx, &body)}", fault.span); }
-            Option::None        => { }
+        mut body: MirBody = MirBuilder::build(this.ctx, source);
+        MirVerifier::check(this.ctx, &body);
+        if (!this.ctx.options.mir_phase.drops_are_conditional()) {
+            DropElaboration::run(this.ctx, &body);
+            MirVerifier::check(this.ctx, &body);
         }
         match (this.ctx.options.emitted_form) {
             EmittedForm::Mir => { this.text.append(MirPrinter::print(this.ctx, &body)); }

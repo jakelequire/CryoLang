@@ -23,7 +23,6 @@ import compiler::mir::instruction::{
 import compiler::mir::scopes::{ BuildScope, ScheduledKind };
 import compiler::types::{ TypeKind };
 import compiler::types::arena::{ TypeArena };
-import compiler::types::ownership::{ OwnershipQuery };
 import compiler::types::type_ref::{ TypeRef };
 import std::core::intrinsics;
 import std::core::panic::{ panic };
@@ -52,6 +51,8 @@ type struct MirBuilder {
     scopes:  [BuildScope];
     /// By `LoopId`.
     loops:   [BuildLoop];
+    /// The HIR locals a value was taken from behind so far.
+    taken:   [LocalId];
     /// The block that goes on unwinding in the caller, once one is needed.
     resume:  Option<MirBlockId>;
     /// Where the result of what has none goes, once one is needed.
@@ -63,7 +64,7 @@ type struct MirBuilder {
             ctx: ctx, arena: ctx.type_arena, source: source, body: MirBody::new(source.owner),
             current: MirBlockId { index: 0 },
             origin: MirOrigin { span: source.scopes[0].span, scope: MirScopeId { index: 0 } },
-            places: [], effects: [], scopes: [], loops: [], resume: Option::None, nothing: Option::None,
+            places: [], effects: [], scopes: [], loops: [], taken: [], resume: Option::None, nothing: Option::None,
         };
         builder.whole();
         for (mut i: i64 = 0; i < source.nested.length(); i++) {
@@ -89,11 +90,11 @@ type struct MirBuilder {
         }
         this.body.argument_count = this.source.parameters.length() as u32;
         this.enter(outermost);
-        if (this.needs_release(this.source.result)) { this.schedule(outermost, ScheduledKind::ReleaseOnUnwind(result)); }
+        if (this.ctx.needs_release(this.source.result)) { this.schedule(outermost, ScheduledKind::ReleaseOnUnwind(result)); }
         for (mut i: i64 = 0; i < this.source.parameters.length(); i++) {
             const argument: MirLocalId = MirLocalId { index: (i + 1) as u32 };
             this.name(this.source.parameters[i], MirPlace::of(argument));
-            if (this.needs_release(this.body.local(argument).local_type)) { this.schedule(outermost, ScheduledKind::Release(MirPlace::of(argument))); }
+            if (this.ctx.needs_release(this.body.local(argument).local_type)) { this.schedule(outermost, ScheduledKind::Release(MirPlace::of(argument))); }
         }
         for (mut i: i64 = 0; i < this.source.locals.length(); i++) {
             if (this.source.locals[i].kind != LocalKind::Arguments) { continue; }
@@ -175,15 +176,6 @@ type struct MirBuilder {
     }
 
     // ---- Types ----
-
-    /// Whether a value of type `t` owns anything to release.
-    needs_release(&this, t: TypeRef) -> boolean {
-        return OwnershipQuery::needs_drop(this.arena, this.ctx.generic_registry, this.ctx.intern_table, t);
-    }
-
-    is_copy(&this, t: TypeRef) -> boolean {
-        return OwnershipQuery::is_copy(this.arena, this.ctx.generic_registry, this.ctx.intern_table, t);
-    }
 
     /// Whether an expression of type `t` gives a value at all.
     has_value(&this, t: TypeRef) -> boolean {
