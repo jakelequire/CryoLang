@@ -1,0 +1,533 @@
+/// One MIR body as an LLVM function: the storage of its locals, what it is
+/// given and gives back, and the places and values its instructions name.
+
+namespace compiler::codegen::body::body_emitter;
+
+import compiler::codegen::{ llvm, llvm_types };
+import compiler::codegen::abi::{ ArgClass, ParamPlan, SignaturePlan };
+import compiler::codegen::body::pending_functions::{ PendingFunctions };
+import compiler::codegen::body::value_locals::{ ValueLocals };
+import compiler::codegen::context::{ CodegenContext };
+import compiler::codegen::llvm_types::{ LBasicBlock, LContext, LType, LTypeKind, LValue };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::mir::body::{ MirBody, MirLocalId, MirOrigin };
+import compiler::mir::instruction::{
+    MirConstant, MirConstantValue, MirOperand, MirPlace, MirProjection, MirStatement, MirStatementKind
+};
+import compiler::types::{ TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::types::user_defined::{ EnumType };
+import compiler::utils::bit_set::{ BitSet };
+
+/// How a value of a type is held while code works on it.
+type enum ValueForm {
+    /// It takes no room.
+    Nothing;
+    /// As an LLVM value.
+    Direct;
+    /// At an address.
+    Stored;
+}
+
+/// What a place or an operand gives.
+type enum Held {
+    Nothing;
+    Value(LValue);
+    /// The address of the value.
+    At(LValue);
+}
+
+type struct BodyEmitter {
+    cg:        mut CodegenContext*;
+    arena:     mut TypeArena*;
+    pending:   mut PendingFunctions*;
+    body:      MirBody*;
+    function_: LValue;
+    /// How the function's result and arguments travel.
+    plan:      SignaturePlan;
+    /// Where the result is put, when the function does not return it.
+    result_at: LValue;
+    uses:      ValueLocals;
+    /// Each local's value or storage; nothing for one that takes no room
+    /// and one whose value is not computed yet.
+    locals:    [Held];
+    /// The LLVM block of each block.
+    blocks:    [LBasicBlock];
+    /// The landing pad going on to each cleanup block something unwinds to.
+    pads:      [LBasicBlock];
+    /// Where the panic being unwound is kept, once something unwinds here.
+    unwinding: LValue;
+    /// The functions of the lambdas written in the body, by position.
+    lambdas:   [LValue];
+    /// Whether a panic unwinds in this build.
+    unwinds:   boolean;
+
+    /// An emitter of `body` as `function_`, which is called as `plan` says,
+    /// its result put at `result_at` where that is an address, and the
+    /// builder at the function's start.
+    static new(cg: mut CodegenContext*, pending: mut PendingFunctions*, body: MirBody*, function_: LValue,
+               plan: SignaturePlan, result_at: LValue) -> BodyEmitter {
+        mut emitter: BodyEmitter = BodyEmitter {
+            cg: cg, arena: cg.ctx.type_arena, pending: pending, body: body, function_: function_,
+            result_at: if (plan.sret_slot) { function_.get_param(0) } else { result_at }, plan: plan,
+            uses: ValueLocals::of(body, BitSet::empty(body.locals.length())), locals: [], blocks: [], pads: [],
+            unwinding: LValue::null(), lambdas: [], unwinds: cg.ctx.options.unwinds() && !cg.ctx.options.freestanding(),
+        };
+        for (mut i: i64 = 0; i < body.nested.length(); i++) { emitter.lambdas.push(LValue::null()); }
+        cg.builder.position_at_end(LBasicBlock::append(function_, "entry"));
+        return emitter;
+    }
+
+    /// Write the body, from where the builder is.
+    write(mut &this) -> void {
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            const written: boolean = this.unwinds || !this.body.blocks[b].cleanup;
+            this.blocks.push(if (written) { LBasicBlock::append(this.function_, "bb") } else { LBasicBlock::null() });
+            this.pads.push(LBasicBlock::null());
+        }
+        this.place_locals();
+        this.take_arguments();
+        this.cg.builder.build_br(this.blocks[0]);
+        this.write_blocks();
+    }
+
+    /// Write the body of a `![naked]` function: its assembly alone, which
+    /// runs in its caller's frame and itself leaves the function.
+    write_naked(mut &this) -> void {
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) { this.statement(&this.body.blocks[b].statements[s]); }
+        }
+        this.cg.builder.build_unreachable();
+    }
+
+    /// Say that the emitter has no code for `construct`.
+    not_covered(mut &this, construct: string, span: SourceSpan) -> void {
+        this.cg.ctx.ice_at(f"no code is generated from MIR for {construct}", span);
+    }
+
+    // ---- Types ----
+
+    mapped(mut &this, held: TypeRef) -> LType { return this.cg.type_mapper.map_type(held); }
+
+    kind_of(&this, held: TypeRef) -> TypeKind { return this.arena.kind_of(this.arena.concrete(held)); }
+
+    type_of(&this, place: &MirPlace) -> TypeRef { return this.body.type_of_place(this.arena, place); }
+
+    type_of_operand(&this, operand: &MirOperand) -> TypeRef { return this.body.type_of_operand(this.arena, operand); }
+
+    form_of(mut &this, held: TypeRef) -> ValueForm {
+        const t: Type* = this.arena.lookup(this.arena.concrete(held));
+        if (t == null) { return ValueForm::Nothing; }
+        match (t.kind) {
+            TypeKind::Void | TypeKind::Unit | TypeKind::Never => { return ValueForm::Nothing; }
+            TypeKind::Array  => { return ValueForm::Stored; }
+            TypeKind::Enum   => { return if (t.as_enum().lowers_to_its_tag()) { ValueForm::Direct } else { ValueForm::Stored }; }
+            TypeKind::Struct => { if (t.as_struct().is_union) { return ValueForm::Stored; } }
+            _ => { }
+        }
+        const lowered: LType = this.mapped(held);
+        if (lowered.kind() == LTypeKind::Array) { return ValueForm::Stored; }
+        if (lowered.kind() != LTypeKind::Struct) { return ValueForm::Direct; }
+        // A pair of scalars at most: more is cheaper left where it is.
+        const count: u32 = llvm::LLVMCountStructElementTypes(lowered.raw);
+        if (count == 0 || count > 2) { return ValueForm::Stored; }
+        for (mut i: u32 = 0; i < count; i++) {
+            const part: LType = LType { raw: llvm::LLVMStructGetTypeAtIndex(lowered.raw, i) };
+            if (part.is_aggregate()) { return ValueForm::Stored; }
+        }
+        return ValueForm::Direct;
+    }
+
+    // ---- The start of the function ----
+
+    /// Give each local that needs it storage.
+    private place_locals(mut &this) -> void {
+        mut direct: BitSet = BitSet::empty(this.body.locals.length());
+        for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
+            match (this.form_of(this.body.locals[i].local_type)) {
+                ValueForm::Direct => { direct.insert(i); }
+                _                 => { }
+            }
+        }
+        if (this.result_at.is_valid()) { direct.remove(0); }
+        this.uses = ValueLocals::of(this.body, direct);
+        for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
+            const held: TypeRef = this.body.locals[i].local_type;
+            const form: ValueForm = this.form_of(held);
+            if (this.uses.needs_none(i) || form.takes_no_room()) {
+                this.locals.push(Held::Nothing);
+            } else if (i == 0 && this.result_at.is_valid()) {
+                this.locals.push(Held::At(this.result_at));
+            } else {
+                this.locals.push(Held::At(this.storage(held, "local")));
+            }
+        }
+    }
+
+    private take_arguments(mut &this) -> void {
+        mut slot: u32 = if (this.plan.sret_slot) { 1 } else { 0 };
+        for (mut i: i64 = 0; i < this.body.argument_count as i64; i++) {
+            const local: i64 = i + 1;
+            const held: TypeRef = this.body.locals[local].local_type;
+            const plan: &ParamPlan = &this.plan.param_plans[i];
+            mut given: [LValue] = [];
+            for (mut s: i64 = 0; s < plan.llvm_slots.length(); s++) {
+                given.push(this.function_.get_param(slot));
+                slot++;
+            }
+            const arrived: Held = this.gathered(plan, &given, held);
+            // An argument that arrives in memory is the callee's copy.
+            match (arrived) {
+                Held::At(address) if (!this.uses.needs_none(local)) => { this.locals[local] = Held::At(address); }
+                _ => { this.give(MirLocalId { index: local as u32 }, arrived); }
+            }
+        }
+        match (this.body.variadic) {
+            Option::Some(list) => {
+                const buffer: LValue = this.cg.flow.create_entry_alloca(this.function_, "arguments", this.cg.abi.va_list_alloca_type());
+                this.locals[list.index as i64] = Held::At(buffer);
+            }
+            Option::None => { }
+        }
+    }
+
+    // ---- What a call is given and gives back ----
+
+    /// The value of type `held` that travels as `slots`.
+    gathered(mut &this, plan: &ParamPlan, slots: &[LValue], held: TypeRef) -> Held {
+        if (this.form_of(held).takes_no_room() || slots.is_empty()) { return Held::Nothing; }
+        const lowered: LType = this.mapped(held);
+        if (plan.cls == ArgClass::Indirect) { return this.read(slots[0], held); }
+        const whole: boolean = slots.length() == 1 && slots[0].type_of().raw == lowered.raw;
+        if (whole && this.form_of(held).is_direct()) { return Held::Value(slots[0]); }
+        const storage: LValue = this.storage(held, "gathered");
+        for (mut i: i64 = 0; i < slots.length(); i++) {
+            const stored: LValue = this.cg.builder.build_store(slots[i], this.eightbyte(storage, i));
+            if (stored.is_valid()) { stored.set_alignment(this.alignment_at(lowered, i)); }
+        }
+        return this.read(storage, held);
+    }
+
+    /// Add to `slots` how `value`, of type `held`, travels.
+    spread(mut &this, plan: &ParamPlan, value: Held, held: TypeRef, slots: mut &[LValue]) -> void {
+        if (this.form_of(held).takes_no_room()) {
+            // A value of no size may still have its place in the signature.
+            for (mut i: i64 = 0; i < plan.llvm_slots.length(); i++) { slots.push(LValue { raw: llvm::LLVMGetUndef(plan.llvm_slots[i].raw) }); }
+            return;
+        }
+        const lowered: LType = this.mapped(held);
+        if (plan.cls == ArgClass::Indirect) {
+            slots.push(this.address_of(value, held));
+            return;
+        }
+        match (value) {
+            Held::Value(whole) if (plan.llvm_slots.length() == 1 && plan.llvm_slots[0].raw == lowered.raw) => {
+                slots.push(whole);
+                return;
+            }
+            _ => { }
+        }
+        const storage: LValue = this.address_of(value, held);
+        for (mut i: i64 = 0; i < plan.llvm_slots.length(); i++) {
+            const part: LValue = this.cg.builder.build_load(plan.llvm_slots[i], this.eightbyte(storage, i), "spread");
+            part.set_alignment(this.alignment_at(lowered, i));
+            slots.push(part);
+        }
+    }
+
+    /// Where the eight bytes at position `index` of `storage` are.
+    private eightbyte(&this, storage: LValue, index: i64) -> LValue {
+        return if (index == 0) { storage } else { this.bytes_past(storage, (index * 8) as u64) };
+    }
+
+    bytes_past(&this, storage: LValue, count: u64) -> LValue {
+        const at: [LValue] = [LType::const_int(LType::i64(), count, false)];
+        return this.cg.builder.build_gep(LType::i8(), storage, at.as_pointer() as mut void*, 1, "part");
+    }
+
+    /// How the eight bytes at position `index` of a value of type `whole`
+    /// are aligned.
+    private alignment_at(&this, whole: LType, index: i64) -> u32 {
+        const aligned: u64 = this.cg.llvm_module.abi_align_of(whole);
+        return (if (index > 0 && aligned > 8) { 8 } else { aligned }) as u32;
+    }
+
+    // ---- Storage ----
+
+    /// New storage in the function's frame for a value of type `held`, on
+    /// the boundary the type declares.
+    storage(mut &this, held: TypeRef, name: string) -> LValue {
+        const made: LValue = this.cg.flow.create_entry_alloca(this.function_, name, this.mapped(held));
+        made.raise_alignment(this.arena.lookup(held).alignment());
+        return made;
+    }
+
+    /// What is at `address`, of type `held`.
+    read(mut &this, address: LValue, held: TypeRef) -> Held {
+        return match (this.form_of(held)) {
+            ValueForm::Nothing => { Held::Nothing }
+            ValueForm::Direct  => { Held::Value(this.cg.builder.build_load(this.mapped(held), address, "read")) }
+            ValueForm::Stored  => { Held::At(address) }
+        };
+    }
+
+    /// Put `value`, of type `held`, at `address`.
+    store(mut &this, address: LValue, value: Held, held: TypeRef) -> void {
+        match (value) {
+            Held::Nothing       => { }
+            Held::Value(whole)  => { this.cg.builder.build_store(whole, address); }
+            Held::At(source)    => {
+                const lowered: LType = this.mapped(held);
+                this.cg.builder.build_copy(this.cg.llvm_module, lowered, source, this.cg.llvm_module.abi_align_of(lowered) as u32, address);
+            }
+        }
+    }
+
+    /// Where `value`, of type `held`, is: a temporary, for one that is
+    /// nowhere.
+    address_of(mut &this, value: Held, held: TypeRef) -> LValue {
+        match (value) {
+            Held::At(address)  => { return address; }
+            Held::Value(whole) => {
+                const storage: LValue = this.storage(held, "spilled");
+                this.cg.builder.build_store(whole, storage);
+                return storage;
+            }
+            Held::Nothing      => { return this.cg.flow.temp_slot(LType::i8(), "nothing"); }
+        }
+    }
+
+    /// `value`, of type `held`, as an LLVM value.
+    loaded(mut &this, value: Held, held: TypeRef) -> LValue {
+        return match (value) {
+            Held::Value(whole) => { whole }
+            Held::At(address)  => { this.cg.builder.build_load(this.mapped(held), address, "loaded") }
+            Held::Nothing      => { LValue::null() }
+        };
+    }
+
+    // ---- Places ----
+
+    /// What `place` is: its address, or the value itself where it is part
+    /// of one that has no address.
+    reach(mut &this, place: &MirPlace) -> Held {
+        mut at: Held = this.locals[place.local.index as i64];
+        mut variant: Option<i64> = Option::None;
+        for (mut i: i64 = 0; i < place.projections.length(); i++) {
+            const held: TypeRef = this.body.type_at(this.arena, place, i);
+            const owner: Type* = this.arena.lookup(held);
+            match (place.projections[i]) {
+                MirProjection::Dereference => {
+                    // A slice is its reference: the two words are all of it.
+                    if (!owner.is_wide_reference()) { at = Held::At(this.loaded(at, held)); }
+                }
+                MirProjection::Downcast(chosen) => { variant = Option::Some(chosen); }
+                MirProjection::Field(field) => {
+                    at = match (variant) {
+                        Option::Some(chosen) => { Held::At(this.payload_at(this.address_of(at, held), held, chosen, field)) }
+                        Option::None         => { this.part(at, held, field) }
+                    };
+                    variant = Option::None;
+                }
+                MirProjection::Index(index) => {
+                    at = Held::At(this.element_at(this.address_of(at, held), held, this.loaded(this.locals[index.index as i64], this.body.local(index).local_type)));
+                }
+                MirProjection::ConstantIndex(index) => {
+                    at = Held::At(this.element_at(this.address_of(at, held), held, LType::const_int(LType::i64(), index, false)));
+                }
+            }
+        }
+        return at;
+    }
+
+    /// Part `index` of the struct, union or tuple `whole`, of type `held`.
+    private part(mut &this, whole: Held, held: TypeRef, index: i64) -> Held {
+        const owner: Type* = this.arena.lookup(held);
+        return match (whole) {
+            Held::Nothing        => { Held::Nothing }
+            Held::Value(value)   => { Held::Value(this.cg.builder.build_extract_value(value, this.cg.type_mapper.field_element_index(owner, index) as u32, "part")) }
+            Held::At(address)    => { Held::At(this.part_at(address, held, index)) }
+        };
+    }
+
+    /// Where part `index` of the struct, union or tuple at `address` is.
+    part_at(mut &this, address: LValue, held: TypeRef, index: i64) -> LValue {
+        const owner: Type* = this.arena.lookup(held);
+        if (owner.kind == TypeKind::Struct && owner.as_struct().is_union) { return address; }
+        return this.cg.field_gep(owner, this.mapped(held), address, index, "part");
+    }
+
+    /// Where part `index` of what variant `chosen` of the enum at `address`
+    /// holds is.
+    payload_at(mut &this, address: LValue, held: TypeRef, chosen: i64, index: i64) -> LValue {
+        const declared: EnumType* = this.arena.lookup(held).as_enum();
+        const offsets: [u64] = this.arena.variant_payload_layout(&declared.variants[chosen], null, null);
+        return this.bytes_past(address, this.cg.llvm_module.offset_of_element(this.mapped(held), 1) + offsets[index]);
+    }
+
+    /// Where element `index` of the fixed array at `address` is.
+    element_at(mut &this, address: LValue, held: TypeRef, index: LValue) -> LValue {
+        const at: [LValue] = [index];
+        return this.cg.builder.build_gep(this.mapped(this.arena.lookup(held).as_array().element), address, at.as_pointer() as mut void*, 1, "element");
+    }
+
+    /// What `place` holds.
+    value_at(mut &this, place: &MirPlace) -> Held {
+        const held: TypeRef = this.type_of(place);
+        return match (this.reach(place)) {
+            Held::At(address)  => { this.read(address, held) }
+            Held::Value(whole) => { Held::Value(whole) }
+            Held::Nothing      => { Held::Nothing }
+        };
+    }
+
+    /// Put `value` in `place`.
+    assign(mut &this, place: &MirPlace, value: Held) -> void {
+        const held: TypeRef = this.type_of(place);
+        if (place.is_local() && this.uses.needs_none(place.local.index as i64)) {
+            this.give(place.local, value);
+            return;
+        }
+        match (this.reach(place)) {
+            Held::At(address) => { this.store(address, value, held); }
+            _                 => { }
+        }
+    }
+
+    /// Put `value` in the whole of `local`.
+    private give(mut &this, local: MirLocalId, value: Held) -> void {
+        const position: i64 = local.index as i64;
+        const held: TypeRef = this.body.local(local).local_type;
+        if (this.uses.needs_none(position)) {
+            this.locals[position] = Held::Value(this.loaded(value, held));
+            return;
+        }
+        match (this.locals[position]) {
+            Held::At(address) => { this.store(address, value, held); }
+            _                 => { }
+        }
+    }
+
+    /// Whether writing to `target` can change what is read from `source`.
+    may_overlap(&this, target: &MirPlace, source: &MirPlace) -> boolean {
+        return target.local.equals(source.local) || (this.is_exposed(target) && this.is_exposed(source));
+    }
+
+    /// Whether something else may hold the address of `place`.
+    is_exposed(&this, place: &MirPlace) -> boolean {
+        return ValueLocals::is_behind_address(place) || this.uses.is_addressed(place.local.index as i64);
+    }
+
+    // ---- Operands ----
+
+    operand(mut &this, read: &MirOperand) -> Held {
+        return match (read) {
+            MirOperand::Copy(place) | MirOperand::Move(place) | MirOperand::Take(place) => { this.value_at(&place) }
+            MirOperand::Constant(constant) => { this.constant(&constant) }
+        };
+    }
+
+    /// `read` as an LLVM value; null for one that takes no room.
+    scalar(mut &this, read: &MirOperand) -> LValue {
+        const value: Held = this.operand(read);
+        return this.loaded(value, this.type_of_operand(read));
+    }
+
+    private constant(mut &this, written: &MirConstant) -> Held {
+        const held: TypeRef = written.constant_type;
+        return match (written.value) {
+            MirConstantValue::Unit                   => { Held::Nothing }
+            MirConstantValue::Integer(bits)          => { Held::Value(this.integer(this.mapped(held), bits)) }
+            MirConstantValue::Float(value)           => { Held::Value(LType::const_real(this.mapped(held), value)) }
+            MirConstantValue::Boolean(value)         => { Held::Value(LType::const_int(LType::i1(), if (value) { 1 } else { 0 }, false)) }
+            MirConstantValue::Character(point)       => { Held::Value(LType::const_int(this.mapped(held), point as u64, false)) }
+            MirConstantValue::String(text, length)   => { Held::Value(this.cg.str_cache.get_or_create(text, length, &this.cg.llvm_module)) }
+            MirConstantValue::Null                   => { Held::Value(LType::const_null(this.mapped(held))) }
+            MirConstantValue::Function(entry)        => { Held::Value(this.cg.resolver.resolve_decl(entry)) }
+            MirConstantValue::Lambda(position)       => { Held::Value(this.lambda(position.index as i64)) }
+            MirConstantValue::Global(definition)     => { Held::Value(this.cg.resolver.resolve_global_of_def(definition)) }
+            MirConstantValue::Location(span, name)   => { Held::Value(this.location(span, name)) }
+        };
+    }
+
+    /// The constant of the integer type `lowered` whose bits are the low ones
+    /// of `bits`.
+    integer(&this, lowered: LType, bits: u128) -> LValue {
+        if (llvm::LLVMGetIntTypeWidth(lowered.raw) > 64) { return LType::const_int_128(lowered, bits); }
+        return LType::const_int(lowered, bits as u64, false);
+    }
+
+    /// The address of the `Location` naming `span` in the function `name`.
+    private location(mut &this, span: SourceSpan, name: string) -> LValue {
+        if (this.cg.intrinsics.function_name != name) { this.cg.intrinsics.open_function(name); }
+        return this.cg.intrinsics.location_global(span);
+    }
+
+    /// The function of the lambda at `position` of those written here.
+    private lambda(mut &this, position: i64) -> LValue {
+        if (!this.lambdas[position].is_valid()) {
+            const written: MirBody* = &this.body.nested[position];
+            const plan: SignaturePlan = BodyEmitter::plan_of(this.cg, written);
+            this.lambdas[position] = this.pending.lambda(written, &plan,
+                this.cg.intrinsics.function_name, this.cg.release_tracer.covering);
+        }
+        return this.lambdas[position];
+    }
+
+    /// How `body` is called, by the types of its result and its arguments.
+    static plan_of(cg: mut CodegenContext*, body: MirBody*) -> SignaturePlan {
+        mut taken: [TypeRef] = [];
+        for (mut i: i64 = 1; i <= body.argument_count as i64; i++) { taken.push(body.locals[i].local_type); }
+        return cg.abi.classify_signature(&taken, body.locals[0].local_type, body.variadic.is_some());
+    }
+
+    // ---- Blocks ----
+
+    private write_blocks(mut &this) -> void {
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            if (!this.blocks[b].is_valid()) { continue; }
+            this.cg.builder.position_at_end(this.blocks[b]);
+            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) {
+                const statement: &MirStatement = &this.body.blocks[b].statements[s];
+                this.stand_at(&statement.origin);
+                this.statement(statement);
+            }
+            this.stand_at(&this.body.blocks[b].terminator.origin);
+            this.terminator(&this.body.blocks[b].terminator);
+        }
+    }
+
+    /// What is written next comes from `origin`, for a debugger.
+    private stand_at(&this, origin: &MirOrigin) -> void {
+        if (!this.cg.debug_info.is_on()) { return; }
+        const program: mut void* = llvm::LLVMGetSubprogram(this.function_.raw);
+        if (program == null || origin.span.start_line == 0) { return; }
+        llvm::LLVMSetCurrentDebugLocation2(this.cg.builder.raw,
+            llvm::LLVMDIBuilderCreateDebugLocation(LContext::current().raw, origin.span.start_line, origin.span.start_col, program, null));
+    }
+
+    private statement(mut &this, written: &MirStatement) -> void {
+        match (&written.kind) {
+            MirStatementKind::Assign(place, value)     => { this.compute(&place, &value, written.origin.span); }
+            MirStatementKind::Displace(local, place)   => { this.give(local, this.value_at(&place)); }
+            MirStatementKind::BeginArguments(list)     => { this.argument_list(this.cg.intrinsics.get_or_decl_va_start(), list); }
+            MirStatementKind::EndArguments(list)       => { this.argument_list(this.cg.intrinsics.get_or_decl_va_end(), list); }
+            MirStatementKind::Assembly(assembly)       => { this.assembly(&assembly); }
+            MirStatementKind::StorageLive(_) | MirStatementKind::StorageDead(_) | MirStatementKind::Nop => { }
+        }
+    }
+
+    /// Call `operation` on the buffer that is `list`.
+    private argument_list(mut &this, operation: LValue, list: MirLocalId) -> void {
+        const given: [LValue] = [this.address_of(this.locals[list.index as i64], this.body.local(list).local_type)];
+        this.cg.builder.build_call(LType { raw: llvm::LLVMGlobalGetValueType(operation.raw) }, operation, given.as_pointer() as mut void*, 1, "");
+    }
+}
+
+implement enum ValueForm {
+    takes_no_room(&this) -> boolean { return match (this) { ValueForm::Nothing => { true } _ => { false } }; }
+
+    is_direct(&this) -> boolean { return match (this) { ValueForm::Direct => { true } _ => { false } }; }
+}

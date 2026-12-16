@@ -1,0 +1,83 @@
+/// Functions of this module that only its own code refers to, each declared
+/// when something first does and given its body once what refers to it is
+/// written: those that release a value, and lambdas that capture nothing.
+
+namespace compiler::codegen::body::pending_functions;
+
+import compiler::codegen::{ llvm, llvm_types };
+import compiler::codegen::abi::{ SignaturePlan };
+import compiler::codegen::context::{ CodegenContext };
+import compiler::codegen::llvm_types::{ LLinkage, LType, LValue };
+import compiler::mir::body::{ MirBody };
+import compiler::resolver::mangled_name::{ MangledName };
+import compiler::types::type_ref::{ TypeKey, TypeRef };
+import std::collections::hashmap::{ HashMap };
+import std::collections::string::{ String };
+
+type enum PendingOrigin {
+    /// Releases a value of the type, given its address.
+    Release(TypeRef);
+    /// A lambda, and the name the places in it give the function it is
+    /// written in.
+    Lambda(MirBody*, string);
+}
+
+type struct PendingFunction {
+    origin:    PendingOrigin;
+    function_: LValue;
+    /// Whether the releases in it are traced, as they are where it was
+    /// first referred to.
+    traced:    boolean;
+}
+
+type struct PendingFunctions {
+    private cg:       mut CodegenContext*;
+    private waiting:  [PendingFunction];
+    /// The release functions declared, untraced and traced.
+    private untraced: HashMap<TypeKey, LValue>;
+    private traced:   HashMap<TypeKey, LValue>;
+    private lambdas:  i64;
+
+    static new(cg: mut CodegenContext*) -> PendingFunctions {
+        return PendingFunctions {
+            cg: cg, waiting: [], untraced: HashMap::<TypeKey, LValue>::new(), traced: HashMap::<TypeKey, LValue>::new(), lambdas: 0,
+        };
+    }
+
+    /// The next function waiting for its body.
+    take(mut &this) -> Option<PendingFunction> { return this.waiting.pop(); }
+
+    /// The function releasing a value of type `released`, which owns
+    /// something.
+    release(mut &this, released: TypeRef, traced: boolean) -> LValue {
+        const key: TypeKey = released.table_key();
+        const known: Option<LValue> = if (traced) { this.traced.get(&key) } else { this.untraced.get(&key) };
+        match (known) {
+            Option::Some(function_) => { return function_; }
+            Option::None            => { }
+        }
+        const taken: [LType] = [LType::pointer_to(LType::i8())];
+        const signature: LType = LType::function_type(LType::void_type(), taken.as_pointer() as mut void*, 1, false);
+        const function_: LValue = this.declare(f"__cryo.release.{this.untraced.length() + this.traced.length()}.{this.cg.ctx.type_arena.resolve_display_name(released)}", signature);
+        if (traced) { this.traced.insert(key, function_); } else { this.untraced.insert(key, function_); }
+        this.waiting.push(PendingFunction { origin: PendingOrigin::Release(released), function_: function_, traced: traced });
+        return function_;
+    }
+
+    /// The function the lambda `body` is, called as `plan` says, and
+    /// written in the function the places in it name `written_in`.
+    lambda(mut &this, body: MirBody*, plan: &SignaturePlan, written_in: string, traced: boolean) -> LValue {
+        const function_: LValue = this.declare(f"__cryo.lambda.{this.lambdas}", plan.llvm_fn_type);
+        this.lambdas++;
+        this.cg.abi.apply_signature_attributes(function_, if (plan.sret_slot) { plan.return_plan.pointee_ty } else { LType::null() }, &plan.param_plans);
+        this.waiting.push(PendingFunction { origin: PendingOrigin::Lambda(body, written_in), function_: function_, traced: traced });
+        return function_;
+    }
+
+    /// Internal: two modules' functions of one name are two functions.
+    private declare(&this, name: String, signature: LType) -> LValue {
+        const function_: LValue = this.cg.llvm_module.add_function(MangledName::new(name.into_raw()), signature);
+        function_.set_linkage(LLinkage::Internal);
+        return function_;
+    }
+}

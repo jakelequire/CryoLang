@@ -1,0 +1,422 @@
+/// How each value a statement computes is made, and where it is put.
+
+namespace compiler::codegen::body::operation_emitter;
+
+import compiler::ast::declaration::{ ImplBlock };
+import compiler::ast::statement::{ AsmConstraintKind, AsmOpDir };
+import compiler::codegen::{ llvm, llvm_types };
+import compiler::codegen::body::body_emitter::{ BodyEmitter, Held };
+import compiler::codegen::llvm_types::{ LBasicBlock, LIntPredicate, LRealPredicate, LType, LTypeKind, LValue };
+import compiler::codegen::ops::assembly_emitter::{ AssemblyArgument, AssemblyEmitter };
+import compiler::codegen::ops::expr_ops::{ OverflowOperation };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::conversion::{ Conversion };
+import compiler::hir::expression::{ BinaryOperation, UnaryOperation };
+import compiler::mir::instruction::{
+    MirAggregateKind, MirAssembly, MirAssemblyOperand, MirAssemblyValue, MirOperand, MirPlace, MirRvalue
+};
+import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
+import compiler::types::{ TypeKind };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::types::user_defined::{ EnumType };
+
+implement struct BodyEmitter {
+    /// Compute `value` and put it in `place`.
+    compute(mut &this, place: &MirPlace, value: &MirRvalue, span: SourceSpan) -> void {
+        const held: TypeRef = this.type_of(place);
+        match (value) {
+            MirRvalue::Aggregate(kind, operands) => { this.aggregate(place, held, kind, &operands); }
+            MirRvalue::Repeat(operand)           => { this.repeat(place, held, &operand); }
+            MirRvalue::CheckedBinary(operation, left, right) => { this.checked(place, held, operation, &left, &right); }
+            MirRvalue::Use(operand)              => { this.assign(place, this.operand(&operand)); }
+            _ => {
+                const made: LValue = this.computed(value, held, span);
+                this.assign(place, if (made.is_valid()) { Held::Value(made) } else { Held::Nothing });
+            }
+        }
+    }
+
+    /// What an operation whose result is one LLVM value gives, as a value of
+    /// type `held`; null for one that gives nothing.
+    private computed(mut &this, value: &MirRvalue, held: TypeRef, span: SourceSpan) -> LValue {
+        return match (value) {
+            MirRvalue::AddressOf(place)               => { this.borrowed(&place, held) }
+            MirRvalue::Unary(operation, operand)      => { this.unary(operation, &operand) }
+            MirRvalue::Binary(operation, left, right) => { this.binary(operation, &left, &right) }
+            MirRvalue::Convert(operand, conversion)   => { this.converted(&operand, conversion, held) }
+            MirRvalue::Discriminant(place)            => { this.discriminant(&place) }
+            MirRvalue::SizeOf(measured)               => { this.size(this.cg.expr_ops.codegen_sizeof(measured), held) }
+            MirRvalue::AlignOf(measured)              => { this.size(this.cg.expr_ops.codegen_alignof(measured), held) }
+            MirRvalue::StorageSizeOf(measured)        => { this.storage_size(measured, held) }
+            MirRvalue::Intrinsic(kind, _, operands)   => { this.intrinsic(kind, &operands, held, span) }
+            _ => { LValue::null() }
+        };
+    }
+
+    // ---- Addresses ----
+
+    /// The address of `place`, as a reference of type `held`.
+    private borrowed(mut &this, place: &MirPlace, held: TypeRef) -> LValue {
+        const reached: Held = this.reach(place);
+        if (this.arena.lookup(this.arena.concrete(held)).is_wide_reference()) { return this.loaded(reached, held); }
+        return this.address_of(reached, this.type_of(place));
+    }
+
+    // ---- Arithmetic and comparisons ----
+
+    private unary(mut &this, operation: UnaryOperation, operand: &MirOperand) -> LValue {
+        const value: LValue = this.scalar(operand);
+        return match (operation) {
+            UnaryOperation::Negate if (this.kind_of(this.type_of_operand(operand)) == TypeKind::Float) => { this.cg.builder.build_fneg(value, "negated") }
+            UnaryOperation::Negate => { this.cg.builder.build_neg(value, "negated") }
+            UnaryOperation::Not | UnaryOperation::Complement => { this.cg.builder.build_not(value, "not") }
+        };
+    }
+
+    private binary(mut &this, operation: BinaryOperation, left: &MirOperand, right: &MirOperand) -> LValue {
+        const held: TypeRef = this.type_of_operand(left);
+        const x: LValue = this.scalar(left);
+        const y: LValue = this.scalar(right);
+        match (operation) {
+            BinaryOperation::StringEqual    => { return this.cg.expr_ops.codegen_string_compare(x, y, true); }
+            BinaryOperation::StringNotEqual => { return this.cg.expr_ops.codegen_string_compare(x, y, false); }
+            BinaryOperation::Advance        => { return this.stepped(x, y, held, this.type_of_operand(right), false); }
+            BinaryOperation::Retreat        => { return this.stepped(x, y, held, this.type_of_operand(right), true); }
+            _ => { }
+        }
+        if (this.kind_of(held) == TypeKind::Float) { return this.float_operation(operation, x, y); }
+        if (operation.is_comparison()) { return this.compared(operation, x, held, y, this.type_of_operand(right)); }
+        const signed: boolean = this.is_signed(held);
+        return match (operation) {
+            BinaryOperation::Add        => { this.cg.builder.build_add(x, y, "sum") }
+            BinaryOperation::Subtract   => { this.cg.builder.build_sub(x, y, "difference") }
+            BinaryOperation::Multiply   => { this.cg.builder.build_mul(x, y, "product") }
+            BinaryOperation::Divide if (signed) => { this.cg.builder.build_sdiv(x, y, "quotient") }
+            BinaryOperation::Divide     => { this.cg.builder.build_udiv(x, y, "quotient") }
+            BinaryOperation::Remainder if (signed) => { this.cg.builder.build_srem(x, y, "remainder") }
+            BinaryOperation::Remainder  => { this.cg.builder.build_urem(x, y, "remainder") }
+            BinaryOperation::And        => { this.cg.builder.build_and(x, y, "and") }
+            BinaryOperation::Or         => { this.cg.builder.build_or(x, y, "or") }
+            BinaryOperation::Xor        => { this.cg.builder.build_xor(x, y, "xor") }
+            BinaryOperation::ShiftLeft  => { this.cg.builder.build_shl(x, this.resized(y, x.type_of(), false), "shifted") }
+            BinaryOperation::ShiftRight if (signed) => { this.cg.builder.build_ashr(x, this.resized(y, x.type_of(), false), "shifted") }
+            BinaryOperation::ShiftRight => { this.cg.builder.build_lshr(x, this.resized(y, x.type_of(), false), "shifted") }
+            _ => { LValue::null() }
+        };
+    }
+
+    private float_operation(&this, operation: BinaryOperation, x: LValue, y: LValue) -> LValue {
+        return match (operation) {
+            BinaryOperation::Add          => { this.cg.builder.build_fadd(x, y, "sum") }
+            BinaryOperation::Subtract     => { this.cg.builder.build_fsub(x, y, "difference") }
+            BinaryOperation::Multiply     => { this.cg.builder.build_fmul(x, y, "product") }
+            BinaryOperation::Divide       => { this.cg.builder.build_fdiv(x, y, "quotient") }
+            BinaryOperation::Remainder    => { this.cg.builder.build_frem(x, y, "remainder") }
+            BinaryOperation::Equal        => { this.cg.builder.build_fcmp(LRealPredicate::OEQ, x, y, "equal") }
+            BinaryOperation::NotEqual     => { this.cg.builder.build_fcmp(LRealPredicate::UNE, x, y, "unequal") }
+            BinaryOperation::Less         => { this.cg.builder.build_fcmp(LRealPredicate::OLT, x, y, "less") }
+            BinaryOperation::LessEqual    => { this.cg.builder.build_fcmp(LRealPredicate::OLE, x, y, "at_most") }
+            BinaryOperation::Greater      => { this.cg.builder.build_fcmp(LRealPredicate::OGT, x, y, "greater") }
+            BinaryOperation::GreaterEqual => { this.cg.builder.build_fcmp(LRealPredicate::OGE, x, y, "at_least") }
+            _ => { LValue::null() }
+        };
+    }
+
+    /// Whether two scalars compare as `operation` says, integers by the
+    /// numbers they are whatever their widths and signs.
+    private compared(mut &this, operation: BinaryOperation, left: LValue, left_type: TypeRef, right: LValue, right_type: TypeRef) -> LValue {
+        mut x: LValue = left;
+        mut y: LValue = right;
+        const signed: boolean = this.is_signed(left_type);
+        if (x.type_of().kind() == LTypeKind::Integer && y.type_of().kind() == LTypeKind::Integer) {
+            const right_signed: boolean = this.is_signed(right_type);
+            if (llvm::LLVMGetIntTypeWidth(x.type_of().raw) < llvm::LLVMGetIntTypeWidth(y.type_of().raw)) {
+                x = this.resized(x, y.type_of(), signed);
+            } else {
+                y = this.resized(y, x.type_of(), right_signed);
+            }
+            if (signed != right_signed) { return this.cg.expr_ops.codegen_mixed_sign_compare(operation, signed, x, y); }
+        }
+        const predicate: LIntPredicate = match (operation) {
+            BinaryOperation::Equal        => { LIntPredicate::EQ }
+            BinaryOperation::NotEqual     => { LIntPredicate::NE }
+            BinaryOperation::Less if (signed) => { LIntPredicate::SLT }
+            BinaryOperation::Less         => { LIntPredicate::ULT }
+            BinaryOperation::LessEqual if (signed) => { LIntPredicate::SLE }
+            BinaryOperation::LessEqual    => { LIntPredicate::ULE }
+            BinaryOperation::Greater if (signed) => { LIntPredicate::SGT }
+            BinaryOperation::Greater      => { LIntPredicate::UGT }
+            _ if (signed) => { LIntPredicate::SGE }
+            _ => { LIntPredicate::UGE }
+        };
+        return this.cg.builder.build_icmp(predicate, x, y, "compared");
+    }
+
+    /// The address `count` elements past `address`, or `back` from it.
+    private stepped(mut &this, address: LValue, count: LValue, held: TypeRef, count_type: TypeRef, back: boolean) -> LValue {
+        mut steps: LValue = this.resized(count, LType::i64(), this.is_signed(count_type));
+        if (back) { steps = this.cg.builder.build_neg(steps, "back"); }
+        const reached: TypeRef = this.arena.pointee_of(held);
+        const bytes: boolean = !reached.is_valid() || this.form_of(reached).takes_no_room();
+        const at: [LValue] = [steps];
+        return this.cg.builder.build_gep(if (bytes) { LType::i8() } else { this.mapped(reached) }, address, at.as_pointer() as mut void*, 1, "stepped");
+    }
+
+    /// The integer `value` at the width of `wanted`.
+    resized(&this, value: LValue, wanted: LType, signed: boolean) -> LValue {
+        const from: u32 = llvm::LLVMGetIntTypeWidth(value.type_of().raw);
+        const to: u32 = llvm::LLVMGetIntTypeWidth(wanted.raw);
+        if (from == to) { return value; }
+        if (from > to) { return this.cg.builder.build_trunc(value, wanted, "resized"); }
+        return if (signed) { this.cg.builder.build_sext(value, wanted, "resized") } else { this.cg.builder.build_zext(value, wanted, "resized") };
+    }
+
+    is_signed(&this, held: TypeRef) -> boolean {
+        const t: Type* = this.arena.lookup(this.arena.concrete(held));
+        return match (t.kind) {
+            TypeKind::Int  => { t.int_kind().is_signed() }
+            TypeKind::Enum => { this.is_signed(this.arena.enum_tag_type(t.as_enum())) }
+            _              => { false }
+        };
+    }
+
+    private checked(mut &this, place: &MirPlace, held: TypeRef, operation: BinaryOperation, left: &MirOperand, right: &MirOperand) -> void {
+        const x: LValue = this.scalar(left);
+        const y: LValue = this.scalar(right);
+        const pair: LValue = this.cg.expr_ops.overflowing(BodyEmitter::overflow_of(operation), x, y, this.is_signed(this.type_of_operand(left)));
+        const parts: [Held] = [
+            Held::Value(this.cg.builder.build_extract_value(pair, 0, "result")),
+            Held::Value(this.cg.builder.build_extract_value(pair, 1, "overflowed")),
+        ];
+        this.put_together(place, held, &parts);
+    }
+
+    // ---- Conversions ----
+
+    private converted(mut &this, operand: &MirOperand, conversion: Conversion, wanted: TypeRef) -> LValue {
+        const from: TypeRef = this.arena.concrete(this.type_of_operand(operand));
+        const to: TypeRef = this.arena.concrete(wanted);
+        const value: LValue = this.scalar(operand);
+        return match (conversion) {
+            Conversion::Address          => { value }
+            Conversion::IntegerToBoolean => {
+                this.cg.builder.build_icmp(LIntPredicate::NE, value, LType::const_int(value.type_of(), 0, false), "is_not_zero")
+            }
+            Conversion::BooleanToInteger => { this.resized(value, this.mapped(to), false) }
+            Conversion::ObjectAddress    => { this.cg.builder.build_extract_value(value, 0, "object.data") }
+            Conversion::Object(block)    => { this.object(value, block, this.arena.pointee_of(from), to) }
+            _ => { this.cg.expr_ops.codegen_cast(value, from, to) }
+        };
+    }
+
+    /// The trait object of type `to` made of the address of a value of type
+    /// `referent`, whose methods `block` implements.
+    private object(mut &this, address: LValue, block: ImplBlock*, referent: TypeRef, to: TypeRef) -> LValue {
+        const data: LValue = this.cg.builder.build_insert_value(
+            LValue { raw: llvm::LLVMGetUndef(this.mapped(to).raw) }, address, 0, "object.data");
+        return this.cg.builder.build_insert_value(data, this.cg.decl.object_table_global(block.object_table(referent)), 1, "object.table");
+    }
+
+    // ---- Enums ----
+
+    /// The tag of the enum in `place`.
+    private discriminant(mut &this, place: &MirPlace) -> LValue {
+        const held: TypeRef = this.type_of(place);
+        const declared: EnumType* = this.arena.lookup(held).as_enum();
+        if (declared.lowers_to_its_tag()) { return this.loaded(this.value_at(place), held); }
+        return this.cg.builder.build_load(this.cg.type_mapper.enum_tag_ltype(declared), this.address_of(this.reach(place), held), "tag");
+    }
+
+    // ---- Sizes ----
+
+    private size(mut &this, bytes: LValue, held: TypeRef) -> LValue { return this.resized(bytes, this.mapped(held), false); }
+
+    private storage_size(mut &this, measured: TypeRef, held: TypeRef) -> LValue {
+        const bytes: u64 = if (this.form_of(measured).takes_no_room()) { 0 } else { this.cg.llvm_module.abi_size_of(this.mapped(measured)) };
+        return LType::const_int(this.mapped(held), if (bytes == 0) { 1 } else { bytes }, false);
+    }
+
+    // ---- Operations of the compiler's ----
+
+    private intrinsic(mut &this, kind: IntrinsicKind, operands: &[MirOperand], held: TypeRef, span: SourceSpan) -> LValue {
+        mut given: [LValue] = [];
+        for (mut i: i64 = 0; i < operands.length(); i++) { given.push(this.scalar(&operands[i])); }
+        return match (this.cg.intrinsics.try_emit(kind, given)) {
+            Option::Some(_) if (this.form_of(held).takes_no_room()) => { LValue::null() }
+            Option::Some(made) => { made }
+            Option::None       => {
+                this.not_covered("this operation of the compiler's", span);
+                LValue::null()
+            }
+        };
+    }
+
+    // ---- Aggregates ----
+
+    private aggregate(mut &this, place: &MirPlace, held: TypeRef, kind: MirAggregateKind, operands: &[MirOperand]) -> void {
+        mut parts: [Held] = [];
+        mut overlaps: boolean = false;
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            parts.push(this.operand(&operands[i]));
+            // A part read into a value is read already; one left where it
+            // is must not be written over before it is copied.
+            match (parts[i]) {
+                Held::At(_) => { overlaps = overlaps || this.may_overlap(place, &operands[i].place().unwrap()); }
+                _           => { }
+            }
+        }
+        match (kind) {
+            MirAggregateKind::Whole => {
+                if (overlaps) { this.put_by_way_of_temporary(place, held, kind, &parts); } else { this.put_together(place, held, &parts); }
+            }
+            MirAggregateKind::UnionField(_) | MirAggregateKind::Variant(_) => {
+                if (this.form_of(held).is_direct()) {
+                    this.assign(place, Held::Value(this.tag_of(held, kind)));
+                } else if (overlaps) {
+                    this.put_by_way_of_temporary(place, held, kind, &parts);
+                } else {
+                    this.fill(this.address_of(this.reach(place), held), held, kind, &parts);
+                }
+            }
+        }
+    }
+
+    /// Make a value whose parts are all given, in `place`, which none of
+    /// them is read from.
+    private put_together(mut &this, place: &MirPlace, held: TypeRef, parts: &[Held]) -> void {
+        if (this.form_of(held).takes_no_room()) { return; }
+        if (!this.form_of(held).is_direct()) {
+            this.fill(this.address_of(this.reach(place), held), held, MirAggregateKind::Whole, parts);
+            return;
+        }
+        const owner: Type* = this.arena.lookup(held);
+        mut whole: LValue = LValue { raw: llvm::LLVMGetUndef(this.mapped(held).raw) };
+        for (mut i: i64 = 0; i < parts.length(); i++) {
+            match (parts[i]) {
+                Held::Nothing => { }
+                _ => {
+                    whole = this.cg.builder.build_insert_value(whole, this.loaded(parts[i], this.part_type(held, MirAggregateKind::Whole, i)),
+                        this.cg.type_mapper.field_element_index(owner, i) as u32, "whole");
+                }
+            }
+        }
+        this.assign(place, Held::Value(whole));
+    }
+
+    private put_by_way_of_temporary(mut &this, place: &MirPlace, held: TypeRef, kind: MirAggregateKind, parts: &[Held]) -> void {
+        const made: LValue = this.storage(held, "made");
+        this.fill(made, held, kind, parts);
+        this.assign(place, this.read(made, held));
+    }
+
+    /// Write the value `parts` make, as `kind` says, at `address`.
+    private fill(mut &this, address: LValue, held: TypeRef, kind: MirAggregateKind, parts: &[Held]) -> void {
+        match (kind) {
+            MirAggregateKind::Variant(_) => { this.cg.builder.build_store(this.tag_of(held, kind), address); }
+            _                            => { }
+        }
+        for (mut i: i64 = 0; i < parts.length(); i++) {
+            const part: TypeRef = this.part_type(held, kind, i);
+            if (this.form_of(part).takes_no_room()) { continue; }
+            const at: LValue = match (kind) {
+                MirAggregateKind::Variant(chosen) => { this.payload_at(address, held, chosen, i) }
+                MirAggregateKind::UnionField(_)   => { address }
+                MirAggregateKind::Whole if (this.kind_of(held) == TypeKind::Array) => {
+                    this.element_at(address, held, LType::const_int(LType::i64(), i as u64, false))
+                }
+                MirAggregateKind::Whole           => { this.part_at(address, held, i) }
+            };
+            this.store(at, parts[i], part);
+        }
+    }
+
+    /// The type of the part operand `index` of an aggregate becomes.
+    private part_type(&this, held: TypeRef, kind: MirAggregateKind, index: i64) -> TypeRef {
+        const owner: Type* = this.arena.lookup(this.arena.concrete(held));
+        return this.arena.concrete(match (kind) {
+            MirAggregateKind::Variant(chosen)   => { this.arena.variant_payload_types(held, chosen)[index] }
+            MirAggregateKind::UnionField(field) => { this.arena.part_type(owner, field) }
+            MirAggregateKind::Whole if (owner.kind == TypeKind::Array) => { owner.as_array().element }
+            MirAggregateKind::Whole             => { this.arena.part_type(owner, index) }
+        });
+    }
+
+    /// The tag of the variant `kind` names of the enum `held`.
+    private tag_of(mut &this, held: TypeRef, kind: MirAggregateKind) -> LValue {
+        const declared: EnumType* = this.arena.lookup(held).as_enum();
+        return match (kind) {
+            MirAggregateKind::Variant(chosen) => {
+                LType::const_int(this.cg.type_mapper.enum_tag_ltype(declared), declared.variants[chosen].tag_value as u64, true)
+            }
+            _ => { LValue::null() }
+        };
+    }
+
+    /// Fill the fixed array `place` with one value.
+    private repeat(mut &this, place: &MirPlace, held: TypeRef, operand: &MirOperand) -> void {
+        const value: Held = this.operand(operand);
+        const element: TypeRef = this.type_of_operand(operand);
+        const count: i64 = this.arena.lookup(held).as_array().size;
+        if (this.form_of(element).takes_no_room() || count == 0) { return; }
+        const address: LValue = this.address_of(this.reach(place), held);
+        match (value) {
+            Held::Value(whole) if (llvm::LLVMIsNull(whole.raw) != 0) => {
+                this.cg.builder.build_store(LType::const_null(this.mapped(held)), address);
+                return;
+            }
+            _ => { }
+        }
+        const before: LBasicBlock = this.cg.builder.get_insert_block();
+        const each: LBasicBlock = LBasicBlock::append(this.function_, "each");
+        const filled: LBasicBlock = LBasicBlock::append(this.function_, "filled");
+        this.cg.builder.build_br(each);
+        this.cg.builder.position_at_end(each);
+        const index: LValue = this.cg.builder.build_phi(LType::i64(), "index");
+        this.store(this.element_at(address, held, index), value, element);
+        const next: LValue = this.cg.builder.build_add(index, LType::const_int(LType::i64(), 1, false), "next");
+        const values: [LValue] = [LType::const_int(LType::i64(), 0, false), next];
+        const from: [LBasicBlock] = [before, each];
+        index.add_incoming(values.as_pointer() as mut void*, from.as_pointer() as mut void*, 2);
+        this.cg.builder.build_cond_br(
+            this.cg.builder.build_icmp(LIntPredicate::EQ, next, LType::const_int(LType::i64(), count as u64, false), "is_last"), filled, each);
+        this.cg.builder.position_at_end(filled);
+    }
+
+    // ---- Inline assembly ----
+
+    assembly(mut &this, written: &MirAssembly) -> void {
+        mut operands: [AssemblyArgument] = [];
+        for (mut i: i64 = 0; i < written.operands.length(); i++) { operands.push(this.assembly_argument(&written.operands[i])); }
+        AssemblyEmitter::emit(&this.cg.builder, written.dialect, &written.pieces, &operands, &written.clobbers);
+    }
+
+    private assembly_argument(mut &this, written: &MirAssemblyOperand) -> AssemblyArgument {
+        const in_memory: boolean = written.constraint == AsmConstraintKind::Memory;
+        mut direction: AsmOpDir = AsmOpDir::In;
+        mut held: TypeRef = TypeRef::invalid();
+        mut value: LValue = LValue::null();
+        mut address: LValue = LValue::null();
+        match (&written.value) {
+            MirAssemblyValue::Read(operand) => {
+                held = this.type_of_operand(&operand);
+                const read: Held = this.operand(&operand);
+                if (in_memory) { address = this.address_of(read, held); } else { value = this.loaded(read, held); }
+            }
+            MirAssemblyValue::Write(place) => {
+                direction = AsmOpDir::Out;
+                held = this.type_of(&place);
+                address = this.address_of(this.reach(&place), held);
+            }
+            MirAssemblyValue::ReadWrite(place) => {
+                direction = AsmOpDir::InOut;
+                held = this.type_of(&place);
+                address = this.address_of(this.reach(&place), held);
+                if (!in_memory) { value = this.loaded(Held::At(address), held); }
+            }
+        }
+        return AssemblyArgument {
+            direction: direction, constraint: written.constraint, register: written.register, held: this.mapped(held), value: value, address: address,
+        };
+    }
+}

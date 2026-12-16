@@ -23,6 +23,7 @@
 namespace compiler::project::prebuilt_stdlib;
 
 import compiler::driver::artifacts::{ ArchivedModule };
+import compiler::driver::compilation_context::{ BuildOptions };
 import compiler::project::build_manifest::{ ContentHasher, Manifest };
 import compiler::codegen::{ llvm };
 import compiler::codegen::llvm_types::{ LModule, LValue };
@@ -77,27 +78,30 @@ type struct PrebuiltStdlib {
         return STARTUP_BASE + STDLIB_STARTUP_SLOTS + place;
     }
 
-    /// The key of the archive a build with these options links: every input
-    /// that decides the archive's bytes.
+    /// The key of the archive a build with `options` links, of the stdlib in
+    /// `stdlib_root`: every input that decides the archive's bytes.
     /// The root's own spelling is no input: the archive names every stdlib
     /// file relative to it (`ProgramFileNames`), so one built from a copy of
     /// the stdlib anywhere is the archive this one would build.
-    static key_of(stdlib_root_text: string, triple_text: string, opt_level: u32,
-                  debug_info: boolean, unwinds: boolean, overflow_checks: boolean) -> string {
-        const stdlib_root: string = stdlib_root_text;
-        const triple: string = triple_text;
+    static key_of(stdlib_root: string, options: &BuildOptions) -> string {
         mut h: ContentHasher = ContentHasher::new();
         h.fold(MANIFEST_FORMAT);
         const compiler_start: i64 = TimeTrace::now();
         h.fold(Manifest::compiler_fingerprint());
         TimeTrace::span("stage", Str::new("compiler fingerprint"), Str::new(""), compiler_start);
-        h.fold(triple);
-        h.fold(opt_level as u64);
-        h.fold(debug_info);
-        h.fold(unwinds);
-        h.fold(overflow_checks);
+        mut shaped: String = PrebuiltStdlib::shown(options);
+        h.fold(shaped.as_c_string() as string);
         PrebuiltCache::fold_sources(&h, Str::new(stdlib_root), Str::new(""));
         return Manifest::hex128(h.finish128());
+    }
+
+    /// The options that decide what the archive holds, as its manifest shows
+    /// them.
+    private static shown(options: &BuildOptions) -> String {
+        return fmt::format("%s O%u %s %s %s %s", options.target_triple, options.opt_level,
+            if (options.debug_info) { "debug-info" } else { "no-debug-info" },
+            if (options.unwinds()) { "unwind" } else { "abort" },
+            if (options.overflow_checks) { "overflow-checks" } else { "no-overflow-checks" }, options.pipeline.name());
     }
 
     /// The directory the archive with `key` lives in, below `home`
@@ -174,19 +178,17 @@ type struct PrebuiltStdlib {
         return Option::Some(found);
     }
 
-    /// The archive for a build with these options: opened when it exists,
+    /// The archive for a build with `options`: opened when it exists,
     /// built by running the stdlib's own build with this compiler when it
     /// does not.  Builds racing to make one wait on a lock beside it; the
     /// one holding it builds the archive in place, and the archive opens only
-    /// once its manifest, published last, is there.  `warnings_as_errors`
-    /// reaches only an archive this call builds: it is not in the key.
-    static ensure(stdlib_root_text: string, triple_text: string, opt_level: u32,
-                  debug_info: boolean, unwinds: boolean, overflow_checks: boolean,
-                  warnings_as_errors: boolean) -> Result<PrebuiltStdlib, String> {
-        const stdlib_root: string = stdlib_root_text;
-        const triple: string = triple_text;
+    /// once its manifest, published last, is there.  Whether warnings are
+    /// errors reaches only an archive this call builds: it is not in the key.
+    static ensure(options: &BuildOptions) -> Result<PrebuiltStdlib, String> {
+        const stdlib_root: string = options.stdlib_root;
+        const triple: string = options.target_triple;
         const key_start: i64 = TimeTrace::now();
-        const key: string = PrebuiltStdlib::key_of(stdlib_root, triple, opt_level, debug_info, unwinds, overflow_checks);
+        const key: string = PrebuiltStdlib::key_of(stdlib_root, options);
         TimeTrace::span("stage", Str::new("stdlib archive key"), Str::new(key), key_start);
         const open_start: i64 = TimeTrace::now();
         // A shipped tree's own archive links as it is, and its use is not
@@ -215,8 +217,7 @@ type struct PrebuiltStdlib {
             Result::Err(reason) => { return Result::Err(reason); }
         };
         if (must_build) {
-            const failure: String = PrebuiltStdlib::build(&cache, stdlib_root, triple, opt_level, debug_info,
-                                                          unwinds, overflow_checks, warnings_as_errors);
+            const failure: String = PrebuiltStdlib::build(&cache, options);
             cache.unlock();
             if (failure.length() > 0) {
                 return Result::Err(failure);
@@ -238,26 +239,25 @@ type struct PrebuiltStdlib {
     /// Run the stdlib's build into the cache's directory, under its lock.
     /// The build writes the manifest last, so nothing opens the archive
     /// before it is whole.  Answers the failure, or an empty string.
-    static build(cache: &PrebuiltCache, stdlib_root: string, triple: string, opt_level: u32,
-                 debug_info: boolean, unwinds: boolean, overflow_checks: boolean,
-                 warnings_as_errors: boolean) -> String {
+    static build(cache: &PrebuiltCache, options: &BuildOptions) -> String {
         mut command: Command = match (cache.command_for()) {
             Result::Ok(c)       => { c }
             Result::Err(reason) => { return reason; }
         };
         command.argument(Str::new("build"));
-        command.argument(Str::new(stdlib_root));
+        command.argument(Str::new(options.stdlib_root));
         command.argument(fmt::format("--build-dir=%s", cache.directory).as_str());
         command.argument(Str::new("--no-incremental"));
         // The `release` profile adds nothing of its own: the options below
         // are the key's, and they alone decide what the archive holds.
         command.argument(Str::new("--release"));
-        command.argument(fmt::format("--opt-level=%u", opt_level).as_str());
-        command.argument(Str::new(if (unwinds) { "--panic=unwind" } else { "--panic=abort" }));
-        command.argument(Str::new(if (overflow_checks) { "--overflow-checks=on" } else { "--overflow-checks=off" }));
-        command.argument(fmt::format("--target=%s", triple).as_str());
-        if (debug_info) { command.argument(Str::new("-g")); }
-        if (warnings_as_errors) { command.argument(Str::new("-Werror")); }
+        command.argument(fmt::format("--opt-level=%u", options.opt_level).as_str());
+        command.argument(Str::new(if (options.unwinds()) { "--panic=unwind" } else { "--panic=abort" }));
+        command.argument(Str::new(if (options.overflow_checks) { "--overflow-checks=on" } else { "--overflow-checks=off" }));
+        command.argument(fmt::format("--target=%s", options.target_triple).as_str());
+        command.argument(f"--pipeline={options.pipeline.name()}".as_str());
+        if (options.debug_info) { command.argument(Str::new("-g")); }
+        if (options.warnings_as_errors) { command.argument(Str::new("-Werror")); }
         return cache.build_with(&command);
     }
 
@@ -329,12 +329,10 @@ type struct PrebuiltStdlib {
     /// Write the manifest of the archive in `directory`, the stdlib's own
     /// build's records in build order.  Answers the failure, or an empty
     /// String.
-    static write_manifest(directory_text: string, key_text: string,
-                          triple_text: string, opt_level: u32, debug_info: boolean,
-                          unwinds: boolean, overflow_checks: boolean, modules: &[ArchivedModule]) -> String {
+    static write_manifest(directory_text: string, key_text: string, options: &BuildOptions,
+                          modules: &[ArchivedModule]) -> String {
         const directory: string = directory_text;
         const key: string = key_text;
-        const triple: string = triple_text;
         if (modules.length() as u32 > STDLIB_STARTUP_SLOTS) {
             return f"the stdlib has {modules.length()} modules and its startup code is ordered in {STDLIB_STARTUP_SLOTS} places";
         }
@@ -344,10 +342,7 @@ type struct PrebuiltStdlib {
         text.append(Str::new("key " + key));
         text.push_byte(10 as u8);
         // What the key folds besides the compiler and the sources, readable.
-        text.append(fmt::format("options %s O%u %s %s %s", triple, opt_level,
-            if (debug_info) { "debug-info" } else { "no-debug-info" },
-            if (unwinds) { "unwind" } else { "abort" },
-            if (overflow_checks) { "overflow-checks" } else { "no-overflow-checks" }).as_str());
+        text.append(f"options {PrebuiltStdlib::shown(options)}".as_str());
         text.push_byte(10 as u8);
         const prefix: string = directory + "/";
         for (mut i: i64 = 0; i < modules.length(); i++) {

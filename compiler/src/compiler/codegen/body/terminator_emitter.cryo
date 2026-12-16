@@ -1,0 +1,326 @@
+/// How a block ends: where control goes, what is called on the way, and what
+/// a panic in it unwinds through.
+
+namespace compiler::codegen::body::terminator_emitter;
+
+import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, MethodDecl };
+import compiler::codegen::{ llvm, llvm_types };
+import compiler::codegen::abi::{ ParamPlan, SignaturePlan };
+import compiler::codegen::body::body_emitter::{ BodyEmitter, Held };
+import compiler::codegen::llvm_types::{ LBasicBlock, LType, LTypeKind, LValue };
+import compiler::codegen::ops::declaration_emitter::{ ObjectMethod };
+import compiler::codegen::ops::expr_ops::{ ExprOps, OverflowOperation };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::expression::{ BinaryOperation };
+import compiler::mir::body::{ MirBlockId, MirLocalId };
+import compiler::mir::instruction::{
+    MirAssert, MirCall, MirCallee, MirCheck, MirDrop, MirOperand, MirPlace, MirSwitch, MirTerminator, MirTerminatorKind,
+    MirUnwind
+};
+import compiler::resolver::decl_index::{ OverloadId };
+import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
+import compiler::resolver::mangled_name::{ MangledName };
+import compiler::resolver::res::{ DefId };
+import compiler::types::{ TypeKind };
+import compiler::types::type_ref::{ TypeRef };
+
+implement struct BodyEmitter {
+    terminator(mut &this, written: &MirTerminator) -> void {
+        match (&written.kind) {
+            MirTerminatorKind::Goto(block)    => { this.go_to(block); }
+            MirTerminatorKind::Switch(choice) => { this.switch_to(&choice); }
+            MirTerminatorKind::Return         => { this.give_back(); }
+            MirTerminatorKind::Unreachable    => { this.cg.builder.build_unreachable(); }
+            MirTerminatorKind::Call(call)     => { this.call(&call, written.origin.span); }
+            MirTerminatorKind::Drop(drop)     => { this.release(&drop); }
+            MirTerminatorKind::Assert(made)   => { this.check(&made, written.origin.span); }
+            MirTerminatorKind::Resume         => { this.resume(); }
+        }
+    }
+
+    private go_to(mut &this, block: MirBlockId) -> void { this.cg.builder.build_br(this.blocks[block.index as i64]); }
+
+    private switch_to(mut &this, choice: &MirSwitch) -> void {
+        const value: LValue = this.scalar(&choice.value);
+        const chosen: LValue = this.cg.builder.build_switch(value, this.blocks[choice.otherwise.index as i64], choice.targets.length() as u32);
+        for (mut i: i64 = 0; i < choice.targets.length(); i++) {
+            chosen.add_case(this.integer(value.type_of(), choice.targets[i].value), this.blocks[choice.targets[i].block.index as i64]);
+        }
+    }
+
+    /// Return what the result local holds.
+    private give_back(mut &this) -> void {
+        const held: TypeRef = this.body.locals[0].local_type;
+        if (this.result_at.is_valid() || this.form_of(held).takes_no_room()) {
+            this.cg.expr_ops.build_valueless_return(this.function_);
+            return;
+        }
+        mut slots: [LValue] = [];
+        this.spread(&this.plan.return_plan, this.value_at(&MirPlace::of(MirLocalId::result())), held, &slots);
+        if (slots.length() == 1) {
+            this.cg.builder.build_ret(slots[0]);
+            return;
+        }
+        mut whole: LValue = LValue { raw: llvm::LLVMGetUndef(llvm::LLVMGetReturnType(llvm::LLVMGlobalGetValueType(this.function_.raw))) };
+        for (mut i: i64 = 0; i < slots.length(); i++) { whole = this.cg.builder.build_insert_value(whole, slots[i], i as u32, "returned"); }
+        this.cg.builder.build_ret(whole);
+    }
+
+    // ---- Calls ----
+
+    private call(mut &this, call: &MirCall, span: SourceSpan) -> void {
+        match (&call.callee) {
+            MirCallee::Function(entry)            => { this.call_function(call, entry); }
+            MirCallee::Value(callee)              => {
+                const plan: SignaturePlan = this.cg.resolver.build_function_plan(
+                    this.arena.lookup(this.arena.concrete(this.type_of_operand(&callee))).as_function());
+                this.call_as(call, this.scalar(&callee), &plan, [], false);
+            }
+            MirCallee::Object(declaring, slot)    => { this.call_object(call, declaring, slot, span); }
+            MirCallee::Allocate                   => { this.call_runtime(call, this.cg.intrinsics.get_or_decl_cryo_alloc()); }
+            MirCallee::Deallocate                 => { this.call_runtime(call, this.cg.intrinsics.get_or_decl_cryo_dealloc()); }
+            MirCallee::Intrinsic(kind, _)         => { this.call_intrinsic(call, kind, span); }
+        }
+        match (call.target) {
+            Option::Some(block) => { this.go_to(block); }
+            Option::None        => {
+                if (!this.cg.builder.get_insert_block().has_terminator()) { this.cg.builder.build_unreachable(); }
+            }
+        }
+    }
+
+    private call_function(mut &this, call: &MirCall, entry: OverloadId) -> void {
+        const plan: SignaturePlan = this.cg.resolver.build_function_plan(
+            this.arena.lookup(this.cg.ctx.decl_index.call_signature(entry, this.arena)).as_function());
+        this.call_as(call, this.cg.resolver.resolve_decl(entry), &plan, [], !this.has_body(entry));
+    }
+
+    /// Whether the function `entry` names is written in Cryo.
+    private has_body(&this, entry: OverloadId) -> boolean {
+        const declaration: DeclarationNode* = this.cg.ctx.decl_index.entry_decl(entry);
+        const method: MethodDecl* = DeclarationNode::method_of(declaration);
+        const function_: FunctionDecl* = DeclarationNode::fn_of(if (method == null) { declaration } else { method.func });
+        return function_ != null && function_.has_body();
+    }
+
+    /// A call through the table of the trait object that is the first
+    /// argument: the method is given the address the object holds.
+    private call_object(mut &this, call: &MirCall, declaring: DefId, slot: i64, span: SourceSpan) -> void {
+        const object: LValue = this.scalar(&call.arguments[0]);
+        const held: TypeRef = this.arena.concrete(this.type_of_operand(&call.arguments[0]));
+        match (this.cg.decl.object_method(object, this.arena.lookup(held).as_object(), declaring, slot)) {
+            Option::Some(method) => { this.call_as(call, method.function_, &method.plan, [method.data], false); }
+            Option::None         => { this.cg.ctx.ice_at("a trait object's table has no such method", span); }
+        }
+    }
+
+    /// Call `function_` as `plan` says, its first arguments `given` and the
+    /// rest those of `call` from there on.  A `foreign` function takes an
+    /// argument list by value where the target's convention does.
+    private call_as(mut &this, call: &MirCall, function_: LValue, plan: &SignaturePlan, given: [LValue], foreign: boolean) -> void {
+        const held: TypeRef = this.type_of(&call.destination);
+        mut slots: [LValue] = [];
+        mut returned_at: LValue = LValue::null();
+        const in_place: LValue = this.unshared_storage(&call.destination);
+        if (plan.sret_slot) {
+            returned_at = if (in_place.is_valid()) { in_place } else { this.storage(held, "returned") };
+            slots.push(returned_at);
+        }
+        for (mut i: i64 = 0; i < given.length(); i++) { slots.push(given[i]); }
+        for (mut i: i64 = given.length(); i < call.arguments.length(); i++) {
+            const argument: TypeRef = this.type_of_operand(&call.arguments[i]);
+            const value: Held = this.operand(&call.arguments[i]);
+            if (i >= plan.param_plans.length()) {
+                this.spread_extra(value, argument, &slots);
+            } else if (foreign && this.kind_of(argument) == TypeKind::VaList) {
+                slots.push(this.cg.abi.forward_va_list(&this.cg.builder, this.loaded(value, argument)));
+            } else {
+                this.spread(&plan.param_plans[i], value, argument, &slots);
+            }
+        }
+        const made: LValue = this.invoke(plan.llvm_fn_type, function_, &slots, call.unwind);
+        this.cg.abi.apply_call_site_attrs_from_plan(made, plan);
+        if (plan.sret_slot) {
+            if (!in_place.is_valid()) { this.assign(&call.destination, this.read(returned_at, held)); }
+            return;
+        }
+        if (this.form_of(held).takes_no_room()) { return; }
+        const count: i64 = plan.return_plan.llvm_slots.length();
+        mut parts: [LValue] = [];
+        if (count > 1) {
+            for (mut i: i64 = 0; i < count; i++) { parts.push(this.cg.builder.build_extract_value(made, i as u32, "returned")); }
+        } else {
+            parts.push(made);
+        }
+        this.assign(&call.destination, this.gathered(&plan.return_plan, &parts, held));
+    }
+
+    /// The storage `place` is the whole of, where nothing else reaches it;
+    /// null for any other place.
+    private unshared_storage(&this, place: &MirPlace) -> LValue {
+        if (!place.is_local() || this.is_exposed(place)) { return LValue::null(); }
+        return match (this.locals[place.local.index as i64]) {
+            Held::At(address) => { address }
+            _                 => { LValue::null() }
+        };
+    }
+
+    /// Add to `slots` an argument past the parameters, as C promotes it.
+    private spread_extra(mut &this, value: Held, held: TypeRef, slots: mut &[LValue]) -> void {
+        const taken: [TypeRef] = [held];
+        const plan: SignaturePlan = this.cg.abi.classify_signature(&taken, this.arena.get_void(), false);
+        mut given: [LValue] = [];
+        this.spread(&plan.param_plans[0], value, held, &given);
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            const lowered: LType = given[i].type_of();
+            if (lowered.kind() == LTypeKind::Float) {
+                slots.push(this.cg.builder.build_fp_ext(given[i], LType::f64(), "promoted"));
+            } else if (lowered.kind() == LTypeKind::Integer && llvm::LLVMGetIntTypeWidth(lowered.raw) < 32) {
+                slots.push(this.resized(given[i], LType::i32(), this.is_signed(held)));
+            } else {
+                slots.push(given[i]);
+            }
+        }
+    }
+
+    /// Call the runtime's `function_`, which takes and gives only words.
+    private call_runtime(mut &this, call: &MirCall, function_: LValue) -> void {
+        mut slots: [LValue] = [];
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) { slots.push(this.scalar(&call.arguments[i])); }
+        const made: LValue = this.invoke(LType { raw: llvm::LLVMGlobalGetValueType(function_.raw) }, function_, &slots, call.unwind);
+        if (!this.form_of(this.type_of(&call.destination)).takes_no_room()) { this.assign(&call.destination, Held::Value(made)); }
+    }
+
+    private call_intrinsic(mut &this, call: &MirCall, kind: IntrinsicKind, span: SourceSpan) -> void {
+        match (kind) {
+            IntrinsicKind::Panic    => {
+                const held: TypeRef = this.type_of_operand(&call.arguments[1]);
+                const location: Held = this.operand(&call.arguments[1]);
+                const given: [LValue] = [
+                    this.scalar(&call.arguments[0]),
+                    if (this.mapped(held).kind() == LTypeKind::Pointer) { this.loaded(location, held) } else { this.address_of(location, held) },
+                ];
+                const function_: LValue = this.cg.intrinsics.get_or_decl_cryo_panic();
+                this.invoke(LType { raw: llvm::LLVMGlobalGetValueType(function_.raw) }, function_, &given, call.unwind);
+            }
+            IntrinsicKind::Trap     => { this.cg.intrinsics.try_emit(kind, []); }
+            IntrinsicKind::TryCatch => {
+                const body: LValue = this.scalar(&call.arguments[0]);
+                const caught: LValue = this.cg.expr_ops.emit_try_catch(body, this.scalar(&call.arguments[1]), span);
+                // A build that cannot catch has been refused; what follows
+                // reads an answer all the same.
+                this.assign(&call.destination, Held::Value(if (caught.is_valid()) { caught } else { LType::const_int(LType::i1(), 0, false) }));
+            }
+            _ => { this.not_covered("a call of this operation of the compiler's", span); }
+        }
+    }
+
+    /// Call `function_`, a panic in it going on as `unwind` says, and go on
+    /// where it returns.
+    private invoke(mut &this, signature: LType, function_: LValue, slots: &[LValue], unwind: MirUnwind) -> LValue {
+        const given: mut void* = slots.as_pointer() as mut void*;
+        const count: u32 = slots.length() as u32;
+        match (unwind) {
+            MirUnwind::Cleanup(block) if (this.unwinds) => {
+                const pad: LBasicBlock = this.pad(block);
+                const returned: LBasicBlock = LBasicBlock::append(this.function_, "returned");
+                const made: LValue = this.cg.builder.build_invoke(signature, function_, given, count, returned, pad, "");
+                this.cg.builder.position_at_end(returned);
+                return made;
+            }
+            _ => { return this.cg.builder.build_call(signature, function_, given, count, ""); }
+        }
+    }
+
+    // ---- Unwinding ----
+
+    /// The landing pad that keeps the panic being unwound and goes on to the
+    /// cleanup `block`.
+    private pad(mut &this, block: MirBlockId) -> LBasicBlock {
+        const position: i64 = block.index as i64;
+        if (this.pads[position].is_valid()) { return this.pads[position]; }
+        const before: LBasicBlock = this.cg.builder.get_insert_block();
+        const pad: LBasicBlock = LBasicBlock::append(this.function_, "unwind");
+        if (!this.unwinding.is_valid()) {
+            this.function_.set_personality_fn(ExprOps::get_or_decl_personality(&this.cg.llvm_module));
+            this.unwinding = this.cg.flow.create_entry_alloca(this.function_, "unwinding", ExprOps::landingpad_type());
+        }
+        this.cg.builder.position_at_end(pad);
+        const caught: LValue = this.cg.builder.build_landing_pad(ExprOps::landingpad_type(), 0, "panic");
+        caught.set_cleanup(true);
+        this.cg.builder.build_store(caught, this.unwinding);
+        this.go_to(block);
+        this.cg.builder.position_at_end(before);
+        this.pads[position] = pad;
+        return pad;
+    }
+
+    private resume(mut &this) -> void {
+        if (!this.unwinding.is_valid()) {
+            this.cg.builder.build_unreachable();
+            return;
+        }
+        this.cg.builder.build_resume(this.cg.builder.build_load(ExprOps::landingpad_type(), this.unwinding, "panic"));
+    }
+
+    // ---- Releases ----
+
+    private release(mut &this, drop: &MirDrop) -> void {
+        const held: TypeRef = this.type_of(&drop.place);
+        if (this.cg.ctx.needs_release(held)) {
+            const given: [LValue] = [this.address_of(this.reach(&drop.place), held)];
+            const function_: LValue = this.pending.release(held, this.cg.release_tracer.covering);
+            this.invoke(LType { raw: llvm::LLVMGlobalGetValueType(function_.raw) }, function_, &given, drop.unwind);
+        }
+        this.go_to(drop.target);
+    }
+
+    // ---- Checks ----
+
+    private check(mut &this, made: &MirAssert, span: SourceSpan) -> void {
+        const condition: LValue = this.scalar(&made.condition);
+        const failed: LBasicBlock = LBasicBlock::append(this.function_, "failed");
+        const holds: LBasicBlock = this.blocks[made.target.index as i64];
+        if (made.expected) {
+            this.cg.builder.build_cond_br(condition, holds, failed);
+        } else {
+            this.cg.builder.build_cond_br(condition, failed, holds);
+        }
+        this.cg.builder.position_at_end(failed);
+        match (&made.check) {
+            MirCheck::Bounds(index, length)      => {
+                this.fail("__cryo_panic_bounds_check", [this.scalar(&index), this.scalar(&length)], made.unwind, span);
+            }
+            MirCheck::DivisionByZero             => { this.fail("__cryo_panic_div_zero", [], made.unwind, span); }
+            MirCheck::DivisionOverflow           => { this.fail("__cryo_panic_div_overflow", [], made.unwind, span); }
+            MirCheck::ShiftAmount(amount, width) => {
+                const reported: [LValue] = this.cg.expr_ops.shift_report(this.scalar(&amount), this.is_signed(this.type_of_operand(&amount)), width);
+                this.fail("__cryo_panic_shift", reported, made.unwind, span);
+            }
+            MirCheck::Overflow(operation)        => { this.fail_overflow(BodyEmitter::overflow_of(operation), made.unwind, span); }
+            MirCheck::NegationOverflow           => { this.fail_overflow(OverflowOperation::Negate, made.unwind, span); }
+            MirCheck::NoArmMatched               => { this.fail("__cryo_panic_no_match", [], made.unwind, span); }
+        }
+    }
+
+    static overflow_of(operation: BinaryOperation) -> OverflowOperation {
+        return match (operation) {
+            BinaryOperation::Add      => { OverflowOperation::Add }
+            BinaryOperation::Subtract => { OverflowOperation::Subtract }
+            _                         => { OverflowOperation::Multiply }
+        };
+    }
+
+    private fail_overflow(mut &this, operation: OverflowOperation, unwind: MirUnwind, span: SourceSpan) -> void {
+        this.fail("__cryo_panic_overflow", [LType::const_int(LType::i32(), operation.code() as u64, false)], unwind, span);
+    }
+
+    /// Have the runtime's `handler` report a failure at `span`.
+    private fail(mut &this, handler: string, operands: [LValue], unwind: MirUnwind, span: SourceSpan) -> void {
+        const function_: LValue = this.cg.intrinsics.get_or_decl_check_handler(MangledName::new(handler), &operands);
+        mut slots: [LValue] = [this.cg.intrinsics.location_global(span)];
+        for (mut i: i64 = 0; i < operands.length(); i++) { slots.push(operands[i]); }
+        this.invoke(LType { raw: llvm::LLVMGlobalGetValueType(function_.raw) }, function_, &slots, unwind);
+        this.cg.builder.build_unreachable();
+    }
+}

@@ -116,6 +116,35 @@ type struct NegDiag {
     file:     String;
 }
 
+/// The options of a `cryo test` its projects' own commands are given.
+type struct ProjectFlags {
+    /// `-Werror=`'s names; `-Werror` is not passed on, since a project may
+    /// assert the warnings it reports.
+    private promoted: String;
+    /// How code is generated, which changes nothing a project asserts.
+    private pipeline: String;
+
+    static of(args: &ParsedArgs) -> ProjectFlags {
+        return ProjectFlags {
+            promoted: ProjectFlags::written(args, "Werror", "-Werror="),
+            pipeline: ProjectFlags::written(args, "pipeline", "--pipeline="),
+        };
+    }
+
+    private static written(args: &ParsedArgs, name: string, spelled: string) -> String {
+        return if (args.has_arg(name)) { f"{spelled}{args.get_value(name)}" } else { String::new() };
+    }
+
+    /// Add to `arguments` those the command `verb` takes: every command
+    /// that compiles reports warnings, and one that generates code has a
+    /// pipeline.
+    add_to(&this, verb: Str, arguments: mut &[String]) -> void {
+        const generates: boolean = verb == "build" || verb == "run" || verb == "test";
+        if (!this.promoted.is_empty() && (generates || verb == "interpret")) { arguments.push(this.promoted.clone()); }
+        if (!this.pipeline.is_empty() && generates) { arguments.push(this.pipeline.clone()); }
+    }
+}
+
 /// Parsed `test.json` for a multi-module test project (see
 /// `run_projects_suite`). The FIXTURE (`outcome`: 0 = collect, 1 = build,
 /// 2 = run, 3 = command), with its `environment` and `arguments`, and the ASSERTIONS (the
@@ -1327,16 +1356,12 @@ type struct Executor {
         // tests/projects/ carrying a test.json. Driven via this compiler
         // as a subprocess (collect / build / run). Absent dir is a
         // clean no-op.
-        // `-Werror=` reaches every project's build; `-Werror` does not,
-        // since a project may assert the warnings it reports.
         if (runs_projects) {
-            const promoted_names: string = args.get_value("Werror");
-            mut promoted: [String] = [];
-            if (args.has_arg("Werror")) { promoted.push(f"-Werror={promoted_names}"); }
+            const flags: ProjectFlags = ProjectFlags::of(&args);
             const proj_dir: path::PathBuf = path::Path::from(proj_root).join("tests/projects");
             const proj_res: NegSuiteResult =
                 Executor::run_projects_suite(self_exe.as_str(), stdlib_abs, proj_dir.as_path(),
-                                             &patterns, fmt_choice, col_choice, jobs, &promoted);
+                                             &patterns, fmt_choice, col_choice, jobs, &flags);
             proj_ran      = proj_res.ran;
             proj_failures = proj_res.failures;
             if (proj_failures > 0 && exit_code == 0) {
@@ -2393,12 +2418,12 @@ type struct Executor {
     /// This is the `cryo test` META-RUNNER: it `chdir`s into each
     /// project and drives this very compiler (`self_exe`) as a subprocess,
     /// mirroring how `run_negative_suite` drives `cryo check`. Absent or empty
-    /// `projects_dir` is a clean no-op (returns {0,0}).  `build_flags` are
-    /// written into every project's command after its verb.
+    /// `projects_dir` is a clean no-op (returns {0,0}).  `flags` are
+    /// written into the commands of every project that take them.
     static run_projects_suite(self_exe: Str, stdlib_abs: Str,
                               projects_dir: path::Path, patterns: &[String],
                               fmt_choice: string, col_choice: string,
-                              jobs: u32, build_flags: &[String])
+                              jobs: u32, flags: &ProjectFlags)
             -> NegSuiteResult {
         // Decide every project in directory order first: its test.json, its
         // requirements, and - for the ones that run - its command.  Only the
@@ -2490,7 +2515,7 @@ type struct Executor {
             } else if (verdict == 0 && spec.rebuild) {
                 copy_text = f"{tmp.as_path().as_str()}.rebuild.{cmds.length()}";
                 const failure: String = Executor::build_first(self_exe, stdlib_abs, proj_dir.as_path(),
-                    path::Path::from(copy_text.as_str()), &spec, build_flags);
+                    path::Path::from(copy_text.as_str()), &spec, flags);
                 if (failure.length() > 0) {
                     verdict = 7; reason = failure;
                 } else if (spec.rebuild_sets_arguments) {
@@ -2516,7 +2541,7 @@ type struct Executor {
                     Executor::remove_capture(path::Path::from(Executor::steps_path(out_path.as_str()).as_str()));
                 }
                 cmds.push(Executor::project_command(self_exe, stdlib_abs, run_dir.as_path(), &spec,
-                    out_path.as_str(), build_flags));
+                    out_path.as_str(), flags));
                 // The fixes are made in a copy, never in the tree's own
                 // sources; the copy's build output is left behind so its
                 // first build analyses the source as written.  A copy that
@@ -2537,7 +2562,7 @@ type struct Executor {
                         applied_job = cmds.length() as i64;
                         const applied_out: String = Executor::job_tmp_path(tmp.as_path(), applied_job as u64);
                         cmds.push(Executor::project_command(self_exe, stdlib_abs, copy_dir,
-                            &applied_spec, applied_out.as_str(), build_flags));
+                            &applied_spec, applied_out.as_str(), flags));
                     }
                 }
                 applied_job_of.push(applied_job);
@@ -2819,7 +2844,7 @@ type struct Executor {
     /// shared.  All paths handed to the subprocess (`self_exe`, `stdlib_abs`,
     /// `tmp`) are absolute so the changed directory doesn't break them.
     static project_command(self_exe: Str, stdlib_abs: Str, proj_dir: path::Path,
-                           spec: &ProjSpec, tmp: Str, build_flags: &[String]) -> [SuiteAction] {
+                           spec: &ProjSpec, tmp: Str, flags: &ProjectFlags) -> [SuiteAction] {
         // FIXTURE build (`cryo build`), run (`cryo run`), interpret (`cryo
         // interpret`), the `command` given, or collect (the project's own
         // `cryo test`).  Stdout and stderr are captured apart so the
@@ -2840,22 +2865,21 @@ type struct Executor {
             mut arguments: [String] = [];
             for (argument in spec.steps[s].arguments.iterate_references()) { arguments.push(argument.clone()); }
             if (stdlib_abs.length() > 0) { arguments.push(f"--stdlib={stdlib_abs}"); }
+            flags.add_to(spec.steps[s].arguments[0].as_str(), &arguments);
             actions.push(SuiteAction::Run(Executor::project_run(self_exe, proj_dir, spec, arguments,
                 steps_output.clone(), true, String::new())));
         }
         mut arguments: [String] = [];
-        // A `command` project's command is a step's, judged as the fixture:
-        // its own arguments and the suite's `--stdlib`, none of the build's
-        // flags.
+        // A `command` project's command is a step's, judged as the fixture.
         if (spec.outcome == 4) {
             for (argument in spec.command.iterate_references()) { arguments.push(argument.clone()); }
-            if (stdlib_abs.length() > 0) { arguments.push(f"--stdlib={stdlib_abs}"); }
         } else {
             arguments.push(String::from_string(Executor::fixture_verb(spec.outcome)));
             if (spec.outcome == 0) { arguments.push(String::from_str(Str::new("--format=plain"))); }
-            if (stdlib_abs.length() > 0) { arguments.push(f"--stdlib={stdlib_abs}"); }
-            for (flag in build_flags.iterate_references()) { arguments.push(flag.clone()); }
         }
+        if (stdlib_abs.length() > 0) { arguments.push(f"--stdlib={stdlib_abs}"); }
+        const verb: String = arguments[0].clone();
+        flags.add_to(verb.as_str(), &arguments);
         for (argument in spec.arguments.iterate_references()) { arguments.push(argument.clone()); }
         actions.push(SuiteAction::Run(Executor::project_run(self_exe, proj_dir, spec, arguments,
             String::from_str(tmp), false, Executor::stderr_path(tmp))));
@@ -2889,7 +2913,7 @@ type struct Executor {
     /// for the second build, else why it is not.  The first build runs here,
     /// before the worker pool starts, since the second must follow it.
     static build_first(self_exe: Str, stdlib_abs: Str, proj_dir: path::Path, copy_dir: path::Path,
-                       spec: &ProjSpec, build_flags: &[String]) -> String {
+                       spec: &ProjSpec, flags: &ProjectFlags) -> String {
         const fresh: boolean = !copy_dir.exists() || Directory::remove_all(copy_dir).is_ok();
         if (!fresh || Directory::copy_all(proj_dir, copy_dir).is_err()) {
             return String::from_str(str::Str::new("the project could not be copied to build it twice"));
@@ -2901,7 +2925,7 @@ type struct Executor {
         const first: ProjSpec = spec.first_build();
         const capture: String = f"{copy_dir.as_str()}.first";
         const end: ActionEnd = SuiteAction::perform_all(&Executor::project_command(self_exe, stdlib_abs, copy_dir, &first,
-            capture.as_str(), build_flags));
+            capture.as_str(), flags));
         const outcome: ProjOutcome = Executor::project_outcome(&first, &end, capture.as_str(), copy_dir);
         const capture_error: String = Executor::stderr_path(capture.as_str());
         Executor::remove_capture(path::Path::from(capture.as_str()));

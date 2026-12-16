@@ -1,0 +1,219 @@
+/// How a body uses its locals: which have their address taken, and which
+/// need no storage.  Those are given one value, as a whole, on every path to
+/// each of their uses; each is the LLVM value it is given.
+
+namespace compiler::codegen::body::value_locals;
+
+import compiler::mir::body::{ MirBlock, MirBody, MirLocalId };
+import compiler::mir::dataflow::{ Flow, FlowAnalysis, FlowJoin };
+import compiler::mir::instruction::{
+    MirAssemblyValue, MirOperand, MirPlace, MirProjection, MirRvalue, MirStatementKind, MirTerminatorKind
+};
+import compiler::utils::bit_set::{ BitSet };
+
+type struct ValueLocals {
+    private body:      MirBody*;
+    /// Those still thought to need no storage.
+    private chosen:    BitSet;
+    /// Those something may hold the address of.
+    private addressed: BitSet;
+    /// How many times each is given a value.
+    private given:     [i64];
+
+    /// How `body` uses its locals, those of `candidates` alone needing no
+    /// storage.
+    static of(body: MirBody*, candidates: BitSet) -> ValueLocals {
+        mut locals: ValueLocals = ValueLocals { body: body, chosen: candidates, addressed: BitSet::empty(body.locals.length()), given: [] };
+        for (mut i: i64 = 0; i < body.locals.length(); i++) { locals.given.push(if (locals.holds_at_entry(i)) { 1 } else { 0 }); }
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) { locals.look_at(&body.blocks[b]); }
+        for (mut i: i64 = 0; i < locals.given.length(); i++) {
+            if (locals.given[i] != 1) { locals.chosen.remove(i); }
+        }
+        locals.remove_read_before_given();
+        return locals;
+    }
+
+    /// Whether the local at `position` needs no storage.
+    needs_none(&this, position: i64) -> boolean { return this.chosen.contains(position); }
+
+    /// Whether something may hold the address of the local at `position`.
+    is_addressed(&this, position: i64) -> boolean { return this.addressed.contains(position); }
+
+    /// Whether the local at `position` holds its value where the body starts.
+    private holds_at_entry(&this, position: i64) -> boolean {
+        if (position >= 1 && position <= this.body.argument_count as i64) { return true; }
+        return match (this.body.variadic) {
+            Option::Some(list) => { list.index as i64 == position }
+            Option::None       => { false }
+        };
+    }
+
+    // ---- What needs storage ----
+
+    private look_at(mut &this, block: &MirBlock) -> void {
+        for (mut s: i64 = 0; s < block.statements.length(); s++) {
+            match (&block.statements[s].kind) {
+                MirStatementKind::Assign(place, value) => {
+                    this.write(&place);
+                    match (&value) {
+                        MirRvalue::AddressOf(borrowed) => { this.borrow(&borrowed); }
+                        _                              => { }
+                    }
+                }
+                MirStatementKind::Displace(local, _)   => { this.given[local.index as i64] += 1; }
+                MirStatementKind::Assembly(assembly)   => {
+                    for (mut i: i64 = 0; i < assembly.operands.length(); i++) {
+                        match (&assembly.operands[i].value) {
+                            MirAssemblyValue::Read(_) => { }
+                            MirAssemblyValue::Write(place) | MirAssemblyValue::ReadWrite(place) => { this.settle(&place); }
+                        }
+                    }
+                }
+                _ => { }
+            }
+        }
+        match (&block.terminator.kind) {
+            MirTerminatorKind::Call(call) => { this.write(&call.destination); }
+            _                             => { }
+        }
+    }
+
+    private write(mut &this, place: &MirPlace) -> void {
+        if (place.is_local()) { this.given[place.local.index as i64] += 1; } else { this.settle(place); }
+    }
+
+    /// `place` must be somewhere: its local's storage, unless it is behind an
+    /// address the local holds.
+    private settle(mut &this, place: &MirPlace) -> void {
+        if (!ValueLocals::is_behind_address(place)) { this.chosen.remove(place.local.index as i64); }
+    }
+
+    /// The address of `place` is taken.
+    private borrow(mut &this, place: &MirPlace) -> void {
+        this.settle(place);
+        if (!ValueLocals::is_behind_address(place)) { this.addressed.insert(place.local.index as i64); }
+    }
+
+    /// Whether reaching `place` goes through an address.
+    static is_behind_address(place: &MirPlace) -> boolean {
+        for (mut i: i64 = 0; i < place.projections.length(); i++) {
+            match (place.projections[i]) {
+                MirProjection::Dereference => { return true; }
+                _                          => { }
+            }
+        }
+        return false;
+    }
+
+    // ---- What is read before it is given its value ----
+
+    private remove_read_before_given(mut &this) -> void {
+        const given: GivenLocals = GivenLocals { body: this.body, locals: &this };
+        const flow: Flow = Flow::solve(this.body, &given);
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            mut held: BitSet = match (flow.start(b)) {
+                Option::Some(known) => { known }
+                Option::None        => { continue; }
+            };
+            const block: &MirBlock = &this.body.blocks[b];
+            for (mut s: i64 = 0; s < block.statements.length(); s++) {
+                this.read_all(&held, block.statements[s].kind.operands());
+                match (&block.statements[s].kind) {
+                    MirStatementKind::Assign(place, value) => {
+                        this.reach(&held, &place);
+                        match (&value) {
+                            MirRvalue::AddressOf(read) | MirRvalue::Discriminant(read) => { this.read(&held, &read); }
+                            _                                                          => { }
+                        }
+                    }
+                    MirStatementKind::Displace(_, place) => { this.read(&held, &place); }
+                    MirStatementKind::Assembly(assembly) => {
+                        for (mut i: i64 = 0; i < assembly.operands.length(); i++) {
+                            match (&assembly.operands[i].value) {
+                                MirAssemblyValue::Read(_) => { }
+                                MirAssemblyValue::Write(place) | MirAssemblyValue::ReadWrite(place) => { this.read(&held, &place); }
+                            }
+                        }
+                    }
+                    _ => { }
+                }
+                given.statement(&held, b, s);
+            }
+            this.read_all(&held, block.terminator.kind.operands());
+            match (&block.terminator.kind) {
+                MirTerminatorKind::Call(call) => { this.reach(&held, &call.destination); }
+                MirTerminatorKind::Drop(drop) => { this.read(&held, &drop.place); }
+                MirTerminatorKind::Return     => { this.read_local(&held, MirLocalId::result()); }
+                _                             => { }
+            }
+        }
+    }
+
+    private read_all(mut &this, held: &BitSet, operands: [MirOperand*]) -> void {
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            match (operands[i].place()) {
+                Option::Some(place) => { this.read(held, &place); }
+                Option::None        => { }
+            }
+        }
+    }
+
+    private read(mut &this, held: &BitSet, place: &MirPlace) -> void {
+        this.read_local(held, place.local);
+        this.read_indexes(held, place);
+    }
+
+    /// Finding the place a value is written to reads its local only when the
+    /// place is more than the local.
+    private reach(mut &this, held: &BitSet, place: &MirPlace) -> void {
+        if (!place.is_local()) { this.read(held, place); }
+    }
+
+    private read_indexes(mut &this, held: &BitSet, place: &MirPlace) -> void {
+        for (mut i: i64 = 0; i < place.projections.length(); i++) {
+            match (place.projections[i]) {
+                MirProjection::Index(index) => { this.read_local(held, index); }
+                _                           => { }
+            }
+        }
+    }
+
+    private read_local(mut &this, held: &BitSet, local: MirLocalId) -> void {
+        if (!held.contains(local.index as i64)) { this.chosen.remove(local.index as i64); }
+    }
+}
+
+/// The locals given a value as a whole on every path to a point.
+type struct GivenLocals {
+    body:   MirBody*;
+    locals: ValueLocals*;
+}
+
+implement trait FlowAnalysis for GivenLocals {
+    join(&this) -> FlowJoin { return FlowJoin::Every; }
+
+    entry(&this) -> BitSet {
+        mut held: BitSet = BitSet::empty(this.body.locals.length());
+        for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
+            if (this.locals.holds_at_entry(i)) { held.insert(i); }
+        }
+        return held;
+    }
+
+    statement(&this, held: mut &BitSet, block: i64, position: i64) -> void {
+        match (&this.body.blocks[block].statements[position].kind) {
+            MirStatementKind::Assign(place, _)   => { if (place.is_local()) { held.insert(place.local.index as i64); } }
+            MirStatementKind::Displace(local, _) => { held.insert(local.index as i64); }
+            _                                    => { }
+        }
+    }
+
+    terminator(&this, held: mut &BitSet, block: i64) -> void { }
+
+    completed(&this, held: mut &BitSet, block: i64) -> void {
+        match (&this.body.blocks[block].terminator.kind) {
+            MirTerminatorKind::Call(call) => { if (call.destination.is_local()) { held.insert(call.destination.local.index as i64); } }
+            _                             => { }
+        }
+    }
+}
