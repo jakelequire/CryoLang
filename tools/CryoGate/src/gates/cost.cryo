@@ -1,0 +1,186 @@
+///! `cryogate cost --cryo <compiler> [--runs N] [--server <cryolsp>]`: what
+///! the compiler costs on this host.
+///!
+///! Two builds are measured, each `--runs` times (3 by default) from a
+///! cleared build directory below `.verify/cost`: the compiler's own
+///! project, and the unit suite of `tests/` (built and listed, no test
+///! run).  Each line gives the fastest run's wall-clock time with every
+///! run's, the highest peak memory of the compiler process, and the total
+///! size of the objects written.  One build of each is made first and not
+///! counted: it makes the standard library and runtime archives a new
+///! compiler links, which the others find built.
+///!
+///! With `--server`, the time from an edit's save to its diagnostics is
+///! measured too (`lsp/run/response.cryo`), in an example program and in
+///! the compiler's own project.
+///!
+///! It judges nothing: two compilers are compared by running it for each on
+///! one idle host.  Exit: 0 when everything measured ran, 1 otherwise, 2 on
+///! a usage error.
+
+namespace cryogate::gates::cost;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::fmt;
+import std::fs::directory::{ Directory };
+import std::fs::path::{ Path, PathBuf };
+import std::io::error::{ IoError };
+
+import cryogate::core::child::{ Completion, Job };
+import cryogate::core::host::{ Host };
+import cryogate::core::log::{ RunLogs };
+import cryogate::core::options::{ Options, Parsed };
+import cryogate::core::tree::{ Tree };
+import cryogate::lsp::run::response::{ EditorResponse };
+
+/// The compiler measured, and where its builds go.
+public type struct CostGate {
+    compiler: String;
+    repository: String;
+    scratch: PathBuf;
+    runs: i64;
+
+    /// Run `cryogate cost` with `arguments` from index `first`.
+    public static run(repository: Path, logs: &RunLogs, arguments: &Array<String>, first: i64) -> i32 {
+        mut options: Options = Options::new(Str::new("cryogate cost --cryo <compiler> [--runs N] [--server <cryolsp>]"));
+        options.valued(Str::new("--cryo"));
+        options.valued(Str::new("--runs"));
+        options.valued(Str::new("--server"));
+        const parsed: Parsed = match (options.parse(arguments, first)) {
+            Result::Ok(parsed)  => { parsed }
+            Result::Err(reason) => { fmt::eprintln(f"cryogate cost: {reason.as_str()}"); return 2; }
+        };
+        const compiler: Option<Str> = parsed.value(Str::new("--cryo"));
+        if (compiler.is_none() || !parsed.positionals().is_empty() || parsed.separated()) {
+            fmt::eprintln(f"cryogate cost: usage: {options.usage()}");
+            return 2;
+        }
+        const runs: i64 = match (parsed.number(Str::new("--runs"), 3, 1)) {
+            Result::Ok(count)   => { count as i64 }
+            Result::Err(reason) => { fmt::eprintln(f"cryogate cost: {reason.as_str()}"); return 2; }
+        };
+        const gate: CostGate = CostGate {
+            compiler:   Host::absolute(compiler.unwrap()),
+            repository: String::from_str(repository.as_str()),
+            scratch:    repository.join(Str::new(".verify/cost")),
+            runs:       runs,
+        };
+        fmt::println(f"cost: {gate.compiler.as_str()}, {runs} run(s) each");
+        mut build: Array<String> = Array::<String>::new();
+        build.push(String::from_str(Str::new("build")));
+        mut list: Array<String> = Array::<String>::new();
+        for (word in Str::new("test --suite=unit --list").split(" ")) { list.push(String::from_str(word)); }
+        if (!gate.measure_build(Str::new("compiler"), Str::new("compiler"), &build, logs)) { return 1; }
+        if (!gate.measure_build(Str::new("unit-suite"), Str::new("tests"), &list, logs)) { return 1; }
+        match (parsed.value(Str::new("--server"))) {
+            Option::Some(server) => {
+                const program: String = Host::absolute(server);
+                if (!gate.measure_editor(program.as_str(), Str::new("examples/09-json-config"), Str::new("src/main.cryo"))) { return 1; }
+                if (!gate.measure_editor(program.as_str(), Str::new("compiler"), Str::new("src/compiler/instance.cryo"))) { return 1; }
+            }
+            Option::None => { }
+        }
+        return 0;
+    }
+
+    /// Run `arguments` in the project `directory` once uncounted and then
+    /// `runs` times, each from a cleared build directory, and print what
+    /// they cost; false, with the reason printed, when one fails.
+    private measure_build(&this, name: Str, directory: Str, arguments: &Array<String>, logs: &RunLogs) -> boolean {
+        const output: PathBuf = this.scratch.as_path().join(name);
+        mut times: Array<f64> = Array::<f64>::new();
+        mut peak_memory: u64 = 0;
+        mut objects: ObjectTotal = ObjectTotal { count: 0, bytes: 0 };
+        for (mut run: i64 = 0; run <= this.runs; run++) {
+            if (output.as_path().exists()) { const _: Result<(), IoError> = Directory::remove_all(output.as_path()); }
+            if (output.as_path().exists()) {
+                fmt::println(f"cost: FAIL -- could not clear {output.as_path().as_str()}");
+                return false;
+            }
+            mut job: Job = Job::new(this.compiler.as_str());
+            for (argument in arguments.iterate_references()) { job.argument(argument.as_str()); }
+            job.argument(f"--build-dir={output.as_path().as_str()}".as_str());
+            job.directory(Path::from(this.repository.as_str()).join(directory).as_path().as_str());
+            job.set_variable(Str::new("CRYO_STDLIB"), Host::stdlib_directory(Path::from(this.repository.as_str())).as_str());
+            job.default_c_compiler();
+            job.log_to(logs.file(f"cost-{name}-{run}".as_str()).as_str());
+            const done: Completion = job.run();
+            if (!done.outcome.succeeded()) {
+                fmt::println(f"cost: FAIL -- {name}: {done.outcome.describe().as_str()}; its output is in {done.log.as_str()}");
+                return false;
+            }
+            objects = match (ObjectTotal::below(output.as_path())) {
+                Result::Ok(total)   => { total }
+                Result::Err(reason) => { fmt::println(f"cost: FAIL -- {name}: {reason.as_str()}"); return false; }
+            };
+            if (objects.count == 0) {
+                fmt::println(f"cost: FAIL -- {name}: the build wrote no object below {output.as_path().as_str()}");
+                return false;
+            }
+            if (run == 0) { continue; }
+            times.push(done.seconds);
+            const held: u64 = done.peak_memory.unwrap_or(0);
+            if (held > peak_memory) { peak_memory = held; }
+        }
+        mut fastest: f64 = *times.get_reference(0).unwrap();
+        mut every: String = String::new();
+        for (time in times.iterate_references()) {
+            if (*time < fastest) { fastest = *time; }
+            every.append(f" {*time:.1}".as_str());
+        }
+        fmt::println(f"  {name}: {fastest:.1} s (runs:{every.as_str()}), peak memory {peak_memory / 1048576} MiB, {objects.count} objects of {objects.bytes} bytes");
+        return true;
+    }
+
+    /// Time `runs` edits of `file` in the project `directory` under the
+    /// server `program`; false, with the reason printed, when it fails.
+    private measure_editor(&this, program: Str, directory: Str, file: Str) -> boolean {
+        const repository: Path = Path::from(this.repository.as_str());
+        const root: PathBuf = repository.join(directory);
+        const path: PathBuf = root.as_path().join(file);
+        const response: EditorResponse = match (EditorResponse::measure(repository, program, Host::stdlib_directory(repository).as_str(), root.as_path(), path.as_path(), this.runs)) {
+            Result::Ok(response) => { response }
+            Result::Err(reason)  => { fmt::println(f"cost: FAIL -- editor, {directory}: {reason.as_str()}"); return false; }
+        };
+        mut fastest: i64 = *response.edit_milliseconds.get_reference(0).unwrap();
+        mut every: String = String::new();
+        for (time in response.edit_milliseconds.iterate_references()) {
+            if (*time < fastest) { fastest = *time; }
+            every.append(f" {*time}".as_str());
+        }
+        fmt::println(f"  editor, {directory}/{file}: {fastest} ms from save to diagnostics (edits:{every.as_str()}), {response.opening_milliseconds} ms from opening, peak memory {response.peak_memory.unwrap_or(0) / 1048576} MiB");
+        return true;
+    }
+}
+
+/// The objects a build left.
+type struct ObjectTotal {
+    count: i64;
+    bytes: i64;
+
+    /// Every `.o` file below `root`.
+    private static below(root: Path) -> Result<ObjectTotal, String> {
+        const nothing_excluded: Array<String> = Array::<String>::new();
+        const files: Array<String> = match (Tree::files(root, &nothing_excluded)) {
+            Result::Ok(files)   => { files }
+            Result::Err(reason) => { return Result::Err(reason); }
+        };
+        mut total: ObjectTotal = ObjectTotal { count: 0, bytes: 0 };
+        for (file in files.iterate_references()) {
+            if (!file.as_str().ends_with(".o")) { continue; }
+            const path: PathBuf = root.join(file.as_str());
+            match (path.as_path().metadata()) {
+                Result::Ok(metadata) => {
+                    total.count = total.count + 1;
+                    total.bytes = total.bytes + metadata.length();
+                }
+                Result::Err(error) => { return Result::Err(f"cannot read {path.as_path().as_str()}: {error.describe()}"); }
+            }
+        }
+        return Result::Ok(total);
+    }
+}

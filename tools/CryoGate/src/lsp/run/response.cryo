@@ -1,0 +1,72 @@
+///! How long the language server takes to answer an edit: a file of a real
+///! project is opened, then changed and saved again and again, and each
+///! save is timed to the diagnostics it publishes.
+
+namespace cryogate::lsp::run::response;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::encoding::value::{ Value };
+import std::fs::file::{ File };
+import std::fs::path::{ Path };
+import std::time::clock::{ Instant };
+
+import cryogate::lsp::run::server::{ Server };
+import cryogate::lsp::run::smoke::{ Smoke, Tally };
+import cryogate::lsp::wire::{ Locations };
+
+/// One file's edits, timed.
+public type struct EditorResponse {
+    /// From the file's opening to its first diagnostics: a cold analysis.
+    public opening_milliseconds: i64;
+    /// From each edit's save to the diagnostics it publishes, in order.
+    public edit_milliseconds: Array<i64>;
+    /// The most memory the server held.
+    public peak_memory: Option<u64>;
+
+    /// Open `file` of the project at `root` in the server `program`, then
+    /// edit and save it `edits` times.  Each edit appends a blank line, so
+    /// every analysis reads a text it has not seen; the file on disk is
+    /// never written.
+    public static measure(repository: Path, program: Str, stdlib: Str, root: Path, file: Path, edits: i64) -> Result<EditorResponse, String> {
+        mut text: String = match (File::read_text(file)) {
+            Result::Ok(text)   => { text }
+            Result::Err(error) => { return Result::Err(f"cannot read {file.as_str()}: {error.describe()}"); }
+        };
+        const no_arguments: Array<String> = Array::<String>::new();
+        mut server: Server = match (Server::start(repository, program, &no_arguments, root.as_str(), stdlib, Option::None)) {
+            Result::Ok(server)  => { server }
+            Result::Err(reason) => { return Result::Err(reason); }
+        };
+        mut tally: Tally = Tally::new(false);
+        const label: Str = Str::new("editor response");
+        // A limit of 1 ms: only the save asks for an analysis, so the time
+        // holds no typing pause.
+        const _: Value = Smoke::initialize_with(&server, root.as_str(), Str::new("{\"analyseWhileTypingLimit\":1}"), &tally, label);
+        const uri: String = Locations::uri_for(file.as_str());
+        const opened: Instant = Instant::now();
+        Smoke::open_document(&server, uri.as_str(), text.as_str());
+        mut published: Option<i64> = Smoke::wait_published(&server, uri.as_str(), Smoke::COLD_SECONDS);
+        const opening_milliseconds: i64 = opened.elapsed().as_milliseconds() as i64;
+        mut edit_milliseconds: Array<i64> = Array::<i64>::new();
+        for (mut edit: i64 = 0; edit < edits && published.is_some(); edit++) {
+            text.append("\n");
+            const saved: Instant = Instant::now();
+            Smoke::change(&server, uri.as_str(), edit + 2, text.as_str(), true);
+            published = Smoke::wait_published_after(&server, uri.as_str(), published.unwrap(), Smoke::COLD_SECONDS * 1000);
+            edit_milliseconds.push(saved.elapsed().as_milliseconds() as i64);
+        }
+        if (published.is_none()) {
+            server.stop();
+            return Result::Err(f"no diagnostics for {file.as_str()} within {Smoke::COLD_SECONDS} s");
+        }
+        Smoke::shutdown(&server, &tally, label);
+        const peak_memory: Option<u64> = server.peak_memory_bytes();
+        server.stop();
+        if (tally.failed > 0) { return Result::Err(f"the server failed: {tally.lines.get_reference(tally.lines.length() - 1).unwrap().as_str()}"); }
+        return Result::Ok(EditorResponse { opening_milliseconds: opening_milliseconds, edit_milliseconds: edit_milliseconds, peak_memory: peak_memory });
+    }
+}
