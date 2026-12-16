@@ -1134,7 +1134,7 @@ type struct SemaVisitor {
         }
         this.enter_function(func_decl, eff_this);
         this.visit_block(func.body);
-        this.check_body_returns(func.body, func.resolved_return_type,
+        this.check_body_returns(func.body, this.state.return_type,
             f"function `{this.intern.resolve(func.name)}`", func_decl.span);
 
         this.state.enclosing_type = saved_enclosing;
@@ -1228,7 +1228,10 @@ type struct SemaVisitor {
     enter_function(mut &this, func_decl: DeclarationNode*, fn_this_type: TypeRef) -> void {
         const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
         this.scopes.reset();
-        this.state.return_type     = func.resolved_return_type;
+        // A caller of a trait's `async` method holds its future; the body
+        // returns what the future yields.
+        const output: TypeRef = if (func.is_async) { this.async_trait_method_output(func.resolved_return_type) } else { TypeRef::invalid() };
+        this.state.return_type     = if (output.is_valid()) { output } else { func.resolved_return_type };
         this.state.return_type_ann = func.return_type_annotation;
         // Provenance for the body's annotations, from the declaration's own
         // span rather than from wherever the walk happens to be standing.
@@ -1345,10 +1348,17 @@ type struct SemaVisitor {
         this.ctx.emit_diagnostic(warning);
     }
 
+    /// Whether a place declared as `to` takes a value of type `from` as it
+    /// is.  Both are read as the walk reads them, so two spellings of one
+    /// type in a generic body are one type.
+    value_fits(mut &this, from: TypeRef, to: TypeRef) -> boolean {
+        return this.checker.can_assign(this.binding.type_in_body(from), this.binding.type_in_body(to));
+    }
+
     visit_return(mut &this, stmt: Stmt*, node: mut ReturnStmt*) -> void {
         if (node.expression != null) {
             const saved_expected: TypeRef = this.state.expected_type;
-            mut declared: TypeRef = this.symbolic.symbolic_narrowed(this.state.return_type);
+            mut declared: TypeRef = this.binding.type_in_body(this.state.return_type);
             if (declared.is_valid()) {
                 this.state.expected_type = declared;
                 // A returned value made only of literals is its exact value,
@@ -1390,15 +1400,11 @@ type struct SemaVisitor {
             }
             this.lambda.refuse_returned_borrow(expr_type, node.expression.span);
             this.lambda.refuse_held_scope_handle(expr_type, node.expression.span, "a returned value", false);
-            if (expr_type.is_valid() && declared.is_valid()
-                    && !this.symbolic.type_has_unresolved_projection(declared)
-                    && !this.symbolic.type_has_unresolved_projection(expr_type)
-                    && this.symbolic.symbolic_judgeable(declared)
-                    && this.symbolic.symbolic_judgeable(expr_type)) {
+            if (expr_type.is_valid() && declared.is_valid()) {
                 this.lambda.refuse_stored_closure(expr_type, declared,
                     if (node.expression != null) { node.expression.span } else { stmt.span }, "a returned value",
                     SourceSpan::none());
-                if (!this.checker.can_assign(expr_type, declared)) {
+                if (!this.value_fits(expr_type, declared)) {
                     match (this.convert_where_declared(node.expression, expr_type, declared)) {
                         TraitConversionOutcome::Converted(c) => { node.expression = c; }
                         TraitConversionOutcome::Refused => { }
@@ -2049,15 +2055,13 @@ type struct SemaVisitor {
                     if (var_node.initializer != null) { var_node.initializer.span } else { decl.span },
                     if (var_node.is_global) { "a global" } else { "a variable" }, !var_node.is_global);
             }
-            if (var_node.has_resolved_type() && init_type.is_valid() && imp_ann == null
-                    && this.symbolic.symbolic_judgeable(init_type)
-                    && this.symbolic.symbolic_judgeable(var_node.resolved_type)) {
+            if (var_node.has_resolved_type() && init_type.is_valid() && imp_ann == null) {
                 this.lambda.refuse_stored_closure(init_type, var_node.resolved_type,
                     if (var_node.initializer != null) { var_node.initializer.span } else { decl.span }, "a variable",
                     if (var_node.type_annotation != null && decl.name_span.has_location()) {
                         SourceSpan::covering(decl.name_span.end_point(), annotation_span(var_node.type_annotation))
                     } else { SourceSpan::none() });
-                if (!this.checker.can_assign(init_type, var_node.resolved_type)) {
+                if (!this.value_fits(init_type, var_node.resolved_type)) {
                     match (this.convert_where_declared(var_node.initializer, init_type, var_node.resolved_type)) {
                         TraitConversionOutcome::Converted(c) => {
                             var_node.set_initializer(c);
@@ -2134,7 +2138,7 @@ type struct SemaVisitor {
                 this.lambda.refuse_stored_closure(init_type, node.resolved_type,
                     if (node.initializer != null) { node.initializer.span } else { d.span }, "a variable",
                     SourceSpan::none());
-                if (!this.checker.can_assign(init_type, node.resolved_type)) {
+                if (!this.value_fits(init_type, node.resolved_type)) {
                     const value_span: SourceSpan = if (node.initializer != null) { node.initializer.span } else { d.span };
                     const ann_span: SourceSpan = annotation_span(node.type_annotation);
                     this.diag.emit_declared_mismatch(
@@ -3567,8 +3571,7 @@ type struct SemaVisitor {
             // yet minted (`[E]`, `Option<i64>`) is one type here, as it is
             // there, and a pair this skips is never checked again.
             if (bin.op.kind == TokenType::Equal && lhs.is_valid() && rhs.is_valid()
-                && this.symbolic.symbolic_judgeable(lhs) && this.symbolic.symbolic_judgeable(rhs)
-                && !this.checker.can_assign(rhs, lhs)
+                && !this.value_fits(rhs, lhs)
                 && !this.types.indirection_spelling_compatible(rhs, lhs)) {
                 match (this.convert_where_declared(bin.right, rhs, lhs)) {
                     TraitConversionOutcome::Converted(c) => { bin.right = c; }
@@ -4918,7 +4921,7 @@ type struct SemaVisitor {
         mut borrowed: mut ExpressionNode* = ExpressionNode::synthetic_unary(amp, expr, span);
         borrowed.generated = true;
         const borrowed_type: TypeRef = this.resolve_expr(borrowed);
-        if (!borrowed_type.is_valid() || !this.checker.can_assign(borrowed_type, to)) { return null; }
+        if (!borrowed_type.is_valid() || !this.value_fits(borrowed_type, to)) { return null; }
         return borrowed;
     }
 
@@ -4956,7 +4959,7 @@ type struct SemaVisitor {
         const star: Token = Token::new(TokenType::Star, "*", at.start_line as int, at.start_col as int);
         const read: mut ExpressionNode* = ExpressionNode::synthetic_unary(star, call, at);
         const made: TypeRef = this.resolve_expr(read);
-        if (!made.is_valid() || !this.checker.can_assign(made, to)) { return TraitConversionOutcome::Mismatch; }
+        if (!made.is_valid() || !this.value_fits(made, to)) { return TraitConversionOutcome::Mismatch; }
         return TraitConversionOutcome::Converted(read);
     }
 
@@ -4984,7 +4987,7 @@ type struct SemaVisitor {
             }
             const slice: mut ExpressionNode* = this.fixed_array_slice(expr, referent.as_array(), writable, expr.span);
             const sliced: TypeRef = this.resolve_expr(slice);
-            if (!sliced.is_valid() || !this.checker.can_assign(sliced, to)) { return TraitConversionOutcome::Mismatch; }
+            if (!sliced.is_valid() || !this.value_fits(sliced, to)) { return TraitConversionOutcome::Mismatch; }
             return TraitConversionOutcome::Converted(slice);
         }
         const registry: GenericRegistry* = this.ctx.generic_registry;
@@ -5001,7 +5004,7 @@ type struct SemaVisitor {
         mut call: mut ExpressionNode* = ExpressionNode::call_expr(callee, expr.span);
         call.generated = true;
         const made: TypeRef = this.resolve_expr(call);
-        if (!made.is_valid() || !this.checker.can_assign(made, to)) { return TraitConversionOutcome::Mismatch; }
+        if (!made.is_valid() || !this.value_fits(made, to)) { return TraitConversionOutcome::Mismatch; }
         return TraitConversionOutcome::Converted(call);
     }
 
@@ -5721,15 +5724,11 @@ type struct SemaVisitor {
                            second: TypeRef, second_expr: ExpressionNode*,
                            context_msg: string) -> void {
         if (!first.is_valid() || !second.is_valid()) { return; }
-        if (first.equals(second)) { return; }
-        // An unresolved projection is not yet a type, so agreement with one is
-        // only decidable per instantiation; a bare parameter is a type.
-        if (this.symbolic.type_has_unresolved_projection(first)
-                || this.symbolic.type_has_unresolved_projection(second)
-                || !this.symbolic.symbolic_judgeable(first)
-                || !this.symbolic.symbolic_judgeable(second)) { return; }
-        if (this.checker.check_compatibility(first, second).is_assignable()) { return; }
-        if (this.checker.check_compatibility(second, first).is_assignable()) { return; }
+        const one: TypeRef = this.binding.type_in_body(first);
+        const other: TypeRef = this.binding.type_in_body(second);
+        if (one.equals(other)) { return; }
+        if (this.checker.check_compatibility(one, other).is_assignable()) { return; }
+        if (this.checker.check_compatibility(other, one).is_assignable()) { return; }
         this.diag.emit_type_mismatch_with_value(ErrorCode::E0238_BRANCH_TYPE_MISMATCH,
             second_expr.span, first, second, context_msg, first_span, second_expr);
     }
@@ -6573,24 +6572,17 @@ type struct SemaVisitor {
         // Inside a `static match` arm it reads as the arm narrowed it, as
         // the arm's `return` does: in a `u8` arm a declared `Result<T, E>`
         // is `Result<u8, E>`.
-        const fn_ret: TypeRef = this.symbolic.symbolic_narrowed(if (this.state.async_poll_output.is_valid()) {
+        const fn_ret: TypeRef = this.binding.type_in_body(if (this.state.async_poll_output.is_valid()) {
             this.state.async_poll_output
         } else { this.state.return_type });
         // The function's return type must implement `FromResidual` of what
         // the operand returns early with.
         const head: mut ImplBlock* = this.from_residual_head(fn_ret, residual);
         if (head == null) {
-            // A return type that still mentions an abstract parameter cannot
-            // settle this. An `async` trait default body is walked once with its
-            // return type ALREADY rewritten to the future it lowers to
-            // (`This::…Fut`), before the walk that sees the declared output, and
-            // judging a `?` against the future would reject every one of them.
-            // The concrete walk is where such a `?` is judged.
-            if (this.arena.contains_generic_param(fn_ret)) { return TypeRef::invalid(); }
-            if (this.symbolic.symbolic_type_unresolved(fn_ret)
-                    || this.symbolic.symbolic_type_unresolved(operand_type)) {
-                return TypeRef::invalid();
-            }
+            // A return type that failed to resolve was reported where it is
+            // written.  One that names a type parameter is judged as written:
+            // no copy of the body is checked again.
+            if (!fn_ret.is_valid()) { return TypeRef::invalid(); }
             const residual_shown: string = this.ctx.type_resolver.message_display(residual);
             mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0235_TRY_OUTSIDE_RESULT_FN,
                 fmt::format("the `?` operator can only be used in a function whose return type implements `FromResidual<%s>`",
@@ -6613,7 +6605,7 @@ type struct SemaVisitor {
             const from_error: TypeRef = this.arena.inst_type_arg_at(subject, 1);
             const to_error: TypeRef = this.arena.inst_type_arg_at(fn_ret, 1);
             if (from_error.is_valid() && to_error.is_valid()
-                    && !this.checker.can_assign(from_error, to_error)) {
+                    && !this.value_fits(from_error, to_error)) {
                 // A generic body is typed once, by its bounds, and every copy
                 // of it carries what that walk built.  So a conversion that
                 // involves a type parameter is the one a bound gives the
@@ -6729,7 +6721,7 @@ type struct SemaVisitor {
         if (!this.symbolic.symbolic_names_one_type(value_type) || !this.symbolic.symbolic_names_one_type(field_type)) {
             return;
         }
-        if (this.checker.can_assign(value_type, field_type)) { return; }
+        if (this.value_fits(value_type, field_type)) { return; }
         match (this.convert_where_declared(value_expr, value_type, field_type)) {
             TraitConversionOutcome::Converted(c) => { lit.field_inits[i].value = c; }
             TraitConversionOutcome::Refused => { }
@@ -7112,7 +7104,7 @@ type struct SemaVisitor {
                 || !this.symbolic.symbolic_names_one_type(field_type);
             this.lambda.refuse_stored_closure(value_type, field_type, cloned.span, "a field", SourceSpan::none());
             this.lambda.refuse_held_scope_handle(value_type, cloned.span, "a field", false);
-            if (!skip && !this.checker.can_assign(value_type, field_type)) {
+            if (!skip && !this.value_fits(value_type, field_type)) {
                 match (this.convert_where_declared(cloned, value_type, field_type)) {
                     TraitConversionOutcome::Converted(c) => { value = c; }
                     TraitConversionOutcome::Refused => { }
@@ -7588,7 +7580,7 @@ type struct SemaVisitor {
             // literal's element type is declared; with nothing declared, the
             // first element's type is no declaration, and only a trait makes
             // a later element into it.
-            if (target.is_valid() && t.is_valid() && !this.checker.can_assign(t, target)) {
+            if (target.is_valid() && t.is_valid() && !this.value_fits(t, target)) {
                 const outcome: TraitConversionOutcome = if (elem_expected.is_valid()) {
                     this.convert_where_declared(arr.elements[i], t, target)
                 } else {
@@ -7669,7 +7661,7 @@ type struct SemaVisitor {
             // A literal written where an `Array<T>` is expected is that
             // array, its elements in storage the literal allocates, in
             // every form: listed, or filled to a count fixed or run-time.
-            if (dynamic_elem.is_valid() && this.checker.can_assign(elem_type, dynamic_elem)) {
+            if (dynamic_elem.is_valid() && this.value_fits(elem_type, dynamic_elem)) {
                 return this.state.expected_type;
             }
             // A fill to a run-time count is an `Array<T>`.

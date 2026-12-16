@@ -3327,6 +3327,19 @@ function first<I>(it: mut &I) -> Option<I::Item> where I: DoubleEnded {   // Ite
 type struct Loose<I> { f: () -> I::Item; }   // error[E0203]: associated type `Item` not found for `I`
 ```
 
+In a generic body a projection is the type a bound on its base writes for it, or a supertrait of the bound's trait, or the implementation the body belongs to: under `where I: Iterator<T>`, `I::Item` is `T`, and either spelling stands where the other is declared. A projection none of them writes a type for is a type of its own, equal to itself alone, as a type parameter is: a value of another type is refused where it is declared, and a value of it where another type is (E0200, or E0214 for an argument), whatever the types the body is used at:
+
+```cryo
+function first_of<I, T>(mut it: I) -> Option<T> where I: Iterator<T> {
+    const item: Option<I::Item> = it.next();
+    return item;                    // `I::Item` is `T`
+}
+
+function total<I>(mut it: I) -> i64 where I: Iterator {
+    return it.next().unwrap();      // error[E0200]: expected `i64`, found `I::Item`; write `I: Iterator<i64>`
+}
+```
+
 A projection may be the subject of a bound itself: `where C: Source, C::Item: Put` gives a value of type `C::Item` the methods of `Put` in the body, and each copy of the body calls the implementation of `Put` for its own `Item`, which may be an implementation for every reference (`implement<T> trait Put for mut &T where T: Put`) when `Item` is one. Such a bound is checked where a call binds the parameters, as a bound on a parameter is: `store(&plain)` with `plain`'s `Item` an `i64` is refused there (E0306, "the trait bound `i64: Put` is not satisfied").
 
 A trait's default method may bound one of the trait's own associated types: `Iterator`'s `min` and `max` are written `where This::Item: Ord`. Such a default is a method of exactly the implementations whose binding has the trait, and of no other: its body is copied into, and checked for, only those, so an implementation whose binding lacks the trait is accepted and has no such method. A reference has the traits an implementation for references gives it, not its referent's. The standard library gives `&T` and `mut &T` the `Eq` and `Ord` of their `T`, comparing the values they refer to, so an iterator of `&i64` or of `&Slice<u8>` has `min` and `max`, which answer a reference to the smallest or largest value. An iterator of `&Plain`, whose `Plain` implements no `Ord`, has neither, and a call of one is refused where it is written (E0358), with the bound and the binding that fails it:

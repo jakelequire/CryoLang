@@ -135,11 +135,13 @@ type struct MethodBinding {
     state:    SemaState*;
     types:    TypeUtils*;
     symbolic: mut SymbolicChecker*;
+    /// The projections being read through their bounds, outermost first.
+    private settling: [TypeRef];
 
     static null() -> MethodBinding {
         return MethodBinding {
             arena: null, intern: null, ctx: null,
-            state: null, types: null, symbolic: null,
+            state: null, types: null, symbolic: null, settling: [],
         };
     }
 
@@ -495,7 +497,6 @@ type struct MethodBinding {
     /// walked.  A projection subject answers through its own door
     /// (`bound_subject_is`).
     bound_is_on(mut &this, b: const TraitBound*, subject: TypeRef) -> boolean {
-        if (b.has_projection_subject()) { return false; }
         const st: Type* = this.arena.lookup(subject);
         if (st == null) { return false; }
         if (st.kind == TypeKind::GenericParam) {
@@ -2278,35 +2279,100 @@ type struct MethodBinding {
         }
     }
 
-    /// A projection of a type parameter's associated type is what the bound
-    /// on the parameter writes for it: `I::Item` under `where I: Iterator<i32>`
-    /// is `i32`, whose arguments put the associated types in positionally
-    /// after the trait's own parameters.  Not cached on the projection: the
-    /// answer is the enclosing walk's bound, not the projection's.  `t`
-    /// itself for any other type, and when no bound on the parameter names
-    /// the projection's trait or writes that associated type.
-    projection_through_param_bound(mut &this, t: TypeRef) -> TypeRef {
+    /// A projection is what a bound on its base writes for it: `I::Item` under
+    /// `where I: Iterator<i32>` is `i32`, and `C::View::Output` under
+    /// `where C::View: Index<i64, i32>` is too.  A bound's arguments put the
+    /// associated types in positionally after the trait's own parameters, and
+    /// a bound gives its supertraits at what its trait writes on them, as the
+    /// trait whose default body is walked gives `This` its own.  Not cached on
+    /// the projection: the answer is the enclosing walk's bound, not the
+    /// projection's.  `t` itself for any other type, and when no bound on the
+    /// base writes that associated type.
+    projection_through_bounds(mut &this, t: TypeRef) -> TypeRef {
         const ty: Type* = this.arena.lookup(t);
         if (ty == null || ty.kind != TypeKind::AssocProjection) { return t; }
         const proj: AssocProjectionType* = ty.as_assoc_projection();
-        const base: Type* = this.arena.lookup(proj.base);
-        if (base == null || base.kind != TypeKind::GenericParam) { return t; }
         const trait_def: DefId = this.ctx.decl_index.def_of(proj.owning_trait, this.arena);
         if (!trait_def.is_valid()) { return t; }
-        const refs: [const TraitRef*] = this.bounds_naming(proj.base, trait_def);
-        // The bound naming the trait at the projection's arguments.
+        const base: Type* = this.arena.lookup(proj.base);
+        if (base != null && base.kind == TypeKind::GenericParam && this.state.symbolic_trait.is_valid()
+                && this.arena.is_this_placeholder(base.as_generic_param())) {
+            const none: [TypeRef] = [];
+            const given: TypeRef = this.projection_given_by(t, proj,
+                this.ctx.decl_index.def_of(this.state.symbolic_trait, this.arena), &none, trait_def);
+            if (given.is_valid()) { return given; }
+        }
+        const refs: [const TraitRef*] = this.bounds_on(proj.base);
         for (mut r: i64 = 0; r < refs.length(); r++) {
             const written: [TypeRef] = this.bound_argument_positions(refs[r]);
-            if (!AssocProjectionType::arguments_agree(&written, &proj.trait_args)) { continue; }
-            return this.subst_bound_trait_args(t, refs[r].path[refs[r].path.length() - 1], refs[r]);
+            const given: TypeRef = this.projection_given_by(t, proj, refs[r].definition(), &written, trait_def);
+            if (given.is_valid()) { return given; }
         }
         return t;
+    }
+
+    /// What the trait `source`, given to the base of the projection `t` at
+    /// the arguments `written`, writes for it, `t` projecting `trait_def`.
+    /// Invalid when `source` does not give `trait_def` at the projection's
+    /// arguments, or leaves the associated type unwritten.
+    projection_given_by(mut &this, t: TypeRef, proj: AssocProjectionType*, source: DefId, written: &[TypeRef],
+                        trait_def: DefId) -> TypeRef {
+        mut open: [DefId] = [];
+        mut along: [TypeRef] = [];
+        if (!this.ctx.type_resolver.trait_arguments_along(source, written, proj.base, trait_def, &open, &along)
+                || !AssocProjectionType::arguments_agree(&along, &proj.trait_args)) {
+            return TypeRef::invalid();
+        }
+        const given: TypeRef = this.ctx.type_resolver.substitute_trait_arguments(t, trait_def, &along);
+        if (given.equals(t)) { return TypeRef::invalid(); }
+        // What a bound writes may be a projection another bound writes a type
+        // for; bounds that name each other end at the first seen again.
+        for (mut i: i64 = 0; i < this.settling.length(); i++) {
+            if (this.settling[i].equals(t)) { return given; }
+        }
+        this.settling.push(t);
+        const settled: TypeRef = this.reduce_assoc_projections(given);
+        this.settling.truncate(this.settling.length() - 1);
+        return settled;
+    }
+
+    /// What the implementation under check binds `proj` to, when `base` is
+    /// the type it is written for and `proj` projects its trait:
+    /// `CopiedIterator<I>::Item` is the `T` of
+    /// `implement<I, T> trait Iterator<T> for struct CopiedIterator<I>`, which
+    /// no argument of `CopiedIterator<I>` says.  Invalid otherwise.
+    projection_through_own_head(mut &this, base: TypeRef, proj: AssocProjectionType*) -> TypeRef {
+        const impl_node: mut ImplBlock* = this.state.symbolic_impl_node;
+        if (impl_node == null || !base.equals(this.state.enclosing_type)) { return TypeRef::invalid(); }
+        const trait_def: DefId = TypeAnnotation::trait_def(impl_node.trait_annotation);
+        const tdecl: TraitDecl* = this.ctx.type_resolver.trait_decl_of(proj.owning_trait);
+        if (tdecl == null || !tdecl.def.equals(trait_def)) { return TypeRef::invalid(); }
+        mut rc: ResolutionContext = ResolutionContext::new("");
+        this.symbolic.bind_body_scope(&rc);
+        for (mut i: i64 = 0; i < proj.trait_args.length(); i++) {
+            const written: TypeAnnotation* = impl_node.trait_slot_annotation(tdecl, i);
+            if (written == null || !proj.trait_args[i].is_valid()) { continue; }
+            if (!this.ctx.type_resolver.resolve(written, &rc).equals(proj.trait_args[i])) { return TypeRef::invalid(); }
+        }
+        const bound: TypeAnnotation* = impl_node.trait_slot_annotation(tdecl, tdecl.generic_params.length() + proj.slot);
+        return if (bound == null) { TypeRef::invalid() } else { this.ctx.type_resolver.resolve(bound, &rc) };
+    }
+
+    /// `ty` as it reads where the walk is, in the one spelling two types are
+    /// compared in: each parameter an enclosing `static match` arm narrowed is
+    /// the arm's type, and each associated type a bound or an implementation
+    /// gives is what it gives.  A projection left is a type of its own, equal
+    /// to itself alone, as a type parameter is.
+    type_in_body(mut &this, ty: TypeRef) -> TypeRef {
+        const narrowed: TypeRef = this.symbolic.symbolic_narrowed(ty);
+        if (!narrowed.is_valid() || !this.arena.contains_projection(narrowed)) { return narrowed; }
+        return this.reduce_assoc_projections(narrowed);
     }
 
     /// Recursively replace concrete-base associated-type projections in `ty` with
     /// their member type, caching on each `AssocProjectionType`, and a type
     /// parameter's projection with what its bound writes for it
-    /// (`projection_through_param_bound`).  Other symbolic projections and
+    /// (`projection_through_bounds`).  Other symbolic projections and
     /// projection-free types pass through unchanged.
     reduce_assoc_projections(mut &this, ty: TypeRef) -> TypeRef {
         if (!ty.is_valid()) { return ty; }
@@ -2315,18 +2381,20 @@ type struct MethodBinding {
         match (t.kind) {
             TypeKind::AssocProjection => {
                 const proj: mut AssocProjectionType* = t.as_assoc_projection();
-                if (proj.resolved_type.is_valid()) { return this.projection_through_param_bound(proj.resolved_type); }
+                if (proj.resolved_type.is_valid()) { return this.projection_through_bounds(proj.resolved_type); }
                 const base: TypeRef = this.reduce_assoc_projections(proj.base);
                 mut trait_args: [TypeRef] = [];
                 for (mut i: i64 = 0; i < proj.trait_args.length(); i++) {
                     trait_args.push(this.reduce_assoc_projections(proj.trait_args[i]));
                 }
+                const own: TypeRef = this.projection_through_own_head(base, proj);
+                if (own.is_valid()) { return this.projection_through_bounds(own); }
                 const reduced: TypeRef = this.ctx.type_resolver.concrete_projection(base, proj.slot, proj.owning_trait, &trait_args);
                 if (reduced.is_valid()) {
                     proj.set_resolved_type(reduced);
-                    return this.projection_through_param_bound(reduced);
+                    return this.projection_through_bounds(reduced);
                 }
-                return this.projection_through_param_bound(ty);
+                return this.projection_through_bounds(ty);
             }
             TypeKind::Pointer => {
                 const p: PointerType* = t.as_pointer();
