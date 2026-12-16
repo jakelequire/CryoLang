@@ -49,6 +49,7 @@ import compiler::resolver::res::{ Res };
 import compiler::resolver::resolver::{ Resolver };
 import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::utils::log::{ Log, LogArea, LogLevel };
+import std::core::cmp::{ Ordering };
 import std::core::option;
 import std::collections::hashmap;
 import compiler::lex::{ Token, TokenType };
@@ -212,6 +213,21 @@ implement trait Walk for struct WholeAssignments {
     walk_lambda(mut &this, e: mut ExpressionNode*, n: LambdaExpr*) -> void { }
 }
 
+
+/// A member a local is filled at, with the type it has.
+type struct FilledMember {
+    /// Its entry in the places the function fills.
+    place:       i64;
+    member_type: TypeRef;
+    /// Where it lies in the local: at each step, a field's place in its
+    /// type's declaration or a slot's index.
+    position:    Array<i64>;
+
+    /// The order in which the members of a whole value are released.
+    compare(&this, other: &FilledMember) -> Ordering {
+        return this.position.as_slice().compare(other.position.as_slice());
+    }
+}
 
 type struct DropInserter {
     ctx:      mut CompilationContext*;
@@ -3648,7 +3664,7 @@ type struct DropInserter {
         if (this.is_init_disqualified(sym)) { return false; }
         if (this.has_user_drop(ty))          { return false; }
 
-        mut attached: boolean = false;
+        mut members: Array<FilledMember> = Array::<FilledMember>::new();
         for (mut i: i64 = 0; i < this.pw_sym.length(); i++) {
             if (this.pw_sym[i] != sym.key()) { continue; }
             const pstart: i64 = this.pw_pstart[i];
@@ -3657,32 +3673,37 @@ type struct DropInserter {
             // resolve means this table cannot name the member after all; the
             // local keeps its whole-binding treatment.
             mut mty: TypeRef = ty;
-            mut ok: boolean = true;
+            mut position: Array<i64> = Array::<i64>::new();
             for (mut k: i64 = 0; k < plen; k++) {
-                mut unused_index: i64 = -1;
+                mut step: i64 = -1;
                 mty = this.project_type(mty, this.pw_proj_kind[pstart + k],
-                                             this.pw_proj_key[pstart + k], &unused_index);
-                if (!mty.is_valid()) { ok = false; }
-                if (!ok) { break; }
+                                             this.pw_proj_key[pstart + k], &step);
+                if (!mty.is_valid()) { return false; }
+                position.push(step);
             }
-            if (!ok) { return false; }
             // A member that owns nothing needs no flag and no drop; skip it
             // without giving up on the local's other members.
             if (!this.type_needs_drop(mty)) { continue; }
+            members.push(FilledMember { place: i, member_type: mty, position: position });
+        }
+        // Released as the whole value would be, whatever order filled it.
+        members.sort_by((a: &FilledMember, b: &FilledMember) -> Ordering { return a.compare(b); });
+        for (member in members.iterate_references()) {
+            const pstart: i64 = this.pw_pstart[member.place];
+            const plen:   i64 = this.pw_plen[member.place];
             const flag: PassLocal = this.fresh_member_flag(name, pstart, plen);
             out.push(this.make_drop_flag_decl(flag, span));
             this.mem_slot.push(slot);
             this.mem_pstart.push(this.mem_proj_kind.length());
             this.mem_plen.push(plen);
-            this.mem_type.push(mty);
+            this.mem_type.push(member.member_type);
             this.mem_flag.push(flag);
             for (mut k: i64 = 0; k < plen; k++) {
                 this.mem_proj_kind.push(this.pw_proj_kind[pstart + k]);
                 this.mem_proj_key.push(this.pw_proj_key[pstart + k]);
             }
-            attached = true;
         }
-        return attached;
+        return !members.is_empty();
     }
 
     /// Name a member's flag after the path it governs (`p__a__initflag3`), so
@@ -3816,15 +3837,15 @@ type struct DropInserter {
         return stmt;
     }
 
-    /// Emit `if (<flag>) { <member>.drop(); }` for every member of `slot`,
-    /// most recently declared first.  Members moved out of the owner are
+    /// Emit `if (<flag>) { <member>.drop(); }` for every member of `slot`, in
+    /// the order its whole value would release them.  Members moved out of the owner are
     /// skipped for the same reason `append_partial_drops` skips them: the
     /// source no longer owns that storage.
     append_member_drops(mut &this, out: mut [Stmt*]*, slot: i64) -> void {
         const base:    PassLocal  = this.local_at(slot);
         const base_ty: TypeRef    = this.binding_types[slot];
         const span:    SourceSpan = this.binding_spans[slot];
-        for (mut i: i64 = this.mem_slot.length() - 1; i >= 0; i--) {
+        for (mut i: i64 = 0; i < this.mem_slot.length(); i++) {
             if (this.mem_slot[i] != slot) { continue; }
             if (this.mem_plen[i] == 1 &&
                 this.mem_proj_kind[this.mem_pstart[i]] == (0 as u8) &&
@@ -4126,6 +4147,8 @@ type struct DropInserter {
     /// reference at this level (whatever it addresses belongs to whoever it
     /// came from), a dynamic array (its elements live in a heap buffer), a
     /// field the type does not have, or a type the arena cannot resolve.
+    /// `out_index` gets the member's position in `ty`: a slot's index, or a
+    /// field's place in the declaration.
     project_type(&this, ty: TypeRef, kind: u8, key: u32, out_index: mut i64*) -> TypeRef {
         *out_index = -1;
         if (!ty.is_valid() || this.arena == null) { return TypeRef::invalid(); }
@@ -4144,6 +4167,7 @@ type struct DropInserter {
             }
             if (t == null || t.kind != TypeKind::Array) { return TypeRef::invalid(); }
             const at: ArrayType* = t.as_array();
+            *out_index = key as i64;
             return at.element;
         }
         const agg: Type* = this.aggregate_type_of(ty);
