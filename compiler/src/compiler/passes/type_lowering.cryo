@@ -36,7 +36,7 @@ import std::fmt;
 import std::collections::str::{ Str };
 import compiler::ast::expression::{ ExpressionNode };
 import compiler::ast::node::{ ProgramNode, StaticAssertItem };
-import compiler::ast::declaration::{ DeclarationNode, DeclKind, VarDecl };
+import compiler::ast::declaration::{ DeclarationNode, VarDecl };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::types::arena::{ TypeArena };
@@ -100,10 +100,25 @@ type struct TypeLoweringPasses {
         }
 
         if (sa_root != null) {
-            TypeLoweringPasses::refuse_computed_globals(ctx, sa_root, arena);
+            TypeLoweringPasses::refuse_computed_globals(ctx, sa_root);
         }
 
         return PassResult::from_snapshot(ctx.diagnostics, snap);
+    }
+
+    /// The globals of the module `root` whose initializer is a value computed
+    /// at program start, as declared.  Any other's is static data: what
+    /// `ConstEval.holds_static_value` accepts, the question code generation
+    /// builds the initializer from.
+    static computed_globals(ctx: CompilationContext*, root: ProgramNode*) -> [VarDecl*] {
+        const evaluator: ConstEval = ConstEval::new(ctx.const_table, ctx.intern_table, ctx.type_arena);
+        mut computed: [VarDecl*] = [];
+        for (mut i: i64 = 0; i < root.statements.length(); i++) {
+            const global: VarDecl* = DeclarationNode::var_of(root.statements[i].as_decl());
+            if (global == null || !global.is_global || global.is_extern_import || global.initializer == null) { continue; }
+            if (!evaluator.holds_static_value(global.initializer, global.resolved_type)) { computed.push(global); }
+        }
+        return computed;
     }
 
     /// Refuse a global that must start from static data and whose
@@ -111,24 +126,15 @@ type struct TypeLoweringPasses {
     /// (E0646), since each thread's copy starts from the static data and a
     /// computed value would reach the main thread's copy only, and any
     /// global of a freestanding program (E0648), whose entry calls `main`
-    /// with nothing run before it.  Static data is what
-    /// `ConstEval.holds_static_value` accepts, the same question code
-    /// generation builds the initializer from; it is asked here, after
-    /// layouts, so `sizeof` answers as it does there, and in every mode, so
+    /// with nothing run before it.  It is asked here, after layouts, so
+    /// `sizeof` answers as it does in code generation, and in every mode, so
     /// `cryo check` and the editor refuse what a build refuses.
-    static refuse_computed_globals(ctx: mut CompilationContext*, root: ProgramNode*, arena: TypeArena*) -> void {
+    static refuse_computed_globals(ctx: mut CompilationContext*, root: ProgramNode*) -> void {
         const freestanding: boolean = ctx.options.freestanding();
-        const evaluator: ConstEval = ConstEval::new(ctx.const_table, ctx.intern_table, arena);
-        for (mut i: i64 = 0; i < root.statements.length(); i++) {
-            const statement: DeclarationNode* = root.statements[i].as_decl();
-            if (statement == null) { continue; }
-            const global: VarDecl* = match (statement.kind) {
-                DeclKind::Variable(variable) => { variable }
-                _                            => { null }
-            };
-            if (global == null || !global.is_global || global.is_extern_import || global.initializer == null) { continue; }
+        const computed: [VarDecl*] = TypeLoweringPasses::computed_globals(ctx, root);
+        for (mut i: i64 = 0; i < computed.length(); i++) {
+            const global: VarDecl* = computed[i];
             if (!global.is_thread_local && !freestanding) { continue; }
-            if (evaluator.holds_static_value(global.initializer, global.resolved_type)) { continue; }
             const name: string = ctx.intern_table.resolve(global.name);
             mut diagnostic: Diagnostic = if (global.is_thread_local) {
                 Diagnostic::error(ErrorCode::E0646_THREAD_LOCAL_NOT_CONSTANT,

@@ -25,7 +25,13 @@ implement struct Interpreter {
         if (statement == null) { return Result::Ok(Flow::Normal); }
         this.machine.step(statement.span)?;
         return match (statement.kind) {
-            StmtKind::Block(block)        => { this.execute_block(block, statement.span) }
+            StmtKind::Block(block)        => {
+                if (block.after_return_releases) {
+                    this.frames[this.frames.length() - 1].after_return = block;
+                    return Result::Ok(Flow::Normal);
+                }
+                this.execute_block(block, statement.span)
+            }
             StmtKind::UnsafeBlock(inner)  => { this.execute(inner.block) }
             StmtKind::Decl(declaration)   => { this.execute_declaration(declaration, statement.span) }
             StmtKind::Expr(expression)    => { this.execute_expression(expression.expression) }
@@ -74,7 +80,14 @@ implement struct Interpreter {
         const mark: i64 = this.temporaries.length();
         const variable: VarDecl* = DeclarationNode::var_of(statement.declaration);
         const destructure: DestructureDecl* = DeclarationNode::destructure_of(statement.declaration);
-        if (variable != null) {
+        if (variable != null && variable.is_capture_alias) {
+            // A capture's name in a closure's body: the capture, where the
+            // closure holds it, which the body does not release.
+            match (this.place_of(variable.initializer)) {
+                Result::Ok(captured) => { this.bind_in_place(variable.sym_id, captured, variable.resolved_type); }
+                Result::Err(stop)    => { return Interpreter::flow_of(stop); }
+            }
+        } else if (variable != null) {
             const place: Address = this.declare(variable.sym_id, variable.resolved_type);
             if (variable.initializer != null) {
                 match (this.initialize(place, variable.resolved_type, variable.initializer)) {
@@ -103,10 +116,13 @@ implement struct Interpreter {
                 }
                 this.move_value(this.declare(binding.sym_id, binding.resolved_type), part, binding.resolved_type, binding.span)?;
             }
+            // The parts are the value's, so it is not released itself: no
+            // destructor runs on a value taken apart.
+            this.machine.memory.mark_moved(whole, this.machine.layout.cells(destructure.resolved_type));
         } else {
             return Result::Err(Machine::not_covered("a declaration statement that declares no local", span));
         }
-        if (!statement.temporaries_outlive_statement) { this.release_temporaries(mark, span)?; }
+        if (!statement.temporaries_outlive_statement) { this.end_statement(mark, span)?; }
         return Result::Ok(Flow::Normal);
     }
 
@@ -118,7 +134,7 @@ implement struct Interpreter {
             Result::Ok(_) => { }
             Result::Err(stop) => { return Interpreter::flow_of(stop); }
         }
-        this.release_temporaries(mark, expression.span)?;
+        this.end_statement(mark, expression.span)?;
         return Result::Ok(Flow::Normal);
     }
 

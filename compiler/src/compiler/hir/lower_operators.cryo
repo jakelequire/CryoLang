@@ -17,15 +17,13 @@ import compiler::types::{ RefMutability, TypeKind };
 import compiler::types::type_ref::{ TypeRef };
 
 implement struct HirLowering {
-    binary(mut &this, node: ExpressionNode*, binary: BinaryExpr*) -> Result<ExpressionId, LoweringFailure> {
+    /// `wanted` is whether the value is: an assignment standing as a
+    /// statement makes none.
+    binary(mut &this, node: ExpressionNode*, binary: BinaryExpr*, wanted: boolean) -> Result<ExpressionId, LoweringFailure> {
         const operator: TokenType = binary.op.kind;
-        if (operator == TokenType::Equal) {
-            const target: ExpressionId = this.expression(binary.left)?;
-            const value: ExpressionId = this.value_as(binary.right, this.type_of(target))?;
-            return Result::Ok(this.add(HirExpressionKind::Assign(target, value), this.arena.get_void(), node));
-        }
+        if (operator == TokenType::Equal) { return this.assignment(node, binary, wanted); }
         const base: TokenType = operator.compound_base();
-        if (base != TokenType::Unknown) { return this.compound_assignment(node, binary, base); }
+        if (base != TokenType::Unknown) { return this.compound_assignment(node, binary, base, wanted); }
         if (binary.desugared_call != null) { return this.expression(binary.desugared_call); }
         if (operator == TokenType::AmpAmp || operator == TokenType::PipePipe) {
             return this.short_circuit(node, binary, operator == TokenType::AmpAmp);
@@ -119,9 +117,25 @@ implement struct HirLowering {
 
     // ---- Operators that write their operand ----
 
+    /// `left = right`: its value is the one the place holds once stored.
+    private assignment(mut &this, node: ExpressionNode*, binary: BinaryExpr*, wanted: boolean) -> Result<ExpressionId, LoweringFailure> {
+        if (!wanted) {
+            const place: ExpressionId = this.expression(binary.left)?;
+            const value: ExpressionId = this.value_as(binary.right, this.type_of(place))?;
+            return Result::Ok(this.add(HirExpressionKind::Assign(place, value), this.arena.get_void(), node));
+        }
+        mut statements: [HirStatement] = [];
+        const outer: ScopeId = this.begin_block(node.span);
+        const target: LocalId = this.alias(binary.left, &statements)?;
+        const value: ExpressionId = this.value_as(binary.right, this.body.local(target).local_type)?;
+        this.store(target, value, node, &statements);
+        return this.written(node, outer, statements, target, wanted);
+    }
+
     /// `left operator= right`: the place once, the new value computed from
     /// what it holds, the value stored back.
-    private compound_assignment(mut &this, node: ExpressionNode*, binary: BinaryExpr*, base: TokenType) -> Result<ExpressionId, LoweringFailure> {
+    private compound_assignment(mut &this, node: ExpressionNode*, binary: BinaryExpr*, base: TokenType,
+                                wanted: boolean) -> Result<ExpressionId, LoweringFailure> {
         mut statements: [HirStatement] = [];
         const outer: ScopeId = this.begin_block(node.span);
         const target: LocalId = this.alias(binary.left, &statements)?;
@@ -134,7 +148,7 @@ implement struct HirLowering {
             updated = this.arithmetic(node, binary, HirLowering::written_operation(base, node.span)?, updated, held)?;
         }
         this.store(target, updated, node, &statements);
-        return Result::Ok(this.end_block(outer, statements, Option::None, this.arena.get_void(), node));
+        return this.written(node, outer, statements, target, wanted);
     }
 
     /// `++` or `--`: the operand's new value, or what it held before when
@@ -163,8 +177,20 @@ implement struct HirLowering {
         const one: HirLiteral = if (this.arena.kind_of(held) == TypeKind::Float) { HirLiteral::Float(1.0) } else { HirLiteral::Integer(1, false) };
         const amount: ExpressionId = this.add(HirExpressionKind::Literal(one), amount_type, node);
         this.store(target, this.add(HirExpressionKind::Binary(operation, before, amount), held, node), node, &statements);
+        return this.written(node, outer, statements, read_back, wanted);
+    }
+
+    /// End the block `statements` of an operator that wrote its operand: its
+    /// value, where `wanted`, is a copy of what `result` holds.  One that
+    /// owns something stays in the place it was stored in.
+    private written(mut &this, node: ExpressionNode*, outer: ScopeId, statements: [HirStatement], result: LocalId,
+                    wanted: boolean) -> Result<ExpressionId, LoweringFailure> {
         if (!wanted) { return Result::Ok(this.end_block(outer, statements, Option::None, this.arena.get_void(), node)); }
-        const value: ExpressionId = this.read(this.local_place(read_back, node), node);
+        const held: TypeRef = this.body.local(result).local_type;
+        if (!this.is_copy(held)) {
+            return Result::Err(LoweringFailure::of("the value of an assignment whose type is not `Copy`", node.span));
+        }
+        const value: ExpressionId = this.read(this.local_place(result, node), node);
         return Result::Ok(this.end_block(outer, statements, Option::Some(value), held, node));
     }
 

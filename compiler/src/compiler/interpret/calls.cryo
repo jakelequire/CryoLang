@@ -8,7 +8,7 @@ namespace compiler::interpret::calls;
 import compiler::ast::{ ArgBinding, MemberPin };
 import compiler::ast::declaration::{ DeclarationNode, DeclKind, FunctionDecl, ImplBlock, MethodDecl, VarDecl };
 import compiler::ast::expression::{ CallExpr, ExpressionNode, ExprKind, LambdaExpr, MemberAccessExpr, ScopeResolutionExpr };
-import compiler::ast::statement::{ Stmt };
+import compiler::ast::statement::{ BlockStmt, Stmt };
 import compiler::resolver::decl_index::{ OverloadId };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::interpret::integer::{ IntegerKind };
@@ -117,24 +117,34 @@ implement struct Interpreter {
         const callee: Callee = this.callee_of(entry, span)?;
         if (callee.routine == null) { return this.run_machine(callee, receiver, arguments, result, span); }
         const routine: FunctionDecl* = callee.routine;
+        const fixed: i64 = routine.fixed_param_count() as i64;
+        const owner: VarDecl* = if (fixed > 0) { DeclarationNode::var_of(routine.parameters[0]) } else { null };
         mut staged: [Binding] = [];
-        mut first: i64 = 0;
-        if (receiver != null && routine.parameters.length() > 0) {
-            const parameter: VarDecl* = DeclarationNode::var_of(routine.parameters[0]);
-            if (parameter != null && parameter.is_receiver()) {
-                staged.push(this.bind_receiver(parameter, receiver, span)?);
-                first = 1;
+        // A method's object, written before the call or as the first
+        // argument of one written with the type's name.
+        mut given: i64 = 0;
+        if (receiver != null && owner != null && owner.is_receiver()) {
+            staged.push(this.bind_receiver(owner, receiver, span)?);
+        } else if (owner != null && owner.is_ref_receiver() && arguments.length() > 0) {
+            staged.push(this.bind_receiver(owner, arguments[0], span)?);
+            given = 1;
+        }
+        const received: boolean = staged.length() > 0;
+        mut rest: [MachineArgument] = [];
+        for (mut i: i64 = given; i < arguments.length(); i++) {
+            if (staged.length() < fixed) {
+                staged.push(this.bind_argument(DeclarationNode::var_of(routine.parameters[staged.length()]), arguments[i], span)?);
+            } else if (routine.is_variadic) {
+                rest.push(MachineArgument { value: this.scalar_of(arguments[i])?, argument_type: arguments[i].resolved_type });
+            } else {
+                return Result::Err(Machine::violation("a call passing more arguments than its function declares", span));
             }
         }
-        for (mut i: i64 = 0; i < arguments.length(); i++) {
-            if (first + i >= routine.parameters.length()) {
-                return Result::Err(Machine::not_covered("a call passing more arguments than its function declares", span));
-            }
-            const parameter: VarDecl* = DeclarationNode::var_of(routine.parameters[first + i]);
-            staged.push(this.bind_argument(parameter, arguments[i], span)?);
+        if (fixed < routine.parameters.length()) {
+            staged.push(this.bind_rest(DeclarationNode::var_of(routine.parameters[fixed]), rest, span)?);
         }
         mut counted: Option<CountedCall> = Option::None;
-        if (first == 1) { counted = this.begin_counted(routine, staged[0], span)?; }
+        if (received) { counted = this.begin_counted(routine, staged[0], span)?; }
         const returned: Operand = this.call_body(routine, routine.body, staged, this.result_slot(result), result, span)?;
         match (counted) {
             Option::Some(call) => { this.end_counted(call, returned, span)?; }
@@ -247,6 +257,33 @@ implement struct Interpreter {
         return Result::Ok(Binding { symbol: parameter.sym_id, allocation: allocation, offset: 0, binding_type: t, owns: true });
     }
 
+    /// A variadic function's last parameter, `args...`, bound to what the
+    /// call passed past the others: its name is the address of their list.
+    bind_rest(mut &this, parameter: VarDecl*, rest: [MachineArgument], span: SourceSpan) -> Result<Binding, Stop> {
+        const list_type: TypeRef = this.machine.ctx.type_arena.get_va_list();
+        const list: Address = this.temporary(list_type);
+        this.machine.begin_arguments(list, rest, span)?;
+        return this.bind_scalar(parameter, this.machine.ctx.type_arena.get_pointer_to(list_type), Scalar::Pointer(list), span);
+    }
+
+    /// The parameter `parameter`, of type `t`, bound to `value`.
+    bind_scalar(mut &this, parameter: VarDecl*, t: TypeRef, value: Scalar, span: SourceSpan) -> Result<Binding, Stop> {
+        const place: Address = this.machine.allocate(t, AllocationKind::Stack);
+        this.machine.store(place, value, span)?;
+        return Result::Ok(Binding { symbol: parameter.sym_id, allocation: place.allocation, offset: 0, binding_type: t, owns: true });
+    }
+
+    /// Call `function_`, which returns no aggregate, with as many of
+    /// `given` as it takes.
+    call_given(mut &this, function_: FunctionDecl*, given: &[MachineArgument], span: SourceSpan) -> Result<Operand, Stop> {
+        mut staged: [Binding] = [];
+        for (mut i: i64 = 0; i < function_.parameters.length() && i < given.length(); i++) {
+            const parameter: VarDecl* = DeclarationNode::var_of(function_.parameters[i]);
+            staged.push(this.bind_scalar(parameter, parameter.resolved_type, given[i].value, span)?);
+        }
+        return this.call_body(function_, function_.body, staged, Address::null(), function_.resolved_return_type, span);
+    }
+
     /// The receiver parameter bound to the object of a method call.  In a
     /// `&this` or `mut &this` method `this` names the value the object
     /// reaches, where it lies (the type checker types it as that value);
@@ -308,10 +345,11 @@ implement struct Interpreter {
         const frame: Frame = Frame {
             binding_base: this.bindings.length(), scope_base: this.scope_marks.length(),
             temporary_base: this.temporaries.length(), return_slot: slot, return_type: result,
-            function_: function_, called_at: span,
+            function_: function_, called_at: span, after_return: null,
         };
         this.frames.push(frame);
         for (mut i: i64 = 0; i < staged.length(); i++) { this.bindings.push(staged[i]); }
+        if (function_ != null) { this.machine.trace_entry(function_); }
         mut returned: boolean = false;
         match (this.execute(body)) {
             Result::Ok(flow) => {
@@ -322,9 +360,16 @@ implement struct Interpreter {
                 returned = true;
             }
         }
-        this.release_temporaries(frame.temporary_base, span)?;
+        this.release_temporaries(frame.temporary_base, body.span)?;
         while (this.scope_marks.length() > frame.scope_base) { this.scope_marks.pop(); }
-        this.release_bindings(frame.binding_base, span)?;
+        this.release_bindings(frame.binding_base + staged.length(), body.span)?;
+        const deferred: BlockStmt* = this.frames[this.frames.length() - 1].after_return;
+        if (deferred != null) {
+            const pending: Scalar = this.returned;
+            this.execute_block(deferred, body.span)?;
+            this.returned = pending;
+        }
+        this.release_bindings(frame.binding_base, body.span)?;
         this.frames.pop();
         if (!slot.is_null()) {
             if (!returned) { return Result::Err(Machine::violation("a function returning a value ended without a `return`", span)); }
@@ -410,6 +455,7 @@ implement struct Interpreter {
         this.note_shared_drop(place, t);
         const destructor: FunctionDecl* = this.machine.destructor_of(t);
         if (destructor != null) {
+            this.machine.trace_release(t, span);
             const receiver: VarDecl* = DeclarationNode::var_of(destructor.parameters[0]);
             const binding: Binding = Interpreter::receiver_in_place(receiver, place, t);
             mut staged: [Binding] = [];

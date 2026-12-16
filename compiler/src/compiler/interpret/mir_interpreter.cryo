@@ -5,10 +5,10 @@
 
 namespace compiler::interpret::mir_interpreter;
 
-import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, VarDecl };
+import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, MethodDecl, VarDecl };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::interpret::integer::{ IntegerKind };
+import compiler::hir::body::{ BodyOwner };
 import compiler::interpret::machine::{ Located, Machine, MachineArgument };
 import compiler::interpret::memory::{ AccessFault, Address, AllocationKind, Cell, Scalar };
 import compiler::interpret::mir_frame::{ MirFrame };
@@ -18,9 +18,7 @@ import compiler::resolver::decl_index::{ OverloadId };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId };
-import compiler::types::arena::{ TypeArena };
 import compiler::types::type_ref::{ TypeRef };
-import std::collections::str::{ Str };
 
 /// A value read from where it was: an instruction's operands are all read
 /// before its result is written.
@@ -56,7 +54,14 @@ type struct MirInterpreter {
         const main: MirBody* = this.machine.ctx.mir_bodies.function_body(this.machine.ctx.decl_index.entry_of_def(this.machine.ctx.entry_fn));
         if (main == null) { return Result::Err(Machine::not_covered("a program with no `main`", SourceSpan::none())); }
         const span: SourceSpan = main.source_scopes[0].span;
-        const code: i32 = match (this.call_body(main, this.enter_program(main, span)?, span)?) {
+        const given: [MachineArgument] = this.machine.entry_arguments(span)?;
+        if (!this.machine.ctx.options.freestanding()) {
+            this.publish(LangItem::SetArgs, [given[0], given[1]], span)?;
+            this.publish(LangItem::SetEnv, [given[2]], span)?;
+        }
+        const started: [VarDecl*] = this.machine.started_globals();
+        for (mut i: i64 = 0; i < started.length(); i++) { this.global(started[i].def, started[i].initializer.span)?; }
+        const code: i32 = match (this.call_body(main, MirInterpreter::passed(&given, main.argument_count), span)?) {
             MirValue::One(Scalar::Integer(bits, _)) => { bits as i32 }
             MirValue::One(value)                    => { return Result::Err(Machine::no_integer_bits(value, "an exit code that is no integer", span)); }
             _                                       => { 0 }
@@ -64,38 +69,21 @@ type struct MirInterpreter {
         return this.machine.finish(code, span);
     }
 
-    /// What the program's entry does before `main`: the standard library is
-    /// told of the program's arguments and its environment.  The program has
-    /// one argument, its own name, and an empty environment; what `main` is
-    /// given of them is the answer.
-    private enter_program(mut &this, main: MirBody*, span: SourceSpan) -> Result<[MirArgument], Stop> {
-        const arena: mut TypeArena* = this.machine.ctx.type_arena;
-        const text: TypeRef = arena.get_pointer_to(arena.get_u8());
-        const texts: TypeRef = arena.get_pointer_to(text);
-        const names: Address = Address::at(this.machine.memory.allocate(this.machine.layout.element(text), 2, AllocationKind::Stack), 0);
-        this.machine.store(names, Scalar::Pointer(this.machine.literal(span.file, Str::new(span.file).length())), span)?;
-        this.machine.store(names.plus(1), Scalar::Pointer(Address::null()), span)?;
-        if (!this.machine.ctx.options.freestanding()) {
-            this.publish(LangItem::SetArgs, this.program_arguments(names, texts), span)?;
-            this.publish(LangItem::SetEnv, [MirArgument { value: MirValue::One(Scalar::Pointer(names.plus(1))), argument_type: texts }], span)?;
+    /// The first `count` of `given`, as a call is given them.
+    private static passed(given: &[MachineArgument], count: i64) -> [MirArgument] {
+        mut made: [MirArgument] = [];
+        for (mut i: i64 = 0; i < count && i < given.length(); i++) {
+            made.push(MirArgument { value: MirValue::One(given[i].value), argument_type: given[i].argument_type });
         }
-        return Result::Ok(if (main.argument_count == 0) { [] } else { this.program_arguments(names, texts) });
+        return made;
     }
 
-    /// The count and the vector of the program's arguments, its name alone at
-    /// `names`.
-    private program_arguments(&this, names: Address, texts: TypeRef) -> [MirArgument] {
-        return [
-            MirArgument { value: MirValue::One(Scalar::Integer(1, IntegerKind::new(32, true))), argument_type: this.machine.ctx.type_arena.get_i32() },
-            MirArgument { value: MirValue::One(Scalar::Pointer(names)), argument_type: texts },
-        ];
-    }
-
-    /// Call the language item `published`, where the program declares it.
-    private publish(mut &this, published: LangItem, given: [MirArgument], span: SourceSpan) -> Result<(), Stop> {
+    /// Tell the language item `published` of `given`, where the program
+    /// declares it.
+    private publish(mut &this, published: LangItem, given: [MachineArgument], span: SourceSpan) -> Result<(), Stop> {
         const function_: DefId = this.machine.ctx.generic_registry.wellknown(published);
         if (!function_.is_valid()) { return Result::Ok(()); }
-        this.call_function(this.machine.ctx.decl_index.entry_of_def(function_), given, this.machine.ctx.type_arena.get_void(), span)?;
+        this.call_function(this.machine.ctx.decl_index.entry_of_def(function_), MirInterpreter::passed(&given, given.length()), this.machine.ctx.type_arena.get_void(), span)?;
         return Result::Ok(());
     }
 
@@ -107,6 +95,12 @@ type struct MirInterpreter {
         const body: MirBody* = this.machine.ctx.mir_bodies.function_body(entry);
         if (body != null) { return this.call_body(body, arguments, span); }
         return this.call_machine(this.machine.ctx.decl_index.entry_intrinsic_kind(entry), entry, arguments, result, span);
+    }
+
+    /// The program's own function under the runtime's name `symbol`, which
+    /// replaces the runtime's as it does at the link; null for none.
+    replacing(&this, symbol: string) -> MirBody* {
+        return this.machine.ctx.mir_bodies.linked_body(this.machine.ctx.intern_table.intern(symbol));
     }
 
     /// Call the function value `callee`.
@@ -153,6 +147,14 @@ type struct MirInterpreter {
         const declared: i64 = body.argument_count as i64;
         if (arguments.length() < declared || (arguments.length() > declared && body.variadic.is_none())) {
             return Result::Err(Machine::violation("a call passing another number of arguments than its function declares", span));
+        }
+        match (body.owner) {
+            BodyOwner::Function(entry) => {
+                const written: DeclarationNode* = this.machine.ctx.decl_index.entry_decl(entry);
+                const method: MethodDecl* = DeclarationNode::method_of(written);
+                this.machine.trace_entry(DeclarationNode::fn_of(if (method != null) { method.func } else { written }));
+            }
+            _ => { }
         }
         this.depth = this.depth + 1;
         mut frame: MirFrame = MirFrame::enter(&this, body);
@@ -205,6 +207,7 @@ type struct MirInterpreter {
         if (!this.machine.needs_drop(t) || !this.machine.memory.holds_any(place, cells)) { return Result::Ok(()); }
         const destructor: FunctionDecl* = this.machine.destructor_of(t);
         if (destructor != null) {
+            this.machine.trace_release(t, span);
             const receiver: TypeRef = DeclarationNode::var_of(destructor.parameters[0]).resolved_type;
             const value: MirArgument = MirArgument { value: MirValue::One(Scalar::Pointer(place)), argument_type: receiver };
             this.call_function(destructor.overload_entry, [value], destructor.resolved_return_type, span)?;

@@ -790,7 +790,7 @@ cryosmith-selftest: $(CRYOSMITH) $(CRYOGATE)
 # version changes: seeds 1 to 24 at the default features, and seeds 1 to 24 with
 # `--swarm`, each built at -O0 and -O2 and interpreted by the compiler under
 # test, and each hash written beside its seed once every program passes, the
-# interpreter agreeing on all of them.  `cryogate corpus-check --pin
+# interpreters agreeing on all of them.  `cryogate corpus-check --pin
 # --interpret`.  The known-compiler-bug list, tests/smith-known-bugs, is at
 # the generator version too, and is written at the new one by hand: each
 # entry's seed is run again and kept only where it still meets its bug.

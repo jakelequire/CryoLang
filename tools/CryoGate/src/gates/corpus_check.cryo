@@ -24,12 +24,16 @@
 ///! the hash line pinned beside its seed.  `--pin <file>` writes that file
 ///! from a run in which every program passed.
 ///!
-///! `--interpret` adds the compiler's interpreter as a third configuration
-///! (`cryo interpret`, tools/CryoSmith/INTERPRETER.md).  A program whose
-///! builds pass is then judged on the interpretation too: it passes when
-///! the interpreter prints the builds' line and exits 0, fails on any other
-///! line or ending, and is reported `not covered`, neither passing nor
-///! failing, when the interpreter does not run a construct it uses.  The
+///! `--interpret` adds the compiler's two interpreters, of the typed tree
+///! and of the MIR (`cryo interpret`, tools/CryoSmith/INTERPRETER.md).  A
+///! program whose builds pass is then judged on the interpretations too: it
+///! passes when both print the builds' line and exit 0 and the `-O0` build
+///! and both release the same values in the same order
+///! (`smith/releases.cryo`), fails on any other line, ending or order, and
+///! is reported `not covered`, neither passing nor failing, when an
+///! interpreter does not run a construct it uses.  A program that walks a
+///! hash map has an order of its own in each run: where another run of the
+///! build differs from the first, the releases are compared without it.  The
 ///! summary counts the programs interpreted and those not covered, so a
 ///! corpus the interpreter skipped entirely reads `0 interpreted`.  With
 ///! `--expect` or `--pin` a program the interpreter does not cover fails:
@@ -62,6 +66,7 @@ import cryogate::smith::corpus::{ CorpusJudge, CorpusLayout };
 import cryogate::smith::difference::{ Configuration, Interpretation };
 import cryogate::smith::known::{ KnownBugMatch, KnownBugs };
 import cryogate::smith::pinned::{ PinnedCorpus };
+import cryogate::smith::releases::{ ReleaseTrace };
 import cryogate::smith::run::programs::{ Attempt, SmithRun, Stage };
 
 /// `cryogate corpus-check`: the two-configuration case of the programs
@@ -178,14 +183,18 @@ public type struct CorpusCheck {
                 Option::None         => { }
             }
         }
-        // The compiler under test at both levels, and its interpreter after
+        // The compiler under test at both levels, and its interpreters after
         // them when asked, with no time limit: every program terminates by
         // construction.
         const interpreting: boolean = parsed.has(Str::new("--interpret"));
         mut configurations: Array<Configuration> = Array::<Configuration>::new();
-        configurations.push(Configuration::compiled(Str::new("tree"), Str::new(""), tree.as_str(), Str::new("0")));
+        const unoptimised: Configuration = Configuration::compiled(Str::new("tree"), Str::new(""), tree.as_str(), Str::new("0"));
+        configurations.push(if (interpreting) { unoptimised.traced() } else { unoptimised });
         configurations.push(Configuration::compiled(Str::new("tree"), Str::new(""), tree.as_str(), Str::new("2")));
-        if (interpreting) { configurations.push(Configuration::interpreted(Str::new("tree"), tree.as_str())); }
+        if (interpreting) {
+            configurations.push(Configuration::interpreted(Str::new("tree"), tree.as_str()).traced());
+            configurations.push(Configuration::interpreted_from_mir(Str::new("tree"), tree.as_str()).traced());
+        }
         const programs: SmithRun = SmithRun {
             configurations: configurations,
             layout:         CorpusLayout::new(work_path.as_path()),
@@ -248,12 +257,6 @@ public type struct CorpusCheck {
                 _                          => { String::new() }
             };
             mut verdict: Result<String, String> = CorpusCheck::judge(program);
-            if (verdict.is_ok()) {
-                match (programs.remove_executables(seed)) {
-                    Result::Ok(_)       => { }
-                    Result::Err(reason) => { fmt::println(f"warning seed {seed}: {reason.as_str()}"); }
-                }
-            }
             match (&pinned) {
                 Option::Some(corpus) => {
                     const mismatch: Option<String> = match (&verdict) {
@@ -270,7 +273,7 @@ public type struct CorpusCheck {
             match (verdict) {
                 Result::Ok(hash) => {
                     const interpretation: Option<Interpretation> = if (interpreting) {
-                        Option::Some(Interpretation::of(&program[CorpusCheck::COMPILED].observation, hash.as_str(), program[CorpusCheck::COMPILED].reason.as_str(), pinned.is_some() || pin.is_some()))
+                        Option::Some(CorpusCheck::interpretation(&programs, seed, program, hash.as_str(), pinned.is_some() || pin.is_some(), logs))
                     } else {
                         Option::None
                     };
@@ -280,6 +283,10 @@ public type struct CorpusCheck {
                             failed = failed + 1;
                         }
                         _ => {
+                            match (programs.remove_executables(seed)) {
+                                Result::Ok(_)       => { }
+                                Result::Err(reason) => { fmt::println(f"warning seed {seed}: {reason.as_str()}"); }
+                            }
                             if (!missed.is_empty()) {
                                 fmt::println(f"FAIL  seed {seed}: passes, and is listed in tests/smith-known-bugs{missed.as_str()}: take its entry off, or record what it prints now");
                                 failed = failed + 1;
@@ -306,7 +313,7 @@ public type struct CorpusCheck {
             offset = offset + 1;
         }
         if (interpreting) {
-            fmt::println(f"corpus-check: {agreed} interpreted and agreeing, {uncovered} not covered");
+            fmt::println(f"corpus-check: {agreed} interpreted and agreeing, their releases too, {uncovered} not covered");
         }
         if (!met.is_empty()) {
             fmt::println(f"corpus-check: {met.length()} known compiler bugs, neither passing nor failing: seeds {Text::joined(&met, Str::new(", ")).as_str()}");
@@ -356,6 +363,59 @@ public type struct CorpusCheck {
         CorpusJudge::agree(one.as_str(), two.as_str())?;
         return Result::Ok(one);
     }
+
+    /// What the interpreters made of `seed`'s program, whose builds printed
+    /// `compiled`: the first failure of either, then a construct either
+    /// does not run, then whether the `-O0` build and both release the same
+    /// values in the same order.
+    private static interpretation(programs: &SmithRun, seed: u64, attempts: &Array<Attempt>, compiled: Str, pinned: boolean,
+                                  logs: &RunLogs) -> Interpretation {
+        mut uncovered: Option<String> = Option::None;
+        mut index: i64 = CorpusCheck::COMPILED;
+        while (index < attempts.length()) {
+            match (Interpretation::of(&attempts[index].observation, compiled, attempts[index].reason.as_str(), pinned)) {
+                Interpretation::Agrees                => { }
+                Interpretation::NotCovered(construct) => { uncovered = Option::Some(construct); }
+                Interpretation::Fails(reason)         => {
+                    return Interpretation::Fails(f"{programs.configurations[index].name.as_str()}: {reason.as_str()}");
+                }
+            }
+            index++;
+        }
+        match (uncovered) {
+            Option::Some(construct) => { return Interpretation::NotCovered(construct); }
+            Option::None            => { }
+        }
+        return match (CorpusCheck::releases(programs, seed, logs)) {
+            Result::Ok(_)       => { Interpretation::Agrees }
+            Result::Err(reason) => { Interpretation::Fails(reason) }
+        };
+    }
+
+    /// Whether the `-O0` build of `seed` and both interpretations release
+    /// the same values in the same order.
+    private static releases(programs: &SmithRun, seed: u64, logs: &RunLogs) -> Result<(), String> {
+        const build: &Configuration = &programs.configurations[0];
+        const compiled: ReleaseTrace = programs.releases(seed, build, logs);
+        const tree: ReleaseTrace = programs.releases(seed, &programs.configurations[CorpusCheck::COMPILED], logs);
+        const mir: ReleaseTrace = programs.releases(seed, &programs.configurations[CorpusCheck::COMPILED + 1], logs);
+        tree.agrees(&mir)?;
+        const agreed: Result<(), String> = compiled.agrees(&mir);
+        if (agreed.is_ok() || !compiled.same_lines(&mir)) { return agreed; }
+        // The same releases in another order: the program's own, where it
+        // does not keep to one from run to run.
+        mut run: i64 = 0;
+        while (run < CorpusCheck::ORDER_RUNS) {
+            if (compiled.agrees(&programs.releases_again(seed, build, logs)).is_err()) { return Result::Ok(()); }
+            run++;
+        }
+        return agreed;
+    }
+
+    /// How many more runs of a build must keep its order of releases before
+    /// the order is taken for fixed: a hash map of two entries has only two
+    /// orders, and keeps one from a run to the next half the time.
+    const ORDER_RUNS: i64 = 20;
 
     /// How many configurations build the program: the compiler under test
     /// at `-O0` and at `-O2`, ahead of any interpretation.

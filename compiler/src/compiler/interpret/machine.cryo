@@ -12,20 +12,24 @@
 
 namespace compiler::interpret::machine;
 
-import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, ImplBlock, MethodDecl };
+import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, ImplBlock, MethodDecl, VarDecl };
+import compiler::ast::node::{ ProgramNode };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::driver::release_trace::{ ReleaseTrace };
 import compiler::interpret::float::{ FloatValue };
 import compiler::interpret::integer::{ IntegerKind, IntegerOperation, TrueValue };
 import compiler::interpret::layout::{ Layout };
 import compiler::interpret::memory::{ AccessFault, Address, AllocationKind, CellState, Element, Memory, Scalar };
 import compiler::interpret::outcome::{ Stop };
+import compiler::modules::module_graph::{ ModuleGraph };
 import compiler::passes::type_lowering::{ TypeLoweringPasses };
 import compiler::resolver::decl_index::{ OverloadId };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId, DefKey };
 import compiler::types::{ FloatKind, TypeKind };
+import compiler::types::arena::{ TypeArena };
 import compiler::types::ownership::{ OwnershipQuery };
 import compiler::types::trait_checker::{ TraitChecker };
 import compiler::types::type_base::{ Type };
@@ -65,6 +69,7 @@ type struct ArgumentList {
 
 type struct Machine {
     ctx:    mut CompilationContext*;
+    trace:  ReleaseTrace;
     layout: Layout;
     memory: Memory;
     /// What the program wrote to its standard output.
@@ -95,7 +100,7 @@ type struct Machine {
         TypeLoweringPasses::lower_arena(ctx, ctx.type_arena);
         return Machine {
             ctx: ctx, layout: Layout::new(ctx.type_arena), memory: Memory::new(),
-            output: String::new(), errors: String::new(), error_stream: Address::null(),
+            trace: ReleaseTrace { ctx: ctx }, output: String::new(), errors: String::new(), error_stream: Address::null(),
             steps: 0, step_limit: step_limit, random_state: 0,
             literals: HashMap::<u64, i64>::new(), locations: HashMap::<LocationKey, i64>::new(), globals: HashMap::<DefKey, i64>::new(),
             lists: [], caught: Option::None,
@@ -108,6 +113,12 @@ type struct Machine {
 
     /// How deep calls may nest before a run is refused.
     const DEEPEST_CALL: i64 = 4096;
+
+    /// The stack a run is given: an interpreter calls itself for each call
+    /// the program makes and each expression inside another, so the limit
+    /// above needs far more than a program's main thread has.  Only what a
+    /// run reaches is ever held in memory.
+    const STACK_BYTES: u64 = 1 << 30;
 
     /// Count one step, refusing to go past the limit.
     step(mut &this, span: SourceSpan) -> Result<(), Stop> {
@@ -210,6 +221,40 @@ type struct Machine {
 
     // ---- Module-level variables ----
 
+    /// What the program's entry passes on: the count of the program's
+    /// arguments, their vector, and its environment.  The program has one
+    /// argument, its own name, and an empty environment.
+    entry_arguments(mut &this, span: SourceSpan) -> Result<[MachineArgument], Stop> {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const text: TypeRef = arena.get_pointer_to(arena.get_u8());
+        const texts: TypeRef = arena.get_pointer_to(text);
+        const names: Address = Address::at(this.memory.allocate(this.layout.element(text), 2, AllocationKind::Stack), 0);
+        this.store(names, Scalar::Pointer(this.literal(span.file, Str::new(span.file).length())), span)?;
+        this.store(names.plus(1), Scalar::Pointer(Address::null()), span)?;
+        return Result::Ok([
+            MachineArgument { value: Scalar::Integer(1, IntegerKind::new(32, true)), argument_type: arena.get_i32() },
+            MachineArgument { value: Scalar::Pointer(names), argument_type: texts },
+            MachineArgument { value: Scalar::Pointer(names.plus(1)), argument_type: texts },
+        ]);
+    }
+
+    /// The program's module-level variables whose values are computed before
+    /// `main`, in the order they are: a module's after those of the modules
+    /// it depends on, and each module's as declared.  A standard library
+    /// one's is computed when it is first reached: nothing a program sees
+    /// tells the two apart.
+    started_globals(&this) -> [VarDecl*] {
+        const graph: ModuleGraph* = this.ctx.module_graph;
+        mut started: [VarDecl*] = [];
+        for (mut i: i64 = 0; i < graph.topo_order.length(); i++) {
+            const index: u32 = graph.topo_order[i];
+            const root: ProgramNode* = graph.get_module_ast(index);
+            if (root == null || graph.in_standard_library(graph.modules[index].path())) { continue; }
+            started.append(&TypeLoweringPasses::computed_globals(this.ctx, root));
+        }
+        return started;
+    }
+
     /// The storage of the module-level variable `definition`, or none
     /// before it is first reached.
     global(&this, definition: DefId) -> Option<Address> {
@@ -288,6 +333,17 @@ type struct Machine {
         const method: MethodDecl* = DeclarationNode::method_of(method_decl);
         if (method == null) { return null; }
         return DeclarationNode::fn_of(method.func);
+    }
+
+    /// Trace the destructor of a value of type `t` running for a release
+    /// written at `span`.
+    trace_release(mut &this, t: TypeRef, span: SourceSpan) -> void {
+        if (this.trace.covers(span)) { this.errors.append(this.trace.released(t).as_str()); }
+    }
+
+    /// Trace entering `function_`.
+    trace_entry(mut &this, function_: FunctionDecl*) -> void {
+        if (this.trace.covers(function_.body.span)) { this.errors.append(this.trace.entered(function_).as_str()); }
     }
 
     /// The parts of the value of type `t` at `place` that are released
@@ -423,10 +479,10 @@ type struct Machine {
     private foreign(mut &this, entry: OverloadId, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
         const symbol: string = this.ctx.intern_table.shown(this.ctx.decl_index.entry_symbol(entry));
         return match (symbol) {
-            "malloc" => { Machine::address_result(Address::at(this.memory.allocate_heap(this.count_argument(values, 0, span)?), 0)) }
+            "malloc" => { Machine::address_result(this.memory.allocate_heap(this.count_argument(values, 0, span)?)) }
             // C11 `aligned_alloc(alignment, size)`: a heap block, which every
             // alignment suits, released by `free`.
-            "aligned_alloc" => { Machine::address_result(Address::at(this.memory.allocate_heap(this.count_argument(values, 1, span)?), 0)) }
+            "aligned_alloc" => { Machine::address_result(this.memory.allocate_heap(this.count_argument(values, 1, span)?)) }
             "free" => {
                 this.free(this.address_argument(values, 0, span)?, span)?;
                 Result::Ok(Option::None)
@@ -471,7 +527,7 @@ type struct Machine {
             }
             "vasprintf" => {
                 const text: String = this.formatted(&this.listed_arguments(values, 1, span)?, 0, span)?;
-                const block: Address = Address::at(this.memory.allocate_heap(text.length() + 1), 0);
+                const block: Address = this.memory.allocate_heap(text.length() + 1);
                 this.memory.shape(block.allocation, this.layout.byte());
                 this.write_text(block, text.as_str());
                 this.store(this.address_argument(values, 0, span)?, Scalar::Pointer(block), span)?;
@@ -530,6 +586,7 @@ type struct Machine {
             "__cryo_panic_taken_message" => { Machine::address_result(this.text(this.caught_panic(span)?.message.as_str())) }
             "__cryo_panic_taken_file"    => { Machine::address_result(this.text(Str::new(this.caught_panic(span)?.span.file))) }
             "__cryo_panic_taken_line"    => { this.integer_result(this.caught_panic(span)?.span.start_line as u64, result, span) }
+            "__cryo_out_of_memory"       => { Result::Err(Machine::out_of_memory(this.count_argument(values, 0, span)?, span)) }
             _ => { Result::Err(Stop::not_covered(f"the foreign function `{symbol}`", span)) }
         };
     }
@@ -665,6 +722,12 @@ type struct Machine {
 
     // ---- The allocator ----
 
+    /// The end of a program that asked `new` for `bytes` bytes no host has:
+    /// nothing unwinds, since a destructor may need memory.
+    static out_of_memory(bytes: i64, span: SourceSpan) -> Stop {
+        return Stop::panic(f"out of memory allocating {bytes} bytes", span).aborting();
+    }
+
     /// `free`: the start of a live heap block, or null.
     free(mut &this, address: Address, span: SourceSpan) -> Result<(), Stop> {
         if (address.is_null()) { return Result::Ok(()); }
@@ -684,21 +747,22 @@ type struct Machine {
     }
 
     /// `realloc`: a new block of `bytes` holding the old one's elements as
-    /// far as both reach, the old one freed.
+    /// far as both reach, the old one freed; null, and the old one kept,
+    /// where the host has no block that large.
     private reallocate(mut &this, address: Address, bytes: i64, span: SourceSpan) -> Result<Address, Stop> {
-        const block: i64 = this.memory.allocate_heap(bytes);
-        if (address.is_null()) { return Result::Ok(Address::at(block, 0)); }
+        const block: Address = this.memory.allocate_heap(bytes);
+        if (block.is_null() || address.is_null()) { return Result::Ok(block); }
         const old: i64 = address.allocation;
         const element: Element = this.memory.allocations[old].element;
         if (element.cells > 0) {
-            this.memory.shape(block, element);
+            this.memory.shape(block.allocation, element);
             mut cells: i64 = this.memory.allocations[old].length;
-            if (this.memory.allocations[block].length < cells) { cells = this.memory.allocations[block].length; }
-            const fault: AccessFault = this.memory.copy(Address::at(block, 0), Address::at(old, 0), cells);
+            if (this.memory.allocations[block.allocation].length < cells) { cells = this.memory.allocations[block.allocation].length; }
+            const fault: AccessFault = this.memory.copy(block, Address::at(old, 0), cells);
             if (!fault.is_none()) { return Result::Err(Machine::fault(fault, span)); }
         }
         this.free(address, span)?;
-        return Result::Ok(Address::at(block, 0));
+        return Result::Ok(block);
     }
 
     // ---- Runs of bytes ----

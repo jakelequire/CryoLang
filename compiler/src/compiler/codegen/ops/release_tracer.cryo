@@ -1,0 +1,79 @@
+/// Release Tracer
+///
+/// Under `--trace-releases`, has the compiled program write the lines
+/// `ReleaseTrace` spells: each function it enters and each destructor
+/// its releases run.  Emits nothing in any other build.
+///
+/// Borrows the LLVM module and builder via back-pointers set by
+/// `CodegenContext::wire()`.
+
+namespace compiler::codegen::ops::release_tracer;
+
+import compiler::ast::declaration::{ FunctionDecl };
+import compiler::codegen::llvm_types::{ LBuilder, LModule, LType, LValue };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::driver::release_trace::{ ReleaseTrace };
+import compiler::resolver::mangled_name::{ MangledName };
+import compiler::types::type_ref::{ TypeRef };
+import std::collections::string::{ String };
+import std::ffi::{ libc };
+
+type struct ReleaseTracer {
+    llvm_module: LModule*;
+    builder:     LBuilder*;
+    trace:       ReleaseTrace;
+    /// Whether what is being emitted is traced: a function's body the trace
+    /// covers, or the drop glue such a body calls.
+    covering:    boolean;
+
+    static null() -> ReleaseTracer {
+        return ReleaseTracer { llvm_module: null, builder: null, trace: ReleaseTrace { ctx: null }, covering: false };
+    }
+
+    wire(mut &this, llvm_module: LModule*, builder: LBuilder*, ctx: CompilationContext*) -> void {
+        this.llvm_module = llvm_module;
+        this.builder     = builder;
+        this.trace       = ReleaseTrace { ctx: ctx };
+    }
+
+    /// What follows is written at `written`.
+    cover(mut &this, written: SourceSpan) -> void {
+        this.covering = this.trace.covers(written);
+    }
+
+    /// The body of `function_` begins at the insertion point.
+    enter(mut &this, function_: FunctionDecl*) -> void {
+        this.cover(function_.body.span);
+        if (this.covering) { this.write(this.trace.entered(function_)); }
+    }
+
+    /// The destructor of a value of type `released` runs next.
+    release(&this, released: TypeRef) -> void {
+        this.write(this.trace.released(released));
+    }
+
+    /// A call writing `line` to standard error in one piece, past the
+    /// program's own buffers.
+    private write(&this, line: String) -> void {
+        const word: LType = LType::pointer_to(LType::i8());
+        const types: mut void* = libc::malloc(24);
+        const type_slots: mut (mut void*)* = types as mut (mut void*)*;
+        type_slots[0] = LType::i32().raw;
+        type_slots[1] = word.raw;
+        type_slots[2] = LType::i64().raw;
+        const signature: LType = LType::function_type(LType::i64(), types, 3, false);
+        libc::free(types);
+        mut callee: LValue = this.llvm_module.get_named_function(MangledName::new("write"));
+        if (!callee.is_valid()) { callee = this.llvm_module.add_function(MangledName::new("write"), signature); }
+
+        const length: u64 = line.length() as u64;
+        const given: mut void* = libc::malloc(24);
+        const slots: mut (mut void*)* = given as mut (mut void*)*;
+        slots[0] = LType::const_int(LType::i32(), 2, false).raw;
+        slots[1] = this.builder.build_global_string_ptr(line.into_raw(), "trace.line").raw;
+        slots[2] = LType::const_int(LType::i64(), length, false).raw;
+        this.builder.build_call(signature, callee, given, 3, "");
+        libc::free(given);
+    }
+}

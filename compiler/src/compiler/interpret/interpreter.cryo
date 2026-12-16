@@ -8,10 +8,12 @@ namespace compiler::interpret::interpreter;
 
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, VarDecl };
+import compiler::ast::statement::{ BlockStmt };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::interpret::machine::{ Machine };
+import compiler::interpret::machine::{ Machine, MachineArgument };
 import compiler::interpret::memory::{ Address, AllocationKind, Scalar };
 import compiler::interpret::outcome::{ Stop };
+import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId };
 import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::types::type_ref::{ TypeRef };
@@ -47,6 +49,9 @@ type struct Frame {
     function_:      FunctionDecl*;
     /// Where it was called.
     called_at:      SourceSpan;
+    /// What runs once the value the `return` being run gives is made and
+    /// every local is released; null for nothing.
+    after_return:   BlockStmt*;
 }
 
 /// How a statement ended.
@@ -115,7 +120,15 @@ type struct Interpreter {
         if (main == null) {
             return Result::Err(Machine::not_covered("a program with no `main`", SourceSpan::none()));
         }
-        const result: Operand = this.call_body(main, main.body, [], Address::null(), main.resolved_return_type, main.body.span)?;
+        const span: SourceSpan = main.body.span;
+        const given: [MachineArgument] = this.machine.entry_arguments(span)?;
+        if (!this.machine.ctx.options.freestanding()) {
+            this.publish(LangItem::SetArgs, [given[0], given[1]], span)?;
+            this.publish(LangItem::SetEnv, [given[2]], span)?;
+        }
+        const started: [VarDecl*] = this.machine.started_globals();
+        for (mut i: i64 = 0; i < started.length(); i++) { this.global(started[i].def, started[i].initializer.span)?; }
+        const result: Operand = this.call_given(main, &given, span)?;
         mut code: i32 = 0;
         match (result) {
             Operand::Value(value) => {
@@ -128,6 +141,15 @@ type struct Interpreter {
             _ => { }
         }
         return this.machine.finish(code, main.body.span);
+    }
+
+    /// Tell the language item `published` of `given`, where the program
+    /// declares it.
+    private publish(mut &this, published: LangItem, given: [MachineArgument], span: SourceSpan) -> Result<(), Stop> {
+        const function_: DefId = this.machine.ctx.generic_registry.wellknown(published);
+        if (!function_.is_valid()) { return Result::Ok(()); }
+        this.call_given(DeclarationNode::fn_of(this.machine.ctx.decl_index.declaration_of(function_)), &given, span)?;
+        return Result::Ok(());
     }
 
     /// The program's entry point, the definition the build recorded as it.
@@ -214,6 +236,21 @@ type struct Interpreter {
         }
     }
 
+    /// End a statement of a block, which made every temporary since `mark`:
+    /// each is released, newest first, but for one whose type owns nothing.
+    /// A local may still point at that one, so its storage lasts until the
+    /// block ends (docs/cryo.md section 15.2).
+    end_statement(mut &this, mark: i64, span: SourceSpan) -> Result<(), Stop> {
+        for (mut i: i64 = this.temporaries.length() - 1; i >= mark; i--) {
+            const made: Temporary = this.temporaries[i];
+            if (!this.machine.needs_drop(made.value_type)) { continue; }
+            this.temporaries.remove(i);
+            this.drop_place(Address::at(made.allocation, 0), made.value_type, span)?;
+            this.machine.memory.end(made.allocation);
+        }
+        return Result::Ok(());
+    }
+
     /// Release every temporary made since `mark`: what each still holds is
     /// dropped, newest first, and its storage ended.
     release_temporaries(mut &this, mark: i64, span: SourceSpan) -> Result<(), Stop> {
@@ -264,7 +301,7 @@ type struct Interpreter {
             this.frames.push(Frame {
                 binding_base: this.bindings.length(), scope_base: this.scope_marks.length(),
                 temporary_base: this.temporaries.length(), return_slot: Address::null(),
-                return_type: variable.resolved_type, function_: null, called_at: span,
+                return_type: variable.resolved_type, function_: null, called_at: span, after_return: null,
             });
             const mark: i64 = this.temporaries.length();
             this.initialize(place, variable.resolved_type, variable.initializer)?;
