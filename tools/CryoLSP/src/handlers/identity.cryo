@@ -1,11 +1,9 @@
-///! What the name at a position refers to, read off the stamp the compiler
-///! wrote on it.  Definition and hover both answer from here.
+///! What the name at a position refers to.  Definition and hover both
+///! answer from here.
 ///!
 ///! The position finds the innermost node holding it in its module's tree,
 ///! skipping monomorphized copies, which carry the spans of the template
-///! they were cloned from.  The stamp on that node - its `Res`, a call's
-///! pin, a member's pin, a pattern's binding - is the answer.  A node with
-///! no stamp names nothing; no name is looked up again by its spelling.
+///! they were cloned from.  `Analysis` says what that node names.
 namespace lsp::handlers::identity;
 
 import std::core::option;
@@ -18,83 +16,28 @@ import lsp::server::docs;
 import lsp::server::session;
 import lsp::protocol::conv;
 
+import compiler::analysis::analysis::{ Analysis, ImportedName };
+import compiler::analysis::target::{ Target };
 import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::ast::{ MemberPin, NamedAnnotation, PatternBinding, TypeAnnotation };
+import compiler::ast::{ NamedAnnotation, PatternBinding, TypeAnnotation };
 import compiler::ast::node::{ Node, ProgramNode };
 import compiler::ast::node_locator::{ NodeLocator };
 import compiler::ast::declaration::{
     DeclarationNode, DestructureBinding, DestructureDecl, EnumDecl, FieldDecl,
     FunctionDecl, ImplBlock, ImportDecl, MethodDecl,
-    DeclKind, ModuleDecl, StructDecl, TraitDecl, UnionDecl, VarDecl
+    DeclKind, ModuleDecl, StructDecl, UnionDecl, VarDecl
 };
 import compiler::modules::module_graph::{ ModulePath };
 import compiler::ast::expression::{
-    CallExpr, CalleePin, ExprKind, ExpressionNode, IdentifierExpr,
+    CallExpr, ExprKind, ExpressionNode, IdentifierExpr,
     MemberAccessExpr, ScopeResolutionExpr, StructExpr
 };
 import compiler::ast::pattern::{ EnumPattern, Pattern, PatternKind };
-import compiler::resolver::decl_index::{ DeclarationIndex, OverloadId };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::resolver::res::{ DefId, DefKind, Res, ResBase, ResSlot };
-import compiler::resolver::symbol_id::{ SymbolID };
-import compiler::resolver::symbol_str::{ SymbolStr };
-import compiler::types;
+import compiler::resolver::res::{ DefId };
 import compiler::types::type_ref::{ TypeRef };
-import compiler::types::type_base;
 import compiler::types::compound;
 
-
-/// What a name refers to, by identity.
-type enum Target {
-    Nothing;
-    /// A declaration: a module, type, function, method or global.
-    Def(DefId);
-    /// A local, a parameter or a pattern's binding.
-    Local(SymbolID);
-    /// A type parameter.
-    TypeParam(SymbolID);
-    /// A primitive type, which is declared nowhere.
-    Prim(SymbolStr);
-    /// Field `index` among the fields type `owner` declares.
-    Field(DefId, i64);
-    /// Variant `ordinal` of the enum `owner`.
-    Variant(DefId, i64);
-}
-
-implement enum Target {
-    is_nothing(&this) -> boolean {
-        return match (&this) {
-            Target::Nothing => { true }
-            _               => { false }
-        };
-    }
-
-    /// Whether two targets are one identity.  `Nothing` is no identity and
-    /// is the same as nothing.
-    same(&this, other: &Target) -> boolean {
-        match (&this) {
-            Target::Def(a) => {
-                return match (other) { Target::Def(b) => { a.equals(b) } _ => { false } };
-            }
-            Target::Local(a) => {
-                return match (other) { Target::Local(b) => { a.equals(b) } _ => { false } };
-            }
-            Target::TypeParam(a) => {
-                return match (other) { Target::TypeParam(b) => { a.equals(b) } _ => { false } };
-            }
-            Target::Prim(a) => {
-                return match (other) { Target::Prim(b) => { a.equals(b) } _ => { false } };
-            }
-            Target::Field(o, i) => {
-                return match (other) { Target::Field(p, j) => { o.equals(p) && i == j } _ => { false } };
-            }
-            Target::Variant(o, i) => {
-                return match (other) { Target::Variant(p, j) => { o.equals(p) && i == j } _ => { false } };
-            }
-            Target::Nothing => { return false; }
-        }
-    }
-}
 
 /// The target at a position, where its name is written, and the type the
 /// compiler gave the expression written there (invalid when it gave none).
@@ -196,10 +139,10 @@ type struct Asked {
 
 /// Finds the answer at a position in one analysis.
 type struct Locator {
-    ctx:  CompilationContext*;
-    di:   DeclarationIndex*;
-    line: u32;
-    col:  u32;
+    ctx:      CompilationContext*;
+    analysis: Analysis;
+    line:     u32;
+    col:      u32;
     /// The nodes from the top-level statement down to the innermost one
     /// holding the position.
     chain: [Node];
@@ -207,7 +150,7 @@ type struct Locator {
     module: ModulePath;
 
     static new(ctx: CompilationContext*, line: u32, col: u32) -> Locator {
-        return Locator { ctx: ctx, di: ctx.decl_index, line: line, col: col, chain: [],
+        return Locator { ctx: ctx, analysis: Analysis::of(ctx), line: line, col: col, chain: [],
                          module: ModulePath::none() };
     }
 
@@ -269,13 +212,14 @@ type struct Locator {
     }
 
     /// The call `callee` is the callee of, or null.
-    call_of(&this, callee: ExpressionNode*) -> CallExpr* {
+    call_of(&this, callee: ExpressionNode*) -> ExpressionNode* {
         if (this.chain.length() < 2) { return null; }
-        const call: CallExpr* = ExpressionNode::call_of(this.chain[this.chain.length() - 2].as_expr());
+        const around: ExpressionNode* = this.chain[this.chain.length() - 2].as_expr();
+        const call: CallExpr* = ExpressionNode::call_of(around);
         if (call == null) { return null; }
         const called: ExpressionNode* = call.callee;
         if (called != callee) { return null; }
-        return call;
+        return around;
     }
 
     answer(&this) -> Answer {
@@ -287,8 +231,8 @@ type struct Locator {
                     ExprKind::MemberAccess(m) => { return this.member(e, m); }
                     ExprKind::Identifier(id) => { return this.identifier(e, id); }
                     ExprKind::ScopeResolution(s) => { return this.path(e, s); }
-                    ExprKind::New(ne) => {
-                        return Answer::of(this.res_target(&ne.res), e.span, e.resolved_type);
+                    ExprKind::New(_) => {
+                        return Answer::of(this.analysis.name_target(e), e.span, this.analysis.type_of(e));
                     }
                     ExprKind::Struct(sl) => { return this.struct_literal(e, sl); }
                     ExprKind::Cast(c) => { return this.annotation(c.target_annotation); }
@@ -320,13 +264,13 @@ type struct Locator {
                     }
                     DeclKind::Impl(ib) => { return this.impl_head(ib); }
                     DeclKind::TypeAlias(ta) => {
-                        if (this.holds(d.name_span)) { return this.type_decl(d, ta.def); }
+                        if (this.holds(d.name_span)) { return this.type_decl(d); }
                         return this.annotation(ta.target_annotation);
                     }
-                    DeclKind::Enum(en) => { return this.type_decl(d, en.def); }
-                    DeclKind::Trait(tr) => { return this.type_decl(d, tr.def); }
-                    DeclKind::Union(un) => { return this.type_decl(d, un.def); }
-                    DeclKind::Struct(sd) => { return this.type_decl(d, sd.def); }
+                    DeclKind::Enum(_) => { return this.type_decl(d); }
+                    DeclKind::Trait(_) => { return this.type_decl(d); }
+                    DeclKind::Union(_) => { return this.type_decl(d); }
+                    DeclKind::Struct(_) => { return this.type_decl(d); }
                     DeclKind::Import(imp) => { return this.import(imp); }
                     DeclKind::Module(md) => { return this.submodule(md); }
                     DeclKind::Variant(_) => { return this.variant_decl(d); }
@@ -346,22 +290,21 @@ type struct Locator {
     // -- Expressions --
 
     identifier(&this, e: ExpressionNode*, id: IdentifierExpr*) -> Answer {
-        const at: SourceSpan = e.span;
+        const ty: TypeRef = this.analysis.type_of(e);
         if (id.is_this_keyword) {
             // The receiver's target is the type it receives.
-            const d: DefId = this.di.def_of(this.carrier(e.resolved_type), this.ctx.type_arena);
+            const d: DefId = this.analysis.carried_def(ty);
             if (!d.is_valid()) { return Answer::nothing(); }
-            mut a: Answer = Answer::of(Target::Def(d), at, e.resolved_type);
+            mut a: Answer = Answer::of(Target::Def(d), e.span, ty);
             a.receiver = true;
             return a;
         }
-        return Answer::of(this.res_target(&id.res), at, e.resolved_type);
+        return Answer::of(this.analysis.name_target(e), e.span, ty);
     }
 
     path(&this, e: ExpressionNode*, s: ScopeResolutionExpr*) -> Answer {
-        const ty: TypeRef = e.resolved_type;
         if (this.holds(s.scope_span)) {
-            return Answer::of(this.res_target(&s.scope_res), s.scope_span, TypeRef::invalid());
+            return Answer::of(this.analysis.name_target(e), s.scope_span, TypeRef::invalid());
         }
         if (!this.holds(s.member_span)) {
             // A type written in the path's type arguments: `String` in
@@ -370,199 +313,28 @@ type struct Locator {
             if (!scope_arg.target.is_nothing()) { return scope_arg; }
             return this.annotation_in(&s.generic_args);
         }
-        return Answer::of(this.path_member(s, this.call_of(e)), s.member_span, ty);
-    }
-
-    /// What a path's member segment names; `call` is the call the path is
-    /// the callee of, or null.
-    path_member(&this, s: ScopeResolutionExpr*, call: CallExpr*) -> Target {
-        if (s.member_def.is_valid()) { return Target::Def(s.member_def); }
-        if (call != null) {
-            const t: Target = this.call_target(call);
-            if (!t.is_nothing()) { return t; }
-        }
-        match (&s.resolved_member) {
-            MemberPin::Variant(ord) => {
-                const owner: DefId = this.res_def(&s.scope_res);
-                if (owner.is_valid()) { return Target::Variant(owner, ord); }
-            }
-            _ => { }
-        }
-        return this.pin_target(&s.resolved_callee);
+        return Answer::of(this.analysis.member_target(e, this.call_of(e)), s.member_span, this.analysis.type_of(e));
     }
 
     member(&this, e: ExpressionNode*, m: MemberAccessExpr*) -> Answer {
         if (!this.holds(m.member_span)) { return Answer::nothing(); }
-        const ty: TypeRef = e.resolved_type;
-        return Answer::of(this.member_target(m, this.call_of(e)), m.member_span, ty);
-    }
-
-    /// What a member access names: the method the call it is the callee of
-    /// names, or the field its pin holds.
-    /// What a member names: the field it resolved to, called or not (a
-    /// field of a function type is called through), or else the method
-    /// the call around it calls.
-    member_target(&this, m: MemberAccessExpr*, call: CallExpr*) -> Target {
-        match (&m.resolved_member) {
-            MemberPin::Field(index) => {
-                if (m.object == null) { return Target::Nothing; }
-                return this.field_target(m.object.resolved_type, index);
-            }
-            _ => { }
-        }
-        if (call != null) { return this.call_target(call); }
-        return Target::Nothing;
+        return Answer::of(this.analysis.member_target(e, this.call_of(e)), m.member_span, this.analysis.type_of(e));
     }
 
     struct_literal(&this, e: ExpressionNode*, sl: StructExpr*) -> Answer {
-        const ty: TypeRef = e.resolved_type;
         for (mut i: i64 = 0; i < sl.field_inits.length(); i++) {
             if (!this.holds(sl.field_inits[i].span)) { continue; }
-            match (&sl.field_inits[i].pin) {
-                MemberPin::Field(index) => {
-                    return Answer::of(this.field_target(ty, index),
-                        sl.field_inits[i].span, TypeRef::invalid());
-                }
-                _ => { return Answer::nothing(); }
-            }
+            return Answer::of(this.analysis.initialized_field(e, i), sl.field_inits[i].span, TypeRef::invalid());
         }
-        return Answer::of(this.res_target(&sl.res), e.span, ty);
-    }
-
-    /// What a call names: the entry its pin holds, or the method a generic
-    /// body or a bound selected.
-    call_target(&this, call: CallExpr*) -> Target {
-        const pinned: Target = this.pin_target(&call.resolved_callee);
-        if (!pinned.is_nothing()) { return pinned; }
-        if (call.template_method.is_valid()) { return Target::Def(call.template_method); }
-        const ck: ExpressionNode* = call.callee;
-        if (ck != null && ExpressionNode::member_access_of(ck) != null) {
-            const ma: MemberAccessExpr* = ExpressionNode::member_access_of(call.callee);
-            if (ma.resolved_trait.is_valid() && ma.resolved_trait_slot >= 0) {
-                const decl: DeclarationNode* = this.di.declaration_of(ma.resolved_trait);
-                const td: TraitDecl* = DeclarationNode::trait_of(decl);
-                if (td != null) {
-                    if (ma.resolved_trait_slot < td.methods.length()) {
-                        return Locator::def_target(DeclarationNode::fn_of(td.methods[ma.resolved_trait_slot]).def);
-                    }
-                }
-            }
-        }
-        return Target::Nothing;
-    }
-
-    pin_target(&this, pin: &CalleePin) -> Target {
-        return match (pin) {
-            CalleePin::Decl(e)     => { this.entry_target(e) }
-            CalleePin::Instance(i) => { this.entry_target(this.di.entry_of_instance(i)) }
-            CalleePin::None        => { Target::Nothing }
-        };
-    }
-
-    /// The definition an overload entry was registered for; a copy's is
-    /// the definition it is a copy of.
-    entry_target(&this, e: OverloadId) -> Target {
-        const decl: DeclarationNode* = this.di.entry_decl(e);
-        if (decl == null) { return Target::Nothing; }
-        mut f: DeclarationNode* = null;
-        if (DeclarationNode::method_of(decl) != null) { f = DeclarationNode::method_of(decl).func; }
-        if (DeclarationNode::fn_of(decl) != null) { f = decl; }
-        const shaped: DeclarationNode* = decl;
-        if (shaped != null) {
-            match (shaped.kind) {
-                DeclKind::Intrinsic(i) => { return Locator::def_target(i.def); }
-                DeclKind::Import(_) | DeclKind::Module(_)
-                | DeclKind::Variant(_) | DeclKind::Extern(_) | DeclKind::Destructure(_)
-                | DeclKind::TypeAlias(_) | DeclKind::Field(_) | DeclKind::GenericParam(_)
-                | DeclKind::Enum(_) | DeclKind::Trait(_) | DeclKind::Union(_)
-                | DeclKind::Struct(_) | DeclKind::Impl(_) | DeclKind::Variable(_)
-                | DeclKind::Function(_) | DeclKind::Method(_) => {}
-            }
-        }
-        if (f == null) { return Target::Nothing; }
-        if (DeclarationNode::fn_of(f).def.is_valid()) { return Target::Def(DeclarationNode::fn_of(f).def); }
-        return Locator::def_target(DeclarationNode::fn_of(f).copy_of);
-    }
-
-    static def_target(d: DefId) -> Target {
-        if (!d.is_valid()) { return Target::Nothing; }
-        return Target::Def(d);
-    }
-
-    /// Field `index` of the type `ty` names.
-    field_target(&this, ty: TypeRef, index: i64) -> Target {
-        const owner: DefId = this.di.def_of(this.carrier(ty), this.ctx.type_arena);
-        if (!owner.is_valid()) { return Target::Nothing; }
-        return Target::Field(owner, index);
-    }
-
-    /// The type a value of type `ty` is, through references and pointers.
-    carrier(&this, ty: TypeRef) -> TypeRef {
-        mut cur: TypeRef = ty;
-        for (mut hops: i64 = 0; hops < 8; hops++) {
-            if (!cur.is_valid()) { return cur; }
-            const t: type_base::Type* = this.ctx.type_arena.lookup(cur);
-            if (t == null) { return cur; }
-            if (t.kind == types::TypeKind::Reference) {
-                cur = t.as_reference().referent;
-            } else if (t.kind == types::TypeKind::Pointer) {
-                cur = t.as_pointer().pointee;
-            } else {
-                return cur;
-            }
-        }
-        return cur;
-    }
-
-    // -- Stamps --
-
-    /// What a name-layer stamp names.  A type-relative path's target is
-    /// the type the name layer reached.
-    res_target(&this, slot: &ResSlot) -> Target {
-        match (slot) {
-            ResSlot::Answered(r) => {
-                return match (r) {
-                    Res::Def(d)          => { Locator::def_target(d) }
-                    Res::Local(s)        => { Target::Local(s) }
-                    Res::GenericParam(s) => { Target::TypeParam(s) }
-                    Res::PrimTy(p)       => { Target::Prim(p) }
-                    Res::TypeRelative(b, _) => { Locator::base_target(b) }
-                    _                    => { Target::Nothing }
-                };
-            }
-            ResSlot::Alias(d) => { return Locator::def_target(d); }
-            _ => { return Target::Nothing; }
-        }
-    }
-
-    static base_target(b: ResBase) -> Target {
-        return match (b) {
-            ResBase::Def(d)          => { Locator::def_target(d) }
-            ResBase::GenericParam(s) => { Target::TypeParam(s) }
-            ResBase::PrimTy(p)       => { Target::Prim(p) }
-            // A trait's implementor is no type yet; the trait is what names it.
-            ResBase::TraitThis(t)    => { Locator::def_target(t) }
-        };
-    }
-
-    /// The definition a stamp names, or invalid.
-    res_def(&this, slot: &ResSlot) -> DefId {
-        return match (this.res_target(slot)) {
-            Target::Def(d) => { d }
-            _              => { DefId::invalid() }
-        };
+        return Answer::of(this.analysis.name_target(e), e.span, this.analysis.type_of(e));
     }
 
     // -- Patterns --
 
     pattern(&this, p: Pattern*) -> Answer {
-        const at: SourceSpan = p.span;
         match (p.kind) {
-            PatternKind::Binding(b) => {
-                return Answer::of(Target::Local(b.binding_sym), at, b.binding_type);
-            }
-            PatternKind::Constant(c) => {
-                return Answer::of(this.res_target(&c.res), at, TypeRef::invalid());
+            PatternKind::Binding(_) | PatternKind::Constant(_) => {
+                return Answer::of(this.analysis.pattern_target(p), p.span, this.analysis.pattern_type(p));
             }
             PatternKind::Enum(ep) => { return this.enum_pattern(p, ep); }
             PatternKind::Tuple(_) => { return this.pattern_elements(p); }
@@ -576,19 +348,10 @@ type struct Locator {
     enum_pattern(&this, p: Pattern*, ep: EnumPattern*) -> Answer {
         const generated: boolean = p.generated;
         if (!generated && this.holds(ep.enum_span)) {
-            return Answer::of(this.res_target(&ep.res), ep.enum_span, TypeRef::invalid());
+            return Answer::of(this.analysis.pattern_target(p), ep.enum_span, TypeRef::invalid());
         }
         if (!generated && this.holds(ep.variant_span)) {
-            match (&ep.resolved_member) {
-                MemberPin::Variant(ord) => {
-                    const owner: DefId = this.res_def(&ep.res);
-                    if (owner.is_valid()) {
-                        return Answer::of(Target::Variant(owner, ord), ep.variant_span, TypeRef::invalid());
-                    }
-                }
-                _ => { }
-            }
-            return Answer::nothing();
+            return Answer::of(this.analysis.pattern_variant(p), ep.variant_span, TypeRef::invalid());
         }
         return this.pattern_elements(p);
     }
@@ -600,7 +363,7 @@ type struct Locator {
             const b: PatternBinding* = p.binding_element(i);
             if (b != null) {
                 if (!b.generated && this.holds(b.span)) {
-                    return Answer::of(Target::Local(b.sym_id), b.span, b.resolved_type);
+                    return Answer::of(this.analysis.element_target(b), b.span, this.analysis.element_type(b));
                 }
                 continue;
             }
@@ -614,10 +377,7 @@ type struct Locator {
 
     var_decl(&this, d: DeclarationNode*, v: VarDecl*) -> Answer {
         if (this.holds(d.name_span)) {
-            if (v.is_global) {
-                return Answer::of(Locator::def_target(v.def), d.name_span, v.resolved_type);
-            }
-            return Answer::of(Target::Local(v.sym_id), d.name_span, v.resolved_type);
+            return Answer::of(this.analysis.declared_target(d), d.name_span, this.analysis.declared_type(d));
         }
         return this.annotation(v.type_annotation);
     }
@@ -628,35 +388,31 @@ type struct Locator {
         for (mut i: i64 = 0; i < dd.bindings.length(); i++) {
             const b: &DestructureBinding = &dd.bindings[i];
             if (!b.discards && this.holds(b.name_span)) {
-                return Answer::of(Target::Local(b.sym_id), b.name_span, b.resolved_type);
+                return Answer::of(this.analysis.destructured_target(b), b.name_span, this.analysis.destructured_type(b));
             }
         }
         return this.annotation(dd.type_annotation);
     }
 
     function_decl(&this, f_decl: DeclarationNode*, at: SourceSpan) -> Answer {
-        const f: FunctionDecl* = DeclarationNode::fn_of(f_decl);
-        const d: DefId = if (f.def.is_valid()) { f.def } else { f.copy_of };
-        return Answer::of(Locator::def_target(d), at, TypeRef::invalid());
+        return Answer::of(this.analysis.written_function(f_decl), at, TypeRef::invalid());
     }
 
     field_decl(&this, fd: DeclarationNode*, f: FieldDecl*) -> Answer {
         if (!this.holds(fd.name_span)) { return this.annotation(f.type_annotation); }
         const p: DeclarationNode* = this.parent_decl();
         if (p == null) { return Answer::nothing(); }
-        mut owner: DefId = DefId::invalid();
+        const owner: DefId = this.analysis.declared_def(p);
         mut index: i64 = -1;
         if (DeclarationNode::struct_of(p) != null) {
             const sd: StructDecl* = DeclarationNode::struct_of(p);
-            owner = sd.def;
             index = Locator::field_position(&sd.fields, fd);
         } else if (DeclarationNode::union_of(p) != null) {
             const ud: UnionDecl* = DeclarationNode::union_of(p);
-            owner = ud.def;
             index = Locator::field_position(&ud.fields, fd);
         }
         if (!owner.is_valid() || index < 0) { return Answer::nothing(); }
-        return Answer::of(Target::Field(owner, index), fd.name_span, f.resolved_type);
+        return Answer::of(Target::Field(owner, index), fd.name_span, this.analysis.declared_type(fd));
     }
 
     static field_position(fields: &[DeclarationNode*], fd: DeclarationNode*) -> i64 {
@@ -667,27 +423,28 @@ type struct Locator {
     }
 
     variant_decl(&this, v: DeclarationNode*) -> Answer {
-        const ed: EnumDecl* = DeclarationNode::enum_of(this.parent_decl());
+        const p: DeclarationNode* = this.parent_decl();
+        const ed: EnumDecl* = DeclarationNode::enum_of(p);
         if (!this.holds(v.name_span) || ed == null) {
             return Answer::nothing();
         }
         for (mut i: i64 = 0; i < ed.variants.length(); i++) {
             if (ed.variants[i] == v) {
-                return Answer::of(Target::Variant(ed.def, i), v.name_span, TypeRef::invalid());
+                return Answer::of(Target::Variant(this.analysis.declared_def(p), i), v.name_span, TypeRef::invalid());
             }
         }
         return Answer::nothing();
     }
 
-    type_decl(&this, n: DeclarationNode*, d: DefId) -> Answer {
+    type_decl(&this, n: DeclarationNode*) -> Answer {
         const at: SourceSpan = n.name_span;
         if (!this.holds(at)) { return Answer::nothing(); }
-        return Answer::of(Locator::def_target(d), at, TypeRef::invalid());
+        return Answer::of(this.analysis.declared_target(n), at, TypeRef::invalid());
     }
 
     impl_head(&this, ib: ImplBlock*) -> Answer {
         if (this.holds(ib.target_type_span)) {
-            return Answer::of(this.res_target(&ib.res), ib.target_type_span, TypeRef::invalid());
+            return Answer::of(this.analysis.implementation_head(ib), ib.target_type_span, TypeRef::invalid());
         }
         const a: Answer = this.annotation(ib.trait_annotation);
         if (!a.target.is_nothing()) { return a; }
@@ -702,21 +459,19 @@ type struct Locator {
     /// definition a brace entry (or its alias) names.  An entry naming
     /// several answers with the first it bound.
     import(&this, imp: ImportDecl*) -> Answer {
-        for (mut k: i64 = 0; k < imp.specific_defs.length(); k++) {
-            const e: i64 = imp.specific_def_entries[k];
-            const t: Target = Locator::def_target(imp.specific_defs[k]);
+        const names: [ImportedName] = this.analysis.imported_names(imp);
+        for (mut k: i64 = 0; k < names.length(); k++) {
+            const e: i64 = names[k].entry;
             if (this.holds(imp.specific_spans[e])) {
-                return Answer::of(t, imp.specific_spans[e], TypeRef::invalid());
+                return Answer::of(names[k].target, imp.specific_spans[e], TypeRef::invalid());
             }
             if (this.holds(imp.specific_alias_spans[e])) {
-                return Answer::of(t, imp.specific_alias_spans[e], TypeRef::invalid());
+                return Answer::of(names[k].target, imp.specific_alias_spans[e], TypeRef::invalid());
             }
         }
         const last: i64 = imp.path_segment_spans.length() - 1;
         if (last < 0 || !this.holds(imp.path_segment_spans[last])) { return Answer::nothing(); }
-        if (!imp.resolved_module.is_valid()) { return Answer::nothing(); }
-        const d: DefId = this.ctx.module_graph.module_def(imp.resolved_module);
-        return Answer::of(Locator::def_target(d), imp.path_segment_spans[last], TypeRef::invalid());
+        return Answer::of(this.analysis.module_target(this.analysis.imported_module(imp)), imp.path_segment_spans[last], TypeRef::invalid());
     }
 
     /// The module a `module` line names, from its path's last
@@ -729,9 +484,7 @@ type struct Locator {
         const first: SourceSpan = md.path_segment_spans[0];
         const m: ModulePath = this.ctx.module_graph.submodule_written_at(
             this.module, first.start_line, first.start_col);
-        if (!m.is_valid()) { return Answer::nothing(); }
-        const d: DefId = this.ctx.module_graph.module_def(m);
-        return Answer::of(Locator::def_target(d), md.path_segment_spans[last], TypeRef::invalid());
+        return Answer::of(this.analysis.module_target(m), md.path_segment_spans[last], TypeRef::invalid());
     }
 
     /// The written type name at the position inside one of `anns`.
@@ -747,6 +500,6 @@ type struct Locator {
     annotation(&this, ann: TypeAnnotation*) -> Answer {
         const named: NamedAnnotation* = node_locator::find_named_annotation_at(ann, this.line, this.col);
         if (named == null) { return Answer::nothing(); }
-        return Answer::of(this.res_target(&named.res), named.span, TypeRef::invalid());
+        return Answer::of(this.analysis.written_type(named), named.span, TypeRef::invalid());
     }
 }

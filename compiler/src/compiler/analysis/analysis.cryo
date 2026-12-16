@@ -1,0 +1,419 @@
+///! The questions a finished analysis answers.
+///!
+///! A name on the tree is asked about by the node that writes it, and the
+///! answer is the one the compiler gave when it resolved and checked the
+///! program: a node it gave none names nothing, and no name is looked up
+///! again by its spelling.
+
+namespace compiler::analysis::analysis;
+
+import compiler::analysis::target::{ Target };
+import compiler::ast::{ MemberPin, NamedAnnotation, PatternBinding, TypeAnnotation };
+import compiler::ast::declaration::{
+    DeclarationNode, DeclKind, DestructureBinding, FunctionDecl, ImplBlock, ImportDecl,
+    TraitDecl
+};
+import compiler::ast::expression::{
+    CallExpr, CalleePin, ExprKind, ExpressionNode, MemberAccessExpr, ScopeResolutionExpr, StructExpr
+};
+import compiler::ast::pattern::{ Pattern, PatternKind };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::modules::module_graph::{ ModulePath };
+import compiler::resolver::decl_index::{ OverloadId };
+import compiler::resolver::res::{ DefId, FamilyOwner, Res, ResBase, ResSlot };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::sema::member_resolver::{ FieldAnswer, MemberResolver };
+import compiler::sema::type_utils::{ TypeUtils };
+import compiler::types;
+import compiler::types::type_base;
+import compiler::types::type_ref::{ TypeRef };
+
+/// One definition an import's brace entry bound.
+type struct ImportedName {
+    /// The entry's position in the braces.  An entry naming several
+    /// definitions has one `ImportedName` for each.
+    entry:  i64;
+    target: Target;
+}
+
+type struct Analysis {
+    ctx: CompilationContext*;
+
+    static of(ctx: CompilationContext*) -> Analysis {
+        return Analysis { ctx: ctx };
+    }
+
+    // -- Expressions --
+
+    /// The type of `e`, invalid when the compiler gave it none.
+    type_of(&this, e: ExpressionNode*) -> TypeRef { return e.resolved_type; }
+
+    /// What the name an expression starts with names: an identifier, the
+    /// type of a `new` or of a struct literal, or a path's scope.
+    name_target(&this, e: ExpressionNode*) -> Target {
+        return match (e.kind) {
+            ExprKind::Identifier(n)      => { this.resolved(&n.res) }
+            ExprKind::New(n)             => { this.resolved(&n.res) }
+            ExprKind::Struct(n)          => { this.resolved(&n.res) }
+            ExprKind::ScopeResolution(n) => { this.resolved(&n.scope_res) }
+            _                            => { Target::Nothing }
+        };
+    }
+
+    /// What the member a path or a member access ends with names; `call` is
+    /// the call `e` is the callee of, or null.
+    member_target(&this, e: ExpressionNode*, call: ExpressionNode*) -> Target {
+        return match (e.kind) {
+            ExprKind::ScopeResolution(n) => { this.path_member(n, call) }
+            ExprKind::MemberAccess(n)    => { this.accessed_member(n, call) }
+            _                            => { Target::Nothing }
+        };
+    }
+
+    private path_member(&this, path: ScopeResolutionExpr*, call: ExpressionNode*) -> Target {
+        if (path.member_def.is_valid()) { return Target::Def(path.member_def); }
+        if (call != null) {
+            const called: Target = this.call_target(call);
+            if (!called.is_nothing()) { return called; }
+        }
+        match (&path.resolved_member) {
+            MemberPin::Variant(ordinal) => {
+                const owner: DefId = this.resolved(&path.scope_res).def_id();
+                if (owner.is_valid()) { return Target::Variant(owner, ordinal); }
+            }
+            _ => { }
+        }
+        return this.pinned(&path.resolved_callee);
+    }
+
+    /// The field a member access resolved to, called or not (a field of a
+    /// function type is called through), or else the method the call around
+    /// it calls.
+    private accessed_member(&this, access: MemberAccessExpr*, call: ExpressionNode*) -> Target {
+        match (&access.resolved_member) {
+            MemberPin::Field(index) => {
+                if (access.object == null) { return Target::Nothing; }
+                return this.field_target(access.object.resolved_type, index);
+            }
+            _ => { }
+        }
+        if (call != null) { return this.call_target(call); }
+        return Target::Nothing;
+    }
+
+    /// What the call `e` calls: the definition the compiler chose, or the
+    /// method a generic body or a bound selected.
+    call_target(&this, e: ExpressionNode*) -> Target {
+        const call: CallExpr* = ExpressionNode::call_of(e);
+        if (call == null) { return Target::Nothing; }
+        const chosen: Target = this.pinned(&call.resolved_callee);
+        if (!chosen.is_nothing()) { return chosen; }
+        if (call.template_method.is_valid()) { return Target::Def(call.template_method); }
+        const access: MemberAccessExpr* = ExpressionNode::member_access_of(call.callee);
+        if (access == null || !access.resolved_trait.is_valid() || access.resolved_trait_slot < 0) {
+            return Target::Nothing;
+        }
+        const declared: TraitDecl* = DeclarationNode::trait_of(this.ctx.decl_index.declaration_of(access.resolved_trait));
+        if (declared == null || access.resolved_trait_slot >= declared.methods.length()) { return Target::Nothing; }
+        return Target::of_def(DeclarationNode::fn_of(declared.methods[access.resolved_trait_slot]).def);
+    }
+
+    /// The field entry `index` of the struct literal `e` gives a value.
+    initialized_field(&this, e: ExpressionNode*, index: i64) -> Target {
+        const literal: StructExpr* = ExpressionNode::struct_of(e);
+        if (literal == null) { return Target::Nothing; }
+        return match (&literal.field_inits[index].pin) {
+            MemberPin::Field(field) => { this.field_target(e.resolved_type, field) }
+            _                       => { Target::Nothing }
+        };
+    }
+
+    // -- Written types --
+
+    /// What a type written by name names.
+    written_type(&this, name: NamedAnnotation*) -> Target { return this.resolved(&name.res); }
+
+    // -- Patterns --
+
+    /// What a pattern's own name names: the binding it declares, the
+    /// constant it compares with, or the enum whose variant it matches.
+    pattern_target(&this, p: Pattern*) -> Target {
+        return match (p.kind) {
+            PatternKind::Binding(n)  => { Target::Local(n.binding_sym) }
+            PatternKind::Constant(n) => { this.resolved(&n.res) }
+            PatternKind::Enum(n)     => { this.resolved(&n.res) }
+            _                        => { Target::Nothing }
+        };
+    }
+
+    /// The variant an enum pattern matches.
+    pattern_variant(&this, p: Pattern*) -> Target {
+        match (p.kind) {
+            PatternKind::Enum(n) => {
+                match (&n.resolved_member) {
+                    MemberPin::Variant(ordinal) => {
+                        const owner: DefId = this.resolved(&n.res).def_id();
+                        if (owner.is_valid()) { return Target::Variant(owner, ordinal); }
+                    }
+                    _ => { }
+                }
+            }
+            _ => { }
+        }
+        return Target::Nothing;
+    }
+
+    /// The type of the binding a pattern declares, invalid for a pattern
+    /// that is not one name.
+    pattern_type(&this, p: Pattern*) -> TypeRef {
+        return match (p.kind) {
+            PatternKind::Binding(n) => { n.binding_type }
+            _                       => { TypeRef::invalid() }
+        };
+    }
+
+    /// The binding an enum or a tuple pattern's element declares.
+    element_target(&this, element: PatternBinding*) -> Target { return Target::Local(element.sym_id); }
+
+    element_type(&this, element: PatternBinding*) -> TypeRef { return element.resolved_type; }
+
+    /// The binding a destructuring declares for one part.
+    destructured_target(&this, part: &DestructureBinding) -> Target { return Target::Local(part.sym_id); }
+
+    destructured_type(&this, part: &DestructureBinding) -> TypeRef { return part.resolved_type; }
+
+    // -- Declarations --
+
+    /// What `d` declares; nothing for a copy of another declaration.
+    declared_target(&this, d: DeclarationNode*) -> Target {
+        if (d == null) { return Target::Nothing; }
+        match (d.kind) {
+            DeclKind::Variable(n) => {
+                if (!n.is_global) { return Target::Local(n.sym_id); }
+            }
+            _ => { }
+        }
+        return Target::of_def(this.declared_def(d));
+    }
+
+    /// The definition `d` declares, invalid for a local and for a copy of
+    /// another declaration.
+    declared_def(&this, d: DeclarationNode*) -> DefId {
+        if (d == null) { return DefId::invalid(); }
+        return match (d.kind) {
+            DeclKind::Function(n)  => { n.def }
+            DeclKind::Method(n)    => { this.declared_def(n.func) }
+            DeclKind::Intrinsic(n) => { n.def }
+            DeclKind::TypeAlias(n) => { n.def }
+            DeclKind::Enum(n)      => { n.def }
+            DeclKind::Trait(n)     => { n.def }
+            DeclKind::Union(n)     => { n.def }
+            DeclKind::Struct(n)    => { n.def }
+            DeclKind::Variable(n)  => { n.def }
+            DeclKind::Import(_) | DeclKind::Module(_) | DeclKind::Variant(_)
+            | DeclKind::Extern(_) | DeclKind::Destructure(_) | DeclKind::Field(_)
+            | DeclKind::GenericParam(_) | DeclKind::Impl(_) => { DefId::invalid() }
+        };
+    }
+
+    /// The definition a function was written as: its own, or for a copy the
+    /// one it is a copy of.
+    written_function(&this, d: DeclarationNode*) -> Target {
+        const function_: FunctionDecl* = DeclarationNode::fn_of(d);
+        if (function_ == null) { return Target::Nothing; }
+        return Target::of_def(if (function_.def.is_valid()) { function_.def } else { function_.copy_of });
+    }
+
+    /// The type of the variable, the parameter or the field `d` declares.
+    declared_type(&this, d: DeclarationNode*) -> TypeRef {
+        if (d == null) { return TypeRef::invalid(); }
+        return match (d.kind) {
+            DeclKind::Variable(n) => { n.resolved_type }
+            DeclKind::Field(n)    => { n.resolved_type }
+            _                     => { TypeRef::invalid() }
+        };
+    }
+
+    /// The type the function or the intrinsic `d` returns.
+    return_type(&this, d: DeclarationNode*) -> TypeRef {
+        if (d == null) { return TypeRef::invalid(); }
+        return match (d.kind) {
+            DeclKind::Function(n)  => { n.resolved_return_type }
+            DeclKind::Intrinsic(n) => { n.resolved_return_type }
+            _                      => { TypeRef::invalid() }
+        };
+    }
+
+    /// The trait whose method the function `d` implements, or invalid.
+    trait_implemented_by(&this, d: DeclarationNode*) -> DefId {
+        const function_: FunctionDecl* = DeclarationNode::fn_of(d);
+        return if (function_ != null) { function_.origin_trait } else { DefId::invalid() };
+    }
+
+    /// What the target an implementation block writes names.
+    implementation_head(&this, block: ImplBlock*) -> Target { return this.resolved(&block.res); }
+
+    /// The type an implementation block is for, invalid for a primitive and
+    /// for a copy of a block.
+    implemented_type(&this, block: ImplBlock*) -> DefId { return block.target_def(); }
+
+    /// The trait an implementation block implements, invalid when it
+    /// implements none.
+    implemented_trait(&this, block: ImplBlock*) -> DefId {
+        mut written: TypeAnnotation* = block.trait_annotation;
+        while (written != null) {
+            match (*written) {
+                TypeAnnotation::Generic(n) => { written = n.base; }
+                TypeAnnotation::Named(n)   => { return this.resolved(&n.res).def_id(); }
+                _                          => { return DefId::invalid(); }
+            }
+        }
+        return DefId::invalid();
+    }
+
+    /// The module an import's path names, or none.
+    imported_module(&this, import_: ImportDecl*) -> ModulePath { return import_.resolved_module; }
+
+    /// The definition of module `m`; nothing when `m` is none.
+    module_target(&this, m: ModulePath) -> Target {
+        if (!m.is_valid()) { return Target::Nothing; }
+        return Target::of_def(this.ctx.module_graph.module_def(m));
+    }
+
+    /// Each definition the brace entries of an import bound.
+    imported_names(&this, import_: ImportDecl*) -> [ImportedName] {
+        mut out: [ImportedName] = [];
+        for (mut i: i64 = 0; i < import_.specific_defs.length(); i++) {
+            out.push(ImportedName {
+                entry:  import_.specific_def_entries[i],
+                target: Target::of_def(import_.specific_defs[i]),
+            });
+        }
+        return out;
+    }
+
+    // -- Types --
+
+    /// The type a value of type `ty` is, through references and pointers.
+    carrier(&this, ty: TypeRef) -> TypeRef {
+        mut current: TypeRef = ty;
+        for (mut hops: i64 = 0; hops < 8; hops++) {
+            if (!current.is_valid()) { return current; }
+            const t: type_base::Type* = this.ctx.type_arena.lookup(current);
+            if (t == null) { return current; }
+            if (t.kind == types::TypeKind::Reference) {
+                current = t.as_reference().referent;
+            } else if (t.kind == types::TypeKind::Pointer) {
+                current = t.as_pointer().pointee;
+            } else {
+                return current;
+            }
+        }
+        return current;
+    }
+
+    /// The definition of the type a value of type `ty` is, through
+    /// references and pointers.
+    carried_def(&this, ty: TypeRef) -> DefId {
+        return this.ctx.decl_index.def_of(this.carrier(ty), this.ctx.type_arena);
+    }
+
+    /// The definition holding the members of a value of type `ty`: its own,
+    /// or for a built-in type the one its methods are declared on.
+    member_owner(&this, ty: TypeRef) -> DefId {
+        const own: DefId = this.carried_def(ty);
+        if (own.is_valid()) { return own; }
+        mut utils: TypeUtils = this.type_utils();
+        return this.ctx.decl_index.def_of(utils.method_owner_ref(this.carrier(ty)), this.ctx.type_arena);
+    }
+
+    /// The type of field `name` of type `ty`, or invalid when it has none.
+    /// The checker's own lookup answers, which is given a program it may
+    /// write to.
+    static field_type(ctx: mut CompilationContext*, ty: TypeRef, name: SymbolStr) -> TypeRef {
+        mut utils: TypeUtils = Analysis::of(ctx).type_utils();
+        mut resolver: MemberResolver = MemberResolver::null();
+        resolver.arena = ctx.type_arena;
+        resolver.intern = ctx.intern_table;
+        resolver.ctx = ctx;
+        resolver.types = &utils;
+        const answer: FieldAnswer = resolver.field_of(ty, name);
+        return answer.ty;
+    }
+
+    /// The methods named `name` of type `ty`.
+    methods_named(&this, ty: TypeRef, name: SymbolStr) -> [OverloadId] {
+        mut utils: TypeUtils = this.type_utils();
+        const owner: TypeRef = utils.method_owner_ref(this.carrier(ty));
+        if (!owner.is_valid()) { return []; }
+        return this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(owner), name);
+    }
+
+    /// The type `ty` spelled in full, an array in it as `written` spells it.
+    spelled_as_written(&this, ty: TypeRef, written: TypeAnnotation*) -> string {
+        mut utils: TypeUtils = this.type_utils();
+        return utils.written_display_name(ty, written);
+    }
+
+    private type_utils(&this) -> TypeUtils {
+        return TypeUtils { arena: this.ctx.type_arena, intern: this.ctx.intern_table,
+                           ctx: this.ctx, checker: null };
+    }
+
+    // -- What the compiler recorded --
+
+    /// Field `index` of the type `ty` carries.
+    private field_target(&this, ty: TypeRef, index: i64) -> Target {
+        const owner: DefId = this.carried_def(ty);
+        if (!owner.is_valid()) { return Target::Nothing; }
+        return Target::Field(owner, index);
+    }
+
+    private pinned(&this, pin: &CalleePin) -> Target {
+        return match (pin) {
+            CalleePin::Decl(entry)        => { this.entry_target(entry) }
+            CalleePin::Instance(instance) => { this.entry_target(this.ctx.decl_index.entry_of_instance(instance)) }
+            CalleePin::None               => { Target::Nothing }
+        };
+    }
+
+    /// The definition an overload was registered for; a copy's is the
+    /// definition it is a copy of.
+    private entry_target(&this, entry: OverloadId) -> Target {
+        const d: DeclarationNode* = this.ctx.decl_index.entry_decl(entry);
+        if (d == null) { return Target::Nothing; }
+        return match (d.kind) {
+            DeclKind::Intrinsic(_) => { this.declared_target(d) }
+            DeclKind::Method(n)    => { this.written_function(n.func) }
+            _                      => { this.written_function(d) }
+        };
+    }
+
+    /// What a resolved name names.  A type-relative path's target is the
+    /// type name resolution reached.
+    private resolved(&this, slot: &ResSlot) -> Target {
+        match (slot) {
+            ResSlot::Answered(answer) => {
+                return match (answer) {
+                    Res::Def(d)                => { Target::of_def(d) }
+                    Res::Local(s)              => { Target::Local(s) }
+                    Res::GenericParam(s)       => { Target::TypeParam(s) }
+                    Res::PrimTy(p)             => { Target::Prim(p) }
+                    Res::TypeRelative(base, _) => {
+                        match (base) {
+                            ResBase::Def(d)          => { Target::of_def(d) }
+                            ResBase::GenericParam(s) => { Target::TypeParam(s) }
+                            ResBase::PrimTy(p)       => { Target::Prim(p) }
+                            // A trait's implementor is no type yet; the
+                            // trait is what names it.
+                            ResBase::TraitThis(t)    => { Target::of_def(t) }
+                        }
+                    }
+                    _                          => { Target::Nothing }
+                };
+            }
+            ResSlot::Alias(d) => { return Target::of_def(d); }
+            _ => { return Target::Nothing; }
+        }
+    }
+}

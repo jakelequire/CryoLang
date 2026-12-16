@@ -17,6 +17,7 @@ import std::collections::array::{ Array };
 import std::collections::hashmap::{ HashMap };
 import std::encoding::value;
 
+import compiler::analysis::analysis::{ Analysis };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::ast::node::{ ProgramNode };
 import compiler::ast::declaration::{
@@ -26,14 +27,12 @@ import compiler::ast::declaration::{
 import compiler::modules::module_graph::{ ModulePath, ModuleSpellingMatch };
 import compiler::lex::lexer::{ Lexer };
 import compiler::resolver::qualified_name::{ QualifiedName };
-import compiler::resolver::res::{ DefId, DefKind, FamilyOwner };
+import compiler::resolver::res::{ DefId, DefKind };
 import compiler::resolver::scope::{ ScopeID };
 import compiler::resolver::symbol::{ Symbol, SymbolKind };
 import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::decl_index::{ OverloadId };
-import compiler::sema::member_resolver::{ FieldAnswer, MemberResolver };
-import compiler::sema::type_utils::{ TypeUtils };
 import compiler::types;
 import compiler::types::type_ref::{ TypeRef };
 import compiler::types::type_base;
@@ -239,7 +238,7 @@ type struct Completer {
     member(mut &this, line: str::Str, dot: i64) -> void {
         const ty: TypeRef = this.receiver_before(line, dot);
         if (!ty.is_valid()) { return; }
-        const d: DefId = this.type_def(ty);
+        const d: DefId = Analysis::of(this.ctx).member_owner(ty);
         if (!d.is_valid()) { return; }
         const all: [Member] = Members::of_type(this.ctx, d);
         for (mut i: i64 = 0; i < all.length(); i++) {
@@ -316,13 +315,11 @@ type struct Completer {
             if (sym.kind == SymbolKind::Function) {
                 if (ops.length() == 0 || ops[0] != '(' as u8) { return ty; }
                 const decl: DeclarationNode* = this.ctx.decl_index.declaration_of(sym.def);
-                if (decl == null || DeclarationNode::fn_of(decl) == null) { return ty; }
-                ty = DeclarationNode::fn_of(decl).resolved_return_type;
+                ty = Analysis::of(this.ctx).return_type(decl);
                 from = 1;
             } else if (sym.def.is_valid()) {
                 const decl: DeclarationNode* = this.ctx.decl_index.declaration_of(sym.def);
-                if (decl == null || DeclarationNode::var_of(decl) == null) { return ty; }
-                ty = (DeclarationNode::var_of(decl)).resolved_type;
+                ty = Analysis::of(this.ctx).declared_type(decl);
             } else if (sym.kind == SymbolKind::Variable || sym.kind == SymbolKind::Parameter) {
                 ty = Declared::binding_type(this.ctx, bound);
             }
@@ -347,7 +344,7 @@ type struct Completer {
                 }
                 continue;
             }
-            const d: DefId = Completer::declared_type(n);
+            const d: DefId = this.declared_type(n);
             if (d.is_valid()) { return this.ctx.decl_index.type_of_def(d); }
         }
         return TypeRef::invalid();
@@ -355,13 +352,13 @@ type struct Completer {
 
     /// The type a type declaration or an implementation block is for, or
     /// invalid for any other node (null included).
-    static declared_type(n: DeclarationNode*) -> DefId {
+    declared_type(&this, n: DeclarationNode*) -> DefId {
         if (n == null) { return DefId::invalid(); }
         return match (n.kind) {
-            DeclKind::Impl(ib)  => { ib.target_def() }
-            DeclKind::Struct(s) => { s.def }
-            DeclKind::Enum(e)   => { e.def }
-            DeclKind::Union(u)  => { u.def }
+            DeclKind::Impl(ib) => { Analysis::of(this.ctx).implemented_type(ib) }
+            DeclKind::Struct(_) | DeclKind::Enum(_) | DeclKind::Union(_) => {
+                Analysis::of(this.ctx).declared_def(n)
+            }
             DeclKind::Import(_) | DeclKind::Intrinsic(_)
             | DeclKind::Module(_) | DeclKind::Variant(_) | DeclKind::Destructure(_)
             | DeclKind::Extern(_) | DeclKind::TypeAlias(_) | DeclKind::Field(_)
@@ -377,37 +374,15 @@ type struct Completer {
         if (ops.length() > 0 && ops[0] == '(' as u8) {
             return this.apply_ops(this.method_return(ty, this.intern(s.name)), &ops, 1);
         }
-        return this.apply_ops(this.field_type(ty, this.intern(s.name)), &ops, 0);
-    }
-
-    /// The type of field `leaf` of type `ty`, or invalid when it has none.
-    field_type(&this, ty: TypeRef, leaf: SymbolStr) -> TypeRef {
-        mut types_: TypeUtils = TypeUtils { arena: this.ctx.type_arena, intern: this.ctx.intern_table,
-                                            ctx: this.ctx, checker: null };
-        mut mr: MemberResolver = MemberResolver::null();
-        mr.arena = this.ctx.type_arena;
-        mr.intern = this.ctx.intern_table;
-        mr.ctx = this.ctx;
-        mr.types = &types_;
-        const fa: FieldAnswer = mr.field_of(ty, leaf);
-        return fa.ty;
+        return this.apply_ops(Analysis::field_type(this.ctx, ty, this.intern(s.name)), &ops, 0);
     }
 
     /// The return type the methods named `leaf` of type `ty` declare;
     /// invalid when none or when they disagree.
     method_return(&this, ty: TypeRef, leaf: SymbolStr) -> TypeRef {
-        const entries: [OverloadId] = this.method_entries(ty, leaf);
+        const entries: [OverloadId] = Analysis::of(this.ctx).methods_named(ty, leaf);
         if (entries.length() == 0) { return TypeRef::invalid(); }
         return this.shared_return(&entries);
-    }
-
-    /// The methods named `leaf` of type `ty`.
-    method_entries(&this, ty: TypeRef, leaf: SymbolStr) -> [OverloadId] {
-        mut types_: TypeUtils = TypeUtils { arena: this.ctx.type_arena, intern: this.ctx.intern_table,
-                                            ctx: this.ctx, checker: null };
-        const owner: TypeRef = types_.method_owner_ref(this.carrier(ty));
-        if (!owner.is_valid()) { return []; }
-        return this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(owner), leaf);
     }
 
     shared_return(&this, entries: &[OverloadId]) -> TypeRef {
@@ -429,7 +404,7 @@ type struct Completer {
         mut cur: TypeRef = ty;
         for (mut i: i64 = from; i < ops.length() && cur.is_valid(); i++) {
             if (ops[i] != '[' as u8) { return TypeRef::invalid(); }
-            const c: TypeRef = this.carrier(cur);
+            const c: TypeRef = Analysis::of(this.ctx).carrier(cur);
             const dynamic_elem: TypeRef = this.ctx.type_arena.default_array_element(c);
             if (dynamic_elem.is_valid()) {
                 cur = dynamic_elem;
@@ -440,21 +415,6 @@ type struct Completer {
             cur = t.as_array().element;
         }
         return cur;
-    }
-
-    carrier(&this, ty: TypeRef) -> TypeRef {
-        const loc: Locator = Locator::new(this.ctx, 0, 0);
-        return loc.carrier(ty);
-    }
-
-    /// The type definition a value of type `ty` is an instance of.
-    type_def(&this, ty: TypeRef) -> DefId {
-        const c: TypeRef = this.carrier(ty);
-        const d: DefId = this.ctx.decl_index.def_of(c, this.ctx.type_arena);
-        if (d.is_valid()) { return d; }
-        mut types_: TypeUtils = TypeUtils { arena: this.ctx.type_arena, intern: this.ctx.intern_table,
-                                            ctx: this.ctx, checker: null };
-        return this.ctx.decl_index.def_of(types_.method_owner_ref(c), this.ctx.type_arena);
     }
 
     // -- `A::B::` --
@@ -627,7 +587,8 @@ type struct Completer {
                           shown.text.as_str(),CK_ENUM_MEMBER);
             }
             Member::Method(md) => {
-                if (DeclarationNode::fn_of(md.func).def.is_valid()) { shown.def(DeclarationNode::fn_of(md.func).def); }
+                const method_def: DefId = Analysis::of(this.ctx).declared_def(md.func);
+                if (method_def.is_valid()) { shown.def(method_def); }
                 const kind: i64 = if (md.is_static) { CK_FUNCTION } else { CK_METHOD };
                 this.push(this.ctx.intern_table.resolve(DeclarationNode::fn_of(md.func).name), shown.text.as_str(),kind);
             }

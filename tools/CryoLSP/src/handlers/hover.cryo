@@ -14,6 +14,8 @@ import std::collections::str;
 import std::collections::string::{ String };
 import std::encoding::value;
 
+import compiler::analysis::analysis::{ Analysis };
+import compiler::analysis::target::{ Target };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::ast::{ LiteralKind, TypeAnnotation, Visibility };
 import compiler::ast::declaration::{
@@ -22,7 +24,7 @@ import compiler::ast::declaration::{
 };
 import compiler::modules::module_graph::{ ModulePath };
 import compiler::ast::expression::{
-    CallExpr, ExpressionNode, IdentifierExpr, LiteralExpr, UnaryExpr
+    CallExpr, ExpressionNode, LiteralExpr, UnaryExpr
 };
 import compiler::ast::node::{ Node };
 import compiler::ast::statement::{ Stmt };
@@ -32,13 +34,13 @@ import compiler::ast::pattern::{ DirectiveNode };
 import compiler::ast::node_locator;
 import compiler::ast::walk::{ Walk };
 import compiler::resolver::lang_item::{ LangItem };
-import compiler::resolver::res::{ DeclVisibility, DefId, DefKind, Res, ResSlot };
+import compiler::resolver::res::{ DeclVisibility, DefId, DefKind };
 import compiler::resolver::symbol::{ Symbol, SymbolKind };
 import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::types::type_ref::{ TypeRef };
 
 import lsp::handlers::definition::{ Declared };
-import lsp::handlers::identity::{ Answer, Asked, Locator, Target };
+import lsp::handlers::identity::{ Answer, Asked, Locator };
 import lsp::handlers::keyword_docs;
 import lsp::handlers::members::{ Member, Members };
 import lsp::handlers::names::{ Names };
@@ -210,7 +212,7 @@ type struct Shown {
                 // A head written with no return type returns `void`, and says so.
                 if (f.return_type_annotation == null) {
                     this.text.append(" -> ");
-                    this.text.append(this.type_text(f.resolved_return_type));
+                    this.text.append(this.type_text(Analysis::of(this.ctx).return_type(decl)));
                 }
             }
             DeclKind::Intrinsic(f) => {
@@ -218,7 +220,7 @@ type struct Shown {
                 this.text = if (written.is_some()) {
                     written.unwrap()
                 } else {
-                    f"{reach}intrinsic function {this.path(d)}({this.params(&f.parameters, false, f.is_variadic)}) -> {this.type_text(f.resolved_return_type)}"
+                    f"{reach}intrinsic function {this.path(d)}({this.params(&f.parameters, false, f.is_variadic)}) -> {this.type_text(Analysis::of(this.ctx).return_type(decl))}"
                 };
             }
             DeclKind::TypeAlias(_) => { this.text = this.written_or(decl, f"{reach}type {this.path(d)}"); }
@@ -237,7 +239,7 @@ type struct Shown {
             }
             DeclKind::Variable(v)  => {
                 const kw: string = if (v.is_mutable) { "mut " } else { "const " };
-                this.text = f"{reach}{kw}{this.path(d)}: {this.names.type_text_written(v.resolved_type, v.type_annotation)}";
+                this.text = f"{reach}{kw}{this.path(d)}: {this.names.type_text_written(Analysis::of(this.ctx).declared_type(decl), v.type_annotation)}";
             }
             DeclKind::Import(_) | DeclKind::Module(_) | DeclKind::Impl(_)
             | DeclKind::Variant(_) | DeclKind::Extern(_) | DeclKind::Destructure(_)
@@ -330,7 +332,7 @@ type struct Shown {
         const f: FunctionDecl* = DeclarationNode::fn_of(f_decl);
         if (f != null && f.return_type_annotation == null) {
             out.append(" -> ");
-            out.append(this.type_text(f.resolved_return_type));
+            out.append(this.type_text(Analysis::of(this.ctx).return_type(f_decl)));
         }
         return Option::Some(out);
     }
@@ -356,9 +358,8 @@ type struct Shown {
     /// one called on a value (`Person.age_of`) or `::` for a static
     /// (`Person::new`).
     method_prefix(&this, d: DefId, f_decl: DeclarationNode*, is_static: boolean) -> String {
-        const f: FunctionDecl* = DeclarationNode::fn_of(f_decl);
         mut out: String = String::new();
-        if (f != null && f.origin_trait.is_valid()) { out.append("trait "); }
+        if (Analysis::of(this.ctx).trait_implemented_by(f_decl).is_valid()) { out.append("trait "); }
         const owner: DefId = this.ctx.defs.parent_of(d);
         if (owner.is_valid()) {
             out.append(this.path(owner));
@@ -479,7 +480,7 @@ type struct Shown {
                 Member::Field(o, k)   => { line = this.member_text(Members::field_decl(this.ctx, o, k)); }
                 Member::Variant(o, k) => { line = this.member_text(Members::variant_decl(this.ctx, o, k)); }
                 Member::Method(m) => {
-                    const method_def: DefId = DeclarationNode::fn_of(m.func).def;
+                    const method_def: DefId = Analysis::of(this.ctx).declared_def(m.func);
                     const declared: DeclarationNode* = if (this.expanded && method_def.is_valid()) {
                         this.ctx.decl_index.declaration_of(method_def)
                     } else { null };
@@ -521,7 +522,7 @@ type struct Shown {
         }
         const fd: FieldDecl* = DeclarationNode::field_of(member);
         if (fd != null) {
-            return f"{this.ctx.intern_table.resolve(fd.name)}: {this.names.type_text_written(fd.resolved_type, fd.type_annotation)};";
+            return f"{this.ctx.intern_table.resolve(fd.name)}: {this.names.type_text_written(Analysis::of(this.ctx).declared_type(member), fd.type_annotation)};";
         }
         const v: EnumVariant* = DeclarationNode::variant_of(member);
         if (v != null) { return f"{this.ctx.intern_table.resolve(v.name)};"; }
@@ -571,7 +572,7 @@ type struct Shown {
         // `this`, `&this` or `mut &this`, and shown as written.
         const receiver: boolean = is_method && !is_static;
         const parameters: String = this.params(&f.parameters, receiver, f.is_variadic);
-        const returns: string = this.names.type_text_written(f.resolved_return_type, f.return_type_annotation);
+        const returns: string = this.names.type_text_written(Analysis::of(this.ctx).return_type(f_decl), f.return_type_annotation);
         if (is_method) {
             const name: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(d));
             return f"{this.method_prefix(d, f_decl, is_static)}{name}({parameters}) -> {returns}";
@@ -597,7 +598,7 @@ type struct Shown {
                 named_rest = true;
             } else if (i > 0 || !receiver) {
                 out.append(": ");
-                out.append(this.names.type_text_written(p.resolved_type, p.type_annotation));
+                out.append(this.names.type_text_written(Analysis::of(this.ctx).declared_type(ps[i]), p.type_annotation));
             }
         }
         if (variadic && !named_rest) {
@@ -631,7 +632,7 @@ type struct Shown {
         const fd: FieldDecl* = DeclarationNode::field_of(h);
         this.show_directives(&h.attached_directives);
         const name: string = this.ctx.intern_table.resolve(fd.name);
-        this.text = f"{fd.visibility.label()} field {this.path(owner)}.{name}: {this.names.type_text_written(fd.resolved_type, fd.type_annotation)}";
+        this.text = f"{fd.visibility.label()} field {this.path(owner)}.{name}: {this.names.type_text_written(Analysis::of(this.ctx).declared_type(h), fd.type_annotation)}";
         this.doc = String::from_string(h.documentation);
     }
 
@@ -700,6 +701,7 @@ type struct Shown {
         under.walk_node(at.unwrap());
         const e: ExpressionNode* = under.found;
         if (e == null || e.span.end_line != e.span.start_line) { return Answer::nothing(); }
+        const ty: TypeRef = Analysis::of(this.ctx).type_of(e);
         const line: str::Str = if (doc.has_snap) {
             doc.snap_line_text(e.span.start_line - 1)
         } else {
@@ -712,14 +714,14 @@ type struct Shown {
         mut out: String = String::with_capacity(end - start + 32);
         const literal: LiteralExpr* = ExpressionNode::literal_of(e);
         if (literal != null) {
-            out.append(this.type_text(e.resolved_type));
+            out.append(this.type_text(ty));
             out.append("(");
             out.append(line.byte_substring(start, end));
             out.append(")[");
             out.append(literal.byte_length);
             out.append("]");
             this.text = out;
-            return Answer::of(Target::Nothing, e.span, e.resolved_type);
+            return Answer::of(Target::Nothing, e.span, ty);
         }
         // The holes, in the order written: the lowering appends each piece
         // to the lowering of the text before it, so the last hole is the
@@ -752,15 +754,15 @@ type struct Shown {
             out.append(line.byte_substring(from, open + 1));
             out.append(line.byte_substring(hole_start, hole_end));
             out.append(": ");
-            out.append(this.type_text(hole.resolved_type));
+            out.append(this.type_text(Analysis::of(this.ctx).type_of(hole)));
             out.append("}");
             from = close + 1;
         }
         out.append(line.byte_substring(from, end));
         out.append(" -> ");
-        out.append(this.type_text(e.resolved_type));
+        out.append(this.type_text(ty));
         this.text = out;
-        return Answer::of(Target::Nothing, e.span, e.resolved_type);
+        return Answer::of(Target::Nothing, e.span, ty);
     }
 
     /// The hover reply: the text in a Cryo block, then the doc comment.
@@ -862,14 +864,8 @@ type struct StringUnder {
     /// Whether `call` calls one of the builders an f-string lowers to,
     /// either the ones that build a `String` or the ones that record pieces.
     builds_fstring(&this, call: CallExpr*) -> boolean {
-        const id: IdentifierExpr* = ExpressionNode::identifier_of(call.callee);
-        if (id == null) { return false; }
-        const callee: DefId = match (&id.res) {
-            ResSlot::Answered(r) => {
-                match (r) { Res::Def(d) => { d } _ => { DefId::invalid() } }
-            }
-            _ => { DefId::invalid() }
-        };
+        if (call.callee == null) { return false; }
+        const callee: DefId = Analysis::of(this.ctx).name_target(call.callee).def_id();
         if (!callee.is_valid()) { return false; }
         const items: [LangItem] = LangItem::all();
         for (mut k: i64 = 0; k < items.length(); k++) {
