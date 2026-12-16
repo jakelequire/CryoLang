@@ -63,6 +63,10 @@ type struct ASTTypeSubstituter {
     /// share its name with a type, and the function's own signature and body
     /// then name the TYPE.
     template:          DefId;
+    /// Whether every parameter of `template` has a default: its name with no
+    /// argument written is then the instance of the defaults, in its own
+    /// body as anywhere else, and not the specialization being built.
+    bare_takes_defaults: boolean;
     spec_name:         SymbolStr;         // "Array_i32"
     /// The symbols the parameters were declared as.  A written `T` in the
     /// cloned body carries its declaration's symbol in its stamp, and it is
@@ -91,6 +95,7 @@ type struct ASTTypeSubstituter {
             arena:        arena,
             intern_table: intern_table,
             template:     template,
+            bare_takes_defaults: false,
             spec_name:    spec_name,
             param_syms:   param_syms,
             spec_typeref: spec_typeref,
@@ -417,11 +422,15 @@ type struct ASTTypeSubstituter {
             return ann;
         }
 
-        // A name whose stamp is the template denotes the specialization.
         // e.g. a parameter `other: &Pair` in `Pair<T>`'s body has annotation
         // Reference(Named("Pair")), which must become
         // Reference(Named("Pair_string")) after substitution.
-        //
+        if (this.names_template(named.res) && !this.bare_takes_defaults) { this.name_specialization(named); }
+        return ann;
+    }
+
+    /// Make a name of the template name the specialization.
+    private name_specialization(&this, named: mut NamedAnnotation*) -> void {
         // Carries the answer with the name, exactly as the generic-param branch
         // above does.  `spec_name` is minted here and registered under the
         // TEMPLATE's module, so resolving it by name later only works while the
@@ -429,15 +438,8 @@ type struct ASTTypeSubstituter {
         // the home of every WRITTEN annotation in the clone unmovable.  The id
         // is the instantiation's own, which the concrete type takes over in
         // place, so this cannot fork type identity.
-        if (this.names_template(named.res)) {
-            named.name = this.spec_name;
-            if (this.spec_typeref.is_valid()) {
-                named.pre_resolved = this.spec_typeref;
-            }
-            return ann;
-        }
-
-        return ann;
+        named.name = this.spec_name;
+        if (this.spec_typeref.is_valid()) { named.pre_resolved = this.spec_typeref; }
     }
 
     substitute_function_annotation(&this, ann: mut TypeAnnotation*, func: FunctionAnnotation*) -> mut TypeAnnotation* {
@@ -463,20 +465,21 @@ type struct ASTTypeSubstituter {
         // are exactly the outer type's generic param names in declaration
         // order. Without the args check, an inner generic-method's
         // signature like `cast<U> -> NonNull<U>` (declared on `NonNull<T>`)
-        // would be misclassified as a self-reference: `is_named_matching_base`
-        // sees `NonNull` and collapses to the spec name, dropping U entirely.
+        // would be misclassified as a self-reference and collapse to the spec
+        // name, dropping U entirely.
         // The spec'd cast then has return type `NonNull_<outer_T>` instead
         // of being parameterized over U, and every later `cast<V>` request
         // resolves to that wrong identity-cast sibling.
-        mut is_self_type: boolean = this.is_named_matching_base(gen.base)
-                                  && this.args_are_outer_param_refs(gen.args);
-
-        if (is_self_type) {
+        const base: mut NamedAnnotation* = match (*gen.base) {
+            TypeAnnotation::Named(named) => { named }
+            _                            => { null }
+        };
+        if (base != null && this.names_template(base.res) && this.args_are_outer_param_refs(gen.args)) {
             // Substitute the base (NonNull -> NonNull_u8) and collapse to
             // bare Named; the args are already encoded in the spec name,
             // so keeping the Generic wrapper would cause the resolver to
             // build a spurious `NonNull_u8<u8>` instantiation.
-            this.substitute_annotation(gen.base);
+            this.name_specialization(base);
             *ann = *gen.base;
             return ann;
         }
@@ -493,15 +496,26 @@ type struct ASTTypeSubstituter {
         return ann;
     }
 
-    /// True if `args` is a leading prefix of the outer type's parameters
-    /// (each `args[i]` is a `Named` stamped with `param_syms[i]`). Allows
-    /// shorter arg lists so generics with defaults like `RawBuffer<T,
-    /// A = GlobalAllocator>` recognise `RawBuffer<T>` (one arg) as a
-    /// self-reference; the trailing defaulted positions still resolve
-    /// to whatever the current spec used. Empty `args` is also a self-
-    /// reference (a bare unparameterized name).
+    /// Whether the template's name with `args` written is the specialization
+    /// being built: they are its own parameters, all of them and in order
+    /// (each `args[i]` is a `Named` stamped with `param_syms[i]`).  An
+    /// argument left out is its parameter's default: in `RawBuffer<T,
+    /// A = GlobalAllocator>`, `RawBuffer<T>` is the buffer of that allocator
+    /// whatever `A` is.  With none written it is the specialization unless
+    /// the defaults fill every one.
+    ///
+    /// Each parameter has to be bound to the specialization's own argument
+    /// in its place: an implement block may write its parameter inside an
+    /// argument of its head, and in `implement<T> enum Option<Option<T>>`
+    /// an `Option<T>` is the option held, not the enclosing one.
     args_are_outer_param_refs(&this, args: &[mut TypeAnnotation*]) -> boolean {
-        if (args.length() > this.param_syms.length()) { return false; }
+        if (args.length() == 0) { return !this.bare_takes_defaults; }
+        const parameters: i64 = if (this.spec_typeref.is_valid()) {
+            this.arena.inst_type_arg_count(this.spec_typeref)
+        } else {
+            this.param_syms.length()
+        };
+        if (args.length() != parameters || parameters > this.param_syms.length()) { return false; }
         for (mut i: i64 = 0; i < args.length(); i++) {
             const a: TypeAnnotation* = args[i];
             if (a == null) { return false; }
@@ -509,24 +523,15 @@ type struct ASTTypeSubstituter {
             match (*a) {
                 TypeAnnotation::Named(named) => {
                     matched = named.param_sym().is_valid()
-                        && named.param_sym().equals(this.param_syms[i]);
+                        && named.param_sym().equals(this.param_syms[i])
+                        && (!this.spec_typeref.is_valid()
+                            || this.resolved_arg_typeref(i).equals(this.arena.inst_type_arg_at(this.spec_typeref, i)));
                 }
                 _ => { matched = false; }
             }
             if (!matched) { return false; }
         }
         return true;
-    }
-
-    /// Whether the annotation is a name whose stamp is the template.
-    is_named_matching_base(&this, ann: TypeAnnotation*) -> boolean {
-        if (ann == null) { return false; }
-        match (*ann) {
-            TypeAnnotation::Named(named) => {
-                return this.names_template(named.res);
-            }
-            _ => { return false; }
-        }
     }
 
 
@@ -769,9 +774,7 @@ implement trait Walk for struct ASTTypeSubstituter {
 
     walk_new(mut &this, e: mut ExpressionNode*, node: mut NewExpr*) -> void {
         this.substitute_type(e);
-        const is_self: boolean = this.names_template(node.res)
-            && (node.generic_args.length() == 0
-                || this.args_are_outer_param_refs(node.generic_args));
+        const is_self: boolean = this.names_template(node.res) && this.args_are_outer_param_refs(&node.generic_args);
         // A self-reference denotes the enclosing specialization, recorded as the
         // arena id that specialization already has rather than by rewriting the
         // spelling to the mangled spec name.  `type_name` therefore keeps what
@@ -821,8 +824,7 @@ implement trait Walk for struct ASTTypeSubstituter {
             && e.resolved_type.is_valid()
             && this.arena.inst_generic_base(e.resolved_type).is_valid();
         const is_self: boolean = this.names_template(node.res) && !typed_as_instance
-            && (node.generic_args.length() == 0
-                || this.args_are_outer_param_refs(node.generic_args));
+            && this.args_are_outer_param_refs(&node.generic_args);
         // A self-reference arriving with no reserved id has nothing left to
         // denote once the spelling is stable, and is left unresolved.
         if (is_self && this.spec_typeref.is_valid()) {

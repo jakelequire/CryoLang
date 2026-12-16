@@ -1147,16 +1147,17 @@ type struct SemaVisitor {
         this.state.symbolic_total_would_emit += sink.errors_since(snap) as i64;
     }
 
-    /// The instantiation a method exists for when its receiver is written
-    /// with a type of its own (`only_i32(this: &Wrapper<i32>)`), seen through
-    /// the reference; invalid for a receiver written `this` or `&this`, which
-    /// is the owner with its own parameters.
+    /// The type a method's receiver is declared with, seen through the
+    /// reference: the owner with its own parameters for `&this`, the one
+    /// instantiation the method exists for when the receiver is written with
+    /// a type of its own (`only_i32(this: &Wrapper<i32>)`).  Invalid for
+    /// `this`, which is written with no type.
     written_receiver_type(&this, func_decl: DeclarationNode*) -> TypeRef {
         const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
         for (mut i: i64 = 0; i < func.parameters.length(); i++) {
             const p_decl: DeclarationNode* = func.parameters[i];
             const p: VarDecl* = DeclarationNode::var_of(p_decl);
-            if (p == null || !p.is_value_receiver() || p.type_annotation == null) { continue; }
+            if (p == null || !p.is_receiver() || p.type_annotation == null) { continue; }
             if (!p.resolved_type.is_valid()) { return TypeRef::invalid(); }
             mut written: TypeRef = p.resolved_type;
             mut t: Type* = this.arena.lookup(written);
@@ -1451,43 +1452,11 @@ type struct SemaVisitor {
     }
 
     visit_for(mut &this, stmt: Stmt*, node: ForStmt*) -> void {
-        const save: i64 = this.scopes.save_scope();
-        if (!node.init.is_null()) {
-            if (node.init.as_stmt() != null) {
-                const init_stmt: Stmt* = node.init.as_stmt();
-                match (init_stmt.kind) {
-                    StmtKind::Decl(d) => { this.visit_decl_stmt(init_stmt, d); }
-                    StmtKind::Expr(e) => { this.resolve_expr(e.expression); }
-                    _ => {}
-                }
-            } else if (DeclarationNode::var_of(node.init.as_decl()) != null) {
-                const decl: DeclarationNode* = node.init.as_decl();
-                const var_node: mut VarDecl* = DeclarationNode::var_of(decl);
-                if (var_node.type_annotation == null) {
-                    const init_e: ExpressionNode* = var_node.initializer;
-                    const init_is_lambda: boolean = ExpressionNode::lambda_of(init_e) != null;
-                    if (!init_is_lambda) {
-                        const var_name: string = this.intern.resolve(var_node.name);
-                        mut diag: Diagnostic = Diagnostic::error(
-                            ErrorCode::E0104_EXPECTED_TYPE,
-                            fmt::format("for-loop initializer `%s` needs a type annotation; type inference is only available for lambda initializers", var_name));
-                        diag = diag.at_with_label(decl.span, "missing `:` and type annotation");
-                        this.ctx.emit_diagnostic(diag);
-                    }
-                }
-                // Past the annotation rule a for-loop's binding is a declaration
-                // like any other: its initializer is typed under the declared
-                // type and checked against it.
-                this.check_var_decl(decl, var_node);
-                this.register_var_decl_local(var_node);
-            }
-        }
         if (node.condition != null) { this.resolve_condition(node.condition); }
         if (node.update != null)    { this.dispatch_stmt(node.update); }
         this.state.loop_depth += 1;
         this.dispatch_stmt(node.body);
         this.state.loop_depth -= 1;
-        this.scopes.restore_scope(save);
     }
 
     visit_loop(mut &this, stmt: Stmt*, node: LoopStmt*) -> void {
@@ -5062,6 +5031,37 @@ type struct SemaVisitor {
         return slice;
     }
 
+    /// Make `path`, a method of a fixed array taken as a value
+    /// (`T::compare` in a copy whose `T` is the array), the function that
+    /// calls it, `(a, b) { return a.compare(b); }` at `signature`.  The
+    /// method is the slice's, which takes slices where the value's type says
+    /// arrays, so it is not the value itself.
+    array_method_value(mut &this, path: mut ExpressionNode*, member: SymbolStr, signature: FunctionType*) -> void {
+        const made: mut ExpressionNode* = ExpressionNode::lambda_expr(path.span);
+        const function_: mut LambdaExpr* = ExpressionNode::lambda_of(made);
+        function_.set_return_type(signature.return_type);
+        mut given: [mut ExpressionNode*] = [];
+        for (mut i: i64 = 0; i < signature.param_types.length(); i++) {
+            const parameter: mut VarDecl* = VarDecl::new(this.intern.intern(f"argument{i}".into_raw()));
+            parameter.set_sym_id(this.ctx.resolver.alloc_synthetic_binding());
+            parameter.set_resolved_type(signature.param_types[i]);
+            function_.add_parameter(DeclarationNode::of(DeclKind::Variable(parameter), path.span));
+            const use: mut ExpressionNode* = ExpressionNode::identifier_expr(parameter.name, path.span);
+            ExpressionNode::identifier_of(use).set_res(Res::Local(parameter.sym_id));
+            use.generated = true;
+            given.push(use);
+        }
+        const call: mut ExpressionNode* = ExpressionNode::call_expr(
+            ExpressionNode::member_access_expr(given[0], member, path.span, path.span), path.span);
+        call.generated = true;
+        for (mut i: i64 = 1; i < given.length(); i++) { ExpressionNode::call_of(call).add_argument(given[i]); }
+        const body: Stmt* = Stmt::block(path.span);
+        body.as_block().add_statement(Stmt::return_stmt(call, path.span));
+        function_.set_body(body);
+        path.set_resolved_type(this.resolve_expr(made));
+        path.kind = made.kind;
+    }
+
     /// The slice over the elements of the fixed array `reference` refers
     /// to: `Slice::from_raw(reference as T*, N)`, or
     /// `Slice::from_raw_mutable(reference as mut T*, N)` when `writable`.  No
@@ -5770,10 +5770,12 @@ type struct SemaVisitor {
     /// any value does.  A first branch that is `null` converts to every
     /// pointer and so says nothing about the value; the other branch's type
     /// then does.  Typed as the `null`, the value read as `void*` and
-    /// assigned to a pointer of any type, whatever the other branch held.
+    /// assigned to a pointer of any type, whatever the other branch held.  A
+    /// branch typed `never` gives no value, so the other types the expression.
     branch_result_type(&this, first_expr: ExpressionNode*, first: TypeRef, second: TypeRef) -> TypeRef {
         if (!second.is_valid()) { return first; }
         if (!first.is_valid() || this.calls.sema_arg_is_null_literal(first_expr)) { return second; }
+        if (this.arena.kind_of(first) == TypeKind::Never) { return second; }
         if (this.checker.check_compatibility(first, second) == TypeCompatibility::ImplicitConvert
                 && this.checker.check_compatibility(second, first) == TypeCompatibility::ExplicitCast) {
             return second;
@@ -5917,6 +5919,9 @@ type struct SemaVisitor {
         mut result_value: mut ExpressionNode* = null;
         mut result_span: SourceSpan = e.span;
         mut values: [mut ExpressionNode*] = [];
+        // Where each arm that reaches its end and gives no value is written.
+        mut valueless: [SourceSpan] = [];
+        mut untyped: boolean = false;
         // An arm whose value is a numeric constant, beside arms whose values
         // are not, is typed after them by the operand rule, as `1` in `a + 1`
         // is: beside the type their values agree on.
@@ -5963,7 +5968,11 @@ type struct SemaVisitor {
                 match (arm.body.kind) {
                     StmtKind::Block(block) => {
                         const value: mut ExpressionNode* = this.resolve_value_block(block, outer_expected, sibling);
-                        if (value != null && value.has_resolved_type()) {
+                        if (value == null) {
+                            if (!this.patterns.never_completes(arm.body)) { valueless.push(arm.body.span); }
+                        } else if (!value.has_resolved_type()) {
+                            untyped = true;
+                        } else {
                             values.push(value);
                             const arm_type: TypeRef = value.resolved_type;
                             if (!result_type.is_valid()) {
@@ -5992,18 +6001,39 @@ type struct SemaVisitor {
         // instance the first arm that has one does, whichever arm that is.
         mut decided: TypeRef = TypeRef::invalid();
         for (mut i: i64 = 0; i < values.length(); i++) {
-            if (!decided.is_valid() && !this.calls.is_generic_variant(values[i])) { decided = values[i].resolved_type; }
+            if (!decided.is_valid() && !this.calls.is_generic_variant(values[i])
+                    && this.arena.kind_of(values[i].resolved_type) != TypeKind::Never) { decided = values[i].resolved_type; }
         }
         const result_was_generic: boolean = result_value != null && this.calls.is_generic_variant(result_value);
         for (mut i: i64 = 0; i < values.length(); i++) {
             this.settle_variant_by_sibling(values[i], values[i].resolved_type, decided);
         }
         if (result_was_generic) { result_type = result_value.resolved_type; }
+        if (!untyped) {
+            if (!result_type.is_valid()) { result_type = this.arena.get_never(); }
+            result_type = this.type_beside_valueless(result_type, result_span, &valueless);
+        }
         this.state.expected_type = outer_expected;
         this.patterns.check_match_exhaustive(match_expr.subject, subject_type, match_expr.arms, e.span);
         this.resolve_text_patterns(match_expr.arms, subject_type);
         this.patterns.check_literal_patterns(match_expr.arms, subject_type);
         return result_type;
+    }
+
+    /// The type of a `match` expression whose arms that give a value agree on
+    /// `agreed`, `never` when none does, beside the arms at `valueless`,
+    /// which reach their end and give none: `void` where no arm gives one,
+    /// and otherwise each of them is refused (E0238).
+    private type_beside_valueless(mut &this, agreed: TypeRef, agreed_span: SourceSpan, valueless: &[SourceSpan]) -> TypeRef {
+        if (valueless.length() == 0) { return agreed; }
+        const none: TypeRef = this.arena.get_void();
+        if (this.arena.kind_of(agreed) == TypeKind::Never) { return none; }
+        if (agreed.equals(none)) { return none; }
+        for (mut i: i64 = 0; i < valueless.length(); i++) {
+            this.diag.emit_type_mismatch(ErrorCode::E0238_BRANCH_TYPE_MISMATCH, valueless[i], agreed, none,
+                "every arm of a `match` expression must produce a value or leave it", agreed_span);
+        }
+        return agreed;
     }
 
     /// Type the statements of a block that produces a value, an arm of a
@@ -7753,7 +7783,7 @@ type struct SemaVisitor {
     check_body_returns(mut &this, body_stmt: Stmt*, ret: TypeRef, subject: String, at: SourceSpan) -> void {
         if (body_stmt == null) { return; }
         if (!this.return_type_requires_return(ret)) { return; }
-        if (this.stmt_always_returns(body_stmt)) { return; }
+        if (this.patterns.never_completes(body_stmt)) { return; }
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0403_MISSING_RETURN,
             f"{subject} is declared to return a value but reaches the end of its body without returning");
         diag = diag.at(at);
@@ -7800,111 +7830,6 @@ type struct SemaVisitor {
         if (t.kind == TypeKind::Unit) { return false; }
         if (t.kind == TypeKind::Never) { return false; }
         return true;
-    }
-
-    stmt_always_returns(mut &this, stmt: Stmt*) -> boolean {
-        if (stmt == null) { return false; }
-        match (stmt.kind) {
-            StmtKind::Return(_) => { return true; }
-            StmtKind::Block(b) => {
-                for (mut i: i64 = 0; i < b.statements.length(); i++) {
-                    if (this.stmt_always_returns(b.statements[i])) { return true; }
-                }
-                return false;
-            }
-            StmtKind::UnsafeBlock(u) => { return this.stmt_always_returns(u.block); }
-            StmtKind::If(ifs) => {
-                if (ifs.else_stmt == null) { return false; }
-                return this.stmt_always_returns(ifs.then_stmt) && this.stmt_always_returns(ifs.else_stmt);
-            }
-            StmtKind::Match(ms) => {
-                // A subject whose type did not resolve has had its error
-                // reported, and no variant of it can be found missing (E0405
-                // asks nothing of it either): only an arm that itself falls
-                // through makes the match fall through.
-                const subject_resolved: boolean = ms.subject != null && ms.subject.resolved_type.is_valid();
-                if (subject_resolved && !this.patterns.match_is_exhaustive(ms.subject, ms.arms)) { return false; }
-                for (mut i: i64 = 0; i < ms.arms.length(); i++) {
-                    const arm: MatchArmNode* = ms.arms[i];
-                    if (arm == null || arm.body == null) { return false; }
-                    if (!this.stmt_always_returns(arm.body)) { return false; }
-                }
-                return true;
-            }
-            // A template's `static match` still holds every arm, and any of them
-            // may be the one an instance keeps; a pruned one holds that arm alone.
-            StmtKind::StaticMatch(sms) => {
-                if (sms.arms.length() == 0) { return false; }
-                for (mut i: i64 = 0; i < sms.arms.length(); i++) {
-                    const arm: StaticMatchArmNode* = sms.arms[i];
-                    if (arm == null || arm.body == null) { return false; }
-                    if (!this.stmt_always_returns(arm.body)) { return false; }
-                }
-                return true;
-            }
-            StmtKind::Loop(ls) => {
-                if (!this.stmt_contains_break(ls.body)) { return true; }
-                return this.stmt_always_returns(ls.body);
-            }
-            StmtKind::DoWhile(d) => { return this.stmt_always_returns(d.body); }
-            StmtKind::Expr(e) => { return this.expr_is_divergent(e.expression); }
-            // A `while` or `for` may run its body zero times.
-            StmtKind::While(_) | StmtKind::For(_) => { return false; }
-            StmtKind::Asm(_) | StmtKind::Break | StmtKind::Continue | StmtKind::Decl(_) => { return false; }
-        }
-    }
-
-    /// Whether a `break` in `stmt` leaves the loop enclosing it: one inside a
-    /// nested loop leaves that loop instead, so a loop is not searched.
-    stmt_contains_break(&this, stmt: Stmt*) -> boolean {
-        if (stmt == null) { return false; }
-        match (stmt.kind) {
-            StmtKind::Break => { return true; }
-            StmtKind::Block(b) => {
-                for (mut i: i64 = 0; i < b.statements.length(); i++) {
-                    if (this.stmt_contains_break(b.statements[i])) { return true; }
-                }
-                return false;
-            }
-            StmtKind::UnsafeBlock(u) => { return this.stmt_contains_break(u.block); }
-            StmtKind::If(ifs) => {
-                if (this.stmt_contains_break(ifs.then_stmt)) { return true; }
-                return this.stmt_contains_break(ifs.else_stmt);
-            }
-            StmtKind::Match(ms) => {
-                for (mut i: i64 = 0; i < ms.arms.length(); i++) {
-                    const arm: MatchArmNode* = ms.arms[i];
-                    if (arm != null && this.stmt_contains_break(arm.body)) { return true; }
-                }
-                return false;
-            }
-            StmtKind::StaticMatch(sms) => {
-                for (mut i: i64 = 0; i < sms.arms.length(); i++) {
-                    const arm: StaticMatchArmNode* = sms.arms[i];
-                    if (arm != null && this.stmt_contains_break(arm.body)) { return true; }
-                }
-                return false;
-            }
-            StmtKind::While(_) | StmtKind::DoWhile(_) | StmtKind::For(_) | StmtKind::Loop(_) => { return false; }
-            StmtKind::Asm(_) | StmtKind::Continue | StmtKind::Return(_) | StmtKind::Expr(_)
-            | StmtKind::Decl(_) => { return false; }
-        }
-    }
-
-    // A call diverges (does not return to the caller) if its resolved
-    // return type is `never` - e.g. `core::panic` / `intrinsics::panic`,
-    // both declared `-> never`. Divergence is carried structurally by the
-    // type, so no special-casing on the callee's symbol name is needed.
-    expr_is_divergent(&this, expr: ExpressionNode*) -> boolean {
-        if (expr == null) { return false; }
-        if (ExpressionNode::call_of(expr) == null) { return false; }
-        const call: CallExpr* = ExpressionNode::call_of(expr);
-        if (call.callee == null) { return false; }
-        if (expr.resolved_type.is_valid()) {
-            const rt: Type* = this.arena.lookup(expr.resolved_type);
-            if (rt != null && rt.kind == TypeKind::Never) { return true; }
-        }
-        return false;
     }
 
 

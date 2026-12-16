@@ -1933,7 +1933,7 @@ function main() -> i32 {
 
 ### 6.3 For Loops
 
-A C-style `for` with three components: declare-initialiser, condition, post-update. The loop variable is scoped to the loop body. The post-update is an expression statement, run at the end of every iteration that reaches the back edge (after a `continue` too, never after a `break`), so a value it displaces by assignment, or an owning result it discards, is released there as at any other statement (see [section 15.2](#152-the-drop-trait)).
+A C-style `for` with three components: initializer, condition, post-update. The initializer is a statement of its own, a declaration or an expression, run once before the condition is first tested; a variable it declares is visible in the condition, the post-update and the body, and nowhere after the loop, and what it owns is released when the loop is left. The post-update is an expression statement, run at the end of every iteration that reaches the back edge (after a `continue` too, never after a `break`), so a value it displaces by assignment, or an owning result it discards, is released there as at any other statement (see [section 15.2](#152-the-drop-trait)).
 
 ```cryo
 import std::fmt::{ printf };
@@ -2108,7 +2108,7 @@ There is no fallthrough between arms. See [section 7](#7-pattern-matching) for t
 
 ### 6.8 Match: Expression Form
 
-Used as an expression, `match` evaluates to the value of the matching arm. All arms must produce the same type, and that type is the expression's: its arms are unified as an `if` expression's branches are. The type expected where the `match` stands - an initializer's, an argument's parameter, a return's - reaches each arm's value as it reaches an `if` expression's branches, so where every arm is a literal each takes it (`take_u64(match (e) { E::A => { 4000000000 } _ => { 1 } })` passes `u64`s), and a numeric constant arm beside arms that are not takes the type they agree on, as an `if` expression's arm does; it never types the `match` itself, which then converts where it stands as any value does. The subject is matched as the value it is: nothing is expected of it, so a `match` as another's subject is typed by its own arms.
+Used as an expression, `match` evaluates to the value of the matching arm. All arms must produce the same type, and that type is the expression's: its arms are unified as an `if` expression's branches are. The type expected where the `match` stands - an initializer's, an argument's parameter, a return's - reaches each arm's value as it reaches an `if` expression's branches, so where every arm is a literal each takes it (`take_u64(match (e) { E::A => { 4000000000 } _ => { 1 } })` passes `u64`s), and a numeric constant arm beside arms that are not takes the type they agree on, as an `if` expression's arm does; it never types the `match` itself, which then converts where it stands as any value does. An arm that never reaches its end - it returns, leaves a loop or panics - gives no value and has no say in the type; where no arm reaches its end the `match` does not either. An arm that does reach its end and gives no value, beside one that gives one, is refused (E0238). The subject is matched as the value it is: nothing is expected of it, so a `match` as another's subject is typed by its own arms.
 
 ```cryo
 function name_of(n: i32) -> string {
@@ -2603,6 +2603,8 @@ Methods are functions inside a struct body whose first parameter declares how th
 - **`&this`**: shared (read-only) borrow. The body may not modify fields.
 - **`mut &this`**: exclusive (mutating) borrow. The body may modify fields.
 - **`this`** / **`mut this`**: by-value (consuming) receiver. The receiver is *moved* into the method; the caller's value is consumed and may not be used afterward. Use this for a method that dismantles a value - unwrapping it into its parts, or handing its storage off. `mut this` additionally lets the body reassign the receiver binding.
+
+A receiver may be written with its type, as any parameter is: `this: &Rect` is `&this`, and `this: mut &Rect` is `mut &this`.
 
 ```cryo
 type struct Rect {

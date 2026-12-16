@@ -74,6 +74,7 @@ import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::sema::pattern_resolver::{ PatternResolver };
 import compiler::sema::lambda_synth::{ LambdaSynth };
+import compiler::sema::loop_exits::{ LoopExits };
 import compiler::sema::literal_resolver::{ LiteralResolver };
 import compiler::sema::type_spelling::{ TypeSpelling };
 import compiler::sema::member_resolver::{ FieldAnswer, MemberResolver };
@@ -900,7 +901,7 @@ type struct AsyncLower {
                 this.rewrite_returns_expr(e.expression, poll_out, span);
             }
             StmtKind::Decl(d) => {
-                this.rewrite_returns_expr(this.decl_stmt_init(d), poll_out, span);
+                this.rewrite_returns_expr(d.initializer(), poll_out, span);
             }
             StmtKind::Block(blk) => {
                 for (mut i: i64 = 0; i < blk.statements.length(); i++) {
@@ -921,13 +922,6 @@ type struct AsyncLower {
                 this.rewrite_returns_expr(d.condition, poll_out, span);
             }
             StmtKind::For(f) => {
-                if (!f.init.is_null()) {
-                    if (DeclarationNode::var_of(f.init.as_decl()) != null) {
-                        this.rewrite_returns_expr((DeclarationNode::var_of(f.init.as_decl())).initializer, poll_out, span);
-                    } else {
-                        this.rewrite_returns_expr(f.init.as_expr(), poll_out, span);
-                    }
-                }
                 this.rewrite_returns_expr(f.condition, poll_out, span);
                 this.rewrite_returns(f.body, poll_out, span);
                 this.rewrite_returns(f.update, poll_out, span);
@@ -1178,7 +1172,7 @@ type struct AsyncLower {
         match (stmt.kind) {
             StmtKind::Expr(e)   => { return this.expr_await_count(e.expression); }
             StmtKind::Return(r) => { return this.expr_await_count(r.expression); }
-            StmtKind::Decl(d)   => { return this.expr_await_count(this.decl_stmt_init(d)); }
+            StmtKind::Decl(d)   => { return this.expr_await_count(d.initializer()); }
             StmtKind::Block(blk) => {
                 mut n: i64 = 0;
                 for (mut i: i64 = 0; i < blk.statements.length(); i++) {
@@ -1209,16 +1203,8 @@ type struct AsyncLower {
                 return this.expr_await_count(d.condition) + this.stmt_await_count(d.body);
             }
             StmtKind::For(f) => {
-                mut n: i64 = this.expr_await_count(f.condition) + this.stmt_await_count(f.update)
-                           + this.stmt_await_count(f.body);
-                if (!f.init.is_null()) {
-                    if (DeclarationNode::var_of(f.init.as_decl()) != null) {
-                        n += this.expr_await_count((DeclarationNode::var_of(f.init.as_decl())).initializer);
-                    } else {
-                        n += this.expr_await_count(f.init.as_expr());
-                    }
-                }
-                return n;
+                return this.expr_await_count(f.condition) + this.stmt_await_count(f.update)
+                     + this.stmt_await_count(f.body);
             }
             StmtKind::Loop(l) => { return this.stmt_await_count(l.body); }
             StmtKind::Match(m) => {
@@ -1603,7 +1589,7 @@ type struct AsyncLower {
                 }
                 // A void body may end without a `return`, but `poll` may not: give it
                 // the unit completion the source left implicit.
-                if (!this.block_diverges(node.body)) {
+                if (!this.patterns.never_completes(node.body)) {
                     body.add_statement(this.unit_ready_return(poll_out, span));
                 }
             }
@@ -1732,7 +1718,7 @@ type struct AsyncLower {
         match (s.kind) {
             StmtKind::Expr(e)   => { return this.name_read_in_expr(e.expression, key); }
             StmtKind::Return(r) => { return this.name_read_in_expr(r.expression, key); }
-            StmtKind::Decl(d)   => { return this.name_read_in_expr(this.decl_stmt_init(d), key); }
+            StmtKind::Decl(d)   => { return this.name_read_in_expr(d.initializer(), key); }
             StmtKind::Block(blk) => {
                 for (mut i: i64 = 0; i < blk.statements.length(); i++) {
                     if (this.name_read_in_stmt(blk.statements[i], key)) { return true; }
@@ -1751,11 +1737,6 @@ type struct AsyncLower {
                 return this.name_read_in_expr(d.condition, key) || this.name_read_in_stmt(d.body, key);
             }
             StmtKind::For(f) => {
-                // A declaration or expression initializer is not scanned.
-                if (f.init.as_stmt() != null
-                        && this.name_read_in_stmt(f.init.as_stmt(), key)) {
-                    return true;
-                }
                 return this.name_read_in_expr(f.condition, key)
                     || this.name_read_in_stmt(f.update, key)
                     || this.name_read_in_stmt(f.body, key);
@@ -2269,16 +2250,6 @@ type struct AsyncLower {
                 this.subst_nested_stmt(d.body, key, field, struct_ref, ty, span);
             }
             StmtKind::For(f) => {
-                if (!f.init.is_null()) {
-                    if (DeclarationNode::var_of(f.init.as_decl()) != null) {
-                        const vd: mut VarDecl* = DeclarationNode::var_of(f.init.as_decl());
-                        vd.initializer = this.subst_name_expr(vd.initializer, key, field, struct_ref,
-                                                             ty, span, true);
-                    } else {
-                        f.init = Node::Expr(this.subst_name_expr(f.init.as_expr(), key, field,
-                                                     struct_ref, ty, span, false));
-                    }
-                }
                 f.condition = this.subst_name_expr(f.condition, key, field, struct_ref, ty, span, false);
                 this.subst_nested_stmt(f.update, key, field, struct_ref, ty, span);
                 this.subst_nested_stmt(f.body, key, field, struct_ref, ty, span);
@@ -2328,29 +2299,6 @@ type struct AsyncLower {
                 return ds.declaration;
             }
             _ => { return null; }
-        }
-    }
-
-    /// The expression a declaration statement evaluates where it stands: a
-    /// variable's initializer or a destructure's.  A walker asking what a
-    /// statement reads, suspends on or diverges through asks this, so that a
-    /// destructure is not a statement it cannot see into.
-    decl_stmt_init(&this, ds: DeclStmt*) -> mut ExpressionNode* {
-        if (ds == null || ds.declaration == null) { return null; }
-        if (DeclarationNode::var_of(ds.declaration) != null) {
-            return (DeclarationNode::var_of(ds.declaration)).initializer;
-        }
-        const dd: DestructureDecl* = DeclarationNode::destructure_of(ds.declaration);
-        if (dd != null) { return dd.initializer; }
-        return null;
-    }
-
-    set_decl_stmt_init(&this, ds: DeclStmt*, init: mut ExpressionNode*) -> void {
-        if (ds == null || ds.declaration == null) { return; }
-        if (DeclarationNode::var_of(ds.declaration) != null) {
-            (DeclarationNode::var_of(ds.declaration)).initializer = init;
-        } else if (DeclarationNode::destructure_of(ds.declaration) != null) {
-            DeclarationNode::destructure_of(ds.declaration).initializer = init;
         }
     }
 
@@ -2536,7 +2484,7 @@ type struct AsyncLower {
             // A `return`/`break`/`continue` transfers control off this block; a
             // following statement (unreachable source) would otherwise be emitted
             // AFTER the edge assignment and silently run before the arm falls off.
-            if (this.stmt_diverges(st)) { diverged = true; break; }
+            if (this.patterns.never_completes(st)) { diverged = true; break; }
         }
         sm.scope_end_alloc[scope] = sm.blocks.length();
         if (sm.ok && !diverged) { this.add_scope_exit(sm, s, scope); }
@@ -3298,11 +3246,11 @@ type struct AsyncLower {
         // holding a `this.state = <after>;` edge, which is not a divergence marker.
         const t_end: i64 = this.lower_branch_sm(sm, iff.then_stmt, then_entry);
         if (!sm.ok) { return cur; }
-        if (!this.stmt_diverges(iff.then_stmt)) { this.sm_goto(sm, t_end, join); }
+        if (!this.patterns.never_completes(iff.then_stmt)) { this.sm_goto(sm, t_end, join); }
         if (else_entry >= 0) {
             const e_end: i64 = this.lower_branch_sm(sm, iff.else_stmt, else_entry);
             if (!sm.ok) { return cur; }
-            if (!this.stmt_diverges(iff.else_stmt)) { this.sm_goto(sm, e_end, join); }
+            if (!this.patterns.never_completes(iff.else_stmt)) { this.sm_goto(sm, e_end, join); }
         }
         return join;
     }
@@ -3350,7 +3298,7 @@ type struct AsyncLower {
                 // converge on the join unless the body itself diverges.
                 this.rewrite_returns(arm.body, sm.poll_out, span);
                 cap.as_block().add_statement(arm.body);
-                if (!this.stmt_diverges(arm.body)) { this.append_goto(cap, sm, join, span); }
+                if (!this.patterns.never_completes(arm.body)) { this.append_goto(cap, sm, join, span); }
             } else {
                 const entry: i64 = this.sm_alloc(sm);
                 this.capture_arm_bindings(sm, arm, subject_type, entry, cap, false, false);
@@ -3358,7 +3306,7 @@ type struct AsyncLower {
                 this.append_goto(cap, sm, entry, span);
                 const end: i64 = this.lower_branch_sm(sm, arm.body, entry);
                 if (!sm.ok) { return cur; }
-                if (!this.stmt_diverges(arm.body)) { this.sm_goto(sm, end, join); }
+                if (!this.patterns.never_completes(arm.body)) { this.sm_goto(sm, end, join); }
             }
 
             mut darm: mut MatchArmNode* = MatchArmNode::new(span);
@@ -3626,7 +3574,7 @@ type struct AsyncLower {
                 // whole inside its own test, exactly as in the dispatch form.
                 this.rewrite_returns(arm.body, sm.poll_out, span);
                 cap.as_block().add_statement(arm.body);
-                if (!this.stmt_diverges(arm.body)) { this.append_goto(cap, sm, join, span); }
+                if (!this.patterns.never_completes(arm.body)) { this.append_goto(cap, sm, join, span); }
             } else {
                 const entry: i64 = this.sm_alloc(sm);
                 this.capture_arm_bindings(sm, arm, subject_type, entry, cap,
@@ -3645,7 +3593,7 @@ type struct AsyncLower {
                 }
                 const end: i64 = this.lower_branch_sm(sm, arm.body, entry);
                 if (!sm.ok) { return cur; }
-                if (!this.stmt_diverges(arm.body)) { this.sm_goto(sm, end, join); }
+                if (!this.patterns.never_completes(arm.body)) { this.sm_goto(sm, end, join); }
             }
 
             // The subject this test matches. The scalar form reads the field
@@ -3816,7 +3764,7 @@ type struct AsyncLower {
         sm.loop_brk.pop();
         sm.loop_scope.pop();
         if (!sm.ok) { return cur; }
-        if (!this.stmt_diverges(lp.body)) { this.sm_goto(sm, body_end, body_entry); }
+        if (!this.patterns.never_completes(lp.body)) { this.sm_goto(sm, body_end, body_entry); }
         return after;
     }
 
@@ -3841,7 +3789,7 @@ type struct AsyncLower {
         sm.loop_brk.pop();
         sm.loop_scope.pop();
         if (!sm.ok) { return cur; }
-        if (!this.stmt_diverges(w.body)) { this.sm_goto(sm, body_end, header); }
+        if (!this.patterns.never_completes(w.body)) { this.sm_goto(sm, body_end, header); }
         return after;
     }
 
@@ -3862,35 +3810,23 @@ type struct AsyncLower {
         sm.loop_brk.pop();
         sm.loop_scope.pop();
         if (!sm.ok) { return cur; }
-        if (!this.stmt_diverges(d.body)) { this.sm_goto(sm, body_end, cond_state); }
+        if (!this.patterns.never_completes(d.body)) { this.sm_goto(sm, body_end, cond_state); }
         const hc: HoistedExpr = this.lower_hoisted(sm, d.condition, cond_state);
         if (!sm.ok) { return cur; }
         this.emit_cond_dispatch(sm, hc.end, hc.expr, body_entry, after, span);
         return after;
     }
 
-    /// `for (init; cond; update) { body }` -> lower `init` into the current
-    /// state, then a header (test `cond`), a body sequence, an update state, and
-    /// the after state. `continue` jumps to the update; `break` exits to after.
+    /// `for (; cond; update) { body }` -> a header (test `cond`), a body
+    /// sequence, an update state, and the after state. `continue` jumps to the update; `break` exits to after.
     /// A null `cond` means "always enter the body" (an infinite `for (;;)`).
     lower_for_sm(mut &this, sm: mut PollSm*, stmt: Stmt*, f: ForStmt*, cur: i64) -> i64 {
         const span: SourceSpan = sm.span;
-        mut s0: i64 = cur;
-        if (!f.init.is_null()) {
-            if (DeclarationNode::var_of(f.init.as_decl()) != null) {
-                const ds: Stmt* = Stmt::decl_stmt(f.init.as_decl(), span);
-                s0 = this.lower_stmt_sm(sm, ds, s0);
-            } else {
-                const es: Stmt* = Stmt::expr_stmt(f.init.as_expr(), span);
-                s0 = this.lower_stmt_sm(sm, es, s0);
-            }
-            if (!sm.ok) { return cur; }
-        }
         const header: i64 = this.sm_alloc(sm);
         const body_entry: i64 = this.sm_alloc(sm);
         const update_state: i64 = this.sm_alloc(sm);
         const after: i64 = this.sm_alloc(sm);
-        this.sm_goto(sm, s0, header);
+        this.sm_goto(sm, cur, header);
         if (f.condition != null) {
             const hc: HoistedExpr = this.lower_hoisted(sm, f.condition, header);
             if (!sm.ok) { return cur; }
@@ -3906,7 +3842,7 @@ type struct AsyncLower {
         sm.loop_brk.pop();
         sm.loop_scope.pop();
         if (!sm.ok) { return cur; }
-        if (!this.stmt_diverges(f.body)) { this.sm_goto(sm, body_end, update_state); }
+        if (!this.patterns.never_completes(f.body)) { this.sm_goto(sm, body_end, update_state); }
         const update_end: i64 = this.lower_branch_sm(sm, f.update, update_state);
         if (!sm.ok) { return cur; }
         this.sm_goto(sm, update_end, header);
@@ -3935,68 +3871,10 @@ type struct AsyncLower {
         return HoistedExpr { expr: rest, end: end };
     }
 
-    /// True if the statement never falls through to whatever follows it, so a
-    /// following state transition (a branch join, a loop back-edge, or the rest
-    /// of a block) would be unreachable and must be suppressed. Structural over
-    /// `return` / `break` / `continue` (all transfer control elsewhere), a
-    /// block-tail, a both-arm `if`, and an infinite `loop` (no `break`).
-    stmt_diverges(&this, stmt: Stmt*) -> boolean {
-        if (stmt == null) { return false; }
-        match (stmt.kind) {
-            StmtKind::Return(_) => { return true; }
-            StmtKind::Break | StmtKind::Continue => { return true; }
-            StmtKind::Expr(e) => { return this.expr_diverges(e.expression); }
-            StmtKind::Decl(d) => { return this.expr_diverges(this.decl_stmt_init(d)); }
-            StmtKind::Block(_) => { return this.block_diverges(stmt); }
-            StmtKind::If(iff) => {
-                if (iff.else_stmt == null) { return false; }
-                return this.stmt_diverges(iff.then_stmt) && this.stmt_diverges(iff.else_stmt);
-            }
-            StmtKind::Loop(l) => {
-                // A `loop {}` exits only via a `break` targeting it; with none, it is
-                // an infinite loop and control never reaches the following statement.
-                return !this.has_free_break(l.body);
-            }
-            StmtKind::Match(m) => {
-                // A `match` never falls through only if it is exhaustive (some subject
-                // always matches an arm) AND every arm body itself diverges. A
-                // guarded or partial arm leaves a fall-through path, which
-                // `match_is_exhaustive` accounts for.
-                if (m.arms.length() == 0) { return false; }
-                if (!this.patterns.match_is_exhaustive(m.subject, m.arms)) { return false; }
-                for (mut i: i64 = 0; i < m.arms.length(); i++) {
-                    if (m.arms[i] == null || !this.stmt_diverges(m.arms[i].body)) { return false; }
-                }
-                return true;
-            }
-            StmtKind::UnsafeBlock(u) => { return this.stmt_diverges(u.block); }
-            // Monomorphization keeps exactly one arm or refuses the program, so
-            // the statement diverges when every arm does.
-            StmtKind::StaticMatch(sms) => {
-                if (sms.arms.length() == 0) { return false; }
-                for (mut i: i64 = 0; i < sms.arms.length(); i++) {
-                    if (sms.arms[i] == null || !this.stmt_diverges(sms.arms[i].body)) { return false; }
-                }
-                return true;
-            }
-            StmtKind::Asm(_) | StmtKind::While(_) | StmtKind::DoWhile(_) | StmtKind::For(_) => {
-                return false;
-            }
-        }
-    }
-
-    /// A block diverges when its last statement does.
-    block_diverges(&this, blk_stmt: Stmt*) -> boolean {
-        if (blk_stmt == null) { return false; }
-        const blk: BlockStmt* = blk_stmt.as_block();
-        if (blk.statements.length() == 0) { return false; }
-        return this.stmt_diverges(blk.statements[blk.statements.length() - 1]);
-    }
-
     /// True if the statement leaves the enclosing STATE BLOCK outright, so
     /// nothing it does can describe how that state reaches its tail.
     ///
-    /// Deliberately narrower than `stmt_diverges`, which also reports `break`
+    /// Deliberately narrower than `PatternResolver::never_completes`, which also reports `break`
     /// and `continue`. Those land at the end of a loop that is still inside
     /// this same block — a loop carrying no suspension point is not split into
     /// states — so a value given away just before one of them DOES reach the
@@ -4033,166 +3911,11 @@ type struct AsyncLower {
         }
     }
 
-    /// An expression yields control to the next statement unless it is a `match`
-    /// expression that cannot fall through — the expression form of the rule
-    /// `stmt_diverges` applies to a `match` statement. Any other kind is reported
-    /// as falling through, which can only leave a hand-back store the state never
-    /// reaches; `needs_handback` is the sole consumer and over-reporting there
-    /// costs a dead store, never a missing one.
-    expr_diverges(&this, e: ExpressionNode*) -> boolean {
-        if (e == null) { return false; }
-        const me: MatchExpr* = ExpressionNode::match_of(e);
-        if (me == null) { return false; }
-        if (me.arms.length() == 0) { return false; }
-        if (!this.patterns.match_is_exhaustive(me.subject, me.arms)) { return false; }
-        for (mut i: i64 = 0; i < me.arms.length(); i++) {
-            if (me.arms[i] == null || !this.stmt_diverges(me.arms[i].body)) { return false; }
-        }
-        return true;
-    }
-
-    /// True if `stmt` holds a `break`/`continue` that targets the ENCLOSING loop
-    /// (i.e. one not captured by a loop nested inside `stmt`). Used to decide
-    /// whether an otherwise await-free statement must still be exploded into
-    /// states (its edge cannot stay a native `break`, which would break the
-    /// dispatch `loop`/`match`), and — restricted to `break` — whether a `loop {}`
-    /// is infinite. Does NOT descend into nested loops (they capture their own).
-    has_free_edge(&this, stmt: Stmt*, break_only: boolean) -> boolean {
-        if (stmt == null) { return false; }
-        match (stmt.kind) {
-            StmtKind::Break    => { return true; }
-            StmtKind::Continue => { return !break_only; }
-            StmtKind::Block(blk) => {
-                for (mut i: i64 = 0; i < blk.statements.length(); i++) {
-                    if (this.has_free_edge(blk.statements[i], break_only)) { return true; }
-                }
-                return false;
-            }
-            StmtKind::If(iff) => {
-                return this.expr_has_free_edge(iff.condition, break_only)
-                    || this.has_free_edge(iff.then_stmt, break_only)
-                    || this.has_free_edge(iff.else_stmt, break_only);
-            }
-            StmtKind::Match(m) => {
-                if (this.expr_has_free_edge(m.subject, break_only)) { return true; }
-                for (mut i: i64 = 0; i < m.arms.length(); i++) {
-                    if (m.arms[i] != null && this.has_free_edge(m.arms[i].body, break_only)) { return true; }
-                }
-                return false;
-            }
-            StmtKind::Expr(e) => { return this.expr_has_free_edge(e.expression, break_only); }
-            StmtKind::Return(r) => { return this.expr_has_free_edge(r.expression, break_only); }
-            StmtKind::Decl(d) => {
-                return this.expr_has_free_edge(this.decl_stmt_init(d), break_only);
-            }
-            StmtKind::UnsafeBlock(u) => { return this.has_free_edge(u.block, break_only); }
-            StmtKind::StaticMatch(sms) => {
-                for (mut i: i64 = 0; i < sms.arms.length(); i++) {
-                    if (sms.arms[i] != null && this.has_free_edge(sms.arms[i].body, break_only)) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-            // While/For/Loop/DoWhile capture their own break/continue — not free
-            // here.
-            StmtKind::While(_) | StmtKind::For(_) | StmtKind::Loop(_) | StmtKind::DoWhile(_)
-            | StmtKind::Asm(_) => {
-                return false;
-            }
-        }
-    }
-
-    /// Expression half of `has_free_edge`: a `match` used as an expression holds
-    /// statement bodies, so a `break`/`continue` targeting the enclosing loop can
-    /// sit inside one. Missing it leaves the edge as a native `break`, which in an
-    /// exploded loop escapes the state-dispatch `loop` instead of the user's loop.
-    expr_has_free_edge(&this, e: ExpressionNode*, break_only: boolean) -> boolean {
-        if (e == null) { return false; }
-        const me: MatchExpr* = ExpressionNode::match_of(e);
-        if (me != null) {
-            if (this.expr_has_free_edge(me.subject, break_only)) { return true; }
-            for (mut i: i64 = 0; i < me.arms.length(); i++) {
-                if (me.arms[i] != null && this.has_free_edge(me.arms[i].body, break_only)) { return true; }
-            }
-            return false;
-        }
-        const b: BinaryExpr* = ExpressionNode::binary_of(e);
-        if (b != null) {
-            return this.expr_has_free_edge(b.left, break_only)
-                || this.expr_has_free_edge(b.right, break_only);
-        }
-        const edge_un: UnaryExpr* = ExpressionNode::unary_of(e);
-        if (edge_un != null) {
-            return this.expr_has_free_edge(edge_un.operand, break_only);
-        }
-        if (ExpressionNode::call_of(e) != null) {
-            const c: CallExpr* = ExpressionNode::call_of(e);
-            if (this.expr_has_free_edge(c.callee, break_only)) { return true; }
-            for (mut i: i64 = 0; i < c.arguments.length(); i++) {
-                if (this.expr_has_free_edge(c.arguments[i], break_only)) { return true; }
-            }
-            return false;
-        }
-        if (ExpressionNode::member_access_of(e) != null) {
-            return this.expr_has_free_edge(ExpressionNode::member_access_of(e).object, break_only);
-        }
-        const edge_cast: CastExpr* = ExpressionNode::cast_of(e);
-        if (edge_cast != null) {
-            return this.expr_has_free_edge(edge_cast.expression, break_only);
-        }
-        const edge_object: ObjectConversionExpr* = ExpressionNode::object_conversion_of(e);
-        if (edge_object != null) {
-            return this.expr_has_free_edge(edge_object.operand, break_only);
-        }
-        const edge_aa: ArrayAccessExpr* = ExpressionNode::array_access_of(e);
-        if (edge_aa != null) {
-            return this.expr_has_free_edge(edge_aa.array, break_only)
-                || this.expr_has_free_edge(edge_aa.index, break_only);
-        }
-        const edge_tern: TernaryExpr* = ExpressionNode::ternary_of(e);
-        if (edge_tern != null) {
-            return this.expr_has_free_edge(edge_tern.condition, break_only)
-                || this.expr_has_free_edge(edge_tern.true_expr, break_only)
-                || this.expr_has_free_edge(edge_tern.false_expr, break_only);
-        }
-        const edge_if: IfExpr* = ExpressionNode::if_of(e);
-        if (edge_if != null) {
-            return this.expr_has_free_edge(edge_if.condition, break_only)
-                || this.expr_has_free_edge(edge_if.then_expr, break_only)
-                || this.expr_has_free_edge(edge_if.else_expr, break_only);
-        }
-        const sl: StructExpr* = ExpressionNode::struct_of(e);
-        if (sl != null) {
-            for (mut i: i64 = 0; i < sl.field_inits.length(); i++) {
-                if (this.expr_has_free_edge(sl.field_inits[i].value, break_only)) { return true; }
-            }
-            return false;
-        }
-        const edge_aw: AwaitExpr* = ExpressionNode::await_of(e);
-        if (edge_aw != null) {
-            return this.expr_has_free_edge(edge_aw.operand, break_only);
-        }
-        const edge_try: TryExpr* = ExpressionNode::try_of(e);
-        if (edge_try != null) {
-            return this.expr_has_free_edge(edge_try.live(), break_only);
-        }
-        return false;
-    }
-
-    has_free_break(&this, stmt: Stmt*) -> boolean {
-        return this.has_free_edge(stmt, true);
-    }
-
-    has_free_break_continue(&this, stmt: Stmt*) -> boolean {
-        return this.has_free_edge(stmt, false);
-    }
-
     /// A statement must be lowered into states (rather than emitted wholesale into
     /// the current state) if it contains an `await` OR a `break`/`continue` that
     /// targets an enclosing exploded loop.
     stmt_needs_explode(&this, stmt: Stmt*) -> boolean {
-        return this.stmt_await_count(stmt) > 0 || this.has_free_break_continue(stmt);
+        return this.stmt_await_count(stmt) > 0 || LoopExits::of(stmt).any();
     }
 
     // ---- cross-state local promotion (build-then-scan) ----
@@ -4230,7 +3953,7 @@ type struct AsyncLower {
             StmtKind::Decl(ds) => {
                 // The initializer runs before the binding exists, so a use of it
                 // there is a read.
-                const r: i64 = this.expr_first_use(this.decl_stmt_init(ds), key);
+                const r: i64 = this.expr_first_use(ds.initializer(), key);
                 if (r != 0) { return r; }
                 if (ds.declaration != null && DeclarationNode::var_of(ds.declaration) != null) {
                     if (this.decl_key(DeclarationNode::var_of(ds.declaration)).equals(key)) { return 2; }
@@ -4258,13 +3981,7 @@ type struct AsyncLower {
                 return this.expr_first_use(d.condition, key);
             }
             StmtKind::For(f) => {
-                // A declaration or expression initializer is not scanned.
-                mut r: i64 = 0;
-                if (f.init.as_stmt() != null) {
-                    r = this.stmt_first_use(f.init.as_stmt(), key);
-                }
-                if (r != 0) { return r; }
-                r = this.expr_first_use(f.condition, key);
+                mut r: i64 = this.expr_first_use(f.condition, key);
                 if (r != 0) { return r; }
                 r = this.stmt_first_use(f.body, key);
                 if (r != 0) { return r; }
@@ -4361,7 +4078,7 @@ type struct AsyncLower {
     /// so skipping the trailing store loses nothing on that path.
     needs_handback(&this, blk: Stmt*, key: SymbolID, lty: TypeRef) -> boolean {
         if (this.last_use_consumes(blk, key, lty)) { return false; }
-        return !this.stmt_diverges(blk);
+        return !this.patterns.never_completes(blk);
     }
 
     /// Whether a value of `ty` can be given away at all.
@@ -4466,7 +4183,7 @@ type struct AsyncLower {
         if (s == null) { return; }
         match (s.kind) {
             StmtKind::Decl(d) => {
-                this.mark_last_use_expr(this.decl_stmt_init(d), key, true, out);
+                this.mark_last_use_expr(d.initializer(), key, true, out);
             }
             StmtKind::Expr(e) => {
                 this.mark_last_use_expr(e.expression, key, false, out);
@@ -4499,10 +4216,6 @@ type struct AsyncLower {
                 this.mark_last_use_expr(d.condition, key, false, out);
             }
             StmtKind::For(f) => {
-                // A declaration or expression initializer is not marked.
-                if (f.init.as_stmt() != null) {
-                    this.mark_last_use_stmt(f.init.as_stmt(), key, out);
-                }
                 this.mark_last_use_expr(f.condition, key, false, out);
                 this.mark_last_use_stmt(f.body, key, out);
                 this.mark_last_use_stmt(f.update, key, out);
@@ -5539,7 +5252,7 @@ type struct AsyncLower {
         match (s.kind) {
             StmtKind::Expr(e)   => { return this.frame_addr_root_expr(sm, e.expression); }
             StmtKind::Return(r) => { return this.frame_addr_root_expr(sm, r.expression); }
-            StmtKind::Decl(d)   => { return this.frame_addr_root_expr(sm, this.decl_stmt_init(d)); }
+            StmtKind::Decl(d)   => { return this.frame_addr_root_expr(sm, d.initializer()); }
             StmtKind::Block(blk) => {
                 for (mut i: i64 = 0; i < blk.statements.length(); i++) {
                     const r: ExpressionNode* = this.frame_addr_root_stmt(sm, blk.statements[i]);
@@ -6196,7 +5909,7 @@ type struct AsyncLower {
         // loop the edge is a state transition, which only a `match` STATEMENT
         // arm can carry. Left an expression it would compile to a native break
         // out of the state-dispatch loop rather than the user's.
-        if (this.expr_await_count(e) == 0 && !this.expr_has_free_edge(e, false)) { return e; }
+        if (this.expr_await_count(e) == 0 && !LoopExits::of_expression(e).any()) { return e; }
         const span: SourceSpan = e.span;
 
         // Hoist INTO the `?` node rather than replacing it with its desugar: the
@@ -6316,7 +6029,7 @@ type struct AsyncLower {
                 if (me.arms[i] != null) {
                     in_arms += this.expr_await_count(me.arms[i].guard);
                     in_arms += this.stmt_await_count(me.arms[i].body);
-                    if (this.has_free_edge(me.arms[i].body, false)) { in_arms += 1; }
+                    if (LoopExits::of(me.arms[i].body).any()) { in_arms += 1; }
                 }
             }
             // Only an arm that suspends or leaves the loop needs the expression
@@ -6538,7 +6251,7 @@ type struct AsyncLower {
             if (this.temporaries_cross_suspend(blk, i)) {
                 match (blk.statements[i].kind) {
                     StmtKind::Decl(ds) => {
-                        this.set_decl_stmt_init(ds, this.anchor_borrowed(this.decl_stmt_init(ds), &acc));
+                        ds.set_initializer(this.anchor_borrowed(ds.initializer(), &acc));
                     }
                     _ => {}
                 }
@@ -6653,14 +6366,14 @@ type struct AsyncLower {
     /// itself to `out`. A statement holding no `await` anywhere is untouched.
     hoist_stmt(mut &this, s: Stmt*, out: mut HoistPre*) -> void {
         if (s == null) { return; }
-        if (this.stmt_await_count(s) == 0 && !this.has_free_break_continue(s)) {
+        if (this.stmt_await_count(s) == 0 && !LoopExits::of(s).any()) {
             out.push(s); return;
         }
         mut pre: HoistPre = HoistPre { stmts: [] };
 
         match (s.kind) {
             StmtKind::Decl(ds) => {
-                this.set_decl_stmt_init(ds, this.hoist_toplevel(this.decl_stmt_init(ds), &pre));
+                ds.set_initializer(this.hoist_toplevel(ds.initializer(), &pre));
             }
             StmtKind::Return(rs) => {
                 rs.expression = this.hoist_toplevel(rs.expression, &pre);
@@ -6694,19 +6407,10 @@ type struct AsyncLower {
                 dw.body = this.hoist_branch(dw.body);
             }
             StmtKind::For(f) => {
-                // The initializer runs once, before the loop, so what it lifts
-                // belongs ahead of the whole `for`. The update is a statement run
-                // per iteration, so what it lifts stays inside it, as a body's
-                // does. The condition is rewritten during lowering instead,
-                // inside the state `continue` re-enters.
-                if (!f.init.is_null()) {
-                    if (DeclarationNode::var_of(f.init.as_decl()) != null) {
-                        mut vd: mut VarDecl* = DeclarationNode::var_of(f.init.as_decl());
-                        vd.initializer = this.hoist_toplevel(vd.initializer, &pre);
-                    } else {
-                        f.init = Node::Expr(this.hoist_toplevel(f.init.as_expr(), &pre));
-                    }
-                }
+                // The update is a statement run per iteration, so what it lifts
+                // stays inside it, as a body's does. The condition is rewritten
+                // during lowering instead, inside the state `continue`
+                // re-enters.
                 f.update = this.hoist_branch(f.update);
                 f.body = this.hoist_branch(f.body);
             }
@@ -7140,13 +6844,6 @@ type struct AsyncLower {
                 this.rn_expr(map, d.condition);
             }
             StmtKind::For(f) => {
-                if (!f.init.is_null()) {
-                    if (DeclarationNode::var_of(f.init.as_decl()) != null) {
-                        this.rn_var_decl(map, DeclarationNode::var_of(f.init.as_decl()));
-                    } else {
-                        this.rn_expr(map, f.init.as_expr());
-                    }
-                }
                 this.rn_expr(map, f.condition);
                 this.rn_stmt(map, f.update);
                 this.rn_stmt(map, f.body);
@@ -7469,18 +7166,9 @@ type struct AsyncLower {
                 this.rb_expr(ctx, d.condition);
             }
             StmtKind::For(f) => {
-                this.rb_enter(ctx);
-                if (!f.init.is_null()) {
-                    if (DeclarationNode::var_of(f.init.as_decl()) != null) {
-                        this.rb_var_decl(ctx, DeclarationNode::var_of(f.init.as_decl()));
-                    } else {
-                        this.rb_expr(ctx, f.init.as_expr());
-                    }
-                }
                 this.rb_expr(ctx, f.condition);
                 this.rb_scoped(ctx, f.update);
                 this.rb_scoped(ctx, f.body);
-                this.rb_leave(ctx);
             }
             StmtKind::Loop(l) => { this.rb_scoped(ctx, l.body); }
             StmtKind::Match(m) => {
@@ -7552,7 +7240,7 @@ type struct AsyncLower {
         // appended below. A value-returning body reaching here means the return
         // analysis disagrees with the pre-lowering check, which is a shape this
         // lowering cannot express — report it rather than miscompile.
-        const falls_off: boolean = !this.stmt_diverges(orig);
+        const falls_off: boolean = !this.patterns.never_completes(orig);
         if (falls_off && !sm.unit_output) {
             this.ctx.emit_error_at(ErrorCode::E0600_CODEGEN_FAILED,
                 "async: an `async function` with `await`s must return on every path; this body can fall off its end without producing its return value",

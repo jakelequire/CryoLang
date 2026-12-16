@@ -30,7 +30,7 @@ import compiler::sema::{ state, type_utils, symbolic_checker, scope_manager, hel
 import std::fmt;
 import compiler::ast::expression::{ ExpressionNode };
 import compiler::ast::pattern::{
-    BoundName, ConstantPattern, EnumPattern, MatchArmNode, Pattern, PatternKind, RangePattern, TuplePattern
+    BoundName, ConstantPattern, EnumPattern, MatchArmNode, Pattern, PatternKind, RangePattern, StaticMatchArmNode, TuplePattern
 };
 import compiler::types::compound::{ TupleType };
 import compiler::ast::statement::{ Stmt, StmtKind };
@@ -41,6 +41,7 @@ import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::sema::helpers::{ sema_copy_type_refs, sema_decode_range_bound };
+import compiler::sema::loop_exits::{ LoopExits };
 import compiler::sema::scope_manager::{ ScopeManager };
 import compiler::sema::state::{ SemaState };
 import compiler::sema::symbolic_checker::{ SymbolicChecker };
@@ -856,6 +857,69 @@ type struct PatternResolver {
     match_is_exhaustive(mut &this, subject: ExpressionNode*, arms: &[mut MatchArmNode*]) -> boolean {
         if (subject == null) { return false; }
         return this.missing_patterns(subject.resolved_type, arms).length() == 0;
+    }
+
+    /// Whether control never reaches the end of `stmt`: every path through it
+    /// returns, jumps out or calls what does not return.
+    never_completes(mut &this, stmt: Stmt*) -> boolean {
+        if (stmt == null) { return false; }
+        match (stmt.kind) {
+            StmtKind::Return(_) => { return true; }
+            StmtKind::Block(b) => {
+                for (mut i: i64 = 0; i < b.statements.length(); i++) {
+                    if (this.never_completes(b.statements[i])) { return true; }
+                }
+                return false;
+            }
+            StmtKind::UnsafeBlock(u) => { return this.never_completes(u.block); }
+            StmtKind::If(ifs) => {
+                if (ifs.else_stmt == null) { return false; }
+                return this.never_completes(ifs.then_stmt) && this.never_completes(ifs.else_stmt);
+            }
+            StmtKind::Match(ms) => {
+                // A subject whose type did not resolve has had its error
+                // reported, and no variant of it can be found missing (E0405
+                // asks nothing of it either): only an arm that itself falls
+                // through makes the match fall through.
+                const subject_resolved: boolean = ms.subject != null && ms.subject.resolved_type.is_valid();
+                if (subject_resolved && !this.match_is_exhaustive(ms.subject, ms.arms)) { return false; }
+                for (mut i: i64 = 0; i < ms.arms.length(); i++) {
+                    const arm: MatchArmNode* = ms.arms[i];
+                    if (arm == null || arm.body == null) { return false; }
+                    if (!this.never_completes(arm.body)) { return false; }
+                }
+                return true;
+            }
+            // A template's `static match` still holds every arm, and any of them
+            // may be the one an instance keeps; a pruned one holds that arm alone.
+            StmtKind::StaticMatch(sms) => {
+                if (sms.arms.length() == 0) { return false; }
+                for (mut i: i64 = 0; i < sms.arms.length(); i++) {
+                    const arm: StaticMatchArmNode* = sms.arms[i];
+                    if (arm == null || arm.body == null) { return false; }
+                    if (!this.never_completes(arm.body)) { return false; }
+                }
+                return true;
+            }
+            StmtKind::Loop(ls) => {
+                const exits: LoopExits = LoopExits::of(ls.body);
+                return !exits.breaks;
+            }
+            // A `continue` goes to the condition, which may end the loop.
+            StmtKind::DoWhile(d) => {
+                const exits: LoopExits = LoopExits::of(d.body);
+                return !exits.breaks && !exits.continues && this.never_completes(d.body);
+            }
+            StmtKind::Expr(e) => { return e.expression != null && this.arena.kind_of(e.expression.resolved_type) == TypeKind::Never; }
+            StmtKind::Break | StmtKind::Continue => { return true; }
+            // A `while` or `for` may run its body zero times.
+            StmtKind::While(_) | StmtKind::For(_) => { return false; }
+            StmtKind::Asm(_) => { return false; }
+            StmtKind::Decl(d) => {
+                const initializer: ExpressionNode* = d.initializer();
+                return initializer != null && this.arena.kind_of(initializer.resolved_type) == TypeKind::Never;
+            }
+        }
     }
 
     /// Refuse a match on an enum that leaves a value no unguarded arm

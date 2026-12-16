@@ -34,6 +34,7 @@ import std::alloc::allocator;
 import compiler::ast::cloner::{ ASTCloner };
 import compiler::ast::substituter::{ ASTTypeSubstituter };
 import compiler::ast::walk::{ Walk };
+import std::core::mem::{ swap };
 import std::fmt;
 import std::fs::path::{ Path };
 import std::collections::str::{ Str };
@@ -111,7 +112,7 @@ type struct MonoCallSpecializer {
     /// A generic owner's methods taken as values (`Wrap::get`) whose owner
     /// instance was not minted when the value was walked; each is bound to
     /// that instance's method once it is (`bind_queued_calls`).
-    queued_path_values: [ExpressionNode*];
+    queued_path_values: [mut ExpressionNode*];
     /// The function whose body the walk is in, for the report of a call
     /// left unbound.
     current_fn:       DeclarationNode*;
@@ -360,13 +361,6 @@ type struct MonoCallSpecializer {
                 this.walk_expr(dw.condition, res_ctx, subst);
             }
             StmtKind::For(fs) => {
-                // The initializer is a declaration or an expression.
-                const init_var: VarDecl* = DeclarationNode::var_of(fs.init.as_decl());
-                if (init_var != null) {
-                    this.walk_expr(init_var.initializer, res_ctx, subst);
-                } else if (fs.init.as_expr() != null) {
-                    this.walk_expr(fs.init.as_expr(), res_ctx, subst);
-                }
                 if (fs.condition != null) { this.walk_expr(fs.condition, res_ctx, subst); }
                 if (fs.update != null) { this.walk_stmt(fs.update, res_ctx, subst); }
                 this.walk_stmt(fs.body, res_ctx, subst);
@@ -395,7 +389,7 @@ type struct MonoCallSpecializer {
         }
     }
 
-    walk_expr(mut &this, expr: ExpressionNode*, res_ctx: ResolutionContext*,
+    walk_expr(mut &this, expr: mut ExpressionNode*, res_ctx: ResolutionContext*,
               subst: TypeSubstitution*) -> void {
         if (expr == null) { return; }
         match (expr.kind) {
@@ -441,6 +435,8 @@ type struct MonoCallSpecializer {
                 if (sr.refused) { return; }
                 this.specialize_path_fn_value(sr, subst);
                 this.bind_path_value(expr, sr, subst);
+                // A fixed array's method became a function that calls it.
+                if (ExpressionNode::lambda_of(expr) != null) { this.walk_expr(expr, res_ctx, subst); }
             }
             // A bare identifier carrying turbofish args is a generic
             // function-reference VALUE (`tramp<i32>` passed/cast/assigned).
@@ -1851,7 +1847,7 @@ type struct MonoCallSpecializer {
     /// identity.  A method with type parameters of its own is not a value
     /// bound as written, and an owner not yet minted has no entries; both
     /// are left unpinned.
-    bind_path_value(mut &this, scope_e: ExpressionNode*, scope: mut ScopeResolutionExpr*, subst: TypeSubstitution*) -> void {
+    bind_path_value(mut &this, scope_e: mut ExpressionNode*, scope: mut ScopeResolutionExpr*, subst: TypeSubstitution*) -> void {
         if (!scope.template_method.is_valid() || !scope.spec_owner.is_valid()
                 || scope.resolved_callee.is_some()) { return; }
         if (this.arena.contains_generic_param(scope.spec_owner)) {
@@ -1874,6 +1870,11 @@ type struct MonoCallSpecializer {
         if (ot.kind == TypeKind::InstantiatedType) {
             this.state.enqueue_from_type_ref(scope.spec_owner);
             this.queued_path_values.push(scope_e);
+            return;
+        }
+        if (ot.kind == TypeKind::Array) {
+            const value_type: TypeRef = this.concretize_stashed_arg(scope_e.resolved_type, subst);
+            this.binder.array_method_value(scope_e, scope.member_name, this.arena.lookup(value_type).as_function());
             return;
         }
         this.place_value_blanket_implementations(scope.template_method, owner);
@@ -2365,9 +2366,8 @@ type struct MonoCallSpecializer {
             }
         }
         this.queued_binds = still;
-        mut values: [ExpressionNode*] = [];
-        for (mut i: i64 = 0; i < this.queued_path_values.length(); i++) { values.push(this.queued_path_values[i]); }
-        this.queued_path_values = [];
+        mut values: [mut ExpressionNode*] = [];
+        swap(&this.queued_path_values, &values);
         for (mut i: i64 = 0; i < values.length(); i++) {
             this.bind_path_value(values[i], ExpressionNode::scope_resolution_of(values[i]), null);
         }
