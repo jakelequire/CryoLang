@@ -41,7 +41,7 @@ import compiler::ast::{
     ArgBinding, declaration, expression, LiteralKind, MemberPin, node, pattern,
     PatternBinding, PatternElement, statement
 };
-import compiler::passes::pass_id::{ PassResult };
+import compiler::passes::pass_id::{ BodyPass, PassResult };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::types::{ arena, generic_registry, ownership, type_base, type_ref, TypeKind };
 import compiler::resolver::{ symbol_str, intern_table };
@@ -59,8 +59,7 @@ import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
 import std::fmt;
 import compiler::ast::declaration::{
     DeclarationNode, DestructureBinding, DestructureDecl,
-    DeclKind, FunctionDecl, ImplBlock, MethodDecl, StructDecl,
-    UnionDecl, VarDecl
+    DeclKind, FunctionDecl, VarDecl
 };
 import compiler::ast::expression::{
     ArrayAccessExpr, ArrayExpr, BinaryExpr, CallExpr, CalleePin, CastExpr,
@@ -68,7 +67,7 @@ import compiler::ast::expression::{
     MemberAccessExpr, NewExpr, StructExpr, TernaryExpr,
     TupleExpr, UnaryExpr
 };
-import compiler::ast::node::{ ProgramNode };
+import compiler::ast::bodies::{ Body };
 import compiler::ast::pattern::{ MatchArmNode, Pattern, PatternKind };
 import compiler::ast::statement::{
     BlockStmt, DoWhileStmt, ForStmt, IfStmt, LoopStmt, MatchStmt, Stmt, StmtKind, WhileStmt
@@ -991,52 +990,9 @@ type struct DropInserter {
 
     // ---- entry points ----------------------------------------------------
 
-    walk_program(mut &this, root: ProgramNode*) -> void {
-        if (root == null) { return; }
-        for (mut i: i64 = 0; i < root.statements.length(); i++) {
-            const stmt: DeclarationNode* = root.statements[i].as_decl();
-            if (stmt == null) { continue; }
-            this.walk_top_level(stmt);
-        }
-    }
-
-    walk_top_level(mut &this, stmt: DeclarationNode*) -> void {
-        match (stmt.kind) {
-            DeclKind::Function(_) => {
-                this.walk_function(stmt);
-            }
-            DeclKind::Trait(td) => {
-                for (mut i: i64 = 0; i < td.methods.length(); i++) {
-                    const m_decl: DeclarationNode* = td.methods[i];
-                    const m: FunctionDecl* = DeclarationNode::fn_of(m_decl);
-                    if (m != null) { this.walk_function(m_decl); }
-                }
-            }
-            DeclKind::Union(ud) => { this.walk_methods(ud.methods); }
-            DeclKind::Struct(sd) => { this.walk_methods(sd.methods); }
-            DeclKind::Impl(ib) => { this.walk_methods(ib.methods); }
-            DeclKind::Destructure(_) | DeclKind::Enum(_) | DeclKind::Extern(_)
-            | DeclKind::Field(_) | DeclKind::GenericParam(_) | DeclKind::Import(_)
-            | DeclKind::Intrinsic(_) | DeclKind::Module(_) | DeclKind::TypeAlias(_)
-            | DeclKind::Variable(_) | DeclKind::Variant(_) | DeclKind::Method(_) => {}
-        }
-    }
-
-    walk_methods(mut &this, methods: &[DeclarationNode*]) -> void {
-        for (mut i: i64 = 0; i < methods.length(); i++) {
-            const m_decl: DeclarationNode* = methods[i];
-            const m: MethodDecl* = DeclarationNode::method_of(m_decl);
-            if (m == null || m.func == null) { continue; }
-            this.walk_function(m.func);
-        }
-    }
-
     /// Walk a function's body, then the body of each non-capturing lambda
     /// written in it (and in those), each as a function of its own.
-    walk_function(mut &this, func_decl: DeclarationNode*) -> void {
-        const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
-        if (func == null || func.body == null) { return; }
-        if (func.is_generic()) { return; }
+    walk_function(mut &this, func: FunctionDecl*) -> void {
         this.lambdas = [];
         this.walk_function_body(&func.parameters, func.body);
         while (this.lambdas.length() > 0) {
@@ -4883,14 +4839,16 @@ type struct DropInserter {
 }
 
 
-type struct DropInsertionPass {
-    static run(ctx: mut CompilationContext*) -> PassResult {
-        const root: ProgramNode* = ctx.artifacts.ast.root;
-        if (root == null) { return PassResult::ok(); }
-        mut inserter: DropInserter = DropInserter::new(ctx);
-        inserter.walk_program(root);
+implement trait BodyPass for struct DropInserter {
+    run_body(mut &this, body: &Body) -> void {
+        // A generic function's copies are walked, each at its own types.
+        if (body.declaration().is_generic()) { return; }
+        this.walk_function(body.declaration());
+    }
+
+    finish(&this) -> PassResult {
         if (Log::enabled(LogArea::Drop, LogLevel::Debug)) {
-            Log::debug(LogArea::Drop, f"{inserter.inserted} drops inserted, {inserter.fired} diagnostics emitted");
+            Log::debug(LogArea::Drop, f"{this.inserted} drops inserted, {this.fired} diagnostics emitted");
         }
         return PassResult::ok();
     }

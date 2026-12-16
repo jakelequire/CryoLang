@@ -16,7 +16,8 @@ import compiler::mono::monomorphizer::{ Monomorphizer };
 import compiler::mono::state::{ SettledObjectConversion };
 import compiler::resolver::{ decl_index, const_table, symbol_str, intern_table, qualified_name, resolver };
 import compiler::resolver::res::{ DeclVisibility, DefId, DefTable, DefKind, FamilyOwner, ResBase, ResSlot };
-import compiler::ast::node::{ Node };
+import compiler::ast::bodies::{ ProgramBodies };
+import compiler::ast::node::{ Node, ProgramNode };
 import compiler::ast::{ NamedAnnotation, TraitRef, Visibility };
 import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, ImplBlock, MethodDecl, ObjectTableInstance, StructDecl };
 import compiler::ast::expression::{ ExpressionNode };
@@ -34,7 +35,7 @@ import std::fmt;
 import std::fmt::display::{ Display };
 import compiler::driver::artifacts::{ PhaseArtifacts };
 import compiler::project::prebuilt_stdlib::{ PrebuiltStdlib };
-import compiler::driver::compile_mode::{ CompileMode };
+import compiler::driver::compile_mode::{ BodyPipeline, CompileMode, EmittedForm };
 import compiler::resolver::const_table::{ ConstantTable };
 import compiler::resolver::decl_index::{ DeclarationIndex, GlobalEntry, OverloadId };
 import compiler::diag::config::{ DiagConfig };
@@ -264,6 +265,10 @@ public:
     /// `--emit-llvm` or cryoconfig's `emit_llvm`: write each module's `.ll`
     /// and, on a POSIX host, the linked dump beside the executable.
     emit_llvm:     boolean;
+    /// `--pipeline=`: what takes a checked body to LLVM IR.
+    pipeline:      BodyPipeline;
+    /// `--emit=`: the intermediate form written as text.
+    emitted_form:  EmittedForm;
     /// `-Werror`: every warning is reported, counted and failed as an error,
     /// the stdlib archive's own build included when this build makes it.
     warnings_as_errors: boolean;
@@ -295,6 +300,8 @@ public:
             target_triple:   LTargetMachine::get_default_triple(),
             static_link:     false,
             emit_llvm:       false,
+            pipeline:        BodyPipeline::Tree,
+            emitted_form:    EmittedForm::None,
             warnings_as_errors: false,
             promoted_warnings: [],
             overflow_checks: false,
@@ -358,6 +365,15 @@ public:
         if (this.static_link)    { switches = switches | 32; }
         if (this.emit_llvm)      { switches = switches | 64; }
         if (this.overflow_checks) { switches = switches | 128; }
+        switches = switches | match (this.pipeline) {
+            BodyPipeline::Tree => { 0 }
+            BodyPipeline::Mir  => { 256 }
+        };
+        switches = switches | match (this.emitted_form) {
+            EmittedForm::None => { 0 }
+            EmittedForm::Hir  => { 512 }
+            EmittedForm::Mir  => { 1024 }
+        };
         hasher.fold(switches);
     }
 }
@@ -401,6 +417,10 @@ public:
     defs: mut DefTable*;
 
     decl_index: mut DeclarationIndex*;
+
+    /// Every function body of the program, listed once monomorphization has
+    /// placed each instance in its module; empty until then.
+    bodies: ProgramBodies;
 
     /// Folded module-level integer constants, shared across modules: a fixed
     /// array size may name a constant declared in an imported module.
@@ -527,6 +547,7 @@ public:
             intern_table:  intern,
             defs:          defs,
             decl_index:    decls,
+            bodies:        ProgramBodies::none(),
             const_table:   consts,
             injected_origins:     [],
             lang_refs:            [],
@@ -780,6 +801,16 @@ public:
             this.note_object_table(copy, blocks, owner_source);
             template.object_instances.push(ObjectTableInstance { value: demand.value, block: DeclarationNode::impl_of(copy) });
         }
+    }
+
+    /// List the bodies of every module.  Run once every instance is in its
+    /// module.
+    list_bodies(mut &this) -> void {
+        mut programs: [ProgramNode*] = [];
+        for (mut i: u32 = 0; i < this.module_graph.module_count(); i++) {
+            programs.push(this.module_graph.get_module_ast(i));
+        }
+        this.bodies = ProgramBodies::of(&programs);
     }
 
     /// Record that an injected AST node came from a specific template module.

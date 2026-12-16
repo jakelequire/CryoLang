@@ -29,7 +29,7 @@ import compiler::ast::{
     statement, TraitBound
 };
 import compiler::lex::{ TokenType };
-import compiler::passes::pass_id::{ PassResult };
+import compiler::passes::pass_id::{ BodyPass, PassResult };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::types::{
     arena, generic_registry, ownership, trait_checker, type_base, type_ref, TypeKind
@@ -47,8 +47,7 @@ import std::fmt::display::{ Display };
 import std::collections::string::{ String };
 import compiler::ast::declaration::{
     DeclarationNode, DestructureBinding, DestructureDecl, FunctionDecl,
-    DeclKind, ImplBlock, MethodDecl, StructDecl, UnionDecl,
-    VarDecl
+    DeclKind, StructDecl, VarDecl
 };
 import compiler::ast::expression::{
     ArrayAccessExpr, ArrayExpr, BinaryExpr, CallExpr, CastExpr,
@@ -56,7 +55,7 @@ import compiler::ast::expression::{
     MemberAccessExpr, NewExpr, StructExpr,
     TupleExpr, UnaryExpr
 };
-import compiler::ast::node::{ ProgramNode };
+import compiler::ast::bodies::{ Body };
 import compiler::ast::node_locator::{ annotation_span };
 import compiler::ast::pattern::{ MatchArmNode, Pattern, PatternKind };
 import compiler::ast::statement::{ Stmt, StmtKind };
@@ -251,6 +250,11 @@ type struct MoveChecker {
     arena:    mut TypeArena*;
     registry: GenericRegistry*;
     intern:   mut InternTable*;
+
+    /// The declaration the body being walked is a method of, null for a free
+    /// function's, and whether it is a template.
+    owner: DeclarationNode*;
+    owner_is_template: boolean;
 
     /// The type parameters the bounds of the declaration whose methods are
     /// walked make `Copy` (the owner's `where` clause, an implementation's).
@@ -516,6 +520,8 @@ type struct MoveChecker {
             arena:    ctx.type_arena,
             registry: ctx.generic_registry,
             intern:   ctx.get_intern_table(),
+            owner:             null,
+            owner_is_template: false,
             owner_copy_params: [],
             copy_params:       [],
             types:       HashMap::<SymbolKey, TypeRef, GlobalAllocator, FnvHasher>::new(),
@@ -1588,94 +1594,51 @@ type struct MoveChecker {
         this.fatal += 1;
     }
 
-    walk_program(mut &this, root: ProgramNode*) -> void {
-        if (root == null) { return; }
-        for (mut i: i64 = 0; i < root.statements.length(); i++) {
-            const stmt: DeclarationNode* = root.statements[i].as_decl();
-            if (stmt == null) { continue; }
-            this.walk_top_level(stmt);
-        }
-    }
-
-    walk_top_level(mut &this, stmt: DeclarationNode*) -> void {
+    /// Take up the bounds of `owner`, the declaration the next bodies are
+    /// methods of, or of nothing for a free function.
+    enter_owner(mut &this, owner: DeclarationNode*) -> void {
+        this.owner = owner;
         this.owner_copy_params = [];
-        match (stmt.kind) {
-            DeclKind::Function(_) => {
-                this.walk_function(stmt);
+        this.owner_is_template = false;
+        if (owner == null) { return; }
+        match (owner.kind) {
+            DeclKind::Union(node) => {
+                this.push_owner_copy_params(&node.where_bounds);
+                this.owner_is_template = node.is_generic();
             }
-            DeclKind::Trait(td) => {
-                for (mut i: i64 = 0; i < td.methods.length(); i++) {
-                    const m_decl: DeclarationNode* = td.methods[i];
-                    const m: FunctionDecl* = DeclarationNode::fn_of(m_decl);
-                    if (m != null) { this.walk_function(m_decl); }
-                }
+            DeclKind::Struct(node) => {
+                this.push_owner_copy_params(&node.where_bounds);
+                this.owner_is_template = node.is_generic();
             }
-            DeclKind::Union(ud) => {
-                this.push_owner_copy_params(&ud.where_bounds);
-                this.walk_methods(ud.methods, ud.is_generic());
-            }
-            DeclKind::Struct(sd) => {
-                // The closure of a lambda written in a generic body is a
-                // template whose `__call__` is that lambda's body: part of a
-                // generic body, which is checked in each copy of it, where
-                // its type parameters say what is `Copy`.
-                if (stmt.generated && sd.generic_params.length() > 0) { return; }
-                this.push_owner_copy_params(&sd.where_bounds);
-                this.walk_methods(sd.methods, sd.is_generic());
-            }
-            DeclKind::Impl(ib) => {
-                this.push_owner_copy_params(&ib.where_bounds);
-                const target: const TemplateEntry* = this.registry.template_of(ib.target_def());
+            DeclKind::Impl(node) => {
+                this.push_owner_copy_params(&node.where_bounds);
+                const target: const TemplateEntry* = this.registry.template_of(node.target_def());
                 if (target != null) {
                     const declared: [TraitBound]* = target.declared_where_bounds();
                     if (declared != null) { this.push_owner_copy_params(declared); }
                 }
-                this.walk_methods(ib.methods, ib.is_template() || target != null);
+                this.owner_is_template = node.is_template() || target != null;
             }
-            DeclKind::Destructure(_) | DeclKind::Enum(_) | DeclKind::Extern(_)
-            | DeclKind::Field(_) | DeclKind::GenericParam(_) | DeclKind::Import(_)
-            | DeclKind::Intrinsic(_) | DeclKind::Module(_) | DeclKind::TypeAlias(_)
-            | DeclKind::Variable(_) | DeclKind::Variant(_) | DeclKind::Method(_) => {}
+            _ => { }
         }
     }
 
-    /// Walk the bodies of `methods`.  The methods of a template (`template`)
-    /// are its own bodies, written over its parameters: a type they name may
-    /// be an instantiation nothing demands, made only inside the template, so
-    /// what the walk's questions build is built without demanding it, as
-    /// sema's walk of the same bodies builds it.  Nothing monomorphizes it,
-    /// and GenericValidation does not count it unresolved.
-    walk_methods(mut &this, methods: &[DeclarationNode*], template: boolean) -> void {
-        const was: boolean = this.arena.symbolic_no_demand_active;
-        if (template) { this.arena.set_symbolic_no_demand(true); }
-        for (mut i: i64 = 0; i < methods.length(); i++) {
-            const m_decl: DeclarationNode* = methods[i];
-            const m: MethodDecl* = DeclarationNode::method_of(m_decl);
-            if (m == null || m.func == null) { continue; }
-            this.walk_function(m.func);
-        }
-        this.arena.set_symbolic_no_demand(was);
-    }
-
+    /// Walk one body.  A generic function's is walked once, over its own
+    /// type parameters, as a template's methods are over the template's: a
+    /// parameter its bounds do not make `Copy` owns at some instance, so the
+    /// verdict does not wait for a call that instantiates it at an owning
+    /// type.  A type such a body names may be an instantiation nothing
+    /// demands, made only inside the template, so what the walk's questions
+    /// build is built without demanding it, as sema's walk of the same bodies
+    /// builds it.  Nothing monomorphizes it, and GenericValidation does not
+    /// count it unresolved.
     walk_function(mut &this, func_decl: DeclarationNode*) -> void {
         const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
-        if (func == null || func.body == null) { return; }
-        // An implementation's copy of a trait's default method is the
-        // trait's body: checked once in the trait, over the trait's
-        // parameters.  While the copy is still generic its nodes hold the
-        // answers of whichever instance was made last, not its own; each
-        // instance is checked where it is made.
-        if (func.is_synth_default && func.is_generic()) { return; }        if (Log::enabled(LogArea::Drop, LogLevel::Trace)) {
+        if (Log::enabled(LogArea::Drop, LogLevel::Trace)) {
             Log::trace(LogArea::Drop, f"move checking function '{this.intern.resolve(func.name)}'");
         }
-        // A generic function's body is checked once, over its own type
-        // parameters, as a template's methods are: a parameter its bounds do
-        // not make `Copy` owns at some instance, so the verdict does not
-        // wait for a call that instantiates it at an owning type.  What the
-        // walk's questions build over the parameters is built without
-        // demanding it (see `walk_methods`).
         const was: boolean = this.arena.symbolic_no_demand_active;
-        if (func.is_generic()) { this.arena.set_symbolic_no_demand(true); }
+        if (this.owner_is_template || func.is_generic()) { this.arena.set_symbolic_no_demand(true); }
         this.enter_function(func_decl);
         this.walk_stmt(func.body);
         this.arena.set_symbolic_no_demand(was);
@@ -3961,22 +3924,32 @@ type struct MoveChecker {
 }
 
 
-type struct MoveCheckPass {
-    static run(ctx: mut CompilationContext*) -> PassResult {
-        const root: ProgramNode* = ctx.artifacts.ast.root;
-        if (root == null) { return PassResult::ok(); }
-        mut checker: MoveChecker = MoveChecker::new(ctx);
-        checker.walk_program(root);
+implement trait BodyPass for struct MoveChecker {
+    run_body(mut &this, body: &Body) -> void {
+        const func: FunctionDecl* = body.declaration();
+        // An implementation's copy of a trait's default method is the
+        // trait's body: checked once in the trait, over the trait's
+        // parameters.  While the copy is still generic its nodes hold the
+        // answers of whichever instance was made last, not its own; each
+        // instance is checked where it is made.
+        if (func.is_synth_default && func.is_generic()) { return; }
+        // The closure of a lambda written in a generic body is a template
+        // whose `__call__` is that lambda's body: part of a generic body,
+        // which is checked in each copy of it, where its type parameters say
+        // what is `Copy`.
+        const closure: StructDecl* = DeclarationNode::struct_of(body.owner);
+        if (closure != null && body.owner.generated && closure.is_generic()) { return; }
+        if (body.owner != this.owner) { this.enter_owner(body.owner); }
+        this.walk_function(body.function);
+    }
+
+    /// Every fatal report is an unambiguous double free, so any of them fails
+    /// the pass and the pipeline stops before code generation.
+    finish(&this) -> PassResult {
         if (Log::enabled(LogArea::Drop, LogLevel::Debug)) {
-            Log::debug(LogArea::Drop, f"move check: {checker.fired} diagnostics emitted ({checker.fatal} fatal)");
+            Log::debug(LogArea::Drop, f"move check: {this.fired} diagnostics emitted ({this.fatal} fatal)");
         }
-        // Both within-iteration use-after-move and loop-carried moves are
-        // unambiguous double frees and increment `fatal`: fail the pass so
-        // the pipeline aborts before codegen (MoveCheck is
-        // fatal_on_failure).
-        if (checker.fatal > 0) {
-            return PassResult::failure(checker.fatal as u32);
-        }
+        if (this.fatal > 0) { return PassResult::failure(this.fatal as u32); }
         return PassResult::ok();
     }
 }
