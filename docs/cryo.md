@@ -7222,6 +7222,8 @@ system = ["ws2_32"]                  # winsock, windows targets only
 
 The link line names every section's `search` directories, then every section's `static` archives, then every section's `system` libraries. A linker reads each archive and library once, in order, keeping only what an earlier input needs, so a library an archive calls into is found after the archive that needs it. Every section's lists, and the bytes of every `static` archive, are inputs of the build: a build after one of them changes links the program again, though no source changed.
 
+A Windows program is linked with 8 MiB of stack for its main thread, and for each thread started with no stack size of its own, whichever linker links it. On Linux both are the system's to set, 8 MiB by default.
+
 A library's `[link]` sections are its own: a program that depends on it, directly or through another library, links what every one of them declares, with no `[link]` of its own for them. A relative `search` directory or `static` archive in a library's sections is read from the library's directory.
 
 `[link.release-static]` carries the same three keys and is read only by a `--release-static` build, which links it in place of `[link.unix]`: the unix overlay names the host's shared libraries, which a fully static link refuses, and this section names their static equivalents. The compiler's own project uses it for the static libclang archive its release links; LLVM's static archives come from `llvm-config` either way.
