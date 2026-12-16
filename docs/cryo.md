@@ -1699,6 +1699,8 @@ Only `mut` bindings can be assigned to, and only a *place* is: a variable, a fie
 | `+=` `-=` `*=` `/=` `%=`    | Compound arithmetic |
 | `&=` `\|=` `^=` `<<=` `>>=` | Compound bitwise    |
 
+Assignments nest from the right, and an assignment whose place is of a `Copy` type has a value: a copy of what was stored, so `a = b = 5` gives both places `5`. An assignment to a place of any other type has no value (`void`), because the place owns what was stored and nothing is left to give: `a = b = make()` with `String` places is refused (`E0200`). Write it as two statements, which say which place keeps the value and which takes a clone. A place of a type parameter's type counts as `Copy` where a bound says it is.
+
 ### 5.6 Other Operators
 
 | Operator       | Description                                                                                                                                   |

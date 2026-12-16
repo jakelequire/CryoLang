@@ -2042,6 +2042,7 @@ type struct SemaVisitor {
                 mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE,
                     fmt::format("cannot infer the type of `%s`: its initializer produces no value (`void`); add a `: T` annotation or use a value-producing initializer", var_name));
                 diag = diag.at_with_label(decl.span, "binding has no inferable type");
+                diag = this.diag.explain_owning_assignment(diag, var_node.initializer);
                 this.ctx.emit_diagnostic(diag);
             }
             if (imp_ann != null && init_type.is_valid()) {
@@ -2343,6 +2344,20 @@ type struct SemaVisitor {
         if (result.is_valid()) { expr.set_resolved_type(result); }
         if (this.ctx.diagnostics.errors_since(before) > 0) { expr.has_error = true; }
         return result;
+    }
+
+    /// The type of `expr` where its value is taken and no declared type judges
+    /// it: an argument, or an element of an array or a tuple.  One that gives no
+    /// value is refused once, and has no type there.
+    resolve_value(mut &this, expr: mut ExpressionNode*) -> TypeRef {
+        const t: TypeRef = this.resolve_expr(expr);
+        if (!t.is_valid() || this.arena.kind_of(t) != TypeKind::Void) { return t; }
+        if (!expr.has_error) {
+            this.diag.emit_no_value(expr);
+            expr.set_resolved_type(TypeRef::invalid());
+            expr.has_error = true;
+        }
+        return TypeRef::invalid();
     }
 
     /// The type of `receiver`, the object a member is reached on or a
@@ -3507,13 +3522,22 @@ type struct SemaVisitor {
         return typed;
     }
 
+    /// The type of an assignment to a place of type `held`: `held` where it
+    /// is `Copy`, the value being a copy of the one stored, and `void`
+    /// otherwise.  The place owns what was stored, so there is no second
+    /// value for whoever would read the assignment.
+    private assignment_type(mut &this, held: TypeRef) -> TypeRef {
+        if (!held.is_valid() || this.value_implements(held, this.ctx.generic_registry.wellknown(LangItem::Copy))) { return held; }
+        return this.arena.get_void();
+    }
+
     resolve_binary(mut &this, e: ExpressionNode*, bin: mut BinaryExpr*) -> TypeRef {
         // Idempotent: if a previous resolution already rewrote this operator
         // into a trait-method call, return its type without re-running
         // `check_binary_op` (which would re-reject the user-typed operands and
         // emit a spurious E0229 the second time around).
         if (bin.desugared_call != null) {
-            return bin.desugared_call.resolved_type;
+            return if (bin.op.kind.is_assignment_op()) { this.assignment_type(bin.left.resolved_type) } else { bin.desugared_call.resolved_type };
         }
         const left_is_lit:  boolean = is_numeric_literal_expr(bin.left);
         const right_is_lit: boolean = is_numeric_literal_expr(bin.right);
@@ -3555,7 +3579,7 @@ type struct SemaVisitor {
                 }
                 if (bin.op.kind != TokenType::Equal
                     && this.refuse_negative_operand_of_unsigned(bin.op.kind, bin.left, lhs, bin.right, false, e.span)) {
-                    return lhs;
+                    return this.assignment_type(lhs);
                 }
             } else {
                 rhs = this.resolve_expr(bin.right);
@@ -3620,7 +3644,7 @@ type struct SemaVisitor {
                     narrowing = narrowing.help(fmt::format("convert the right side with `as %s`, if a value that may change in the conversion is what is meant",
                         stored).into_raw());
                     this.ctx.emit_diagnostic(narrowing);
-                    return lhs;
+                    return this.assignment_type(lhs);
                 }
                 if (cres.success) {
                     if (map.valid && bin.desugared_call == null) {
@@ -3645,7 +3669,7 @@ type struct SemaVisitor {
                     }
                 }
             }
-            return lhs;
+            return this.assignment_type(lhs);
         }
 
         if ((bin.op.kind == TokenType::Slash || bin.op.kind == TokenType::Percent) && is_zero_int_literal(bin.right)) {
@@ -7571,7 +7595,7 @@ type struct SemaVisitor {
         mut elem_type: TypeRef = TypeRef::invalid();
         for (mut i: i64 = 0; i < arr.elements.length(); i++) {
             if (elem_expected.is_valid()) { this.state.expected_type = elem_expected; }
-            mut t: TypeRef = this.resolve_expr(arr.elements[i]);
+            mut t: TypeRef = this.resolve_value(arr.elements[i]);
             this.state.expected_type = saved_expected;
             mut target: TypeRef = elem_expected;
             if (!target.is_valid()) { target = elem_type; }
@@ -7719,7 +7743,7 @@ type struct SemaVisitor {
                 // No usable tuple hint: clear rather than leak the enclosing one.
                 this.state.expected_type = TypeRef::invalid();
             }
-            const element_type: TypeRef = this.resolve_expr(tup.elements[i]);
+            const element_type: TypeRef = this.resolve_value(tup.elements[i]);
             this.state.expected_type = saved_expected;
             // A number that widens to its position's expected type is stored
             // widened, as at every other typed place; the tuple emitter
