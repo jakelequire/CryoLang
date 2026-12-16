@@ -8,12 +8,12 @@
 /// Mode-specific behavior comes from CompileMode policy methods queried
 /// by individual passes, not from flags on this struct.
 
-namespace compiler::instance;
+namespace compiler::driver::instance;
 
-import compiler::{
-    compile_mode, compilation_context, diag, artifacts, module_graph,
-    module_loader, project_config, build_manifest, codegen, lex
-};
+import compiler::{ diag, codegen, lex };
+import compiler::driver::{ compile_mode, compilation_context, artifacts };
+import compiler::project::{ project_config, build_manifest };
+import compiler::modules::{ module_graph, module_loader };
 import compiler::passes::{
     pass_id, pass_registry, specialization
 };
@@ -31,13 +31,13 @@ import compiler::deps::dep_resolver::{ DepResolver, ResolveMode, ResolveOutcome 
 import compiler::deps::lockfile::{ LockedVendor, Lockfile };
 import compiler::deps::native::{ NativeCopy, NativeLibraries, NativeRequest };
 import compiler::vendor::registry::{ VendorRegistry };
-import compiler::decl_index::{ ExternDeclaration };
+import compiler::resolver::decl_index::{ ExternDeclaration };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::fix_applier::{ FixApplier };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::diag::source_span::{ ProgramFileNames, SourceSpan };
 import compiler::lex::lexer;
-import compiler::link_names::{ LinkNames };
+import compiler::passes::link_names::{ LinkNames };
 import compiler::utils;
 import compiler::utils::log::{ Log, LogArea, LogLevel };
 import compiler::utils::time_trace::{ TimeTrace };
@@ -50,12 +50,12 @@ import std::time::duration::{ Duration };
 import std::time::clock::{ Instant, sleep };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
-import compiler::build_manifest::{ ContentHasher, ModuleObjectCache };
-import compiler::prebuilt_stdlib::{ PrebuiltStdlib };
-import compiler::prebuilt_runtime::{ PrebuiltRuntime, RuntimeConfiguration };
+import compiler::project::build_manifest::{ ContentHasher, ModuleObjectCache };
+import compiler::project::prebuilt_stdlib::{ PrebuiltStdlib };
+import compiler::project::prebuilt_runtime::{ PrebuiltRuntime, RuntimeConfiguration };
 import std::core::mem;
 import std::ffi::libc;
-import compiler::artifacts::{ ASTOutput, IROutput, TokenStream };
+import compiler::driver::artifacts::{ ASTOutput, IROutput, TokenStream };
 import compiler::ast::declaration::{ DeclarationNode, ImportDecl };
 import compiler::ast::dumper::{ ASTDumper };
 import compiler::ast::node::{ ProgramNode };
@@ -64,23 +64,23 @@ import compiler::codegen::passes::{
     codegen_emit_job, CodegenPasses, EmitJob, EmitTarget
 };
 import compiler::codegen::test_main_codegen::{ TestMainCodegen };
-import compiler::compilation_context::{
+import compiler::driver::compilation_context::{
     BuildOptions, CompilationContext, HeapBackend, OutputKind, OutputOverride, PanicMode,
     Runtime, SourceOverride, YieldHook
 };
-import compiler::compile_mode::{ CompileMode };
+import compiler::driver::compile_mode::{ CompileMode };
 import compiler::diag::{ ErrorCode };
-import compiler::module_graph::{ ModuleInfo, ModuleOrigin, ModulePackage, PackageLibrary, PackageRoots };
-import compiler::module_loader::{ ModuleLoader, PathLine };
+import compiler::modules::module_graph::{ ModuleInfo, ModuleOrigin, ModulePackage, PackageLibrary, PackageRoots };
+import compiler::modules::module_loader::{ ModuleLoader, PathLine };
 import compiler::passes::pass_id::{ PassID, PassResult, Provision, ProvisionSet };
 import compiler::passes::pass_registry::{ PassRegistry };
 import compiler::passes::specialization::{ SpecializationPasses };
-import compiler::project_config::{
+import compiler::project::project_config::{
     BinTarget, LibTarget, PanicStrategy, ProjectConfig, TargetType
 };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::symbol_str::{ SymbolStr };
-import compiler::module_graph::{ ModulePath };
+import compiler::modules::module_graph::{ ModulePath };
 import compiler::types::generic_registry;
 import compiler::resolver::lang_item::{ LangModule };
 import compiler::utils::worker_pool::{ WorkerPool };
@@ -1551,7 +1551,7 @@ type struct CompilerInstance {
 
         // Per-module incremental cache: a module whose object is emitted or
         // reused records its key, written for the next build on success.
-        mut module_cache: build_manifest::ModuleObjectCache = compiler::build_manifest::ModuleObjectCache::inactive();
+        mut module_cache: build_manifest::ModuleObjectCache = compiler::project::build_manifest::ModuleObjectCache::inactive();
         stage_start = TimeTrace::now();
         if (do_incremental) {
             for (mut i: u32 = 0; i < n; i++) {
@@ -1599,14 +1599,14 @@ type struct CompilerInstance {
             mut shape_hasher: ContentHasher = ContentHasher::new();
             ctx.options.fold_build_shape(&shape_hasher);
             build_shape = shape_hasher.finish128();
-            const manifest: build_manifest::Manifest = compiler::build_manifest::Manifest::new(
+            const manifest: build_manifest::Manifest = compiler::project::build_manifest::Manifest::new(
                 ctx.project_config, build_shape, ctx.options.opt_level, ctx.options.debug_info,
                 ctx.options.target_triple, manifest_stdlib_archive, manifest_stdlib_archive_key);
             const recorded_headers: [String] = manifest.recorded_headers();
             const runtime_archives: [PathBuf] = CodegenPasses::runtime_archives(ctx);
             const build_fp: u128 = manifest.compute_fingerprint(&mod_entries, &recorded_headers,
                                                                 &runtime_archives);
-            build_fp_hex = compiler::build_manifest::Manifest::hex128(build_fp);
+            build_fp_hex = compiler::project::build_manifest::Manifest::hex128(build_fp);
 
             if (manifest.is_up_to_date(build_fp_hex, &manifest_artifacts)) {
                 // Nothing changed and the artifact still exists: skip
@@ -1787,7 +1787,7 @@ type struct CompilerInstance {
         if (do_incremental && ctx.project_config != null
                 && !ctx.module_graph.builds_standard_library) {
             const keys_path: PathBuf = ctx.project_config.module_keys_path();
-            module_cache = compiler::build_manifest::ModuleObjectCache::open(
+            module_cache = compiler::project::build_manifest::ModuleObjectCache::open(
                 ctx.options.opt_level, ctx.options.target_triple, keys_path.as_path());
         }
 
@@ -2241,7 +2241,7 @@ type struct CompilerInstance {
                             // last build recorded: a project sharing the
                             // build directory may have written its own.
                             cg_job.prior_key = prior.key;
-                            cg_job.reusable = compiler::build_manifest::Manifest::file_digest(
+                            cg_job.reusable = compiler::project::build_manifest::Manifest::file_digest(
                                 Path::from(tgt.emit_path)) == prior.object;
                         }
                         Option::None => { }
@@ -2495,11 +2495,11 @@ type struct CompilerInstance {
         // The fingerprint recorded is over the headers THIS build's C imports
         // read, which only the frontend could know.
         if (do_incremental && ctx.project_config != null) {
-            const manifest: build_manifest::Manifest = compiler::build_manifest::Manifest::new(
+            const manifest: build_manifest::Manifest = compiler::project::build_manifest::Manifest::new(
                 ctx.project_config, build_shape, ctx.options.opt_level, ctx.options.debug_info,
                 ctx.options.target_triple, manifest_stdlib_archive, manifest_stdlib_archive_key);
             const runtime_archives: [PathBuf] = CodegenPasses::runtime_archives(ctx);
-            const built_fp_hex: string = compiler::build_manifest::Manifest::hex128(
+            const built_fp_hex: string = compiler::project::build_manifest::Manifest::hex128(
                 manifest.compute_fingerprint(&mod_entries, &ctx.imported_headers, &runtime_archives));
             manifest.write_fingerprint(built_fp_hex, &ctx.imported_headers, ctx.diagnostics.has_warnings());
             manifest.write_manifest(&mod_entries, built_fp_hex, &manifest_artifacts);
@@ -3542,7 +3542,7 @@ type struct CompilerInstance {
         } else {
             ProjectConfig::default().ir_dir_for(origin_subdir)
         };
-        const ll_rel: string = compiler::build_manifest::Manifest::path_module(mod_name);
+        const ll_rel: string = compiler::project::build_manifest::Manifest::path_module(mod_name);
         return ir_dir.join(f"{ll_rel}.ll".as_str());
     }
 

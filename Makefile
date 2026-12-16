@@ -1218,7 +1218,7 @@ endif
 # ---- the runtime -------------------------------------------------------
 # Every program links the runtime (`runtime/`, one project), and the compiler
 # that links it builds it, on first use, under runtime/.bin/<triple>/; see
-# compiler/src/compiler/prebuilt_runtime.cryo.  Nothing here builds it - not
+# compiler/src/compiler/project/prebuilt_runtime.cryo.  Nothing here builds it - not
 # for the pin, and not for the compiler under test.
 
 # The lang-item registry (runtime/abi/lang_items.def) against the runtime the

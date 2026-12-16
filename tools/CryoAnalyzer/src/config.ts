@@ -29,7 +29,7 @@ export function getConfig(): CryoConfig {
  *      resolved against the first workspace folder so settings like
  *      `./bin/cryolsp` work without expanding to an absolute path.
  *   2. `$CRYO_HOME` - the same install-root env var the compiler reads
- *      for stdlib lookup (see compiler/src/compiler/instance.cryo).
+ *      for stdlib lookup (see compiler/src/compiler/driver/instance.cryo).
  *      Probed at `$CRYO_HOME/bin/cryolsp` (FHS-style install) and
  *      `$CRYO_HOME/tools/CryoLSP/build/cryolsp` (when CRYO_HOME
  *      points at a source checkout).
