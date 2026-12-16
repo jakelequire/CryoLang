@@ -1,0 +1,399 @@
+/// What a MIR block is made of: the places its instructions name, the values
+/// they read and make, and the ways a block ends.
+
+namespace compiler::mir::instruction;
+
+import compiler::ast::statement::{ AsmConstraintKind, AsmDialect };
+import compiler::hir::body::{ NestedId };
+import compiler::hir::conversion::{ Conversion };
+import compiler::hir::expression::{ AssemblyPiece, BinaryOperation, UnaryOperation };
+import compiler::mir::body::{ MirBlockId, MirLocalId, MirOrigin };
+import compiler::resolver::decl_index::{ OverloadId };
+import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
+import compiler::resolver::res::{ DefId };
+import compiler::types::type_ref::{ TypeRef };
+
+// ---- Places ----
+
+/// Storage: a local, or the part of it a path leads to.
+type struct MirPlace {
+    local:       MirLocalId;
+    projections: [MirProjection];
+
+    static of(local: MirLocalId) -> MirPlace { return MirPlace { local: local, projections: [] }; }
+
+    /// This place's own copy of itself.
+    same(&this) -> MirPlace {
+        mut projections: [MirProjection] = [];
+        for (mut i: i64 = 0; i < this.projections.length(); i++) { projections.push(this.projections[i]); }
+        return MirPlace { local: this.local, projections: projections };
+    }
+
+    /// The part of this place one step further along.
+    then(&this, projection: MirProjection) -> MirPlace {
+        mut longer: MirPlace = this.same();
+        longer.projections.push(projection);
+        return longer;
+    }
+
+    field(&this, index: i64) -> MirPlace { return this.then(MirProjection::Field(index)); }
+
+    dereferenced(&this) -> MirPlace { return this.then(MirProjection::Dereference); }
+
+    is_local(&this) -> boolean { return this.projections.is_empty(); }
+
+    /// Whether both name the same storage by the same path.
+    equals(&this, other: &MirPlace) -> boolean {
+        if (!this.local.equals(other.local) || this.projections.length() != other.projections.length()) { return false; }
+        for (mut i: i64 = 0; i < this.projections.length(); i++) {
+            if (!this.projections[i].equals(other.projections[i])) { return false; }
+        }
+        return true;
+    }
+}
+
+/// One step from a place to a part of it.
+type enum MirProjection {
+    /// A struct's or a union's field, a tuple's element, or what the variant
+    /// before it holds, by position.
+    Field(i64);
+    /// An enum as one of its variants, by position.
+    Downcast(i64);
+    /// What a pointer or a reference points at.
+    Dereference;
+    /// The element of a fixed array at the index a local holds.
+    Index(MirLocalId);
+    ConstantIndex(u64);
+}
+
+implement enum MirProjection {
+    equals(&this, other: MirProjection) -> boolean {
+        return match (this) {
+            MirProjection::Field(index)         => { match (other) { MirProjection::Field(second) => { index == second } _ => { false } } }
+            MirProjection::Downcast(variant)    => { match (other) { MirProjection::Downcast(second) => { variant == second } _ => { false } } }
+            MirProjection::Dereference          => { match (other) { MirProjection::Dereference => { true } _ => { false } } }
+            MirProjection::Index(local)         => { match (other) { MirProjection::Index(second) => { local.equals(second) } _ => { false } } }
+            MirProjection::ConstantIndex(index) => { match (other) { MirProjection::ConstantIndex(second) => { index == second } _ => { false } } }
+        };
+    }
+}
+
+// ---- Values ----
+
+/// A value an instruction reads.
+type enum MirOperand {
+    Copy(MirPlace);
+    /// The value, which the place holds no longer.
+    Move(MirPlace);
+    /// The value's bits, whatever becomes of the place: `pointer::read`.
+    Take(MirPlace);
+    Constant(MirConstant);
+}
+
+implement enum MirOperand {
+    /// The place it reads, if it reads one.
+    place(&this) -> Option<MirPlace> {
+        return match (this) {
+            MirOperand::Copy(place) | MirOperand::Move(place) | MirOperand::Take(place) => { Option::Some(place.same()) }
+            MirOperand::Constant(_) => { Option::None }
+        };
+    }
+
+    /// The same value read again.
+    same(&this) -> MirOperand {
+        return match (this) {
+            MirOperand::Copy(place)        => { MirOperand::Copy(place.same()) }
+            MirOperand::Move(place)        => { MirOperand::Move(place.same()) }
+            MirOperand::Take(place)        => { MirOperand::Take(place.same()) }
+            MirOperand::Constant(constant) => { MirOperand::Constant(constant) }
+        };
+    }
+}
+
+type struct MirConstant {
+    value:         MirConstantValue;
+    constant_type: TypeRef;
+}
+
+type enum MirConstantValue {
+    /// An integer by its bits, its type's sign carried to 128.
+    Integer(u128);
+    Float(f64);
+    Boolean(boolean);
+    Character(u32);
+    /// The bytes and how many they are.
+    String(string, i64);
+    Null;
+    /// What an expression that gives no value is, where one is wanted.
+    Unit;
+    Function(OverloadId);
+    /// A lambda that captures nothing, as a function.
+    Lambda(NestedId);
+    /// Where a global or a constant is.
+    Global(DefId);
+}
+
+/// How a value is made.
+type enum MirRvalue {
+    Use(MirOperand);
+    /// The place's address, as the type it is put in.
+    AddressOf(MirPlace);
+    Unary(UnaryOperation, MirOperand);
+    /// Arithmetic that wraps, or a comparison.
+    Binary(BinaryOperation, MirOperand, MirOperand);
+    /// Arithmetic as a tuple of the wrapped result and whether the true one
+    /// does not fit.
+    CheckedBinary(BinaryOperation, MirOperand, MirOperand);
+    Convert(MirOperand, Conversion);
+    /// The tag of the enum at a place.
+    Discriminant(MirPlace);
+    Aggregate(MirAggregateKind, [MirOperand]);
+    /// A fixed array of one value.
+    Repeat(MirOperand);
+    SizeOf(TypeRef);
+    AlignOf(TypeRef);
+    /// The bytes a value takes in storage of its own: its size, and one for
+    /// a value that has none.
+    StorageSizeOf(TypeRef);
+    /// An operation the compiler writes out itself.
+    Intrinsic(IntrinsicKind, OverloadId, [MirOperand]);
+}
+
+/// What an aggregate's operands become.
+type enum MirAggregateKind {
+    /// A tuple's, a struct's or a closure's parts, or an array's elements,
+    /// every one in order.
+    Whole;
+    /// The one field of a union that is written.
+    UnionField(i64);
+    /// What a variant holds.
+    Variant(i64);
+}
+
+// ---- Statements ----
+
+type struct MirStatement {
+    kind:   MirStatementKind;
+    origin: MirOrigin;
+}
+
+type enum MirStatementKind {
+    Assign(MirPlace, MirRvalue);
+    /// Move what the place holds, if it holds anything, into the local.
+    Displace(MirLocalId, MirPlace);
+    /// The local's storage starts, holding nothing.
+    StorageLive(MirLocalId);
+    StorageDead(MirLocalId);
+    /// Start reading the arguments past a variadic function's parameters.
+    BeginArguments(MirLocalId);
+    EndArguments(MirLocalId);
+    Assembly(MirAssembly);
+    Nop;
+}
+
+implement enum MirStatementKind {
+    is_nothing(&this) -> boolean {
+        return match (this) {
+            MirStatementKind::Nop => { true }
+            _                     => { false }
+        };
+    }
+}
+
+type struct MirAssembly {
+    dialect:  AsmDialect;
+    pieces:   [AssemblyPiece];
+    operands: [MirAssemblyOperand];
+    clobbers: [string];
+}
+
+type struct MirAssemblyOperand {
+    value:      MirAssemblyValue;
+    constraint: AsmConstraintKind;
+    /// The register, when the constraint names one; empty otherwise.
+    register:   string;
+}
+
+type enum MirAssemblyValue {
+    Read(MirOperand);
+    Write(MirPlace);
+    ReadWrite(MirPlace);
+}
+
+// ---- Terminators ----
+
+type struct MirTerminator {
+    kind:   MirTerminatorKind;
+    origin: MirOrigin;
+}
+
+type enum MirTerminatorKind {
+    Goto(MirBlockId);
+    /// Go where the value's target says.
+    Switch(MirSwitch);
+    Return;
+    /// Control never gets here.
+    Unreachable;
+    Call(MirCall);
+    /// Release what the place holds.
+    Drop(MirDrop);
+    /// Go on when the condition is what is expected, else panic.
+    Assert(MirAssert);
+    /// Go on unwinding in the caller.
+    Resume;
+}
+
+implement enum MirTerminatorKind {
+    /// What a panic in it does; none for one that cannot panic.
+    unwind(&this) -> Option<MirUnwind> {
+        return match (this) {
+            MirTerminatorKind::Call(call)   => { Option::Some(call.unwind) }
+            MirTerminatorKind::Drop(drop)   => { Option::Some(drop.unwind) }
+            MirTerminatorKind::Assert(made) => { Option::Some(made.unwind) }
+            _                               => { Option::None }
+        };
+    }
+
+    /// The blocks it can go to, the one it unwinds to last.
+    successors(&this) -> [MirBlockId] {
+        mut next: [MirBlockId] = [];
+        match (this) {
+            MirTerminatorKind::Goto(block)    => { next.push(block); }
+            MirTerminatorKind::Switch(choice) => {
+                for (mut i: i64 = 0; i < choice.targets.length(); i++) { next.push(choice.targets[i].block); }
+                next.push(choice.otherwise);
+            }
+            MirTerminatorKind::Call(call)     => {
+                match (call.target) {
+                    Option::Some(block) => { next.push(block); }
+                    Option::None        => { }
+                }
+            }
+            MirTerminatorKind::Drop(drop)     => { next.push(drop.target); }
+            MirTerminatorKind::Assert(made)   => { next.push(made.target); }
+            _ => { }
+        }
+        match (this.unwind()) {
+            Option::Some(MirUnwind::Cleanup(block)) => { next.push(block); }
+            _                                       => { }
+        }
+        return next;
+    }
+
+    /// Go to `blocks[b]` wherever this goes to `b`.
+    retarget(mut &this, blocks: &[MirBlockId]) -> void {
+        match (&this) {
+            MirTerminatorKind::Goto(mut block) => { block = blocks[block.index as i64]; }
+            MirTerminatorKind::Switch(choice)  => {
+                for (mut i: i64 = 0; i < choice.targets.length(); i++) {
+                    choice.targets[i].block = blocks[choice.targets[i].block.index as i64];
+                }
+                choice.otherwise = blocks[choice.otherwise.index as i64];
+            }
+            MirTerminatorKind::Call(call)      => {
+                match (call.target) {
+                    Option::Some(block) => { call.target = Option::Some(blocks[block.index as i64]); }
+                    Option::None        => { }
+                }
+                call.unwind = call.unwind.retargeted(blocks);
+            }
+            MirTerminatorKind::Drop(drop)      => {
+                drop.target = blocks[drop.target.index as i64];
+                drop.unwind = drop.unwind.retargeted(blocks);
+            }
+            MirTerminatorKind::Assert(made)    => {
+                made.target = blocks[made.target.index as i64];
+                made.unwind = made.unwind.retargeted(blocks);
+            }
+            _ => { }
+        }
+    }
+}
+
+type struct MirSwitch {
+    value:     MirOperand;
+    targets:   [MirSwitchTarget];
+    otherwise: MirBlockId;
+}
+
+type struct MirSwitchTarget {
+    /// The bits of the value, its type's sign carried to 128.
+    value: u128;
+    block: MirBlockId;
+}
+
+type struct MirCall {
+    callee:      MirCallee;
+    /// In the order of the parameters, the receiver first.
+    arguments:   [MirOperand];
+    /// Where the result goes.
+    destination: MirPlace;
+    /// Where a return goes on; none for a call that never returns.
+    target:      Option<MirBlockId>;
+    unwind:      MirUnwind;
+}
+
+type enum MirCallee {
+    Function(OverloadId);
+    /// An operation of the compiler's that does not simply go on: it ends
+    /// the program or catches a panic.
+    Intrinsic(IntrinsicKind, OverloadId);
+    /// The method at a position of a trait, found through the table of the
+    /// trait object that is the first argument.
+    Object(DefId, i64);
+    Value(MirOperand);
+    /// The runtime's allocator, for a program with no other.
+    Allocate;
+    Deallocate;
+}
+
+type struct MirDrop {
+    place:  MirPlace;
+    target: MirBlockId;
+    unwind: MirUnwind;
+}
+
+type struct MirAssert {
+    condition: MirOperand;
+    expected:  boolean;
+    check:     MirCheck;
+    target:    MirBlockId;
+    unwind:    MirUnwind;
+}
+
+/// What a panic reports when its assertion fails.
+type enum MirCheck {
+    /// An index, and the length it is not below.
+    Bounds(MirOperand, MirOperand);
+    DivisionByZero;
+    DivisionOverflow;
+    /// A shift's amount, and the width it is not below.
+    ShiftAmount(MirOperand, u64);
+    /// Arithmetic whose result does not fit.
+    Overflow(BinaryOperation);
+    NegationOverflow;
+    /// A `match` whose value no arm takes.
+    NoArmMatched;
+}
+
+/// What happens when an operation panics.
+type enum MirUnwind {
+    /// The caller unwinds: there is nothing to release here.
+    Continue;
+    Cleanup(MirBlockId);
+    /// A panic ends the program, or the operation never panics.
+    Unreachable;
+    /// A second panic, while unwinding from the first, ends the program.
+    Terminate;
+}
+
+implement enum MirUnwind {
+    private retargeted(&this, blocks: &[MirBlockId]) -> MirUnwind {
+        return match (this) {
+            MirUnwind::Cleanup(block) => { MirUnwind::Cleanup(blocks[block.index as i64]) }
+            MirUnwind::Continue       => { MirUnwind::Continue }
+            MirUnwind::Unreachable    => { MirUnwind::Unreachable }
+            MirUnwind::Terminate      => { MirUnwind::Terminate }
+        };
+    }
+}

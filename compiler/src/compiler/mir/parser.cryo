@@ -1,0 +1,806 @@
+/// Reads the text `MirPrinter` writes back into MIR.
+///
+/// The text names the types, functions and globals of a program, so it is
+/// read beside the program it was written for.  A comment is `//` and the
+/// rest of its line.  Nothing read knows where in the source it comes from.
+
+namespace compiler::mir::parser;
+
+import compiler::ast::declaration::{ DeclarationNode, ImplBlock };
+import compiler::ast::statement::{ AsmConstraintKind, AsmDialect };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::body::{ BodyOwner, NestedId };
+import compiler::hir::conversion::{ Conversion };
+import compiler::hir::expression::{ AssemblyPiece, BinaryOperation, UnaryOperation };
+import compiler::hir::names::{ NamedProgram, NamedTraitMethod, ProgramNames };
+import compiler::lex::lexer::{ Lexer };
+import compiler::mir::body::{
+    MirBlock, MirBlockId, MirBody, MirLocal, MirLocalId, MirLocalKind, MirOrigin, MirPhase, MirScopeId, MirSourceScope, MirVariable
+};
+import compiler::mir::instruction::{
+    MirAggregateKind, MirAssembly, MirAssemblyOperand, MirAssemblyValue, MirAssert, MirCall, MirCallee, MirCheck, MirConstant,
+    MirConstantValue, MirDrop, MirOperand, MirPlace, MirProjection, MirRvalue, MirStatement, MirStatementKind, MirSwitch,
+    MirSwitchTarget, MirTerminator, MirTerminatorKind, MirUnwind
+};
+import compiler::resolver::decl_index::{ OverloadId };
+import compiler::resolver::res::{ DefId };
+import compiler::types::{ TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::trait_checker::{ TraitChecker };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::collections::string::{ String };
+import std::core::{ TryFrom };
+import std::fmt::{ Display };
+
+/// Why a text is not MIR, and the line that says so.
+type struct MirTextFault {
+    line:   i64;
+    reason: String;
+}
+
+type struct MirParser {
+    ctx:     mut CompilationContext*;
+    arena:   mut TypeArena*;
+    names:   ProgramNames;
+    program: NamedProgram*;
+    text:    Str;
+    at:      i64;
+    body:    MirBody;
+
+    /// The bodies `text` writes, in its order, for the program `program`
+    /// names.
+    static parse(ctx: mut CompilationContext*, program: NamedProgram*, text: Str) -> Result<[MirBody], MirTextFault> {
+        mut bodies: [MirBody] = [];
+        mut at: i64 = 0;
+        loop {
+            mut parser: MirParser = MirParser::starting(ctx, program, text, at);
+            parser.skip();
+            if (parser.at >= text.length()) { return Result::Ok(bodies); }
+            parser.whole()?;
+            at = parser.at;
+            bodies.push(parser.body);
+        }
+    }
+
+    private static starting(ctx: mut CompilationContext*, program: NamedProgram*, text: Str, at: i64) -> MirParser {
+        mut body: MirBody = MirBody::new(BodyOwner::Lambda);
+        body.source_scopes.push(MirSourceScope { parent: Option::None, span: SourceSpan::none() });
+        return MirParser {
+            ctx: ctx, arena: ctx.type_arena, names: ProgramNames { ctx: ctx }, program: program, text: text, at: at, body: body,
+        };
+    }
+
+    // ---- The text ----
+
+    private fault<T>(&this, reason: T) -> MirTextFault where T: Display {
+        mut line: i64 = 1;
+        for (mut i: i64 = 0; i < this.at && i < this.text.length(); i++) {
+            if (this.byte(i) == '\n') { line += 1; }
+        }
+        return MirTextFault { line: line, reason: String::from(f"{reason}") };
+    }
+
+    /// The character at `at`, a NUL past the end.
+    private byte(&this, at: i64) -> char {
+        return match (this.text.byte_at(at)) {
+            Option::Some(byte) => { byte as char }
+            Option::None       => { '\0' }
+        };
+    }
+
+    /// Go past spaces and comments.
+    private skip(mut &this) -> void {
+        while (this.at < this.text.length()) {
+            const next: char = this.byte(this.at);
+            if (next == '/' && this.byte(this.at + 1) == '/') {
+                while (this.at < this.text.length() && this.byte(this.at) != '\n') { this.at += 1; }
+            }
+            else if (next == ' ' || next == '\n' || next == '\r' || next == '\t') { this.at += 1; }
+            else { return; }
+        }
+    }
+
+    /// Whether `written` stands right here.
+    private stands(&this, written: Str) -> boolean {
+        return this.text.byte_substring(this.at, this.text.length()).starts_with(written);
+    }
+
+    /// Go past `written` if it stands right here.
+    private adjacent(mut &this, written: Str) -> boolean {
+        if (!this.stands(written)) { return false; }
+        this.at += written.length();
+        return true;
+    }
+
+    /// Go past `written` if it comes next.
+    private take(mut &this, written: Str) -> boolean {
+        this.skip();
+        return this.adjacent(written);
+    }
+
+    private need(mut &this, written: Str) -> Result<(), MirTextFault> {
+        if (this.take(written)) { return Result::Ok(()); }
+        return Result::Err(this.fault(f"`{written}` is missing"));
+    }
+
+    private static in_name(c: char) -> boolean {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c as u8 >= 128;
+    }
+
+    /// The name that comes next.
+    private word(mut &this) -> Result<Str, MirTextFault> {
+        this.skip();
+        const start: i64 = this.at;
+        while (MirParser::in_name(this.byte(this.at))) { this.at += 1; }
+        if (this.at == start) { return Result::Err(this.fault("a name is missing")); }
+        return Result::Ok(this.text.byte_substring(start, this.at));
+    }
+
+    /// The operation that comes next, up to a space or a closing parenthesis.
+    private operator(mut &this) -> Str {
+        this.skip();
+        const start: i64 = this.at;
+        this.adjacent("string ");
+        while (this.at < this.text.length() && this.byte(this.at) != ' ' && this.byte(this.at) != ')') { this.at += 1; }
+        return this.text.byte_substring(start, this.at);
+    }
+
+    /// The digits that stand right here, a sign before them.
+    private digits<T>(mut &this) -> Result<T, MirTextFault> where T: TryFrom<Str> {
+        const start: i64 = this.at;
+        this.adjacent("-");
+        while (this.byte(this.at) >= '0' && this.byte(this.at) <= '9') { this.at += 1; }
+        return match (this.text.byte_substring(start, this.at).parse::<T>()) {
+            Result::Ok(value) => { Result::Ok(value) }
+            Result::Err(_)    => { Result::Err(this.fault("a number is missing")) }
+        };
+    }
+
+    /// The spelling of a type or a function that comes next.  It holds
+    /// brackets and what is between them; outside them it ends at a comma, a
+    /// semicolon, a closing bracket, a colon with a space after it, before
+    /// ` {` and ` by `, and at the parenthesis that opens a call's arguments.
+    private spelling(mut &this) -> Str {
+        this.skip();
+        const start: i64 = this.at;
+        mut depth: i64 = 0;
+        while (this.at < this.text.length()) {
+            const next: char = this.byte(this.at);
+            const before: char = if (this.at > start) { this.byte(this.at - 1) } else { ' ' };
+            if (next == '(' || next == '[' || next == '<') {
+                const opens_arguments: boolean = next == '(' && (MirParser::in_name(before) || before == '>' || before == ']');
+                if (depth == 0 && opens_arguments) { break; }
+                depth += 1;
+            }
+            else if (next == ')' || next == ']' || (next == '>' && before != '-')) {
+                if (depth == 0) { break; }
+                depth -= 1;
+            }
+            else if (depth == 0) {
+                if (next == ',' || next == ';') { break; }
+                if (next == ':' && this.byte(this.at + 1) == ' ') { break; }
+                if (next == ' ' && (this.byte(this.at + 1) == '{' || this.stands(" by "))) { break; }
+            }
+            this.at += 1;
+        }
+        return this.text.byte_substring(start, this.at);
+    }
+
+    /// What `found` says `name` is called by, a `what` of the program.
+    private named<T>(&this, found: Option<Option<T>>, what: string, name: Str) -> Result<T, MirTextFault> where T: Copy {
+        return match (found) {
+            Option::Some(Option::Some(only)) => { Result::Ok(only) }
+            Option::Some(Option::None)       => { Result::Err(this.fault(f"more than one {what} is called `{name}`")) }
+            Option::None                     => { Result::Err(this.fault(f"there is no {what} `{name}`")) }
+        };
+    }
+
+    private type_name(mut &this) -> Result<TypeRef, MirTextFault> {
+        const name: Str = this.spelling();
+        return this.named(this.program.types.get(name), "type", name);
+    }
+
+    private function_name(mut &this) -> Result<OverloadId, MirTextFault> {
+        const name: Str = this.spelling();
+        return this.named(this.program.functions.get(name), "function", name);
+    }
+
+    private global_name(mut &this) -> Result<DefId, MirTextFault> {
+        const name: Str = this.spelling();
+        return this.named(this.program.globals.get(name), "global", name);
+    }
+
+    // ---- The body ----
+
+    private whole(mut &this) -> Result<(), MirTextFault> {
+        const phase: Str = this.word()?;
+        this.body.phase = match (MirPhase::named(phase)) {
+            Option::Some(reached) => { reached }
+            Option::None          => { return Result::Err(this.fault(f"`{phase}` is no phase")); }
+        };
+        if (this.take("function "))    { this.body.owner = BodyOwner::Function(this.function_name()?); }
+        else if (this.take("global ")) { this.body.owner = BodyOwner::Global(this.global_name()?); }
+        else                           { this.need("lambda ")?; }
+        this.body.locals.push(MirLocal {
+            kind: MirLocalKind::Result, local_type: TypeRef::invalid(), mutable: true, span: SourceSpan::none(),
+        });
+        this.need("(")?;
+        while (!this.take(")")) {
+            if (this.body.argument_count > 0) { this.need(",")?; }
+            if (!this.stands_variadic()?) {
+                this.declared(MirLocalKind::Argument)?;
+                this.body.argument_count += 1;
+            }
+        }
+        this.need("->")?;
+        this.body.locals[0].local_type = this.type_name()?;
+        this.need("{")?;
+        while (true) {
+            if (this.take("variable "))       { this.declared(MirLocalKind::Variable)?; }
+            else if (this.take("temporary ")) { this.declared(MirLocalKind::Temporary)?; }
+            else if (this.take("flag "))      { this.declared(MirLocalKind::DropFlag)?; }
+            else { break; }
+            this.need(";")?;
+        }
+        while (this.take("name ")) {
+            const name: Str = this.word()?;
+            this.need("=")?;
+            const place: MirPlace = this.place()?;
+            this.need(";")?;
+            this.body.variables.push(MirVariable { name: this.ctx.intern_table.intern(name), place: place, scope: MirScopeId { index: 0 } });
+        }
+        this.skip();
+        while (!this.stands("bb") && !this.stands("cleanup ") && !this.stands("}")) {
+            mut inner: MirParser = MirParser::starting(this.ctx, this.program, this.text, this.at);
+            inner.whole()?;
+            this.at = inner.at;
+            this.body.nested.push(inner.body);
+            this.skip();
+        }
+        while (!this.take("}")) { this.block()?; }
+        if (this.body.blocks.is_empty()) { return Result::Err(this.fault("the body has no block")); }
+        return Result::Ok(());
+    }
+
+    /// Whether the list of a variadic function's other arguments comes next,
+    /// which it then goes past.
+    private stands_variadic(mut &this) -> Result<boolean, MirTextFault> {
+        const start: i64 = this.at;
+        if (this.take("_")) {
+            const list: u32 = this.digits::<u32>()?;
+            if (this.adjacent("...")) {
+                this.body.variadic = Option::Some(MirLocalId { index: list });
+                return Result::Ok(true);
+            }
+        }
+        this.at = start;
+        return Result::Ok(false);
+    }
+
+    /// A local where it is declared, at the position its number says.
+    private declared(mut &this, kind: MirLocalKind) -> Result<(), MirTextFault> {
+        const mutable: boolean = this.take("mut ");
+        this.need("_")?;
+        const index: i64 = this.digits::<i64>()?;
+        if (index != this.body.locals.length()) { return Result::Err(this.fault(f"_{index} is declared where _{this.body.locals.length()} is next")); }
+        this.need(":")?;
+        const held: TypeRef = this.type_name()?;
+        this.body.locals.push(MirLocal { kind: kind, local_type: held, mutable: mutable, span: SourceSpan::none() });
+        return Result::Ok(());
+    }
+
+    private local(mut &this) -> Result<MirLocalId, MirTextFault> {
+        this.need("_")?;
+        const index: u32 = this.digits::<u32>()?;
+        if (index as i64 >= this.body.locals.length()) { return Result::Err(this.fault(f"_{index} is not declared")); }
+        return Result::Ok(MirLocalId { index: index });
+    }
+
+    private target(mut &this) -> Result<MirBlockId, MirTextFault> {
+        this.need("bb")?;
+        return Result::Ok(MirBlockId { index: this.digits::<u32>()? });
+    }
+
+    private static nowhere() -> MirOrigin { return MirOrigin { span: SourceSpan::none(), scope: MirScopeId { index: 0 } }; }
+
+    private block(mut &this) -> Result<(), MirTextFault> {
+        const cleanup: boolean = this.take("cleanup ");
+        const id: MirBlockId = this.target()?;
+        if (id.index as i64 != this.body.blocks.length()) {
+            return Result::Err(this.fault(f"bb{id.index} is written where bb{this.body.blocks.length()} is next"));
+        }
+        this.need(":")?;
+        this.need("{")?;
+        mut statements: [MirStatement] = [];
+        loop {
+            const ended: Option<MirTerminatorKind> = this.terminator()?;
+            if (ended.is_some()) {
+                this.need(";")?;
+                this.need("}")?;
+                this.body.blocks.push(MirBlock {
+                    statements: statements, terminator: MirTerminator { kind: ended.unwrap(), origin: MirParser::nowhere() }, cleanup: cleanup,
+                });
+                return Result::Ok(());
+            }
+            statements.push(MirStatement { kind: this.statement()?, origin: MirParser::nowhere() });
+            this.need(";")?;
+        }
+    }
+
+    // ---- Places and values ----
+
+    private place(mut &this) -> Result<MirPlace, MirTextFault> {
+        mut place: MirPlace = this.start_of_place()?;
+        loop {
+            if (this.adjacent(".")) { place = place.field(this.field_of(&place)?); }
+            else if (this.adjacent("[")) {
+                if (this.stands("_")) { place = place.then(MirProjection::Index(this.local()?)); }
+                else { place = place.then(MirProjection::ConstantIndex(this.digits::<u64>()?)); }
+                this.need("]")?;
+            }
+            else { return Result::Ok(place); }
+        }
+    }
+
+    /// A place up to its first field or index.
+    private start_of_place(mut &this) -> Result<MirPlace, MirTextFault> {
+        if (!this.take("(")) { return Result::Ok(MirPlace::of(this.local()?)); }
+        if (this.adjacent("*")) {
+            const address: MirPlace = this.place()?;
+            this.need(")")?;
+            return Result::Ok(address.dereferenced());
+        }
+        const whole: MirPlace = this.place()?;
+        this.need("as")?;
+        const variant: i64 = this.variant_of(this.body.type_of_place(this.arena, &whole))?;
+        this.need(")")?;
+        return Result::Ok(whole.then(MirProjection::Downcast(variant)));
+    }
+
+    /// The position of the field that comes next in what `place` holds.
+    private field_of(mut &this, place: &MirPlace) -> Result<i64, MirTextFault> {
+        if (this.byte(this.at) >= '0' && this.byte(this.at) <= '9') { return this.digits::<i64>(); }
+        return this.field(this.body.type_of_place(this.arena, place));
+    }
+
+    private field(mut &this, owner: TypeRef) -> Result<i64, MirTextFault> {
+        const name: Str = this.word()?;
+        if (this.arena.kind_of(owner) == TypeKind::Struct) {
+            const count: i64 = this.arena.lookup(owner).as_struct().fields.length();
+            for (mut i: i64 = 0; i < count; i++) {
+                if (this.names.field(owner, i).as_str() == name) { return Result::Ok(i); }
+            }
+        }
+        return Result::Err(this.fault(f"`{this.names.type_name(owner)}` has no field `{name}`"));
+    }
+
+    private variant_of(mut &this, owner: TypeRef) -> Result<i64, MirTextFault> {
+        const name: Str = this.word()?;
+        if (this.arena.kind_of(owner) == TypeKind::Enum) {
+            const count: i64 = this.arena.lookup(owner).as_enum().variants.length();
+            for (mut i: i64 = 0; i < count; i++) {
+                if (Str::new(this.names.variant(owner, i)) == name) { return Result::Ok(i); }
+            }
+        }
+        return Result::Err(this.fault(f"`{this.names.type_name(owner)}` has no variant `{name}`"));
+    }
+
+    private operand(mut &this) -> Result<MirOperand, MirTextFault> {
+        if (this.take("copy ")) { return Result::Ok(MirOperand::Copy(this.place()?)); }
+        if (this.take("move ")) { return Result::Ok(MirOperand::Move(this.place()?)); }
+        if (this.take("take ")) { return Result::Ok(MirOperand::Take(this.place()?)); }
+        return Result::Ok(MirOperand::Constant(this.constant()?));
+    }
+
+    /// Operands up to `close`, which it goes past.
+    private operands(mut &this, close: Str) -> Result<[MirOperand], MirTextFault> {
+        mut operands: [MirOperand] = [];
+        while (!this.take(close)) {
+            if (!operands.is_empty()) { this.need(",")?; }
+            operands.push(this.operand()?);
+        }
+        return Result::Ok(operands);
+    }
+
+    private constant(mut &this) -> Result<MirConstant, MirTextFault> {
+        this.skip();
+        if (this.take("(null:"))     { return this.constant_typed(MirConstantValue::Null); }
+        if (this.take("(function ")) {
+            const entry: OverloadId = this.function_name()?;
+            this.need(":")?;
+            return this.constant_typed(MirConstantValue::Function(entry));
+        }
+        if (this.take("(global "))   {
+            const definition: DefId = this.global_name()?;
+            this.need(":")?;
+            return this.constant_typed(MirConstantValue::Global(definition));
+        }
+        if (this.take("(lambda "))   {
+            const nested: NestedId = NestedId { index: this.digits::<u32>()? };
+            this.need(":")?;
+            return this.constant_typed(MirConstantValue::Lambda(nested));
+        }
+        if (this.take("\""))         {
+            const text: String = Lexer::process_escape_sequences(this.quoted()?);
+            const length: i64 = text.length();
+            return Result::Ok(MirConstant { value: MirConstantValue::String(text.into_raw(), length), constant_type: this.arena.get_string() });
+        }
+        if (this.take("'"))          {
+            const value: u32 = this.byte(this.at) as u32;
+            this.at += 1;
+            this.need("'")?;
+            return Result::Ok(MirConstant { value: MirConstantValue::Character(value), constant_type: this.arena.get_char() });
+        }
+        if (this.take("char("))      {
+            const value: u32 = this.digits::<u32>()?;
+            this.need(")")?;
+            return Result::Ok(MirConstant { value: MirConstantValue::Character(value), constant_type: this.arena.get_char() });
+        }
+        if (this.stands("-") || (this.byte(this.at) >= '0' && this.byte(this.at) <= '9')) { return this.number(); }
+        const word: Str = this.word()?;
+        return match (word) {
+            "true"  => { Result::Ok(MirConstant { value: MirConstantValue::Boolean(true), constant_type: this.arena.get_bool() }) }
+            "false" => { Result::Ok(MirConstant { value: MirConstantValue::Boolean(false), constant_type: this.arena.get_bool() }) }
+            "unit"  => { Result::Ok(MirConstant { value: MirConstantValue::Unit, constant_type: this.arena.get_unit() }) }
+            "void"  => { Result::Ok(MirConstant { value: MirConstantValue::Unit, constant_type: this.arena.get_void() }) }
+            _       => { Result::Err(this.fault(f"`{word}` is no value")) }
+        };
+    }
+
+    /// The type after a constant's colon, and the parenthesis that ends it.
+    private constant_typed(mut &this, value: MirConstantValue) -> Result<MirConstant, MirTextFault> {
+        const held: TypeRef = this.type_name()?;
+        this.need(")")?;
+        return Result::Ok(MirConstant { value: value, constant_type: held });
+    }
+
+    /// The text up to the quote that ends it, its escapes as written.
+    private quoted(mut &this) -> Result<string, MirTextFault> {
+        const start: i64 = this.at;
+        while (this.byte(this.at) != '"') {
+            if (this.at >= this.text.length()) { return Result::Err(this.fault("a text does not end")); }
+            this.at += if (this.byte(this.at) == '\\') { 2 } else { 1 };
+        }
+        this.at += 1;
+        return Result::Ok(String::from(this.text.byte_substring(start, this.at - 1)).into_raw());
+    }
+
+    /// A number with its type after it.
+    private number(mut &this) -> Result<MirConstant, MirTextFault> {
+        const start: i64 = this.at;
+        this.adjacent("-");
+        while (this.in_number()) { this.at += 1; }
+        const end: i64 = this.at;
+        const name: Str = this.word()?;
+        const held: TypeRef = this.named(this.program.types.get(name), "type", name)?;
+        const after: i64 = this.at;
+        if (this.arena.kind_of(held) != TypeKind::Float) {
+            this.at = start;
+            const bits: u128 = this.bits(held)?;
+            this.at = after;
+            return Result::Ok(MirConstant { value: MirConstantValue::Integer(bits), constant_type: held });
+        }
+        return match (this.text.byte_substring(start, end).parse::<f64>()) {
+            Result::Ok(value) => { Result::Ok(MirConstant { value: MirConstantValue::Float(value), constant_type: held }) }
+            Result::Err(_)    => { Result::Err(this.fault("a number is missing")) }
+        };
+    }
+
+    /// Whether the character here goes on with a number: a digit, the
+    /// point, or an exponent's letter and sign.
+    private in_number(&this) -> boolean {
+        const here: char = this.byte(this.at);
+        const exponent: boolean = this.byte(this.at - 1) == 'e';
+        return (here >= '0' && here <= '9') || here == '.' || here == 'e' || (exponent && (here == '-' || here == '+'));
+    }
+
+    /// The bits of the integer that stands here, of type `held`.
+    private bits(mut &this, held: TypeRef) -> Result<u128, MirTextFault> {
+        const t: Type* = this.arena.lookup(held);
+        if (t != null && t.kind == TypeKind::Int && t.int_kind().is_signed()) { return Result::Ok(this.digits::<i128>()? as u128); }
+        return this.digits::<u128>();
+    }
+
+    /// A value of type `held`.
+    private rvalue(mut &this, held: TypeRef) -> Result<MirRvalue, MirTextFault> {
+        if (this.take("&"))             { return Result::Ok(MirRvalue::AddressOf(this.place()?)); }
+        if (this.take("negate "))       { return Result::Ok(MirRvalue::Unary(UnaryOperation::Negate, this.operand()?)); }
+        if (this.take("not "))          { return Result::Ok(MirRvalue::Unary(UnaryOperation::Not, this.operand()?)); }
+        if (this.take("complement "))   { return Result::Ok(MirRvalue::Unary(UnaryOperation::Complement, this.operand()?)); }
+        if (this.take("discriminant ")) { return Result::Ok(MirRvalue::Discriminant(this.place()?)); }
+        if (this.take("repeat "))       { return Result::Ok(MirRvalue::Repeat(this.operand()?)); }
+        if (this.take("sizeof("))         { return Result::Ok(MirRvalue::SizeOf(this.measured()?)); }
+        if (this.take("alignof("))        { return Result::Ok(MirRvalue::AlignOf(this.measured()?)); }
+        if (this.take("storage_sizeof(")) { return Result::Ok(MirRvalue::StorageSizeOf(this.measured()?)); }
+        if (this.take("intrinsic "))    {
+            const entry: OverloadId = this.function_name()?;
+            this.need("(")?;
+            return Result::Ok(MirRvalue::Intrinsic(this.ctx.decl_index.entry_intrinsic_kind(entry), entry, this.operands(")")?));
+        }
+        if (this.take("variant "))      {
+            const variant: i64 = this.variant_of(held)?;
+            this.need("(")?;
+            return Result::Ok(MirRvalue::Aggregate(MirAggregateKind::Variant(variant), this.operands(")")?));
+        }
+        if (this.take("struct {"))      { return this.fields(held); }
+        if (this.take("["))             { return Result::Ok(MirRvalue::Aggregate(MirAggregateKind::Whole, this.operands("]")?)); }
+        const constant: boolean = this.stands("(null:") || this.stands("(function ") || this.stands("(lambda ") || this.stands("(global ");
+        if (!constant && this.take("(")) { return Result::Ok(MirRvalue::Aggregate(MirAggregateKind::Whole, this.operands(")")?)); }
+        if (this.take("checked "))      {
+            const left: MirOperand = this.operand()?;
+            const operation: BinaryOperation = this.operation()?;
+            return Result::Ok(MirRvalue::CheckedBinary(operation, left, this.operand()?));
+        }
+        const first: MirOperand = this.operand()?;
+        if (this.take("as "))           {
+            const target: TypeRef = this.type_name()?;
+            this.need("by ")?;
+            const conversion: Conversion = this.conversion(this.body.type_of_operand(this.arena, &first), target)?;
+            return Result::Ok(MirRvalue::Convert(first, conversion));
+        }
+        this.skip();
+        if (this.stands(";"))           { return Result::Ok(MirRvalue::Use(first)); }
+        const operation: BinaryOperation = this.operation()?;
+        return Result::Ok(MirRvalue::Binary(operation, first, this.operand()?));
+    }
+
+    /// The type in an operation's parentheses, past the one that opens them.
+    private measured(mut &this) -> Result<TypeRef, MirTextFault> {
+        const measured: TypeRef = this.type_name()?;
+        this.need(")")?;
+        return Result::Ok(measured);
+    }
+
+    private operation(mut &this) -> Result<BinaryOperation, MirTextFault> {
+        const written: Str = this.operator();
+        return match (BinaryOperation::named(written)) {
+            Option::Some(operation) => { Result::Ok(operation) }
+            Option::None            => { Result::Err(this.fault(f"`{written}` is no operation")) }
+        };
+    }
+
+    private conversion(mut &this, from: TypeRef, to: TypeRef) -> Result<Conversion, MirTextFault> {
+        const written: Str = this.word()?;
+        if (written == "object") {
+            const object: Type* = this.arena.lookup(to);
+            if (object == null || object.kind != TypeKind::Object) {
+                return Result::Err(this.fault(f"`{this.names.type_name(to)}` is no trait object"));
+            }
+            const checker: TraitChecker = TraitChecker::new(
+                this.arena, this.ctx.generic_registry, this.ctx.intern_table, this.ctx.diagnostics, this.ctx.type_resolver);
+            const implementation: ImplBlock* = DeclarationNode::impl_of(checker.object_implementation(object.as_object(), this.arena.pointee_of(from)));
+            if (implementation == null) {
+                return Result::Err(this.fault(f"no implementation makes a `{this.names.type_name(from)}` a `{this.names.type_name(to)}`"));
+            }
+            return Result::Ok(Conversion::Object(implementation));
+        }
+        return match (Conversion::named(written)) {
+            Option::Some(conversion) => { Result::Ok(conversion) }
+            Option::None             => { Result::Err(this.fault(f"`{written}` is no conversion")) }
+        };
+    }
+
+    /// A struct's fields, every one in order, or the one field of a union
+    /// that is written.
+    private fields(mut &this, held: TypeRef) -> Result<MirRvalue, MirTextFault> {
+        const owner: Type* = this.arena.lookup(held);
+        const one_of: boolean = owner != null && owner.kind == TypeKind::Struct && owner.as_struct().is_union;
+        mut written: i64 = 0;
+        mut operands: [MirOperand] = [];
+        while (!this.take("}")) {
+            if (!operands.is_empty()) { this.need(",")?; }
+            written = this.field(held)?;
+            if (!one_of && written != operands.length()) { return Result::Err(this.fault("a struct's fields are not in their order")); }
+            this.need(":")?;
+            operands.push(this.operand()?);
+        }
+        return Result::Ok(MirRvalue::Aggregate(if (one_of) { MirAggregateKind::UnionField(written) } else { MirAggregateKind::Whole }, operands));
+    }
+
+    // ---- Instructions ----
+
+    private statement(mut &this) -> Result<MirStatementKind, MirTextFault> {
+        if (this.take("nothing"))          { return Result::Ok(MirStatementKind::Nop); }
+        if (this.take("live "))            { return Result::Ok(MirStatementKind::StorageLive(this.local()?)); }
+        if (this.take("dead "))            { return Result::Ok(MirStatementKind::StorageDead(this.local()?)); }
+        if (this.take("begin_arguments ")) { return Result::Ok(MirStatementKind::BeginArguments(this.local()?)); }
+        if (this.take("end_arguments "))   { return Result::Ok(MirStatementKind::EndArguments(this.local()?)); }
+        if (this.take("asm "))             { return Result::Ok(MirStatementKind::Assembly(this.assembly()?)); }
+        const place: MirPlace = this.place()?;
+        this.need("=")?;
+        if (this.take("displace ")) {
+            if (!place.is_local()) { return Result::Err(this.fault("a value is displaced into a part of a local")); }
+            return Result::Ok(MirStatementKind::Displace(place.local, this.place()?));
+        }
+        const value: MirRvalue = this.rvalue(this.body.type_of_place(this.arena, &place))?;
+        return Result::Ok(MirStatementKind::Assign(place, value));
+    }
+
+    private assembly(mut &this) -> Result<MirAssembly, MirTextFault> {
+        const dialect: AsmDialect = if (this.take("intel ")) { AsmDialect::Intel } else { AsmDialect::ATT };
+        if (dialect == AsmDialect::ATT) { this.need("att ")?; }
+        this.need("(\"")?;
+        mut assembly: MirAssembly = MirAssembly { dialect: dialect, pieces: this.pieces()?, operands: [], clobbers: [] };
+        while (!this.take(")")) {
+            this.need(",")?;
+            if (this.take("clobber \"")) { assembly.clobbers.push(this.quoted()?); }
+            else { assembly.operands.push(this.assembly_operand()?); }
+        }
+        return Result::Ok(assembly);
+    }
+
+    /// An assembly's text, past the quote that opens it: `\{0}` stands for
+    /// its first operand.
+    private pieces(mut &this) -> Result<[AssemblyPiece], MirTextFault> {
+        mut pieces: [AssemblyPiece] = [];
+        mut start: i64 = this.at;
+        loop {
+            if (this.at >= this.text.length()) { return Result::Err(this.fault("a text does not end")); }
+            const operand: boolean = this.stands("\\{");
+            if (!operand && this.byte(this.at) != '"') {
+                this.at += if (this.byte(this.at) == '\\') { 2 } else { 1 };
+                continue;
+            }
+            if (this.at > start) {
+                const text: String = String::from(this.text.byte_substring(start, this.at));
+                pieces.push(AssemblyPiece::Text(Lexer::process_escape_sequences(text.into_raw()).into_raw()));
+            }
+            if (!operand) {
+                this.at += 1;
+                return Result::Ok(pieces);
+            }
+            this.at += 2;
+            pieces.push(AssemblyPiece::Operand(this.digits::<i64>()?));
+            this.need("}")?;
+            start = this.at;
+        }
+    }
+
+    private assembly_operand(mut &this) -> Result<MirAssemblyOperand, MirTextFault> {
+        const both: boolean = this.take("inout");
+        const reads: boolean = !both && this.take("in");
+        if (!both && !reads) { this.need("out")?; }
+        mut register: string = "";
+        mut constraint: AsmConstraintKind = AsmConstraintKind::Reg;
+        if (this.take("(mem)"))      { constraint = AsmConstraintKind::Memory; }
+        else if (this.take("(imm)")) { constraint = AsmConstraintKind::Imm; }
+        else if (this.take("(register \"")) {
+            constraint = AsmConstraintKind::Pinned;
+            register = this.quoted()?;
+            this.need(")")?;
+        }
+        else { this.need("(reg)")?; }
+        const value: MirAssemblyValue =
+            if (both) { MirAssemblyValue::ReadWrite(this.place()?) }
+            else {
+                match (reads) {
+                    true  => { MirAssemblyValue::Read(this.operand()?) }
+                    false => { MirAssemblyValue::Write(this.place()?) }
+                }
+            };
+        return Result::Ok(MirAssemblyOperand { value: value, constraint: constraint, register: register });
+    }
+
+    /// The way the block ends, if that is what comes next.
+    private terminator(mut &this) -> Result<Option<MirTerminatorKind>, MirTextFault> {
+        if (this.take("return"))      { return Result::Ok(Option::Some(MirTerminatorKind::Return)); }
+        if (this.take("unreachable")) { return Result::Ok(Option::Some(MirTerminatorKind::Unreachable)); }
+        if (this.take("resume"))      { return Result::Ok(Option::Some(MirTerminatorKind::Resume)); }
+        if (this.take("goto "))       { return Result::Ok(Option::Some(MirTerminatorKind::Goto(this.target()?))); }
+        if (this.take("switch "))     { return Result::Ok(Option::Some(MirTerminatorKind::Switch(this.choice()?))); }
+        if (this.take("drop "))       {
+            const place: MirPlace = this.place()?;
+            this.need("->")?;
+            const target: MirBlockId = this.target()?;
+            return Result::Ok(Option::Some(MirTerminatorKind::Drop(MirDrop { place: place, target: target, unwind: this.unwind()? })));
+        }
+        if (this.take("assert "))     { return Result::Ok(Option::Some(MirTerminatorKind::Assert(this.assertion()?))); }
+        const start: i64 = this.at;
+        if (!this.stands("_") && !this.stands("(")) { return Result::Ok(Option::None); }
+        const destination: MirPlace = this.place()?;
+        if (this.take("=") && this.take("call ")) { return Result::Ok(Option::Some(MirTerminatorKind::Call(this.call(destination)?))); }
+        this.at = start;
+        return Result::Ok(Option::None);
+    }
+
+    private choice(mut &this) -> Result<MirSwitch, MirTextFault> {
+        const value: MirOperand = this.operand()?;
+        const held: TypeRef = this.body.type_of_operand(this.arena, &value);
+        mut targets: [MirSwitchTarget] = [];
+        this.need("[")?;
+        while (!this.take("else:")) {
+            this.skip();
+            const bits: u128 = this.bits(held)?;
+            this.need(":")?;
+            targets.push(MirSwitchTarget { value: bits, block: this.target()? });
+            this.need(",")?;
+        }
+        const otherwise: MirBlockId = this.target()?;
+        this.need("]")?;
+        return Result::Ok(MirSwitch { value: value, targets: targets, otherwise: otherwise });
+    }
+
+    private call(mut &this, destination: MirPlace) -> Result<MirCall, MirTextFault> {
+        const callee: MirCallee = this.callee()?;
+        this.need("(")?;
+        const arguments: [MirOperand] = this.operands(")")?;
+        this.need("->")?;
+        const target: Option<MirBlockId> = if (this.take("never")) { Option::None } else { Option::Some(this.target()?) };
+        return Result::Ok(MirCall { callee: callee, arguments: arguments, destination: destination, target: target, unwind: this.unwind()? });
+    }
+
+    private callee(mut &this) -> Result<MirCallee, MirTextFault> {
+        if (this.take("allocate"))   { return Result::Ok(MirCallee::Allocate); }
+        if (this.take("deallocate")) { return Result::Ok(MirCallee::Deallocate); }
+        if (this.take("function "))  { return Result::Ok(MirCallee::Function(this.function_name()?)); }
+        if (this.take("intrinsic ")) {
+            const entry: OverloadId = this.function_name()?;
+            return Result::Ok(MirCallee::Intrinsic(this.ctx.decl_index.entry_intrinsic_kind(entry), entry));
+        }
+        if (this.take("virtual "))   {
+            const name: Str = this.spelling();
+            const method: NamedTraitMethod = this.named(this.program.trait_methods.get(name), "trait method", name)?;
+            return Result::Ok(MirCallee::Object(method.declaring, method.slot));
+        }
+        this.need("(")?;
+        const value: MirOperand = this.operand()?;
+        this.need(")")?;
+        return Result::Ok(MirCallee::Value(value));
+    }
+
+    private assertion(mut &this) -> Result<MirAssert, MirTextFault> {
+        const condition: MirOperand = this.operand()?;
+        this.need("is ")?;
+        const expected: boolean = this.take("true");
+        if (!expected) { this.need("false")?; }
+        this.need(",")?;
+        const check: MirCheck = this.check()?;
+        this.need("->")?;
+        const target: MirBlockId = this.target()?;
+        return Result::Ok(MirAssert { condition: condition, expected: expected, check: check, target: target, unwind: this.unwind()? });
+    }
+
+    private check(mut &this) -> Result<MirCheck, MirTextFault> {
+        const written: Str = this.word()?;
+        match (written) {
+            "division_by_zero"  => { return Result::Ok(MirCheck::DivisionByZero); }
+            "division_overflow" => { return Result::Ok(MirCheck::DivisionOverflow); }
+            "negation_overflow" => { return Result::Ok(MirCheck::NegationOverflow); }
+            "no_arm_matched"    => { return Result::Ok(MirCheck::NoArmMatched); }
+            "overflow"          => {
+                this.need("(")?;
+                const operation: BinaryOperation = this.operation()?;
+                this.need(")")?;
+                return Result::Ok(MirCheck::Overflow(operation));
+            }
+            "bounds"            => {
+                this.need("(")?;
+                const index: MirOperand = this.operand()?;
+                this.need(",")?;
+                const length: MirOperand = this.operand()?;
+                this.need(")")?;
+                return Result::Ok(MirCheck::Bounds(index, length));
+            }
+            "shift_amount"      => {
+                this.need("(")?;
+                const amount: MirOperand = this.operand()?;
+                this.need(",")?;
+                this.skip();
+                const width: u64 = this.digits::<u64>()?;
+                this.need(")")?;
+                return Result::Ok(MirCheck::ShiftAmount(amount, width));
+            }
+            _ => { return Result::Err(this.fault(f"`{written}` is no check")); }
+        }
+    }
+
+    private unwind(mut &this) -> Result<MirUnwind, MirTextFault> {
+        this.need("unwind ")?;
+        if (this.take("continue"))    { return Result::Ok(MirUnwind::Continue); }
+        if (this.take("unreachable")) { return Result::Ok(MirUnwind::Unreachable); }
+        if (this.take("terminate"))   { return Result::Ok(MirUnwind::Terminate); }
+        return Result::Ok(MirUnwind::Cleanup(this.target()?));
+    }
+}

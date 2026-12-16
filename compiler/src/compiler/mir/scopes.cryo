@@ -1,0 +1,260 @@
+/// The scopes around what is being built, and what is left to do when one is
+/// left.  Leaving a scope by any way out - its end, a jump, a return - does
+/// what it holds, the last scheduled first; unwinding does the releases
+/// among it, in blocks every instruction that can panic at the same point
+/// shares.
+
+namespace compiler::mir::scopes;
+
+import compiler::hir::body::{ HirScope, ScopeId, ScopeKind };
+import compiler::mir::body::{ MirBlockId, MirLocalId, MirLocalKind, MirScopeId, MirSourceScope };
+import compiler::mir::builder::{ MirBuilder };
+import compiler::mir::instruction::{
+    MirAggregateKind, MirDrop, MirOperand, MirPlace, MirRvalue, MirStatementKind, MirTerminatorKind, MirUnwind
+};
+import compiler::types::type_ref::{ TypeRef };
+
+/// What leaving a scope does.
+type enum ScheduledKind {
+    /// Release what the local holds, if it still holds anything.
+    Release(MirLocalId);
+    /// The same, only when the scope is left by unwinding: the local is
+    /// being given a value that goes to whoever wants it.
+    ReleaseOnUnwind(MirLocalId);
+    StorageEnd(MirLocalId);
+    /// Store what the local holds in the place, then release what the store
+    /// displaced.
+    Store(MirLocalId, MirPlace, boolean);
+    EndArguments(MirLocalId);
+}
+
+implement enum ScheduledKind {
+    /// The local to release when the scope is left by unwinding.
+    unwound(&this) -> Option<MirLocalId> {
+        return match (this) {
+            ScheduledKind::Release(local) | ScheduledKind::ReleaseOnUnwind(local) | ScheduledKind::Store(local, _, _) => { Option::Some(local) }
+            ScheduledKind::StorageEnd(_) | ScheduledKind::EndArguments(_) => { Option::None }
+        };
+    }
+}
+
+type struct Scheduled {
+    kind:    ScheduledKind;
+    /// The block that does its part of unwinding, then that of everything
+    /// scheduled before it; none until an instruction needs it.
+    cleanup: Option<MirBlockId>;
+}
+
+type struct BuildScope {
+    scope:  ScopeId;
+    /// The last one first out.
+    work:   [Scheduled];
+    /// The source scope to go back to.
+    outer:  MirScopeId;
+}
+
+implement struct MirBuilder {
+    /// Whether `scope` is around what is being built.
+    is_open(&this, scope: ScopeId) -> boolean {
+        for (mut i: i64 = this.scopes.length() - 1; i >= 0; i--) {
+            if (this.scopes[i].scope.equals(scope)) { return true; }
+        }
+        return false;
+    }
+
+    /// Open `scope`.  A block of the source is one for a debugger too.
+    enter(mut &this, scope: ScopeId) -> void {
+        const entered: &HirScope = this.source.scope(scope);
+        const outer: MirScopeId = this.origin.scope;
+        const declares: boolean = match (entered.kind) {
+            ScopeKind::Body | ScopeKind::Block | ScopeKind::Arm => { true }
+            _                                                   => { false }
+        };
+        if (declares) {
+            const parent: Option<MirScopeId> = if (this.body.source_scopes.is_empty()) { Option::None } else { Option::Some(outer) };
+            this.body.source_scopes.push(MirSourceScope { parent: parent, span: entered.span });
+            this.origin.scope = MirScopeId { index: (this.body.source_scopes.length() - 1) as u32 };
+        }
+        this.scopes.push(BuildScope { scope: scope, work: [], outer: outer });
+    }
+
+    /// Close the innermost scope, doing what it holds.
+    leave(mut &this) -> void {
+        const innermost: i64 = this.scopes.length() - 1;
+        this.exit_to(innermost);
+        this.origin.scope = this.scopes[innermost].outer;
+        this.scopes.pop();
+    }
+
+    /// Do what every scope past the first `depth` holds, for a jump out of
+    /// them.  They stay open for what is built next.
+    exit_to(mut &this, depth: i64) -> void {
+        for (mut s: i64 = this.scopes.length() - 1; s >= depth; s--) {
+            for (mut w: i64 = this.scopes[s].work.length() - 1; w >= 0; w--) {
+                const unwind: MirUnwind = this.unwind_below(s, w);
+                match (&this.scopes[s].work[w].kind) {
+                    ScheduledKind::Release(local)          => { this.release(MirPlace::of(local), unwind); }
+                    ScheduledKind::ReleaseOnUnwind(_)      => { }
+                    ScheduledKind::StorageEnd(local)       => { this.push(MirStatementKind::StorageDead(local)); }
+                    ScheduledKind::EndArguments(local)     => { this.push(MirStatementKind::EndArguments(local)); }
+                    ScheduledKind::Store(value, place, displaces) => {
+                        const held: TypeRef = this.body.local(value).local_type;
+                        const stored: MirStatementKind = MirStatementKind::Assign(place.same(), MirRvalue::Use(MirOperand::Move(MirPlace::of(value))));
+                        if (!displaces) {
+                            this.push(stored);
+                            continue;
+                        }
+                        const displaced: MirLocalId = this.unscheduled(held);
+                        this.push(MirStatementKind::StorageLive(displaced));
+                        this.push(MirStatementKind::Displace(displaced, place.same()));
+                        this.push(stored);
+                        this.release(MirPlace::of(displaced), unwind);
+                        this.push(MirStatementKind::StorageDead(displaced));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Release what `place` holds.
+    release(mut &this, place: MirPlace, unwind: MirUnwind) -> void {
+        const after: MirBlockId = this.new_block(false);
+        this.terminate(MirTerminatorKind::Drop(MirDrop { place: place, target: after, unwind: unwind }));
+        this.fill(after);
+    }
+
+    // ---- Scheduling ----
+
+    private position_of(&this, scope: ScopeId) -> i64 {
+        for (mut i: i64 = this.scopes.length() - 1; i >= 0; i--) {
+            if (this.scopes[i].scope.equals(scope)) { return i; }
+        }
+        // A scope no one opened ends with the one around it.
+        return match (this.source.scope(scope).parent) {
+            Option::Some(parent) => { this.position_of(parent) }
+            Option::None         => { 0 }
+        };
+    }
+
+    /// Have `scope` do `kind` when it is left, before everything it already
+    /// holds.
+    schedule(mut &this, scope: ScopeId, kind: ScheduledKind) -> void {
+        const s: i64 = this.position_of(scope);
+        this.scopes[s].work.push(Scheduled { kind: kind, cleanup: Option::None });
+        this.forget_cleanups(s + 1, 0);
+    }
+
+    /// Have `scope` do `kind` when it is left, after everything it already
+    /// holds.
+    schedule_last(mut &this, scope: ScopeId, kind: ScheduledKind) -> void {
+        const s: i64 = this.position_of(scope);
+        this.scopes[s].work.insert(0, Scheduled { kind: kind, cleanup: Option::None });
+        this.forget_cleanups(s, 1);
+    }
+
+    /// The release of `local` is someone else's from here on.
+    unschedule(mut &this, local: MirLocalId) -> void {
+        for (mut s: i64 = this.scopes.length() - 1; s >= 0; s--) {
+            for (mut w: i64 = this.scopes[s].work.length() - 1; w >= 0; w--) {
+                const found: boolean = match (&this.scopes[s].work[w].kind) {
+                    ScheduledKind::Release(scheduled) | ScheduledKind::ReleaseOnUnwind(scheduled) => { scheduled.equals(local) }
+                    _ => { false }
+                };
+                if (!found) { continue; }
+                this.scopes[s].work.remove(w);
+                this.forget_cleanups(s, w);
+                return;
+            }
+        }
+    }
+
+    /// A temporary `operand` moves whole is released by whoever takes it.
+    consume(mut &this, operand: &MirOperand) -> void {
+        match (operand) {
+            MirOperand::Move(place) => {
+                if (!place.is_local()) { return; }
+                match (this.body.local(place.local).kind) {
+                    MirLocalKind::Temporary => { this.unschedule(place.local); }
+                    _                       => { }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    consume_value(mut &this, value: &MirRvalue) -> void {
+        match (value) {
+            MirRvalue::Use(operand)        => { this.consume(&operand); }
+            MirRvalue::Convert(operand, _) => { this.consume(&operand); }
+            MirRvalue::Repeat(operand)     => { this.consume(&operand); }
+            MirRvalue::Aggregate(_, operands)    => { for (mut i: i64 = 0; i < operands.length(); i++) { this.consume(&operands[i]); } }
+            MirRvalue::Intrinsic(_, _, operands) => { for (mut i: i64 = 0; i < operands.length(); i++) { this.consume(&operands[i]); } }
+            _ => { }
+        }
+    }
+
+    // ---- Unwinding ----
+
+    /// What a panic in the instruction being built does.
+    unwind(mut &this) -> MirUnwind {
+        const innermost: i64 = this.scopes.length() - 1;
+        return this.unwind_below(innermost, this.scopes[innermost].work.length());
+    }
+
+    /// What a panic does once everything from position `w` of scope `s` on
+    /// is dealt with.
+    private unwind_below(mut &this, s: i64, w: i64) -> MirUnwind {
+        if (!this.ctx.options.unwinds()) { return MirUnwind::Unreachable; }
+        mut scope: i64 = s;
+        mut work: i64 = w - 1;
+        while (scope >= 0) {
+            while (work >= 0) {
+                match (this.scopes[scope].work[work].kind.unwound()) {
+                    Option::Some(local) => { return MirUnwind::Cleanup(this.cleanup_of(scope, work, local)); }
+                    Option::None        => { work--; }
+                }
+            }
+            scope--;
+            if (scope >= 0) { work = this.scopes[scope].work.length() - 1; }
+        }
+        return MirUnwind::Continue;
+    }
+
+    /// The block that releases `local`, scheduled at position `w` of scope
+    /// `s`, while unwinding.
+    private cleanup_of(mut &this, s: i64, w: i64, local: MirLocalId) -> MirBlockId {
+        match (this.scopes[s].work[w].cleanup) {
+            Option::Some(made) => { return made; }
+            Option::None       => { }
+        }
+        const target: MirBlockId = match (this.unwind_below(s, w)) {
+            MirUnwind::Cleanup(rest) => { rest }
+            _                        => { this.resume_block() }
+        };
+        const made: MirBlockId = this.new_block(true);
+        this.finish(made, MirTerminatorKind::Drop(MirDrop { place: MirPlace::of(local), target: target, unwind: MirUnwind::Terminate }));
+        this.scopes[s].work[w].cleanup = Option::Some(made);
+        return made;
+    }
+
+    private resume_block(mut &this) -> MirBlockId {
+        match (this.resume) {
+            Option::Some(made) => { return made; }
+            Option::None       => { }
+        }
+        const made: MirBlockId = this.new_block(true);
+        this.finish(made, MirTerminatorKind::Resume);
+        this.resume = Option::Some(made);
+        return made;
+    }
+
+    /// The cleanup blocks of everything from position `w` of scope `s` on
+    /// no longer lead to the right ones.
+    private forget_cleanups(mut &this, s: i64, w: i64) -> void {
+        for (mut scope: i64 = s; scope < this.scopes.length(); scope++) {
+            for (mut work: i64 = if (scope == s) { w } else { 0 }; work < this.scopes[scope].work.length(); work++) {
+                this.scopes[scope].work[work].cleanup = Option::None;
+            }
+        }
+    }
+}

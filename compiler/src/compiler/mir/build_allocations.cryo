@@ -1,0 +1,168 @@
+/// Building `new`, `delete` and growable arrays: storage asked of whoever
+/// gives it, and what is put in it.
+
+namespace compiler::mir::build_allocations;
+
+import compiler::ast::declaration::{ DeclarationNode, ImplBlock, MethodDecl };
+import compiler::hir::body::{ ExpressionId };
+import compiler::hir::conversion::{ Conversion };
+import compiler::hir::expression::{ BinaryOperation, HirNew, NewContent };
+import compiler::mir::body::{ MirBlockId };
+import compiler::mir::builder::{ MirBuilder };
+import compiler::mir::instruction::{
+    MirAggregateKind, MirCallee, MirConstantValue, MirOperand, MirPlace, MirRvalue, MirTerminatorKind
+};
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId };
+import compiler::types::{ TypeKind };
+import compiler::types::generic_registry::{ GenericRegistry };
+import compiler::types::type_ref::{ TypeRef };
+
+/// What every block of storage is aligned to.
+private const STORAGE_ALIGNMENT: u128 = 16;
+
+implement struct MirBuilder {
+    // ---- Who gives storage ----
+
+    /// The function claiming `item`, the program's own allocator, else the
+    /// runtime's.
+    private shared_allocator(&this, item: LangItem, runtime: MirCallee) -> MirCallee {
+        const claimed: DefId = this.ctx.generic_registry.wellknown(item);
+        return if (claimed.is_valid()) { MirCallee::Function(this.ctx.decl_index.entry_of_def(claimed)) } else { runtime };
+    }
+
+    /// The method of the struct `t` that answers `item`, a method of
+    /// `Allocate`, or `shared` for a type that gives no storage itself.
+    private allocator_of(&this, t: TypeRef, item: LangItem, shared: MirCallee) -> MirCallee {
+        const registry: GenericRegistry* = this.ctx.generic_registry;
+        const allocating: DefId = registry.wellknown(LangItem::Allocate);
+        if (!allocating.is_valid() || this.arena.kind_of(t) != TypeKind::Struct) { return shared; }
+        const own: mut ImplBlock* = DeclarationNode::impl_of(registry.select_trait_impl(allocating, t, this.ctx.intern_table));
+        if (own == null) { return shared; }
+        const method: MethodDecl* = DeclarationNode::method_of(
+            registry.trait_item_method(own, registry.trait_item_position(registry.wellknown(item))));
+        return MirCallee::Function(DeclarationNode::fn_of(method.func).overload_entry);
+    }
+
+    /// `size` bytes of storage from `allocator`, as the address `address`
+    /// is.
+    private storage(mut &this, allocator: MirCallee, size: MirOperand, address: TypeRef) -> MirOperand {
+        const untyped: TypeRef = this.arena.get_pointer_to(this.arena.get_void());
+        const block: MirPlace = MirPlace::of(this.unscheduled(untyped));
+        const alignment: MirOperand = this.integer(STORAGE_ALIGNMENT, this.arena.get_u64());
+        this.call_with(allocator, [size, alignment], untyped, block.same());
+        return this.computed(address, MirRvalue::Convert(MirOperand::Copy(block), Conversion::Address));
+    }
+
+    /// Storage for values of type `t`.
+    private storage_for(mut &this, t: TypeRef, size: MirOperand, address: TypeRef) -> MirOperand {
+        const shared: MirCallee = this.shared_allocator(LangItem::Alloc, MirCallee::Allocate);
+        return this.storage(this.allocator_of(t, LangItem::AllocateAllocate, shared), size, address);
+    }
+
+    /// The bytes `count` values of type `t` take, which must be a number a
+    /// `u64` holds.
+    private storage_size(mut &this, t: TypeRef, count: MirOperand) -> MirOperand {
+        const bytes: TypeRef = this.arena.get_u64();
+        const each: MirOperand = this.computed(bytes, MirRvalue::StorageSizeOf(t));
+        return this.checked(BinaryOperation::Multiply, count, each, bytes);
+    }
+
+    // ---- `new` and `delete` ----
+
+    allocation(mut &this, made: &HirNew, address: TypeRef) -> MirRvalue {
+        const allocated: TypeRef = made.allocated;
+        match (&made.content) {
+            NewContent::Value(value) => {
+                const content: MirOperand = this.operand(value, true);
+                const stored: MirOperand = this.one(allocated, address);
+                this.assign(this.reached(stored.same(), address), MirRvalue::Use(content));
+                return MirRvalue::Use(stored);
+            }
+            NewContent::Fields(fields) => {
+                const stored: MirOperand = this.one(allocated, address);
+                const whole: MirPlace = this.reached(stored.same(), address);
+                for (mut i: i64 = 0; i < fields.length(); i++) { this.into(whole.field(fields[i].field), fields[i].value); }
+                return MirRvalue::Use(stored);
+            }
+            NewContent::Elements(count) => {
+                const times: MirOperand = this.unsigned(this.operand(count, false), this.type_of(count));
+                return MirRvalue::Use(this.storage_for(allocated, this.storage_size(allocated, times), address));
+            }
+        }
+    }
+
+    /// Storage for one value of type `t`.
+    private one(mut &this, t: TypeRef, address: TypeRef) -> MirOperand {
+        return this.storage_for(t, this.computed(this.arena.get_u64(), MirRvalue::StorageSizeOf(t)), address);
+    }
+
+    /// Release what the pointer `id` points at and give its storage back.
+    delete_at(mut &this, id: ExpressionId) -> void {
+        const held: TypeRef = this.type_of(id);
+        const pointee: TypeRef = this.arena.pointee_of(held);
+        const address: MirOperand = this.operand(id, true);
+        if (this.needs_release(pointee)) { this.release(this.reached(address.same(), held), this.unwind()); }
+        const nothing: TypeRef = this.arena.get_void();
+        const block: MirOperand = this.computed(this.arena.get_pointer_to(nothing), MirRvalue::Convert(address, Conversion::Address));
+        const alignment: MirOperand = this.integer(STORAGE_ALIGNMENT, this.arena.get_u64());
+        const shared: MirCallee = this.shared_allocator(LangItem::Dealloc, MirCallee::Deallocate);
+        this.call_with(this.allocator_of(pointee, LangItem::AllocateRelease, shared), [block, alignment], nothing, this.no_result(nothing));
+    }
+
+    // ---- Growable arrays ----
+
+    /// A growable array of `ids`, each made before the block they go in is
+    /// asked for.
+    growable_array(mut &this, ids: &[ExpressionId], array: TypeRef) -> MirRvalue {
+        const element: TypeRef = this.arena.concrete(this.arena.default_array_element(array));
+        const count: MirOperand = this.integer(ids.length() as u128, this.arena.get_i64());
+        if (ids.is_empty()) {
+            return this.array_over(this.constant(MirConstantValue::Null, this.arena.get_pointer_to(element)), count, array);
+        }
+        const values: [MirOperand] = this.operands(ids, false);
+        const block: TypeRef = this.arena.get_array_of(element, ids.length());
+        const address: TypeRef = this.arena.get_pointer_to(block);
+        const size: MirOperand = this.storage_size(element, this.integer(ids.length() as u128, this.arena.get_u64()));
+        const stored: MirOperand = this.storage(this.shared_allocator(LangItem::Alloc, MirCallee::Allocate), size, address);
+        this.assign(this.reached(stored.same(), address), MirRvalue::Aggregate(MirAggregateKind::Whole, values));
+        const first: MirOperand = this.computed(this.arena.get_pointer_to(element), MirRvalue::Convert(stored, Conversion::Address));
+        return this.array_over(first, count, array);
+    }
+
+    /// A growable array of `value`, `count` times, `count` being a `u64`.
+    repeated_array(mut &this, value: MirOperand, count: MirOperand, array: TypeRef) -> MirRvalue {
+        const element: TypeRef = this.arena.concrete(this.arena.default_array_element(array));
+        const address: TypeRef = this.arena.get_pointer_to(element);
+        const counted: TypeRef = this.arena.get_u64();
+        const stored: MirOperand = this.storage(
+            this.shared_allocator(LangItem::Alloc, MirCallee::Allocate), this.storage_size(element, count.same()), address);
+
+        const index: MirPlace = MirPlace::of(this.unscheduled(counted));
+        this.assign(index.same(), MirRvalue::Use(this.integer(0, counted)));
+        const header: MirBlockId = this.new_block(false);
+        const pass: MirBlockId = this.new_block(false);
+        const after: MirBlockId = this.new_block(false);
+        this.terminate(MirTerminatorKind::Goto(header));
+        this.fill(header);
+        this.branch(this.compared(BinaryOperation::Less, MirOperand::Copy(index.same()), count.same()), pass, after);
+        this.fill(pass);
+        const slot: MirOperand = this.computed(address, MirRvalue::Binary(BinaryOperation::Advance, stored.same(), MirOperand::Copy(index.same())));
+        this.assign(this.reached(slot, address), MirRvalue::Use(value.same()));
+        this.assign(index.same(), MirRvalue::Binary(BinaryOperation::Add, MirOperand::Copy(index.same()), this.integer(1, counted)));
+        this.terminate(MirTerminatorKind::Goto(header));
+        this.fill(after);
+
+        const length: MirOperand = this.computed(this.arena.get_i64(), MirRvalue::Convert(count, Conversion::Integer));
+        return this.array_over(stored, length, array);
+    }
+
+    /// A growable array that owns the block at `first`, holding `count`
+    /// elements and no room for more.
+    private array_over(mut &this, first: MirOperand, count: MirOperand, array: TypeRef) -> MirRvalue {
+        const allocator: TypeRef = this.arena.concrete(this.arena.part_type(this.arena.lookup(array), 3));
+        const own: MirPlace = MirPlace::of(this.unscheduled(allocator));
+        this.assign(own.same(), MirRvalue::Aggregate(MirAggregateKind::Whole, []));
+        return MirRvalue::Aggregate(MirAggregateKind::Whole, [first, count.same(), count, this.read(own, allocator)]);
+    }
+}

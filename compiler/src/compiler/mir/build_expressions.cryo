@@ -1,0 +1,393 @@
+/// Building expressions: each as a place, as an operand, into a place, or
+/// for what it does alone.
+
+namespace compiler::mir::build_expressions;
+
+import compiler::hir::body::{ ExpressionId, ScopeId };
+import compiler::hir::conversion::{ Conversion };
+import compiler::hir::expression::{
+    BinaryOperation, FieldValue, HirCallee, HirExpression, HirExpressionKind, HirLiteral, RepeatCount
+};
+import compiler::mir::body::{ MirLocalId };
+import compiler::mir::builder::{ MirBuilder };
+import compiler::mir::instruction::{
+    MirAggregateKind, MirCheck, MirConstantValue, MirOperand, MirPlace, MirProjection, MirRvalue
+};
+import compiler::mir::scopes::{ ScheduledKind };
+import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
+import compiler::types::{ TypeKind };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+
+implement struct MirBuilder {
+    // ---- Values ----
+
+    /// Evaluate `id` for what it does.  A value it gives is released with
+    /// its statement's temporaries.
+    effect(mut &this, id: ExpressionId) -> void {
+        const node: &HirExpression = this.expression(id);
+        const scope: ScopeId = node.scope;
+        if (!this.is_open(scope)) {
+            this.enter(scope);
+            this.effect(id);
+            this.leave();
+            return;
+        }
+        this.at(node.span);
+        if (node.kind.is_place()) {
+            this.place(id, false);
+            return;
+        }
+        if (this.has_value(node.value_type)) {
+            this.held(id);
+            return;
+        }
+        match (&node.kind) {
+            HirExpressionKind::Block(block)       => { this.block(&block, &Option::<MirPlace>::None); }
+            HirExpressionKind::If(choice)         => { this.choose(&choice, &Option::<MirPlace>::None); }
+            HirExpressionKind::Match(choice)      => { this.match_of(&choice, &Option::<MirPlace>::None); }
+            HirExpressionKind::Loop(repeated)     => { this.repeat(&repeated); }
+            HirExpressionKind::Break(left)        => { this.jump_out(left, false); }
+            HirExpressionKind::Continue(left)     => { this.jump_out(left, true); }
+            HirExpressionKind::Return(value)      => { this.return_with(value); }
+            HirExpressionKind::Assign(place, value) => { this.store(place, value, scope); }
+            HirExpressionKind::Delete(address)    => { this.delete_at(address); }
+            HirExpressionKind::Release(place)     => { this.release_at(place); }
+            HirExpressionKind::Assembly(assembly) => { this.assembly(&assembly); }
+            HirExpressionKind::Call(call)         => {
+                const ignored: MirPlace = this.no_result(node.value_type);
+                this.call(&call, node.value_type, ignored);
+            }
+            HirExpressionKind::Copy(place)        => { this.place(place, false); }
+            HirExpressionKind::Move(place)        => { this.place(place, false); }
+            HirExpressionKind::Convert(value, _)  => { this.effect(value); }
+            _ => { }
+        }
+    }
+
+    /// Put the value of `id` in `place`, which holds nothing.
+    into(mut &this, place: MirPlace, id: ExpressionId) -> void {
+        const node: &HirExpression = this.expression(id);
+        if (!this.is_open(node.scope)) {
+            this.enter(node.scope);
+            this.into(place, id);
+            this.leave();
+            return;
+        }
+        if (!this.has_value(node.value_type)) {
+            this.effect(id);
+            if (this.arena.kind_of(node.value_type) == TypeKind::Unit) { this.assign(place, MirRvalue::Use(this.no_value(node.value_type))); }
+            return;
+        }
+        this.at(node.span);
+        match (&node.kind) {
+            HirExpressionKind::Block(block)  => { this.block(&block, &Option::Some(place)); }
+            HirExpressionKind::If(choice)    => { this.choose(&choice, &Option::Some(place)); }
+            HirExpressionKind::Match(choice) => { this.match_of(&choice, &Option::Some(place)); }
+            HirExpressionKind::Call(call)    => { this.call(&call, node.value_type, place); }
+            _ => {
+                const value: MirRvalue = this.rvalue(id);
+                this.at(node.span);
+                this.assign(place, value);
+            }
+        }
+    }
+
+    /// Give `local` the value of `id`, to be released with `scope`.
+    give(mut &this, local: MirLocalId, id: ExpressionId, scope: ScopeId) -> void {
+        if (!this.needs_release(this.body.local(local).local_type)) {
+            this.into(MirPlace::of(local), id);
+            return;
+        }
+        // Scopes may end between a choice's value being made and the local
+        // being whole, and a panic there releases it too.
+        const node: &HirExpression = this.expression(id);
+        const ends_scopes: boolean = !this.is_open(node.scope) || match (&node.kind) {
+            HirExpressionKind::Block(_) | HirExpressionKind::If(_) | HirExpressionKind::Match(_) => { true }
+            _ => { false }
+        };
+        if (ends_scopes) { this.schedule(scope, ScheduledKind::ReleaseOnUnwind(local)); }
+        this.into(MirPlace::of(local), id);
+        if (ends_scopes) { this.unschedule(local); }
+        this.schedule(scope, ScheduledKind::Release(local));
+    }
+
+    /// The value of `id` in a temporary that dies in its scope.
+    held(mut &this, id: ExpressionId) -> MirLocalId {
+        const held: TypeRef = this.type_of(id);
+        const scope: ScopeId = this.expression(id).scope;
+        this.at(this.expression(id).span);
+        const made: MirLocalId = this.temporary(held, scope);
+        this.give(made, id, scope);
+        return made;
+    }
+
+    /// What `place` holds, read: copied when its type is `Copy`, else moved
+    /// out.
+    read(&this, place: MirPlace, held: TypeRef) -> MirOperand {
+        return if (this.is_copy(held)) { MirOperand::Copy(place) } else { MirOperand::Move(place) };
+    }
+
+    /// What stands for a value of type `held`, which has none or only `()`.
+    private no_value(&this, held: TypeRef) -> MirOperand {
+        return this.constant(MirConstantValue::Unit, if (this.arena.kind_of(held) == TypeKind::Void) { held } else { this.arena.get_unit() });
+    }
+
+    /// The value of `id`, read once.  It is `stable` when something with an
+    /// effect is evaluated before it is read.
+    operand(mut &this, id: ExpressionId, stable: boolean) -> MirOperand {
+        const node: &HirExpression = this.expression(id);
+        if (!this.has_value(node.value_type)) {
+            this.effect(id);
+            return this.no_value(node.value_type);
+        }
+        if (this.is_open(node.scope)) {
+            this.at(node.span);
+            match (&node.kind) {
+                HirExpressionKind::Literal(literal) => { return this.constant(MirBuilder::literal(&literal), node.value_type); }
+                HirExpressionKind::Function(entry)  => { return this.constant(MirConstantValue::Function(entry), node.value_type); }
+                HirExpressionKind::Lambda(nested)   => { return this.constant(MirConstantValue::Lambda(nested), node.value_type); }
+                HirExpressionKind::Copy(source) => {
+                    const place: MirPlace = this.place(source, false);
+                    return if (stable && !this.is_fixed(&place)) { this.read_now(MirOperand::Copy(place), id) } else { MirOperand::Copy(place) };
+                }
+                HirExpressionKind::Move(source) => {
+                    const place: MirPlace = this.place(source, false);
+                    return if (stable) { this.read_now(MirOperand::Move(place), id) } else { MirOperand::Move(place) };
+                }
+                HirExpressionKind::Call(call) => {
+                    match (call.callee) {
+                        HirCallee::Intrinsic(IntrinsicKind::PointerRead, _) => {
+                            const place: MirPlace = this.pointed_at(call.arguments[0]);
+                            return if (stable) { this.read_now(MirOperand::Take(place), id) } else { MirOperand::Take(place) };
+                        }
+                        _ => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+        return this.read(MirPlace::of(this.held(id)), node.value_type);
+    }
+
+    /// `value`, which `id` evaluates to, read into a temporary here.
+    private read_now(mut &this, value: MirOperand, id: ExpressionId) -> MirOperand {
+        const held: TypeRef = this.type_of(id);
+        const scope: ScopeId = this.expression(id).scope;
+        const made: MirLocalId = this.temporary(held, scope);
+        this.assign(MirPlace::of(made), MirRvalue::Use(value));
+        if (this.needs_release(held)) { this.schedule(scope, ScheduledKind::Release(made)); }
+        return this.read(MirPlace::of(made), held);
+    }
+
+    /// The values of `ids`, evaluated in order.  More is evaluated after
+    /// them before they are read when they are `stable`.
+    operands(mut &this, ids: &[ExpressionId], stable: boolean) -> [MirOperand] {
+        mut values: [MirOperand] = [];
+        for (mut i: i64 = 0; i < ids.length(); i++) { values.push(this.operand(ids[i], stable || this.any_effect(ids, i + 1))); }
+        return values;
+    }
+
+    /// How the value of `id` is made, in the scope being built.
+    rvalue(mut &this, id: ExpressionId) -> MirRvalue {
+        const node: &HirExpression = this.expression(id);
+        return match (&node.kind) {
+            HirExpressionKind::Borrow(source, _)     => { MirRvalue::AddressOf(this.place(source, false)) }
+            HirExpressionKind::Discriminant(source)  => { this.tag_number(source, node.value_type) }
+            HirExpressionKind::SizeOf(measured)      => { MirRvalue::SizeOf(measured) }
+            HirExpressionKind::AlignOf(measured)     => { MirRvalue::AlignOf(measured) }
+            HirExpressionKind::Unary(operation, operand)      => { this.unary(operation, operand) }
+            HirExpressionKind::Binary(operation, left, right) => { this.binary(operation, left, right, node.value_type) }
+            HirExpressionKind::Convert(value, conversion)     => { MirRvalue::Convert(this.operand(value, false), conversion) }
+            HirExpressionKind::Tuple(values)         => { MirRvalue::Aggregate(MirAggregateKind::Whole, this.operands(&values, false)) }
+            HirExpressionKind::Array(values)         => { MirRvalue::Aggregate(MirAggregateKind::Whole, this.operands(&values, false)) }
+            HirExpressionKind::Closure(values)       => { MirRvalue::Aggregate(MirAggregateKind::Whole, this.operands(&values, false)) }
+            HirExpressionKind::Variant(variant, values) => {
+                MirRvalue::Aggregate(MirAggregateKind::Variant(variant), this.operands(&values, false))
+            }
+            HirExpressionKind::Struct(fields)        => { this.struct_value(&fields, node.value_type) }
+            HirExpressionKind::GrowableArray(values) => { this.growable_array(&values, node.value_type) }
+            HirExpressionKind::Repeat(repeat)        => {
+                match (repeat.count) {
+                    RepeatCount::Fixed(_) if (this.arena.kind_of(node.value_type) == TypeKind::Array) => {
+                        MirRvalue::Repeat(this.operand(repeat.value, false))
+                    }
+                    RepeatCount::Fixed(count)    => {
+                        const value: MirOperand = this.operand(repeat.value, false);
+                        this.repeated_array(value, this.integer(count as u128, this.arena.get_u64()), node.value_type)
+                    }
+                    RepeatCount::Computed(count) => {
+                        const value: MirOperand = this.operand(repeat.value, this.has_effect(count));
+                        const times: MirOperand = this.operand(count, false);
+                        this.repeated_array(value, this.unsigned(times, this.type_of(count)), node.value_type)
+                    }
+                }
+            }
+            HirExpressionKind::New(made)             => { this.allocation(&made, node.value_type) }
+            _                                        => { MirRvalue::Use(this.operand(id, false)) }
+        };
+    }
+
+    /// A struct from its fields' values, evaluated in the order written.
+    private struct_value(mut &this, fields: &[FieldValue], struct_type: TypeRef) -> MirRvalue {
+        mut written: [ExpressionId] = [];
+        for (mut i: i64 = 0; i < fields.length(); i++) { written.push(fields[i].value); }
+        const values: [MirOperand] = this.operands(&written, false);
+        const owner: Type* = this.arena.lookup(struct_type);
+        if (owner.kind == TypeKind::Struct && owner.as_struct().is_union && fields.length() == 1) {
+            return MirRvalue::Aggregate(MirAggregateKind::UnionField(fields[0].field), values);
+        }
+        mut ordered: [MirOperand] = [];
+        for (mut field: i64 = 0; ordered.length() < values.length(); field++) {
+            for (mut i: i64 = 0; i < fields.length(); i++) {
+                if (fields[i].field == field) { ordered.push(values[i].same()); }
+            }
+        }
+        return MirRvalue::Aggregate(MirAggregateKind::Whole, ordered);
+    }
+
+    /// Which variant the enum `source` holds, as its tag's number of type
+    /// `wanted`.
+    private tag_number(mut &this, source: ExpressionId, wanted: TypeRef) -> MirRvalue {
+        const tag: MirOperand = this.tag_of(this.place(source, false), this.type_of(source));
+        return MirRvalue::Convert(tag, Conversion::Integer);
+    }
+
+    /// The tag of the enum of type `held` at `place`.
+    tag_of(mut &this, place: MirPlace, held: TypeRef) -> MirOperand {
+        return this.computed(this.arena.enum_tag_type(this.arena.lookup(held).as_enum()), MirRvalue::Discriminant(place));
+    }
+
+    private static literal(literal: &HirLiteral) -> MirConstantValue {
+        return match (literal) {
+            HirLiteral::Integer(magnitude, negative) => {
+                const bits: u128 = if (negative) { magnitude.wrapping_negate() } else { magnitude };
+                MirConstantValue::Integer(bits)
+            }
+            HirLiteral::Float(number)        => { MirConstantValue::Float(number) }
+            HirLiteral::Boolean(value)       => { MirConstantValue::Boolean(value) }
+            HirLiteral::Character(value)     => { MirConstantValue::Character(value) }
+            HirLiteral::String(text, length) => { MirConstantValue::String(text, length) }
+            HirLiteral::Null                 => { MirConstantValue::Null }
+        };
+    }
+
+    // ---- Places ----
+
+    /// The storage `id` names, or a temporary holding the value it is.  It
+    /// is `stable` when it is used after something with an effect is
+    /// evaluated: an address on the way that could change by then is read
+    /// here.
+    place(mut &this, id: ExpressionId, stable: boolean) -> MirPlace {
+        const node: &HirExpression = this.expression(id);
+        this.at(node.span);
+        return match (&node.kind) {
+            HirExpressionKind::Local(local)        => { this.place_of(local) }
+            HirExpressionKind::Global(definition)  => {
+                const address: TypeRef = this.arena.get_pointer_to(node.value_type);
+                this.reached(this.computed(address, MirRvalue::Use(this.constant(MirConstantValue::Global(definition), address))), address)
+            }
+            HirExpressionKind::Field(owner, field) => { this.place(owner, stable).field(field) }
+            HirExpressionKind::Index(array, index) => {
+                const base: MirPlace = this.place(array, stable || this.has_effect(index));
+                const position: MirOperand = this.operand(index, false);
+                this.at(node.span);
+                this.element(base, position, index, this.arena.lookup(this.type_of(array)).as_array().size as u64)
+            }
+            HirExpressionKind::Dereference(address) => { this.dereference(address, stable) }
+            _                                       => { MirPlace::of(this.held(id)) }
+        };
+    }
+
+    /// What the address `id` points at.
+    private dereference(mut &this, id: ExpressionId, stable: boolean) -> MirPlace {
+        const address: MirOperand = match (&this.expression(id).kind) {
+            HirExpressionKind::Copy(source) => {
+                const place: MirPlace = this.place(source, stable);
+                if (!stable || this.is_fixed(&place)) { return place.dereferenced(); }
+                this.computed(this.type_of(id), MirRvalue::Use(MirOperand::Copy(place)))
+            }
+            _ => { this.operand(id, false) }
+        };
+        return this.reached(address, this.type_of(id));
+    }
+
+    /// What `address`, of type `held`, points at.
+    reached(mut &this, address: MirOperand, held: TypeRef) -> MirPlace {
+        match (&address) {
+            MirOperand::Copy(place) => { return place.dereferenced(); }
+            _                       => { }
+        }
+        const kept: MirPlace = MirPlace::of(this.unscheduled(held));
+        this.assign(kept.same(), MirRvalue::Use(address));
+        return kept.dereferenced();
+    }
+
+    /// What the pointer argument `id` points at: the place itself when the
+    /// argument is its address.
+    pointed_at(mut &this, id: ExpressionId) -> MirPlace {
+        const pointee: TypeRef = this.arena.pointee_of(this.type_of(id));
+        mut borrowed: ExpressionId = id;
+        match (&this.expression(id).kind) {
+            HirExpressionKind::Convert(inner, Conversion::Address) => { borrowed = inner; }
+            _ => { }
+        }
+        match (&this.expression(borrowed).kind) {
+            HirExpressionKind::Borrow(source, _) if (this.type_of(source).equals(pointee)) => { return this.place(source, false); }
+            _ => { }
+        }
+        return this.dereference(id, false);
+    }
+
+    /// Whether nothing evaluated later can change what `place` holds or
+    /// where it is.
+    private is_fixed(&this, place: &MirPlace) -> boolean {
+        if (this.body.local(place.local).mutable) { return false; }
+        for (mut i: i64 = 0; i < place.projections.length(); i++) {
+            match (place.projections[i]) {
+                MirProjection::Dereference => { return false; }
+                _                          => { }
+            }
+        }
+        return true;
+    }
+
+    /// The element of the array `base`, of `length` elements, at the value
+    /// `position` of the expression `index`.
+    element(mut &this, base: MirPlace, position: MirOperand, index: ExpressionId, length: u64) -> MirPlace {
+        const wide: TypeRef = this.arena.get_u64();
+        match (&position) {
+            MirOperand::Constant(constant) => {
+                match (constant.value) {
+                    MirConstantValue::Integer(bits) if (bits < length as u128) => { return base.then(MirProjection::ConstantIndex(bits as u64)); }
+                    _ => { }
+                }
+            }
+            _ => { }
+        }
+        const at: MirOperand = this.unsigned(position, this.type_of(index));
+        const limit: MirOperand = this.integer(length as u128, wide);
+        const inside: MirOperand = this.computed(this.arena.get_bool(), MirRvalue::Binary(BinaryOperation::Less, at.same(), limit.same()));
+        this.check(inside, true, MirCheck::Bounds(at.same(), limit));
+        const local: MirLocalId = match (at.place()) {
+            Option::Some(kept) if (kept.is_local()) => { kept.local }
+            _ => {
+                const kept: MirLocalId = this.unscheduled(wide);
+                this.assign(MirPlace::of(kept), MirRvalue::Use(at));
+                kept
+            }
+        };
+        return base.then(MirProjection::Index(local));
+    }
+
+    /// `value`, an integer of type `held` read as having no sign, as a
+    /// `u64`, in a temporary of its own unless it is a constant.
+    unsigned(mut &this, value: MirOperand, held: TypeRef) -> MirOperand {
+        const wide: TypeRef = this.arena.get_u64();
+        const own: TypeRef = this.arena.unsigned_of(held);
+        if (held.equals(wide)) { return this.computed(wide, MirRvalue::Use(value)); }
+        if (own.equals(held) || own.equals(wide)) { return this.computed(wide, MirRvalue::Convert(value, Conversion::Integer)); }
+        const bits: MirOperand = this.computed(own, MirRvalue::Convert(value, Conversion::Integer));
+        return this.computed(wide, MirRvalue::Convert(bits, Conversion::Integer));
+    }
+}

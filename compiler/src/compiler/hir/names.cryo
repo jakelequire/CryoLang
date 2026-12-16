@@ -1,0 +1,192 @@
+/// What the program's types, functions and literals are called in the text
+/// of a body.  Each is called by its whole path, so the text is the same for
+/// the same program whatever else was compiled.
+
+namespace compiler::hir::names;
+
+import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, MethodDecl, TraitDecl };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::lex::lexer::{ Lexer };
+import compiler::resolver::decl_index::{ OverloadId };
+import compiler::resolver::decl_name::{ DeclName };
+import compiler::resolver::res::{ DefId, DefKind, FamilyOwner };
+import compiler::types::{ TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::collections::hashmap::{ HashMap };
+import std::collections::string::{ String };
+
+type struct ProgramNames {
+    ctx: CompilationContext*;
+
+    /// A type by the path it is declared under, whatever a message calls it:
+    /// a closure by its own struct, which a message names by its place.
+    type_name(&this, named: TypeRef) -> string {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const t: Type* = arena.lookup(named);
+        if (t == null) { return "?"; }
+        const element: TypeRef = arena.default_array_element(named);
+        if (element.is_valid()) { return "[" + this.type_name(element) + "]"; }
+        mut parts: [string] = [];
+        for (mut i: i64 = 0; i < arena.part_count(named); i++) { parts.push(this.type_name(arena.part_at(named, i))); }
+        if (TypeArena::is_compound(t.kind)) { return arena.compound_spelled(t, &parts); }
+        match (t.kind) {
+            TypeKind::Object => { return t.as_object().form.spell(ProgramNames::applied(this.type_name(t.as_object().trait_type), &parts)); }
+            TypeKind::InstantiatedType => { return ProgramNames::applied(this.type_name(t.as_instantiated().generic_base), &parts); }
+            _ => { }
+        }
+        const declared: DeclName = arena.declared_name(t);
+        if (!declared.is_valid()) { return t.display_name(); }
+        const base: TypeRef = arena.inst_generic_base(named);
+        return ProgramNames::applied(if (base.is_valid()) { this.type_name(base) } else { this.ctx.intern_table.shown(declared) }, &parts);
+    }
+
+    /// A generic declaration's name with the arguments given to it, if any.
+    private static applied(name: string, arguments: &[string]) -> string {
+        if (arguments.is_empty()) { return name; }
+        return name + "<" + arguments.join(", ").into_raw() + ">";
+    }
+
+    definition(&this, d: DefId) -> string { return this.ctx.intern_table.shown(this.ctx.defs.path_of(d)); }
+
+    /// A method by its type and its name, and the trait it implements if it
+    /// does; any other function by its path; then the types a copy of a
+    /// generic one was made for; then its type where that is what tells it
+    /// from another.
+    function_name(&this, entry: OverloadId) -> String {
+        mut declaration: DeclarationNode* = this.ctx.decl_index.entry_decl(entry);
+        const method: MethodDecl* = DeclarationNode::method_of(declaration);
+        if (method != null) { declaration = method.func; }
+        const function_: FunctionDecl* = DeclarationNode::fn_of(declaration);
+        if (function_ == null) { return String::from(this.ctx.intern_table.shown(this.ctx.decl_index.entry_symbol(entry))); }
+        const copied: OverloadId = this.ctx.decl_index.entry_of_def(function_.copy_of);
+        const named: DefId = if (function_.copy_of.is_valid()) { function_.copy_of } else { function_.def };
+        mut name: String = match (this.ctx.decl_index.entry_owner(entry)) {
+            FamilyOwner::Type(owner) => {
+                const implementing: OverloadId = if (this.ctx.decl_index.entry_trait(entry).is_valid()) { entry } else { copied };
+                f"{this.implementation(implementing, owner)}::{this.ctx.intern_table.shown(this.ctx.defs.leaf_of(named))}"
+            }
+            FamilyOwner::Def(_) | FamilyOwner::Template(_) => {
+                String::from(if (function_.instance.is_valid()) { this.type_name(function_.instance) } else { this.definition(named) })
+            }
+        };
+        mut arguments: [string] = [];
+        if (!function_.instance.is_valid()) {
+            for (mut i: i64 = 0; i < function_.spec_type_args.length(); i++) { arguments.push(this.type_name(function_.spec_type_args[i])); }
+        }
+        if (!arguments.is_empty()) { name.append("::<"); name.append(arguments.join(", ")); name.append(">"); }
+        const declared: i64 = this.ctx.decl_index.overloads_of(entry).length();
+        const overloaded: boolean = declared > 1 || (copied.is_valid() && this.ctx.decl_index.overloads_of(copied).length() > 1);
+        // A copy made for the closures it is given is in no family, as an
+        // instance is, and no arguments tell it from what it copies.
+        const for_closures: boolean = declared == 0 && arguments.is_empty() && !function_.instance.is_valid();
+        if (overloaded || for_closures) { name.append(f"[{this.type_name(this.ctx.decl_index.entry_signature(entry))}]"); }
+        return name;
+    }
+
+    /// The type `owner`, with the trait the method `entry` of it implements
+    /// if it implements one.
+    private implementation(&this, entry: OverloadId, owner: TypeRef) -> String {
+        const implemented: DefId = this.ctx.decl_index.entry_trait(entry);
+        if (!implemented.is_valid()) { return String::from(this.type_name(owner)); }
+        mut arguments: [string] = [];
+        match (this.ctx.decl_index.entry_trait_arguments(entry)) {
+            Option::Some(given) => { for (mut i: i64 = 0; i < (*given).length(); i++) { arguments.push(this.type_name((*given)[i])); } }
+            Option::None        => { }
+        }
+        return f"({ProgramNames::applied(this.definition(implemented), &arguments)} for {this.type_name(owner)})";
+    }
+
+    /// The method at position `slot` of the trait `declaring`.
+    trait_method(&this, declaring: DefId, slot: i64) -> String {
+        const method: FunctionDecl* = DeclarationNode::fn_of(this.ctx.generic_registry.get_trait_decl(declaring).methods[slot]);
+        return String::from(f"{this.definition(declaring)}::{this.ctx.intern_table.resolve(method.name)}");
+    }
+
+    /// A struct's field by its name, a tuple's element by its position.
+    field(&this, owner: TypeRef, field: i64) -> String {
+        const t: Type* = this.ctx.type_arena.lookup(owner);
+        if (t == null || t.kind != TypeKind::Struct) { return String::from(field); }
+        return String::from(this.ctx.intern_table.shown(this.ctx.type_arena.pinned_field(t, field).decl_name()));
+    }
+
+    variant(&this, owner: TypeRef, variant: i64) -> string {
+        return this.ctx.type_arena.lookup(owner).as_enum().variants[variant].display_name(this.ctx.intern_table);
+    }
+
+    /// A character by its code point where it is not seen, so that it is
+    /// always on one line.
+    static character(value: u32) -> String {
+        return if (value > 32 && value < 127) { String::from(f"'{value as char}'") } else { String::from(f"char({value})") };
+    }
+
+    static text(text: string, length: i64) -> String { return String::from(f"\"{Lexer::escaped(text, length)}\""); }
+}
+
+/// A method by the trait that declares it and its position there.
+type struct NamedTraitMethod {
+    declaring: DefId;
+    slot:      i64;
+}
+
+/// A program's types, functions and globals by what `ProgramNames` calls
+/// them: nothing for a name that two of them have.
+type struct NamedProgram {
+    types:         HashMap<String, Option<TypeRef>>;
+    functions:     HashMap<String, Option<OverloadId>>;
+    globals:       HashMap<String, Option<DefId>>;
+    trait_methods: HashMap<String, Option<NamedTraitMethod>>;
+
+    static of(ctx: CompilationContext*) -> NamedProgram {
+        const names: ProgramNames = ProgramNames { ctx: ctx };
+        mut program: NamedProgram = NamedProgram {
+            types: HashMap::new(), functions: HashMap::new(), globals: HashMap::new(), trait_methods: HashMap::new(),
+        };
+        const types: [TypeRef] = ctx.type_arena.every_type();
+        for (mut i: i64 = 0; i < types.length(); i++) {
+            const held: TypeRef = ctx.type_arena.concrete(types[i]);
+            // No body has a type written with a type parameter or a
+            // projection, and a function template is no value's type.
+            if (ctx.type_arena.kind_of(types[i]) == TypeKind::FunctionTemplate
+                || ctx.type_arena.kind_of(ctx.type_arena.inst_generic_base(types[i])) == TypeKind::FunctionTemplate) { continue; }
+            if (ctx.type_arena.contains_generic_param(held) || ctx.type_arena.contains_projection(held)) { continue; }
+            const name: String = String::from(names.type_name(types[i]));
+            const only: boolean = match (program.types.get(name.as_str())) {
+                Option::Some(Option::Some(other)) => { other.equals(held) }
+                Option::Some(Option::None)        => { false }
+                Option::None                      => { true }
+            };
+            program.types.insert(name, if (only) { Option::Some(held) } else { Option::None });
+        }
+        const entries: [OverloadId] = ctx.decl_index.every_entry();
+        for (mut i: i64 = 0; i < entries.length(); i++) {
+            match (ctx.decl_index.entry_owner(entries[i])) {
+                // A template's own entries answer its members inside it, and
+                // nothing calls them.
+                FamilyOwner::Template(_) => { }
+                _ => { NamedProgram::record(&program.functions, names.function_name(entries[i]), entries[i]); }
+            }
+        }
+        const values: [DefId] = ctx.defs.of_kind(DefKind::Value);
+        for (mut i: i64 = 0; i < values.length(); i++) {
+            // A declaration of another target's is registered as no global.
+            if (ctx.decl_index.global_slot_of_def(values[i]) < 0) { continue; }
+            NamedProgram::record(&program.globals, String::from(names.definition(values[i])), values[i]);
+        }
+        const declared: [DefId] = ctx.defs.of_kind(DefKind::Type);
+        for (mut i: i64 = 0; i < declared.length(); i++) {
+            const declaration: TraitDecl* = ctx.generic_registry.get_trait_decl(declared[i]);
+            if (declaration == null) { continue; }
+            for (mut slot: i64 = 0; slot < declaration.methods.length(); slot++) {
+                NamedProgram::record(&program.trait_methods, names.trait_method(declared[i], slot), NamedTraitMethod { declaring: declared[i], slot: slot });
+            }
+        }
+        return program;
+    }
+
+    private static record<T>(table: mut &HashMap<String, Option<T>>, name: String, value: T) -> void where T: Copy {
+        const known: boolean = table.contains_key(name.as_str());
+        table.insert(name, if (known) { Option::None } else { Option::Some(value) });
+    }
+}

@@ -36,7 +36,7 @@ const key: SymbolStr = intern(table.shown(defs.path_of(d)) + "::new");
 A definition's path or leaf is read as a `DeclName`, whose text comes back
 only through `InternTable::shown` (for a message or a mangled symbol) and
 `DeclName::spelling` (for a node synthesized to carry the name).  A named
-type's display (`TypeArena::format_display`) is its declaration's
+type's display (`TypeArena::resolve_display_name`) is its declaration's
 `DeclName` shown, and a function's linker symbol
 (`DeclarationIndex::entry_symbol`) is a `MangledName`.
 

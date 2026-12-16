@@ -1,0 +1,589 @@
+/// Checking a body against the rules of MIR and of its phase.  A body that
+/// breaks one was built or changed wrongly: what is reported is a defect of
+/// the compiler, never of the program.
+
+namespace compiler::mir::verifier;
+
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::conversion::{ Conversion };
+import compiler::hir::expression::{ BinaryOperation, UnaryOperation };
+import compiler::mir::body::{ MirBlock, MirBlockId, MirBody, MirLocalId, MirLocalKind, MirOrigin, MirPhase };
+import compiler::mir::instruction::{
+    MirAggregateKind, MirAssemblyValue, MirCall, MirCallee, MirCheck, MirConstant, MirConstantValue, MirOperand,
+    MirPlace, MirProjection, MirRvalue, MirStatementKind, MirTerminatorKind, MirUnwind
+};
+import compiler::types::{ TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::ownership::{ OwnershipQuery };
+import compiler::types::compound::{ FunctionType };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::utils::bit_set::{ BitSet };
+import std::collections::string::{ String };
+import std::fmt::{ Display };
+
+/// A rule broken, and where.
+type struct MirFault {
+    reason: String;
+    span:   SourceSpan;
+}
+
+type struct MirVerifier {
+    ctx:     CompilationContext*;
+    arena:   mut TypeArena*;
+    body:    MirBody*;
+    /// The first rule found broken.
+    fault:   Option<MirFault>;
+    /// The block being checked, and where its instruction comes from.
+    block:   i64;
+    origin:  MirOrigin;
+    /// Whether each local's storage starts and ends; one's that does not is
+    /// there throughout.
+    bounded: [boolean];
+    /// The bounded locals whose storage is there before the instruction
+    /// being checked, whatever way led to it.
+    live:    BitSet;
+
+    /// The first rule `body`, or a lambda written in it, breaks.
+    static verify(ctx: CompilationContext*, body: MirBody*) -> Option<MirFault> {
+        mut verifier: MirVerifier = MirVerifier {
+            ctx: ctx, arena: ctx.type_arena, body: body, fault: Option::None, block: 0,
+            origin: body.blocks[0].terminator.origin, bounded: [], live: BitSet::empty(body.locals.length()),
+        };
+        verifier.locals();
+        verifier.graph();
+        // A body whose jumps lead nowhere has no flow to follow.
+        if (verifier.fault.is_none()) { verifier.instructions(); }
+        if (verifier.fault.is_some()) { return verifier.fault.take(); }
+        for (mut i: i64 = 0; i < body.nested.length(); i++) {
+            const inner: Option<MirFault> = MirVerifier::verify(ctx, &body.nested[i]);
+            if (inner.is_some()) { return inner; }
+        }
+        return Option::None;
+    }
+
+    private refuse<T>(mut &this, reason: T) -> void where T: Display {
+        if (this.fault.is_some()) { return; }
+        this.fault = Option::Some(MirFault { reason: String::from(f"bb{this.block}: {reason}"), span: this.origin.span });
+    }
+
+    private require<T>(mut &this, holds: boolean, reason: T) -> void where T: Display {
+        if (!holds) { this.refuse(reason); }
+    }
+
+    private spelled(&this, t: TypeRef) -> string { return this.arena.resolve_display_name(t); }
+
+    // ---- Locals and blocks ----
+
+    private locals(mut &this) -> void {
+        this.require(this.body.locals.length() > this.body.argument_count as i64, "the body has no result");
+        const flagged: boolean = !this.body.phase.drops_are_conditional();
+        for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
+            this.bounded.push(false);
+            const held: TypeRef = this.body.locals[i].local_type;
+            this.require(this.arena.kind_of(held) != TypeKind::Error, f"_{i} has no type");
+            match (this.body.locals[i].kind) {
+                MirLocalKind::DropFlag => {
+                    this.require(flagged, f"_{i} is a drop flag in a body whose drops are conditional");
+                    this.require(this.arena.kind_of(held) == TypeKind::Bool, f"_{i} is a drop flag of type `{this.spelled(held)}`");
+                }
+                _ => { }
+            }
+            match (this.body.phase) {
+                MirPhase::Built | MirPhase::Checked | MirPhase::Elaborated => { }
+                _ => { this.require(!this.arena.contains_generic_param(held), f"_{i} has the type parameter `{this.spelled(held)}` left"); }
+            }
+        }
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            this.block = b;
+            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) {
+                match (&this.body.blocks[b].statements[s].kind) {
+                    MirStatementKind::StorageLive(local) => {
+                        this.require(this.is_local(local), f"_{local.index} is no local");
+                        if (this.is_local(local)) { this.bounded[local.index as i64] = true; }
+                    }
+                    _ => { }
+                }
+            }
+        }
+    }
+
+    private is_local(&this, local: MirLocalId) -> boolean { return local.index as i64 < this.body.locals.length(); }
+
+    /// Every jump leads to a block, every block is led to, and unwinding is
+    /// kept apart from the rest.
+    private graph(mut &this) -> void {
+        mut reached: [boolean] = [];
+        reached.resize(this.body.blocks.length(), false);
+        reached[0] = true;
+        mut left: [i64] = [0];
+        this.block = 0;
+        this.require(!this.body.blocks[0].cleanup, "the first block is a cleanup block");
+        while (!left.is_empty()) {
+            this.block = left.pop().unwrap();
+            const block: &MirBlock = &this.body.blocks[this.block];
+            this.origin = block.terminator.origin;
+            const next: [MirBlockId] = block.terminator.kind.successors();
+            const unwound: Option<MirBlockId> = match (block.terminator.kind.unwind()) {
+                Option::Some(MirUnwind::Cleanup(target)) => { Option::Some(target) }
+                _                                        => { Option::None }
+            };
+            for (mut i: i64 = 0; i < next.length(); i++) {
+                const to: i64 = next[i].index as i64;
+                if (to >= this.body.blocks.length()) {
+                    this.refuse(f"there is no block bb{to}");
+                    return;
+                }
+                const unwinds: boolean = unwound.is_some() && i == next.length() - 1;
+                const cleanup: boolean = this.body.blocks[to].cleanup;
+                if (block.cleanup) { this.require(cleanup, f"a cleanup block goes to bb{to}, which is none"); }
+                else { this.require(cleanup == unwinds, f"{if (unwinds) { "unwinding" } else { "the block" }} goes to bb{to}, {if (cleanup) { "a cleanup block" } else { "which is no cleanup block" }}"); }
+                if (reached[to]) { continue; }
+                reached[to] = true;
+                left.push(to);
+            }
+            if (block.cleanup) { this.cleanup_end(&block.terminator.kind); }
+            else {
+                match (&block.terminator.kind) {
+                    MirTerminatorKind::Resume => { this.refuse("a block that is no cleanup block goes on unwinding"); }
+                    _                         => { }
+                }
+            }
+        }
+        for (mut b: i64 = 0; b < reached.length(); b++) {
+            this.block = b;
+            this.require(reached[b], "nothing leads to the block");
+        }
+    }
+
+    /// A cleanup block never returns, and a panic in one ends the program.
+    private cleanup_end(mut &this, kind: &MirTerminatorKind) -> void {
+        match (kind) {
+            MirTerminatorKind::Return => { this.refuse("a cleanup block returns"); }
+            _ => { }
+        }
+        match (kind.unwind()) {
+            Option::Some(MirUnwind::Continue)   => { this.refuse("a cleanup block unwinds to the caller"); }
+            Option::Some(MirUnwind::Cleanup(_)) => { this.refuse("a cleanup block unwinds to another"); }
+            _ => { }
+        }
+    }
+
+    // ---- Storage ----
+
+    /// Check every instruction, knowing which storage is there at each.
+    private instructions(mut &this) -> void {
+        const size: i64 = this.body.locals.length();
+        // What is live where each block starts; nothing is known of one not
+        // reached yet.
+        mut starts: [Option<BitSet>] = [];
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) { starts.push(Option::None); }
+        starts[0] = Option::Some(BitSet::empty(size));
+        mut left: [i64] = [0];
+        while (!left.is_empty()) {
+            const b: i64 = left.pop().unwrap();
+            this.start_at(&starts, b);
+            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) { this.follow(&this.body.blocks[b].statements[s].kind); }
+            const next: [MirBlockId] = this.body.blocks[b].terminator.kind.successors();
+            for (mut i: i64 = 0; i < next.length(); i++) {
+                const to: i64 = next[i].index as i64;
+                const changed: boolean = match (&starts[to]) {
+                    Option::Some(known) => { known.intersect(&this.live) }
+                    Option::None        => {
+                        mut first: BitSet = BitSet::empty(size);
+                        first.copy_from(&this.live);
+                        starts[to] = Option::Some(first);
+                        true
+                    }
+                };
+                if (changed) { left.push(to); }
+            }
+        }
+        for (mut b: i64 = 0; b < this.body.blocks.length() && this.fault.is_none(); b++) {
+            this.block = b;
+            this.start_at(&starts, b);
+            for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) {
+                this.origin = this.body.blocks[b].statements[s].origin;
+                this.statement(&this.body.blocks[b].statements[s].kind);
+                this.follow(&this.body.blocks[b].statements[s].kind);
+            }
+            this.origin = this.body.blocks[b].terminator.origin;
+            this.terminator(&this.body.blocks[b].terminator.kind);
+        }
+    }
+
+    private start_at(mut &this, starts: &[Option<BitSet>], block: i64) -> void {
+        match (&starts[block]) {
+            Option::Some(known) => { this.live.copy_from(&known); }
+            Option::None        => { }
+        }
+    }
+
+    /// Change `live` as `statement` does.
+    private follow(mut &this, statement: &MirStatementKind) -> void {
+        match (statement) {
+            MirStatementKind::StorageLive(local) => { this.live.insert(local.index as i64); }
+            MirStatementKind::StorageDead(local) => { this.live.remove(local.index as i64); }
+            _ => { }
+        }
+    }
+
+    private used(mut &this, local: MirLocalId) -> void {
+        if (!this.is_local(local)) {
+            this.refuse(f"_{local.index} is no local");
+            return;
+        }
+        const index: i64 = local.index as i64;
+        this.require(!this.bounded[index] || this.live.contains(index), f"_{index} is used where it has no storage");
+    }
+
+    // ---- Places and values ----
+
+    /// The type of `place`; none when the place is refused.
+    private place(mut &this, place: &MirPlace) -> Option<TypeRef> {
+        this.used(place.local);
+        if (!this.is_local(place.local)) { return Option::None; }
+        for (mut i: i64 = 0; i < place.projections.length(); i++) {
+            match (place.projections[i]) {
+                MirProjection::Index(local) => {
+                    this.used(local);
+                    if (!this.is_local(local)) { return Option::None; }
+                    this.require(this.body.local(local).local_type.equals(this.arena.get_u64()), f"the index _{local.index} is no `u64`");
+                }
+                MirProjection::ConstantIndex(index) => {
+                    const array: Type* = this.arena.lookup(this.body.type_at(this.arena, place, i));
+                    if (array != null && array.kind == TypeKind::Array) {
+                        this.require(index < array.as_array().size as u64, f"the constant index {index} is past the array's end");
+                    }
+                }
+                _ => { }
+            }
+        }
+        const held: TypeRef = this.body.type_of_place(this.arena, place);
+        if (held.is_valid()) { return Option::Some(held); }
+        this.refuse(f"a path from _{place.local.index} leads to no part of its type");
+        return Option::None;
+    }
+
+    private operand(mut &this, operand: &MirOperand) -> Option<TypeRef> {
+        match (operand) {
+            MirOperand::Copy(place) => {
+                const held: TypeRef = this.place(&place)?;
+                this.require(this.copies(held), f"a value of type `{this.spelled(held)}`, which is not `Copy`, is copied");
+                return Option::Some(held);
+            }
+            MirOperand::Move(place) | MirOperand::Take(place) => { return this.place(&place); }
+            MirOperand::Constant(constant) => {
+                this.constant(constant);
+                return Option::Some(constant.constant_type);
+            }
+        }
+    }
+
+    private copies(&this, held: TypeRef) -> boolean {
+        return OwnershipQuery::is_copy(this.arena, this.ctx.generic_registry, this.ctx.intern_table, held);
+    }
+
+    private constant(mut &this, constant: MirConstant) -> void {
+        const held: TypeKind = this.arena.kind_of(constant.constant_type);
+        const agrees: boolean = match (constant.value) {
+            MirConstantValue::Integer(_)   => { held == TypeKind::Int }
+            MirConstantValue::Float(_)     => { held == TypeKind::Float }
+            MirConstantValue::Boolean(_)   => { held == TypeKind::Bool }
+            MirConstantValue::Character(_) => { held == TypeKind::Char }
+            MirConstantValue::String(_, _) => { held == TypeKind::String }
+            MirConstantValue::Unit         => { held == TypeKind::Unit || held == TypeKind::Void }
+            MirConstantValue::Global(_)    => { held == TypeKind::Pointer }
+            MirConstantValue::Null         => { Conversion::is_address(held) || held == TypeKind::Object }
+            MirConstantValue::Function(_) | MirConstantValue::Lambda(_) => { held == TypeKind::Function }
+        };
+        this.require(agrees, f"a constant has the type `{this.spelled(constant.constant_type)}`");
+        match (constant.value) {
+            MirConstantValue::Lambda(nested) => {
+                this.require(nested.index as i64 < this.body.nested.length(), f"there is no lambda {nested.index}");
+            }
+            _ => { }
+        }
+    }
+
+    /// Whether `left` and `right` are one type, whatever names and instances
+    /// stand for it.
+    private same(&this, left: TypeRef, right: TypeRef) -> boolean {
+        return this.arena.concrete(left).equals(this.arena.concrete(right));
+    }
+
+    /// `found` must be the type `wanted` of `what`.
+    private expect(mut &this, found: Option<TypeRef>, wanted: TypeRef, what: string) -> void {
+        match (found) {
+            Option::Some(held) => {
+                this.require(this.same(held, wanted), f"{what} has the type `{this.spelled(held)}`, not `{this.spelled(wanted)}`");
+            }
+            Option::None => { }
+        }
+    }
+
+    /// `value`, put in a place of type `held`.
+    private rvalue(mut &this, value: &MirRvalue, held: TypeRef) -> void {
+        match (value) {
+            MirRvalue::Use(operand)     => { this.expect(this.operand(&operand), held, "the value assigned"); }
+            MirRvalue::AddressOf(place) => {
+                this.require(this.arena.pointee_of(held).is_valid(), f"an address is put in a `{this.spelled(held)}`");
+                this.expect(this.place(&place), this.arena.pointee_of(held), "the place borrowed");
+            }
+            MirRvalue::Unary(operation, operand) => {
+                this.expect(this.operand(&operand), held, "the operand");
+                const kind: TypeKind = this.arena.kind_of(held);
+                this.require(match (operation) {
+                    UnaryOperation::Negate     => { kind.is_numeric() }
+                    UnaryOperation::Not        => { kind == TypeKind::Bool }
+                    UnaryOperation::Complement => { kind == TypeKind::Int }
+                }, f"an operator is given a `{this.spelled(held)}`");
+            }
+            MirRvalue::Binary(operation, left, right) => { this.binary(operation, this.operand(&left), this.operand(&right), held); }
+            MirRvalue::CheckedBinary(operation, left, right) => {
+                const pair: TypeRef = this.arena.get_tuple([this.body.type_of_operand(this.arena, &left), this.arena.get_bool()]);
+                this.require(this.same(held, pair), f"a checked operation is put in a `{this.spelled(held)}`");
+                this.binary(operation, this.operand(&left), this.operand(&right), this.body.type_of_operand(this.arena, &left));
+            }
+            MirRvalue::Convert(operand, conversion) => {
+                match (this.operand(&operand)) {
+                    Option::Some(from) => { this.conversion(conversion, from, held); }
+                    Option::None       => { }
+                }
+            }
+            MirRvalue::Discriminant(place) => {
+                match (this.place(&place)) {
+                    Option::Some(owner) => {
+                        if (this.arena.kind_of(owner) != TypeKind::Enum) {
+                            this.refuse(f"the tag of a `{this.spelled(owner)}` is read");
+                            return;
+                        }
+                        this.expect(Option::Some(this.arena.enum_tag_type(this.arena.lookup(owner).as_enum())), held, "the tag");
+                    }
+                    Option::None => { }
+                }
+            }
+            MirRvalue::Aggregate(kind, operands) => { this.aggregate(kind, &operands, held); }
+            MirRvalue::Repeat(operand) => {
+                if (this.arena.kind_of(held) != TypeKind::Array) {
+                    this.refuse(f"a repeated value is put in a `{this.spelled(held)}`");
+                    return;
+                }
+                this.expect(this.operand(&operand), this.arena.lookup(held).as_array().element, "the repeated value");
+            }
+            MirRvalue::SizeOf(_) | MirRvalue::AlignOf(_) | MirRvalue::StorageSizeOf(_) => {
+                this.require(this.arena.kind_of(held) == TypeKind::Int, f"a size is put in a `{this.spelled(held)}`");
+            }
+            MirRvalue::Intrinsic(_, entry, operands) => { this.arguments(&operands, this.ctx.decl_index.entry_signature(entry), held); }
+        }
+    }
+
+    private binary(mut &this, operation: BinaryOperation, first: Option<TypeRef>, second: Option<TypeRef>, held: TypeRef) -> void {
+        if (first.is_none() || second.is_none()) { return; }
+        const left: TypeRef = first.unwrap();
+        const right: TypeRef = second.unwrap();
+        const kind: TypeKind = this.arena.kind_of(left);
+        const integers: boolean = Conversion::is_integer(kind) && Conversion::is_integer(this.arena.kind_of(right));
+        const alike: boolean = this.same(left, right);
+        const result: TypeRef = if (operation.is_comparison()) { this.arena.get_bool() } else { left };
+        const holds: boolean = match (operation) {
+            BinaryOperation::StringEqual | BinaryOperation::StringNotEqual => { alike && kind == TypeKind::String }
+            BinaryOperation::Advance | BinaryOperation::Retreat => { Conversion::is_address(kind) && this.arena.kind_of(right) == TypeKind::Int }
+            BinaryOperation::ShiftLeft | BinaryOperation::ShiftRight => { integers }
+            BinaryOperation::And | BinaryOperation::Or | BinaryOperation::Xor => { alike && (kind == TypeKind::Int || kind == TypeKind::Bool) }
+            BinaryOperation::Add | BinaryOperation::Subtract | BinaryOperation::Multiply
+            | BinaryOperation::Divide | BinaryOperation::Remainder => { alike && kind.is_numeric() }
+            _ => { alike && (kind.is_scalar_value() || kind == TypeKind::Function) || integers }
+        };
+        this.require(holds && this.same(result, held),
+            f"`{operation.spelling()}` takes a `{this.spelled(left)}` and a `{this.spelled(right)}` to a `{this.spelled(held)}`");
+    }
+
+    private conversion(mut &this, conversion: Conversion, from: TypeRef, to: TypeRef) -> void {
+        const target: Type* = this.arena.lookup(to);
+        const holds: boolean = match (conversion) {
+            Conversion::Object(_) => { target.kind == TypeKind::Object && Conversion::is_address(this.arena.kind_of(from)) }
+            _ => {
+                match (Conversion::between(this.arena, from, to)) {
+                    Option::Some(only) => { only.spelling().equals(conversion.spelling()) }
+                    Option::None       => { false }
+                }
+            }
+        };
+        this.require(holds, f"no `{conversion.spelling()}` conversion takes a `{this.spelled(from)}` to a `{this.spelled(to)}`");
+    }
+
+    private aggregate(mut &this, kind: MirAggregateKind, operands: &[MirOperand], held: TypeRef) -> void {
+        const whole: Type* = this.arena.lookup(held);
+        mut parts: [TypeRef] = [];
+        match (kind) {
+            MirAggregateKind::Variant(variant) => {
+                if (whole.kind != TypeKind::Enum || variant < 0 || variant >= whole.as_enum().variants.length()) {
+                    this.refuse(f"a variant is put in a `{this.spelled(held)}`");
+                    return;
+                }
+                parts = this.arena.variant_payload_types(held, variant);
+            }
+            MirAggregateKind::UnionField(field) => {
+                this.require(whole.kind == TypeKind::Struct && whole.as_struct().is_union, f"a union is put in a `{this.spelled(held)}`");
+                parts.push(this.arena.part_type(whole, field));
+            }
+            MirAggregateKind::Whole => {
+                match (whole.kind) {
+                    TypeKind::Struct => { for (mut i: i64 = 0; i < whole.as_struct().fields.length(); i++) { parts.push(this.arena.part_type(whole, i)); } }
+                    TypeKind::Tuple  => { for (mut i: i64 = 0; i < whole.as_tuple().elements.length(); i++) { parts.push(this.arena.part_type(whole, i)); } }
+                    TypeKind::Array  => { for (mut i: i64 = 0; i < whole.as_array().size; i++) { parts.push(whole.as_array().element); } }
+                    _ => {
+                        this.refuse(f"an aggregate is put in a `{this.spelled(held)}`");
+                        return;
+                    }
+                }
+            }
+        }
+        if (parts.length() != operands.length()) {
+            this.refuse(f"a `{this.spelled(held)}` of {parts.length()} parts is made of {operands.length()}");
+            return;
+        }
+        for (mut i: i64 = 0; i < operands.length(); i++) { this.expect(this.operand(&operands[i]), parts[i], "a part of an aggregate"); }
+    }
+
+    // ---- Instructions ----
+
+    private statement(mut &this, statement: &MirStatementKind) -> void {
+        match (statement) {
+            MirStatementKind::Assign(place, value) => {
+                match (this.place(&place)) {
+                    Option::Some(held) => { this.rvalue(&value, held); }
+                    Option::None       => { }
+                }
+            }
+            MirStatementKind::Displace(local, place) => {
+                this.require(this.body.phase.drops_are_conditional(), "a value that may not be there is displaced");
+                this.used(local);
+                if (this.is_local(local)) { this.expect(this.place(&place), this.body.local(local).local_type, "the value displaced"); }
+            }
+            MirStatementKind::StorageLive(local) => {
+                this.require(!this.live.contains(local.index as i64), f"the storage of _{local.index} starts twice");
+            }
+            MirStatementKind::StorageDead(local) => {
+                this.require(this.is_local(local) && this.bounded[local.index as i64], f"the storage of _{local.index} ends and never starts");
+            }
+            MirStatementKind::BeginArguments(local) | MirStatementKind::EndArguments(local) => {
+                this.used(local);
+                this.require(this.body.variadic.is_some() && this.body.variadic.unwrap().equals(local), f"_{local.index} is no list of arguments");
+            }
+            MirStatementKind::Assembly(assembly) => {
+                for (mut i: i64 = 0; i < assembly.operands.length(); i++) {
+                    match (&assembly.operands[i].value) {
+                        MirAssemblyValue::Read(operand) => { this.operand(&operand); }
+                        MirAssemblyValue::Write(place) | MirAssemblyValue::ReadWrite(place) => { this.place(&place); }
+                    }
+                }
+            }
+            MirStatementKind::Nop => { }
+        }
+    }
+
+    private terminator(mut &this, terminator: &MirTerminatorKind) -> void {
+        match (terminator) {
+            MirTerminatorKind::Switch(choice) => {
+                match (this.operand(&choice.value)) {
+                    Option::Some(held) => {
+                        const kind: TypeKind = this.arena.kind_of(held);
+                        this.require(Conversion::is_integer(kind) || kind == TypeKind::Bool, f"a switch is on a `{this.spelled(held)}`");
+                    }
+                    Option::None => { }
+                }
+                for (mut i: i64 = 0; i < choice.targets.length(); i++) {
+                    for (mut j: i64 = 0; j < i; j++) {
+                        this.require(choice.targets[i].value != choice.targets[j].value, f"a switch names {choice.targets[i].value} twice");
+                    }
+                }
+            }
+            MirTerminatorKind::Call(call) => { this.call(&call); }
+            MirTerminatorKind::Drop(drop) => {
+                // One that may hold nothing may have no storage either.
+                if (this.body.phase.drops_are_conditional() && drop.place.is_local() && this.is_local(drop.place.local)) { return; }
+                this.place(&drop.place);
+            }
+            MirTerminatorKind::Assert(made) => {
+                this.expect(this.operand(&made.condition), this.arena.get_bool(), "the condition");
+                match (&made.check) {
+                    MirCheck::Bounds(index, length) => {
+                        this.expect(this.operand(&index), this.arena.get_u64(), "the index reported");
+                        this.expect(this.operand(&length), this.arena.get_u64(), "the length reported");
+                    }
+                    MirCheck::ShiftAmount(amount, _) => { this.operand(&amount); }
+                    _ => { }
+                }
+            }
+            MirTerminatorKind::Goto(_) | MirTerminatorKind::Return | MirTerminatorKind::Unreachable | MirTerminatorKind::Resume => { }
+        }
+    }
+
+    private call(mut &this, call: &MirCall) -> void {
+        const result: TypeRef = match (this.place(&call.destination)) {
+            Option::Some(held) => { held }
+            Option::None       => { return; }
+        };
+        match (&call.callee) {
+            MirCallee::Function(entry)     => { this.arguments(&call.arguments, this.ctx.decl_index.entry_signature(entry), result); }
+            MirCallee::Intrinsic(_, entry) => { this.arguments(&call.arguments, this.ctx.decl_index.entry_signature(entry), result); }
+            MirCallee::Value(value)        => {
+                match (this.operand(&value)) {
+                    Option::Some(held) => { this.arguments(&call.arguments, held, result); }
+                    Option::None       => { }
+                }
+            }
+            MirCallee::Object(_, _) => {
+                if (call.arguments.is_empty()) {
+                    this.refuse("a method of a trait object is called on nothing");
+                    return;
+                }
+                for (mut i: i64 = 0; i < call.arguments.length(); i++) {
+                    const held: Option<TypeRef> = this.operand(&call.arguments[i]);
+                    if (i == 0 && held.is_some()) {
+                        this.require(this.arena.kind_of(held.unwrap()) == TypeKind::Object, f"a method of a trait object is called on a `{this.spelled(held.unwrap())}`");
+                    }
+                }
+            }
+            MirCallee::Allocate => {
+                const size: TypeRef = this.arena.get_u64();
+                this.given(&call.arguments, [size, size], false);
+                this.expect(Option::Some(result), this.arena.get_pointer_to(this.arena.get_void()), "the storage given");
+            }
+            MirCallee::Deallocate => {
+                this.given(&call.arguments, [this.arena.get_pointer_to(this.arena.get_void()), this.arena.get_u64()], false);
+            }
+        }
+    }
+
+    /// `operands` are what a function of type `signature` takes, and `result`
+    /// is what it gives.
+    private arguments(mut &this, operands: &[MirOperand], signature: TypeRef, result: TypeRef) -> void {
+        if (this.arena.kind_of(signature) != TypeKind::Function) {
+            this.refuse(f"a `{this.spelled(signature)}` is called");
+            return;
+        }
+        const called: FunctionType* = this.arena.lookup(signature).as_function();
+        mut wanted: [TypeRef] = [];
+        for (mut i: i64 = 0; i < called.param_types.length(); i++) { wanted.push(called.param_types[i]); }
+        this.given(operands, wanted, called.is_variadic);
+        match (this.arena.kind_of(called.return_type)) {
+            TypeKind::Void | TypeKind::Unit | TypeKind::Never => { }
+            _ => { this.expect(Option::Some(result), called.return_type, "the place of the result"); }
+        }
+    }
+
+    private given(mut &this, operands: &[MirOperand], wanted: [TypeRef], more: boolean) -> void {
+        if (operands.length() != wanted.length() && !(more && operands.length() > wanted.length())) {
+            this.refuse(f"a call that takes {wanted.length()} arguments is given {operands.length()}");
+            return;
+        }
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            const held: Option<TypeRef> = this.operand(&operands[i]);
+            if (i < wanted.length()) { this.expect(held, wanted[i], "an argument"); }
+        }
+    }
+}

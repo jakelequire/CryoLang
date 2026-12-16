@@ -33,7 +33,7 @@ import compiler::resolver::decl_name::{ DeclName };
 import compiler::types::compound::{
     ArrayType, FunctionType, ObjectType, OptionalType, PointerType, ReferenceType, TupleType
 };
-import compiler::types::generic::{ AssocProjectionType, InstantiatedType };
+import compiler::types::generic::{ AssocProjectionType, GenericParamType, InstantiatedType };
 import compiler::types::type_base::{ Type };
 import compiler::types::user_defined::{ MethodInfo };
 import std::fmt;
@@ -130,6 +130,17 @@ type struct ResolutionContext {
     add_binding(mut &this, sym: SymbolID, name: SymbolStr, bound_type: TypeRef) -> void {
         if (!sym.is_valid()) { return; }
         this.generic_bindings.push(GenericBinding { sym: sym, name: name, ty: bound_type });
+    }
+
+    /// Bind each type parameter `substitution` replaces to what it replaces
+    /// it with.  A specialization's annotations are rewritten, but a bound is
+    /// read off its template, in the template's parameters.
+    bind_parameters_of(mut &this, substitution: TypeSubstitution*, arena: TypeArena*) -> void {
+        for (mut i: i64 = 0; i < substitution.params.length(); i++) {
+            const parameter: GenericParamType* = arena.generic_param_or_null(substitution.params[i]);
+            if (parameter == null) { continue; }
+            this.add_binding(parameter.param_sym, parameter.param_name, substitution.replacements[i]);
+        }
     }
 
     /// The type the parameter `sym` is bound to, or invalid.
@@ -2322,47 +2333,15 @@ type struct TypeResolver {
     message_display(&this, ty: TypeRef) -> string {
         const t: Type* = this.arena.lookup(ty);
         if (t == null) { return "?"; }
+        if (TypeArena::is_compound(t.kind)) {
+            mut parts: [string] = [];
+            for (mut i: i64 = 0; i < this.arena.part_count(ty); i++) { parts.push(this.message_display(this.arena.part_at(ty, i))); }
+            return this.arena.compound_spelled(t, &parts);
+        }
         match (t.kind) {
-            TypeKind::Pointer => {
-                const p: PointerType* = t.as_pointer();
-                return this.arena.spell_pointer(p, this.message_display(p.pointee));
-            }
-            TypeKind::Reference => {
-                const r: ReferenceType* = t.as_reference();
-                const inner: string = this.message_display(r.referent);
-                if (r.is_mutable()) { return "mut &" + inner; }
-                return "&" + inner;
-            }
-            TypeKind::Array => {
-                const a: ArrayType* = t.as_array();
-                return a.spelled(this.message_display(a.element));
-            }
-            TypeKind::Optional => { return this.message_display(t.as_optional().wrapped) + "?"; }
             TypeKind::Object => {
                 const obj: ObjectType* = t.as_object();
                 return obj.form.spell(this.trait_message_display(obj.trait_type, &obj.args));
-            }
-            TypeKind::Function => {
-                const f: FunctionType* = t.as_function();
-                mut result: string = "(";
-                for (mut i: i64 = 0; i < f.param_types.length(); i++) {
-                    if (i > 0) { result += ", "; }
-                    result += this.message_display(f.param_types[i]);
-                }
-                if (f.is_variadic) {
-                    if (f.param_types.length() > 0) { result += ", "; }
-                    result += "...";
-                }
-                return result + ") -> " + this.message_display(f.return_type);
-            }
-            TypeKind::Tuple => {
-                const tuple_type: TupleType* = t.as_tuple();
-                mut result: string = "(";
-                for (mut i: i64 = 0; i < tuple_type.elements.length(); i++) {
-                    if (i > 0) { result += ", "; }
-                    result += this.message_display(tuple_type.elements[i]);
-                }
-                return result + ")";
             }
             TypeKind::AssocProjection => {
                 const projection: AssocProjectionType* = t.as_assoc_projection();
@@ -2376,7 +2355,7 @@ type struct TypeResolver {
         if (array_element.is_valid()) { return "[" + this.message_display(array_element) + "]"; }
         const d: DefId = this.decl_index.def_of(ty, this.arena);
         if (!d.is_valid() || this.decl_index.defs.kind_of(d) != DefKind::Type) {
-            return this.arena.format_display(t);
+            return this.arena.resolve_display_name(ty);
         }
         mut result: string = this.definition_message_display(d);
         const base: TypeRef = this.arena.inst_generic_base(ty);

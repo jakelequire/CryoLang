@@ -1,12 +1,10 @@
 /// HIR as text, in the form of Cryo source with every implicit operation
 /// written out: reads of a place (`copy`, `move`, `borrow`), conversions,
-/// and the one loop.  A local is its name and its number in the body
-/// (`total#2`), a definition its whole path, so the text is the same for
-/// the same program whatever else was compiled.
+/// and the one loop.  A local is its name and its number in the body:
+/// `total#2`.
 
 namespace compiler::hir::printer;
 
-import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, MethodDecl };
 import compiler::ast::statement::{ AsmConstraintKind, AsmOpDir };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::body::{
@@ -17,10 +15,9 @@ import compiler::hir::expression::{
     AssemblyPiece, FieldValue, HirAssembly, HirBlock, HirCall, HirCallee, HirExpression, HirExpressionKind,
     HirLiteral, HirMatch, NewContent, RepeatCount, UnaryOperation
 };
+import compiler::hir::names::{ ProgramNames };
 import compiler::lex::lexer::{ Lexer };
-import compiler::resolver::decl_index::{ OverloadId };
 import compiler::resolver::intern_table::{ InternTable };
-import compiler::resolver::res::{ DefId, FamilyOwner };
 import compiler::types::{ TypeKind };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::type_base::{ Type };
@@ -28,7 +25,7 @@ import compiler::types::type_ref::{ TypeRef };
 import std::collections::string::{ String };
 
 type struct HirPrinter {
-    ctx:    CompilationContext*;
+    names:  ProgramNames;
     arena:  TypeArena*;
     intern: InternTable*;
     body:   HirBody*;
@@ -39,7 +36,7 @@ type struct HirPrinter {
     /// The text of `body`, ending in an empty line.
     static print(ctx: CompilationContext*, body: HirBody*) -> String {
         mut printer: HirPrinter = HirPrinter {
-            ctx: ctx, arena: ctx.type_arena, intern: ctx.intern_table, body: body, out: String::new(), depth: 0,
+            names: ProgramNames { ctx: ctx }, arena: ctx.type_arena, intern: ctx.intern_table, body: body, out: String::new(), depth: 0,
         };
         printer.whole();
         printer.out.append("\n\n");
@@ -49,8 +46,8 @@ type struct HirPrinter {
     private whole(mut &this) -> void {
         match (this.body.owner) {
             BodyOwner::Global(definition) => {
-                this.out.append(f"global {this.intern.shown(this.ctx.defs.path_of(definition))}: ");
-                this.type_name(this.body.result);
+                this.out.append(f"global {this.names.definition(definition)}: ");
+                this.out.append(this.names.type_name(this.body.result));
                 this.out.append(" = ");
                 this.expression(this.body.value);
                 this.out.append(";");
@@ -58,7 +55,7 @@ type struct HirPrinter {
             }
             BodyOwner::Function(entry) => {
                 this.out.append("function ");
-                this.function_name(entry);
+                this.out.append(this.names.function_name(entry));
             }
             BodyOwner::Lambda => { this.out.append("lambda "); }
         }
@@ -74,59 +71,15 @@ type struct HirPrinter {
             this.out.append("...");
         }
         this.out.append(") -> ");
-        this.type_name(this.body.result);
+        this.out.append(this.names.type_name(this.body.result));
         this.out.append(" ");
         this.expression(this.body.value);
     }
 
     // ---- Names ----
 
-    private type_name(mut &this, t: TypeRef) -> void { this.out.append(this.arena.resolve_display_name(t)); }
-
-    private type_arguments(mut &this, arguments: &[TypeRef]) -> void {
-        if (arguments.length() == 0) { return; }
-        this.out.append("::<");
-        for (mut i: i64 = 0; i < arguments.length(); i++) {
-            if (i > 0) { this.out.append(", "); }
-            this.type_name(arguments[i]);
-        }
-        this.out.append(">");
-    }
-
-    /// A method by its type and its name, any other function by its path,
-    /// and the types a copy of a generic one was made for.
-    private function_name(mut &this, entry: OverloadId) -> void {
-        mut declaration: DeclarationNode* = this.ctx.decl_index.entry_decl(entry);
-        const method: MethodDecl* = DeclarationNode::method_of(declaration);
-        if (method != null) { declaration = method.func; }
-        const function_: FunctionDecl* = DeclarationNode::fn_of(declaration);
-        if (function_ == null) {
-            this.out.append(this.intern.shown(this.ctx.decl_index.entry_symbol(entry)));
-            return;
-        }
-        if (function_.instance.is_valid()) {
-            this.type_name(function_.instance);
-            return;
-        }
-        const named: DefId = if (function_.copy_of.is_valid()) { function_.copy_of } else { function_.def };
-        match (this.ctx.decl_index.entry_owner(entry)) {
-            FamilyOwner::Type(owner) => {
-                this.type_name(owner);
-                this.out.append(f"::{this.intern.shown(this.ctx.defs.leaf_of(named))}");
-            }
-            FamilyOwner::Def(_) | FamilyOwner::Template(_) => {
-                this.out.append(this.intern.shown(this.ctx.defs.path_of(named)));
-            }
-        }
-        this.type_arguments(&function_.spec_type_args);
-    }
-
     private local(mut &this, id: LocalId) -> void {
-        this.out.append(match (this.body.local(id).kind) {
-            LocalKind::Receiver => { "this" }
-            _                   => { this.intern.resolve(this.body.local(id).name) }
-        });
-        this.out.append(f"#{id.index}");
+        this.out.append(f"{this.intern.resolve(this.body.local(id).name)}#{id.index}");
     }
 
     /// A local where it is declared, with its type.
@@ -134,22 +87,7 @@ type struct HirPrinter {
         if (this.body.local(id).mutable) { this.out.append("mut "); }
         this.local(id);
         this.out.append(": ");
-        this.type_name(this.body.local(id).local_type);
-    }
-
-    private field_name(mut &this, owner: TypeRef, field: i64) -> void {
-        const t: Type* = this.arena.lookup(owner);
-        if (t != null && t.kind == TypeKind::Struct) {
-            this.out.append(this.intern.shown(this.arena.pinned_field(t, field).decl_name()));
-            return;
-        }
-        this.out.append(field);
-    }
-
-    private variant_name(mut &this, owner: TypeRef, variant: i64) -> void {
-        this.type_name(owner);
-        this.out.append("::");
-        this.out.append(this.arena.lookup(owner).as_enum().variants[variant].display_name(this.intern));
+        this.out.append(this.names.type_name(this.body.local(id).local_type));
     }
 
     // ---- Lines ----
@@ -234,11 +172,11 @@ type struct HirPrinter {
     }
 
     private fields(mut &this, owner: TypeRef, values: &[FieldValue]) -> void {
-        this.type_name(owner);
+        this.out.append(this.names.type_name(owner));
         this.out.append(" {");
         for (mut i: i64 = 0; i < values.length(); i++) {
             this.out.append(if (i > 0) { ", " } else { " " });
-            this.field_name(owner, values[i].field);
+            this.out.append(this.names.field(owner, values[i].field));
             this.out.append(": ");
             this.expression(values[i].value);
         }
@@ -256,11 +194,11 @@ type struct HirPrinter {
         const node: &HirExpression = this.body.expression(id);
         match (&node.kind) {
             HirExpressionKind::Local(named)       => { this.local(named); }
-            HirExpressionKind::Global(definition) => { this.out.append(this.intern.shown(this.ctx.defs.path_of(definition))); }
+            HirExpressionKind::Global(definition) => { this.out.append(this.names.definition(definition)); }
             HirExpressionKind::Field(owner, field) => {
                 this.expression(owner);
                 this.out.append(".");
-                this.field_name(this.body.expression(owner).value_type, field);
+                this.out.append(this.names.field(this.body.expression(owner).value_type, field));
             }
             HirExpressionKind::Index(array, index) => {
                 this.expression(array);
@@ -278,17 +216,17 @@ type struct HirPrinter {
             HirExpressionKind::Discriminant(place) => { this.prefixed("discriminant", place); }
             HirExpressionKind::Borrow(place, _)    => { this.prefixed(if (this.writable(node.value_type)) { "borrow mut" } else { "borrow" }, place); }
             HirExpressionKind::Literal(literal)    => { this.literal(&literal, node.value_type); }
-            HirExpressionKind::Function(entry)     => { this.function_name(entry); }
+            HirExpressionKind::Function(entry)     => { this.out.append(this.names.function_name(entry)); }
             HirExpressionKind::Lambda(nested)      => {
                 mut inner: HirPrinter = HirPrinter {
-                    ctx: this.ctx, arena: this.arena, intern: this.intern, body: &this.body.nested[nested.index as i64],
+                    names: this.names, arena: this.arena, intern: this.intern, body: &this.body.nested[nested.index as i64],
                     out: String::new(), depth: this.depth,
                 };
                 inner.whole();
                 this.out.append(inner.out);
             }
-            HirExpressionKind::SizeOf(measured)  => { this.out.append(f"sizeof({this.arena.resolve_display_name(measured)})"); }
-            HirExpressionKind::AlignOf(measured) => { this.out.append(f"alignof({this.arena.resolve_display_name(measured)})"); }
+            HirExpressionKind::SizeOf(measured)  => { this.out.append(f"sizeof({this.names.type_name(measured)})"); }
+            HirExpressionKind::AlignOf(measured) => { this.out.append(f"alignof({this.names.type_name(measured)})"); }
             HirExpressionKind::Unary(operation, operand) => {
                 this.prefixed(match (operation) {
                     UnaryOperation::Negate     => { "-" }
@@ -307,7 +245,7 @@ type struct HirPrinter {
                 this.out.append("(");
                 this.expression(value);
                 this.out.append(" as ");
-                this.type_name(node.value_type);
+                this.out.append(this.names.type_name(node.value_type));
                 this.out.append(")");
             }
             HirExpressionKind::Call(call) => { this.call(&call); }
@@ -318,7 +256,7 @@ type struct HirPrinter {
             }
             HirExpressionKind::Struct(values) => { this.fields(node.value_type, &values); }
             HirExpressionKind::Variant(variant, values) => {
-                this.variant_name(node.value_type, variant);
+                this.out.append(f"{this.names.type_name(node.value_type)}::{this.names.variant(node.value_type, variant)}");
                 if (values.length() > 0) {
                     this.out.append("(");
                     this.list(&values);
@@ -346,7 +284,7 @@ type struct HirPrinter {
                 this.out.append("]");
             }
             HirExpressionKind::Closure(values) => {
-                this.out.append(f"{this.arena.resolve_display_name(node.value_type)} (");
+                this.out.append(f"{this.names.type_name(node.value_type)} (");
                 this.list(&values);
                 this.out.append(")");
             }
@@ -354,14 +292,14 @@ type struct HirPrinter {
                 this.out.append("new ");
                 match (&made.content) {
                     NewContent::Value(value) => {
-                        this.type_name(made.allocated);
+                        this.out.append(this.names.type_name(made.allocated));
                         this.out.append("(");
                         this.expression(value);
                         this.out.append(")");
                     }
                     NewContent::Fields(values) => { this.fields(made.allocated, &values); }
                     NewContent::Elements(count) => {
-                        this.type_name(made.allocated);
+                        this.out.append(this.names.type_name(made.allocated));
                         this.out.append("[");
                         this.expression(count);
                         this.out.append("]");
@@ -474,38 +412,28 @@ type struct HirPrinter {
             HirLiteral::Integer(magnitude, negative) => {
                 this.out.append(if (negative) { "-" } else { "" });
                 this.out.append(magnitude);
-                this.type_name(t);
+                this.out.append(this.names.type_name(t));
             }
             HirLiteral::Float(number) => {
                 this.out.append(number);
-                this.type_name(t);
+                this.out.append(this.names.type_name(t));
             }
             HirLiteral::Boolean(value)       => { this.out.append(value); }
-            HirLiteral::Character(value)     => { this.character(value); }
-            HirLiteral::String(text, length) => { this.out.append(f"\"{Lexer::escaped(text, length)}\""); }
+            HirLiteral::Character(value)     => { this.out.append(ProgramNames::character(value)); }
+            HirLiteral::String(text, length) => { this.out.append(ProgramNames::text(text, length)); }
             HirLiteral::Null                 => { this.out.append("null"); }
         }
     }
 
-    /// A character by its code point, so that it is always on one line.
-    private character(mut &this, value: u32) -> void {
-        if (value > 32 && value < 127) {
-            this.out.append(f"'{value as char}'");
-            return;
-        }
-        this.out.append(f"char({value})");
-    }
-
     private call(mut &this, call: &HirCall) -> void {
         match (call.callee) {
-            HirCallee::Function(entry)     => { this.function_name(entry); }
+            HirCallee::Function(entry)     => { this.out.append(this.names.function_name(entry)); }
             HirCallee::Intrinsic(_, entry) => {
                 this.out.append("intrinsic ");
-                this.function_name(entry);
+                this.out.append(this.names.function_name(entry));
             }
             HirCallee::Object(declaring, slot) => {
-                const method: FunctionDecl* = DeclarationNode::fn_of(this.ctx.generic_registry.get_trait_decl(declaring).methods[slot]);
-                this.out.append(f"virtual {this.intern.shown(this.ctx.defs.path_of(declaring))}::{this.intern.resolve(method.name)}");
+                this.out.append(f"virtual {this.names.trait_method(declaring, slot)}");
             }
             HirCallee::Value(value) => { this.expression(value); }
         }
@@ -601,7 +529,7 @@ type struct HirPrinter {
                 this.expression(condition);
             }
             HirPatternKind::Variant(variant, payload) => {
-                this.variant_name(pattern.matched_type, variant);
+                this.out.append(f"{this.names.type_name(pattern.matched_type)}::{this.names.variant(pattern.matched_type, variant)}");
                 if (payload.length() > 0) {
                     this.out.append("(");
                     for (mut i: i64 = 0; i < payload.length(); i++) {
@@ -615,7 +543,7 @@ type struct HirPrinter {
                 this.out.append("{");
                 for (mut i: i64 = 0; i < parts.length(); i++) {
                     this.out.append(if (i > 0) { ", " } else { " " });
-                    this.field_name(pattern.matched_type, parts[i].field);
+                    this.out.append(this.names.field(pattern.matched_type, parts[i].field));
                     this.out.append(": ");
                     this.pattern(parts[i].pattern, declares);
                 }
@@ -632,15 +560,15 @@ type struct HirPrinter {
                 const matched: Type* = this.arena.lookup(t);
                 if (matched.kind == TypeKind::Int && matched.int_kind().is_signed()) { this.out.append(bits as i128); }
                 else { this.out.append(bits); }
-                this.type_name(t);
+                this.out.append(this.names.type_name(t));
             }
-            PatternLiteral::Character(value) => { this.character(value); }
+            PatternLiteral::Character(value) => { this.out.append(ProgramNames::character(value)); }
             PatternLiteral::Float(number)    => {
                 this.out.append(number);
-                this.type_name(t);
+                this.out.append(this.names.type_name(t));
             }
             PatternLiteral::Boolean(value) => { this.out.append(value); }
-            PatternLiteral::String(text)   => { this.out.append(f"\"{Lexer::escaped(text, text.length())}\""); }
+            PatternLiteral::String(text)   => { this.out.append(ProgramNames::text(text, text.length())); }
         }
     }
 }

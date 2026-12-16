@@ -9007,8 +9007,8 @@ type struct CallResolver {
     /// type: a generic method's template, whose return the selection read
     /// with the method's own parameters bound for this call
     /// (`pin_static_entry`).  Any other unpinned call has the return of the
-    /// method `selected_static_return` reads, with the owner's written
-    /// arguments substituted; none when nothing was selected, which the
+    /// method `selected_static_return` reads, with the owner's arguments
+    /// substituted; none when nothing was selected, which the
     /// selection reported.
     type_static_call(mut &this, visitor: mut SemaVisitor*, call_e: ExpressionNode*, call: mut CallExpr*, scope: mut ScopeResolutionExpr*,
                      owner: TypeRef, owner_sym: SymbolStr) -> TypeRef {
@@ -9022,7 +9022,7 @@ type struct CallResolver {
         if (call.callee.resolved_type.is_valid()) { return call.callee.resolved_type; }
         const ret: TypeRef = this.types.canonicalize_method_return(
             this.selected_static_return(call, scope, owner));
-        const resolved: TypeRef = this.try_resolve_generic_return(ret, scope.scope_name, scope.member_name, scope);
+        const resolved: TypeRef = this.return_under_owner_bindings(ret, scope, call);
         call.callee.set_resolved_type(resolved);
         return resolved;
     }
@@ -10603,11 +10603,10 @@ type struct CallResolver {
     }
 
     /// The substitution a path call to the generic owner's method `d` is
-    /// typed under: the owner's parameters, as the block that declares the
-    /// method names them in its signature, to `owner_args`, and the method's
-    /// own parameters (name+index-keyed, matching specialize_method's ids) to
-    /// `method_args`.  False when the method is not a declared method or its
-    /// block's parameters do not stand one for one for the owner's.
+    /// typed under: the parameters of the block that declares the method, as
+    /// its head binds them to `owner_args`, or the owner's for a method
+    /// declared in the type's body, and the method's own to `method_args`.
+    /// False when the method is not a declared method.
     path_method_subst(mut &this, tmpl: const TemplateEntry*, d: DefId, owner_args: &[TypeRef],
                       method_args: &[TypeRef], out: mut &TypeSubstitution) -> boolean {
         const recorded: DeclarationNode* = this.ctx.decl_index.method_decl_of(d);
@@ -10617,16 +10616,9 @@ type struct CallResolver {
         const func_decl: DeclarationNode* = m.func;
         const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
         if (func == null || func.generic_params.length() != method_args.length()) { return false; }
-        mut named: [TypeRef] = [];
-        for (mut i: i64 = 0; i < func.parameters.length(); i++) {
-            if (func.parameters[i] != null) {
-                this.arena.generic_params_in(DeclarationNode::var_of(func.parameters[i]).resolved_type, &named);
-            }
-        }
-        this.arena.generic_params_in(func.resolved_return_type, &named);
-        mut tparams: [TypeRef] = [];
-        if (!this.owner_param_handles(tmpl, m_decl, &named, &tparams)) { return false; }
-        *out = TypeSubstitution::from_params(&tparams, owner_args);
+        const block: ImplBlock* = DeclarationNode::impl_of(this.binding.method_site(m_decl, tmpl, tmpl.base_type));
+        if (block != null) { this.trait_checker().add_head_param_bindings(block, owner_args, out); }
+        else { *out = TypeSubstitution::from_params(tmpl.param_types, owner_args); }
         for (mut i: i64 = 0; i < func.generic_params.length(); i++) {
             const gp_decl: DeclarationNode* = func.generic_params[i];
             const gp: GenericParamDecl* = DeclarationNode::generic_param_of(gp_decl);
@@ -11934,69 +11926,14 @@ type struct CallResolver {
         return this.ctx.generic_registry.instantiate(base, &args);
     }
 
-    /// Resolve a generic scope-call return (`Result::ok`) to the concrete
-    /// specialization, from explicit scope args or the expected type.  The
-    /// owner's written arguments are substituted into whatever the return
-    /// is - an instantiation (`Result<Arc<T, A>, E>`), a bare parameter
-    /// (`-> T`), a pointer to one (`-> T*`); the expected type answers only
-    /// an instantiation of the generic it names.
-    try_resolve_generic_return(mut &this, ret: TypeRef, scope_name: SymbolStr,
-                               member_name: SymbolStr, scope: ScopeResolutionExpr*) -> TypeRef {
-        const ret_t: Type* = this.arena.lookup(ret);
-        if (ret_t == null) { return ret; }
-        const instantiated: boolean = ret_t.kind == TypeKind::InstantiatedType;
-        if (instantiated && ret_t.as_instantiated().has_resolved_type()) { return ret; }
-        if (!instantiated && !this.types.contains_generic_param(ret)) { return ret; }
-        // Turbofish owner args (`Arc<Thing, GlobalAllocator>::try_new`): map them to the
-        // OWNER's generic params and substitute throughout the return type. This
-        // handles BOTH a return that IS the owner (`-> Arc<T, A>`) and one where the
-        // owner is NESTED (`-> Result<Arc<T, GlobalAllocator>, E>`). The former positional
-        // `instantiate(ret_base, args)` was valid only when the return's outermost
-        // base WAS the owner; for a nested owner it substituted the owner args into
-        // the OUTER generic - `Arc<Thing, GlobalAllocator>::try_new` typed as
-        // `Result<Thing, GlobalAllocator>` instead of `Result<Arc<Thing, GlobalAllocator>, E>`
-        // (it fired only because the arg counts coincidentally matched).
-        if (scope != null && scope.scope_generic_args.length() > 0) {
-            mut tmpl: const TemplateEntry* = this.resolve_scope_owner_template(scope);
-            if (tmpl != null && tmpl.param_types.length() >= scope.scope_generic_args.length()) {
-                mut resolved_args: [TypeRef] = [];
-                mut all_valid: boolean = true;
-                mut res_ctx: ResolutionContext = ResolutionContext::new("");
-                // Scope turbofish written at the use site, resolved there. The
-                // `expand_default_type_args` below re-homes itself on the
-                // TEMPLATE's module, so the two do not conflict.
-                this.symbolic.bind_body_scope(&res_ctx);
-                for (mut i: i64 = 0; i < scope.scope_generic_args.length(); i++) {
-                    const arg_ref: TypeRef = this.ctx.type_resolver.resolve(scope.scope_generic_args[i], &res_ctx);
-                    if (!arg_ref.is_valid()) { all_valid = false; break; }
-                    resolved_args.push(arg_ref);
-                }
-                if (all_valid && resolved_args.length() < tmpl.param_types.length()) {
-                    resolved_args = this.ctx.type_resolver.expand_default_type_args(tmpl, resolved_args, &res_ctx);
-                }
-                if (all_valid && resolved_args.length() == tmpl.param_types.length()) {
-                    mut subst: TypeSubstitution = TypeSubstitution::from_params(tmpl.param_types, resolved_args);
-                    const out: TypeRef = subst.apply(ret, this.arena);
-                    if (out.is_valid()) { return out; }
-                }
-            }
-        }
-        if (!instantiated || !this.state.expected_type.is_valid()) { return ret; }
-        const ret_inst: InstantiatedType* = ret_t.as_instantiated();
-        mut exp_ref: TypeRef = this.state.expected_type;
-        mut exp_t: Type* = this.arena.lookup(exp_ref);
-        if (exp_t != null && exp_t.kind == TypeKind::TypeAlias) {
-            const alias: TypeAliasType* = exp_t.as_alias();
-            if (alias.has_target()) { exp_ref = alias.target; exp_t = this.arena.lookup(exp_ref); }
-        }
-        // Sibling of the expected-type peel in `compute_static_owner_bindings`:
-        // via the generic-identity view so a post-mono concrete expected type still
-        // yields its type_args.  Without it this returns the still-abstract `ret`.
-        const exp_base: TypeRef = this.types.view_generic_base(exp_ref);
-        if (!exp_base.is_valid()) { return ret; }
-        if (!ret_inst.generic_base.equals(exp_base)) { return ret; }
-        // The expected type IS the instantiation the return names.
-        return this.state.expected_type;
+    /// `ret`, what the method of a call through `scope` returns in the
+    /// parameters of the type it is declared on, with that type's arguments
+    /// for them: the ones bound for the call where it is written.
+    return_under_owner_bindings(&this, ret: TypeRef, scope: ScopeResolutionExpr*, call: CallExpr*) -> TypeRef {
+        const owner: const TemplateEntry* = this.resolve_scope_owner_template(scope);
+        if (owner == null || owner.param_types.length() == 0 || call.resolved_type_args.length() != owner.param_types.length()) { return ret; }
+        const bindings: TypeSubstitution = TypeSubstitution::from_params(owner.param_types, call.resolved_type_args);
+        return bindings.apply(ret, this.arena);
     }
 
     /// The instance of the generic struct `tmpl` a literal written without

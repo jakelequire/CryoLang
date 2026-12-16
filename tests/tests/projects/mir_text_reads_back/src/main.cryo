@@ -1,0 +1,197 @@
+///! The text form of MIR.  Every body of a project is written as text, read
+///! back and written again, which must give the same text, and what was read
+///! must verify.  Then the files beside the project: each under `refused/` is
+///! a body the verifier refuses, for the reason its first line gives, and
+///! each under `cleaned/` a body and what the cleanup makes of it.
+///!
+///! The project read back is `mir_text_of_each_construct`, or the one whose
+///! directory is given.
+
+namespace Main;
+
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::driver::compile_mode::{ CompileMode, EmittedForm };
+import compiler::driver::instance::{ CompilerConfig, CompilerInstance, ProjectBuild };
+import compiler::hir::names::{ NamedProgram };
+import compiler::mir::body::{ MirBody };
+import compiler::mir::cleanup::{ MirCleanup };
+import compiler::mir::parser::{ MirParser };
+import compiler::mir::printer::{ MirPrinter };
+import compiler::mir::verifier::{ MirVerifier };
+import compiler::modules::module_graph::{ ModuleInfo };
+import compiler::project::project_config::{ BinTarget, ProjectConfig };
+import std::core::{ Pair };
+import std::env;
+import std::fmt;
+import std::fs::{ Directory, File, Path, PathBuf };
+import std::fs::temporary::{ TemporaryDirectory };
+
+type struct TextCheck {
+    ctx:     mut CompilationContext*;
+    program: NamedProgram;
+    checked: i64;
+    failed:  i64;
+
+    static over(ctx: mut CompilationContext*) -> TextCheck {
+        return TextCheck { ctx: ctx, program: NamedProgram::of(ctx), checked: 0, failed: 0 };
+    }
+
+    private fail(mut &this, file: Path, reason: String) -> void {
+        this.failed += 1;
+        if (this.failed <= 20) { fmt::println(f"FAIL {file}: {reason}"); }
+    }
+
+    /// The text of `file` and the bodies it writes.
+    private read(mut &this, file: Path) -> Option<Pair<String, [MirBody]>> {
+        const text: String = match (File::read_text(file)) {
+            Result::Ok(text)   => { text }
+            Result::Err(error) => {
+                this.fail(file, f"{error}");
+                return Option::None;
+            }
+        };
+        match (MirParser::parse(this.ctx, &this.program, text.as_str())) {
+            Result::Ok(bodies) => { return Option::Some(Pair::new(text, bodies)); }
+            Result::Err(fault) => {
+                this.fail(file, f"line {fault.line}: {fault.reason}");
+                return Option::None;
+            }
+        }
+    }
+
+    /// Every body the build wrote reads back as itself.
+    written_bodies(mut &this) -> void {
+        for (mut i: i64 = 0; i < this.ctx.module_graph.modules.length(); i++) {
+            const info: ModuleInfo* = &this.ctx.module_graph.modules[i];
+            const file: PathBuf = this.ctx.module_text_path(
+                ModuleInfo::origin_subdir(info.origin, info.origin_name.as_str()).as_str(),
+                this.ctx.intern_table.shown(info.path().decl_name()), "mir");
+            if (file.as_path().exists()) { this.reads_back(file.as_path()); }
+        }
+    }
+
+    private reads_back(mut &this, file: Path) -> void {
+        const found: Option<Pair<String, [MirBody]>> = this.read(file);
+        match (&found) {
+            Option::Some(read) => {
+                mut again: String = String::new();
+                for (mut i: i64 = 0; i < read.second.length(); i++) {
+                    this.checked += 1;
+                    again.append(MirPrinter::print(this.ctx, &read.second[i]));
+                    match (MirVerifier::verify(this.ctx, &read.second[i])) {
+                        Option::Some(fault) => { this.fail(file, f"{fault.reason}"); }
+                        Option::None        => { }
+                    }
+                }
+                if (again.as_str() != read.first.as_str()) { this.fail(file, TextCheck::difference(read.first.as_str(), again.as_str())); }
+            }
+            Option::None => { }
+        }
+    }
+
+    /// The first line two texts differ at.
+    private static difference(written: Str, again: Str) -> String {
+        mut other = again.lines();
+        for (line in written.lines()) {
+            const second: Str = other.next().unwrap_or("");
+            if (line != second) { return f"`{line}` reads back as `{second}`"; }
+        }
+        return String::from("more is read back than was written");
+    }
+
+    /// The files of `directory`, in the order of their names.
+    private static files(directory: PathBuf) -> [PathBuf] {
+        mut files: [PathBuf] = [];
+        match (Directory::entries(directory.as_path())) {
+            Result::Ok(entries) => {
+                for (entry in entries) { files.push(directory.join(entry.name())); }
+            }
+            Result::Err(error)  => { fmt::println(f"FAIL {directory}: {error}"); }
+        }
+        return files;
+    }
+
+    /// Every file of `directory` is refused for the reason it gives; how
+    /// many there are.
+    refused_bodies(mut &this, directory: PathBuf) -> i64 {
+        const files: [PathBuf] = TextCheck::files(directory);
+        for (mut i: i64 = 0; i < files.length(); i++) {
+            const file: Path = files[i].as_path();
+            this.checked += 1;
+            const found: Option<Pair<String, [MirBody]>> = this.read(file);
+            match (&found) {
+                Option::Some(read) => {
+                    const wanted: Str = read.first.as_str().lines().next().unwrap_or("").strip_prefix("// ").unwrap_or("");
+                    match (MirVerifier::verify(this.ctx, &read.second[0])) {
+                        Option::Some(fault) => {
+                            if (fault.reason.as_str() != wanted) { this.fail(file, f"refused because {fault.reason}"); }
+                        }
+                        Option::None        => { this.fail(file, String::from("it is not refused")); }
+                    }
+                }
+                Option::None => { }
+            }
+        }
+        return files.length();
+    }
+
+    /// The first body of every file of `directory` is cleaned up into its
+    /// second; how many there are.
+    cleaned_bodies(mut &this, directory: PathBuf) -> i64 {
+        const files: [PathBuf] = TextCheck::files(directory);
+        for (mut i: i64 = 0; i < files.length(); i++) {
+            const file: Path = files[i].as_path();
+            this.checked += 1;
+            mut found: Option<Pair<String, [MirBody]>> = this.read(file);
+            match (&found) {
+                Option::Some(read) => {
+                    MirCleanup::run(&read.second[0]);
+                    const made: String = MirPrinter::print(this.ctx, &read.second[0]);
+                    const wanted: String = MirPrinter::print(this.ctx, &read.second[1]);
+                    if (made.as_str() != wanted.as_str()) { this.fail(file, TextCheck::difference(wanted.as_str(), made.as_str())); }
+                }
+                Option::None => { }
+            }
+        }
+        return files.length();
+    }
+}
+
+function main() -> i32 {
+    const arguments: Array<String> = env::args();
+    const project: PathBuf = if (arguments.length() > 1) { PathBuf::from(arguments[1].as_str()) }
+                             else { PathBuf::from("../mir_text_of_each_construct") };
+    const scratch: TemporaryDirectory = match (TemporaryDirectory::create()) {
+        Result::Ok(directory) => { directory }
+        Result::Err(error)    => {
+            fmt::println(f"cannot create a temporary directory: {error}");
+            return 2;
+        }
+    };
+    mut options: CompilerConfig = CompilerConfig::default();
+    options.emitted_form = EmittedForm::Mir;
+    options.stdlib_path_override = "../../../../stdlib";
+    mut config: ProjectConfig = ProjectConfig::parse(project.join("cryoconfig").into_raw());
+    config.output_dir = String::from(scratch.path().as_str()).into_raw();
+    if (config.lib.is_present()) { config = CompilerInstance::make_lib_view(config); }
+    else if (!config.bins.is_empty()) {
+        const first: BinTarget = config.bins[0];
+        config = CompilerInstance::make_bin_view(config, first);
+    }
+    const compiler: CompilerInstance = CompilerInstance::new(options);
+    const build: ProjectBuild = compiler.compile_project_to_context(config, CompileMode::Check, []);
+    if (build.ctx == null || !build.result.success) {
+        fmt::println(f"cannot compile {project}");
+        return 2;
+    }
+    mut check: TextCheck = TextCheck::over(build.ctx);
+    check.written_bodies();
+    fmt::println(f"bodies read back: {check.checked}");
+    if (arguments.length() <= 1) {
+        const refused: i64 = check.refused_bodies(PathBuf::from("refused"));
+        const cleaned: i64 = check.cleaned_bodies(PathBuf::from("cleaned"));
+        fmt::println(f"{refused} refused, {cleaned} cleaned up");
+    }
+    fmt::println(f"MIR text checks: {check.failed} failed");
+    return if (check.failed == 0 && check.checked > 0) { 0 } else { 1 };
+}

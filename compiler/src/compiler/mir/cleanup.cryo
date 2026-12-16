@@ -1,0 +1,133 @@
+/// Tidying a body's blocks: no jump to a block that only jumps on, no block
+/// nothing reaches, and no two blocks that always run one after the other.
+/// The blocks left stand in the order control first reaches them, those
+/// that unwind last.
+
+namespace compiler::mir::cleanup;
+
+import compiler::mir::body::{ MirBlock, MirBlockId, MirBody };
+import compiler::mir::instruction::{ MirStatement, MirTerminatorKind };
+
+type struct MirCleanup {
+    body:     mut MirBody*;
+    /// The blocks control can reach, each before those only it leads to.
+    reached:  [MirBlockId];
+    /// Whether each block always runs right after one that does nothing
+    /// else next.
+    follows:  [boolean];
+
+    static run(body: mut MirBody*) -> void {
+        mut tidied: MirCleanup = MirCleanup { body: body, reached: [], follows: [] };
+        tidied.skip_jumps();
+        tidied.find_reached();
+        tidied.find_followers();
+        tidied.rebuild();
+    }
+
+    /// Send every jump to a block that only jumps on where that one
+    /// goes.
+    private skip_jumps(mut &this) -> void {
+        mut ends: [MirBlockId] = [];
+        for (mut i: i64 = 0; i < this.body.blocks.length(); i++) {
+            mut end: MirBlockId = MirBlockId { index: i as u32 };
+            // A ring of such blocks is a loop that does nothing for ever.
+            for (mut steps: i64 = 0; steps < this.body.blocks.length(); steps++) {
+                const block: &MirBlock = this.body.block(end);
+                if (!block.does_nothing()) { break; }
+                match (&block.terminator.kind) {
+                    MirTerminatorKind::Goto(next) => { end = next; }
+                    _                             => { break; }
+                }
+            }
+            ends.push(end);
+        }
+        for (mut i: i64 = 0; i < this.body.blocks.length(); i++) { this.body.blocks[i].terminator.kind.retarget(&ends); }
+    }
+
+    /// Fill `reached`.
+    private find_reached(mut &this) -> void {
+        mut seen: [boolean] = [];
+        seen.resize(this.body.blocks.length(), false);
+        mut path: [MirBlockId] = [MirBlockId { index: 0 }];
+        mut left: [[MirBlockId]] = [this.body.blocks[0].terminator.kind.successors()];
+        seen[0] = true;
+        while (!path.is_empty()) {
+            const top: i64 = path.length() - 1;
+            match (left[top].pop()) {
+                Option::Some(next) => {
+                    if (seen[next.index as i64]) { continue; }
+                    seen[next.index as i64] = true;
+                    path.push(next);
+                    left.push(this.body.block(next).terminator.kind.successors());
+                }
+                Option::None => {
+                    this.reached.push(path[top]);
+                    path.truncate(top);
+                    left.truncate(top);
+                }
+            }
+        }
+        this.reached.reverse();
+    }
+
+    /// Fill `follows`.
+    private find_followers(mut &this) -> void {
+        mut arrivals: [i64] = [];
+        arrivals.resize(this.body.blocks.length(), 0);
+        // The body itself starts at the first.
+        arrivals[0] = 1;
+        for (mut i: i64 = 0; i < this.reached.length(); i++) {
+            const next: [MirBlockId] = this.body.block(this.reached[i]).terminator.kind.successors();
+            for (mut n: i64 = 0; n < next.length(); n++) { arrivals[next[n].index as i64] += 1; }
+        }
+        this.follows.resize(this.body.blocks.length(), false);
+        for (mut i: i64 = 0; i < this.reached.length(); i++) {
+            match (&this.body.block(this.reached[i]).terminator.kind) {
+                MirTerminatorKind::Goto(next) => { this.follows[next.index as i64] = arrivals[next.index as i64] == 1; }
+                _                             => { }
+            }
+        }
+    }
+
+    /// Join each block to the ones that follow it, and number those left.
+    private rebuild(mut &this) -> void {
+        mut blocks: [Option<MirBlock>] = [];
+        while (!this.body.blocks.is_empty()) { blocks.push(this.body.blocks.pop()); }
+        blocks.reverse();
+        mut places: [MirBlockId] = [];
+        places.resize(blocks.length(), MirBlockId { index: 0 });
+        for (mut pass: i64 = 0; pass < 2; pass++) {
+            for (mut i: i64 = 0; i < this.reached.length(); i++) {
+                const at: i64 = this.reached[i].index as i64;
+                if (this.follows[at]) { continue; }
+                match (&blocks[at]) {
+                    Option::Some(block) if (block.cleanup == (pass == 1)) => { }
+                    _ => { continue; }
+                }
+                places[at] = MirBlockId { index: this.body.blocks.length() as u32 };
+                const whole: MirBlock = this.joined(&blocks, at);
+                this.body.blocks.push(whole);
+            }
+        }
+        for (mut i: i64 = 0; i < this.body.blocks.length(); i++) { this.body.blocks[i].terminator.kind.retarget(&places); }
+    }
+
+    /// The block at `first` and every one that follows it, as one.
+    private joined(&this, blocks: mut &[Option<MirBlock>], first: i64) -> MirBlock {
+        mut whole: MirBlock = blocks[first].take().unwrap();
+        whole.statements.retain((statement: &MirStatement) -> boolean { return !statement.kind.is_nothing(); });
+        while (true) {
+            const next: i64 = match (&whole.terminator.kind) {
+                MirTerminatorKind::Goto(target) => { target.index as i64 }
+                _                               => { break; }
+            };
+            if (!this.follows[next]) { break; }
+            const block: MirBlock = blocks[next].take().unwrap();
+            for (statement in block.statements) {
+                if (!statement.kind.is_nothing()) { whole.statements.push(statement); }
+            }
+            whole.terminator = block.terminator;
+        }
+        return whole;
+    }
+}

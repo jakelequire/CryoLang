@@ -964,6 +964,34 @@ public:
         return pt.pointee;
     }
 
+    /// The type a pointer or a reference reaches, every alias and instance
+    /// followed; invalid for any other type.
+    pointee_of(&this, address: TypeRef) -> TypeRef {
+        const t: Type* = this.lookup(address);
+        if (t == null) { return TypeRef::invalid(); }
+        return match (t.kind) {
+            TypeKind::Pointer   => { this.concrete(t.as_pointer().pointee) }
+            TypeKind::Reference => { this.concrete(t.as_reference().referent) }
+            _                   => { TypeRef::invalid() }
+        };
+    }
+
+    /// The integer type with no sign as wide as `ty`, or `ty` when it is no
+    /// signed integer.
+    unsigned_of(&this, ty: TypeRef) -> TypeRef {
+        const t: Type* = this.lookup(ty);
+        if (t == null || t.kind != TypeKind::Int) { return ty; }
+        return match (t.int_kind()) {
+            IntegerKind::I8    => { this.get_u8() }
+            IntegerKind::I16   => { this.get_u16() }
+            IntegerKind::I32   => { this.get_u32() }
+            IntegerKind::I64   => { this.get_u64() }
+            IntegerKind::I128  => { this.get_u128() }
+            IntegerKind::Isize => { this.get_usize() }
+            _                  => { ty }
+        };
+    }
+
     /// Record what `[T]` is made of: `Array`'s template and its default
     /// allocator.
     set_dynamic_array_shape(mut &this, base: TypeRef, alloc: TypeRef) -> void {
@@ -1218,41 +1246,66 @@ public:
         return wrapper_ref;
     }
 
+    /// The number of types `ty` is written with: a pointee, a referent, an
+    /// element, a wrapped type, a tuple's members, a function's result and
+    /// parameters, an instantiation's arguments (a concrete copy's too) and
+    /// an object's arguments.  A projection is not made of its base: it
+    /// stands for another type.
+    part_count(&this, ty: TypeRef) -> i64 {
+        const t: Type* = this.lookup(ty);
+        if (t == null) { return 0; }
+        return match (t.kind) {
+            TypeKind::Pointer | TypeKind::Reference | TypeKind::Array | TypeKind::Optional => { 1 }
+            TypeKind::Tuple    => { t.as_tuple().elements.length() }
+            TypeKind::Function => { 1 + t.as_function().param_types.length() }
+            TypeKind::Object   => { t.as_object().args.length() }
+            _                  => { this.inst_type_arg_count(ty) }
+        };
+    }
+
+    /// The type at `part` of those `ty` is written with (`part_count`).
+    part_at(&this, ty: TypeRef, part: i64) -> TypeRef {
+        const t: Type* = this.lookup(ty);
+        if (t.kind == TypeKind::Function && part == 0) { return t.as_function().return_type; }
+        return match (t.kind) {
+            TypeKind::Pointer   => { t.as_pointer().pointee }
+            TypeKind::Reference => { t.as_reference().referent }
+            TypeKind::Array     => { t.as_array().element }
+            TypeKind::Optional  => { t.as_optional().wrapped }
+            TypeKind::Tuple     => { t.as_tuple().elements[part] }
+            TypeKind::Function  => { t.as_function().param_types[part - 1] }
+            TypeKind::Object    => { t.as_object().args[part] }
+            _                   => { this.inst_type_arg_at(ty, part) }
+        };
+    }
+
+    /// Whether `ty` is an associated-type projection or is written with one,
+    /// whether or not the type it stands for is known.
+    contains_projection(&this, ty: TypeRef) -> boolean {
+        if (this.kind_of(ty) == TypeKind::AssocProjection) { return true; }
+        const parts: i64 = this.part_count(ty);
+        for (mut i: i64 = 0; i < parts; i++) {
+            if (this.contains_projection(this.part_at(ty, i))) { return true; }
+        }
+        return false;
+    }
+
     /// Every generic parameter `ty` names, in the places
     /// `contains_generic_param` looks, appended to `out`.
     generic_params_in(&this, ty: TypeRef, out: mut &[TypeRef]) -> void {
-        if (!ty.is_valid()) { return; }
-        const t: Type* = this.lookup(ty);
-        if (t == null) { return; }
-        match (t.kind) {
+        match (this.kind_of(ty)) {
             TypeKind::GenericParam => { out.push(ty); }
             TypeKind::AssocProjection => {
-                const proj: AssocProjectionType* = t.as_assoc_projection();
+                const proj: AssocProjectionType* = this.lookup(ty).as_assoc_projection();
                 this.generic_params_in(proj.base, out);
                 for (mut i: i64 = 0; i < proj.trait_args.length(); i++) { this.generic_params_in(proj.trait_args[i], out); }
             }
-            TypeKind::Pointer   => { this.generic_params_in(t.as_pointer().pointee, out); }
-            TypeKind::Reference => { this.generic_params_in(t.as_reference().referent, out); }
-            TypeKind::Array     => { this.generic_params_in(t.as_array().element, out); }
-            TypeKind::Optional  => { this.generic_params_in(t.as_optional().wrapped, out); }
-            TypeKind::Tuple => {
-                const tup: TupleType* = t.as_tuple();
-                for (mut i: i64 = 0; i < tup.elements.length(); i++) { this.generic_params_in(tup.elements[i], out); }
+            // A concrete copy names none.
+            TypeKind::Struct | TypeKind::Enum => { }
+            _ => {
+                const parts: i64 = this.part_count(ty);
+                for (mut i: i64 = 0; i < parts; i++) { this.generic_params_in(this.part_at(ty, i), out); }
             }
-            TypeKind::Function => {
-                const func: FunctionType* = t.as_function();
-                this.generic_params_in(func.return_type, out);
-                for (mut i: i64 = 0; i < func.param_types.length(); i++) { this.generic_params_in(func.param_types[i], out); }
-            }
-            TypeKind::InstantiatedType => {
-                const inst: InstantiatedType* = t.as_instantiated();
-                for (mut i: i64 = 0; i < inst.type_args.length(); i++) { this.generic_params_in(inst.type_args[i], out); }
-            }
-            TypeKind::Object => {
-                const obj: ObjectType* = t.as_object();
-                for (mut i: i64 = 0; i < obj.args.length(); i++) { this.generic_params_in(obj.args[i], out); }
-            }
-            _ => {}
         }
     }
 
@@ -1279,89 +1332,31 @@ public:
             if (!proj.resolved_type.is_valid()) { return true; }
             return this.contains_generic_param(proj.base);
         }
-        if (t.kind == TypeKind::Pointer) {
-            return this.contains_generic_param(t.as_pointer().pointee);
-        }
-        if (t.kind == TypeKind::Reference) {
-            return this.contains_generic_param(t.as_reference().referent);
-        }
-        if (t.kind == TypeKind::Array) {
-            return this.contains_generic_param(t.as_array().element);
-        }
-        if (t.kind == TypeKind::Optional) {
-            return this.contains_generic_param(t.as_optional().wrapped);
-        }
-        if (t.kind == TypeKind::Tuple) {
-            const tup: TupleType* = t.as_tuple();
-            for (mut i: i64 = 0; i < tup.elements.length(); i++) {
-                if (this.contains_generic_param(tup.elements[i])) { return true; }
-            }
-            return false;
-        }
-        if (t.kind == TypeKind::Function) {
-            const func: FunctionType* = t.as_function();
-            if (this.contains_generic_param(func.return_type)) { return true; }
-            for (mut i: i64 = 0; i < func.param_types.length(); i++) {
-                if (this.contains_generic_param(func.param_types[i])) { return true; }
-            }
-            return false;
-        }
-        if (t.kind == TypeKind::InstantiatedType) {
-            const inst: InstantiatedType* = t.as_instantiated();
-            for (mut i: i64 = 0; i < inst.type_args.length(); i++) {
-                if (this.contains_generic_param(inst.type_args[i])) { return true; }
-            }
-            return false;
-        }
-        if (t.kind == TypeKind::Object) {
-            const obj: ObjectType* = t.as_object();
-            for (mut i: i64 = 0; i < obj.args.length(); i++) {
-                if (this.contains_generic_param(obj.args[i])) { return true; }
-            }
-            return false;
+        // A concrete copy names none.
+        if (t.kind == TypeKind::Struct || t.kind == TypeKind::Enum) { return false; }
+        const parts: i64 = this.part_count(ty);
+        for (mut i: i64 = 0; i < parts; i++) {
+            if (this.contains_generic_param(this.part_at(ty, i))) { return true; }
         }
         return false;
     }
 
     /// The number of type terms `ty` is written with: one for itself and the
-    /// count of each type it is made of - a pointee, a referent, an element,
-    /// a wrapped type, a tuple's members, a function's parameters and result,
-    /// an instantiation's arguments (a concrete copy's too), an object's
-    /// arguments, and what a resolved projection stands for.  A type made of
-    /// another is always larger than it, so a chain of questions each about
-    /// a smaller type than the one before ends.
+    /// count of each part of it (`part_count`), and for a resolved projection
+    /// the count of what it stands for.  A type made of another is always
+    /// larger than it, so a chain of questions each about a smaller type than
+    /// the one before ends.
     term_size(&this, ty: TypeRef) -> i64 {
-        if (!ty.is_valid()) { return 0; }
         const t: Type* = this.lookup(ty);
         if (t == null) { return 0; }
-        if (t.kind == TypeKind::Pointer) { return 1 + this.term_size(t.as_pointer().pointee); }
-        if (t.kind == TypeKind::Reference) { return 1 + this.term_size(t.as_reference().referent); }
-        if (t.kind == TypeKind::Array) { return 1 + this.term_size(t.as_array().element); }
-        if (t.kind == TypeKind::Optional) { return 1 + this.term_size(t.as_optional().wrapped); }
         if (t.kind == TypeKind::AssocProjection) {
             const proj: AssocProjectionType* = t.as_assoc_projection();
             if (proj.resolved_type.is_valid()) { return this.term_size(proj.resolved_type); }
             return 1 + this.term_size(proj.base);
         }
         mut size: i64 = 1;
-        if (t.kind == TypeKind::Tuple) {
-            const tup: TupleType* = t.as_tuple();
-            for (mut i: i64 = 0; i < tup.elements.length(); i++) { size = size + this.term_size(tup.elements[i]); }
-            return size;
-        }
-        if (t.kind == TypeKind::Function) {
-            const func: FunctionType* = t.as_function();
-            size = size + this.term_size(func.return_type);
-            for (mut i: i64 = 0; i < func.param_types.length(); i++) { size = size + this.term_size(func.param_types[i]); }
-            return size;
-        }
-        if (t.kind == TypeKind::Object) {
-            const obj: ObjectType* = t.as_object();
-            for (mut i: i64 = 0; i < obj.args.length(); i++) { size = size + this.term_size(obj.args[i]); }
-            return size;
-        }
-        const count: i64 = this.inst_type_arg_count(ty);
-        for (mut i: i64 = 0; i < count; i++) { size = size + this.term_size(this.inst_type_arg_at(ty, i)); }
+        const parts: i64 = this.part_count(ty);
+        for (mut i: i64 = 0; i < parts; i++) { size = size + this.term_size(this.part_at(ty, i)); }
         return size;
     }
 
@@ -1737,76 +1732,26 @@ public:
         return this.types.length();
     }
 
-    /// Resolve a TypeRef to a human-readable display name string.
-    /// Delegates to format_display() so that compound types (pointers,
-    /// references, arrays, etc.) resolve their inner types recursively
-    /// instead of printing raw TypeRef IDs.
+    /// Every type allocated, in the order they were.
+    every_type(&this) -> [TypeRef] { return this.refs.every(); }
+
+    /// `ty` as text for a reader: a declared type by its path, or by the
+    /// display it was given.
     resolve_display_name(&this, ty: TypeRef) -> string {
         const t: Type* = this.lookup(ty);
         if (t == null) { return "?"; }
-        return this.format_display(t);
-    }
+        if (TypeArena::is_compound(t.kind)) {
+            mut parts: [string] = [];
+            for (mut i: i64 = 0; i < this.part_count(ty); i++) { parts.push(this.resolve_display_name(this.part_at(ty, i))); }
+            return this.compound_spelled(t, &parts);
+        }
 
-    /// A generic parameter as a message names it: its written name.
-    format_generic_param(&this, param: GenericParamType*) -> string {
-        return this.intern_table.resolve(param.param_name);
-    }
-
-    /// Format a human-readable display name for any type.
-    /// Uses string concatenation instead of nested sprintf to avoid
-    /// static buffer aliasing (sprintf uses a shared buffer, so nested
-    /// calls overwrite the previous result).
-    format_display(&this, ty: Type*) -> string {
-        if (ty == null) { return "?"; }
-
-        match (ty.kind) {
-            TypeKind::Pointer => {
-                const p: PointerType* = ty.as_pointer();
-                return this.spell_pointer(p, this.resolve_display_name(p.pointee));
-            }
-            TypeKind::Reference => {
-                const r: ReferenceType* = ty.as_reference();
-                const inner_name: string = this.resolve_display_name(r.referent);
-                // Cryo spells a mutable reference `mut &T`, not `&mut T`.
-                if (r.is_mutable()) { return "mut &" + inner_name; }
-                return "&" + inner_name;
-            }
-            TypeKind::Array => {
-                const a: ArrayType* = ty.as_array();
-                return a.spelled(this.resolve_display_name(a.element));
-            }
-            TypeKind::Optional => {
-                const o: OptionalType* = ty.as_optional();
-                return this.resolve_display_name(o.wrapped) + "?";
-            }
-            TypeKind::Object => { return this.object_spelled(ty.as_object()); }
-            TypeKind::Function => {
-                const f: FunctionType* = ty.as_function();
-                mut result: string = "(";
-                for (mut i: i64 = 0; i < f.param_types.length(); i++) {
-                    if (i > 0) { result += ", "; }
-                    result += this.resolve_display_name(f.param_types[i]);
-                }
-                if (f.is_variadic) {
-                    if (f.param_types.length() > 0) { result += ", "; }
-                    result += "...";
-                }
-                const ret_name: string = this.resolve_display_name(f.return_type);
-                return result + ") -> " + ret_name;
-            }
-            TypeKind::Tuple => {
-                const t: TupleType* = ty.as_tuple();
-                mut result: string = "(";
-                for (mut i: i64 = 0; i < t.elements.length(); i++) {
-                    if (i > 0) { result += ", "; }
-                    result += this.resolve_display_name(t.elements[i]);
-                }
-                return result + ")";
-            }
+        match (t.kind) {
+            TypeKind::Object => { return this.object_spelled(t.as_object()); }
             TypeKind::InstantiatedType => {
-                const array_elem: TypeRef = this.default_array_element_of(ty);
+                const array_elem: TypeRef = this.default_array_element_of(t);
                 if (array_elem.is_valid()) { return "[" + this.resolve_display_name(array_elem) + "]"; }
-                const inst: InstantiatedType* = ty.as_instantiated();
+                const inst: InstantiatedType* = t.as_instantiated();
                 mut result: string = this.resolve_display_name(inst.generic_base) + "<";
                 for (mut i: i64 = 0; i < inst.type_args.length(); i++) {
                     if (i > 0) { result += ", "; }
@@ -1815,7 +1760,7 @@ public:
                 return result + ">";
             }
             TypeKind::GenericParam => {
-                return this.format_generic_param(ty.as_generic_param());
+                return this.format_generic_param(t.as_generic_param());
             }
             TypeKind::AssocProjection => {
                 // `Base::Member` (e.g. `This::Item`).  The type's own
@@ -1823,7 +1768,7 @@ public:
                 // has no intern table - so render it here where the base's
                 // display name and the member's interned string are both
                 // reachable.  A resolved projection shows the concrete type.
-                const proj: AssocProjectionType* = ty.as_assoc_projection();
+                const proj: AssocProjectionType* = t.as_assoc_projection();
                 if (proj.resolved_type.is_valid()) {
                     return this.resolve_display_name(proj.resolved_type);
                 }
@@ -1832,17 +1777,22 @@ public:
             }
             TypeKind::Struct | TypeKind::Enum | TypeKind::Trait
             | TypeKind::TypeAlias | TypeKind::FunctionTemplate => {
-                const array_elem: TypeRef = this.default_array_element_of(ty);
+                const array_elem: TypeRef = this.default_array_element_of(t);
                 if (array_elem.is_valid()) { return "[" + this.resolve_display_name(array_elem) + "]"; }
-                const custom: DeclName = this.custom_display_of(ty);
+                const custom: DeclName = this.custom_display_of(t);
                 if (custom.is_valid()) { return this.intern_table.shown(custom); }
-                return this.intern_table.shown(this.declared_name(ty));
+                return this.intern_table.shown(this.declared_name(t));
             }
             _ => { }
         }
 
         // Primitives
-        return ty.display_name();
+        return t.display_name();
+    }
+
+    /// A generic parameter as a message names it: its written name.
+    format_generic_param(&this, param: GenericParamType*) -> string {
+        return this.intern_table.resolve(param.param_name);
     }
 
     /// The name an annotation synthesized for `ty` prints as: its display,
@@ -1877,10 +1827,10 @@ public:
     }
 
     /// The display an instantiation is given (`Vec<i32>`): its template's
-    /// and arguments' declared names, composed by `format_display` and
+    /// and arguments' declared names, composed by `resolve_display_name` and
     /// sealed as the name the specialization is shown by.
-    display_of_instantiation(&this, inst: Type*) -> DeclName {
-        return DeclName::of(this.intern_table.intern(this.format_display(inst)));
+    display_of_instantiation(&this, inst: TypeRef) -> DeclName {
+        return DeclName::of(this.intern_table.intern(this.resolve_display_name(inst)));
     }
 
     /// A trait object's spelling, `virtual &Conv<i64>`.
@@ -1897,33 +1847,68 @@ public:
         return obj.form.spell(inner);
     }
 
+    /// Whether a type of this kind is spelled from its parts' spellings
+    /// alone (`compound_spelled`).
+    static is_compound(kind: TypeKind) -> boolean {
+        return match (kind) {
+            TypeKind::Pointer | TypeKind::Reference | TypeKind::Array | TypeKind::Optional
+            | TypeKind::Tuple | TypeKind::Function => { true }
+            _                                      => { false }
+        };
+    }
+
+    /// The compound type `ty` spelled from the spellings of its parts
+    /// (`part_at`), however a reader of them names a declared type.
+    compound_spelled(&this, ty: Type*, parts: &[string]) -> string {
+        if (ty.kind == TypeKind::Reference && ty.as_reference().is_mutable()) { return "mut &" + parts[0]; }
+        return match (ty.kind) {
+            TypeKind::Pointer   => { this.spell_pointer(ty.as_pointer(), parts[0]) }
+            TypeKind::Reference => { "&" + parts[0] }
+            TypeKind::Array     => { ty.as_array().spelled(parts[0]) }
+            TypeKind::Optional  => { this.grouped(ty.as_optional().wrapped, parts[0]) + "?" }
+            TypeKind::Tuple     => { "(" + parts.join(", ").into_raw() + ")" }
+            _                   => { TypeArena::function_spelled(ty.as_function(), parts) }
+        };
+    }
+
+    private static function_spelled(function_: FunctionType*, parts: &[string]) -> string {
+        mut parameters: [string] = [];
+        for (mut i: i64 = 1; i < parts.length(); i++) { parameters.push(parts[i]); }
+        if (function_.is_variadic) { parameters.push("..."); }
+        return "(" + parameters.join(", ").into_raw() + ") -> " + parts[0];
+    }
+
+    /// `spelled`, the spelling of `ty`, as a `*` or a `?` after it takes all
+    /// of it: a borrow's and a function type's would take the last part.
+    private grouped(&this, ty: TypeRef, spelled: string) -> string {
+        return match (this.kind_of(ty)) {
+            TypeKind::Reference | TypeKind::Function => { "(" + spelled + ")" }
+            _                                        => { spelled }
+        };
+    }
+
     /// A pointer spelled around its pointee's spelling: `T*` for a read-only
     /// pointee, `mut T*` for a writable one.  An unparenthesised `mut`
     /// belongs to the innermost pointer of a run, so a writable pointer whose
     /// pointee is itself a pointer groups it: `mut (u8*)*`, `mut (mut u8*)*`.
-    /// A borrow takes every suffix to its right, so a pointer to one groups
-    /// it too: `(&Node)*`, `mut (&Node)*`.
+    /// A borrow and a function type are grouped too: `(() -> i32)*`.
     spell_pointer(&this, p: PointerType*, pointee: string) -> string {
-        const inner: Type* = this.lookup(p.pointee);
-        const pointee_is_borrow: boolean = inner != null && inner.kind == TypeKind::Reference;
-        if (p.const_pointee) {
-            if (pointee_is_borrow) { return "(" + pointee + ")*"; }
-            return pointee + "*";
-        }
-        if (pointee_is_borrow || (inner != null && inner.kind == TypeKind::Pointer)) { return "mut (" + pointee + ")*"; }
-        return "mut " + pointee + "*";
+        if (p.const_pointee) { return this.grouped(p.pointee, pointee) + "*"; }
+        if (this.kind_of(p.pointee) == TypeKind::Pointer) { return "mut (" + pointee + ")*"; }
+        return "mut " + this.grouped(p.pointee, pointee) + "*";
     }
 
     debug_dump(&this) -> void {
         if (!Log::enabled(LogArea::Types, LogLevel::Trace)) { return; }
         Log::trace(LogArea::Types, f"type arena dump: {this.types.length()} types");
 
-        for (mut i: i64 = 0; i < this.types.length(); i++) {
-            const ty: Type* = this.types[i];
+        const every: [TypeRef] = this.every_type();
+        for (mut i: i64 = 0; i < every.length(); i++) {
+            const ty: Type* = this.lookup(every[i]);
             if (ty == null) { continue; }
 
             const kind_str: string    = ty.kind.to_string();
-            const display: string     = this.format_display(ty);
+            const display: string     = this.resolve_display_name(every[i]);
             const module_str: string  = this.get_type_module(ty);
             const members_str: string = this.get_type_members(ty);
             const status_str: string  = this.get_type_status(ty);

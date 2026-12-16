@@ -1,0 +1,200 @@
+/// Building operations and calls: arithmetic with the checks before it, and
+/// what each call runs.
+
+namespace compiler::mir::build_operations;
+
+import compiler::hir::body::{ ExpressionId };
+import compiler::hir::conversion::{ Conversion };
+import compiler::hir::expression::{ BinaryOperation, HirCall, HirCallee, UnaryOperation };
+import compiler::mir::body::{ MirBlockId };
+import compiler::mir::builder::{ MirBuilder };
+import compiler::mir::instruction::{
+    MirAssert, MirCall, MirCallee, MirCheck, MirConstantValue, MirOperand, MirPlace, MirRvalue, MirTerminatorKind,
+    MirUnwind
+};
+import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
+import compiler::types::{ IntegerKind, TypeKind };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+
+implement struct MirBuilder {
+    // ---- Checks ----
+
+    /// Panic with `check` unless `condition` is `expected`.
+    check(mut &this, condition: MirOperand, expected: boolean, check: MirCheck) -> void {
+        const after: MirBlockId = this.new_block(false);
+        const unwind: MirUnwind = this.unwind();
+        this.terminate(MirTerminatorKind::Assert(MirAssert {
+            condition: condition, expected: expected, check: check, target: after, unwind: unwind,
+        }));
+        this.fill(after);
+    }
+
+    /// Whether `left` and `right` compare as `operation` says.
+    compared(mut &this, operation: BinaryOperation, left: MirOperand, right: MirOperand) -> MirOperand {
+        return this.computed(this.arena.get_bool(), MirRvalue::Binary(operation, left, right));
+    }
+
+    private integer_kind(&this, t: TypeRef) -> Option<IntegerKind> {
+        const held: Type* = this.arena.lookup(t);
+        return if (held.kind == TypeKind::Int) { Option::Some(held.int_kind()) } else { Option::None };
+    }
+
+    /// The bits of the least integer of a signed type.
+    private static least(kind: IntegerKind) -> u128 {
+        const one: u128 = 1;
+        return (one << (kind.bit_width() - 1)).wrapping_negate();
+    }
+
+    // ---- Operators ----
+
+    unary(mut &this, operation: UnaryOperation, id: ExpressionId) -> MirRvalue {
+        const held: TypeRef = this.type_of(id);
+        const operand: MirOperand = this.operand(id, false);
+        match (operation) {
+            UnaryOperation::Negate if (this.ctx.options.overflow_checks) => {
+                match (this.integer_kind(held)) {
+                    Option::Some(kind) if (kind.is_signed()) => {
+                        const least: MirOperand = this.integer(MirBuilder::least(kind), held);
+                        this.check(this.compared(BinaryOperation::Equal, operand.same(), least), false, MirCheck::NegationOverflow);
+                    }
+                    Option::Some(_) => {
+                        this.check(this.compared(BinaryOperation::Equal, operand.same(), this.integer(0, held)), true, MirCheck::NegationOverflow);
+                    }
+                    Option::None => { }
+                }
+            }
+            _ => { }
+        }
+        return MirRvalue::Unary(operation, operand);
+    }
+
+    binary(mut &this, operation: BinaryOperation, first: ExpressionId, second: ExpressionId, result: TypeRef) -> MirRvalue {
+        const left: MirOperand = this.operand(first, this.has_effect(second));
+        const right: MirOperand = this.operand(second, false);
+        match (this.integer_kind(this.type_of(first))) {
+            Option::Some(kind) => {
+                match (operation) {
+                    BinaryOperation::Divide | BinaryOperation::Remainder => { this.check_division(&left, &right, kind, result); }
+                    BinaryOperation::ShiftLeft | BinaryOperation::ShiftRight => { this.check_shift(&right, this.type_of(second), kind); }
+                    BinaryOperation::Add | BinaryOperation::Subtract | BinaryOperation::Multiply if (this.ctx.options.overflow_checks) => {
+                        return MirRvalue::Use(this.checked(operation, left, right, result));
+                    }
+                    _ => { }
+                }
+            }
+            Option::None => { }
+        }
+        return MirRvalue::Binary(operation, left, right);
+    }
+
+    /// `left operation right` at the type `held`, which must hold it.
+    checked(mut &this, operation: BinaryOperation, left: MirOperand, right: MirOperand, held: TypeRef) -> MirOperand {
+        const pair: TypeRef = this.arena.get_tuple([held, this.arena.get_bool()]);
+        const both: MirPlace = MirPlace::of(this.unscheduled(pair));
+        this.assign(both.same(), MirRvalue::CheckedBinary(operation, left, right));
+        this.check(MirOperand::Copy(both.field(1)), false, MirCheck::Overflow(operation));
+        return MirOperand::Copy(both.field(0));
+    }
+
+    private check_division(mut &this, left: &MirOperand, right: &MirOperand, kind: IntegerKind, held: TypeRef) -> void {
+        const minus_one: u128 = u128::MAX;
+        mut may_be_zero: boolean = true;
+        mut may_be_minus_one: boolean = kind.is_signed();
+        match (right) {
+            MirOperand::Constant(constant) => {
+                match (constant.value) {
+                    MirConstantValue::Integer(bits) => {
+                        may_be_zero = bits == 0;
+                        may_be_minus_one = may_be_minus_one && bits == minus_one;
+                    }
+                    _ => { }
+                }
+            }
+            _ => { }
+        }
+        if (may_be_zero) {
+            this.check(this.compared(BinaryOperation::Equal, right.same(), this.integer(0, held)), false, MirCheck::DivisionByZero);
+        }
+        if (may_be_minus_one) {
+            const least: MirOperand = this.compared(BinaryOperation::Equal, left.same(), this.integer(MirBuilder::least(kind), held));
+            const negates: MirOperand = this.compared(BinaryOperation::Equal, right.same(), this.integer(minus_one, held));
+            const overflows: MirOperand = this.computed(this.arena.get_bool(), MirRvalue::Binary(BinaryOperation::And, least, negates));
+            this.check(overflows, false, MirCheck::DivisionOverflow);
+        }
+    }
+
+    /// A shift's amount, of type `held`, must be below the width of the
+    /// integer shifted; one below zero reads as one far above it.
+    private check_shift(mut &this, amount: &MirOperand, held: TypeRef, kind: IntegerKind) -> void {
+        const width: u64 = kind.bit_width();
+        match (amount) {
+            MirOperand::Constant(constant) => {
+                match (constant.value) {
+                    MirConstantValue::Integer(bits) if (bits < width as u128) => { return; }
+                    _ => { }
+                }
+            }
+            _ => { }
+        }
+        const own: TypeRef = this.arena.unsigned_of(held);
+        const bits: MirOperand = if (own.equals(held)) { amount.same() } else {
+            this.computed(own, MirRvalue::Convert(amount.same(), Conversion::Integer))
+        };
+        const fits: MirOperand = this.compared(BinaryOperation::Less, bits, this.integer(width as u128, own));
+        this.check(fits, true, MirCheck::ShiftAmount(amount.same(), width));
+    }
+
+    // ---- Calls ----
+
+    /// Call what `call` runs; its result, of type `result`, goes in
+    /// `destination`.
+    call(mut &this, call: &HirCall, result: TypeRef, destination: MirPlace) -> void {
+        match (call.callee) {
+            HirCallee::Function(entry) => {
+                this.call_with(MirCallee::Function(entry), this.operands(&call.arguments, false), result, destination);
+            }
+            HirCallee::Object(declaring, slot) => {
+                this.call_with(MirCallee::Object(declaring, slot), this.operands(&call.arguments, false), result, destination);
+            }
+            HirCallee::Value(value) => {
+                const callee: MirOperand = this.operand(value, this.any_effect(&call.arguments, 0));
+                this.call_with(MirCallee::Value(callee), this.operands(&call.arguments, false), result, destination);
+            }
+            HirCallee::Intrinsic(kind, entry) => {
+                match (kind) {
+                    IntrinsicKind::Panic | IntrinsicKind::Trap | IntrinsicKind::TryCatch => {
+                        this.call_with(MirCallee::Intrinsic(kind, entry), this.operands(&call.arguments, false), result, destination);
+                    }
+                    IntrinsicKind::PointerRead => {
+                        const source: MirPlace = this.pointed_at(call.arguments[0]);
+                        this.assign(destination, MirRvalue::Use(MirOperand::Take(source)));
+                    }
+                    IntrinsicKind::PointerWrite => {
+                        const address: MirOperand = this.operand(call.arguments[0], this.has_effect(call.arguments[1]));
+                        const value: MirOperand = this.operand(call.arguments[1], false);
+                        this.assign(this.reached(address, this.type_of(call.arguments[0])), MirRvalue::Use(value));
+                    }
+                    IntrinsicKind::DropInPlace => {
+                        const place: MirPlace = this.pointed_at(call.arguments[0]);
+                        if (this.needs_release(this.arena.pointee_of(this.type_of(call.arguments[0])))) { this.release(place, this.unwind()); }
+                    }
+                    _ => { this.assign(destination, MirRvalue::Intrinsic(kind, entry, this.operands(&call.arguments, false))); }
+                }
+            }
+        }
+    }
+
+    /// Call `callee`, which owns what it is given from here on.
+    call_with(mut &this, callee: MirCallee, arguments: [MirOperand], result: TypeRef, destination: MirPlace) -> void {
+        for (mut i: i64 = 0; i < arguments.length(); i++) { this.consume(&arguments[i]); }
+        const returns: boolean = this.arena.kind_of(result) != TypeKind::Never;
+        const after: MirBlockId = this.new_block(false);
+        const unwind: MirUnwind = this.unwind();
+        this.terminate(MirTerminatorKind::Call(MirCall {
+            callee: callee, arguments: arguments, destination: destination,
+            target: if (returns) { Option::Some(after) } else { Option::None }, unwind: unwind,
+        }));
+        if (returns) { this.fill(after); }
+    }
+}

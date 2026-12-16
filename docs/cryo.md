@@ -7475,6 +7475,7 @@ Accepted by `build` / `run` / `test` / `check` as noted; run `cryo help flags` o
 | `--ast`               | Dump the AST after parsing.                                                                                                             |
 | `--emit-llvm`         | Emit LLVM IR (`.ll`) beside the object output, including a module that fails LLVM verification (the build still fails).                 |
 | `--emit=hir`          | Write each module's HIR, its checked bodies with every name, type and conversion decided, as text (`.hir`) beside where its `.ll` goes. |
+| `--emit=mir`          | Write each module's MIR, the same bodies as blocks of single steps, with every drop, check and panic path written, as text (`.mir`).     |
 | `--build-dir=PATH`    | Override `[project] output_dir`.                                                                                                        |
 | `--stdlib=PATH`       | Standard-library root for this run (highest priority; see section 24.3).                                                                |
 | `--panic=STRATEGY`    | `unwind` (the default for a hosted build) or `abort`; overrides `[compiler] panic` (see Panic strategies in section 23.2).              |

@@ -1,0 +1,313 @@
+/// Building MIR from HIR.
+///
+/// An expression is built in one of three ways, by what stands around it:
+/// as a place, as an operand read once, or into a place its value goes to.
+/// Evaluation order is the order the instructions are added in: an operand
+/// that something evaluated after it could change is read into a temporary
+/// of its own.
+
+namespace compiler::mir::builder;
+
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::body::{ BodyOwner, ExpressionId, HirBody, HirLocal, LocalId, LocalKind, ScopeId };
+import compiler::hir::expression::{ HirExpression, HirExpressionKind, NewContent, RepeatCount };
+import compiler::mir::body::{
+    MirBlock, MirBlockId, MirBody, MirLocal, MirLocalId, MirLocalKind, MirOrigin, MirScopeId, MirVariable
+};
+import compiler::mir::cleanup::{ MirCleanup };
+import compiler::mir::instruction::{
+    MirConstant, MirConstantValue, MirOperand, MirPlace, MirRvalue, MirStatement, MirStatementKind, MirTerminator,
+    MirTerminatorKind
+};
+import compiler::mir::scopes::{ BuildScope, ScheduledKind };
+import compiler::types::{ TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::ownership::{ OwnershipQuery };
+import compiler::types::type_ref::{ TypeRef };
+import std::core::intrinsics;
+import std::core::panic::{ panic };
+
+/// A loop being built: where `continue` and `break` go, and how many scopes
+/// are open around it.
+type struct BuildLoop {
+    next:  MirBlockId;
+    after: MirBlockId;
+    depth: i64;
+}
+
+type struct MirBuilder {
+    ctx:     mut CompilationContext*;
+    arena:   mut TypeArena*;
+    source:  HirBody*;
+    body:    MirBody;
+    /// The block being filled.
+    current: MirBlockId;
+    origin:  MirOrigin;
+    /// The place each HIR local names, once it is declared.
+    places:  [Option<MirPlace>];
+    /// Whether evaluating each HIR expression can change what another reads.
+    effects: [boolean];
+    /// The scopes around what is being built, the innermost last.
+    scopes:  [BuildScope];
+    /// By `LoopId`.
+    loops:   [BuildLoop];
+    /// The block that goes on unwinding in the caller, once one is needed.
+    resume:  Option<MirBlockId>;
+    /// Where the result of what has none goes, once one is needed.
+    nothing: Option<MirLocalId>;
+
+    /// The MIR of `source` and of the lambdas written in it.
+    static build(ctx: mut CompilationContext*, source: HirBody*) -> MirBody {
+        mut builder: MirBuilder = MirBuilder {
+            ctx: ctx, arena: ctx.type_arena, source: source, body: MirBody::new(source.owner),
+            current: MirBlockId { index: 0 },
+            origin: MirOrigin { span: source.scopes[0].span, scope: MirScopeId { index: 0 } },
+            places: [], effects: [], scopes: [], loops: [], resume: Option::None, nothing: Option::None,
+        };
+        builder.whole();
+        for (mut i: i64 = 0; i < source.nested.length(); i++) {
+            builder.body.nested.push(MirBuilder::build(ctx, &source.nested[i]));
+        }
+        MirCleanup::run(&builder.body);
+        return builder.body;
+    }
+
+    private whole(mut &this) -> void {
+        this.find_effects();
+        for (mut i: i64 = 0; i < this.source.locals.length(); i++) { this.places.push(Option::None); }
+        for (mut i: i64 = 0; i < this.source.loop_count as i64; i++) {
+            this.loops.push(BuildLoop { next: this.current, after: this.current, depth: 0 });
+        }
+        this.current = this.new_block(false);
+        const outermost: ScopeId = ScopeId { index: 0 };
+        const result: MirLocalId = this.body.add_local(MirLocal {
+            kind: MirLocalKind::Result, local_type: this.source.result, mutable: true, span: this.origin.span,
+        });
+        for (mut i: i64 = 0; i < this.source.parameters.length(); i++) {
+            this.add_named(this.source.parameters[i], MirLocalKind::Argument);
+        }
+        this.body.argument_count = this.source.parameters.length() as u32;
+        this.enter(outermost);
+        if (this.needs_release(this.source.result)) { this.schedule(outermost, ScheduledKind::ReleaseOnUnwind(result)); }
+        for (mut i: i64 = 0; i < this.source.parameters.length(); i++) {
+            const argument: MirLocalId = MirLocalId { index: (i + 1) as u32 };
+            this.name(this.source.parameters[i], MirPlace::of(argument));
+            if (this.needs_release(this.body.local(argument).local_type)) { this.schedule(outermost, ScheduledKind::Release(argument)); }
+        }
+        for (mut i: i64 = 0; i < this.source.locals.length(); i++) {
+            if (this.source.locals[i].kind != LocalKind::Arguments) { continue; }
+            const named: LocalId = LocalId { index: i as u32 };
+            const list: MirLocalId = this.add_named(named, MirLocalKind::Variable);
+            this.name(named, MirPlace::of(list));
+            this.body.variadic = Option::Some(list);
+            this.push(MirStatementKind::BeginArguments(list));
+            this.schedule(outermost, ScheduledKind::EndArguments(list));
+        }
+        const value: ExpressionId = this.source.value;
+        match (this.source.owner) {
+            BodyOwner::Global(_) => {
+                this.into(MirPlace::of(result), value);
+                this.leave();
+                this.terminate(MirTerminatorKind::Return);
+            }
+            _ => {
+                this.effect(value);
+                this.leave();
+                // A body that has a result leaves by a `return` on every
+                // path, so nothing falls off its end.
+                this.terminate(if (this.has_value(this.source.result)) { MirTerminatorKind::Unreachable } else { MirTerminatorKind::Return });
+            }
+        }
+    }
+
+    /// Fill `effects`, each expression after the ones it is made of.
+    private find_effects(mut &this) -> void {
+        for (mut i: i64 = 0; i < this.source.expressions.length(); i++) {
+            const effect: boolean = match (&this.source.expressions[i].kind) {
+                HirExpressionKind::Local(_) | HirExpressionKind::Global(_) | HirExpressionKind::Literal(_)
+                | HirExpressionKind::Function(_) | HirExpressionKind::Lambda(_) | HirExpressionKind::SizeOf(_)
+                | HirExpressionKind::AlignOf(_) => { false }
+                HirExpressionKind::Field(inner, _)    => { this.has_effect(inner) }
+                HirExpressionKind::Dereference(inner) => { this.has_effect(inner) }
+                HirExpressionKind::Copy(inner)        => { this.has_effect(inner) }
+                HirExpressionKind::Move(inner)        => { this.has_effect(inner) }
+                HirExpressionKind::Borrow(inner, _)   => { this.has_effect(inner) }
+                HirExpressionKind::Discriminant(inner) => { this.has_effect(inner) }
+                HirExpressionKind::Unary(_, inner)    => { this.has_effect(inner) }
+                HirExpressionKind::Convert(inner, _)  => { this.has_effect(inner) }
+                HirExpressionKind::Index(array, index)       => { this.has_effect(array) || this.has_effect(index) }
+                HirExpressionKind::Binary(_, left, right)    => { this.has_effect(left) || this.has_effect(right) }
+                HirExpressionKind::Tuple(values)      => { this.any_effect(&values, 0) }
+                HirExpressionKind::Array(values)      => { this.any_effect(&values, 0) }
+                HirExpressionKind::Closure(values)    => { this.any_effect(&values, 0) }
+                HirExpressionKind::Variant(_, values) => { this.any_effect(&values, 0) }
+                HirExpressionKind::If(choice)         => {
+                    this.has_effect(choice.condition) || this.has_effect(choice.then)
+                        || match (choice.otherwise) { Option::Some(otherwise) => { this.has_effect(otherwise) } Option::None => { false } }
+                }
+                _ => { true }
+            };
+            this.effects.push(effect);
+        }
+    }
+
+    has_effect(&this, id: ExpressionId) -> boolean { return this.effects[id.index as i64]; }
+
+    /// Whether one of `values` from position `from` on has an effect.
+    any_effect(&this, values: &[ExpressionId], from: i64) -> boolean {
+        for (mut i: i64 = from; i < values.length(); i++) {
+            if (this.has_effect(values[i])) { return true; }
+        }
+        return false;
+    }
+
+    expression(&this, id: ExpressionId) -> &HirExpression { return this.source.expression(id); }
+
+    type_of(&this, id: ExpressionId) -> TypeRef { return this.source.expression(id).value_type; }
+
+    /// The place the HIR local `id` names.
+    place_of(&this, id: LocalId) -> MirPlace {
+        return match (&this.places[id.index as i64]) {
+            Option::Some(place) => { place.same() }
+            Option::None        => { panic("a HIR local is used before it is declared", intrinsics::location()) }
+        };
+    }
+
+    // ---- Types ----
+
+    /// Whether a value of type `t` owns anything to release.
+    needs_release(&this, t: TypeRef) -> boolean {
+        return OwnershipQuery::needs_drop(this.arena, this.ctx.generic_registry, this.ctx.intern_table, t);
+    }
+
+    is_copy(&this, t: TypeRef) -> boolean {
+        return OwnershipQuery::is_copy(this.arena, this.ctx.generic_registry, this.ctx.intern_table, t);
+    }
+
+    /// Whether an expression of type `t` gives a value at all.
+    has_value(&this, t: TypeRef) -> boolean {
+        return match (this.arena.kind_of(t)) {
+            TypeKind::Void | TypeKind::Unit | TypeKind::Never => { false }
+            _                                                 => { true }
+        };
+    }
+
+    /// Whether a value of type `t` is one number or address, which needs no
+    /// storage of its own.
+    private is_scalar(&this, t: TypeRef) -> boolean {
+        return match (this.arena.kind_of(t)) {
+            TypeKind::Int | TypeKind::Bool | TypeKind::Float | TypeKind::Char | TypeKind::String | TypeKind::Pointer
+            | TypeKind::Reference | TypeKind::Function | TypeKind::Void | TypeKind::Unit | TypeKind::Never => { true }
+            _ => { false }
+        };
+    }
+
+    // ---- Blocks and instructions ----
+
+    new_block(mut &this, cleanup: boolean) -> MirBlockId {
+        return this.body.add_block(MirBlock {
+            statements: [], terminator: MirTerminator { kind: MirTerminatorKind::Unreachable, origin: this.origin }, cleanup: cleanup,
+        });
+    }
+
+    /// Where the instructions built next come from.
+    at(mut &this, span: SourceSpan) -> void { this.origin.span = span; }
+
+    push(mut &this, kind: MirStatementKind) -> void {
+        this.body.block_mutable(this.current).statements.push(MirStatement { kind: kind, origin: this.origin });
+    }
+
+    /// End the block being filled.  What is built next goes in a block that
+    /// nothing reaches unless `fill` names another.
+    terminate(mut &this, kind: MirTerminatorKind) -> void {
+        this.finish(this.current, kind);
+        this.current = this.new_block(false);
+    }
+
+    /// End `block`.
+    finish(mut &this, block: MirBlockId, kind: MirTerminatorKind) -> void {
+        this.body.block_mutable(block).terminator = MirTerminator { kind: kind, origin: this.origin };
+    }
+
+    /// Go on in `block`.
+    fill(mut &this, block: MirBlockId) -> void { this.current = block; }
+
+    /// Put `value` in `place`.
+    assign(mut &this, place: MirPlace, value: MirRvalue) -> void {
+        this.consume_value(&value);
+        this.push(MirStatementKind::Assign(place, value));
+    }
+
+    // ---- Locals ----
+
+    /// The MIR local for the HIR local `id`, which has a name of its own or
+    /// is written by the compiler.
+    private add_named(mut &this, id: LocalId, kind: MirLocalKind) -> MirLocalId {
+        const source: &HirLocal = this.source.local(id);
+        return this.body.add_local(MirLocal {
+            kind: kind, local_type: source.local_type, mutable: source.mutable, span: source.span,
+        });
+    }
+
+    /// Declare the HIR local `id`: its storage starts here and ends with its
+    /// scope.
+    declare(mut &this, id: LocalId) -> MirLocalId {
+        const declared: MirLocalId = this.add_named(id, MirLocalKind::Variable);
+        this.name(id, MirPlace::of(declared));
+        this.push(MirStatementKind::StorageLive(declared));
+        this.schedule(this.source.local(id).scope, ScheduledKind::StorageEnd(declared));
+        return declared;
+    }
+
+    /// Let the HIR local `id` be a name for `place`.
+    name(mut &this, id: LocalId, place: MirPlace) -> void {
+        const source: &HirLocal = this.source.local(id);
+        if (source.name.is_valid()) { this.body.variables.push(MirVariable { name: source.name, place: place.same(), scope: this.origin.scope }); }
+        this.places[id.index as i64] = Option::Some(place);
+    }
+
+    /// A temporary no scope looks after.
+    unscheduled(mut &this, held: TypeRef) -> MirLocalId {
+        return this.body.add_local(MirLocal {
+            kind: MirLocalKind::Temporary, local_type: held, mutable: false, span: this.origin.span,
+        });
+    }
+
+    /// A temporary whose storage ends with `scope`.
+    temporary(mut &this, held: TypeRef, scope: ScopeId) -> MirLocalId {
+        const made: MirLocalId = this.unscheduled(held);
+        if (this.is_scalar(held)) { return made; }
+        this.push(MirStatementKind::StorageLive(made));
+        this.schedule(scope, ScheduledKind::StorageEnd(made));
+        return made;
+    }
+
+    /// A scalar temporary holding `value`.
+    computed(mut &this, held: TypeRef, value: MirRvalue) -> MirOperand {
+        const made: MirPlace = MirPlace::of(this.unscheduled(held));
+        this.assign(made.same(), value);
+        return MirOperand::Copy(made);
+    }
+
+    /// Where the result of a call goes whose type `result` has no more than
+    /// one value.  Every call that returns no value at all shares one.
+    no_result(mut &this, result: TypeRef) -> MirPlace {
+        if (this.arena.kind_of(result) != TypeKind::Void) { return MirPlace::of(this.unscheduled(result)); }
+        const local: MirLocalId = match (this.nothing) {
+            Option::Some(made) => { made }
+            Option::None       => { this.unscheduled(result) }
+        };
+        this.nothing = Option::Some(local);
+        return MirPlace::of(local);
+    }
+
+    // ---- Constants ----
+
+    constant(&this, value: MirConstantValue, held: TypeRef) -> MirOperand {
+        return MirOperand::Constant(MirConstant { value: value, constant_type: held });
+    }
+
+    /// The integer of type `held` with these bits, its sign carried to 128.
+    integer(&this, bits: u128, held: TypeRef) -> MirOperand { return this.constant(MirConstantValue::Integer(bits), held); }
+}

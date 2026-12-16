@@ -3399,8 +3399,8 @@ type struct MoveChecker {
         this.fatal += 1;
     }
 
-    /// Reject a by-value read of a field, reached through a pointer or
-    /// reference, whose type owns a destructor.
+    /// Reject a by-value read of a field, reached through a pointer, a
+    /// reference or an index, whose type owns a destructor.
     ///
     /// `const x: T = h.slot;`, `return this.slot;`, `take(h.slot)` and
     /// `match (h.slot)` with `h: &Holder` each copy the field's owning handle
@@ -3416,8 +3416,11 @@ type struct MoveChecker {
         if (this.arg_binding_unknown) { return; }
         if (!this.type_needs_drop(field_ty) || this.is_owning_array(field_ty)) { return; }
         if (this.drop_receiver.is_valid() && this.is_receiver_value_place(ma.object)) { return; }
-        if (!this.reaches_through_pointer(ma.object)) { return; }
         if (this.suppress_emit) { return; }
+        const reached: string = match (this.kept_by_another(ma.object)) {
+            Option::Some(how) => { how }
+            Option::None      => { return; }
+        };
         const field: string = this.intern.resolve(ma.member);
         const named: IdentifierExpr* = ExpressionNode::identifier_of(ma.object);
         const owner_text: string = if (named != null) { this.intern.resolve(named.name) } else { "owner" };
@@ -3427,14 +3430,14 @@ type struct MoveChecker {
         const diag: Diagnostic = match (site) {
             FieldReadSite::MatchSubject => {
                 Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE,
-                    fmt::format("cannot match field `%s` by value through a pointer or reference", field))
+                    fmt::format("cannot match field `%s` by value %s", field, reached))
                     .at_with_label(e.span,
                         "the match takes its own copy of the field and drops it; the storage it is in still drops it too (double free)")
                     .help("match on a borrow of the field instead, so the arms read it without owning it; if this really is a take, swap a replacement in with `std::core::mem::swap` first")
             }
             FieldReadSite::Value => {
                 Diagnostic::error(ErrorCode::E0453_DOUBLE_FREE,
-                    fmt::format("cannot move field `%s` out through a pointer or reference", field))
+                    fmt::format("cannot move field `%s` out %s", field, reached))
                     .at_with_label(e.span,
                         "this copies the field's owning handle into a second owner; the storage it is in still drops it too (double free)")
                     .help("borrow the field or clone it; or take it by value from an owned receiver (`mut this`)")
@@ -3455,23 +3458,23 @@ type struct MoveChecker {
         return t.kind == TypeKind::Array || this.arena.default_array_element_of(t).is_valid();
     }
 
-    /// True when the place `obj` names is reached through a pointer or
-    /// reference: a binding declared as one (a `&T`/`T*` parameter, `this`
-    /// in a `&this` method), a field of such a type in the chain, or a `*p`.
-    reaches_through_pointer(&this, obj: ExpressionNode*) -> boolean {
-        if (obj == null) { return false; }
+    /// How the place `obj` names is reached when its storage is another's to
+    /// release: through a pointer or reference - a binding declared as one (a
+    /// `&T`/`T*` parameter, `this` in a `&this` method), a field of such a
+    /// type in the chain, or a `*p` - or as an element, which what it is
+    /// indexed out of keeps.  None for any other place.
+    kept_by_another(&this, obj: ExpressionNode*) -> Option<string> {
+        if (obj == null) { return Option::None; }
         const id: IdentifierExpr* = ExpressionNode::identifier_of(obj);
-        if (id != null) {
-            const declared: TypeRef = this.lookup_type(id.res.local_sym());
-            return declared.is_valid() && this.is_ptr_or_ref(declared);
-        }
         const inner: MemberAccessExpr* = ExpressionNode::member_access_of(obj);
-        if (inner != null) {
-            if (this.is_ptr_or_ref(obj.resolved_type)) { return true; }
-            return this.reaches_through_pointer(inner.object);
-        }
         const u: UnaryExpr* = ExpressionNode::unary_of(obj);
-        return u != null && !u.is_postfix && u.op.kind == TokenType::Star;
+        const addressed: boolean =
+            id != null && this.is_ptr_or_ref(this.lookup_type(id.res.local_sym()))
+            || inner != null && this.is_ptr_or_ref(obj.resolved_type)
+            || u != null && !u.is_postfix && u.op.kind == TokenType::Star;
+        if (addressed) { return Option::Some("through a pointer or reference"); }
+        if (ExpressionNode::array_access_of(obj) != null) { return Option::Some("of an element"); }
+        return if (inner != null) { this.kept_by_another(inner.object) } else { Option::None };
     }
 
     /// True when `obj` is the destructor's receiver, or a value-typed field

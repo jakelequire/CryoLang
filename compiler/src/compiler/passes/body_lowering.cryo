@@ -1,6 +1,6 @@
-///! The pass that lowers a module's checked bodies to HIR.
+///! The pass that lowers a module's checked bodies to HIR and to MIR.
 
-namespace compiler::passes::hir_lowering;
+namespace compiler::passes::body_lowering;
 
 import compiler::ast::bodies::{ Body };
 import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, VarDecl };
@@ -10,6 +10,10 @@ import compiler::driver::compile_mode::{ BodyPipeline, EmittedForm };
 import compiler::hir::body::{ HirBody };
 import compiler::hir::lowering::{ HirLowering, LoweringFailure };
 import compiler::hir::printer::{ HirPrinter };
+import compiler::mir::body::{ MirBody };
+import compiler::mir::builder::{ MirBuilder };
+import compiler::mir::printer::{ MirPrinter };
+import compiler::mir::verifier::{ MirVerifier };
 import compiler::modules::module_graph::{ ModuleInfo };
 import compiler::passes::pass_id::{ PassResult };
 import compiler::project::project_config::{ ProjectConfig };
@@ -18,20 +22,19 @@ import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
 import std::fmt;
 
-type struct HirPass {
+type struct BodyLoweringPass {
     ctx:    mut CompilationContext*;
-    /// Whether the module's HIR is written out as text.
-    writes: boolean;
+    /// The module's text in the form the build writes, if it writes one.
     text:   String;
 
     /// Lower every body of the active module, when the pipeline or a form
-    /// the build writes needs its HIR.
+    /// the build writes needs it.
     static run(ctx: mut CompilationContext*) -> PassResult {
-        const writes: boolean = match (ctx.options.emitted_form) { EmittedForm::Hir => { true } _ => { false } };
-        const needed: boolean = writes || match (ctx.options.pipeline) { BodyPipeline::Mir => { true } BodyPipeline::Tree => { false } };
+        const form: Option<string> = ctx.options.emitted_form.extension();
+        const needed: boolean = form.is_some() || match (ctx.options.pipeline) { BodyPipeline::Mir => { true } BodyPipeline::Tree => { false } };
         if (!needed) { return PassResult::ok(); }
         const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-        mut pass: HirPass = HirPass { ctx: ctx, writes: writes, text: String::new() };
+        mut pass: BodyLoweringPass = BodyLoweringPass { ctx: ctx, text: String::new() };
         const globals: &Slice<VarDecl*> = ctx.bodies.globals_of_module(ctx.active_module_index);
         for (mut i: i64 = 0; i < globals.length(); i++) { pass.take(HirLowering::lower_global(ctx, globals[i])); }
         const bodies: &Slice<Body> = ctx.bodies.of_module(ctx.active_module_index);
@@ -42,26 +45,50 @@ type struct HirPass {
             if (bodies[i].is_template() || function_.is_self_returning_default || function_.is_lazy_self_growing) { continue; }
             pass.take(HirLowering::lower_function(ctx, function_));
         }
-        if (writes) { pass.write(); }
+        match (form) {
+            Option::Some(extension) => { pass.write(extension); }
+            Option::None            => { }
+        }
         return PassResult::from_snapshot(ctx.diagnostics, before);
     }
 
-    /// A body lowered, or the reason it was not.
+    /// A body lowered to HIR, or the reason it was not.
     private take(mut &this, lowered: Result<HirBody, LoweringFailure>) -> void {
         match (lowered) {
             Result::Ok(body) => {
-                if (this.writes) { this.text.append(HirPrinter::print(this.ctx, &body)); }
+                match (this.ctx.options.emitted_form) {
+                    EmittedForm::Hir => {
+                        this.text.append(HirPrinter::print(this.ctx, &body));
+                        // Only the pipeline that generates code from it needs more.
+                        match (this.ctx.options.pipeline) { BodyPipeline::Tree => { return; } BodyPipeline::Mir => { } }
+                    }
+                    _ => { }
+                }
+                this.lower(&body);
             }
             Result::Err(failure) => { this.ctx.ice_at(f"{failure.reason} has no HIR", failure.span); }
         }
     }
 
+    /// Build the MIR of a body and check it.
+    private lower(mut &this, source: HirBody*) -> void {
+        const body: MirBody = MirBuilder::build(this.ctx, source);
+        match (MirVerifier::verify(this.ctx, &body)) {
+            Option::Some(fault) => { this.ctx.ice_at(f"the MIR builder made a wrong body: {fault.reason}\n{MirPrinter::print(this.ctx, &body)}", fault.span); }
+            Option::None        => { }
+        }
+        match (this.ctx.options.emitted_form) {
+            EmittedForm::Mir => { this.text.append(MirPrinter::print(this.ctx, &body)); }
+            _                => { }
+        }
+    }
+
     /// Write the module's text beside its objects.
-    private write(&this) -> void {
+    private write(&this, extension: string) -> void {
         const info: ModuleInfo* = &this.ctx.module_graph.modules[this.ctx.active_module_index];
         const target: PathBuf = this.ctx.module_text_path(
             ModuleInfo::origin_subdir(info.origin, info.origin_name.as_str()).as_str(),
-            this.ctx.intern_table.shown(info.path().decl_name()), "hir");
+            this.ctx.intern_table.shown(info.path().decl_name()), extension);
         ProjectConfig::mkdir_p(target.as_path().parent().unwrap_or(Path::from(".")));
         match (File::write_bytes(target.as_path(), this.text.as_bytes())) {
             Result::Ok(_) => { }

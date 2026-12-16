@@ -1,0 +1,224 @@
+/// A body in MIR: its locals, and its code as blocks that each run from
+/// first to last and then go to another.  Every operation that can go
+/// anywhere but to the next - a call, a release, a check - ends its block.
+
+namespace compiler::mir::body;
+
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::body::{ BodyOwner };
+import compiler::mir::instruction::{ MirOperand, MirPlace, MirProjection, MirStatement, MirTerminator };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::{ TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+
+/// The position of a local in `MirBody.locals`.
+type struct MirLocalId {
+    index: u32;
+
+    /// Where a body leaves its result.
+    static result() -> MirLocalId { return MirLocalId { index: 0 }; }
+
+    equals(&this, other: MirLocalId) -> boolean { return this.index == other.index; }
+}
+
+/// The position of a block in `MirBody.blocks`.  A body starts at its first.
+type struct MirBlockId {
+    index: u32;
+
+    equals(&this, other: MirBlockId) -> boolean { return this.index == other.index; }
+}
+
+/// The position of a source scope in `MirBody.source_scopes`.
+type struct MirScopeId { index: u32; }
+
+/// How far a body has come.  Each phase forbids what the pass that reaches
+/// it has done away with.
+type enum MirPhase {
+    /// As built: a `Drop` releases what its place holds if it still holds
+    /// anything.
+    Built;
+    /// No use of a place that holds nothing is reachable.
+    Checked;
+    /// A `Drop` always releases.
+    Elaborated;
+    /// No type parameter is left.
+    Concrete;
+    /// No suspension is left.
+    Lowered;
+    Optimized;
+}
+
+implement enum MirPhase {
+    spelling(&this) -> string {
+        return match (this) {
+            MirPhase::Built      => { "built" }
+            MirPhase::Checked    => { "checked" }
+            MirPhase::Elaborated => { "elaborated" }
+            MirPhase::Concrete   => { "concrete" }
+            MirPhase::Lowered    => { "lowered" }
+            MirPhase::Optimized  => { "optimized" }
+        };
+    }
+
+    /// The phase written `written`, or none.
+    static named(written: Str) -> Option<MirPhase> {
+        return match (written) {
+            "built"      => { Option::Some(MirPhase::Built) }
+            "checked"    => { Option::Some(MirPhase::Checked) }
+            "elaborated" => { Option::Some(MirPhase::Elaborated) }
+            "concrete"   => { Option::Some(MirPhase::Concrete) }
+            "lowered"    => { Option::Some(MirPhase::Lowered) }
+            "optimized"  => { Option::Some(MirPhase::Optimized) }
+            _            => { Option::None }
+        };
+    }
+
+    /// Whether a `Drop` may stand where its place holds nothing, which it
+    /// then leaves alone.
+    drops_are_conditional(&this) -> boolean {
+        return match (this) {
+            MirPhase::Built   => { true }
+            MirPhase::Checked => { true }
+            _                 => { false }
+        };
+    }
+}
+
+/// What a local is.
+type enum MirLocalKind {
+    Result;
+    Argument;
+    /// Declared in the source.
+    Variable;
+    Temporary;
+    /// Whether another local's value is still to be released.
+    DropFlag;
+}
+
+type struct MirLocal {
+    kind:       MirLocalKind;
+    local_type: TypeRef;
+    mutable:    boolean;
+    span:       SourceSpan;
+}
+
+/// A name of the source and the place it names, for a debugger.
+type struct MirVariable {
+    name:  SymbolStr;
+    place: MirPlace;
+    scope: MirScopeId;
+}
+
+/// A block of the source, around the names declared in it.
+type struct MirSourceScope {
+    parent: Option<MirScopeId>;
+    span:   SourceSpan;
+}
+
+/// Where in the source an instruction comes from.
+type struct MirOrigin {
+    span:  SourceSpan;
+    scope: MirScopeId;
+}
+
+type struct MirBlock {
+    statements: [MirStatement];
+    terminator: MirTerminator;
+    /// Whether it runs only while a panic unwinds.
+    cleanup:    boolean;
+
+    /// Whether the block does nothing before it ends.
+    does_nothing(&this) -> boolean {
+        for (mut i: i64 = 0; i < this.statements.length(); i++) {
+            if (!this.statements[i].kind.is_nothing()) { return false; }
+        }
+        return true;
+    }
+}
+
+type struct MirBody {
+    owner:          BodyOwner;
+    phase:          MirPhase;
+    /// The result, then the arguments, then the rest.
+    locals:         [MirLocal];
+    argument_count: u32;
+    /// The `va_list` a variadic function reads its other arguments from.
+    variadic:       Option<MirLocalId>;
+    blocks:         [MirBlock];
+    source_scopes:  [MirSourceScope];
+    variables:      [MirVariable];
+    /// The lambdas written in it that capture nothing.
+    nested:         [MirBody];
+
+    static new(owner: BodyOwner) -> MirBody {
+        return MirBody {
+            owner: owner, phase: MirPhase::Built, locals: [], argument_count: 0, variadic: Option::None,
+            blocks: [], source_scopes: [], variables: [], nested: [],
+        };
+    }
+
+    local(&this, id: MirLocalId) -> &MirLocal { return &this.locals[id.index as i64]; }
+
+    block(&this, id: MirBlockId) -> &MirBlock { return &this.blocks[id.index as i64]; }
+
+    block_mutable(mut &this, id: MirBlockId) -> mut &MirBlock { return &this.blocks[id.index as i64]; }
+
+    /// The type of what the first `steps` steps of `place` lead to.  Invalid
+    /// where a step is one its place has no such part for.
+    type_at(&this, arena: TypeArena*, place: &MirPlace, steps: i64) -> TypeRef {
+        mut held: TypeRef = this.local(place.local).local_type;
+        mut variant: Option<i64> = Option::None;
+        for (mut i: i64 = 0; i < steps; i++) {
+            const owner: Type* = arena.lookup(held);
+            if (owner == null) { return TypeRef::invalid(); }
+            match (place.projections[i]) {
+                MirProjection::Field(field)    => {
+                    held = match (variant) {
+                        Option::Some(chosen) => { MirBody::payload_type(arena, held, chosen, field) }
+                        Option::None         => { arena.concrete(arena.part_type(owner, field)) }
+                    };
+                    variant = Option::None;
+                }
+                MirProjection::Downcast(chosen) => {
+                    if (owner.kind != TypeKind::Enum || chosen < 0 || chosen >= owner.as_enum().variants.length()) { return TypeRef::invalid(); }
+                    variant = Option::Some(chosen);
+                }
+                MirProjection::Dereference      => { held = arena.pointee_of(held); }
+                MirProjection::Index(_) | MirProjection::ConstantIndex(_) => {
+                    if (owner.kind != TypeKind::Array) { return TypeRef::invalid(); }
+                    held = arena.concrete(owner.as_array().element);
+                }
+            }
+        }
+        return held;
+    }
+
+    type_of_place(&this, arena: TypeArena*, place: &MirPlace) -> TypeRef {
+        return this.type_at(arena, place, place.projections.length());
+    }
+
+    type_of_operand(&this, arena: TypeArena*, operand: &MirOperand) -> TypeRef {
+        return match (operand) {
+            MirOperand::Copy(place) | MirOperand::Move(place) | MirOperand::Take(place) => { this.type_of_place(arena, &place) }
+            MirOperand::Constant(constant) => { constant.constant_type }
+        };
+    }
+
+    private static payload_type(arena: TypeArena*, held: TypeRef, variant: i64, field: i64) -> TypeRef {
+        const payload: [TypeRef] = arena.variant_payload_types(held, variant);
+        if (field < 0 || field >= payload.length()) { return TypeRef::invalid(); }
+        return arena.concrete(payload[field]);
+    }
+
+    add_local(mut &this, local: MirLocal) -> MirLocalId {
+        this.locals.push(local);
+        return MirLocalId { index: (this.locals.length() - 1) as u32 };
+    }
+
+    add_block(mut &this, block: MirBlock) -> MirBlockId {
+        this.blocks.push(block);
+        return MirBlockId { index: (this.blocks.length() - 1) as u32 };
+    }
+}

@@ -1,0 +1,294 @@
+/// Building blocks, declarations, assignments, choices, loops and the jumps
+/// out of them.
+
+namespace compiler::mir::build_control;
+
+import compiler::ast::statement::{ AsmOpDir };
+import compiler::hir::body::{
+    ExpressionId, HirPattern, HirPatternKind, HirStatement, HirStatementKind, LoopId, PatternId, ScopeId
+};
+import compiler::hir::expression::{
+    AssemblyPiece, HirAssembly, HirBlock, HirExpression, HirExpressionKind, HirIf, HirLiteral, HirLoop, UnaryOperation
+};
+import compiler::mir::body::{ MirBlockId, MirLocalId };
+import compiler::mir::builder::{ BuildLoop, MirBuilder };
+import compiler::mir::instruction::{
+    MirAssembly, MirAssemblyOperand, MirAssemblyValue, MirOperand, MirPlace, MirProjection, MirRvalue, MirStatementKind,
+    MirSwitch, MirSwitchTarget, MirTerminatorKind
+};
+import compiler::mir::scopes::{ ScheduledKind };
+import compiler::types::{ TypeKind };
+import compiler::types::type_ref::{ TypeRef };
+
+implement struct MirBuilder {
+    // ---- Blocks and statements ----
+
+    /// A block, its value put in `result` when it has one and it is wanted.
+    block(mut &this, block: &HirBlock, result: &Option<MirPlace>) -> void {
+        match (block.kept) {
+            Option::Some(kept) => { this.enter(kept); }
+            Option::None       => { }
+        }
+        this.enter(block.scope);
+        for (mut i: i64 = 0; i < block.statements.length(); i++) { this.statement(&block.statements[i]); }
+        match (block.value) {
+            Option::Some(value) => { this.branch_value(value, result); }
+            Option::None        => { }
+        }
+        this.leave();
+        if (block.kept.is_some()) { this.leave(); }
+    }
+
+    /// `id` as what a block, a branch or an arm gives.
+    branch_value(mut &this, id: ExpressionId, result: &Option<MirPlace>) -> void {
+        match (result) {
+            Option::Some(place) => { this.into(place.same(), id); }
+            Option::None        => { this.effect(id); }
+        }
+    }
+
+    private statement(mut &this, statement: &HirStatement) -> void {
+        const opens: boolean = !this.is_open(statement.scope);
+        if (opens) { this.enter(statement.scope); }
+        this.at(statement.span);
+        match (statement.kind) {
+            HirStatementKind::Expression(expression) => { this.effect(expression); }
+            HirStatementKind::Alias(name, source)    => {
+                const place: MirPlace = this.place(source, true);
+                this.name(name, place);
+            }
+            HirStatementKind::Let(pattern, initializer) => { this.declaration(pattern, initializer); }
+        }
+        if (opens) { this.leave(); }
+    }
+
+    private declaration(mut &this, pattern: PatternId, initializer: Option<ExpressionId>) -> void {
+        match (this.source.pattern(pattern).kind) {
+            HirPatternKind::Binding(name, _) => {
+                const declared: MirLocalId = this.declare(name);
+                const scope: ScopeId = this.source.local(name).scope;
+                match (initializer) {
+                    Option::Some(value) => { this.give(declared, value, scope); }
+                    Option::None        => {
+                        if (this.needs_release(this.body.local(declared).local_type)) { this.schedule(scope, ScheduledKind::Release(declared)); }
+                    }
+                }
+            }
+            _ => {
+                match (initializer) {
+                    Option::Some(value) => { this.take_apart(pattern, MirPlace::of(this.held(value))); }
+                    Option::None        => { }
+                }
+            }
+        }
+    }
+
+    /// Put the parts of `whole` in the locals `pattern` declares.
+    private take_apart(mut &this, pattern: PatternId, whole: MirPlace) -> void {
+        const taken: &HirPattern = this.source.pattern(pattern);
+        match (&taken.kind) {
+            HirPatternKind::Binding(name, _) => {
+                const declared: MirLocalId = this.declare(name);
+                this.assign(MirPlace::of(declared), MirRvalue::Use(this.read(whole, taken.matched_type)));
+                if (this.needs_release(taken.matched_type)) { this.schedule(this.source.local(name).scope, ScheduledKind::Release(declared)); }
+            }
+            HirPatternKind::Fields(parts) => {
+                for (mut i: i64 = 0; i < parts.length(); i++) { this.take_apart(parts[i].pattern, whole.field(parts[i].field)); }
+            }
+            _ => { }
+        }
+    }
+
+    // ---- Assignment ----
+
+    /// `target = value`.  A value that displaces one to release is stored
+    /// once the statement's temporaries are gone, and the one it displaced
+    /// released after that.
+    store(mut &this, target: ExpressionId, value: ExpressionId, scope: ScopeId) -> void {
+        const held: TypeRef = this.type_of(target);
+        if (this.needs_release(held)) {
+            const place: MirPlace = this.place(target, true);
+            const made: MirLocalId = this.unscheduled(held);
+            this.push(MirStatementKind::StorageLive(made));
+            this.give(made, value, scope);
+            this.unschedule(made);
+            const displaces: boolean = this.displaces(&place);
+            this.schedule_last(scope, ScheduledKind::Store(made, place, displaces));
+            this.schedule_last(scope, ScheduledKind::StorageEnd(made));
+            return;
+        }
+        const place: MirPlace = this.place(target, this.has_effect(value));
+        const computed: boolean = this.is_open(this.expression(value).scope) && match (&this.expression(value).kind) {
+            HirExpressionKind::Call(_) | HirExpressionKind::Block(_) | HirExpressionKind::If(_) | HirExpressionKind::Match(_) => { false }
+            _ => { true }
+        };
+        // What a call or a choice makes is whole before any of it is stored.
+        const stored: MirRvalue = if (computed) { this.rvalue(value) } else { MirRvalue::Use(this.operand(value, false)) };
+        this.assign(place, stored);
+    }
+
+    /// Whether a store in `place` releases what was there: in a local or a
+    /// part of one, or through a reference.  What a pointer reaches, a
+    /// global and an element at a computed index are the program's to look
+    /// after.
+    private displaces(&this, place: &MirPlace) -> boolean {
+        for (mut i: i64 = place.projections.length() - 1; i >= 0; i--) {
+            match (place.projections[i]) {
+                MirProjection::Index(_)    => { return false; }
+                MirProjection::Dereference => { return this.arena.kind_of(this.body.type_at(this.arena, place, i)) == TypeKind::Reference; }
+                _                          => { }
+            }
+        }
+        return true;
+    }
+
+    /// Release what the place `id` holds, now.
+    release_at(mut &this, id: ExpressionId) -> void {
+        const place: MirPlace = this.place(id, false);
+        if (!this.needs_release(this.type_of(id))) { return; }
+        this.consume(&MirOperand::Move(place.same()));
+        this.release(place, this.unwind());
+    }
+
+    // ---- Choices ----
+
+    choose(mut &this, choice: &HirIf, result: &Option<MirPlace>) -> void {
+        const then: MirBlockId = this.new_block(false);
+        const otherwise: MirBlockId = this.new_block(false);
+        this.condition(choice.condition, then, otherwise);
+        match (choice.otherwise) {
+            Option::Some(other) => {
+                const after: MirBlockId = this.new_block(false);
+                this.fill(then);
+                this.branch_value(choice.then, result);
+                this.terminate(MirTerminatorKind::Goto(after));
+                this.fill(otherwise);
+                this.branch_value(other, result);
+                this.terminate(MirTerminatorKind::Goto(after));
+                this.fill(after);
+            }
+            Option::None => {
+                this.fill(then);
+                this.branch_value(choice.then, result);
+                this.terminate(MirTerminatorKind::Goto(otherwise));
+                this.fill(otherwise);
+            }
+        }
+    }
+
+    /// Go to `then` when `id` holds, else to `otherwise`.
+    condition(mut &this, id: ExpressionId, then: MirBlockId, otherwise: MirBlockId) -> void {
+        const node: &HirExpression = this.expression(id);
+        if (!this.is_open(node.scope)) {
+            // What the condition borrowed is released on either way out.
+            const depth: i64 = this.scopes.length();
+            this.enter(node.scope);
+            const holds: MirBlockId = this.new_block(false);
+            const fails: MirBlockId = this.new_block(false);
+            this.condition(id, holds, fails);
+            this.fill(holds);
+            this.exit_to(depth);
+            this.terminate(MirTerminatorKind::Goto(then));
+            this.fill(fails);
+            this.leave();
+            this.terminate(MirTerminatorKind::Goto(otherwise));
+            return;
+        }
+        this.at(node.span);
+        match (&node.kind) {
+            HirExpressionKind::Unary(UnaryOperation::Not, inner) => {
+                this.condition(inner, otherwise, then);
+                return;
+            }
+            HirExpressionKind::Literal(HirLiteral::Boolean(holds)) => {
+                this.terminate(MirTerminatorKind::Goto(if (holds) { then } else { otherwise }));
+                return;
+            }
+            HirExpressionKind::If(choice) => {
+                match (choice.otherwise) {
+                    Option::Some(other) => {
+                        const first: MirBlockId = this.new_block(false);
+                        const second: MirBlockId = this.new_block(false);
+                        this.condition(choice.condition, first, second);
+                        this.fill(first);
+                        this.condition(choice.then, then, otherwise);
+                        this.fill(second);
+                        this.condition(other, then, otherwise);
+                        return;
+                    }
+                    Option::None => { }
+                }
+            }
+            _ => { }
+        }
+        this.branch(this.operand(id, false), then, otherwise);
+    }
+
+    /// Go to `then` when `condition` is true, else to `otherwise`.
+    branch(mut &this, condition: MirOperand, then: MirBlockId, otherwise: MirBlockId) -> void {
+        this.terminate(MirTerminatorKind::Switch(MirSwitch {
+            value: condition, targets: [MirSwitchTarget { value: 0, block: otherwise }], otherwise: then,
+        }));
+    }
+
+    // ---- Loops and jumps ----
+
+    repeat(mut &this, repeated: &HirLoop) -> void {
+        const header: MirBlockId = this.new_block(false);
+        const next: MirBlockId = if (repeated.next.is_some()) { this.new_block(false) } else { header };
+        const after: MirBlockId = this.new_block(false);
+        this.loops[repeated.id.index as i64] = BuildLoop { next: next, after: after, depth: this.scopes.length() };
+        this.terminate(MirTerminatorKind::Goto(header));
+        this.fill(header);
+        this.effect(repeated.body);
+        this.terminate(MirTerminatorKind::Goto(next));
+        match (repeated.next) {
+            Option::Some(step) => {
+                this.fill(next);
+                this.effect(step);
+                this.terminate(MirTerminatorKind::Goto(header));
+            }
+            Option::None => { }
+        }
+        this.fill(after);
+    }
+
+    /// Go on with the next pass of a loop, or past it.
+    jump_out(mut &this, id: LoopId, continues: boolean) -> void {
+        const left: BuildLoop = this.loops[id.index as i64];
+        this.exit_to(left.depth);
+        this.terminate(MirTerminatorKind::Goto(if (continues) { left.next } else { left.after }));
+    }
+
+    return_with(mut &this, value: Option<ExpressionId>) -> void {
+        match (value) {
+            Option::Some(result) => {
+                if (this.has_value(this.source.result)) { this.into(MirPlace::of(MirLocalId::result()), result); } else { this.effect(result); }
+            }
+            Option::None => { }
+        }
+        this.exit_to(0);
+        this.terminate(MirTerminatorKind::Return);
+    }
+
+    // ---- Inline assembly ----
+
+    assembly(mut &this, written: &HirAssembly) -> void {
+        mut operands: [MirAssemblyOperand] = [];
+        for (mut i: i64 = 0; i < written.operands.length(); i++) {
+            const id: ExpressionId = written.operands[i].expression;
+            const value: MirAssemblyValue = match (written.operands[i].direction) {
+                AsmOpDir::In    => { MirAssemblyValue::Read(this.operand(id, true)) }
+                AsmOpDir::Out   => { MirAssemblyValue::Write(this.place(id, true)) }
+                AsmOpDir::InOut => { MirAssemblyValue::ReadWrite(this.place(id, true)) }
+            };
+            operands.push(MirAssemblyOperand {
+                value: value, constraint: written.operands[i].constraint, register: written.operands[i].register,
+            });
+        }
+        this.push(MirStatementKind::Assembly(MirAssembly {
+            dialect: written.dialect, pieces: written.pieces.map((piece: &AssemblyPiece) -> AssemblyPiece { return *piece; }),
+            operands: operands, clobbers: written.clobbers.map((clobber: &string) -> string { return *clobber; }),
+        }));
+    }
+}

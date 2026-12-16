@@ -1,0 +1,331 @@
+/// Building a `match`: tests that choose an arm, then the arm.
+///
+/// Each pattern is a list of tests of parts of the subject, in order, and
+/// the names it gives when all of them hold.  Neighbouring patterns that
+/// first ask the same part which of several values it is are told apart by
+/// one switch; every other test is made alone, and its failure goes on with
+/// the patterns after it.  Nothing is moved out of the subject to choose.
+
+namespace compiler::mir::build_matches;
+
+import compiler::hir::body::{
+    BindingMode, ExpressionId, HirPattern, HirPatternKind, LocalId, PatternId, PatternLiteral
+};
+import compiler::hir::expression::{ BinaryOperation, HirArm, HirMatch };
+import compiler::mir::body::{ MirBlockId, MirLocalId };
+import compiler::mir::builder::{ MirBuilder };
+import compiler::mir::instruction::{
+    MirCheck, MirConstantValue, MirOperand, MirPlace, MirProjection, MirRvalue, MirSwitch, MirSwitchTarget,
+    MirTerminatorKind
+};
+import compiler::types::{ TypeKind };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+
+/// A question about one part of the subject.
+type struct MatchTest {
+    place:   MirPlace;
+    held:    TypeRef;
+    pattern: PatternId;
+    /// The value that passes it, for one a switch can ask.
+    value:   Option<u128>;
+
+    same(&this) -> MatchTest {
+        return MatchTest { place: this.place.same(), held: this.held, pattern: this.pattern, value: this.value };
+    }
+}
+
+type struct MatchBinding {
+    name:  LocalId;
+    place: MirPlace;
+    held:  TypeRef;
+    mode:  BindingMode;
+}
+
+/// One pattern of an arm.
+type struct MatchCandidate {
+    arm:      i64;
+    pattern:  PatternId;
+    tests:    [MatchTest];
+
+    /// The same pattern once its first test has passed.
+    advanced(&this) -> MatchCandidate {
+        mut tests: [MatchTest] = [];
+        for (mut i: i64 = 1; i < this.tests.length(); i++) { tests.push(this.tests[i].same()); }
+        return MatchCandidate { arm: this.arm, pattern: this.pattern, tests: tests };
+    }
+}
+
+/// A `match` being built.
+type struct MatchBuild {
+    choice:  HirMatch*;
+    subject: MirPlace;
+    held:    TypeRef;
+    result:  Option<MirPlace>*;
+    after:   MirBlockId;
+    /// The block an arm's body starts in, for one whose patterns give no
+    /// names and share it; none until one of them is reached.
+    shared:  [Option<MirBlockId>];
+}
+
+implement struct MirBuilder {
+    match_of(mut &this, choice: &HirMatch, result: &Option<MirPlace>) -> void {
+        const held: TypeRef = this.type_of(choice.subject);
+        const subject: MirPlace = this.place(choice.subject, true);
+        mut build: MatchBuild = MatchBuild {
+            choice: choice, subject: subject, held: held, result: result, after: this.new_block(false), shared: [],
+        };
+        mut candidates: [MatchCandidate] = [];
+        for (mut a: i64 = 0; a < choice.arms.length(); a++) {
+            build.shared.push(Option::None);
+            for (mut p: i64 = 0; p < choice.arms[a].patterns.length(); p++) {
+                mut candidate: MatchCandidate = MatchCandidate { arm: a, pattern: choice.arms[a].patterns[p], tests: [] };
+                this.find_tests(candidate.pattern, build.subject.same(), held, &candidate.tests);
+                candidates.push(candidate);
+            }
+        }
+        const none: MirBlockId = this.new_block(false);
+        this.decide(&build, &candidates, none);
+        this.fill(none);
+        this.check(this.constant(MirConstantValue::Boolean(false), this.arena.get_bool()), true, MirCheck::NoArmMatched);
+        this.terminate(MirTerminatorKind::Unreachable);
+        for (mut a: i64 = 0; a < choice.arms.length(); a++) {
+            match (build.shared[a]) {
+                Option::Some(start) => {
+                    this.fill(start);
+                    this.enter(choice.arms[a].scope);
+                    this.finish_arm(&build, a);
+                }
+                Option::None => { }
+            }
+        }
+        this.fill(build.after);
+    }
+
+    // ---- Patterns ----
+
+    /// Add the tests `id` makes of `place` to `tests`.
+    private find_tests(&this, id: PatternId, place: MirPlace, held: TypeRef, tests: mut &[MatchTest]) -> void {
+        match (&this.source.pattern(id).kind) {
+            HirPatternKind::Wildcard | HirPatternKind::Binding(_, _) => { }
+            HirPatternKind::Fields(parts) => {
+                const owner: Type* = this.arena.lookup(held);
+                for (mut i: i64 = 0; i < parts.length(); i++) {
+                    const part: TypeRef = this.arena.concrete(this.arena.part_type(owner, parts[i].field));
+                    this.find_tests(parts[i].pattern, place.field(parts[i].field), part, tests);
+                }
+            }
+            HirPatternKind::Variant(variant, parts) => {
+                const tag: u64 = this.arena.lookup(held).as_enum().variants[variant].tag_value;
+                tests.push(MatchTest { place: place.same(), held: held, pattern: id, value: Option::Some(tag as i64 as u128) });
+                const payload: [TypeRef] = this.arena.variant_payload_types(held, variant);
+                const chosen: MirPlace = place.then(MirProjection::Downcast(variant));
+                for (mut i: i64 = 0; i < parts.length(); i++) {
+                    this.find_tests(parts[i], chosen.field(i), this.arena.concrete(payload[i]), tests);
+                }
+            }
+            HirPatternKind::Literal(literal) => {
+                const value: Option<u128> = match (&literal) {
+                    PatternLiteral::Integer(bits)    => { Option::Some(bits) }
+                    PatternLiteral::Character(value) => { Option::Some(value as u128) }
+                    PatternLiteral::Boolean(value)   => { Option::Some(if (value) { 1 } else { 0 }) }
+                    _                                => { Option::None }
+                };
+                tests.push(MatchTest { place: place, held: held, pattern: id, value: value });
+            }
+            _ => { tests.push(MatchTest { place: place, held: held, pattern: id, value: Option::None }); }
+        }
+    }
+
+    /// Add the names `id` gives to parts of `place` to `bindings`.
+    private find_bindings(&this, id: PatternId, place: MirPlace, bindings: mut &[MatchBinding]) -> void {
+        const pattern: &HirPattern = this.source.pattern(id);
+        match (&pattern.kind) {
+            HirPatternKind::Binding(name, mode) => {
+                bindings.push(MatchBinding { name: name, place: place, held: pattern.matched_type, mode: mode });
+            }
+            HirPatternKind::Fields(parts) => {
+                for (mut i: i64 = 0; i < parts.length(); i++) { this.find_bindings(parts[i].pattern, place.field(parts[i].field), bindings); }
+            }
+            HirPatternKind::Variant(variant, parts) => {
+                const chosen: MirPlace = place.then(MirProjection::Downcast(variant));
+                for (mut i: i64 = 0; i < parts.length(); i++) { this.find_bindings(parts[i], chosen.field(i), bindings); }
+            }
+            _ => { }
+        }
+    }
+
+    // ---- Choosing ----
+
+    /// Go to the arm of the first of `candidates` that matches, or to
+    /// `none`.
+    private decide(mut &this, build: mut &MatchBuild, candidates: &[MatchCandidate], none: MirBlockId) -> void {
+        mut next: i64 = 0;
+        while (next < candidates.length()) {
+            const rest: MirBlockId = this.new_block(false);
+            if (candidates[next].tests.is_empty()) {
+                const guarded: boolean = this.reach(build, &candidates[next], rest);
+                // Nothing gets past a pattern that always matches.
+                if (!guarded) { return; }
+                next++;
+                this.fill(rest);
+                continue;
+            }
+            const asked: i64 = MirBuilder::asked_together(candidates, next);
+            if (asked > 0) {
+                this.decide_by_value(build, candidates, next, asked, rest);
+                next += asked;
+            } else {
+                const passed: MirBlockId = this.new_block(false);
+                this.test(&candidates[next].tests[0], passed, rest);
+                this.fill(passed);
+                const only: [MatchCandidate] = [candidates[next].advanced()];
+                this.decide(build, &only, rest);
+                next++;
+            }
+            this.fill(rest);
+        }
+        this.terminate(MirTerminatorKind::Goto(none));
+    }
+
+    /// How many of `candidates` from position `first` on start by asking the
+    /// same place which value it holds; none when that one asks something
+    /// else.
+    private static asked_together(candidates: &[MatchCandidate], first: i64) -> i64 {
+        const asked: &MatchTest = &candidates[first].tests[0];
+        if (asked.value.is_none()) { return 0; }
+        mut count: i64 = 1;
+        while (first + count < candidates.length()) {
+            const other: &MatchCandidate = &candidates[first + count];
+            if (other.tests.is_empty() || other.tests[0].value.is_none() || !other.tests[0].place.equals(&asked.place)) { break; }
+            count++;
+        }
+        return count;
+    }
+
+    /// Tell `count` candidates from position `first` on apart by the value
+    /// they ask for.
+    private decide_by_value(mut &this, build: mut &MatchBuild, candidates: &[MatchCandidate], first: i64, count: i64,
+                            rest: MirBlockId) -> void {
+        mut targets: [MirSwitchTarget] = [];
+        for (mut i: i64 = first; i < first + count; i++) {
+            const value: u128 = candidates[i].tests[0].value.unwrap();
+            mut known: boolean = false;
+            for (mut t: i64 = 0; t < targets.length(); t++) { known = known || targets[t].value == value; }
+            if (!known) { targets.push(MirSwitchTarget { value: value, block: this.new_block(false) }); }
+        }
+        const asked: &MatchTest = &candidates[first].tests[0];
+        const held: MirOperand = if (this.arena.kind_of(asked.held) == TypeKind::Enum) {
+            this.tag_of(asked.place.same(), asked.held)
+        } else {
+            MirOperand::Copy(asked.place.same())
+        };
+        mut chosen: [MirSwitchTarget] = [];
+        for (mut t: i64 = 0; t < targets.length(); t++) { chosen.push(targets[t]); }
+        this.terminate(MirTerminatorKind::Switch(MirSwitch { value: held, targets: chosen, otherwise: rest }));
+        for (mut t: i64 = 0; t < targets.length(); t++) {
+            mut alike: [MatchCandidate] = [];
+            for (mut i: i64 = first; i < first + count; i++) {
+                if (candidates[i].tests[0].value.unwrap() == targets[t].value) { alike.push(candidates[i].advanced()); }
+            }
+            this.fill(targets[t].block);
+            this.decide(build, &alike, rest);
+        }
+    }
+
+    /// Go to `passed` when what `test` asks holds, else to `failed`.
+    private test(mut &this, test: &MatchTest, passed: MirBlockId, failed: MirBlockId) -> void {
+        const pattern: &HirPattern = this.source.pattern(test.pattern);
+        const value: MirOperand = MirOperand::Copy(test.place.same());
+        this.at(pattern.span);
+        match (&pattern.kind) {
+            HirPatternKind::Literal(literal) => {
+                const wanted: MirOperand = this.pattern_value(&literal, test.held);
+                this.branch(this.compared(MirBuilder::equality(this.arena.kind_of(test.held)), value, wanted), passed, failed);
+            }
+            HirPatternKind::Range(low, high) => {
+                const above: MirBlockId = this.new_block(false);
+                this.branch(this.compared(BinaryOperation::LessEqual, this.pattern_value(&low, test.held), value.same()), above, failed);
+                this.fill(above);
+                this.branch(this.compared(BinaryOperation::LessEqual, value, this.pattern_value(&high, test.held)), passed, failed);
+            }
+            HirPatternKind::Constant(constant) => {
+                const wanted: MirOperand = MirOperand::Copy(this.place(constant, false));
+                this.branch(this.compared(MirBuilder::equality(this.arena.kind_of(test.held)), value, wanted), passed, failed);
+            }
+            HirPatternKind::Test(name, condition) => {
+                this.name(name, test.place.same());
+                this.condition(condition, passed, failed);
+            }
+            // A variant is asked by its tag.
+            _ => { }
+        }
+    }
+
+    /// How two values of a type of this kind are equal.
+    private static equality(kind: TypeKind) -> BinaryOperation {
+        return if (kind == TypeKind::String) { BinaryOperation::StringEqual } else { BinaryOperation::Equal };
+    }
+
+    private pattern_value(&this, literal: &PatternLiteral, held: TypeRef) -> MirOperand {
+        return this.constant(match (literal) {
+            PatternLiteral::Integer(bits)    => { MirConstantValue::Integer(bits) }
+            PatternLiteral::Character(value) => { MirConstantValue::Character(value) }
+            PatternLiteral::Float(value)     => { MirConstantValue::Float(value) }
+            PatternLiteral::Boolean(value)   => { MirConstantValue::Boolean(value) }
+            PatternLiteral::String(text)     => { MirConstantValue::String(text, text.length()) }
+        }, held);
+    }
+
+    // ---- Arms ----
+
+    /// The pattern `candidate` matches: give its names and go on to its
+    /// arm, or to `rest` when the arm's guard refuses.  Whether it has one.
+    private reach(mut &this, build: mut &MatchBuild, candidate: &MatchCandidate, rest: MirBlockId) -> boolean {
+        const arm: &HirArm = &build.choice.arms[candidate.arm];
+        mut bindings: [MatchBinding] = [];
+        this.find_bindings(candidate.pattern, build.subject.same(), &bindings);
+        if (bindings.is_empty() && arm.guard.is_none() && arm.patterns.length() > 1) {
+            const start: MirBlockId = match (build.shared[candidate.arm]) {
+                Option::Some(made) => { made }
+                Option::None       => { this.new_block(false) }
+            };
+            build.shared[candidate.arm] = Option::Some(start);
+            this.terminate(MirTerminatorKind::Goto(start));
+            return false;
+        }
+        this.enter(arm.scope);
+        this.at(arm.span);
+        for (mut i: i64 = 0; i < bindings.length(); i++) {
+            match (bindings[i].mode) {
+                BindingMode::InPlace => { this.name(bindings[i].name, bindings[i].place.same()); }
+                BindingMode::Value   => {
+                    const declared: MirLocalId = this.declare(bindings[i].name);
+                    this.assign(MirPlace::of(declared), MirRvalue::Use(MirOperand::Copy(bindings[i].place.same())));
+                }
+            }
+        }
+        match (arm.guard) {
+            Option::Some(guard) => {
+                const holds: MirBlockId = this.new_block(false);
+                const refused: MirBlockId = this.new_block(false);
+                this.condition(guard, holds, refused);
+                this.fill(refused);
+                this.exit_to(this.scopes.length() - 1);
+                this.terminate(MirTerminatorKind::Goto(rest));
+                this.fill(holds);
+            }
+            Option::None => { }
+        }
+        this.finish_arm(build, candidate.arm);
+        return arm.guard.is_some();
+    }
+
+    /// The body of an arm whose scope is open, and the end of the scope.
+    private finish_arm(mut &this, build: &MatchBuild, arm: i64) -> void {
+        const body: ExpressionId = build.choice.arms[arm].body;
+        this.branch_value(body, build.result);
+        this.leave();
+        this.terminate(MirTerminatorKind::Goto(build.after));
+    }
+}
