@@ -1,0 +1,279 @@
+/// Lowering operators: arithmetic, comparison, assignment, and the ones a
+/// type gives a method for.
+
+namespace compiler::hir::lower_operators;
+
+import compiler::ast::{ LiteralKind };
+import compiler::ast::expression::{ BinaryExpr, ExpressionNode, LiteralExpr, UnaryExpr };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::body::{ ExpressionId, HirStatement, HirStatementKind, LocalId, LocalKind, ScopeId, ScopeKind };
+import compiler::hir::conversion::{ Conversion };
+import compiler::hir::expression::{
+    BinaryOperation, BorrowOrigin, HirBlock, HirCall, HirCallee, HirExpressionKind, HirIf, HirLiteral, UnaryOperation
+};
+import compiler::hir::lowering::{ HirLowering, LoweringFailure };
+import compiler::lex::{ TokenType };
+import compiler::sema::helpers::{ is_negative_numeric_literal_expr };
+import compiler::types::{ TypeKind };
+import compiler::types::type_ref::{ TypeRef };
+
+implement struct HirLowering {
+    binary(mut &this, node: ExpressionNode*, binary: BinaryExpr*) -> Result<ExpressionId, LoweringFailure> {
+        const operator: TokenType = binary.op.kind;
+        if (operator == TokenType::Equal) {
+            const target: ExpressionId = this.expression(binary.left)?;
+            const value: ExpressionId = this.value_as(binary.right, this.type_of(target))?;
+            return Result::Ok(this.add(HirExpressionKind::Assign(target, value), this.arena.get_void(), node));
+        }
+        const base: TokenType = operator.compound_base();
+        if (base != TokenType::Unknown) { return this.compound_assignment(node, binary, base); }
+        if (binary.desugared_call != null) { return this.expression(binary.desugared_call); }
+        if (operator == TokenType::AmpAmp || operator == TokenType::PipePipe) {
+            return this.short_circuit(node, binary, operator == TokenType::AmpAmp);
+        }
+        const compares: boolean = match (operator) {
+            TokenType::EqualEqual | TokenType::ExclaimEqual | TokenType::LAngle
+            | TokenType::RAngle | TokenType::LessEqual | TokenType::GreaterEqual => { true }
+            _ => { false }
+        };
+        const left: ExpressionId = this.expression(binary.left)?;
+        if (compares) { return this.comparison(node, binary, left); }
+        return this.arithmetic(node, binary, operator, left, node.resolved_type);
+    }
+
+    /// `left operator right`, computed at the type `result`.
+    private arithmetic(mut &this, node: ExpressionNode*, binary: BinaryExpr*, operator: TokenType, left: ExpressionId,
+                       result: TypeRef) -> Result<ExpressionId, LoweringFailure> {
+        if (binary.append_entry.is_valid()) {
+            const first: ExpressionId = this.converted(left, result, binary.left)?;
+            const second: ExpressionId = this.value_as(binary.right, result)?;
+            return Result::Ok(this.add(HirExpressionKind::Call(HirCall {
+                callee: HirCallee::Function(binary.append_entry), arguments: [first, second],
+            }), result, node));
+        }
+        if (Conversion::is_address(this.kind_of(left))) {
+            const address: ExpressionId = this.read(left, binary.left);
+            const count: ExpressionId = this.value(binary.right)?;
+            const step: BinaryOperation = match (operator) {
+                TokenType::Plus  => { BinaryOperation::Advance }
+                TokenType::Minus => { BinaryOperation::Retreat }
+                _ => { return Result::Err(LoweringFailure::of("an operator no address has", node.span)); }
+            };
+            return Result::Ok(this.add(HirExpressionKind::Binary(step, address, count), this.type_of(address), node));
+        }
+        const operation: BinaryOperation = match (operator) {
+            TokenType::Plus           => { BinaryOperation::Add }
+            TokenType::Minus          => { BinaryOperation::Subtract }
+            TokenType::Star           => { BinaryOperation::Multiply }
+            TokenType::Slash          => { BinaryOperation::Divide }
+            TokenType::Percent        => { BinaryOperation::Remainder }
+            TokenType::Amp            => { BinaryOperation::And }
+            TokenType::Pipe           => { BinaryOperation::Or }
+            TokenType::Caret          => { BinaryOperation::Xor }
+            TokenType::LessLess       => { BinaryOperation::ShiftLeft }
+            TokenType::GreaterGreater => { BinaryOperation::ShiftRight }
+            _ => { return Result::Err(LoweringFailure::of("an operator with no operation", node.span)); }
+        };
+        const first: ExpressionId = this.converted(left, result, binary.left)?;
+        const second: ExpressionId = if (operation.is_shift()) { this.value(binary.right)? } else { this.value_as(binary.right, result)? };
+        return Result::Ok(this.add(HirExpressionKind::Binary(operation, first, second), result, node));
+    }
+
+    /// `left` compared with the right operand.  Two integers compare by
+    /// their true values, so each stays at its own type; every other pair
+    /// compares at one.
+    private comparison(mut &this, node: ExpressionNode*, binary: BinaryExpr*, left: ExpressionId) -> Result<ExpressionId, LoweringFailure> {
+        const right: ExpressionId = this.expression(binary.right)?;
+        const operation: BinaryOperation = match (binary.op.kind) {
+            TokenType::EqualEqual   => { BinaryOperation::Equal }
+            TokenType::ExclaimEqual => { BinaryOperation::NotEqual }
+            TokenType::LAngle       => { BinaryOperation::Less }
+            TokenType::LessEqual    => { BinaryOperation::LessEqual }
+            TokenType::RAngle       => { BinaryOperation::Greater }
+            _                       => { BinaryOperation::GreaterEqual }
+        };
+        const by_identity: boolean = binary.op.kind == TokenType::EqualEqual || binary.op.kind == TokenType::ExclaimEqual;
+        const left_kind: TypeKind = this.kind_of(left);
+        const right_kind: TypeKind = this.kind_of(right);
+        const with_null: boolean = HirLowering::is_null(binary.left) || HirLowering::is_null(binary.right);
+        if (left_kind == TypeKind::Enum && right_kind == TypeKind::Enum) {
+            const first: ExpressionId = this.add(HirExpressionKind::Discriminant(left), this.arena.get_i64(), binary.left);
+            const second: ExpressionId = this.add(HirExpressionKind::Discriminant(right), this.arena.get_i64(), binary.right);
+            return Result::Ok(this.add(HirExpressionKind::Binary(operation, first, second), node.resolved_type, node));
+        }
+        if (left_kind == TypeKind::String && right_kind == TypeKind::String && by_identity && !with_null) {
+            const first: ExpressionId = this.read(left, binary.left);
+            const second: ExpressionId = this.read(right, binary.right);
+            const same: boolean = binary.op.kind == TokenType::EqualEqual;
+            const by_content: BinaryOperation = if (same) { BinaryOperation::StringEqual } else { BinaryOperation::StringNotEqual };
+            return Result::Ok(this.add(HirExpressionKind::Binary(by_content, first, second), node.resolved_type, node));
+        }
+        mut common: TypeRef = TypeRef::invalid();
+        if (left_kind == TypeKind::Float || right_kind == TypeKind::Float) {
+            common = this.checker.get_common_numeric_type(this.type_of(left), this.type_of(right));
+            if (!common.is_valid()) { return Result::Err(LoweringFailure::of("a comparison of two numbers with no common type", node.span)); }
+        }
+        if (with_null || Conversion::is_address(left_kind) || Conversion::is_address(right_kind)) {
+            common = this.arena.get_pointer_to(this.arena.get_void());
+        }
+        const integers: boolean = Conversion::is_integer(left_kind) && Conversion::is_integer(right_kind);
+        if (!common.is_valid() && !integers && !this.type_of(left).equals(this.type_of(right))) {
+            return Result::Err(LoweringFailure::of(f"a comparison of a `{this.arena.resolve_display_name(this.type_of(left))}` with a `{this.arena.resolve_display_name(this.type_of(right))}`".into_raw(), node.span));
+        }
+        const first: ExpressionId = if (common.is_valid()) { this.converted(left, common, binary.left)? } else { this.read(left, binary.left) };
+        const second: ExpressionId = if (common.is_valid()) { this.converted(right, common, binary.right)? } else { this.read(right, binary.right) };
+        return Result::Ok(this.add(HirExpressionKind::Binary(operation, first, second), node.resolved_type, node));
+    }
+
+    private static is_null(node: ExpressionNode*) -> boolean {
+        const literal: LiteralExpr* = ExpressionNode::literal_of(node);
+        return literal != null && literal.literal_kind == LiteralKind::Null;
+    }
+
+    /// `left && right` or `left || right`: the right operand is computed
+    /// only when the left one does not decide.
+    private short_circuit(mut &this, node: ExpressionNode*, binary: BinaryExpr*, both: boolean) -> Result<ExpressionId, LoweringFailure> {
+        const left: ExpressionId = this.value(binary.left)?;
+        const right: ExpressionId = this.value(binary.right)?;
+        const decided: ExpressionId = this.add(HirExpressionKind::Literal(HirLiteral::Boolean(!both)), node.resolved_type, node);
+        return Result::Ok(this.add(HirExpressionKind::If(HirIf {
+            condition: left,
+            then: if (both) { right } else { decided },
+            otherwise: Option::Some(if (both) { decided } else { right }),
+        }), node.resolved_type, node));
+    }
+
+    // ---- Operators that write their operand ----
+
+    /// `left operator= right`: the place once, the new value computed from
+    /// what it holds, the value stored back.
+    private compound_assignment(mut &this, node: ExpressionNode*, binary: BinaryExpr*, base: TokenType) -> Result<ExpressionId, LoweringFailure> {
+        mut statements: [HirStatement] = [];
+        const outer: ScopeId = this.begin_block(node.span);
+        const target: LocalId = this.alias(binary.left, &statements)?;
+        const held: TypeRef = this.body.local(target).local_type;
+        mut updated: ExpressionId = this.local_place(target, binary.left);
+        if (binary.desugared_call != null) {
+            this.places.insert(binary.left as u64, target);
+            updated = this.value_as(binary.desugared_call, held)?;
+        } else {
+            updated = this.arithmetic(node, binary, base, updated, held)?;
+        }
+        this.store(target, updated, node, &statements);
+        return Result::Ok(this.end_block(outer, statements, Option::None, this.arena.get_void(), node));
+    }
+
+    /// `++` or `--`: the operand's new value, or what it held before when
+    /// the operator is written after it.  With the value not `wanted` there
+    /// is none.
+    private step(mut &this, node: ExpressionNode*, unary: UnaryExpr*, wanted: boolean) -> Result<ExpressionId, LoweringFailure> {
+        mut statements: [HirStatement] = [];
+        const outer: ScopeId = this.begin_block(node.span);
+        const target: LocalId = this.alias(unary.operand, &statements)?;
+        const held: TypeRef = this.body.local(target).local_type;
+        const keeps_old: boolean = wanted && unary.is_postfix;
+        mut read_back: LocalId = target;
+        if (keeps_old) {
+            read_back = this.declare_synthetic(LocalKind::Synthetic, held, node.span);
+            const before: ExpressionId = this.read(this.local_place(target, unary.operand), unary.operand);
+            this.let_local(read_back, before, node.span, &statements);
+        }
+        const before: ExpressionId = this.read(this.local_place(target, unary.operand), unary.operand);
+        const forward: boolean = unary.op.kind == TokenType::PlusPlus;
+        mut operation: BinaryOperation = if (forward) { BinaryOperation::Add } else { BinaryOperation::Subtract };
+        mut amount_type: TypeRef = held;
+        if (Conversion::is_address(this.arena.kind_of(held))) {
+            operation = if (forward) { BinaryOperation::Advance } else { BinaryOperation::Retreat };
+            amount_type = this.arena.get_i64();
+        }
+        const one: HirLiteral = if (this.arena.kind_of(held) == TypeKind::Float) { HirLiteral::Float(1.0) } else { HirLiteral::Integer(1, false) };
+        const amount: ExpressionId = this.add(HirExpressionKind::Literal(one), amount_type, node);
+        this.store(target, this.add(HirExpressionKind::Binary(operation, before, amount), held, node), node, &statements);
+        if (!wanted) { return Result::Ok(this.end_block(outer, statements, Option::None, this.arena.get_void(), node)); }
+        const value: ExpressionId = this.read(this.local_place(read_back, node), node);
+        return Result::Ok(this.end_block(outer, statements, Option::Some(value), held, node));
+    }
+
+    /// A new local that is another name for the place `node` names.
+    private alias(mut &this, node: ExpressionNode*, statements: mut &[HirStatement]) -> Result<LocalId, LoweringFailure> {
+        const place: ExpressionId = this.expression(node)?;
+        const local: LocalId = this.declare_synthetic(LocalKind::Alias, this.type_of(place), node.span);
+        statements.push(HirStatement { kind: HirStatementKind::Alias(local, place), scope: this.temporaries, span: node.span });
+        return Result::Ok(local);
+    }
+
+    /// Store `value` in the place the local `target` names.
+    private store(mut &this, target: LocalId, value: ExpressionId, node: ExpressionNode*, statements: mut &[HirStatement]) -> void {
+        const place: ExpressionId = this.local_place(target, node);
+        const assignment: ExpressionId = this.add(HirExpressionKind::Assign(place, value), this.arena.get_void(), node);
+        statements.push(HirStatement { kind: HirStatementKind::Expression(assignment), scope: this.temporaries, span: node.span });
+    }
+
+    /// Start a block the source writes as an expression.  Its temporaries
+    /// are the enclosing statement's.  The scope locals go back to is
+    /// returned.
+    begin_block(mut &this, span: SourceSpan) -> ScopeId {
+        const outer: ScopeId = this.block;
+        this.block = this.body.add_scope(ScopeKind::Block, Option::Some(this.temporaries), span);
+        return outer;
+    }
+
+    end_block(mut &this, outer: ScopeId, statements: [HirStatement], value: Option<ExpressionId>, value_type: TypeRef,
+              node: ExpressionNode*) -> ExpressionId {
+        const scope: ScopeId = this.block;
+        this.block = outer;
+        return this.add(HirExpressionKind::Block(HirBlock {
+            statements: statements, value: value, scope: scope, kept: Option::None, is_unsafe: false,
+        }), value_type, node);
+    }
+
+    // ---- Operators of one operand ----
+
+    /// `wanted` is whether the value is: a `++` or `--` standing as a
+    /// statement makes none.
+    unary(mut &this, node: ExpressionNode*, unary: UnaryExpr*, wanted: boolean) -> Result<ExpressionId, LoweringFailure> {
+        if (unary.desugared_call != null) { return this.expression(unary.desugared_call); }
+        return match (unary.op.kind) {
+            TokenType::PlusPlus | TokenType::MinusMinus => { this.step(node, unary, wanted) }
+            TokenType::Amp     => { this.address_of(node, unary) }
+            TokenType::Star    => { this.dereference(node, unary) }
+            TokenType::Minus   => {
+                if (is_negative_numeric_literal_expr(node)) {
+                    return this.literal(node, ExpressionNode::literal_of(unary.operand), true);
+                }
+                const operand: ExpressionId = this.value_as(unary.operand, node.resolved_type)?;
+                Result::Ok(this.add(HirExpressionKind::Unary(UnaryOperation::Negate, operand), node.resolved_type, node))
+            }
+            TokenType::Exclaim | TokenType::Tilde => {
+                const operand: ExpressionId = this.value(unary.operand)?;
+                const operation: UnaryOperation = if (this.kind_of(operand) == TypeKind::Bool) { UnaryOperation::Not } else { UnaryOperation::Complement };
+                Result::Ok(this.add(HirExpressionKind::Unary(operation, operand), node.resolved_type, node))
+            }
+            _ => { Result::Err(LoweringFailure::of("a prefix operator with no operation", node.span)) }
+        };
+    }
+
+    /// `&operand`, as the reference or the pointer it is wanted as.
+    private address_of(mut &this, node: ExpressionNode*, unary: UnaryExpr*) -> Result<ExpressionId, LoweringFailure> {
+        const place: ExpressionId = this.expression(unary.operand)?;
+        const wanted: TypeRef = this.arena.concrete(node.resolved_type);
+        if (this.pointee(wanted).equals(this.type_of(place))) {
+            return Result::Ok(this.add(HirExpressionKind::Borrow(place, BorrowOrigin::Written), wanted, node));
+        }
+        const address: ExpressionId = this.add(HirExpressionKind::Borrow(place, BorrowOrigin::Written),
+            this.arena.get_pointer_to(this.type_of(place)), node);
+        return this.converted(address, wanted, node);
+    }
+
+    /// `*operand`.  On the receiver of a method that borrows it, which is
+    /// already typed as the value it reaches, `*` reaches no further.
+    private dereference(mut &this, node: ExpressionNode*, unary: UnaryExpr*) -> Result<ExpressionId, LoweringFailure> {
+        const operand: ExpressionId = this.expression(unary.operand)?;
+        if (this.type_of(operand).equals(this.arena.concrete(node.resolved_type))) { return Result::Ok(operand); }
+        if (this.kind_of(operand) == TypeKind::String) {
+            const address: ExpressionId = this.converted(operand, this.arena.get_pointer_to(this.arena.get_u8()), unary.operand)?;
+            return this.converted(this.dereferenced(address, node)?, node.resolved_type, node);
+        }
+        return this.dereferenced(operand, node);
+    }
+}

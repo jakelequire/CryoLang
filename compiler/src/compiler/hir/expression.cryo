@@ -1,0 +1,326 @@
+/// HIR expressions.
+///
+/// An expression is a place or a value.  A place names storage - a local, a
+/// global, a part of another place, or what an address points at - and
+/// reading one is a node of its own, `Copy` or `Move`, so a place that no
+/// node reads is only named.  A node that takes a place takes a value too:
+/// the value is put in a temporary, which dies in the node's scope.
+
+namespace compiler::hir::expression;
+
+import compiler::ast::declaration::{ ImplBlock };
+import compiler::ast::statement::{ AsmConstraintKind, AsmDialect, AsmOpDir };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::body::{ ExpressionId, HirStatement, LocalId, LoopId, NestedId, PatternId, ScopeId };
+import compiler::hir::conversion::{ Conversion };
+import compiler::resolver::decl_index::{ OverloadId };
+import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
+import compiler::resolver::res::{ DefId };
+import compiler::types::type_ref::{ TypeRef };
+
+type struct HirExpression {
+    kind:       HirExpressionKind;
+    value_type: TypeRef;
+    span:       SourceSpan;
+    /// Where a temporary it makes dies.
+    scope:      ScopeId;
+}
+
+type enum HirExpressionKind {
+    // Places.
+    Local(LocalId);
+    /// A global or a constant.
+    Global(DefId);
+    /// A struct's field or a tuple's element, by position.
+    Field(ExpressionId, i64);
+    /// An element of a fixed array.
+    Index(ExpressionId, ExpressionId);
+    /// What a pointer or a reference points at.
+    Dereference(ExpressionId);
+
+    // Reads of a place.
+    Copy(ExpressionId);
+    Move(ExpressionId);
+    /// The place's address, as a reference or a pointer.
+    Borrow(ExpressionId, BorrowOrigin);
+    /// Which variant the enum at a place holds.
+    Discriminant(ExpressionId);
+
+    // Values.
+    Literal(HirLiteral);
+    Function(OverloadId);
+    /// A lambda that captures nothing, as a function.
+    Lambda(NestedId);
+    SizeOf(TypeRef);
+    AlignOf(TypeRef);
+    Unary(UnaryOperation, ExpressionId);
+    Binary(BinaryOperation, ExpressionId, ExpressionId);
+    Convert(ExpressionId, Conversion);
+    Call(HirCall);
+    Tuple([ExpressionId]);
+    Struct([FieldValue]);
+    /// An enum's variant, by position, and its payload.
+    Variant(i64, [ExpressionId]);
+    /// A fixed array, element by element.
+    Array([ExpressionId]);
+    /// A growable array, its elements in a block it allocates.
+    GrowableArray([ExpressionId]);
+    Repeat(HirRepeat);
+    /// A lambda that captures, its captures in the order of the fields of
+    /// the struct that stands for it.
+    Closure([ExpressionId]);
+    New(HirNew);
+
+    // Effects.
+    /// Release what the pointer points at and give its storage back.
+    Delete(ExpressionId);
+    /// Release what the place holds, through its type's destructor and its
+    /// parts' own.
+    Release(ExpressionId);
+    Assign(ExpressionId, ExpressionId);
+    Assembly(HirAssembly);
+
+    // Control.
+    Block(HirBlock);
+    If(HirIf);
+    Match(HirMatch);
+    Loop(HirLoop);
+    Break(LoopId);
+    Continue(LoopId);
+    Return(Option<ExpressionId>);
+}
+
+implement enum HirExpressionKind {
+    /// Whether it names storage rather than making a value.
+    is_place(&this) -> boolean {
+        return match (this) {
+            HirExpressionKind::Local(_) | HirExpressionKind::Global(_)
+            | HirExpressionKind::Field(_, _) | HirExpressionKind::Index(_, _)
+            | HirExpressionKind::Dereference(_) => { true }
+            _ => { false }
+        };
+    }
+}
+
+/// Why a borrow was made.
+type enum BorrowOrigin {
+    /// `&` was written.
+    Written;
+    /// A method borrows the value it is called on.
+    Receiver;
+    /// A value was given where a reference to one is wanted.
+    Argument;
+}
+
+type enum HirLiteral {
+    /// An integer by its magnitude, and whether it is below zero.
+    Integer(u128, boolean);
+    Float(f64);
+    Boolean(boolean);
+    Character(u32);
+    /// The bytes and how many they are.
+    String(string, i64);
+    Null;
+}
+
+type enum UnaryOperation {
+    Negate;
+    /// `!` on a boolean.
+    Not;
+    /// Every bit of an integer flipped.
+    Complement;
+}
+
+/// The operations between two scalars.  Arithmetic takes two operands of
+/// its result's type, except a shift, whose amount keeps its own.  A
+/// comparison compares the values of two integers whatever their types.
+type enum BinaryOperation {
+    Add;
+    Subtract;
+    Multiply;
+    Divide;
+    Remainder;
+    And;
+    Or;
+    Xor;
+    ShiftLeft;
+    ShiftRight;
+    Equal;
+    NotEqual;
+    Less;
+    LessEqual;
+    Greater;
+    GreaterEqual;
+    /// An address moved on by a count of elements.
+    Advance;
+    /// An address moved back by a count of elements.
+    Retreat;
+    /// Whether two strings hold the same bytes.
+    StringEqual;
+    StringNotEqual;
+}
+
+implement enum BinaryOperation {
+    is_shift(&this) -> boolean {
+        return match (this) {
+            BinaryOperation::ShiftLeft  => { true }
+            BinaryOperation::ShiftRight => { true }
+            _                           => { false }
+        };
+    }
+
+    is_comparison(&this) -> boolean {
+        return match (this) {
+            BinaryOperation::Equal | BinaryOperation::NotEqual
+            | BinaryOperation::Less | BinaryOperation::LessEqual
+            | BinaryOperation::Greater | BinaryOperation::GreaterEqual
+            | BinaryOperation::StringEqual | BinaryOperation::StringNotEqual => { true }
+            _ => { false }
+        };
+    }
+
+    /// How the operation is written.
+    spelling(&this) -> string {
+        return match (this) {
+            BinaryOperation::Add            => { "+" }
+            BinaryOperation::Subtract       => { "-" }
+            BinaryOperation::Multiply       => { "*" }
+            BinaryOperation::Divide         => { "/" }
+            BinaryOperation::Remainder      => { "%" }
+            BinaryOperation::And            => { "&" }
+            BinaryOperation::Or             => { "|" }
+            BinaryOperation::Xor            => { "^" }
+            BinaryOperation::ShiftLeft      => { "<<" }
+            BinaryOperation::ShiftRight     => { ">>" }
+            BinaryOperation::Equal          => { "==" }
+            BinaryOperation::NotEqual       => { "!=" }
+            BinaryOperation::Less           => { "<" }
+            BinaryOperation::LessEqual      => { "<=" }
+            BinaryOperation::Greater        => { ">" }
+            BinaryOperation::GreaterEqual   => { ">=" }
+            BinaryOperation::Advance        => { "advance" }
+            BinaryOperation::Retreat        => { "retreat" }
+            BinaryOperation::StringEqual    => { "string ==" }
+            BinaryOperation::StringNotEqual => { "string !=" }
+        };
+    }
+}
+
+/// What a call runs.
+type enum HirCallee {
+    Function(OverloadId);
+    /// An operation the compiler writes out itself.
+    Intrinsic(IntrinsicKind, OverloadId);
+    /// The method at a position of a trait, found through the table of the
+    /// trait object that is the first argument.
+    Object(DefId, i64);
+    /// The function a value is.
+    Value(ExpressionId);
+}
+
+/// A call: its arguments in the order of the parameters, the receiver
+/// first, each of its parameter's type.  Arguments past the parameters are
+/// a variadic function's.
+type struct HirCall {
+    callee:    HirCallee;
+    arguments: [ExpressionId];
+}
+
+type struct FieldValue {
+    field: i64;
+    value: ExpressionId;
+}
+
+/// `[value; count]`: the value made once and copied.
+type struct HirRepeat {
+    value:    ExpressionId;
+    count:    RepeatCount;
+}
+
+type enum RepeatCount {
+    /// A fixed array's length.
+    Fixed(i64);
+    /// A growable array's, computed after the value.
+    Computed(ExpressionId);
+}
+
+/// `new`: storage for a value from its type's allocator, and what is put in
+/// it.
+type struct HirNew {
+    allocated: TypeRef;
+    content:   NewContent;
+}
+
+type enum NewContent {
+    /// A value made before the storage is taken.
+    Value(ExpressionId);
+    /// A struct's fields, stored into the storage as each is made.
+    Fields([FieldValue]);
+    /// Storage for a count of elements, left unwritten.
+    Elements(ExpressionId);
+}
+
+type struct HirBlock {
+    statements:  [HirStatement];
+    /// The block's value; none for a block that has none or is left before
+    /// its end.
+    value:       Option<ExpressionId>;
+    scope:       ScopeId;
+    /// The scope of the temporaries a declaration in it keeps until it
+    /// ends, around `scope`; none when no declaration keeps any.
+    kept:        Option<ScopeId>;
+    is_unsafe:   boolean;
+}
+
+type struct HirIf {
+    condition: ExpressionId;
+    then:      ExpressionId;
+    otherwise: Option<ExpressionId>;
+}
+
+type struct HirMatch {
+    /// The place matched, reached through a reference or a pointer the
+    /// subject is.
+    subject: ExpressionId;
+    arms:    [HirArm];
+}
+
+/// One arm: taken when one of its patterns matches and its guard, if it has
+/// one, holds.
+type struct HirArm {
+    patterns: [PatternId];
+    guard:    Option<ExpressionId>;
+    body:     ExpressionId;
+    scope:    ScopeId;
+    span:     SourceSpan;
+}
+
+/// The one loop: the body runs until a `break` leaves it, `next` after each
+/// pass, a `continue`d one too.
+type struct HirLoop {
+    id:   LoopId;
+    body: ExpressionId;
+    next: Option<ExpressionId>;
+}
+
+type struct HirAssembly {
+    dialect:  AsmDialect;
+    pieces:   [AssemblyPiece];
+    operands: [AssemblyOperand];
+    clobbers: [string];
+}
+
+type enum AssemblyPiece {
+    Text(string);
+    /// An operand, by its position in `HirAssembly.operands`.
+    Operand(i64);
+}
+
+/// A value read before the instructions run, or a place written after them.
+type struct AssemblyOperand {
+    direction:  AsmOpDir;
+    expression: ExpressionId;
+    constraint: AsmConstraintKind;
+    /// The register, when the constraint names one; empty otherwise.
+    register:   string;
+}

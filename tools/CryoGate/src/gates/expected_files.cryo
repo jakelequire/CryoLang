@@ -1,0 +1,123 @@
+///! `cryogate expected-files --cryo <compiler> [--only NAME]...`: write again,
+///! from what the compiler writes now, the expected directory of every
+///! project under tests/tests/projects whose test.json compares one
+///! (`expect.directory` with `expect.directory_matches`).
+///!
+///! Each project is built as its suite builds it, with its own `arguments`;
+///! one whose build fails, or that writes no such directory, is left as it
+///! is and reported.  What changed is the person's to read before it is
+///! committed: the suite holds the compiler to whatever is written here.
+
+namespace cryogate::gates::expected_files;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::encoding::json;
+import std::encoding::value::{ Value };
+import std::fmt;
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+
+import cryogate::core::child::{ Completion, Job };
+import cryogate::core::host::{ Host };
+import cryogate::core::log::{ RunLogs };
+import cryogate::core::options::{ Options, Parsed };
+import cryogate::core::tree::{ Tree };
+
+/// One project's comparison, as its test.json gives it.
+type struct ExpectedFiles {
+    project:   PathBuf;
+    arguments: Array<String>;
+    written:   PathBuf;
+    expected:  PathBuf;
+
+    /// Run `cryogate expected-files` with `arguments` from index `first`.
+    public static run(repository: Path, logs: &RunLogs, arguments: &Array<String>, first: i64) -> i32 {
+        mut options: Options = Options::new(Str::new("cryogate expected-files --cryo <compiler> [--only NAME]..."));
+        options.valued(Str::new("--cryo"));
+        options.valued(Str::new("--only"));
+        const parsed: Parsed = match (options.parse(arguments, first)) {
+            Result::Ok(parsed)  => { parsed }
+            Result::Err(reason) => { fmt::eprintln(f"cryogate expected-files: {reason}"); return 2; }
+        };
+        const named: Option<Str> = parsed.value(Str::new("--cryo"));
+        if (named.is_none() || !parsed.positionals().is_empty() || parsed.separated()) {
+            fmt::eprintln(f"cryogate expected-files: usage: {options.usage()}");
+            return 2;
+        }
+        const compiler: String = Host::absolute(named.unwrap());
+        const only: Array<String> = parsed.values_of(Str::new("--only"));
+        const projects: PathBuf = repository.join(Str::new("tests/tests/projects"));
+        const names: Array<String> = match (Tree::names(projects.as_path(), &Array::<String>::new())) {
+            Result::Ok(names)   => { names }
+            Result::Err(reason) => { fmt::eprintln(f"cryogate expected-files: {reason}"); return 1; }
+        };
+        mut written: i64 = 0;
+        mut failed: i64 = 0;
+        for (name in names.iterate_references()) {
+            if (!only.is_empty() && !only.contains(name)) { continue; }
+            match (ExpectedFiles::of(projects.join(name.as_str()))) {
+                Option::Some(found) => {
+                    match (found.write(repository, compiler.as_str(), logs.file(f"expected-{name}".as_str()).as_str())) {
+                        Result::Ok(count)   => { written++; fmt::println(f"  written  {name} ({count} files)"); }
+                        Result::Err(reason) => { failed++; fmt::println(f"  FAILED   {name}: {reason}"); }
+                    }
+                }
+                Option::None => { }
+            }
+        }
+        fmt::println(f"expected-files: {written} project(s) written, {failed} failed");
+        return if (failed > 0 || written == 0) { 1 } else { 0 };
+    }
+
+    /// The comparison the project at `project` makes; none when its
+    /// test.json compares no directory.
+    private static of(project: PathBuf) -> Option<ExpectedFiles> {
+        const text: String = File::read_text(project.join(Str::new("test.json")).as_path()).ok()?;
+        const specification: Value = json::Json::parse(text.as_str()).ok()?;
+        const expect: &Value = specification.get(Str::new("expect"))?;
+        const written: Str = expect.get(Str::new("directory"))?.as::<Str>()?;
+        const expected: Str = expect.get(Str::new("directory_matches"))?.as::<Str>()?;
+        mut arguments: Array<String> = Array::<String>::new();
+        match (specification.get(Str::new("arguments"))) {
+            Option::Some(list) => {
+                for (mut i: i64 = 0; i < list.length(); i++) { arguments.push(String::from_str(list.at(i)?.as::<Str>()?)); }
+            }
+            Option::None => { }
+        }
+        return Option::Some(ExpectedFiles {
+            written: project.join(written), expected: project.join(expected), arguments: arguments, project: project,
+        });
+    }
+
+    /// Build the project and put what it wrote in place of what is
+    /// expected; how many files that is.
+    private write(&this, repository: Path, compiler: Str, log: Str) -> Result<i64, String> {
+        ExpectedFiles::cleared(this.written.as_path())?;
+        mut job: Job = Job::new(compiler);
+        job.argument(Str::new("build"));
+        job.argument(f"--stdlib={repository.join(Str::new("stdlib"))}".as_str());
+        for (argument in this.arguments.iterate_references()) { job.argument(argument.as_str()); }
+        job.directory(this.project.as_path().as_str());
+        job.default_c_compiler();
+        job.log_to(log);
+        const done: Completion = job.run();
+        if (!done.outcome.succeeded()) { return Result::Err(f"its build failed; see {log}"); }
+        const files: Array<String> = Tree::files(this.written.as_path(), &Array::<String>::new())?;
+        ExpectedFiles::cleared(this.expected.as_path())?;
+        Tree::copy(this.written.as_path(), this.expected.as_path(), &Array::<String>::new())?;
+        return Result::Ok(files.length());
+    }
+
+    private static cleared(directory: Path) -> Result<(), String> {
+        if (!directory.exists()) { return Result::Ok(()); }
+        return match (Directory::remove_all(directory)) {
+            Result::Ok(_)      => { Result::Ok(()) }
+            Result::Err(error) => { Result::Err(f"cannot remove {directory}: {error}") }
+        };
+    }
+}

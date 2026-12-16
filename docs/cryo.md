@@ -7474,6 +7474,7 @@ Accepted by `build` / `run` / `test` / `check` as noted; run `cryo help flags` o
 | `--time-trace[=PATH]` | Write a trace event file of where the run spent its time when it ends (below). `CRYO_TIME_TRACE=PATH` is the same; the flag wins.      |
 | `--ast`               | Dump the AST after parsing.                                                                                                             |
 | `--emit-llvm`         | Emit LLVM IR (`.ll`) beside the object output, including a module that fails LLVM verification (the build still fails).                 |
+| `--emit=hir`          | Write each module's HIR, its checked bodies with every name, type and conversion decided, as text (`.hir`) beside where its `.ll` goes. |
 | `--build-dir=PATH`    | Override `[project] output_dir`.                                                                                                        |
 | `--stdlib=PATH`       | Standard-library root for this run (highest priority; see section 24.3).                                                                |
 | `--panic=STRATEGY`    | `unwind` (the default for a hosted build) or `abort`; overrides `[compiler] panic` (see Panic strategies in section 23.2).              |

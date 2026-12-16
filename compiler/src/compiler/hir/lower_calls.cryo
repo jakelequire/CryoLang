@@ -1,0 +1,171 @@
+/// Lowering calls: what each one runs, read off the answer the checker
+/// wrote, and how the receiver and the arguments become the parameters.
+
+namespace compiler::hir::lower_calls;
+
+import compiler::ast::{ MemberPin };
+import compiler::ast::declaration::{ DeclarationNode, DeclKind, FunctionDecl, IntrinsicDecl, MethodDecl, TraitDecl, VarDecl };
+import compiler::ast::expression::{ CallExpr, ExpressionNode, MemberAccessExpr, ScopeResolutionExpr };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::body::{ ExpressionId };
+import compiler::hir::expression::{ BorrowOrigin, HirCall, HirCallee, HirExpressionKind };
+import compiler::hir::lowering::{ HirLowering, LoweringFailure };
+import compiler::resolver::decl_index::{ OverloadId };
+import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId };
+import compiler::types::{ TypeKind };
+import compiler::types::compound::{ FunctionType, ObjectType };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+
+implement struct HirLowering {
+    call(mut &this, node: ExpressionNode*, call: CallExpr*) -> Result<ExpressionId, LoweringFailure> {
+        const access: MemberAccessExpr* = ExpressionNode::member_access_of(call.callee);
+        if (call.resolved_callee.is_some()) {
+            return this.call_entry(node, call, access, call.resolved_callee.entry(this.ctx.decl_index));
+        }
+        if (access != null && call.named_method.is_valid()
+                && call.named_method.equals(this.ctx.generic_registry.wellknown(LangItem::DropDrop))) {
+            // The release of a value whose type has no destructor of its
+            // own: what its parts own, if anything.
+            return Result::Ok(this.add(HirExpressionKind::Release(this.expression(access.object)?), this.arena.get_void(), node));
+        }
+        const path: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(call.callee);
+        if (path != null) {
+            match (path.resolved_member) {
+                MemberPin::Variant(variant) => { return this.variant_value(node, call, variant); }
+                _ => { }
+            }
+        }
+        if (access != null) {
+            const object_type: TypeRef = this.arena.concrete(this.arena.object_behind_receiver(access.object.resolved_type));
+            if (object_type.is_valid()) { return this.call_object(node, call, access, object_type); }
+        }
+        return this.call_value(node, call);
+    }
+
+    /// A call of the function `entry` is.
+    private call_entry(mut &this, node: ExpressionNode*, call: CallExpr*, access: MemberAccessExpr*, entry: OverloadId) -> Result<ExpressionId, LoweringFailure> {
+        const declaration: DeclarationNode* = this.ctx.decl_index.entry_decl(entry);
+        if (declaration == null) { return Result::Err(LoweringFailure::of("a call of a function with no declaration", node.span)); }
+        const parameters: &[DeclarationNode*] = match (declaration.kind) {
+            DeclKind::Function(function_) => { &function_.parameters }
+            DeclKind::Intrinsic(declared) => { &declared.parameters }
+            DeclKind::Method(method)      => { &DeclarationNode::fn_of(method.func).parameters }
+            _ => { return Result::Err(LoweringFailure::of("a call of a declaration that is no function", node.span)); }
+        };
+        // What is given past these is a variadic function's other arguments,
+        // each a value of its own type.
+        const fixed: i64 = match (declaration.kind) {
+            DeclKind::Function(function_) => { function_.fixed_param_count() as i64 }
+            DeclKind::Intrinsic(declared) => { declared.fixed_param_count() as i64 }
+            DeclKind::Method(method)      => { DeclarationNode::fn_of(method.func).fixed_param_count() as i64 }
+            _                             => { parameters.length() }
+        };
+        mut arguments: [ExpressionId] = [];
+        const first: VarDecl* = if (access != null && parameters.length() > 0) { DeclarationNode::var_of(parameters[0]) } else { null };
+        if (first != null && first.is_receiver()) {
+            const drop_trait: DefId = this.ctx.defs.parent_of(this.ctx.generic_registry.wellknown(LangItem::DropDrop));
+            if (this.ctx.decl_index.entry_trait(entry).equals(drop_trait)) {
+                const released: ExpressionId = this.reached(access.object, this.pointee(this.arena.concrete(first.resolved_type)))?;
+                return Result::Ok(this.add(HirExpressionKind::Release(released), this.arena.get_void(), node));
+            }
+            arguments.push(this.receiver(access.object, first)?);
+        }
+        const bound: i64 = arguments.length();
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) {
+            if (bound + i >= fixed) {
+                arguments.push(this.value(call.arguments[i])?);
+                continue;
+            }
+            arguments.push(this.argument(call.arguments[i], DeclarationNode::var_of(parameters[bound + i]).resolved_type)?);
+        }
+        const kind: IntrinsicKind = this.ctx.decl_index.entry_intrinsic_kind(entry);
+        const callee: HirCallee = if (kind == IntrinsicKind::Call) { HirCallee::Function(entry) } else { HirCallee::Intrinsic(kind, entry) };
+        return Result::Ok(this.add(HirExpressionKind::Call(HirCall { callee: callee, arguments: arguments }), node.resolved_type, node));
+    }
+
+    /// `object` as the receiver `parameter`: the value the method is
+    /// declared on where it lies, or its address, as the method takes it.
+    private receiver(mut &this, object: ExpressionNode*, parameter: VarDecl*) -> Result<ExpressionId, LoweringFailure> {
+        const wanted: TypeRef = this.arena.concrete(parameter.resolved_type);
+        const target: TypeRef = this.pointee(wanted);
+        if (target.is_valid() && (parameter.is_ref_receiver() || parameter.type_annotation != null)) {
+            const place: ExpressionId = this.reached(object, target)?;
+            return Result::Ok(this.add(HirExpressionKind::Borrow(place, BorrowOrigin::Receiver), wanted, object));
+        }
+        return Result::Ok(this.read(this.reached(object, wanted)?, object));
+    }
+
+    /// The value of type `wanted` that `object` is, or reaches through the
+    /// references and pointers it is made of.
+    private reached(mut &this, object: ExpressionNode*, wanted: TypeRef) -> Result<ExpressionId, LoweringFailure> {
+        mut at: ExpressionId = this.expression(object)?;
+        while (!this.type_of(at).equals(wanted)) {
+            if (!this.pointee(this.type_of(at)).is_valid()) {
+                return Result::Err(LoweringFailure::of(f"a receiver of type `{this.arena.resolve_display_name(object.resolved_type)}` that reaches no `{this.arena.resolve_display_name(wanted)}`".into_raw(), object.span));
+            }
+            at = this.dereferenced(at, object)?;
+        }
+        return Result::Ok(at);
+    }
+
+    /// An argument for a parameter of type `wanted`: its address when it is
+    /// a value and the parameter a reference, else its value.
+    private argument(mut &this, node: ExpressionNode*, wanted: TypeRef) -> Result<ExpressionId, LoweringFailure> {
+        if (!node.autoref) { return this.value_as(node, wanted); }
+        const place: ExpressionId = this.expression(node)?;
+        const target: TypeRef = this.pointee(this.arena.concrete(wanted));
+        const lent: ExpressionId = if (this.type_of(place).equals(target)) { place } else { this.converted(place, target, node)? };
+        return Result::Ok(this.add(HirExpressionKind::Borrow(lent, BorrowOrigin::Argument), wanted, node));
+    }
+
+    private variant_value(mut &this, node: ExpressionNode*, call: CallExpr*, variant: i64) -> Result<ExpressionId, LoweringFailure> {
+        const payload: [TypeRef] = this.arena.variant_payload_types(node.resolved_type, variant);
+        if (payload.length() != call.arguments.length()) {
+            return Result::Err(LoweringFailure::of("a variant made with another number of values than it holds", node.span));
+        }
+        mut values: [ExpressionId] = [];
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) { values.push(this.argument(call.arguments[i], payload[i])?); }
+        return Result::Ok(this.add(HirExpressionKind::Variant(variant, values), node.resolved_type, node));
+    }
+
+    /// A call through the table of the trait object `access` is asked of,
+    /// of type `object_type`.
+    private call_object(mut &this, node: ExpressionNode*, call: CallExpr*, access: MemberAccessExpr*, object_type: TypeRef) -> Result<ExpressionId, LoweringFailure> {
+        const object: ObjectType* = this.arena.lookup(object_type).as_object();
+        const declaring: TraitDecl* = this.ctx.generic_registry.get_trait_decl(access.resolved_trait);
+        if (declaring == null) { return Result::Err(LoweringFailure::of("a call of a trait with no declaration", node.span)); }
+        const parameters: &[DeclarationNode*] = &DeclarationNode::fn_of(declaring.methods[access.resolved_trait_slot]).parameters;
+        mut arguments: [ExpressionId] = [this.read(this.reached(access.object, object_type)?, access.object)];
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) {
+            const declared: TypeRef = DeclarationNode::var_of(parameters[i + 1]).resolved_type;
+            arguments.push(this.argument(call.arguments[i],
+                this.ctx.type_resolver.object_method_type(object, access.resolved_trait, declared))?);
+        }
+        return Result::Ok(this.add(HirExpressionKind::Call(HirCall {
+            callee: HirCallee::Object(access.resolved_trait, access.resolved_trait_slot), arguments: arguments,
+        }), node.resolved_type, node));
+    }
+
+    /// A call of the function a value is.
+    private call_value(mut &this, node: ExpressionNode*, call: CallExpr*) -> Result<ExpressionId, LoweringFailure> {
+        mut callee: ExpressionId = this.expression(call.callee)?;
+        while (this.pointee(this.type_of(callee)).is_valid()) { callee = this.dereferenced(callee, call.callee)?; }
+        if (this.kind_of(callee) != TypeKind::Function) {
+            return Result::Err(LoweringFailure::of("a call of a value that is no function", node.span));
+        }
+        const signature: FunctionType* = this.arena.lookup(this.type_of(callee)).as_function();
+        const function_: ExpressionId = this.read(callee, call.callee);
+        mut arguments: [ExpressionId] = [];
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) {
+            if (i >= signature.param_types.length()) {
+                arguments.push(this.value(call.arguments[i])?);
+                continue;
+            }
+            arguments.push(this.argument(call.arguments[i], signature.param_types[i])?);
+        }
+        return Result::Ok(this.add(HirExpressionKind::Call(HirCall { callee: HirCallee::Value(function_), arguments: arguments }), node.resolved_type, node));
+    }
+}

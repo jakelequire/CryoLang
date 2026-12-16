@@ -1,0 +1,258 @@
+/// Lowering one checked body to HIR.
+///
+/// The tree it reads is checked and monomorphized: every name is answered,
+/// every call bound, every expression typed.  Lowering asks for those
+/// answers and never for a spelling, so a node it has no rule for, or one
+/// whose answer is missing, is a defect of the compiler and is reported as
+/// one, with no other way tried.
+
+namespace compiler::hir::lowering;
+
+import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, VarDecl };
+import compiler::ast::expression::{ ExpressionNode, LambdaExpr };
+import compiler::ast::statement::{ Stmt };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::body::{
+    BodyOwner, ExpressionId, HirBody, HirLocal, LocalId, LocalKind, LoopId, ScopeId, ScopeKind
+};
+import compiler::hir::conversion::{ Conversion };
+import compiler::hir::expression::{ BorrowOrigin, HirExpression, HirExpressionKind };
+import compiler::resolver::symbol_id::{ SymbolID };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::{ TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::checker::{ TypeChecker };
+import compiler::types::ownership::{ OwnershipQuery };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::collections::hashmap::{ HashMap };
+
+/// Why a body has no HIR: what lowering met and where.
+type struct LoweringFailure {
+    reason: string;
+    span:   SourceSpan;
+
+    static of(reason: string, span: SourceSpan) -> LoweringFailure {
+        return LoweringFailure { reason: reason, span: span };
+    }
+}
+
+type struct HirLowering {
+    ctx:         mut CompilationContext*;
+    arena:       mut TypeArena*;
+    body:        HirBody;
+    checker:     TypeChecker;
+    /// The local each binding became, by the binding.
+    locals:      HashMap<u64, LocalId>;
+    /// The place a node already lowered names: an operand of a compound
+    /// assignment, which its operator's call reads again.
+    places:      HashMap<u64, LocalId>;
+    /// The scope a declaration's locals belong to.
+    block:       ScopeId;
+    /// The scope the temporaries of what is being lowered die in.
+    temporaries: ScopeId;
+    /// The loops around what is being lowered, the innermost last.
+    loops:       [LoopId];
+
+    private static new(ctx: mut CompilationContext*, owner: BodyOwner, result: TypeRef, span: SourceSpan) -> HirLowering {
+        mut body: HirBody = HirBody::new(owner, ctx.type_arena.concrete(result));
+        const outermost: ScopeId = body.add_scope(ScopeKind::Body, Option::None, span);
+        return HirLowering {
+            ctx: ctx, arena: ctx.type_arena, body: body,
+            checker: TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver),
+            locals: HashMap::<u64, LocalId>::new(), places: HashMap::<u64, LocalId>::new(),
+            block: outermost, temporaries: outermost, loops: [],
+        };
+    }
+
+    /// The HIR of a function that has a body.
+    static lower_function(ctx: mut CompilationContext*, function_: FunctionDecl*) -> Result<HirBody, LoweringFailure> {
+        return HirLowering::lower_routine(ctx, BodyOwner::Function(function_.overload_entry), &function_.parameters,
+            function_.fixed_param_count() as i64, function_.resolved_return_type, function_.body);
+    }
+
+    /// The HIR of the value a global or a constant starts with.
+    static lower_global(ctx: mut CompilationContext*, global: VarDecl*) -> Result<HirBody, LoweringFailure> {
+        mut lowering: HirLowering = HirLowering::new(ctx, BodyOwner::Global(global.def), global.resolved_type, global.initializer.span);
+        lowering.body.value = lowering.value_as(global.initializer, global.resolved_type)?;
+        return Result::Ok(lowering.body);
+    }
+
+    /// The HIR of a lambda that captures nothing, which is a function with
+    /// no name.
+    static lower_lambda(ctx: mut CompilationContext*, lambda: LambdaExpr*) -> Result<HirBody, LoweringFailure> {
+        return HirLowering::lower_routine(ctx, BodyOwner::Lambda, &lambda.parameters, lambda.parameters.length(), lambda.return_type, lambda.body);
+    }
+
+    /// The first `fixed` of `parameters` are what a call passes; one past
+    /// them names a variadic function's other arguments.
+    private static lower_routine(ctx: mut CompilationContext*, owner: BodyOwner, parameters: &[DeclarationNode*], fixed: i64,
+                                 result: TypeRef, statement: Stmt*) -> Result<HirBody, LoweringFailure> {
+        mut lowering: HirLowering = HirLowering::new(ctx, owner, result, statement.span);
+        for (mut i: i64 = 0; i < parameters.length(); i++) {
+            const parameter: VarDecl* = DeclarationNode::var_of(parameters[i]);
+            if (parameter == null) { return Result::Err(LoweringFailure::of("a parameter that is no variable", parameters[i].span)); }
+            if (i >= fixed) {
+                lowering.declare(parameter.sym_id, parameter.name, LocalKind::Arguments, ctx.type_arena.get_va_list(), true, parameters[i].span);
+                continue;
+            }
+            const kind: LocalKind = if (parameter.is_ref_receiver()) { LocalKind::Receiver } else { LocalKind::Parameter };
+            const local: LocalId = lowering.declare(parameter.sym_id, parameter.name, kind, parameter.resolved_type,
+                parameter.is_mutable, parameters[i].span);
+            lowering.body.parameters.push(local);
+        }
+        lowering.body.value = lowering.block_of(statement)?;
+        return Result::Ok(lowering.body);
+    }
+
+    // ---- Nodes ----
+
+    /// Add the expression `kind` makes of the node `at`.
+    add(mut &this, kind: HirExpressionKind, value_type: TypeRef, at: ExpressionNode*) -> ExpressionId {
+        return this.add_node(kind, value_type, at, at.span);
+    }
+
+    /// Add an expression the source writes as no expression: a statement's,
+    /// or a block's.
+    add_unwritten(mut &this, kind: HirExpressionKind, value_type: TypeRef, span: SourceSpan) -> ExpressionId {
+        return this.add_node(kind, value_type, null, span);
+    }
+
+    private add_node(mut &this, kind: HirExpressionKind, value_type: TypeRef, at: ExpressionNode*, span: SourceSpan) -> ExpressionId {
+        this.body.source_map.nodes.push(at);
+        return this.body.add_expression(HirExpression {
+            kind: kind, value_type: this.arena.concrete(value_type), span: span, scope: this.temporaries,
+        });
+    }
+
+    type_of(&this, expression: ExpressionId) -> TypeRef { return this.body.expression(expression).value_type; }
+
+    kind_of(&this, expression: ExpressionId) -> TypeKind { return this.arena.kind_of(this.type_of(expression)); }
+
+    is_place(&this, expression: ExpressionId) -> boolean { return this.body.expression(expression).kind.is_place(); }
+
+    // ---- Locals and scopes ----
+
+    /// Make the local the binding `symbol` is, in the block being lowered.
+    declare(mut &this, symbol: SymbolID, name: SymbolStr, kind: LocalKind, local_type: TypeRef, mutable: boolean,
+            span: SourceSpan) -> LocalId {
+        const local: LocalId = this.body.add_local(HirLocal {
+            name: name, kind: kind, local_type: this.arena.concrete(local_type), mutable: mutable, scope: this.block, span: span,
+        });
+        this.locals.insert(symbol.key(), local);
+        return local;
+    }
+
+    /// Make a local no name reaches.
+    declare_synthetic(mut &this, kind: LocalKind, local_type: TypeRef, span: SourceSpan) -> LocalId {
+        return this.body.add_local(HirLocal {
+            name: SymbolStr::empty(), kind: kind, local_type: local_type, mutable: false, scope: this.block, span: span,
+        });
+    }
+
+    /// Start a scope for temporaries inside the current one; the one to go
+    /// back to is returned.
+    enter(mut &this, kind: ScopeKind, span: SourceSpan) -> ScopeId {
+        const outer: ScopeId = this.temporaries;
+        this.temporaries = this.body.add_scope(kind, Option::Some(outer), span);
+        return outer;
+    }
+
+    // ---- Values ----
+
+    /// The value of `node`, read from its place when it names one.
+    value(mut &this, node: ExpressionNode*) -> Result<ExpressionId, LoweringFailure> {
+        const natural: ExpressionId = this.expression(node)?;
+        const read: ExpressionId = this.read(natural, node);
+        this.body.source_map.settle(node, read);
+        return Result::Ok(read);
+    }
+
+    /// The value of `node` where a value of type `wanted` is.  Where that
+    /// is an address, `this` in a method that borrows it is the address it
+    /// was given rather than the value there.
+    value_as(mut &this, node: ExpressionNode*, wanted: TypeRef) -> Result<ExpressionId, LoweringFailure> {
+        mut natural: ExpressionId = this.expression(node)?;
+        if (Conversion::is_address(this.arena.kind_of(this.arena.concrete(wanted))) && !Conversion::is_address(this.kind_of(natural))) {
+            match (this.local_named(node)) {
+                Option::Some(local) => {
+                    match (this.body.local(local).kind) {
+                        LocalKind::Receiver => { natural = this.local_place(local, node); }
+                        _                   => { }
+                    }
+                }
+                Option::None => { }
+            }
+        }
+        return this.converted(natural, wanted, node);
+    }
+
+    /// `expression`, read when it is a place: copied when its type is
+    /// `Copy`, else moved out.
+    read(mut &this, expression: ExpressionId, at: ExpressionNode*) -> ExpressionId {
+        if (!this.is_place(expression)) { return expression; }
+        const held: TypeRef = this.type_of(expression);
+        if (OwnershipQuery::is_copy(this.arena, this.ctx.generic_registry, this.ctx.intern_table, held)) {
+            return this.add(HirExpressionKind::Copy(expression), held, at);
+        }
+        return this.add(HirExpressionKind::Move(expression), held, at);
+    }
+
+    /// What the pointer or reference `expression` points at.  The address
+    /// is copied: reaching through one never moves it.
+    dereferenced(mut &this, expression: ExpressionId, at: ExpressionNode*) -> Result<ExpressionId, LoweringFailure> {
+        const target: TypeRef = this.pointee(this.type_of(expression));
+        if (!target.is_valid()) { return Result::Err(LoweringFailure::of("a dereference of a value that is no address", at.span)); }
+        const address: ExpressionId = if (this.is_place(expression)) {
+            this.add(HirExpressionKind::Copy(expression), this.type_of(expression), at)
+        } else {
+            expression
+        };
+        return Result::Ok(this.add(HirExpressionKind::Dereference(address), target, at));
+    }
+
+    /// The type a pointer or reference type reaches; invalid for any other.
+    pointee(&this, address: TypeRef) -> TypeRef {
+        const t: Type* = this.arena.lookup(address);
+        if (t == null) { return TypeRef::invalid(); }
+        return match (t.kind) {
+            TypeKind::Pointer   => { this.arena.concrete(t.as_pointer().pointee) }
+            TypeKind::Reference => { this.arena.concrete(t.as_reference().referent) }
+            _                   => { TypeRef::invalid() }
+        };
+    }
+
+    /// `expression`, made from `at`, read and converted to `wanted`.
+    converted(mut &this, expression: ExpressionId, wanted: TypeRef, at: ExpressionNode*) -> Result<ExpressionId, LoweringFailure> {
+        const from: TypeRef = this.type_of(expression);
+        const to: TypeRef = this.arena.concrete(wanted);
+        const source: TypeKind = this.arena.kind_of(from);
+        const target: TypeKind = this.arena.kind_of(to);
+        if (from.equals(to) || source == TypeKind::Never || target == TypeKind::Void || target == TypeKind::Unit) {
+            return Result::Ok(this.read(expression, at));
+        }
+        if (target == TypeKind::Optional) {
+            const inner: ExpressionId = this.converted(expression, this.arena.lookup(to).as_optional().wrapped, at)?;
+            return Result::Ok(this.add(HirExpressionKind::Convert(inner, Conversion::Optional), to, at));
+        }
+        if (source == TypeKind::Array && Conversion::is_address(target)) {
+            // An array stands for the address of its first element.
+            const whole: ExpressionId = this.add(HirExpressionKind::Borrow(expression, BorrowOrigin::Argument), this.arena.get_pointer_to(from), at);
+            return Result::Ok(this.add(HirExpressionKind::Convert(whole, Conversion::Address), to, at));
+        }
+        if (source == TypeKind::Enum && target == TypeKind::Float) {
+            const tag: ExpressionId = this.converted(expression, this.arena.enum_tag_type(this.arena.lookup(from).as_enum()), at)?;
+            return this.converted(tag, to, at);
+        }
+        return match (Conversion::between(this.arena, from, to)) {
+            Option::Some(conversion) => {
+                const value: ExpressionId = this.read(expression, at);
+                Result::Ok(this.add(HirExpressionKind::Convert(value, conversion), to, at))
+            }
+            Option::None => {
+                Result::Err(LoweringFailure::of(f"no conversion from `{this.arena.resolve_display_name(from)}` to `{this.arena.resolve_display_name(to)}`".into_raw(), at.span))
+            }
+        };
+    }
+}

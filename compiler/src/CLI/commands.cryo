@@ -16,6 +16,7 @@ import compiler::resolver::demangler;
 import compiler::interpret::interpreter::{ Interpreter };
 import compiler::interpret::outcome::{ Stop };
 import cli::api_index;
+import cli::text_tree::{ TextTree };
 import compiler::vendor::registry;
 import compiler::bindgen::generator;
 import compiler::utils;
@@ -192,6 +193,13 @@ type struct ProjSpec {
     file: String;
     file_contains: [String];
     file_excludes: [String];
+    /// A directory the command writes, relative to the project (test.json
+    /// `expect.directory`), removed before and after the command as `file`
+    /// is, and the project's own directory it must equal
+    /// (`expect.directory_matches`): the same files, each with the same
+    /// text.  Both empty = no directory is checked.
+    directory: String;
+    directory_matches: String;
     /// test.json `applied`: the project's machine-applicable fixes are
     /// proven too.  A copy of the project is run with `cryo run
     /// --apply-fixes`, which must make at least one fix, build the fixed
@@ -223,6 +231,7 @@ type struct ProjSpec {
             environment: [], arguments: [], command: [], steps: [], fixtures: [], stderr_contains: [], stderr_excludes: [],
             stdout_line_prefixes: [], stderr_line_prefixes: [],
             file: String::new(), file_contains: [], file_excludes: [],
+            directory: String::new(), directory_matches: String::new(),
             applied: false, applied_exit_code: 0,
             rebuild: false, rebuild_files: [], rebuild_sources: [], rebuild_arguments: [],
             rebuild_sets_arguments: false, time_limit: ProgramRun::TIME_LIMIT_SECONDS
@@ -2295,14 +2304,11 @@ type struct Executor {
                 Executor::read_strings(ep, "stderr_excludes", &spec.stderr_excludes, &problems);
                 Executor::read_strings(ep, "stdout_line_prefixes", &spec.stdout_line_prefixes, &problems);
                 Executor::read_strings(ep, "stderr_line_prefixes", &spec.stderr_line_prefixes, &problems);
-                match (ep.get(str::Str::new("file"))) {
-                    Option::Some(fp) => {
-                        match (fp.as::<str::Str>()) {
-                            Option::Some(fs) => { spec.file = String::from_str(fs); }
-                            Option::None     => { problems.push(String::from_string("\"file\" names one file, as in \"file\": \"build/src/a.cryo\"")); }
-                        }
-                    }
-                    Option::None => { }
+                Executor::read_path(ep, "file", "build/src/a.cryo", &spec.file, &problems);
+                Executor::read_path(ep, "directory", "build/ir", &spec.directory, &problems);
+                Executor::read_path(ep, "directory_matches", "expected", &spec.directory_matches, &problems);
+                if (spec.directory.is_empty() != spec.directory_matches.is_empty()) {
+                    problems.push(String::from_string("\"directory\" and \"directory_matches\" go together, as in \"directory\": \"build/ir\", \"directory_matches\": \"expected\""));
                 }
                 Executor::read_strings(ep, "file_contains", &spec.file_contains, &problems);
                 Executor::read_strings(ep, "file_excludes", &spec.file_excludes, &problems);
@@ -2317,6 +2323,21 @@ type struct Executor {
         }
         if (problems.length() > 0) { return Result::Err(problems[0].clone()); }
         return Result::Ok(spec);
+    }
+
+    /// Read the path `object.key` into `into`; a missing key leaves it, and
+    /// a value that is not a string adds its correct form, with the path
+    /// `example`, to `problems`.
+    static read_path(object: &value::Value, key: string, example: string, into: mut &String, problems: mut &[String]) -> void {
+        match (object.get(str::Str::new(key))) {
+            Option::Some(named) => {
+                match (named.as::<str::Str>()) {
+                    Option::Some(path) => { *into = String::from_str(path); }
+                    Option::None       => { problems.push(f"\"{key}\" is one path, as in \"{key}\": \"{example}\""); }
+                }
+            }
+            Option::None => { }
+        }
     }
 
     /// Append each string of the array `object.key` to `into`; a missing key
@@ -2423,10 +2444,14 @@ type struct Executor {
                         verdict = 4; reason = String::from_str(unmet);
                     } else if (!proj_dir.as_path().exists()) {
                         verdict = 5; reason = String::from_str(proj_dir.as_path().as_str());
-                    } else if (!Executor::remove_project_file(proj_dir.as_path(), &spec)) {
-                        verdict = 6; reason = spec.file.clone();
-                    } else if (spec.steps.length() > 0 && !Executor::remove_build_folder(proj_dir.as_path())) {
-                        verdict = 6; reason = String::from_str(Str::new("build/"));
+                    } else {
+                        match (Executor::remove_written(proj_dir.as_path(), &spec)) {
+                            Result::Ok(_)     => { }
+                            Result::Err(left) => { verdict = 6; reason = left; }
+                        }
+                        if (verdict == 0 && spec.steps.length() > 0 && !Executor::remove_build_folder(proj_dir.as_path())) {
+                            verdict = 6; reason = String::from_str(Str::new("build/"));
+                        }
                     }
                 }
             }
@@ -2606,9 +2631,11 @@ type struct Executor {
                     res = ProjOutcome { passed: false,
                         detail: String::from_str(str::Str::new("a step failed; its output follows")) };
                 }
-                if (!Executor::remove_project_file(proj_dir.as_path(), &specs[i]) && res.passed) {
-                    res = ProjOutcome { passed: false,
-                        detail: f"cannot remove the {specs[i].file} it wrote" };
+                match (Executor::remove_written(proj_dir.as_path(), &specs[i])) {
+                    Result::Ok(_)     => { }
+                    Result::Err(left) => {
+                        if (res.passed) { res = ProjOutcome { passed: false, detail: f"cannot remove the {left} it wrote" }; }
+                    }
                 }
                 // The run of the copy with its fixes applied is judged on its
                 // own, and fails the project when the project itself passed.
@@ -2868,19 +2895,27 @@ type struct Executor {
                 return f"cannot replace {spec.rebuild_files[k]} with {spec.rebuild_sources[k]}";
             }
         }
-        if (!Executor::remove_project_file(copy_dir, spec)) {
-            return f"cannot remove the {spec.file} the first build wrote";
-        }
-        return String::new();
+        return match (Executor::remove_written(copy_dir, spec)) {
+            Result::Ok(_)     => { String::new() }
+            Result::Err(left) => { f"cannot remove the {left} the first build wrote" }
+        };
     }
 
-    /// Remove the file a project's expectations read (`expect.file`), if any,
-    /// so they read only what the run writes there.  False when one is there
-    /// that could not be removed.
-    static remove_project_file(proj_dir: path::Path, spec: &ProjSpec) -> boolean {
-        if (spec.file.length() == 0) { return true; }
+    /// Remove the file and the directory a project's expectations read
+    /// (`expect.file`, `expect.directory`), so they read only what the run
+    /// writes there.  The error is the one that is there and could not be
+    /// removed.
+    static remove_written(proj_dir: path::Path, spec: &ProjSpec) -> Result<(), String> {
         const file_path: path::PathBuf = proj_dir.join(spec.file.as_str());
-        return !file_path.as_path().exists() || File::remove(file_path.as_path()).is_ok();
+        if (spec.file.length() > 0 && file_path.as_path().exists() && File::remove(file_path.as_path()).is_err()) {
+            return Result::Err(spec.file.clone());
+        }
+        const directory: path::PathBuf = proj_dir.join(spec.directory.as_str());
+        if (spec.directory.length() > 0 && directory.as_path().exists()
+                && Directory::remove_all(directory.as_path()).is_err()) {
+            return Result::Err(spec.directory.clone());
+        }
+        return Result::Ok(());
     }
 
     /// Copy the project at `proj_dir` to `copy_text`, outside the tree and
@@ -3221,6 +3256,13 @@ type struct Executor {
                 }
             }
         }
+        if (passed && spec.directory.length() > 0) {
+            match (Executor::directory_difference(proj_dir, spec)) {
+                Result::Ok(Option::None)             => { }
+                Result::Ok(Option::Some(difference)) => { passed = false; detail = f"{spec.directory}/{difference}"; }
+                Result::Err(error)                   => { passed = false; detail = f"cannot compare {spec.directory} with {spec.directory_matches}: {error}"; }
+            }
+        }
         if (spec.outcome == 0) {
             // A run whose test discovery found nothing exits 0 as well, so the
             // run's own count goes on the project's line: the exit code alone
@@ -3252,6 +3294,14 @@ type struct Executor {
             }
         }
         return ProjOutcome { passed: passed, detail: detail };
+    }
+
+    /// Where the directory a project's command wrote differs from the one
+    /// it must equal; none when they are the same.
+    static directory_difference(proj_dir: path::Path, spec: &ProjSpec) -> Result<Option<String>, IoError> {
+        const written: TextTree = TextTree::read(proj_dir.join(spec.directory.as_str()).as_path())?;
+        const expected: TextTree = TextTree::read(proj_dir.join(spec.directory_matches.as_str()).as_path())?;
+        return written.difference(&expected);
     }
 
     /// `cryo check <file>`: frontend + semantic analysis, no codegen.

@@ -1,0 +1,285 @@
+/// Lowering statements: each becomes an expression of a block, and every
+/// loop the one loop.
+
+namespace compiler::hir::lower_statements;
+
+import compiler::ast::declaration::{ DeclarationNode, DestructureDecl, VarDecl };
+import compiler::ast::expression::{ ExpressionNode, UnaryExpr };
+import compiler::ast::node::{ Node };
+import compiler::ast::statement::{
+    AsmBlockStmt, AsmOpDir, AsmOperand, AsmPiece, ForStmt, IfStmt, Stmt, StmtKind
+};
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::body::{
+    BindingMode, ExpressionId, HirPatternKind, HirStatement, HirStatementKind, LocalId, LocalKind, LoopId, PatternId,
+    ScopeId, ScopeKind
+};
+import compiler::hir::expression::{
+    AssemblyOperand, AssemblyPiece, HirAssembly, HirBlock, HirExpressionKind, HirIf, HirLoop, UnaryOperation
+};
+import compiler::hir::lowering::{ HirLowering, LoweringFailure };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::{ TypeKind };
+import compiler::types::type_ref::{ TypeRef };
+
+implement struct HirLowering {
+    // ---- Blocks ----
+
+    /// `statement` as a block that has no value.
+    block_of(mut &this, statement: Stmt*) -> Result<ExpressionId, LoweringFailure> {
+        return this.block_value(statement, this.arena.get_void());
+    }
+
+    /// `statement` as a block whose last expression is its value, of type
+    /// `wanted`; a block of no value when that is `void`.  A statement that
+    /// is no block is the one statement of one.
+    block_value(mut &this, statement: Stmt*, wanted: TypeRef) -> Result<ExpressionId, LoweringFailure> {
+        return match (statement.kind) {
+            StmtKind::Block(block)       => { this.lower_block(&block.statements, wanted, statement, false) }
+            StmtKind::UnsafeBlock(inner) => { this.lower_block(&inner.block.as_block().statements, wanted, statement, true) }
+            _ => {
+                const only: [Stmt*] = [statement];
+                this.lower_block(&only, wanted, statement, false)
+            }
+        };
+    }
+
+    private lower_block(mut &this, written: &[Stmt*], wanted: TypeRef, at: Stmt*, is_unsafe: boolean) -> Result<ExpressionId, LoweringFailure> {
+        const outer_block: ScopeId = this.block;
+        const outer: ScopeId = this.temporaries;
+        mut kept: Option<ScopeId> = Option::None;
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            if (HirLowering::keeps_temporaries(written[i])) {
+                kept = Option::Some(this.body.add_scope(ScopeKind::BlockTemporaries, Option::Some(outer), at.span));
+                break;
+            }
+        }
+        const around: ScopeId = match (kept) { Option::Some(scope) => { scope } Option::None => { outer } };
+        const scope: ScopeId = this.body.add_scope(ScopeKind::Block, Option::Some(around), at.span);
+        this.block = scope;
+        this.temporaries = scope;
+
+        const result: TypeKind = this.arena.kind_of(this.arena.concrete(wanted));
+        const has_value: boolean = result != TypeKind::Void && result != TypeKind::Unit;
+        const tail: ExpressionNode* = if (has_value) { at.tail_expression() } else { null };
+        const count: i64 = if (tail == null) { written.length() } else { written.length() - 1 };
+        mut statements: [HirStatement] = [];
+        for (mut i: i64 = 0; i < count; i++) { this.statement(written[i], kept, &statements)?; }
+        mut value: Option<ExpressionId> = Option::None;
+        if (tail != null) {
+            this.enter(ScopeKind::Statement, tail.span);
+            value = Option::Some(this.value_as(tail, wanted)?);
+        }
+        this.block = outer_block;
+        this.temporaries = outer;
+        const value_type: TypeRef = if (has_value && tail == null) { this.arena.get_never() } else { wanted };
+        return Result::Ok(this.add_unwritten(HirExpressionKind::Block(HirBlock {
+            statements: statements, value: value, scope: scope, kept: kept, is_unsafe: is_unsafe,
+        }), value_type, at.span));
+    }
+
+    /// Whether `statement` declares a local whose initializer's temporaries
+    /// live until the block ends.
+    private static keeps_temporaries(statement: Stmt*) -> boolean {
+        return match (statement.kind) {
+            StmtKind::Decl(declaration) => { declaration.temporaries_outlive_statement }
+            _                           => { false }
+        };
+    }
+
+    // ---- Statements ----
+
+    /// Lower `statement` into `statements`, its temporaries dying at its
+    /// end, or in `kept` for a declaration that keeps them.
+    private statement(mut &this, statement: Stmt*, kept: Option<ScopeId>, statements: mut &[HirStatement]) -> Result<(), LoweringFailure> {
+        const outer: ScopeId = this.temporaries;
+        match (kept) {
+            Option::Some(scope) if (HirLowering::keeps_temporaries(statement)) => { this.temporaries = scope; }
+            _ => { this.enter(ScopeKind::Statement, statement.span); }
+        }
+        const kind: HirStatementKind = match (statement.kind) {
+            StmtKind::Decl(declaration) => { this.declaration(declaration.declaration, statement.span)? }
+            StmtKind::Expr(written)     => { HirStatementKind::Expression(this.effect(written.expression)?) }
+            _                           => { HirStatementKind::Expression(this.control(statement)?) }
+        };
+        statements.push(HirStatement { kind: kind, scope: this.temporaries, span: statement.span });
+        this.temporaries = outer;
+        return Result::Ok(());
+    }
+
+    /// An expression whose value is dropped.
+    private effect(mut &this, node: ExpressionNode*) -> Result<ExpressionId, LoweringFailure> {
+        const unary: UnaryExpr* = ExpressionNode::unary_of(node);
+        if (unary == null) { return this.expression(node); }
+        const lowered: ExpressionId = this.unary(node, unary, false)?;
+        this.body.source_map.settle(node, lowered);
+        return Result::Ok(lowered);
+    }
+
+    private declaration(mut &this, declared: DeclarationNode*, span: SourceSpan) -> Result<HirStatementKind, LoweringFailure> {
+        const destructure: DestructureDecl* = DeclarationNode::destructure_of(declared);
+        if (destructure != null) {
+            const whole: ExpressionId = this.value_as(destructure.initializer, destructure.resolved_type)?;
+            return Result::Ok(HirStatementKind::Let(this.destructured(destructure, span)?, Option::Some(whole)));
+        }
+        const variable: VarDecl* = DeclarationNode::var_of(declared);
+        if (variable == null) { return Result::Err(LoweringFailure::of("a declaration in a body that declares no local", span)); }
+        if (variable.is_capture_alias) {
+            const place: ExpressionId = this.expression(variable.initializer)?;
+            const alias: LocalId = this.declare(variable.sym_id, variable.name, LocalKind::Alias, this.type_of(place), variable.is_mutable, span);
+            return Result::Ok(HirStatementKind::Alias(alias, place));
+        }
+        const initializer: Option<ExpressionId> = if (variable.initializer == null) { Option::None } else {
+            Option::Some(this.value_as(variable.initializer, variable.resolved_type)?)
+        };
+        const local: LocalId = if (declared.generated && !variable.is_capture) {
+            this.declare(variable.sym_id, SymbolStr::empty(), LocalKind::Synthetic, variable.resolved_type, variable.is_mutable, span)
+        } else {
+            this.declare(variable.sym_id, variable.name, LocalKind::Variable, variable.resolved_type, variable.is_mutable, span)
+        };
+        return Result::Ok(HirStatementKind::Let(this.binding(local, BindingMode::Value, span), initializer));
+    }
+
+    /// Declare that `local` starts out holding `value`.
+    let_local(mut &this, local: LocalId, value: ExpressionId, span: SourceSpan, statements: mut &[HirStatement]) -> void {
+        const pattern: PatternId = this.binding(local, BindingMode::Value, span);
+        statements.push(HirStatement { kind: HirStatementKind::Let(pattern, Option::Some(value)), scope: this.temporaries, span: span });
+    }
+
+    /// A statement that chooses, repeats or leaves.
+    private control(mut &this, statement: Stmt*) -> Result<ExpressionId, LoweringFailure> {
+        const span: SourceSpan = statement.span;
+        const nothing: TypeRef = this.arena.get_void();
+        return match (statement.kind) {
+            StmtKind::Block(_) | StmtKind::UnsafeBlock(_) => { this.block_of(statement) }
+            StmtKind::Asm(assembly)   => { this.assembly(assembly, span) }
+            StmtKind::Return(leaving) => {
+                const value: Option<ExpressionId> = if (leaving.expression == null) { Option::None } else {
+                    Option::Some(this.value_as(leaving.expression, this.body.result)?)
+                };
+                Result::Ok(this.add_unwritten(HirExpressionKind::Return(value), this.arena.get_never(), span))
+            }
+            StmtKind::If(choice)      => { this.if_statement(choice, span) }
+            StmtKind::While(repeated) => {
+                const id: LoopId = this.begin_loop();
+                const body: ExpressionId = this.guarded(repeated.condition, repeated.body, id, span)?;
+                Result::Ok(this.end_loop(id, body, Option::None, span))
+            }
+            StmtKind::DoWhile(repeated) => {
+                const id: LoopId = this.begin_loop();
+                const body: ExpressionId = this.block_of(repeated.body)?;
+                const test: ExpressionId = this.condition(repeated.condition)?;
+                const ends: ExpressionId = this.add(HirExpressionKind::Unary(UnaryOperation::Not, test), this.type_of(test), repeated.condition);
+                const leave: ExpressionId = this.add_unwritten(HirExpressionKind::Break(id), this.arena.get_never(), span);
+                const next: ExpressionId = this.add_unwritten(HirExpressionKind::If(HirIf {
+                    condition: ends, then: leave, otherwise: Option::None,
+                }), nothing, span);
+                Result::Ok(this.end_loop(id, body, Option::Some(next), span))
+            }
+            StmtKind::For(repeated)   => { this.for_statement(repeated, span) }
+            StmtKind::Loop(repeated)  => {
+                const id: LoopId = this.begin_loop();
+                const body: ExpressionId = this.block_of(repeated.body)?;
+                Result::Ok(this.end_loop(id, body, Option::None, span))
+            }
+            StmtKind::Match(chosen)   => { this.match_of(chosen.subject, &chosen.arms, nothing, span) }
+            StmtKind::StaticMatch(chosen) => {
+                if (chosen.arms.length() != 1) {
+                    return Result::Err(LoweringFailure::of("a `static match` not pruned to one arm", span));
+                }
+                this.block_of(chosen.arms[0].body)
+            }
+            StmtKind::Break | StmtKind::Continue => {
+                if (this.loops.length() == 0) { return Result::Err(LoweringFailure::of("a `break` or `continue` in no loop", span)); }
+                const id: LoopId = this.loops[this.loops.length() - 1];
+                const leaves: boolean = match (statement.kind) { StmtKind::Break => { true } _ => { false } };
+                const jump: HirExpressionKind = if (leaves) { HirExpressionKind::Break(id) } else { HirExpressionKind::Continue(id) };
+                Result::Ok(this.add_unwritten(jump, this.arena.get_never(), span))
+            }
+            StmtKind::Expr(_) | StmtKind::Decl(_) => {
+                Result::Err(LoweringFailure::of("a statement lowered as control flow that is none", span))
+            }
+        };
+    }
+
+    private if_statement(mut &this, choice: IfStmt*, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const test: ExpressionId = this.condition(choice.condition)?;
+        const then: ExpressionId = this.block_of(choice.then_stmt)?;
+        const otherwise: Option<ExpressionId> = if (choice.else_stmt == null) { Option::None } else {
+            Option::Some(this.block_of(choice.else_stmt)?)
+        };
+        return Result::Ok(this.add_unwritten(HirExpressionKind::If(HirIf {
+            condition: test, then: then, otherwise: otherwise,
+        }), this.arena.get_void(), span));
+    }
+
+    /// The value of a condition or a guard, whose temporaries die before
+    /// what it chooses runs.
+    condition(mut &this, node: ExpressionNode*) -> Result<ExpressionId, LoweringFailure> {
+        const outer: ScopeId = this.enter(ScopeKind::Condition, node.span);
+        const value: ExpressionId = this.value(node)?;
+        this.temporaries = outer;
+        return Result::Ok(value);
+    }
+
+    // ---- Loops ----
+
+    private begin_loop(mut &this) -> LoopId {
+        const id: LoopId = this.body.add_loop();
+        this.loops.push(id);
+        return id;
+    }
+
+    private end_loop(mut &this, id: LoopId, body: ExpressionId, next: Option<ExpressionId>, span: SourceSpan) -> ExpressionId {
+        this.loops.pop();
+        return this.add_unwritten(HirExpressionKind::Loop(HirLoop { id: id, body: body, next: next }), this.arena.get_void(), span);
+    }
+
+    /// A loop's pass: `body` while `condition` holds, else the end of the
+    /// loop.
+    private guarded(mut &this, condition: ExpressionNode*, body: Stmt*, id: LoopId, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const test: ExpressionId = this.condition(condition)?;
+        const pass: ExpressionId = this.block_of(body)?;
+        const leave: ExpressionId = this.add_unwritten(HirExpressionKind::Break(id), this.arena.get_never(), span);
+        return Result::Ok(this.add_unwritten(HirExpressionKind::If(HirIf {
+            condition: test, then: pass, otherwise: Option::Some(leave),
+        }), this.arena.get_void(), span));
+    }
+
+    private for_statement(mut &this, repeated: ForStmt*, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const id: LoopId = this.begin_loop();
+        const body: ExpressionId = if (repeated.condition == null) { this.block_of(repeated.body)? } else {
+            this.guarded(repeated.condition, repeated.body, id, span)?
+        };
+        const next: Option<ExpressionId> = if (repeated.update == null) { Option::None } else {
+            Option::Some(this.block_of(repeated.update)?)
+        };
+        return Result::Ok(this.end_loop(id, body, next, span));
+    }
+
+    // ---- Inline assembly ----
+
+    private assembly(mut &this, written: AsmBlockStmt*, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        mut operands: [AssemblyOperand] = [];
+        for (mut i: i64 = 0; i < written.operands.length(); i++) {
+            const operand: &AsmOperand = &written.operands[i];
+            const expression: ExpressionId = match (operand.direction) {
+                AsmOpDir::In => { this.value(operand.expr)? }
+                _            => { this.expression(operand.expr)? }
+            };
+            operands.push(AssemblyOperand {
+                direction: operand.direction, expression: expression, constraint: operand.constraint, register: operand.pinned_reg,
+            });
+        }
+        mut pieces: [AssemblyPiece] = [];
+        for (mut i: i64 = 0; i < written.pieces.length(); i++) {
+            const piece: &AsmPiece = &written.pieces[i];
+            pieces.push(if (piece.is_operand) { AssemblyPiece::Operand(piece.operand_index) } else { AssemblyPiece::Text(piece.text) });
+        }
+        mut clobbers: [string] = [];
+        for (mut i: i64 = 0; i < written.clobbers.length(); i++) { clobbers.push(written.clobbers[i]); }
+        return Result::Ok(this.add_unwritten(HirExpressionKind::Assembly(HirAssembly {
+            dialect: written.dialect, pieces: pieces, operands: operands, clobbers: clobbers,
+        }), this.arena.get_void(), span));
+    }
+}

@@ -601,7 +601,30 @@ kept apart, so `expect` can say which stream a line belongs on:
   the project whatever it says;
 - `file`, with `file_contains` / `file_excludes` - a file the command writes,
   relative to the project; it is removed before the command runs and after
-  it is read, so what is checked is always this run's.
+  it is read, so what is checked is always this run's;
+- `directory`, with `directory_matches` - a directory the command writes,
+  and a committed directory of the project it must equal: the same files
+  below it, each with the same text. A difference is reported as the first
+  file or line that is not the same. The written directory is removed as
+  `file` is.
+
+The compiler's own forms of a program are tested this way: a project built
+with `--emit=hir` or `--emit=mir` is compared with the text it must give.
+Such a project names a `--target`, so that its text is the same on every
+host, and `cryogate expected-files --cryo <compiler> [--only NAME]` writes
+its expected directory again from what the compiler gives now; read the
+difference before committing it.
+
+```json
+{
+  "outcome": "build",
+  "arguments": ["--emit=hir", "--target=x86_64-unknown-linux-gnu"],
+  "expect": {
+    "directory": "build/target/debug/x86_64-unknown-linux-gnu/local/ir",
+    "directory_matches": "expected"
+  }
+}
+```
 
 `steps` runs other commands of the same compiler first, in order, in the
 project's directory: each is a list of arguments, its verb first, and each

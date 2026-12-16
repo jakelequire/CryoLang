@@ -1,0 +1,229 @@
+/// A body in HIR: its locals, scopes and nodes, each kind in an array the
+/// body owns, referring to one another by index.  No node points at the
+/// syntax tree or into another body; only the source map, which leads back
+/// to the source, does.
+
+namespace compiler::hir::body;
+
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::expression::{ HirExpression };
+import compiler::hir::source_map::{ HirSourceMap };
+import compiler::resolver::decl_index::{ OverloadId };
+import compiler::resolver::res::{ DefId };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::type_ref::{ TypeRef };
+
+/// The position of an expression in `HirBody.expressions`.
+type struct ExpressionId { index: u32; }
+
+/// The position of a pattern in `HirBody.patterns`.
+type struct PatternId { index: u32; }
+
+/// The position of a local in `HirBody.locals`.
+type struct LocalId { index: u32; }
+
+/// The position of a scope in `HirBody.scopes`.
+type struct ScopeId {
+    index: u32;
+
+    equals(&this, other: ScopeId) -> boolean { return this.index == other.index; }
+}
+
+/// One loop of a body, numbered in the order the loops are written.
+type struct LoopId { index: u32; }
+
+/// Where a nested body stands in `HirBody.nested`.
+type struct NestedId { index: u32; }
+
+/// What a body computes.
+type enum BodyOwner {
+    /// A function's or method's result, for the function the entry names.
+    Function(OverloadId);
+    /// The value a global or a constant starts with.
+    Global(DefId);
+    /// The result of a lambda that captures nothing, written in the body
+    /// that holds this one.
+    Lambda;
+}
+
+/// What a local is.
+type enum LocalKind {
+    Parameter;
+    /// `this`, when the method borrows it: a reference to the value the
+    /// method was called on.
+    Receiver;
+    Variable;
+    /// The arguments a variadic function was given past its parameters, a
+    /// `va_list` its name is the address of.
+    Arguments;
+    /// A name a `match` arm's pattern binds.
+    Pattern;
+    /// A second name for a place, which holds no value of its own.
+    Alias;
+    /// Written by the compiler.
+    Synthetic;
+}
+
+type struct HirLocal {
+    name:       SymbolStr;
+    kind:       LocalKind;
+    local_type: TypeRef;
+    mutable:    boolean;
+    /// The scope whose end releases it.
+    scope:      ScopeId;
+    span:       SourceSpan;
+}
+
+/// What ends when a scope does.
+type enum ScopeKind {
+    /// The body: its parameters.
+    Body;
+    /// A block's locals.
+    Block;
+    /// The temporaries a declaration keeps until its block ends, released
+    /// after the block's locals, which may borrow them.
+    BlockTemporaries;
+    /// A statement's temporaries.
+    Statement;
+    /// A condition's temporaries, released before the branch it chooses.
+    Condition;
+    /// The names a `match` arm binds.
+    Arm;
+}
+
+type struct HirScope {
+    kind:   ScopeKind;
+    /// The scope this one ends inside; none for the body's own.
+    parent: Option<ScopeId>;
+    span:   SourceSpan;
+}
+
+type enum HirStatementKind {
+    /// A declaration: a value put into new locals.  With no initializer the
+    /// locals start out holding nothing.
+    Let(PatternId, Option<ExpressionId>);
+    /// The local is another name for the place.
+    Alias(LocalId, ExpressionId);
+    /// An expression whose value is dropped.
+    Expression(ExpressionId);
+}
+
+type struct HirStatement {
+    kind:  HirStatementKind;
+    /// The scope its temporaries die in.
+    scope: ScopeId;
+    span:  SourceSpan;
+}
+
+/// How a pattern gives a name to part of the value it matches.
+type enum BindingMode {
+    /// The part is copied or moved into a local of its own.
+    Value;
+    /// The local is another name for the part, where it lies.
+    InPlace;
+}
+
+/// A literal a pattern compares with: an integer or a character as the bits
+/// of its value, two's complement at 128 bits.
+type enum PatternLiteral {
+    Integer(u128);
+    Character(u32);
+    Float(f64);
+    Boolean(boolean);
+    String(string);
+}
+
+type enum HirPatternKind {
+    Wildcard;
+    Binding(LocalId, BindingMode);
+    Literal(PatternLiteral);
+    /// Both ends included.
+    Range(PatternLiteral, PatternLiteral);
+    /// Equal to the constant at this place.
+    Constant(ExpressionId);
+    /// Passes the condition, which reads the value through the local.
+    Test(LocalId, ExpressionId);
+    /// A variant by its position in the enum, and its payload's patterns.
+    Variant(i64, [PatternId]);
+    /// Every field of a struct or element of a tuple, by position; a field
+    /// not listed is not looked at.
+    Fields([FieldPattern]);
+}
+
+type struct FieldPattern {
+    field:   i64;
+    pattern: PatternId;
+}
+
+type struct HirPattern {
+    kind:         HirPatternKind;
+    matched_type: TypeRef;
+    span:         SourceSpan;
+}
+
+/// The body of a function, of a global's initializer or of a lambda that
+/// captures nothing.
+type struct HirBody {
+    owner:       BodyOwner;
+    /// In the order a call passes them, the receiver first.
+    parameters:  [LocalId];
+    result:      TypeRef;
+    /// What the body computes: a block for a function, whose `return`s give
+    /// the result, and the value itself for a global.
+    value:       ExpressionId;
+    locals:      [HirLocal];
+    scopes:      [HirScope];
+    expressions: [HirExpression];
+    patterns:    [HirPattern];
+    loop_count:  u32;
+    /// The lambdas written in it that capture nothing.
+    nested:      [HirBody];
+    source_map:  HirSourceMap;
+
+    static new(owner: BodyOwner, result: TypeRef) -> HirBody {
+        return HirBody {
+            owner: owner, parameters: [], result: result, value: ExpressionId { index: 0 },
+            locals: [], scopes: [], expressions: [], patterns: [], loop_count: 0,
+            nested: [], source_map: HirSourceMap::new(),
+        };
+    }
+
+    expression(&this, id: ExpressionId) -> &HirExpression { return &this.expressions[id.index as i64]; }
+
+    pattern(&this, id: PatternId) -> &HirPattern { return &this.patterns[id.index as i64]; }
+
+    local(&this, id: LocalId) -> &HirLocal { return &this.locals[id.index as i64]; }
+
+    scope(&this, id: ScopeId) -> &HirScope { return &this.scopes[id.index as i64]; }
+
+    add_expression(mut &this, expression: HirExpression) -> ExpressionId {
+        this.expressions.push(expression);
+        return ExpressionId { index: (this.expressions.length() - 1) as u32 };
+    }
+
+    add_pattern(mut &this, pattern: HirPattern) -> PatternId {
+        this.patterns.push(pattern);
+        return PatternId { index: (this.patterns.length() - 1) as u32 };
+    }
+
+    add_local(mut &this, local: HirLocal) -> LocalId {
+        this.locals.push(local);
+        return LocalId { index: (this.locals.length() - 1) as u32 };
+    }
+
+    add_scope(mut &this, kind: ScopeKind, parent: Option<ScopeId>, span: SourceSpan) -> ScopeId {
+        this.scopes.push(HirScope { kind: kind, parent: parent, span: span });
+        return ScopeId { index: (this.scopes.length() - 1) as u32 };
+    }
+
+    add_loop(mut &this) -> LoopId {
+        const id: LoopId = LoopId { index: this.loop_count };
+        this.loop_count += 1;
+        return id;
+    }
+
+    add_nested(mut &this, body: HirBody) -> NestedId {
+        this.nested.push(body);
+        return NestedId { index: (this.nested.length() - 1) as u32 };
+    }
+}

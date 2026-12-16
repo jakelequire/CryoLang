@@ -1,0 +1,218 @@
+/// Lowering `match` and its patterns, and the declarations that take a
+/// value apart.
+
+namespace compiler::hir::lower_patterns;
+
+import compiler::ast::{ LiteralKind, MemberPin, PatternBinding, PatternElement };
+import compiler::ast::declaration::{ DestructureBinding, DestructureDecl };
+import compiler::ast::expression::{ ExpressionNode };
+import compiler::ast::pattern::{ ConstantPattern, LiteralPattern, MatchArmNode, Pattern, PatternKind };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::body::{
+    BindingMode, ExpressionId, FieldPattern, HirPattern, HirPatternKind, LocalId, LocalKind, PatternId, PatternLiteral,
+    ScopeId, ScopeKind
+};
+import compiler::hir::expression::{ HirArm, HirExpressionKind, HirMatch };
+import compiler::hir::lowering::{ HirLowering, LoweringFailure };
+import compiler::lex::lexer::{ Lexer };
+import compiler::resolver::res::{ Res };
+import compiler::resolver::symbol_id::{ SymbolID };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::{ TypeKind };
+import compiler::types::ownership::{ OwnershipQuery };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::collections::str::{ Str };
+
+implement struct HirLowering {
+    /// A `match` whose arms give values of type `result`, `void` for one
+    /// that stands as a statement.
+    match_of(mut &this, matched: ExpressionNode*, written: &[mut MatchArmNode*], result: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        mut subject: ExpressionId = this.expression(matched)?;
+        const borrowed: boolean = this.pointee(this.type_of(subject)).is_valid();
+        if (borrowed) { subject = this.dereferenced(subject, matched)?; }
+        const subject_type: TypeRef = this.type_of(subject);
+        const outer_block: ScopeId = this.block;
+        const outer: ScopeId = this.temporaries;
+        mut arms: [HirArm] = [];
+        for (mut a: i64 = 0; a < written.length(); a++) {
+            const arm: MatchArmNode* = written[a];
+            const scope: ScopeId = this.body.add_scope(ScopeKind::Arm, Option::Some(outer), arm.span);
+            this.block = scope;
+            this.temporaries = scope;
+            mut patterns: [PatternId] = [];
+            for (mut p: i64 = 0; p < arm.patterns.length(); p++) {
+                patterns.push(this.pattern(arm.patterns[p], subject_type, borrowed)?);
+            }
+            const guard: Option<ExpressionId> = if (arm.guard == null) { Option::None } else { Option::Some(this.condition(arm.guard)?) };
+            const body: ExpressionId = this.block_value(arm.body, result)?;
+            arms.push(HirArm { patterns: patterns, guard: guard, body: body, scope: scope, span: arm.span });
+        }
+        this.block = outer_block;
+        this.temporaries = outer;
+        return Result::Ok(this.add_unwritten(HirExpressionKind::Match(HirMatch { subject: subject, arms: arms }), result, span));
+    }
+
+    private add_pattern(mut &this, kind: HirPatternKind, matched_type: TypeRef, span: SourceSpan) -> PatternId {
+        return this.body.add_pattern(HirPattern { kind: kind, matched_type: matched_type, span: span });
+    }
+
+    /// The pattern that gives what it matches to `local`.
+    binding(mut &this, local: LocalId, mode: BindingMode, span: SourceSpan) -> PatternId {
+        return this.add_pattern(HirPatternKind::Binding(local, mode), this.body.local(local).local_type, span);
+    }
+
+    /// `pattern` against a value of type `matched_type`, which is `borrowed`
+    /// when the match reached it through a reference or a pointer.
+    private pattern(mut &this, pattern: Pattern*, matched_type: TypeRef, borrowed: boolean) -> Result<PatternId, LoweringFailure> {
+        const span: SourceSpan = pattern.span;
+        const kind: HirPatternKind = match (pattern.kind) {
+            PatternKind::Wildcard => { HirPatternKind::Wildcard }
+            PatternKind::Binding(bound) => {
+                return Result::Ok(this.bound(bound.binding_sym, bound.name, false, matched_type, borrowed, span));
+            }
+            PatternKind::Literal(literal) => { this.compared(literal, matched_type, span)? }
+            PatternKind::Range(range) => {
+                HirPatternKind::Range(this.pattern_literal(range.low, range.literal_kind, range.low_suffix, span)?,
+                                      this.pattern_literal(range.high, range.literal_kind, range.high_suffix, span)?)
+            }
+            PatternKind::Constant(constant) => { HirPatternKind::Constant(this.constant_place(constant, span)?) }
+            PatternKind::Enum(variant_pattern) => {
+                const variant: i64 = match (variant_pattern.resolved_member) {
+                    MemberPin::Variant(index) => { index }
+                    _ => { return Result::Err(LoweringFailure::of("an enum pattern that names no variant", span)); }
+                };
+                const payload: [TypeRef] = this.arena.variant_payload_types(matched_type, variant);
+                mut elements: [PatternId] = [];
+                for (mut i: i64 = 0; i < variant_pattern.elements.length(); i++) {
+                    elements.push(this.pattern_element(&variant_pattern.elements[i], this.arena.concrete(payload[i]), borrowed, span)?);
+                }
+                HirPatternKind::Variant(variant, elements)
+            }
+            PatternKind::Tuple(tuple_pattern) => {
+                const owner: Type* = this.arena.lookup(matched_type);
+                mut fields: [FieldPattern] = [];
+                for (mut i: i64 = 0; i < tuple_pattern.elements.length(); i++) {
+                    const part: TypeRef = this.arena.concrete(this.arena.part_type(owner, i));
+                    fields.push(FieldPattern { field: i, pattern: this.pattern_element(&tuple_pattern.elements[i], part, borrowed, span)? });
+                }
+                HirPatternKind::Fields(fields)
+            }
+        };
+        return Result::Ok(this.add_pattern(kind, matched_type, span));
+    }
+
+    /// A literal pattern: the literal, or the test the type of the value
+    /// gives it, which reads the value through a local of its own.
+    private compared(mut &this, literal: LiteralPattern*, matched_type: TypeRef, span: SourceSpan) -> Result<HirPatternKind, LoweringFailure> {
+        if (literal.equals == null) {
+            return Result::Ok(HirPatternKind::Literal(this.pattern_literal(literal.value, literal.literal_kind, literal.suffix, span)?));
+        }
+        const tested: LocalId = this.declare(literal.subject, SymbolStr::empty(), LocalKind::Alias, matched_type, false, span);
+        return Result::Ok(HirPatternKind::Test(tested, this.condition(literal.equals)?));
+    }
+
+    /// An element of an enum or tuple pattern.
+    private pattern_element(mut &this, element: &PatternElement, matched_type: TypeRef, borrowed: boolean, span: SourceSpan) -> Result<PatternId, LoweringFailure> {
+        return match (element) {
+            PatternElement::Binding(bound)  => {
+                const name: SymbolStr = if (bound.generated) { SymbolStr::empty() } else { bound.name };
+                Result::Ok(this.bound(bound.sym_id, name, bound.written_mut, matched_type, borrowed, bound.span))
+            }
+            PatternElement::Wildcard(any)   => { Result::Ok(this.add_pattern(HirPatternKind::Wildcard, matched_type, any.span)) }
+            PatternElement::Sub(nested)     => { this.pattern(nested.pattern, matched_type, borrowed) }
+            PatternElement::LiteralFloat(literal) => {
+                Result::Ok(this.add_pattern(HirPatternKind::Literal(PatternLiteral::Float(literal.value)), matched_type, span))
+            }
+            PatternElement::LiteralInt(literal) => {
+                const value: PatternLiteral = match (this.arena.kind_of(matched_type)) {
+                    TypeKind::Char => { PatternLiteral::Character(literal.value as u32) }
+                    TypeKind::Bool => { PatternLiteral::Boolean(literal.value != 0) }
+                    _              => { PatternLiteral::Integer(literal.value as u128) }
+                };
+                Result::Ok(this.add_pattern(HirPatternKind::Literal(value), matched_type, span))
+            }
+        };
+    }
+
+    /// The name `symbol` given to a value of type `matched_type`.  A value
+    /// matched by value, of a type that is `Copy` and a name not written
+    /// `mut`, is copied; any other is named where it lies.  The alternatives
+    /// of an arm bind one local.
+    private bound(mut &this, symbol: SymbolID, name: SymbolStr, mutable: boolean, matched_type: TypeRef, borrowed: boolean, span: SourceSpan) -> PatternId {
+        const copied: boolean = !borrowed && !mutable
+            && OwnershipQuery::is_copy(this.arena, this.ctx.generic_registry, this.ctx.intern_table, matched_type);
+        const mode: BindingMode = if (copied) { BindingMode::Value } else { BindingMode::InPlace };
+        const local: LocalId = match (this.locals.get(&symbol.key())) {
+            Option::Some(declared) => { declared }
+            Option::None => { this.declare(symbol, name, LocalKind::Pattern, matched_type, mutable, span) }
+        };
+        return this.binding(local, mode, span);
+    }
+
+    private pattern_literal(&this, text: SymbolStr, kind: LiteralKind, suffix: string, span: SourceSpan) -> Result<PatternLiteral, LoweringFailure> {
+        const written: string = this.ctx.intern_table.resolve(text);
+        return match (kind) {
+            LiteralKind::Integer => {
+                match (LiteralPattern::integer_bits(written, suffix)) {
+                    Option::Some(bits) => { Result::Ok(PatternLiteral::Integer(bits)) }
+                    Option::None => { Result::Err(LoweringFailure::of("an integer pattern that is no number", span)) }
+                }
+            }
+            LiteralKind::Char    => { Result::Ok(PatternLiteral::Character(Lexer::char_literal_value(written) as u32)) }
+            LiteralKind::Boolean => { Result::Ok(PatternLiteral::Boolean(Str::new(written) == Str::new("true"))) }
+            LiteralKind::String  => { Result::Ok(PatternLiteral::String(written)) }
+            _ => { Result::Err(LoweringFailure::of("a literal pattern of a kind no pattern has", span)) }
+        };
+    }
+
+    /// The constant a pattern compares with.
+    private constant_place(mut &this, constant: ConstantPattern*, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        if (constant.path != null) { return this.expression(constant.path); }
+        return match (constant.res.require("hir: constant pattern")) {
+            Res::Def(definition) => {
+                Result::Ok(this.add_unwritten(HirExpressionKind::Global(definition), this.ctx.decl_index.global_entry_of_def(definition).type_ref, span))
+            }
+            Res::Local(symbol) => {
+                match (this.locals.get(&symbol.key())) {
+                    Option::Some(local) => { Result::Ok(this.add_unwritten(HirExpressionKind::Local(local), this.body.local(local).local_type, span)) }
+                    Option::None => { Result::Err(LoweringFailure::of("a constant pattern naming a local its body does not declare", span)) }
+                }
+            }
+            _ => { Result::Err(LoweringFailure::of("a constant pattern that names no constant", span)) }
+        };
+    }
+
+    // ---- Destructuring declarations ----
+
+    /// The pattern that takes the declared value apart.
+    destructured(mut &this, declared: DestructureDecl*, span: SourceSpan) -> Result<PatternId, LoweringFailure> {
+        mut locals: [LocalId] = [];
+        for (mut i: i64 = 0; i < declared.bindings.length(); i++) {
+            const part: &DestructureBinding = &declared.bindings[i];
+            locals.push(this.declare(part.sym_id, part.local_name, LocalKind::Variable, part.resolved_type, part.is_mutable, part.span));
+        }
+        return this.parts_of(declared, if (declared.is_tuple()) { 0 } else { -1 }, &locals, this.arena.concrete(declared.resolved_type), span);
+    }
+
+    /// The pattern of the tuple `tuple_index` of a tuple pattern, or of the
+    /// whole of a struct pattern at -1.
+    private parts_of(mut &this, declared: DestructureDecl*, tuple_index: i64, locals: &[LocalId], matched_type: TypeRef,
+                     span: SourceSpan) -> Result<PatternId, LoweringFailure> {
+        mut fields: [FieldPattern] = [];
+        for (mut i: i64 = 0; i < declared.bindings.length(); i++) {
+            if (declared.bindings[i].tuple != tuple_index) { continue; }
+            fields.push(FieldPattern {
+                field: declared.bindings[i].field_index, pattern: this.binding(locals[i], BindingMode::Value, declared.bindings[i].span),
+            });
+        }
+        for (mut i: i64 = 0; i < declared.tuples.length(); i++) {
+            if (declared.tuples[i].parent != tuple_index) { continue; }
+            const part: TypeRef = this.arena.concrete(this.arena.part_type(this.arena.lookup(matched_type), declared.tuples[i].position));
+            fields.push(FieldPattern {
+                field: declared.tuples[i].position, pattern: this.parts_of(declared, i, locals, part, declared.tuples[i].span)?,
+            });
+        }
+        return Result::Ok(this.add_pattern(HirPatternKind::Fields(fields), matched_type, span));
+    }
+}
