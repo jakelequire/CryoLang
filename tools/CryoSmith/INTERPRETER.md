@@ -42,10 +42,11 @@ type-checked from source, in a compile mode of its own,
 ```
 parse -> resolve names -> declare -> resolve types -> type-check bodies
       -> monomorphise -> resolve generic expressions -> validate generics
-      -> check moves -> [interpret main]
+      -> check moves -> lower bodies to HIR and MIR -> lay types out
+      -> [interpret main]
 ```
 
-The mode stops **before** drop insertion and type lowering. Drop insertion
+The mode leaves drop insertion **out**. Drop insertion
 rewrites the program for code generation (it writes drop calls and drop
 flags into the tree), and the interpreter keeps its own account of moves and
 drops (section 5); reading a tree that pass had rewritten would make the
@@ -53,6 +54,25 @@ interpreter agree with the pass by construction. The move check reports
 rather than rewrites, and it runs here as in every build: a program it
 refuses is refused with the build's diagnostic and never run. A read after
 a move that the check let through is still the interpreter's own finding.
+
+### 1.1 The second interpreter
+
+`cryo interpret --pipeline=mir <file>` runs the program from its MIR, the
+graph of basic blocks the compiler builds of every body, in place of the
+typed tree. Both interpreters run on one **machine**
+(`interpret/machine.cryo`): the memory of section 4, the operators, the casts
+and the functions of section 6. They differ only in how they walk a body,
+`interpret/interpreter.cryo` by the rules of section 5 and
+`interpret/mir_interpreter.cryo` by doing what each MIR instruction says, so
+where they disagree, the MIR was built wrong or the language was read wrong.
+
+What MIR writes out it also decides: a division by zero, a shift by the
+width and an index out of range are its checks, which panic as a compiled
+program's do (exit 101), where the reference interpreter reports a
+violation. A panic unwinds through MIR's cleanup blocks, so `catch_unwind`
+runs, and the program's entry gives the library its arguments - one, the
+program's own name - before `main` runs. `Rc`'s handles are not counted
+again (section 6).
 
 The command line:
 
@@ -104,8 +124,9 @@ A value is one of:
   compute); comparisons by IEEE order, where no number equals anything; a
   cast to an integer truncates toward zero, and one whose truncated value
   lies outside the integer type, or of no number, is not covered, as is a
-  float's `%`, a cast to a float of an integer wider than 64 bits, and a
-  float read through its bytes;
+  float's `%` and a cast to a float of an integer wider than 64 bits; a
+  byte copy between a float and an integer of its width reads the bytes
+  again as the other, and a float read one byte at a time is not covered;
 - **a boolean**;
 - **unit**;
 - **an aggregate** - a struct's, tuple's or fixed array's members, in
@@ -153,6 +174,9 @@ size holds at the size the interpreter computes for `T` from the layout
 rules (compiler/docs/abi.md); a later access as another type is refused rather than
 reinterpreted, except for reading any element as bytes when the element
 type is `u8`.
+
+How many bytes a value takes, and where each member of a struct or tuple
+lies in it, are type lowering's answers, the ones code is generated from.
 
 Every read and write checks, and reports a violation (section 7) on:
 
@@ -204,9 +228,9 @@ numbering is what makes the rules below true, not a value it keeps.
 To find an address's byte offset every allocation records its element -
 the type of a local, a parameter, a temporary or a module-level variable,
 one byte for a string's bytes, and for a heap block the type of its first
-typed access - and the offset of a cell within an element follows the
-layout rules: a struct's or tuple's members each at the next multiple of
-their alignment, an array's elements one after another.
+typed access - and the offset of a cell within an element is the one the
+element's layout gives it.  Two pointers are ordered by it when they point
+into one allocation, and not covered when they do not.
 
 | construct | result |
 |---|---|
@@ -355,11 +379,13 @@ the machine is exactly two kinds of declaration:
 - **intrinsics**, identified by the `IntrinsicKind` the compiler registered
   on the declaration-index entry: `malloc`, `realloc` and `free` act on
   heap allocations (section 4); `size_of`/`align_of` answer from the
-  interpreter's own layout of the type; the bit operations (byte swaps,
+  type's layout (section 4); the bit operations (byte swaps,
   population and zero counts, rotations) compute their result by the
   definitions `stdlib/core/intrinsics.cryo` gives them; the atomics act on the cell as a plain read and write (a run has
   one thread); `panic` ends the run as a program panic (section 7);
-  `location` builds the `Location` the call site's span gives;
+  `location` builds the `Location` of the call: its file, line and column
+  and the function it is in, or those of the call that entered the
+  outermost `![caller_location]` function around it;
 - **foreign functions**, the declarations of an `extern` block, identified
   by the C symbol they bind - a fact of the boundary, not a spelling in
   Cryo: `memcpy`, `memmove`, `memset`, `memcmp` and `strlen` act on cells;

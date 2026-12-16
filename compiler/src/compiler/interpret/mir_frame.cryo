@@ -1,0 +1,647 @@
+/// One running MIR body: the storage of its locals, and what each of its
+/// instructions does.
+
+namespace compiler::interpret::mir_frame;
+
+import compiler::ast::declaration::{ FunctionDecl, ImplBlock };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::conversion::{ Conversion };
+import compiler::hir::expression::{ BinaryOperation };
+import compiler::interpret::float::{ FloatValue };
+import compiler::interpret::integer::{ IntegerKind, IntegerOperation, TrueValue };
+import compiler::interpret::layout::{ Layout };
+import compiler::interpret::machine::{ Located, Machine, MachineArgument };
+import compiler::interpret::memory::{ AccessFault, Address, AllocationKind, Cell, Scalar };
+import compiler::interpret::mir_interpreter::{ MirArgument, MirInterpreter, MirValue };
+import compiler::interpret::operations::{ Computed };
+import compiler::interpret::outcome::{ Stop };
+import compiler::mir::body::{ MirBlock, MirBlockId, MirBody, MirLocalId };
+import compiler::mir::instruction::{
+    MirAggregateKind, MirAssert, MirCall, MirCallee, MirCheck, MirConstant, MirConstantValue, MirDrop, MirOperand,
+    MirPlace, MirProjection, MirRvalue, MirStatementKind, MirSwitch, MirTerminatorKind, MirUnwind
+};
+import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
+import compiler::types::{ TypeKind };
+import compiler::types::user_defined::{ EnumType };
+import compiler::types::type_ref::{ TypeRef };
+import std::collections::string::{ String };
+import std::core::mem;
+
+type struct MirFrame {
+    interpreter: mut MirInterpreter*;
+    machine:     mut Machine*;
+    body:        MirBody*;
+    /// The allocation of each local, and none for one without storage.
+    storage:     [Option<i64>];
+    /// What a variadic call passed past the parameters.
+    rest:        [MachineArgument];
+    /// The panic being unwound, while one is.
+    unwinding:   Option<Stop>;
+
+    /// A frame for a call of `body`.  A local whose storage no instruction
+    /// starts has it throughout.
+    static enter(interpreter: mut MirInterpreter*, body: MirBody*) -> MirFrame {
+        mut frame: MirFrame = MirFrame {
+            interpreter: interpreter, machine: &interpreter.machine, body: body, storage: [], rest: [], unwinding: Option::None,
+        };
+        mut started: [boolean] = [];
+        started.resize(body.locals.length(), false);
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) {
+                match (&body.blocks[b].statements[s].kind) {
+                    MirStatementKind::StorageLive(local) => { started[local.index as i64] = true; }
+                    _ => { }
+                }
+            }
+        }
+        for (mut i: i64 = 0; i < started.length(); i++) {
+            frame.storage.push(if (started[i]) { Option::None } else { Option::Some(frame.storage_for(i)) });
+        }
+        return frame;
+    }
+
+    /// End the storage of every local, the last made first.
+    leave(mut &this) -> void {
+        for (mut i: i64 = this.storage.length() - 1; i >= 0; i--) {
+            match (this.storage[i]) {
+                Option::Some(allocation) => { this.machine.memory.end(allocation); }
+                Option::None             => { }
+            }
+        }
+    }
+
+    private storage_for(mut &this, local: i64) -> i64 {
+        return this.machine.allocate(this.body.locals[local].local_type, AllocationKind::Stack).allocation;
+    }
+
+    /// Run the body, its parameters given `arguments`, to its result.
+    run(mut &this, arguments: &[MirArgument], span: SourceSpan) -> Result<MirValue, Stop> {
+        const declared: i64 = this.body.argument_count as i64;
+        for (mut i: i64 = declared; i < arguments.length(); i++) {
+            match (&arguments[i].value) {
+                MirValue::One(value) => { this.rest.push(MachineArgument { value: value, argument_type: arguments[i].argument_type }); }
+                _ => { return Result::Err(Machine::violation("a variadic argument that is neither a number nor an address", span)); }
+            }
+        }
+        for (mut i: i64 = 0; i < declared; i++) {
+            this.interpreter.store(this.local(MirLocalId { index: (i + 1) as u32 }, span)?, &arguments[i].value, span)?;
+        }
+        mut current: MirBlockId = MirBlockId { index: 0 };
+        while (true) {
+            const block: &MirBlock = this.body.block(current);
+            for (mut i: i64 = 0; i < block.statements.length(); i++) {
+                const at: SourceSpan = block.statements[i].origin.span;
+                this.machine.step(at)?;
+                this.statement(&block.statements[i].kind, at)?;
+            }
+            const at: SourceSpan = block.terminator.origin.span;
+            this.machine.step(at)?;
+            match (this.terminator(&block.terminator.kind, at)?) {
+                Option::Some(next) => { current = next; }
+                Option::None       => { break; }
+            }
+        }
+        return this.operand(&MirOperand::Move(MirPlace::of(MirLocalId::result())), span);
+    }
+
+    // ---- Places ----
+
+    private local(&this, id: MirLocalId, span: SourceSpan) -> Result<Address, Stop> {
+        return match (this.storage[id.index as i64]) {
+            Option::Some(allocation) => { Result::Ok(Address::at(allocation, 0)) }
+            Option::None => { Result::Err(Machine::violation("a use of a local whose storage has not started, or has ended", span)) }
+        };
+    }
+
+    /// Where `place` is, and its type.
+    private place(mut &this, place: &MirPlace, span: SourceSpan) -> Result<Located, Stop> {
+        mut at: Address = this.local(place.local, span)?;
+        mut held: TypeRef = this.body.local(place.local).local_type;
+        mut variant: Option<i64> = Option::None;
+        for (mut i: i64 = 0; i < place.projections.length(); i++) {
+            match (place.projections[i]) {
+                MirProjection::Field(field) => {
+                    match (variant) {
+                        Option::Some(chosen) => {
+                            at = at.plus(this.machine.layout.payload_offset(held, chosen, field));
+                            held = this.machine.layout.payload_type(held, chosen, field);
+                        }
+                        Option::None => {
+                            at = at.plus(this.machine.layout.field_offset(held, field));
+                            held = this.machine.layout.field_type(held, field);
+                        }
+                    }
+                    variant = Option::None;
+                }
+                MirProjection::Downcast(chosen) => {
+                    if (this.machine.variant_of(at, span)? != chosen) {
+                        return Result::Err(Machine::violation("an enum read as a variant it does not hold", span));
+                    }
+                    variant = Option::Some(chosen);
+                }
+                MirProjection::Dereference => {
+                    const target: TypeRef = this.machine.layout.arena.pointee_of(held);
+                    // A slice's reference is laid out as the slice itself.
+                    if (!this.machine.layout.is_slice_reference(held)) {
+                        at = match (this.machine.load(at, span)?) {
+                            Scalar::Pointer(address) => { this.machine.reach(address, target, span)? }
+                            _ => { return Result::Err(Machine::violation("a dereference of a value that is no address", span)); }
+                        };
+                    }
+                    held = target;
+                }
+                MirProjection::Index(index) => {
+                    const position: i64 = match (this.machine.load(this.local(index, span)?, span)?) {
+                        Scalar::Integer(bits, _) => { bits as i64 }
+                        value => { return Result::Err(Machine::no_integer_bits(value, "an index that is no integer", span)); }
+                    };
+                    held = this.machine.layout.type_of(held).as_array().element;
+                    at = at.plus(position * this.machine.layout.cells(held));
+                }
+                MirProjection::ConstantIndex(index) => {
+                    held = this.machine.layout.type_of(held).as_array().element;
+                    at = at.plus(index as i64 * this.machine.layout.cells(held));
+                }
+            }
+        }
+        return Result::Ok(Located { address: at, held: held });
+    }
+
+    // ---- Values ----
+
+    private read(&this, from: &Located, span: SourceSpan) -> Result<MirValue, Stop> {
+        const cells: i64 = this.machine.layout.cells(from.held);
+        if (cells == 0) { return Result::Ok(MirValue::Nothing); }
+        if (!this.machine.layout.is_aggregate(from.held)) { return Result::Ok(MirValue::One(this.machine.load(from.address, span)?)); }
+        return match (this.machine.memory.run(from.address, cells)) {
+            Result::Ok(found)  => { Result::Ok(MirValue::Run(found)) }
+            Result::Err(fault) => { Result::Err(Machine::fault(fault, span)) }
+        };
+    }
+
+    private operand(mut &this, operand: &MirOperand, span: SourceSpan) -> Result<MirValue, Stop> {
+        match (operand) {
+            MirOperand::Constant(constant) => { return this.constant(constant, span); }
+            MirOperand::Copy(place) => {
+                const from: Located = this.place(&place, span)?;
+                return this.read(&from, span);
+            }
+            MirOperand::Move(place) => {
+                const from: Located = this.place(&place, span)?;
+                const cells: i64 = this.machine.layout.cells(from.held);
+                const value: MirValue = this.read(&from, span)?;
+                if (cells > 0 && !this.machine.memory.holds_any(from.address, cells)) {
+                    return Result::Err(Machine::fault(AccessFault::Moved, span));
+                }
+                this.machine.memory.mark_moved(from.address, cells);
+                return Result::Ok(value);
+            }
+            MirOperand::Take(place) => {
+                const from: Located = this.place(&place, span)?;
+                const value: MirValue = this.read(&from, span)?;
+                if (!this.machine.is_copy(from.held)) { this.machine.memory.mark_moved(from.address, this.machine.layout.cells(from.held)); }
+                return Result::Ok(value);
+            }
+        }
+    }
+
+    /// The values of `operands`, read in order.
+    private arguments(mut &this, operands: &[MirOperand], span: SourceSpan) -> Result<[MirArgument], Stop> {
+        mut values: [MirArgument] = [];
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            const held: TypeRef = this.body.type_of_operand(this.machine.layout.arena, &operands[i]);
+            values.push(MirArgument { value: this.operand(&operands[i], span)?, argument_type: held });
+        }
+        return Result::Ok(values);
+    }
+
+    private scalar(mut &this, operand: &MirOperand, span: SourceSpan) -> Result<Scalar, Stop> {
+        return match (this.operand(operand, span)?) {
+            MirValue::One(value) => { Result::Ok(value) }
+            _ => { Result::Err(Machine::violation("an aggregate where one number or address is read", span)) }
+        };
+    }
+
+    /// The value of the integer `operand`.
+    private number(mut &this, operand: &MirOperand, span: SourceSpan) -> Result<TrueValue, Stop> {
+        return MirFrame::true_value(this.scalar(operand, span)?, span);
+    }
+
+    private static true_value(number: Scalar, span: SourceSpan) -> Result<TrueValue, Stop> {
+        return match (number) {
+            Scalar::Integer(bits, kind) => { Result::Ok(TrueValue::of(kind, bits)) }
+            _                           => { Result::Err(Machine::no_integer_bits(number, "a number that is no integer", span)) }
+        };
+    }
+
+    private integer_of(&this, t: TypeRef, span: SourceSpan) -> Result<IntegerKind, Stop> {
+        return match (this.machine.layout.integer_kind(t)) {
+            Option::Some(kind) => { Result::Ok(kind) }
+            Option::None       => { Result::Err(Machine::violation("a number whose type is no integer", span)) }
+        };
+    }
+
+    private constant(mut &this, constant: MirConstant, span: SourceSpan) -> Result<MirValue, Stop> {
+        const held: TypeRef = constant.constant_type;
+        const value: Scalar = match (constant.value) {
+            MirConstantValue::Integer(bits) => {
+                const kind: IntegerKind = this.integer_of(held, span)?;
+                Scalar::Integer(kind.reduce(bits), kind)
+            }
+            MirConstantValue::Float(number) => {
+                match (this.machine.layout.float_kind(held)) {
+                    Option::Some(width) => { Scalar::Float(FloatValue::at(number, width), width) }
+                    Option::None        => { return Result::Err(Machine::violation("a float constant whose type is no float", span)); }
+                }
+            }
+            MirConstantValue::Boolean(truth)       => { Scalar::Boolean(truth) }
+            MirConstantValue::Character(code)      => { Scalar::Integer(code as u128, this.integer_of(held, span)?) }
+            MirConstantValue::String(text, length) => { Scalar::Pointer(this.machine.literal(text, length)) }
+            MirConstantValue::Null                 => { Scalar::Pointer(Address::null()) }
+            MirConstantValue::Unit                 => { return Result::Ok(MirValue::Nothing); }
+            MirConstantValue::Function(entry)      => { Scalar::Function(entry) }
+            MirConstantValue::Lambda(nested)       => { Scalar::Routine(&this.body.nested[nested.index as i64]) }
+            MirConstantValue::Global(definition)   => { Scalar::Pointer(this.interpreter.global(definition, span)?) }
+            MirConstantValue::Location(at, inside) => { Scalar::Pointer(this.machine.location(at, inside, span)?) }
+        };
+        return Result::Ok(MirValue::One(value));
+    }
+
+    /// The value `rvalue` makes, of type `held`.
+    private rvalue(mut &this, rvalue: &MirRvalue, held: TypeRef, span: SourceSpan) -> Result<MirValue, Stop> {
+        match (rvalue) {
+            MirRvalue::Use(operand)     => { return this.operand(&operand, span); }
+            MirRvalue::AddressOf(place) => {
+                const borrowed: Located = this.place(&place, span)?;
+                if (this.machine.layout.is_slice_reference(held)) { return this.read(&borrowed, span); }
+                return Result::Ok(MirValue::One(Scalar::Pointer(borrowed.address)));
+            }
+            MirRvalue::Unary(operation, operand) => {
+                const value: Scalar = this.scalar(&operand, span)?;
+                return Result::Ok(MirValue::One(this.machine.unary(operation, value, held, span)?.value));
+            }
+            MirRvalue::Binary(operation, left, right) => {
+                return Result::Ok(MirValue::One(this.binary(operation, &left, &right, held, span)?.value));
+            }
+            MirRvalue::CheckedBinary(operation, left, right) => {
+                const computed: Computed = this.binary(operation, &left, &right, this.machine.layout.field_type(held, 0), span)?;
+                return Result::Ok(MirValue::Run([Cell::holding(computed.value), Cell::holding(Scalar::Boolean(computed.overflow.is_some()))]));
+            }
+            MirRvalue::Convert(operand, conversion) => {
+                const from: TypeRef = this.body.type_of_operand(this.machine.layout.arena, &operand);
+                return this.converted(this.operand(&operand, span)?, from, conversion, held, span);
+            }
+            MirRvalue::Discriminant(place) => {
+                const owner: Located = this.place(&place, span)?;
+                return Result::Ok(MirValue::One(this.tag(this.machine.variant_of(owner.address, span)?, owner.held, held, span)?));
+            }
+            MirRvalue::Aggregate(kind, operands) => { return this.aggregate(kind, &operands, held, span); }
+            MirRvalue::Repeat(operand) => {
+                const value: MirValue = this.operand(&operand, span)?;
+                mut cells: [Cell] = [];
+                for (mut i: i64 = 0; i < this.machine.layout.type_of(held).as_array().size; i++) { MirFrame::append(&cells, &value); }
+                return Result::Ok(MirValue::Run(cells));
+            }
+            MirRvalue::SizeOf(measured)  => { return this.count(this.machine.layout.bytes(measured), held, span); }
+            MirRvalue::AlignOf(measured) => { return this.count(this.machine.layout.alignment(measured), held, span); }
+            MirRvalue::StorageSizeOf(measured) => {
+                const bytes: i64 = this.machine.layout.bytes(measured);
+                return this.count(if (bytes == 0) { 1 } else { bytes }, held, span);
+            }
+            MirRvalue::Intrinsic(kind, entry, operands) => {
+                return this.interpreter.call_machine(kind, entry, this.arguments(&operands, span)?, held, span);
+            }
+        }
+    }
+
+    private count(&this, number: i64, held: TypeRef, span: SourceSpan) -> Result<MirValue, Stop> {
+        const kind: IntegerKind = this.integer_of(held, span)?;
+        return Result::Ok(MirValue::One(Scalar::Integer(kind.reduce(number as u128), kind)));
+    }
+
+    private binary(mut &this, operation: BinaryOperation, left: &MirOperand, right: &MirOperand, result: TypeRef,
+                   span: SourceSpan) -> Result<Computed, Stop> {
+        const left_type: TypeRef = this.body.type_of_operand(this.machine.layout.arena, left);
+        const first: Scalar = this.scalar(left, span)?;
+        const second: Scalar = this.scalar(right, span)?;
+        return this.machine.binary(operation, first, left_type, second, result, span);
+    }
+
+    /// The tag the variant `variant` of the enum type `owner` declares, as a
+    /// number of type `held`.
+    private tag(&this, variant: i64, owner: TypeRef, held: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
+        const kind: IntegerKind = this.integer_of(held, span)?;
+        const declared: EnumType* = this.machine.layout.type_of(owner).as_enum();
+        const signed: IntegerKind = IntegerKind::new(64, true);
+        return Result::Ok(Scalar::Integer(kind.converted(signed, signed.reduce(declared.variants[variant].tag_value as u128)), kind));
+    }
+
+    private converted(mut &this, value: MirValue, from: TypeRef, conversion: Conversion, to: TypeRef, span: SourceSpan) -> Result<MirValue, Stop> {
+        match (&value) {
+            MirValue::One(scalar) => {
+                return match (conversion) {
+                    Conversion::Object(implementation) => { this.object(scalar, implementation, this.machine.layout.arena.pointee_of(from), span) }
+                    Conversion::ObjectAddress => {
+                        match (scalar) {
+                            Scalar::Object(address, _) => { Result::Ok(MirValue::One(Scalar::Pointer(address))) }
+                            // A raw object that is null has no table.
+                            Scalar::Pointer(address) if (address.is_null()) => { Result::Ok(value) }
+                            _ => { Result::Err(Machine::violation("a trait object's address asked of a value that is none", span)) }
+                        }
+                    }
+                    Conversion::IntegerToEnum => { this.variant_tagged(scalar, to, span) }
+                    Conversion::Address       => {
+                        const layout: &Layout = &this.machine.layout;
+                        if (layout.kind_of(layout.pointee(from)) == TypeKind::Object && layout.kind_of(layout.pointee(to)) == TypeKind::Pointer) {
+                            return Result::Err(Machine::not_covered("a trait object read as the two words it is made of", span));
+                        }
+                        this.forget_pointee(scalar, from, to);
+                        Result::Ok(MirValue::One(this.machine.cast(scalar, from, to, span)?))
+                    }
+                    _ => { Result::Ok(MirValue::One(this.machine.cast(scalar, from, to, span)?)) }
+                };
+            }
+            MirValue::Run(cells) => {
+                match (conversion) {
+                    Conversion::EnumToInteger => {
+                        return match (cells[0].value) {
+                            Scalar::Integer(variant, _) => { Result::Ok(MirValue::One(this.tag(variant as i64, from, to, span)?)) }
+                            _ => { Result::Err(Machine::violation("an enum value whose variant cell holds no variant number", span)) }
+                        };
+                    }
+                    _ => { }
+                }
+                if (!this.machine.layout.is_slice_reference(from) || !this.machine.layout.is_slice_reference(to)) {
+                    return Result::Err(Machine::not_covered("a conversion of an aggregate", span));
+                }
+            }
+            MirValue::Nothing => { }
+        }
+        return Result::Ok(value);
+    }
+
+    /// Before an address is handed on as one of nothing in particular, the
+    /// block it is in learns what is kept there.  A byte says nothing: it is
+    /// what a block no one has used yet is spelled as.
+    private forget_pointee(mut &this, address: Scalar, from: TypeRef, to: TypeRef) -> void {
+        if (this.machine.layout.kind_of(this.machine.layout.pointee(to)) != TypeKind::Void) { return; }
+        const kept: TypeRef = this.machine.layout.pointee(from);
+        match (this.machine.layout.integer_kind(kept)) {
+            Option::Some(kind) if (kind.width == 8) => { return; }
+            _ => { }
+        }
+        match (address) {
+            Scalar::Pointer(target) if (!target.is_null() && this.machine.layout.kind_of(kept) != TypeKind::Void) => { this.machine.shape_as_pointed(target, from); }
+            _ => { }
+        }
+    }
+
+    /// The trait object made of the address of a value of type `referent`.
+    private object(&this, address: Scalar, implementation: ImplBlock*, referent: TypeRef, span: SourceSpan) -> Result<MirValue, Stop> {
+        const table: ImplBlock* = if (implementation == null) { null } else { implementation.object_table(referent) };
+        if (table == null) { return Result::Err(Machine::violation("a trait object made through an implementation with no table", span)); }
+        return match (address) {
+            Scalar::Pointer(target) => { Result::Ok(MirValue::One(Scalar::Object(target, table))) }
+            _ => { Result::Err(Machine::violation("a trait object made of a value that is no address", span)) }
+        };
+    }
+
+    /// The variant of the enum type `t` whose tag is `number`.
+    private variant_tagged(&this, number: Scalar, t: TypeRef, span: SourceSpan) -> Result<MirValue, Stop> {
+        const declared: EnumType* = this.machine.layout.type_of(t).as_enum();
+        const wanted: TrueValue = MirFrame::true_value(number, span)?;
+        for (mut i: i64 = 0; i < declared.variants.length(); i++) {
+            const tag: TrueValue = MirFrame::true_value(this.tag(i, t, this.machine.layout.arena.enum_tag_type(declared), span)?, span)?;
+            if (tag.compare(&wanted) == 0) { return Result::Ok(MirValue::Run([MirFrame::variant_cell(i)])); }
+        }
+        return Result::Err(Machine::violation("an enum made of a number no variant has for its tag", span));
+    }
+
+    private static variant_cell(variant: i64) -> Cell {
+        return Cell::holding(Scalar::Integer(variant as u128, IntegerKind::new(64, false)));
+    }
+
+    private static append(cells: mut &[Cell], value: &MirValue) -> void {
+        match (value) {
+            MirValue::Nothing     => { }
+            MirValue::One(scalar) => { cells.push(Cell::holding(scalar)); }
+            MirValue::Run(more)   => { for (mut i: i64 = 0; i < more.length(); i++) { cells.push(more[i]); } }
+        }
+    }
+
+    /// An aggregate of type `held` made of `operands`.
+    private aggregate(mut &this, kind: MirAggregateKind, operands: &[MirOperand], held: TypeRef, span: SourceSpan) -> Result<MirValue, Stop> {
+        mut cells: [Cell] = [];
+        match (kind) {
+            MirAggregateKind::Variant(variant) => { cells.push(MirFrame::variant_cell(variant)); }
+            _ => { }
+        }
+        for (mut i: i64 = 0; i < operands.length(); i++) { MirFrame::append(&cells, &this.operand(&operands[i], span)?); }
+        // What a smaller variant or member leaves of the whole holds nothing.
+        while (cells.length() < this.machine.layout.cells(held)) { cells.push(Cell::uninitialised()); }
+        return Result::Ok(if (cells.is_empty()) { MirValue::Nothing } else { MirValue::Run(cells) });
+    }
+
+    // ---- Statements ----
+
+    private statement(mut &this, kind: &MirStatementKind, span: SourceSpan) -> Result<(), Stop> {
+        match (kind) {
+            MirStatementKind::Assign(place, rvalue) => {
+                const target: Located = this.place(&place, span)?;
+                const value: MirValue = this.rvalue(&rvalue, target.held, span)?;
+                return this.interpreter.store(target.address, &value, span);
+            }
+            MirStatementKind::Displace(local, place) => {
+                const from: Located = this.place(&place, span)?;
+                const cells: i64 = this.machine.layout.cells(from.held);
+                if (this.machine.memory.holds_any(from.address, cells)) {
+                    const fault: AccessFault = this.machine.memory.copy(this.local(local, span)?, from.address, cells);
+                    if (!fault.is_none()) { return Result::Err(Machine::fault(fault, span)); }
+                    this.machine.memory.mark_moved(from.address, cells);
+                }
+            }
+            MirStatementKind::StorageLive(local) => {
+                const index: i64 = local.index as i64;
+                if (this.storage[index].is_some()) { return Result::Err(Machine::violation("a local's storage started twice", span)); }
+                this.storage[index] = Option::Some(this.storage_for(index));
+            }
+            MirStatementKind::StorageDead(local) => {
+                this.machine.memory.end(this.local(local, span)?.allocation);
+                this.storage[local.index as i64] = Option::None;
+            }
+            MirStatementKind::BeginArguments(list) => {
+                mut passed: [MachineArgument] = [];
+                mem::swap(&passed, &this.rest);
+                this.machine.begin_arguments(this.local(list, span)?, passed, span)?;
+            }
+            MirStatementKind::EndArguments(list) => { this.machine.memory.mark_moved(this.local(list, span)?, 1); }
+            MirStatementKind::Assembly(_) => { return Result::Err(Machine::not_covered("inline assembly", span)); }
+            MirStatementKind::Nop         => { }
+        }
+        return Result::Ok(());
+    }
+
+    // ---- Terminators ----
+
+    /// Run what ends a block: the block to go on in, or none when the body
+    /// has returned.
+    private terminator(mut &this, kind: &MirTerminatorKind, span: SourceSpan) -> Result<Option<MirBlockId>, Stop> {
+        match (kind) {
+            MirTerminatorKind::Goto(target)   => { return Result::Ok(Option::Some(target)); }
+            MirTerminatorKind::Switch(choice) => { return this.switched(&choice, span); }
+            MirTerminatorKind::Return         => { return Result::Ok(Option::None); }
+            MirTerminatorKind::Unreachable    => { return Result::Err(Machine::violation("a point nothing reaches was reached", span)); }
+            MirTerminatorKind::Resume         => {
+                return match (this.unwinding.take()) {
+                    Option::Some(panic) => { Result::Err(panic) }
+                    Option::None        => { Result::Err(Machine::violation("unwinding went on with no panic", span)) }
+                };
+            }
+            MirTerminatorKind::Call(call) => {
+                return match (this.call(&call, span)) {
+                    Result::Ok(_) => {
+                        if (call.target.is_none()) { return Result::Err(Machine::violation("a call that never returns returned", span)); }
+                        Result::Ok(call.target)
+                    }
+                    Result::Err(stop) => { this.unwound(stop, call.unwind) }
+                };
+            }
+            MirTerminatorKind::Drop(drop) => {
+                return match (this.released(&drop, span)) {
+                    Result::Ok(_)     => { Result::Ok(Option::Some(drop.target)) }
+                    Result::Err(stop) => { this.unwound(stop, drop.unwind) }
+                };
+            }
+            MirTerminatorKind::Assert(made) => {
+                return match (this.asserted(&made, span)) {
+                    Result::Ok(_)     => { Result::Ok(Option::Some(made.target)) }
+                    Result::Err(stop) => { this.unwound(stop, made.unwind) }
+                };
+            }
+        }
+    }
+
+    /// Where `stop` goes from an operation that unwinds as `unwind` says.
+    private unwound(mut &this, stop: Stop, unwind: MirUnwind) -> Result<Option<MirBlockId>, Stop> {
+        if (!stop.unwinds()) { return Result::Err(stop); }
+        match (unwind) {
+            MirUnwind::Continue       => { return Result::Err(stop); }
+            MirUnwind::Cleanup(block) => {
+                this.unwinding = Option::Some(stop);
+                return Result::Ok(Option::Some(block));
+            }
+            MirUnwind::Unreachable | MirUnwind::Terminate => { return Result::Err(stop.aborting()); }
+        }
+    }
+
+    private switched(mut &this, choice: &MirSwitch, span: SourceSpan) -> Result<Option<MirBlockId>, Stop> {
+        const wide: IntegerKind = IntegerKind::new(128, true);
+        const value: u128 = match (this.scalar(&choice.value, span)?) {
+            Scalar::Integer(bits, kind) => { wide.converted(kind, bits) }
+            Scalar::Boolean(truth)      => { truth as u128 }
+            other => { return Result::Err(Machine::no_integer_bits(other, "a choice by a value that is no number", span)); }
+        };
+        for (mut i: i64 = 0; i < choice.targets.length(); i++) {
+            if (choice.targets[i].value == value) { return Result::Ok(Option::Some(choice.targets[i].block)); }
+        }
+        return Result::Ok(Option::Some(choice.otherwise));
+    }
+
+    private released(mut &this, drop: &MirDrop, span: SourceSpan) -> Result<(), Stop> {
+        const from: Located = this.place(&drop.place, span)?;
+        if (!this.body.phase.drops_are_conditional() && !this.machine.memory.holds_any(from.address, this.machine.layout.cells(from.held))) {
+            return Result::Err(Machine::violation("a release of a place that holds nothing", span));
+        }
+        return this.interpreter.release(from.address, from.held, span);
+    }
+
+    private asserted(mut &this, made: &MirAssert, span: SourceSpan) -> Result<(), Stop> {
+        const holds: boolean = match (this.scalar(&made.condition, span)?) {
+            Scalar::Boolean(truth) => { truth == made.expected }
+            _ => { return Result::Err(Machine::violation("a check of a value that is no boolean", span)); }
+        };
+        if (holds) { return Result::Ok(()); }
+        const message: String = match (&made.check) {
+            MirCheck::Bounds(index, length) => {
+                f"index {this.number(&index, span)?.magnitude} out of bounds for length {this.number(&length, span)?.magnitude}"
+            }
+            MirCheck::ShiftAmount(amount, width) => {
+                const by: TrueValue = this.number(&amount, span)?;
+                by.negative ? f"shift amount -{by.magnitude} is negative" : f"shift amount {by.magnitude} is not less than the width {width}"
+            }
+            MirCheck::DivisionByZero   => { String::from("attempt to divide by zero") }
+            MirCheck::DivisionOverflow => { String::from("attempt to divide with overflow") }
+            MirCheck::NegationOverflow => { String::from(IntegerOperation::Subtract.overflow_message(true)) }
+            MirCheck::Overflow(operation) => {
+                const checked: IntegerOperation = match (operation) {
+                    BinaryOperation::Add      => { IntegerOperation::Add }
+                    BinaryOperation::Subtract => { IntegerOperation::Subtract }
+                    _                         => { IntegerOperation::Multiply }
+                };
+                String::from(checked.overflow_message(false))
+            }
+            MirCheck::NoArmMatched => { String::from("no matching pattern (non-exhaustive match)") }
+        };
+        return Result::Err(Stop::panic(message, span));
+    }
+
+    // ---- Calls ----
+
+    private call(mut &this, call: &MirCall, span: SourceSpan) -> Result<(), Stop> {
+        const target: Located = this.place(&call.destination, span)?;
+        const result: TypeRef = target.held;
+        const value: MirValue = match (&call.callee) {
+            MirCallee::Function(entry) => { this.interpreter.call_function(entry, this.arguments(&call.arguments, span)?, result, span)? }
+            MirCallee::Value(callee)   => {
+                const called: Scalar = this.scalar(&callee, span)?;
+                this.interpreter.call_value(called, this.arguments(&call.arguments, span)?, result, span)?
+            }
+            MirCallee::Object(declaring, slot) => {
+                mut arguments: [MirArgument] = this.arguments(&call.arguments, span)?;
+                const object: Scalar = match (&arguments[0].value) {
+                    MirValue::One(found) => { found }
+                    _ => { return Result::Err(Machine::violation("a trait method called on a value that is no trait object", span)); }
+                };
+                match (object) {
+                    Scalar::Object(address, table) => {
+                        const method: FunctionDecl* = this.machine.object_method(table, declaring, slot, span)?;
+                        arguments[0].value = MirValue::One(Scalar::Pointer(address));
+                        this.interpreter.call_function(method.overload_entry, arguments, result, span)?
+                    }
+                    _ => { return Result::Err(Machine::violation("a trait method called on a value that is no trait object", span)); }
+                }
+            }
+            MirCallee::Intrinsic(IntrinsicKind::TryCatch, _) => { this.caught(&call.arguments, span)? }
+            MirCallee::Intrinsic(kind, entry) => { this.interpreter.call_machine(kind, entry, this.arguments(&call.arguments, span)?, result, span)? }
+            MirCallee::Allocate => {
+                const bytes: TrueValue = this.number(&call.arguments[0], span)?;
+                MirValue::One(Scalar::Pointer(Address::at(this.machine.memory.allocate_heap(bytes.signed_value()), 0)))
+            }
+            MirCallee::Deallocate => {
+                match (this.scalar(&call.arguments[0], span)?) {
+                    Scalar::Pointer(block) => { this.machine.free(block, span)?; }
+                    _ => { return Result::Err(Machine::violation("storage given back by a value that is no address", span)); }
+                }
+                MirValue::Nothing
+            }
+        };
+        return this.interpreter.store(target.address, &value, span);
+    }
+
+    /// Call the function the first of `operands` is with the second: whether
+    /// a panic ended it, which goes no further.
+    private caught(mut &this, operands: &[MirOperand], span: SourceSpan) -> Result<MirValue, Stop> {
+        const body: Scalar = this.scalar(&operands[0], span)?;
+        const data: MirArgument = MirArgument {
+            value: this.operand(&operands[1], span)?, argument_type: this.body.type_of_operand(this.machine.layout.arena, &operands[1]),
+        };
+        match (this.interpreter.call_value(body, [data], this.machine.layout.arena.get_void(), span)) {
+            Result::Ok(_)     => { return Result::Ok(MirValue::One(Scalar::Boolean(false))); }
+            Result::Err(stop) => {
+                if (!stop.unwinds()) { return Result::Err(stop); }
+                this.machine.caught = Option::Some(stop);
+                return Result::Ok(MirValue::One(Scalar::Boolean(true)));
+            }
+        }
+    }
+}

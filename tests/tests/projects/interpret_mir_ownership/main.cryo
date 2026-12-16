@@ -1,0 +1,99 @@
+/// Releases as MIR writes them: each value is released once, when the
+/// compiled program releases it.  `g_order` records the releases by id.
+namespace InterpretMirOwnership::Main;
+
+import std::alloc::box::{ Box };
+import std::core::drop::{ Drop };
+import std::fmt::{ println };
+import std::future;
+
+mut g_order: i64 = 0;
+
+type struct Tracked {
+    id: i64;
+
+    static new(id: i64) -> Tracked { return Tracked { id: id }; }
+
+    twice(&this) -> i64 { return this.id * 2; }
+}
+
+implement trait Drop for struct Tracked {
+    drop(mut &this) -> void { g_order = g_order * 10 + this.id; }
+}
+
+type enum Two {
+    Both(Tracked, Tracked);
+    One(Tracked);
+}
+
+function released() -> i64 {
+    const order: i64 = g_order;
+    g_order = 0;
+    return order;
+}
+
+function consume(tracked: Tracked) -> i64 { return tracked.id; }
+
+// An arm that gives away one part of a named value leaves the other to it.
+function part_of_a_name(first: boolean) -> void {
+    const two: Two = Two::Both(Tracked::new(1), Tracked::new(2));
+    match (two) {
+        Two::Both(left, right) => { if (first) { consume(left); } else { consume(right); } }
+        Two::One(_only) => { }
+    }
+    const _last: Tracked = Tracked::new(3);
+}
+
+// A temporary on one way through an expression is released on that way.
+function on_one_branch(taken: boolean) -> i64 {
+    return if (taken) { Tracked::new(4).twice() } else { 5 };
+}
+
+// A jump out of a statement, built before a temporary of the same statement.
+function jump_before_a_temporary() -> i64 {
+    mut sum: i64 = 0;
+    for (mut i: i64 = 1; i < 5; i++) {
+        sum += match (i) { 2 => { continue; } _ => { i } } + Tracked::new(i).twice();
+    }
+    return sum;
+}
+
+// A struct with a `Drop` taken apart gives its fields away and drops no more.
+function box_opened() -> i64 {
+    const raw: mut Tracked* = Box::new(Tracked::new(6)).into_raw();
+    const inside: i64 = raw.id;
+    const _owner: Box<Tracked> = Box::from_raw(raw);
+    return inside;
+}
+
+type struct Slot {
+    held: Tracked;
+
+    refill(mut &this, id: i64) -> void { *this = Slot { held: Tracked::new(id) }; }
+}
+
+async function made(id: i64) -> Tracked { return Tracked::new(id); }
+
+async function read_after_wait() -> i64 {
+    const held: Tracked = await made(7);
+    const more: i64 = (await made(8)).twice();
+    return held.id + more;
+}
+
+function main() -> i32 {
+    part_of_a_name(true);
+    println(f"part: {released()}");
+    part_of_a_name(false);
+    println(f"part: {released()}");
+    println(f"branch: {on_one_branch(true)} {released()} {on_one_branch(false)} {released()}");
+    println(f"jump: {jump_before_a_temporary()} {released()}");
+    println(f"box: {box_opened()} {released()}");
+    {
+        mut slot: Slot = Slot { held: Tracked::new(1) };
+        slot.refill(2);
+        println(f"refill: {released()} {slot.held.id}");
+    }
+    println(f"slot: {released()}");
+    println(f"async: {future::block_on(read_after_wait())} {released()}");
+    return 0;
+}

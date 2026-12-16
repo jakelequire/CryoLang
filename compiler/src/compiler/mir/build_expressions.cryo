@@ -3,7 +3,8 @@
 
 namespace compiler::mir::build_expressions;
 
-import compiler::hir::body::{ ExpressionId, ScopeId };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::body::{ ExpressionId, HirScope, ScopeId, ScopeKind };
 import compiler::hir::conversion::{ Conversion };
 import compiler::hir::expression::{
     BinaryOperation, FieldValue, HirCallee, HirExpression, HirExpressionKind, HirLiteral, RepeatCount
@@ -49,7 +50,7 @@ implement struct MirBuilder {
             HirExpressionKind::Loop(repeated)     => { this.repeat(&repeated); }
             HirExpressionKind::Break(left)        => { this.jump_out(left, false); }
             HirExpressionKind::Continue(left)     => { this.jump_out(left, true); }
-            HirExpressionKind::Return(value)      => { this.return_with(value); }
+            HirExpressionKind::Return(leaving)    => { this.return_with(&leaving); }
             HirExpressionKind::Assign(place, value) => { this.store(place, value, scope); }
             HirExpressionKind::Delete(address)    => { this.delete_at(address); }
             HirExpressionKind::Release(place)     => { this.release_at(place); }
@@ -87,7 +88,6 @@ implement struct MirBuilder {
             HirExpressionKind::Call(call)    => { this.call(&call, node.value_type, place); }
             _ => {
                 const value: MirRvalue = this.rvalue(id);
-                this.at(node.span);
                 this.assign(place, value);
             }
         }
@@ -109,15 +109,19 @@ implement struct MirBuilder {
         if (ends_scopes) { this.schedule(scope, ScheduledKind::ReleaseOnUnwind(local)); }
         this.into(MirPlace::of(local), id);
         if (ends_scopes) { this.unschedule(local); }
-        this.schedule(scope, ScheduledKind::Release(local));
+        this.schedule(scope, ScheduledKind::Release(MirPlace::of(local)));
     }
 
     /// The value of `id` in a temporary that dies in its scope.
-    held(mut &this, id: ExpressionId) -> MirLocalId {
+    held(mut &this, id: ExpressionId) -> MirLocalId { return this.held_until(id, this.expression(id).scope); }
+
+    /// The value of `id` in a temporary that is released in its scope, its
+    /// storage ending with `last`.
+    private held_until(mut &this, id: ExpressionId, last: ScopeId) -> MirLocalId {
         const held: TypeRef = this.type_of(id);
         const scope: ScopeId = this.expression(id).scope;
         this.at(this.expression(id).span);
-        const made: MirLocalId = this.temporary(held, scope);
+        const made: MirLocalId = this.temporary(held, last);
         this.give(made, id, scope);
         return made;
     }
@@ -134,8 +138,16 @@ implement struct MirBuilder {
     }
 
     /// The value of `id`, read once.  It is `stable` when something with an
-    /// effect is evaluated before it is read.
+    /// effect is evaluated before it is read.  What is built next comes from
+    /// the same source as what was built before.
     operand(mut &this, id: ExpressionId, stable: boolean) -> MirOperand {
+        const whole: SourceSpan = this.origin.span;
+        const value: MirOperand = this.evaluated(id, stable);
+        this.at(whole);
+        return value;
+    }
+
+    private evaluated(mut &this, id: ExpressionId, stable: boolean) -> MirOperand {
         const node: &HirExpression = this.expression(id);
         if (!this.has_value(node.value_type)) {
             this.effect(id);
@@ -144,7 +156,7 @@ implement struct MirBuilder {
         if (this.is_open(node.scope)) {
             this.at(node.span);
             match (&node.kind) {
-                HirExpressionKind::Literal(literal) => { return this.constant(MirBuilder::literal(&literal), node.value_type); }
+                HirExpressionKind::Literal(literal) => { return this.literal(&literal, node.value_type); }
                 HirExpressionKind::Function(entry)  => { return this.constant(MirConstantValue::Function(entry), node.value_type); }
                 HirExpressionKind::Lambda(nested)   => { return this.constant(MirConstantValue::Lambda(nested), node.value_type); }
                 HirExpressionKind::Copy(source) => {
@@ -176,7 +188,7 @@ implement struct MirBuilder {
         const scope: ScopeId = this.expression(id).scope;
         const made: MirLocalId = this.temporary(held, scope);
         this.assign(MirPlace::of(made), MirRvalue::Use(value));
-        if (this.needs_release(held)) { this.schedule(scope, ScheduledKind::Release(made)); }
+        if (this.needs_release(held)) { this.schedule(scope, ScheduledKind::Release(MirPlace::of(made))); }
         return this.read(MirPlace::of(made), held);
     }
 
@@ -258,18 +270,19 @@ implement struct MirBuilder {
         return this.computed(this.arena.enum_tag_type(this.arena.lookup(held).as_enum()), MirRvalue::Discriminant(place));
     }
 
-    private static literal(literal: &HirLiteral) -> MirConstantValue {
-        return match (literal) {
+    private literal(&this, literal: &HirLiteral, held: TypeRef) -> MirOperand {
+        return this.constant(match (literal) {
             HirLiteral::Integer(magnitude, negative) => {
                 const bits: u128 = if (negative) { magnitude.wrapping_negate() } else { magnitude };
-                MirConstantValue::Integer(bits)
+                MirConstantValue::Integer(this.arena.integer_value(bits, held))
             }
             HirLiteral::Float(number)        => { MirConstantValue::Float(number) }
             HirLiteral::Boolean(value)       => { MirConstantValue::Boolean(value) }
             HirLiteral::Character(value)     => { MirConstantValue::Character(value) }
             HirLiteral::String(text, length) => { MirConstantValue::String(text, length) }
             HirLiteral::Null                 => { MirConstantValue::Null }
-        };
+            HirLiteral::Location(at, inside) => { MirConstantValue::Location(at, inside) }
+        }, held);
     }
 
     // ---- Places ----
@@ -277,8 +290,29 @@ implement struct MirBuilder {
     /// The storage `id` names, or a temporary holding the value it is.  It
     /// is `stable` when it is used after something with an effect is
     /// evaluated: an address on the way that could change by then is read
-    /// here.
+    /// here.  What is built next comes from the same source as what was built
+    /// before.
     place(mut &this, id: ExpressionId, stable: boolean) -> MirPlace {
+        const whole: SourceSpan = this.origin.span;
+        const named: MirPlace = this.located(id, stable);
+        this.at(whole);
+        return named;
+    }
+
+    /// The scope that ends the storage of the temporary a place in `id`'s
+    /// value is.  One that owns nothing has no release for its statement to
+    /// wait for, and a pointer to it is good until the block ends.
+    private last_scope(&this, id: ExpressionId) -> ScopeId {
+        const scope: ScopeId = this.expression(id).scope;
+        if (this.needs_release(this.type_of(id))) { return scope; }
+        const written: &HirScope = this.source.scope(scope);
+        return match (written.kind) {
+            ScopeKind::Statement => { written.parent.unwrap_or(scope) }
+            _                    => { scope }
+        };
+    }
+
+    private located(mut &this, id: ExpressionId, stable: boolean) -> MirPlace {
         const node: &HirExpression = this.expression(id);
         this.at(node.span);
         return match (&node.kind) {
@@ -291,11 +325,10 @@ implement struct MirBuilder {
             HirExpressionKind::Index(array, index) => {
                 const base: MirPlace = this.place(array, stable || this.has_effect(index));
                 const position: MirOperand = this.operand(index, false);
-                this.at(node.span);
                 this.element(base, position, index, this.arena.lookup(this.type_of(array)).as_array().size as u64)
             }
             HirExpressionKind::Dereference(address) => { this.dereference(address, stable) }
-            _                                       => { MirPlace::of(this.held(id)) }
+            _                                       => { MirPlace::of(this.held_until(id, this.last_scope(id))) }
         };
     }
 

@@ -211,6 +211,25 @@ type struct MirVerifier {
             this.origin = this.body.blocks[b].terminator.origin;
             this.terminator(&this.body.blocks[b].terminator.kind);
         }
+        for (mut b: i64 = 0; b < this.body.blocks.length() && this.fault.is_none(); b++) { this.joins(&starts, b); }
+    }
+
+    /// Every way into a block has the same storage there, but for the ways
+    /// into cleanup, which ends none.
+    private joins(mut &this, starts: &[Option<BitSet>], block: i64) -> void {
+        this.block = block;
+        this.origin = this.body.blocks[block].terminator.origin;
+        const next: [MirBlockId] = this.body.blocks[block].terminator.kind.successors();
+        for (mut i: i64 = 0; i < next.length(); i++) {
+            const to: i64 = next[i].index as i64;
+            if (this.body.blocks[to].cleanup) { continue; }
+            this.start_at(starts, block);
+            for (mut s: i64 = 0; s < this.body.blocks[block].statements.length(); s++) { this.follow(&this.body.blocks[block].statements[s].kind); }
+            match (&starts[to]) {
+                Option::Some(known) => { this.require(!this.live.intersect(&known), f"the jump to bb{to} leaves storage started that another way there does not"); }
+                Option::None        => { }
+            }
+        }
     }
 
     private start_at(mut &this, starts: &[Option<BitSet>], block: i64) -> void {
@@ -294,7 +313,7 @@ type struct MirVerifier {
             MirConstantValue::Character(_) => { held == TypeKind::Char }
             MirConstantValue::String(_, _) => { held == TypeKind::String }
             MirConstantValue::Unit         => { held == TypeKind::Unit || held == TypeKind::Void }
-            MirConstantValue::Global(_)    => { held == TypeKind::Pointer }
+            MirConstantValue::Global(_) | MirConstantValue::Location(_, _) => { held == TypeKind::Pointer }
             MirConstantValue::Null         => { Conversion::is_address(held) || held == TypeKind::Object }
             MirConstantValue::Function(_) | MirConstantValue::Lambda(_) => { held == TypeKind::Function }
         };
@@ -467,7 +486,7 @@ type struct MirVerifier {
                 this.require(!this.live.contains(local.index as i64), f"the storage of _{local.index} starts twice");
             }
             MirStatementKind::StorageDead(local) => {
-                this.require(this.is_local(local) && this.bounded[local.index as i64], f"the storage of _{local.index} ends and never starts");
+                this.require(this.is_local(local) && this.live.contains(local.index as i64), f"the storage of _{local.index} ends where it may not have started");
             }
             MirStatementKind::BeginArguments(local) | MirStatementKind::EndArguments(local) => {
                 this.used(local);
@@ -502,11 +521,7 @@ type struct MirVerifier {
                 }
             }
             MirTerminatorKind::Call(call) => { this.call(&call); }
-            MirTerminatorKind::Drop(drop) => {
-                // One that may hold nothing may have no storage either.
-                if (this.body.phase.drops_are_conditional() && drop.place.is_local() && this.is_local(drop.place.local)) { return; }
-                this.place(&drop.place);
-            }
+            MirTerminatorKind::Drop(drop) => { this.place(&drop.place); }
             MirTerminatorKind::Assert(made) => {
                 this.expect(this.operand(&made.condition), this.arena.get_bool(), "the condition");
                 match (&made.check) {
@@ -528,7 +543,7 @@ type struct MirVerifier {
             Option::None       => { return; }
         };
         match (&call.callee) {
-            MirCallee::Function(entry)     => { this.arguments(&call.arguments, this.ctx.decl_index.entry_signature(entry), result); }
+            MirCallee::Function(entry)     => { this.arguments(&call.arguments, this.ctx.decl_index.call_signature(entry, this.arena), result); }
             MirCallee::Intrinsic(_, entry) => { this.arguments(&call.arguments, this.ctx.decl_index.entry_signature(entry), result); }
             MirCallee::Value(value)        => {
                 match (this.operand(&value)) {

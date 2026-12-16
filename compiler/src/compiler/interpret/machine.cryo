@@ -15,23 +15,52 @@ namespace compiler::interpret::machine;
 import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, ImplBlock, MethodDecl };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::interpret::float::{ FloatValue };
 import compiler::interpret::integer::{ IntegerKind, IntegerOperation, TrueValue };
 import compiler::interpret::layout::{ Layout };
-import compiler::interpret::memory::{ AccessFault, Address, AllocationKind, Element, Memory, Scalar };
+import compiler::interpret::memory::{ AccessFault, Address, AllocationKind, CellState, Element, Memory, Scalar };
 import compiler::interpret::outcome::{ Stop };
+import compiler::passes::type_lowering::{ TypeLoweringPasses };
 import compiler::resolver::decl_index::{ OverloadId };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
+import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId, DefKey };
 import compiler::types::{ FloatKind, TypeKind };
+import compiler::types::ownership::{ OwnershipQuery };
+import compiler::types::trait_checker::{ TraitChecker };
+import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
 import std::collections::hashmap::{ HashMap };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
+import std::core::hash::{ Hash };
+
+/// Where a value lies, and its type.
+type struct Located {
+    address: Address;
+    held:    TypeRef;
+}
+
+/// A place in the source and the function it is in, by where the compiler
+/// keeps their texts.
+type struct LocationKey with [Eq, Hash] {
+    file:   u64;
+    line:   u32;
+    column: u32;
+    inside: u64;
+}
 
 /// A machine rule's argument: its value and its type as given at the call.
 type struct MachineArgument {
     value:         Scalar;
     argument_type: TypeRef;
+}
+
+/// The arguments a variadic call passed past the parameters, and how many
+/// of them have been read.
+type struct ArgumentList {
+    values: [MachineArgument];
+    read:   i64;
 }
 
 type struct Machine {
@@ -51,23 +80,34 @@ type struct Machine {
     /// The read-only bytes made for each text of the program, by where the
     /// compiler keeps the text.
     literals:     HashMap<u64, i64>;
+    /// The `Location` made for each place of the program.
+    locations:    HashMap<LocationKey, i64>;
     /// The storage of each module-level variable reached so far.
     globals:      HashMap<DefKey, i64>;
+    lists:        [ArgumentList];
+    /// The last panic a call caught, for the runtime's accessors.
+    caught:       Option<Stop>;
 
     /// A machine for the program analysed in `ctx`, stopping after
     /// `step_limit` steps.
     static new(ctx: mut CompilationContext*, step_limit: u64) -> Machine {
+        // The types made since the program was analysed have no layout yet.
+        TypeLoweringPasses::lower_arena(ctx, ctx.type_arena);
         return Machine {
             ctx: ctx, layout: Layout::new(ctx.type_arena), memory: Memory::new(),
             output: String::new(), errors: String::new(), error_stream: Address::null(),
             steps: 0, step_limit: step_limit, random_state: 0,
-            literals: HashMap::<u64, i64>::new(), globals: HashMap::<DefKey, i64>::new(),
+            literals: HashMap::<u64, i64>::new(), locations: HashMap::<LocationKey, i64>::new(), globals: HashMap::<DefKey, i64>::new(),
+            lists: [], caught: Option::None,
         };
     }
 
     /// The steps a run takes before it is stopped, unless the command
     /// line says otherwise.
     const DEFAULT_STEP_LIMIT: u64 = 200000000;
+
+    /// How deep calls may nest before a run is refused.
+    const DEEPEST_CALL: i64 = 4096;
 
     /// Count one step, refusing to go past the limit.
     step(mut &this, span: SourceSpan) -> Result<(), Stop> {
@@ -142,8 +182,17 @@ type struct Machine {
     /// the first time takes `t` as its element type.  Null is refused.
     reach(mut &this, address: Address, t: TypeRef, span: SourceSpan) -> Result<Address, Stop> {
         if (address.is_null()) { return Result::Err(Machine::fault(AccessFault::NullAddress, span)); }
-        this.memory.shape(address.allocation, this.layout.element(t));
+        this.shape(address, t);
         return Result::Ok(address);
+    }
+
+    /// Give the heap block at `address`, when nothing typed has reached it,
+    /// elements of `t`; of what a fixed array holds, for one, since a block
+    /// holds any number of them.
+    shape(mut &this, address: Address, t: TypeRef) -> void {
+        mut element: TypeRef = t;
+        while (this.layout.kind_of(element) == TypeKind::Array) { element = this.layout.type_of(element).as_array().element; }
+        this.memory.shape(address.allocation, this.layout.element(element));
     }
 
     /// The number of the variant the enum value at `place` holds.
@@ -212,6 +261,69 @@ type struct Machine {
         };
     }
 
+    // ---- Ownership ----
+
+    is_copy(&this, t: TypeRef) -> boolean {
+        return OwnershipQuery::is_copy(this.ctx.type_arena, this.ctx.generic_registry, this.ctx.intern_table, t);
+    }
+
+    needs_drop(&this, t: TypeRef) -> boolean {
+        return OwnershipQuery::needs_drop(this.ctx.type_arena, this.ctx.generic_registry, this.ctx.intern_table, t);
+    }
+
+    /// The `drop` of the `Drop` implementation for `t`, or null when `t`
+    /// has none: the implementation the trait checker selects for `t`, and
+    /// in it the method at the trait's `drop` slot.
+    destructor_of(&this, t: TypeRef) -> FunctionDecl* {
+        if (this.is_copy(t)) { return null; }
+        const drop_method: DefId = this.ctx.generic_registry.wellknown(LangItem::DropDrop);
+        if (!drop_method.is_valid()) { return null; }
+        const checker: TraitChecker = TraitChecker::new(this.ctx.type_arena, this.ctx.generic_registry,
+            this.ctx.intern_table, this.ctx.diagnostics, this.ctx.type_resolver);
+        const block: mut ImplBlock* = checker.select_impl(this.ctx.defs.parent_of(drop_method), t, 0);
+        if (block == null) { return null; }
+        const method_decl: DeclarationNode* = this.ctx.generic_registry.trait_item_method(block,
+            this.ctx.generic_registry.trait_item_position(drop_method));
+        if (method_decl == null) { return null; }
+        const method: MethodDecl* = DeclarationNode::method_of(method_decl);
+        if (method == null) { return null; }
+        return DeclarationNode::fn_of(method.func);
+    }
+
+    /// The parts of the value of type `t` at `place` that are released
+    /// after it, in the order they are: a struct's fields, a tuple's and an
+    /// array's elements, what the variant an enum holds carries.  A union
+    /// has none, since nothing says which of its members it holds.
+    parts(&this, place: Address, t: TypeRef, span: SourceSpan) -> Result<[Located], Stop> {
+        mut found: [Located] = [];
+        const held: Type* = this.layout.type_of(t);
+        match (held.kind) {
+            TypeKind::Struct | TypeKind::Tuple => {
+                if (held.kind == TypeKind::Struct && held.as_struct().is_union) { return Result::Ok(found); }
+                for (mut i: i64 = 0; i < this.layout.field_count(t); i++) {
+                    found.push(Located { address: place.plus(this.layout.field_offset(t, i)), held: this.layout.field_type(t, i) });
+                }
+            }
+            TypeKind::Enum => {
+                match (this.memory.state(place)) {
+                    CellState::Holding => { }
+                    _                  => { return Result::Ok(found); }
+                }
+                const variant: i64 = this.variant_of(place, span)?;
+                for (mut i: i64 = 0; i < this.layout.payload_count(t, variant); i++) {
+                    found.push(Located { address: place.plus(this.layout.payload_offset(t, variant, i)), held: this.layout.payload_type(t, variant, i) });
+                }
+            }
+            TypeKind::Array => {
+                const element: TypeRef = held.as_array().element;
+                const each: i64 = this.layout.cells(element);
+                for (mut i: i64 = 0; i < held.as_array().size; i++) { found.push(Located { address: place.plus(i * each), held: element }); }
+            }
+            _ => { }
+        }
+        return Result::Ok(found);
+    }
+
     // ---- Trait objects ----
 
     /// The function a trait object whose table is `table` runs for the
@@ -250,9 +362,11 @@ type struct Machine {
             IntrinsicKind::Call        => { this.foreign(entry, values, result, span) }
             IntrinsicKind::Panic       => {
                 const message: String = this.c_string(this.address_argument(values, 0, span)?, span)?;
-                Result::Err(Stop::panic(message, span))
+                Result::Err(Stop::panic(message, this.location_argument(values, 1, span)?))
             }
-            IntrinsicKind::Trap        => { Result::Err(Machine::panic("trap", span)) }
+            IntrinsicKind::VaArgI32 | IntrinsicKind::VaArgU32 | IntrinsicKind::VaArgI64 | IntrinsicKind::VaArgU64
+            | IntrinsicKind::VaArgF64 | IntrinsicKind::VaArgPtr | IntrinsicKind::VaArgString => { this.next_argument(values, result, span) }
+            IntrinsicKind::Trap        => { Result::Err(Machine::panic("trap", span).aborting()) }
             IntrinsicKind::Bswap16     => { this.integer_result(IntegerKind::new(16, false).byte_swapped(this.integer_argument(values, 0, span)?), result, span) }
             IntrinsicKind::Bswap32     => { this.integer_result(IntegerKind::new(32, false).byte_swapped(this.integer_argument(values, 0, span)?), result, span) }
             IntrinsicKind::Bswap64     => { this.integer_result(IntegerKind::new(64, false).byte_swapped(this.integer_argument(values, 0, span)?), result, span) }
@@ -346,8 +460,22 @@ type struct Machine {
                 this.integer_result(text.length() as u64, result, span)
             }
             "printf" => {
-                const written: i64 = this.print_formatted(values, span)?;
-                this.integer_result(written as u64, result, span)
+                const text: String = this.formatted(values, 0, span)?;
+                this.output.append(text.as_str());
+                this.integer_result(text.length() as u64, result, span)
+            }
+            "vprintf" => {
+                const text: String = this.formatted(&this.listed_arguments(values, 0, span)?, 0, span)?;
+                this.output.append(text.as_str());
+                this.integer_result(text.length() as u64, result, span)
+            }
+            "vasprintf" => {
+                const text: String = this.formatted(&this.listed_arguments(values, 1, span)?, 0, span)?;
+                const block: Address = Address::at(this.memory.allocate_heap(text.length() + 1), 0);
+                this.memory.shape(block.allocation, this.layout.byte());
+                this.write_text(block, text.as_str());
+                this.store(this.address_argument(values, 0, span)?, Scalar::Pointer(block), span)?;
+                this.integer_result(text.length() as u64, result, span)
             }
             "putchar" => {
                 const byte: i64 = this.count_argument(values, 0, span)?;
@@ -355,6 +483,8 @@ type struct Machine {
                 this.integer_result(byte as u64, result, span)
             }
             "fflush" => { this.integer_result(0, result, span) }
+            // The streams hold the bytes written to them in every mode.
+            "_setmode" => { this.integer_result(0, result, span) }
             // The standard error stream: `fdopen` of its descriptor answers the
             // stream's address, and `fwrite` and `fputc` through it write to
             // the run's standard error.
@@ -397,6 +527,9 @@ type struct Machine {
             // The host's console queries: a run's standard output is never a
             // console, so it is the same bytes on every host.
             "_get_osfhandle" | "GetConsoleMode" => { this.integer_result(0, result, span) }
+            "__cryo_panic_taken_message" => { Machine::address_result(this.text(this.caught_panic(span)?.message.as_str())) }
+            "__cryo_panic_taken_file"    => { Machine::address_result(this.text(Str::new(this.caught_panic(span)?.span.file))) }
+            "__cryo_panic_taken_line"    => { this.integer_result(this.caught_panic(span)?.span.start_line as u64, result, span) }
             _ => { Result::Err(Stop::not_covered(f"the foreign function `{symbol}`", span)) }
         };
     }
@@ -452,10 +585,88 @@ type struct Machine {
         };
     }
 
+    /// Where the `Location` argument at `index` says it is.
+    private location_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<SourceSpan, Stop> {
+        const place: Address = this.address_argument(values, index, span)?;
+        const t: TypeRef = values[index].argument_type;
+        const file: Address = match (this.load(place.plus(this.layout.field_offset(t, 0)), span)?) {
+            Scalar::Pointer(text) => { text }
+            _ => { return Result::Err(Machine::violation("a location whose file is no text", span)); }
+        };
+        mut numbers: [u32] = [];
+        for (mut field: i64 = 1; field <= 2; field++) {
+            numbers.push(match (this.load(place.plus(this.layout.field_offset(t, field)), span)?) {
+                Scalar::Integer(bits, _) => { bits as u32 }
+                value => { return Result::Err(Machine::no_integer_bits(value, "a location whose line is no integer", span)); }
+            });
+        }
+        return Result::Ok(SourceSpan::new(this.c_string(file, span)?.into_raw(), numbers[0], numbers[1], numbers[0], numbers[1]));
+    }
+
+    private caught_panic(&this, span: SourceSpan) -> Result<&Stop, Stop> {
+        return match (&this.caught) {
+            Option::Some(panic) => { Result::Ok(&panic) }
+            Option::None        => { Result::Err(Machine::violation("the payload of a panic read when none was caught", span)) }
+        };
+    }
+
+    // ---- Variadic arguments ----
+
+    /// Keep `values`, what a variadic call passes past the parameters, and
+    /// answer the list that `place` then holds.
+    begin_arguments(mut &this, place: Address, values: [MachineArgument], span: SourceSpan) -> Result<(), Stop> {
+        this.lists.push(ArgumentList { values: values, read: 0 });
+        return this.store(place, Scalar::Arguments(this.lists.length() - 1), span);
+    }
+
+    /// The list that lies where the argument at `index` points.
+    private list_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<i64, Stop> {
+        return match (this.load(this.address_argument(values, index, span)?, span)?) {
+            Scalar::Arguments(list) => { Result::Ok(list) }
+            _ => { Result::Err(Machine::violation("variadic arguments read from a value that holds none", span)) }
+        };
+    }
+
+    /// The next argument of the list `values` names, read as `result`: what
+    /// was passed is of that width and that kind of number, or an address.
+    private next_argument(mut &this, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        const list: i64 = this.list_argument(values, 0, span)?;
+        const next: i64 = this.lists[list].read;
+        if (next >= this.lists[list].values.length()) {
+            return Result::Err(Machine::violation("a variadic argument read past the last one passed", span));
+        }
+        this.lists[list].read = next + 1;
+        const given: Scalar = this.lists[list].values[next].value;
+        match (given) {
+            Scalar::Integer(bits, passed) => {
+                match (this.layout.integer_kind(result)) {
+                    Option::Some(wanted) if (wanted.width == passed.width) => { return this.integer_result(bits, result, span); }
+                    _ => { }
+                }
+            }
+            Scalar::Float(_, FloatKind::F64) if (this.layout.float_kind(result).is_some()) => { return Result::Ok(Option::Some(given)); }
+            Scalar::Pointer(_) if (this.layout.integer_kind(result).is_none() && this.layout.float_kind(result).is_none()) => {
+                return Result::Ok(Option::Some(given));
+            }
+            _ => { }
+        }
+        return Result::Err(Machine::violation("a variadic argument read as another type than was passed", span));
+    }
+
+    /// The arguments of a `printf` whose format is `values`' at `format` and
+    /// whose others are what is left of the list after it.
+    private listed_arguments(mut &this, values: &[MachineArgument], format: i64, span: SourceSpan) -> Result<[MachineArgument], Stop> {
+        const list: i64 = this.list_argument(values, format + 1, span)?;
+        mut all: [MachineArgument] = [values[format]];
+        for (mut i: i64 = this.lists[list].read; i < this.lists[list].values.length(); i++) { all.push(this.lists[list].values[i]); }
+        this.lists[list].read = this.lists[list].values.length();
+        return Result::Ok(all);
+    }
+
     // ---- The allocator ----
 
     /// `free`: the start of a live heap block, or null.
-    private free(mut &this, address: Address, span: SourceSpan) -> Result<(), Stop> {
+    free(mut &this, address: Address, span: SourceSpan) -> Result<(), Stop> {
         if (address.is_null()) { return Result::Ok(()); }
         const allocation: i64 = address.allocation;
         match (this.memory.allocations[allocation].kind) {
@@ -524,9 +735,9 @@ type struct Machine {
 
     /// Give the heap block at `address`, when nothing typed has reached it,
     /// the elements `pointer_type` points at.
-    private shape_as_pointed(mut &this, address: Address, pointer_type: TypeRef) -> void {
+    shape_as_pointed(mut &this, address: Address, pointer_type: TypeRef) -> void {
         const pointee: TypeRef = this.layout.pointee(pointer_type);
-        if (pointee.is_valid()) { this.memory.shape(address.allocation, this.layout.element(pointee)); }
+        if (pointee.is_valid()) { this.shape(address, pointee); }
     }
 
     /// `memcpy` and `memmove`: `bytes` bytes, whole cells of both.  A heap
@@ -550,7 +761,47 @@ type struct Machine {
         }
         const fault: AccessFault = this.memory.copy(target, source, cells);
         if (!fault.is_none()) { return Result::Err(Machine::fault(fault, span)); }
+        this.reread_numbers(target, cells);
         return Result::Ok(());
+    }
+
+    /// Read again, as the numbers `target`'s own type holds, the `cells`
+    /// whose bytes came from numbers of another type.
+    private reread_numbers(mut &this, target: Address, cells: i64) -> void {
+        const element: Element = this.memory.allocations[target.allocation].element;
+        for (mut i: i64 = 0; i < cells; i++) {
+            const at: Address = target.plus(i);
+            const held: TypeRef = this.layout.cell_type(element.element_type, at.offset % element.cells);
+            if (!held.is_valid()) { continue; }
+            const copied: Scalar = match (this.memory.read(at)) {
+                Result::Ok(found) => { found }
+                Result::Err(_)    => { continue; }
+            };
+            const reread: Option<Scalar> = match (copied) {
+                Scalar::Float(value, width) => {
+                    match (this.layout.integer_kind(held)) {
+                        Option::Some(kind) => { Option::Some(Scalar::Integer(kind.reduce(FloatValue::to_bits(value, width)), kind)) }
+                        Option::None       => { Option::None }
+                    }
+                }
+                Scalar::Integer(bits, _) => {
+                    match (this.layout.float_kind(held)) {
+                        Option::Some(width) => { Option::Some(Scalar::Float(FloatValue::from_bits(bits, width), width)) }
+                        Option::None        => {
+                            match (this.layout.integer_kind(held)) {
+                                Option::Some(kind) => { Option::Some(Scalar::Integer(kind.reduce(bits), kind)) }
+                                Option::None       => { Option::None }
+                            }
+                        }
+                    }
+                }
+                _ => { Option::None }
+            };
+            match (reread) {
+                Option::Some(number) => { this.memory.write(at, number); }
+                Option::None         => { }
+            }
+        }
     }
 
     /// `memset`: `bytes` bytes at `target`, whole cells, each set to `byte`.
@@ -661,19 +912,18 @@ type struct Machine {
         return Result::Ok(text);
     }
 
-    /// `printf`: the format's text, each conversion the standard library's
-    /// print path writes replaced by its argument; how many bytes it wrote.
-    private print_formatted(mut &this, values: &[MachineArgument], span: SourceSpan) -> Result<i64, Stop> {
-        const format: String = this.c_string(this.address_argument(values, 0, span)?, span)?;
+    /// What `printf` writes: the text of the format, `values`' at `first`,
+    /// each conversion replaced by the argument it takes.
+    private formatted(&this, values: &[MachineArgument], first: i64, span: SourceSpan) -> Result<String, Stop> {
+        const format: String = this.c_string(this.address_argument(values, first, span)?, span)?;
         const bytes: Str = format.as_str();
-        mut next: i64 = 1;
-        mut written: i64 = 0;
+        mut next: i64 = first + 1;
+        mut written: String = String::new();
         mut i: i64 = 0;
         while (i < bytes.length()) {
             const c: u8 = bytes.byte_at(i).unwrap_or(0);
             if (c != 37) {
-                this.output.push_byte(c);
-                written = written + 1;
+                written.push_byte(c);
                 i = i + 1;
                 continue;
             }
@@ -691,18 +941,15 @@ type struct Machine {
             const conversion: u8 = bytes.byte_at(i).unwrap_or(0);
             i = i + 1;
             if (conversion == 37) {
-                this.output.push_byte(37);
-                written = written + 1;
+                written.push_byte(37);
             } else if (conversion == 99) {
-                this.output.push_byte(this.count_argument(values, next, span)? as u8);
+                written.push_byte(this.count_argument(values, next, span)? as u8);
                 next = next + 1;
-                written = written + 1;
             } else if (conversion == 115) {
                 const address: Address = this.address_argument(values, next, span)?;
                 next = next + 1;
                 const text: String = if (precision >= 0) { this.byte_run(address, precision, span)? } else { this.c_string(address, span)? };
-                written = written + text.length();
-                this.output.append(text.as_str());
+                written.append(text.as_str());
             } else if (conversion == 100 || conversion == 105 || conversion == 117) {
                 if (next >= values.length()) { return Result::Err(Machine::violation("a `printf` conversion with no argument", span)); }
                 const value: TrueValue = match (values[next].value) {
@@ -711,8 +958,7 @@ type struct Machine {
                 };
                 const text: String = if (value.negative) { f"-{value.magnitude}" } else { f"{value.magnitude}" };
                 next = next + 1;
-                written = written + text.length();
-                this.output.append(text.as_str());
+                written.append(text.as_str());
             } else {
                 return Result::Err(Machine::not_covered("this `printf` conversion", span));
             }
@@ -720,14 +966,27 @@ type struct Machine {
         return Result::Ok(written);
     }
 
-    /// Fill `place` with the `Location` of type `t` the call at `span`
-    /// builds: its file, line and column, and an empty function name.
-    write_location(mut &this, place: Address, t: TypeRef, span: SourceSpan) -> Result<(), Stop> {
+    /// The read-only `Location` that names the place `at` in the function
+    /// named `inside`, made once for each place.
+    location(mut &this, at: SourceSpan, inside: string, span: SourceSpan) -> Result<Address, Stop> {
+        const key: LocationKey = LocationKey {
+            file: at.file as u8* as u64, line: at.start_line, column: at.start_col, inside: inside as u8* as u64,
+        };
+        match (this.locations.get(&key)) {
+            Option::Some(made) => { return Result::Ok(Address::at(made, 0)); }
+            Option::None       => { }
+        }
+        const t: TypeRef = this.ctx.decl_index.type_of_def(this.ctx.generic_registry.wellknown(LangItem::Location));
         const number: IntegerKind = IntegerKind::new(32, false);
-        this.store(place.plus(this.layout.field_offset(t, 0)), Scalar::Pointer(this.literal(span.file, Str::new(span.file).length())), span)?;
-        this.store(place.plus(this.layout.field_offset(t, 1)), Scalar::Integer(span.start_line as u64, number), span)?;
-        this.store(place.plus(this.layout.field_offset(t, 2)), Scalar::Integer(span.start_col as u64, number), span)?;
-        return this.store(place.plus(this.layout.field_offset(t, 3)), Scalar::Pointer(this.literal("", 0)), span);
+        const place: Address = this.allocate(t, AllocationKind::Stack);
+        const file: Address = this.text(Str::new(this.ctx.program_file_names.name_of(at.file)));
+        this.store(place.plus(this.layout.field_offset(t, 0)), Scalar::Pointer(file), span)?;
+        this.store(place.plus(this.layout.field_offset(t, 1)), Scalar::Integer(at.start_line as u64, number), span)?;
+        this.store(place.plus(this.layout.field_offset(t, 2)), Scalar::Integer(at.start_col as u64, number), span)?;
+        this.store(place.plus(this.layout.field_offset(t, 3)), Scalar::Pointer(this.text(Str::new(inside))), span)?;
+        this.memory.seal(place.allocation);
+        this.locations.insert(key, place.allocation);
+        return Result::Ok(place);
     }
 
     /// The read-only bytes of `text`, `length` of them, and a zero byte
@@ -739,15 +998,26 @@ type struct Machine {
             Option::Some(made) => { return Address::at(made, 0); }
             Option::None       => { }
         }
-        const allocation: i64 = this.memory.allocate(this.layout.byte(), length + 1, AllocationKind::Stack);
+        const made: Address = this.text(Str::from_raw(bytes, length));
+        this.literals.insert(key, made.allocation);
+        return made;
+    }
+
+    /// New read-only bytes: `written`, and a zero byte after it.
+    text(mut &this, written: Str) -> Address {
+        const made: Address = Address::at(this.memory.allocate(this.layout.byte(), written.length() + 1, AllocationKind::Stack), 0);
+        this.write_text(made, written);
+        this.memory.seal(made.allocation);
+        return made;
+    }
+
+    /// Put the bytes of `written` at `at`, and a zero byte after them.
+    private write_text(mut &this, at: Address, written: Str) -> void {
         const byte: IntegerKind = IntegerKind::new(8, false);
-        for (mut i: i64 = 0; i < length; i++) {
-            this.memory.write(Address::at(allocation, i), Scalar::Integer(bytes[i] as u64, byte));
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            this.memory.write(at.plus(i), Scalar::Integer(written.byte_at(i).unwrap_or(0) as u64, byte));
         }
-        this.memory.write(Address::at(allocation, length), Scalar::Integer(0, byte));
-        this.memory.seal(allocation);
-        this.literals.insert(key, allocation);
-        return Address::at(allocation, 0);
+        this.memory.write(at.plus(written.length()), Scalar::Integer(0, byte));
     }
 
     /// The longest C string the machine reads before it judges the bytes

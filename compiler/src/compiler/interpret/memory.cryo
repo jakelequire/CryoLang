@@ -8,6 +8,7 @@ import compiler::interpret::integer::{ IntegerKind };
 import compiler::resolver::decl_index::{ OverloadId };
 import compiler::ast::expression::{ LambdaExpr };
 import compiler::ast::declaration::{ ImplBlock };
+import compiler::mir::body::{ MirBody };
 import compiler::types::{ FloatKind };
 import compiler::types::type_ref::{ TypeRef };
 
@@ -84,9 +85,13 @@ type enum Scalar {
     /// lambda, whose body a call runs.  A closure that captures is a value
     /// of the struct the type checker made for it, an aggregate.
     Lambda(LambdaExpr*);
+    /// The same, run from its MIR.
+    Routine(MirBody*);
     /// A trait object: the address it borrows and the implementation
     /// whose methods its table holds.
     Object(Address, ImplBlock*);
+    /// What a variadic call passed past the parameters: the machine's list.
+    Arguments(i64);
 }
 
 /// What a cell holds.
@@ -100,6 +105,10 @@ type enum CellState {
 type struct Cell {
     state: CellState;
     value: Scalar;
+
+    static holding(value: Scalar) -> Cell { return Cell { state: CellState::Holding, value: value }; }
+
+    static uninitialised() -> Cell { return Cell { state: CellState::Uninitialised, value: Scalar::Boolean(false) }; }
 }
 
 /// What kind of storage an allocation is, which decides how it ends.
@@ -176,7 +185,7 @@ type struct Memory {
         const start: i64 = this.cells.length();
         const length: i64 = count * element.cells;
         for (mut i: i64 = 0; i < length; i++) {
-            this.cells.push(Cell { state: CellState::Uninitialised, value: Scalar::Boolean(false) });
+            this.cells.push(Cell::uninitialised());
         }
         this.allocations.push(Allocation {
             start: start, length: length, live: true, kind: kind,
@@ -208,7 +217,7 @@ type struct Memory {
         const count: i64 = this.allocations[allocation].bytes / element.bytes;
         const start: i64 = this.cells.length();
         for (mut i: i64 = 0; i < count * element.cells; i++) {
-            this.cells.push(Cell { state: CellState::Uninitialised, value: Scalar::Boolean(false) });
+            this.cells.push(Cell::uninitialised());
         }
         this.allocations[allocation].start = start;
         this.allocations[allocation].length = count * element.cells;
@@ -277,7 +286,7 @@ type struct Memory {
             _ => { }
         }
         const index: i64 = allocation.start + address.offset;
-        this.cells[index] = Cell { state: CellState::Holding, value: value };
+        this.cells[index] = Cell::holding(value);
         return AccessFault::None;
     }
 
@@ -294,6 +303,41 @@ type struct Memory {
                 this.cells[start + i].state = CellState::Moved;
             }
         }
+    }
+
+    /// Whether any of the `cells` cells from `address`, which must be
+    /// accessible, holds a value.
+    holds_any(&this, address: Address, cells: i64) -> boolean {
+        for (mut i: i64 = 0; i < cells; i++) {
+            match (this.state(address.plus(i))) {
+                CellState::Holding => { return true; }
+                _ => { }
+            }
+        }
+        return false;
+    }
+
+    /// The `cells` cells from `address`, states and all.
+    run(&this, address: Address, cells: i64) -> Result<[Cell], AccessFault> {
+        const fault: AccessFault = this.check(address, cells);
+        if (!fault.is_none()) { return Result::Err(fault); }
+        const start: i64 = this.allocations[address.allocation].start + address.offset;
+        mut found: [Cell] = [];
+        for (mut i: i64 = 0; i < cells; i++) { found.push(this.cells[start + i]); }
+        return Result::Ok(found);
+    }
+
+    /// Put `values` in the cells from `address` on, states and all.
+    put(mut &this, address: Address, values: &[Cell]) -> AccessFault {
+        const fault: AccessFault = this.check(address, values.length());
+        if (!fault.is_none()) { return fault; }
+        match (this.allocations[address.allocation].kind) {
+            AllocationKind::Literal => { return AccessFault::ReadOnly; }
+            _ => { }
+        }
+        const start: i64 = this.allocations[address.allocation].start + address.offset;
+        for (mut i: i64 = 0; i < values.length(); i++) { this.cells[start + i] = values[i]; }
+        return AccessFault::None;
     }
 
     /// Copy `cells` cells from `source` to `target`, states and all: an

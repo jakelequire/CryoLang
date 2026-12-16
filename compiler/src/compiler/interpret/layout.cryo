@@ -5,10 +5,8 @@
 /// in declaration order, a fixed array its element's cells times its
 /// length, a tuple its elements', an enum one cell for its variant then the
 /// largest payload's cells.  Bytes are what `sizeof` answers and what the
-/// allocator is asked for; the interpreter computes them by the layout
-/// rules of docs/cryo.md section 16.3 (each member at the next multiple of
-/// its alignment, the whole padded to the largest alignment), since type
-/// lowering, which records them for code generation, has not run.
+/// allocator is asked for, and are the ones type lowering recorded for code
+/// generation.
 
 namespace compiler::interpret::layout;
 
@@ -20,6 +18,7 @@ import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
 import compiler::types::user_defined::{ EnumType, StructType };
 import compiler::types::compound::{ ArrayType, TupleType };
+import std::math;
 
 type struct Layout {
     arena: TypeArena*;
@@ -284,19 +283,16 @@ type struct Layout {
             _ => { return Option::None; }
         }
         mut rest: i64 = cell;
-        mut offset: i64 = 0;
         for (mut i: i64 = 0; i < this.field_count(t); i++) {
             const member: TypeRef = this.field_type(t, i);
-            offset = Layout::round_up(offset, this.alignment(member));
             const member_cells: i64 = this.cells(member);
             if (rest < member_cells) {
                 return match (this.cell_bytes(member, rest)) {
-                    Option::Some(inside) => { Option::Some(offset + inside) }
+                    Option::Some(inside) => { Option::Some(this.byte_offset(ty, i) + inside) }
                     Option::None => { Option::None }
                 };
             }
             rest = rest - member_cells;
-            offset = offset + this.bytes(member);
         }
         return Option::None;
     }
@@ -322,10 +318,9 @@ type struct Layout {
             _ => { return Option::None; }
         }
         mut cells: i64 = 0;
-        mut offset: i64 = 0;
         for (mut i: i64 = 0; i < this.field_count(t); i++) {
             const member: TypeRef = this.field_type(t, i);
-            offset = Layout::round_up(offset, this.alignment(member));
+            const offset: i64 = this.byte_offset(ty, i);
             if (byte < offset + this.bytes(member)) {
                 return match (this.cells_before(member, byte - offset)) {
                     Option::Some(inside) => { Option::Some(cells + inside) }
@@ -333,7 +328,6 @@ type struct Layout {
                 };
             }
             cells = cells + this.cells(member);
-            offset = offset + this.bytes(member);
         }
         return Option::Some(cells);
     }
@@ -341,107 +335,25 @@ type struct Layout {
     /// How many bytes a value of `t` takes.
     bytes(&this, t: TypeRef) -> i64 {
         const ty: Type* = this.type_of(t);
-        if (ty == null) { return 0; }
-        return match (ty.kind) {
-            TypeKind::Void  => { 0 }
-            TypeKind::Unit  => { 0 }
-            TypeKind::Never => { 0 }
-            TypeKind::Bool  => { 1 }
-            TypeKind::Char  => { 4 }
-            TypeKind::Int   => { (ty.int_kind().bit_width() / 8) as i64 }
-            TypeKind::Float => { (ty.float_kind().bit_width() / 8) as i64 }
-            TypeKind::Array => {
-                const a: ArrayType* = ty.as_array();
-                a.size * this.bytes(a.element)
-            }
-            TypeKind::Struct => { this.struct_bytes(ty.as_struct()) }
-            TypeKind::Tuple => { this.members_bytes(&ty.as_tuple().elements) }
-            TypeKind::Enum => { this.enum_bytes(ty.as_enum()) }
-            TypeKind::Reference => {
-                const size: i64 = if (ty.as_reference().wide) { 16 } else { 8 };
-                size
-            }
-            TypeKind::Object => { 16 }
-            _ => { 8 }
-        };
+        return if (ty == null) { 0 } else { ty.size_bytes() as i64 };
     }
 
     /// The alignment of a value of `t`, in bytes.
     alignment(&this, t: TypeRef) -> i64 {
         const ty: Type* = this.type_of(t);
-        if (ty == null) { return 1; }
-        return match (ty.kind) {
-            TypeKind::Array => { this.alignment(ty.as_array().element) }
-            TypeKind::Struct => {
-                const s: StructType* = ty.as_struct();
-                mut largest: i64 = 1;
-                for (mut i: i64 = 0; i < s.fields.length(); i++) {
-                    const a: i64 = this.alignment(s.fields[i].field_type);
-                    if (a > largest) { largest = a; }
-                }
-                largest
-            }
-            TypeKind::Tuple => {
-                const tuple_type: TupleType* = ty.as_tuple();
-                mut largest: i64 = 1;
-                for (mut i: i64 = 0; i < tuple_type.elements.length(); i++) {
-                    const a: i64 = this.alignment(tuple_type.elements[i]);
-                    if (a > largest) { largest = a; }
-                }
-                largest
-            }
-            TypeKind::Enum => { 8 }
-            TypeKind::Reference => { 8 }
-            TypeKind::Object => { 8 }
-            _ => {
-                const b: i64 = this.bytes(t);
-                const size: i64 = if (b <= 0) { 1 } else { b };
-                size
-            }
-        };
+        return if (ty == null) { 1 } else { ty.alignment() as i64 };
     }
 
-    struct_bytes(&this, s: StructType*) -> i64 {
-        if (s.is_union) {
-            mut largest: i64 = 0;
-            mut align: i64 = 1;
-            for (mut i: i64 = 0; i < s.fields.length(); i++) {
-                const b: i64 = this.bytes(s.fields[i].field_type);
-                const a: i64 = this.alignment(s.fields[i].field_type);
-                if (b > largest) { largest = b; }
-                if (a > align) { align = a; }
-            }
-            return Layout::round_up(largest, align);
+    /// The byte at which member `index` of the struct or tuple `owner`
+    /// starts.
+    private byte_offset(&this, owner: Type*, index: i64) -> i64 {
+        if (owner.kind == TypeKind::Struct) { return owner.as_struct().fields[index].offset as i64; }
+        const elements: &[TypeRef] = &owner.as_tuple().elements;
+        mut offset: u64 = 0;
+        for (mut i: i64 = 0; i <= index; i++) {
+            offset = math::align_up(offset, this.alignment(elements[i]) as u64);
+            if (i < index) { offset = offset + this.bytes(elements[i]) as u64; }
         }
-        mut types: [TypeRef] = [];
-        for (mut i: i64 = 0; i < s.fields.length(); i++) { types.push(s.fields[i].field_type); }
-        return this.members_bytes(&types);
-    }
-
-    /// The bytes of members laid out in order, each at the next multiple
-    /// of its alignment, the whole padded to the largest alignment.
-    members_bytes(&this, members: &[TypeRef]) -> i64 {
-        mut offset: i64 = 0;
-        mut align: i64 = 1;
-        for (mut i: i64 = 0; i < members.length(); i++) {
-            const a: i64 = this.alignment(members[i]);
-            offset = Layout::round_up(offset, a) + this.bytes(members[i]);
-            if (a > align) { align = a; }
-        }
-        return Layout::round_up(offset, align);
-    }
-
-    enum_bytes(&this, e: EnumType*) -> i64 {
-        mut largest: i64 = 0;
-        for (mut v: i64 = 0; v < e.variants.length(); v++) {
-            const b: i64 = this.members_bytes(&e.variants[v].payload_types);
-            if (b > largest) { largest = b; }
-        }
-        return Layout::round_up(8 + largest, 8);
-    }
-
-    static round_up(value: i64, align: i64) -> i64 {
-        if (align <= 1) { return value; }
-        return ((value + align - 1) / align) * align;
+        return offset as i64;
     }
 }

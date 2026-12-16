@@ -8,9 +8,10 @@ import compiler::ast::declaration::{ DeclarationNode, DeclKind, FunctionDecl, In
 import compiler::ast::expression::{ CallExpr, ExpressionNode, MemberAccessExpr, ScopeResolutionExpr };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::hir::body::{ ExpressionId };
-import compiler::hir::expression::{ BorrowOrigin, HirCall, HirCallee, HirExpressionKind };
+import compiler::hir::conversion::{ Conversion };
+import compiler::hir::expression::{ BorrowOrigin, HirCall, HirCallee, HirExpressionKind, HirLiteral };
 import compiler::hir::lowering::{ HirLowering, LoweringFailure };
-import compiler::resolver::decl_index::{ OverloadId };
+import compiler::resolver::decl_index::{ DeclarationIndex, OverloadId };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId };
@@ -82,8 +83,43 @@ implement struct HirLowering {
             arguments.push(this.argument(call.arguments[i], DeclarationNode::var_of(parameters[bound + i]).resolved_type)?);
         }
         const kind: IntrinsicKind = this.ctx.decl_index.entry_intrinsic_kind(entry);
-        const callee: HirCallee = if (kind == IntrinsicKind::Call) { HirCallee::Function(entry) } else { HirCallee::Intrinsic(kind, entry) };
-        return Result::Ok(this.add(HirExpressionKind::Call(HirCall { callee: callee, arguments: arguments }), node.resolved_type, node));
+        if (kind == IntrinsicKind::Call) { return Result::Ok(this.call_function(entry, arguments, node.resolved_type, node)); }
+        if (kind == IntrinsicKind::Location) {
+            const place: ExpressionId = this.dereferenced(this.location(this.arena.get_pointer_to(node.resolved_type), node), node)?;
+            return Result::Ok(this.read(place, node));
+        }
+        return Result::Ok(this.add(HirExpressionKind::Call(HirCall {
+            callee: HirCallee::Intrinsic(kind, entry), arguments: arguments,
+        }), node.resolved_type, node));
+    }
+
+    /// A call of the function `entry`, given `arguments` and, when it
+    /// reports its caller's location, the one of `node`.
+    call_function(mut &this, entry: OverloadId, arguments: [ExpressionId], result: TypeRef, node: ExpressionNode*) -> ExpressionId {
+        mut given: [ExpressionId] = arguments;
+        if (this.ctx.decl_index.caller_located(entry)) {
+            given.push(this.location(DeclarationIndex::caller_location_type(this.arena), node));
+        }
+        return this.add(HirExpressionKind::Call(HirCall { callee: HirCallee::Function(entry), arguments: given }), result, node);
+    }
+
+    /// The address, as a `wanted`, of the `Location` that `node` makes or
+    /// passes: its own place, or inside a `![caller_location]` function the
+    /// one its caller passed, so that a chain of them reports the first call
+    /// outside the chain.  Null in a program that declares no `Location`.
+    private location(mut &this, wanted: TypeRef, node: ExpressionNode*) -> ExpressionId {
+        match (this.caller_location) {
+            Option::Some(caller) => {
+                const held: TypeRef = this.body.local(caller).local_type;
+                const address: ExpressionId = this.add(HirExpressionKind::Copy(this.local_place(caller, node)), held, node);
+                if (held.equals(wanted)) { return address; }
+                return this.add(HirExpressionKind::Convert(address, Conversion::Address), wanted, node);
+            }
+            Option::None => { }
+        }
+        const declared: boolean = this.ctx.generic_registry.wellknown(LangItem::Location).is_valid();
+        const literal: HirLiteral = if (declared) { HirLiteral::Location(node.span, this.inside) } else { HirLiteral::Null };
+        return this.add(HirExpressionKind::Literal(literal), wanted, node);
     }
 
     /// `object` as the receiver `parameter`: the value the method is

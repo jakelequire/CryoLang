@@ -8,7 +8,7 @@ import compiler::hir::body::{
     ExpressionId, HirPattern, HirPatternKind, HirStatement, HirStatementKind, LoopId, PatternId, ScopeId
 };
 import compiler::hir::expression::{
-    AssemblyPiece, HirAssembly, HirBlock, HirExpression, HirExpressionKind, HirIf, HirLiteral, HirLoop, UnaryOperation
+    AssemblyPiece, HirAssembly, HirBlock, HirExpression, HirExpressionKind, HirIf, HirLiteral, HirLoop, HirReturn, UnaryOperation
 };
 import compiler::mir::body::{ MirBlockId, MirLocalId };
 import compiler::mir::builder::{ BuildLoop, MirBuilder };
@@ -70,7 +70,7 @@ implement struct MirBuilder {
                 match (initializer) {
                     Option::Some(value) => { this.give(declared, value, scope); }
                     Option::None        => {
-                        if (this.needs_release(this.body.local(declared).local_type)) { this.schedule(scope, ScheduledKind::Release(declared)); }
+                        if (this.needs_release(this.body.local(declared).local_type)) { this.schedule(scope, ScheduledKind::Release(MirPlace::of(declared))); }
                     }
                 }
             }
@@ -90,10 +90,13 @@ implement struct MirBuilder {
             HirPatternKind::Binding(name, _) => {
                 const declared: MirLocalId = this.declare(name);
                 this.assign(MirPlace::of(declared), MirRvalue::Use(this.read(whole, taken.matched_type)));
-                if (this.needs_release(taken.matched_type)) { this.schedule(this.source.local(name).scope, ScheduledKind::Release(declared)); }
+                if (this.needs_release(taken.matched_type)) { this.schedule(this.source.local(name).scope, ScheduledKind::Release(MirPlace::of(declared))); }
             }
             HirPatternKind::Fields(parts) => {
                 for (mut i: i64 = 0; i < parts.length(); i++) { this.take_apart(parts[i].pattern, whole.field(parts[i].field)); }
+                // A struct taken apart gives every field away, and its own
+                // `Drop` does not run; a tuple releases what `_` leaves.
+                if (this.arena.kind_of(taken.matched_type) == TypeKind::Struct) { this.unschedule(whole.local); }
             }
             _ => { }
         }
@@ -109,7 +112,7 @@ implement struct MirBuilder {
         if (this.needs_release(held)) {
             const place: MirPlace = this.place(target, true);
             const made: MirLocalId = this.unscheduled(held);
-            this.push(MirStatementKind::StorageLive(made));
+            this.start_with(scope, made);
             this.give(made, value, scope);
             this.unschedule(made);
             const displaces: boolean = this.displaces(&place);
@@ -260,14 +263,18 @@ implement struct MirBuilder {
         this.terminate(MirTerminatorKind::Goto(if (continues) { left.next } else { left.after }));
     }
 
-    return_with(mut &this, value: Option<ExpressionId>) -> void {
-        match (value) {
+    return_with(mut &this, leaving: &HirReturn) -> void {
+        match (leaving.value) {
             Option::Some(result) => {
                 if (this.has_value(this.source.result)) { this.into(MirPlace::of(MirLocalId::result()), result); } else { this.effect(result); }
             }
             Option::None => { }
         }
         this.exit_to(0);
+        match (leaving.after) {
+            Option::Some(deferred) => { this.past_every_scope(deferred); }
+            Option::None           => { }
+        }
         this.terminate(MirTerminatorKind::Return);
     }
 

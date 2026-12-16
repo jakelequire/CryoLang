@@ -12,7 +12,7 @@ import compiler::ast::statement::{ Stmt };
 import compiler::resolver::decl_index::{ OverloadId };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::interpret::integer::{ IntegerKind };
-import compiler::interpret::machine::{ Machine, MachineArgument };
+import compiler::interpret::machine::{ Located, Machine, MachineArgument };
 import compiler::interpret::interpreter::{ Binding, Flow, Frame, Interpreter, Operand };
 import compiler::interpret::memory::{ Address, AllocationKind, Scalar };
 import compiler::interpret::outcome::{ Stop };
@@ -20,9 +20,6 @@ import compiler::interpret::shared_handles::{ CountedCall };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId };
-import compiler::types::{ TypeKind };
-import compiler::types::trait_checker::{ TraitChecker };
-import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
 
 /// What a call runs: a body to interpret, or a machine rule.
@@ -138,7 +135,7 @@ implement struct Interpreter {
         }
         mut counted: Option<CountedCall> = Option::None;
         if (first == 1) { counted = this.begin_counted(routine, staged[0], span)?; }
-        const returned: Operand = this.call_body(routine.body, staged, this.result_slot(result), result, span)?;
+        const returned: Operand = this.call_body(routine, routine.body, staged, this.result_slot(result), result, span)?;
         match (counted) {
             Option::Some(call) => { this.end_counted(call, returned, span)?; }
             Option::None => { }
@@ -162,11 +159,7 @@ implement struct Interpreter {
             values.push(MachineArgument { value: given, argument_type: arguments[i].resolved_type });
         }
         match (callee.intrinsic) {
-            IntrinsicKind::Location => {
-                const place: Address = this.temporary(result);
-                this.machine.write_location(place, result, span)?;
-                return Result::Ok(Operand::Place(place));
-            }
+            IntrinsicKind::Location => { return Result::Ok(Operand::Place(this.location(span)?)); }
             IntrinsicKind::DropInPlace => {
                 const element: TypeRef = this.machine.layout.pointee(values[0].argument_type);
                 const target: Address = this.machine.reach(this.machine.address_argument(&values, 0, span)?, element, span)?;
@@ -202,6 +195,21 @@ implement struct Interpreter {
         };
     }
 
+    /// The `Location` a `location()` at `span` makes: in a
+    /// `![caller_location]` function the place of the first call outside the
+    /// chain of them that runs.
+    private location(mut &this, span: SourceSpan) -> Result<Address, Stop> {
+        mut at: SourceSpan = span;
+        mut frame: i64 = this.frames.length() - 1;
+        while (frame > 0 && this.frames[frame].function_ != null && this.frames[frame].function_.is_caller_located) {
+            at = this.frames[frame].called_at;
+            frame--;
+        }
+        const inside: FunctionDecl* = this.frames[frame].function_;
+        if (inside == null) { return Result::Err(Machine::not_covered("a location made outside a function with a name", span)); }
+        return this.machine.location(at, this.machine.ctx.located_in(inside), span);
+    }
+
     /// Call the closure `lambda`, which captures nothing, with `arguments`
     /// bound to its parameters.
     call_lambda(mut &this, lambda: LambdaExpr*, arguments: &[mut ExpressionNode*], result: TypeRef,
@@ -213,7 +221,7 @@ implement struct Interpreter {
         for (mut i: i64 = 0; i < arguments.length(); i++) {
             staged.push(this.bind_argument(DeclarationNode::var_of(lambda.parameters[i]), arguments[i], span)?);
         }
-        return this.call_body(lambda.body, staged, this.result_slot(result), result, span);
+        return this.call_body(null, lambda.body, staged, this.result_slot(result), result, span);
     }
 
     /// Where an aggregate result of type `t` goes: a temporary of the
@@ -288,18 +296,19 @@ implement struct Interpreter {
         return Result::Ok(place);
     }
 
-    /// Run a function's or a closure's `body` in a new frame whose
-    /// parameters are `staged`, an aggregate result written to `slot`.  The
+    /// Run the `body` of `function_`, or of a closure with that null, in a new
+    /// frame whose parameters are `staged`, an aggregate result written to `slot`.  The
     /// frame's temporaries, scopes and bindings are released when it ends,
     /// however it ends.
-    call_body(mut &this, body: Stmt*, staged: [Binding], slot: Address, result: TypeRef,
+    call_body(mut &this, function_: FunctionDecl*, body: Stmt*, staged: [Binding], slot: Address, result: TypeRef,
               span: SourceSpan) -> Result<Operand, Stop> {
-        if (this.frames.length() >= Interpreter::DEEPEST_CALL) {
+        if (this.frames.length() >= Machine::DEEPEST_CALL) {
             return Result::Err(Machine::violation("calls nested deeper than the interpreter's limit", span));
         }
         const frame: Frame = Frame {
             binding_base: this.bindings.length(), scope_base: this.scope_marks.length(),
             temporary_base: this.temporaries.length(), return_slot: slot, return_type: result,
+            function_: function_, called_at: span,
         };
         this.frames.push(frame);
         for (mut i: i64 = 0; i < staged.length(); i++) { this.bindings.push(staged[i]); }
@@ -343,7 +352,7 @@ implement struct Interpreter {
             staged.push(this.bind_argument(DeclarationNode::var_of(routine.parameters[i + 1]), arguments[i], span)?);
         }
         const result: TypeRef = expression.resolved_type;
-        return this.call_body(routine.body, staged, this.result_slot(result), result, span);
+        return this.call_body(routine, routine.body, staged, this.result_slot(result), result, span);
     }
 
     /// The trait object `object` evaluates to, through any references to
@@ -382,7 +391,7 @@ implement struct Interpreter {
             this.machine.store(Address::at(allocation, 0), Scalar::Integer(kind.reduce(values[i]), kind), span)?;
             staged.push(Binding { symbol: parameter.sym_id, allocation: allocation, offset: 0, binding_type: parameter.resolved_type, owns: true });
         }
-        return match (this.call_body(routine.body, staged, Address::null(), routine.resolved_return_type, span)?) {
+        return match (this.call_body(routine, routine.body, staged, Address::null(), routine.resolved_return_type, span)?) {
             Operand::Value(Scalar::Pointer(address)) => { Result::Ok(address) }
             _ => { Result::Err(Machine::violation("the `alloc` language item's function gave no address", span)) }
         };
@@ -395,11 +404,11 @@ implement struct Interpreter {
     /// still holds a value (docs/cryo.md section 15.2).  The place holds
     /// nothing afterwards.
     drop_place(mut &this, place: Address, t: TypeRef, span: SourceSpan) -> Result<(), Stop> {
-        if (place.is_null() || !this.needs_drop(t)) { return Result::Ok(()); }
+        if (place.is_null() || !this.machine.needs_drop(t)) { return Result::Ok(()); }
         const cells: i64 = this.machine.layout.cells(t);
-        if (cells == 0 || !this.holds_any(place, cells)) { return Result::Ok(()); }
+        if (cells == 0 || !this.machine.memory.holds_any(place, cells)) { return Result::Ok(()); }
         this.note_shared_drop(place, t);
-        const destructor: FunctionDecl* = this.destructor_of(t);
+        const destructor: FunctionDecl* = this.machine.destructor_of(t);
         if (destructor != null) {
             const receiver: VarDecl* = DeclarationNode::var_of(destructor.parameters[0]);
             const binding: Binding = Interpreter::receiver_in_place(receiver, place, t);
@@ -410,66 +419,16 @@ implement struct Interpreter {
             // the scope being left; the destructor's own calls leave it as
             // it was.
             const pending: Scalar = this.returned;
-            this.call_body(destructor.body, staged, Address::null(), destructor.resolved_return_type, span)?;
+            this.call_body(destructor, destructor.body, staged, Address::null(), destructor.resolved_return_type, span)?;
             this.returned = pending;
             match (counted) {
                 Option::Some(call) => { this.end_counted(call, Operand::Nothing, span)?; }
                 Option::None => { }
             }
         }
-        const ty: Type* = this.machine.layout.type_of(t);
-        match (ty.kind) {
-            TypeKind::Struct => {
-                for (mut i: i64 = 0; i < this.machine.layout.field_count(t); i++) {
-                    this.drop_place(place.plus(this.machine.layout.field_offset(t, i)), this.machine.layout.field_type(t, i), span)?;
-                }
-            }
-            TypeKind::Tuple => {
-                for (mut i: i64 = 0; i < this.machine.layout.field_count(t); i++) {
-                    this.drop_place(place.plus(this.machine.layout.field_offset(t, i)), this.machine.layout.field_type(t, i), span)?;
-                }
-            }
-            TypeKind::Enum => {
-                match (this.machine.memory.read(place)) {
-                    Result::Ok(_) => {
-                        const variant: i64 = this.machine.variant_of(place, span)?;
-                        for (mut i: i64 = 0; i < this.machine.layout.payload_count(t, variant); i++) {
-                            this.drop_place(place.plus(this.machine.layout.payload_offset(t, variant, i)), this.machine.layout.payload_type(t, variant, i), span)?;
-                        }
-                    }
-                    Result::Err(_) => { }
-                }
-            }
-            TypeKind::Array => {
-                const element: TypeRef = ty.as_array().element;
-                const each: i64 = this.machine.layout.cells(element);
-                for (mut i: i64 = 0; i < ty.as_array().size; i++) { this.drop_place(place.plus(i * each), element, span)?; }
-            }
-            _ => { }
-        }
+        const parts: [Located] = this.machine.parts(place, t, span)?;
+        for (mut i: i64 = 0; i < parts.length(); i++) { this.drop_place(parts[i].address, parts[i].held, span)?; }
         this.machine.memory.mark_moved(place, cells);
         return Result::Ok(());
     }
-
-    /// The `drop` of the `Drop` implementation for `t`, or null when `t`
-    /// has none: the implementation the trait checker selects for `t`, and
-    /// in it the method at the trait's `drop` slot.
-    destructor_of(&this, t: TypeRef) -> FunctionDecl* {
-        if (this.is_copy(t)) { return null; }
-        const drop_method: DefId = this.machine.ctx.generic_registry.wellknown(LangItem::DropDrop);
-        if (!drop_method.is_valid()) { return null; }
-        const checker: TraitChecker = TraitChecker::new(this.machine.ctx.type_arena, this.machine.ctx.generic_registry,
-            this.machine.ctx.intern_table, this.machine.ctx.diagnostics, this.machine.ctx.type_resolver);
-        const block: mut ImplBlock* = checker.select_impl(this.machine.ctx.defs.parent_of(drop_method), t, 0);
-        if (block == null) { return null; }
-        const method_decl: DeclarationNode* = this.machine.ctx.generic_registry.trait_item_method(block,
-            this.machine.ctx.generic_registry.trait_item_position(drop_method));
-        if (method_decl == null) { return null; }
-        const method: MethodDecl* = DeclarationNode::method_of(method_decl);
-        if (method == null) { return null; }
-        return DeclarationNode::fn_of(method.func);
-    }
-
-    /// How deep calls may nest before a run is refused.
-    const DEEPEST_CALL: i64 = 4096;
 }

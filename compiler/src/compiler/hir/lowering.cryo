@@ -18,6 +18,7 @@ import compiler::hir::body::{
 };
 import compiler::hir::conversion::{ Conversion };
 import compiler::hir::expression::{ BorrowOrigin, HirExpression, HirExpressionKind };
+import compiler::resolver::decl_index::{ DeclarationIndex };
 import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::types::{ TypeKind };
@@ -54,42 +55,54 @@ type struct HirLowering {
     temporaries: ScopeId;
     /// The loops around what is being lowered, the innermost last.
     loops:       [LoopId];
+    /// A block met that the next `return` runs once it has left every scope.
+    after_return: Option<Stmt*>;
+    /// The function the code being lowered is written in, as a `Location`
+    /// names it.
+    inside:       string;
+    /// The address of its caller's `Location`, in a `![caller_location]`
+    /// function.
+    caller_location: Option<LocalId>;
 
-    private static new(ctx: mut CompilationContext*, owner: BodyOwner, result: TypeRef, span: SourceSpan) -> HirLowering {
+    private static new(ctx: mut CompilationContext*, owner: BodyOwner, result: TypeRef, inside: string, span: SourceSpan) -> HirLowering {
         mut body: HirBody = HirBody::new(owner, ctx.type_arena.concrete(result));
         const outermost: ScopeId = body.add_scope(ScopeKind::Body, Option::None, span);
         return HirLowering {
             ctx: ctx, arena: ctx.type_arena, body: body,
             checker: TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver),
             locals: HashMap::<u64, LocalId>::new(), places: HashMap::<u64, LocalId>::new(),
-            block: outermost, temporaries: outermost, loops: [],
+            block: outermost, temporaries: outermost, loops: [], after_return: Option::None,
+            inside: inside, caller_location: Option::None,
         };
     }
 
     /// The HIR of a function that has a body.
     static lower_function(ctx: mut CompilationContext*, function_: FunctionDecl*) -> Result<HirBody, LoweringFailure> {
         return HirLowering::lower_routine(ctx, BodyOwner::Function(function_.overload_entry), &function_.parameters,
-            function_.fixed_param_count() as i64, function_.resolved_return_type, function_.body);
+            function_.fixed_param_count() as i64, function_.is_caller_located, ctx.located_in(function_),
+            function_.resolved_return_type, function_.body);
     }
 
     /// The HIR of the value a global or a constant starts with.
     static lower_global(ctx: mut CompilationContext*, global: VarDecl*) -> Result<HirBody, LoweringFailure> {
-        mut lowering: HirLowering = HirLowering::new(ctx, BodyOwner::Global(global.def), global.resolved_type, global.initializer.span);
+        mut lowering: HirLowering = HirLowering::new(ctx, BodyOwner::Global(global.def), global.resolved_type, "", global.initializer.span);
         lowering.body.value = lowering.value_as(global.initializer, global.resolved_type)?;
         return Result::Ok(lowering.body);
     }
 
     /// The HIR of a lambda that captures nothing, which is a function with
-    /// no name.
-    static lower_lambda(ctx: mut CompilationContext*, lambda: LambdaExpr*) -> Result<HirBody, LoweringFailure> {
-        return HirLowering::lower_routine(ctx, BodyOwner::Lambda, &lambda.parameters, lambda.parameters.length(), lambda.return_type, lambda.body);
+    /// no name, written in this one.
+    lower_lambda(&this, lambda: LambdaExpr*) -> Result<HirBody, LoweringFailure> {
+        return HirLowering::lower_routine(this.ctx, BodyOwner::Lambda, &lambda.parameters, lambda.parameters.length(), false, this.inside,
+            lambda.return_type, lambda.body);
     }
 
     /// The first `fixed` of `parameters` are what a call passes; one past
-    /// them names a variadic function's other arguments.
+    /// them names a variadic function's other arguments.  A `located`
+    /// function is passed its caller's location after them.
     private static lower_routine(ctx: mut CompilationContext*, owner: BodyOwner, parameters: &[DeclarationNode*], fixed: i64,
-                                 result: TypeRef, statement: Stmt*) -> Result<HirBody, LoweringFailure> {
-        mut lowering: HirLowering = HirLowering::new(ctx, owner, result, statement.span);
+                                 located: boolean, inside: string, result: TypeRef, statement: Stmt*) -> Result<HirBody, LoweringFailure> {
+        mut lowering: HirLowering = HirLowering::new(ctx, owner, result, inside, statement.span);
         for (mut i: i64 = 0; i < parameters.length(); i++) {
             const parameter: VarDecl* = DeclarationNode::var_of(parameters[i]);
             if (parameter == null) { return Result::Err(LoweringFailure::of("a parameter that is no variable", parameters[i].span)); }
@@ -102,6 +115,11 @@ type struct HirLowering {
             const local: LocalId = lowering.declare(parameter.sym_id, name, kind, parameter.resolved_type,
                 parameter.is_mutable, parameters[i].span);
             lowering.body.parameters.push(local);
+        }
+        if (located) {
+            const caller: LocalId = lowering.declare_synthetic(LocalKind::Parameter, DeclarationIndex::caller_location_type(ctx.type_arena), statement.span);
+            lowering.body.parameters.push(caller);
+            lowering.caller_location = Option::Some(caller);
         }
         lowering.body.value = lowering.block_of(statement)?;
         return Result::Ok(lowering.body);
