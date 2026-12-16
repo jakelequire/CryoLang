@@ -210,6 +210,85 @@ implement trait Walk for struct SliceValueCheck {
     }
 }
 
+/// The walk that refuses `void` written as the type of a value (E0104).
+/// `void` says that a function produces no value, so no value has it: not
+/// a variable, a parameter, a field or a variant's payload, and not an
+/// element of an array or a tuple.  It stays what a function returns, what
+/// an untyped pointer points at and a type argument.
+type struct VoidValueCheck {
+    ctx: mut CompilationContext*;
+
+    /// E0104 at `ann`, the written type of `what`, when it is `void` or an
+    /// alias of it.
+    refuse_if_void(mut &this, ann: TypeAnnotation*, what: string) -> void {
+        if (ann == null) { return; }
+        const named: TypeRef = match (*ann) {
+            TypeAnnotation::Primitive(p) => { this.ctx.type_resolver.resolve_primitive(p.name) }
+            TypeAnnotation::Named(n) => {
+                match (n.res) {
+                    ResSlot::Answered(r) => { this.ctx.type_arena.follow_alias(this.ctx.decl_index.type_of_res(r)) }
+                    _                    => { TypeRef::invalid() }
+                }
+            }
+            _ => { TypeRef::invalid() }
+        };
+        const t: Type* = this.ctx.type_arena.lookup(named);
+        if (t == null || t.kind != TypeKind::Void) { return; }
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE,
+            fmt::format("`void` is not the type of a value, so %s cannot have it", what));
+        d = d.at_with_label(annotation_span(ann), "no value has this type");
+        d = d.help("`void` is what a function that produces no value returns; the type of a value that carries nothing is `()`");
+        this.ctx.emit_diagnostic(d);
+    }
+}
+
+implement trait Walk for struct VoidValueCheck {
+    walk_var(mut &this, d: DeclarationNode*, n: mut VarDecl*) -> void {
+        this.refuse_if_void(n.type_annotation, "a variable or a parameter");
+        VarDecl::walk_children(n, this);
+    }
+
+    walk_field(mut &this, d: DeclarationNode*, n: mut FieldDecl*) -> void {
+        this.refuse_if_void(n.type_annotation, "a field");
+        FieldDecl::walk_children(n, this);
+    }
+
+    walk_enum_variant(mut &this, d: DeclarationNode*, n: EnumVariant*) -> void {
+        for (mut i: i64 = 0; i < n.associated_types.length(); i++) {
+            this.refuse_if_void(n.associated_types[i], "a variant's payload");
+        }
+        EnumVariant::walk_children(n, this);
+    }
+
+    /// `ann`'s own parts that are the types of values, at any depth.
+    walk_annotation(mut &this, ann: TypeAnnotation*) -> void {
+        if (ann == null) { return; }
+        match (*ann) {
+            TypeAnnotation::Array(a) => {
+                this.refuse_if_void(a.element, "an array element");
+                this.walk_annotation(a.element);
+            }
+            TypeAnnotation::Tuple(t) => {
+                for (mut i: i64 = 0; i < t.elements.length(); i++) {
+                    this.refuse_if_void(t.elements[i], "a tuple element");
+                    this.walk_annotation(t.elements[i]);
+                }
+            }
+            TypeAnnotation::Function(f) => {
+                for (mut i: i64 = 0; i < f.parameters.length(); i++) {
+                    this.refuse_if_void(f.parameters[i], "a parameter");
+                    this.walk_annotation(f.parameters[i]);
+                }
+                this.walk_annotation(f.return_type);
+            }
+            TypeAnnotation::Pointer(p)   => { this.walk_annotation(p.inner); }
+            TypeAnnotation::Reference(r) => { this.walk_annotation(r.inner); }
+            TypeAnnotation::Generic(g)   => { this.walk_annotations(&g.args); }
+            _ => { }
+        }
+    }
+}
+
 /// The walk that refuses a method of an implementation naming one of the
 /// implementation's parameters that nothing binds for that method (E0322).
 /// A parameter the target does not carry is a method's only when the
@@ -4415,6 +4494,7 @@ type struct TypeResolutionPasses {
             ctx:   ctx,
             slice: ctx.get_generic_registry().wellknown(LangItem::Slice),
         };
+        mut void_values: VoidValueCheck = VoidValueCheck { ctx: ctx };
         for (mut i: i64 = 0; i < root.statements.length(); i++) {
             const stmt: DeclarationNode* = root.statements[i].as_decl();
             if (stmt == null) { continue; }
@@ -4423,6 +4503,7 @@ type struct TypeResolutionPasses {
             TypeResolutionPasses::register_decl_in_index(stmt, ctx, true);
             TypeResolutionPasses::refuse_private_in_signatures(stmt, ctx);
             slice_values.walk_decl(stmt);
+            void_values.walk_decl(stmt);
 
             // Phase 4-specific: resolve and register top-level global variables
             const var_node: mut VarDecl* = DeclarationNode::var_of(stmt);

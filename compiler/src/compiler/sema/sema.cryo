@@ -367,7 +367,7 @@ type struct SemaVisitor {
         this.declare_async_futures(node, main_accepted);
         this.state.current_func = null;
         this.type_unwritten_globals(node);
-        this.state.unbound_variants.clear();
+        this.state.unbound_values.clear();
         const checked_first: [i64] = this.check_undecided_opaque_returns(node);
         for (mut i: i64 = 0; i < node.statements.length(); i++) {
             const stmt: Node = node.statements[i];
@@ -378,7 +378,7 @@ type struct SemaVisitor {
             this.state.current_func = null;
             this.dispatch_top_level(stmt);
         }
-        this.calls.refuse_unbound_variants();
+        this.calls.refuse_unbound_values();
     }
 
     /// Check, before any other item of the module, the body of every
@@ -1960,7 +1960,13 @@ type struct SemaVisitor {
                 this.state.untyped_binding = var_node.name;
                 this.state.untyped_init = var_node.initializer;
             }
+            const unbound_before: i64 = this.state.unbound_values.length();
             mut init_type: TypeRef = this.resolve_expr(var_node.initializer);
+            // A value left untyped because the type written for it was
+            // refused is no second error.
+            if (var_node.type_annotation != null && !var_node.has_resolved_type()) {
+                this.state.unbound_values.truncate(unbound_before);
+            }
             this.state.expected_type = saved_expected;
             this.state.untyped_binding = saved_binding;
             this.state.untyped_init = saved_init;
@@ -2465,7 +2471,11 @@ type struct SemaVisitor {
             // walk that meets it again keeps its object type.
             ExprKind::ObjectConversion(_) => { expr.resolved_type }
             // A `yield` has no type: codegen refuses it.
-            ExprKind::Yield(_) => { TypeRef::invalid() }
+            ExprKind::Yield(_) => {
+                this.ctx.emit_error_at(ErrorCode::E0209_INVALID_OPERATION,
+                    "`yield` is a reserved word: no expression is written with it", expr.span);
+                TypeRef::invalid()
+            }
             ExprKind::Identifier(i) => {
                 this.calls.located_value_checked(expr, this.resolve_identifier(expr, i))
             }
@@ -3578,7 +3588,7 @@ type struct SemaVisitor {
             } else {
                 rhs = this.resolve_expr(bin.right);
             }
-            this.check_assignment_lvalue(bin.left);
+            this.check_written_place(bin.left, bin.op.kind);
             bin.left = this.route_write(bin.left);
             if (bin.op.kind == TokenType::Equal) {
                 this.lambda.refuse_stored_closure(rhs, lhs,
@@ -4094,7 +4104,74 @@ type struct SemaVisitor {
             fmt::format("`%s` is changed, but it is declared without `mut`", name));
     }
 
-    check_assignment_lvalue(mut &this, lhs: ExpressionNode*) -> void {
+    /// The operand `written` that `op`, an assignment, `++` or `--`,
+    /// stores into: refused (E0232) where it is a value and not a place,
+    /// since a value has nowhere to store, and where it is a place its
+    /// binding or the indirection it is reached through does not let write.
+    check_written_place(mut &this, written: ExpressionNode*, op: TokenType) -> void {
+        if (written == null) { return; }
+        if (this.is_place(written)) {
+            this.check_place_writable(written);
+            return;
+        }
+        // One with no type was refused where it failed to type.
+        if (!written.has_resolved_type()) { return; }
+        const what: string = match (written.kind) {
+            ExprKind::Literal(_) => { "a literal" }
+            ExprKind::Call(_)    => { "the result of a call" }
+            ExprKind::Struct(_)  => { "a struct literal" }
+            ExprKind::Tuple(_)   => { "a tuple" }
+            ExprKind::Array(_)   => { "an array literal" }
+            ExprKind::Cast(_)    => { "the result of a cast" }
+            ExprKind::Identifier(i) => { fmt::format("`%s`, which names no variable", this.intern.resolve(i.name)).into_raw() }
+            ExprKind::ScopeResolution(s) => {
+                fmt::format("`%s::%s`, which names no variable", this.intern.resolve(s.scope_name),
+                    this.intern.resolve(s.member_name)).into_raw()
+            }
+            ExprKind::MemberAccess(_) => { "a field of a value no variable holds" }
+            ExprKind::ArrayAccess(_)  => { "an element of a value no variable holds" }
+            _                    => { "a computed value" }
+        };
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0232_INVALID_ASSIGNMENT_TARGET,
+            if (op.is_assignment_op()) {
+                fmt::format("cannot assign to %s; the left-hand side of an assignment must be a place (variable, field, or index)", what)
+            } else {
+                fmt::format("cannot apply `%s` to %s; its operand must be a place (variable, field, or index)", op.to_string(), what)
+            });
+        d = d.at_with_label(written.span, "a value, with nowhere to store");
+        this.ctx.emit_diagnostic(d);
+    }
+
+    /// Whether `e` names storage the program can store into: a variable, a
+    /// dereference, a field or an element reached through an indirection,
+    /// or a field or an element of such a place.  An element read through
+    /// `Index` is one whatever it is read from, since the call returns
+    /// where the element is.
+    is_place(&this, e: ExpressionNode*) -> boolean {
+        return match (e.kind) {
+            ExprKind::Identifier(i) => {
+                this.names_receiver(i) || i.res.local_sym().is_valid() || this.types.spelling_global(i.res).is_valid()
+            }
+            ExprKind::ScopeResolution(s) => {
+                match (s.resolved_member) {
+                    MemberPin::Global(_) => { true }
+                    _                    => { false }
+                }
+            }
+            ExprKind::Unary(u) => { u.op.kind == TokenType::Star }
+            ExprKind::MemberAccess(m) => {
+                m.object == null || this.indirection_access(m.object).is_some() || this.is_place(m.object)
+            }
+            ExprKind::ArrayAccess(a) => {
+                a.array == null || a.desugared_call != null || this.index_access(a.array).is_some() || this.is_place(a.array)
+            }
+            _ => { false }
+        };
+    }
+
+    /// Refuse a write to the place `lhs` where its binding is `const`, or
+    /// where the indirection it is reached through is read-only.
+    check_place_writable(mut &this, lhs: ExpressionNode*) -> void {
         if (lhs == null) { return; }
         const id: IdentifierExpr* = ExpressionNode::identifier_of(lhs);
         if (id != null) {
@@ -4121,12 +4198,8 @@ type struct SemaVisitor {
             }
             if (this.refuses_held_write(ma.object, lhs.span)) { return; }
             if (this.symbolic.symbolic_type_unresolved(ma.object.resolved_type)) { return; }
-            this.check_assignment_lvalue(ma.object);
+            this.check_place_writable(ma.object);
             return;
-        }
-        if (ExpressionNode::literal_of(lhs) != null) {
-            this.ctx.emit_error_at(ErrorCode::E0232_INVALID_ASSIGNMENT_TARGET,
-                "cannot assign to a literal; the left-hand side of an assignment must be a place (variable, field, or index)", lhs.span);
         }
         const aa: ArrayAccessExpr* = ExpressionNode::array_access_of(lhs);
         if (aa != null) {
@@ -4138,7 +4211,7 @@ type struct SemaVisitor {
             }
             if (this.refuses_held_write(aa.array, lhs.span)) { return; }
             if (this.symbolic.symbolic_type_unresolved(aa.array.resolved_type)) { return; }
-            this.check_assignment_lvalue(aa.array);
+            this.check_place_writable(aa.array);
             return;
         }
         const un: UnaryExpr* = ExpressionNode::unary_of(lhs);
@@ -4154,7 +4227,7 @@ type struct SemaVisitor {
             }
             if (this.refuses_held_write(read, lhs.span)) { return; }
             if (this.symbolic.symbolic_type_unresolved(read.resolved_type)) { return; }
-            this.check_assignment_lvalue(read);
+            this.check_place_writable(read);
             return;
         }
         if (un.desugared_call == null) {
@@ -4770,6 +4843,9 @@ type struct SemaVisitor {
         if (unary.op.kind == TokenType::Amp && this.types.gives_write_access(this.state.expected_type)) {
             unary.operand = this.borrow_for_writing(unary.operand, e.span);
             return this.arena.get_reference_to(operand_type, RefMutability::Mutable);
+        }
+        if (unary.op.kind == TokenType::PlusPlus || unary.op.kind == TokenType::MinusMinus) {
+            this.check_written_place(unary.operand, unary.op.kind);
         }
         // A negated literal is one literal, whose range is checked whole.
         if (unary.op.kind == TokenType::Minus && !is_negative_numeric_literal_expr(e)) {
@@ -6695,6 +6771,15 @@ type struct SemaVisitor {
         // literal is typed after the instance is known, as that instance's
         // field.  `struct_ref` and `struct_t` stay raw below for visibility
         // and arity.
+        if (struct_t != null && struct_t.kind == TypeKind::Enum) {
+            mut not_struct: Diagnostic = Diagnostic::error(ErrorCode::E0209_INVALID_OPERATION,
+                fmt::format("cannot build `%s` with a struct literal: it is an enum",
+                    this.ctx.type_resolver.message_display(struct_ref)));
+            not_struct = not_struct.at_with_label(e.span, "a struct literal of an enum");
+            not_struct = not_struct.help("an enum's value is one of its variants, written by its path");
+            this.ctx.emit_diagnostic(not_struct);
+            return TypeRef::invalid();
+        }
         const defaults: [TypeRef] = this.ctx.type_resolver.default_type_arguments(struct_ref);
         mut lit_type: TypeRef = struct_ref;
         mut field_owner: TypeRef = struct_ref;
@@ -6792,6 +6877,8 @@ type struct SemaVisitor {
                     if (fa.index >= 0) {
                         lit.field_inits[i].pin = MemberPin::Field(fa.index);
                         lit.field_inits[i].pin_carried = false;
+                    } else {
+                        this.refuse_unknown_literal_field(&field_init, field_owner);
                     }
                     this.member.enforce_field_visibility(&fa, field_init.field_name, field_init.span, false);
                 }
@@ -6833,6 +6920,9 @@ type struct SemaVisitor {
             }
         }
         this.state.expected_type = saved_expected;
+        if (this.ctx.generic_registry.is_template(lit_type)) {
+            this.state.unbound_values.push(e);
+        }
 
         // Union literal: exactly one field may be initialized (an untagged
         // union overlaps all fields, so a literal names the single active
@@ -6897,6 +6987,25 @@ type struct SemaVisitor {
             }
         }
         return lit_type;
+    }
+
+    /// E0204 at `written`, an initializer of a literal of type `owner`
+    /// naming a field `owner` does not have.  One a template declares with a
+    /// type that was refused is not reported again.
+    refuse_unknown_literal_field(mut &this, written: &FieldInit, owner: TypeRef) -> void {
+        mut declared: [FieldAnswer] = [];
+        mut names: [string] = [];
+        if (this.member.fields(owner, &declared)) {
+            for (mut i: i64 = 0; i < declared.length(); i++) {
+                if (declared[i].name.id == written.field_name.id) { return; }
+                names.push(this.intern.resolve(declared[i].name));
+            }
+        }
+        const name: string = this.intern.resolve(written.field_name);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0204_UNDEFINED_FIELD,
+            fmt::format("no field `%s` on type `%s`", name, this.ctx.type_resolver.message_display(owner)));
+        d = d.at_with_label(written.span, "unknown field");
+        this.ctx.emit_diagnostic(d.did_you_mean(name, names, "field", written.span, false));
     }
 
     /// E0355 on the literal `e`, which leaves out `missing`, fields with no
@@ -7170,7 +7279,7 @@ type struct SemaVisitor {
             // what none binds is refused when the module's walk ends.
             if (promoted.equals(found) && !this.state.in_symbolic_check
                     && this.ctx.generic_registry.is_template(found)) {
-                this.state.unbound_variants.push(e);
+                this.state.unbound_values.push(e);
             }
             return promoted;
         }
@@ -7538,6 +7647,9 @@ type struct SemaVisitor {
             if (size < 0) { return this.ctx.type_resolver.dynamic_array_type(elem_type); }
             return this.arena.get_array_of(elem_type, size);
         }
+        // Where it stands may still give it a type (a generic call's
+        // argument, once the call is bound).
+        if (arr.elements.length() == 0) { this.state.unbound_values.push(e); }
         return TypeRef::invalid();
     }
 
