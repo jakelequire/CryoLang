@@ -1,116 +1,294 @@
-/// The machine: the declarations with no body to interpret.  An intrinsic
-/// is identified by the kind the compiler registered on its declaration-
-/// index entry; a foreign function by the C symbol it binds, a fact of the
-/// boundary.  Each rule is written against the C or LLVM definition of the
-/// operation, never against the compiler's lowering of it
+/// The machine an interpreter runs a program on: its memory, its streams,
+/// and the declarations with no body to interpret.  It says what an
+/// operation does to the values it is given; which values those are, and
+/// what becomes of the places they came from, is the interpreter's own
+/// account.
+///
+/// An intrinsic is identified by the kind the compiler registered on its
+/// declaration-index entry; a foreign function by the C symbol it binds, a
+/// fact of the boundary.  Each rule is written against the C or LLVM
+/// definition of the operation, never against the compiler's lowering of it
 /// (tools/CryoSmith/INTERPRETER.md section 6).
 
 namespace compiler::interpret::machine;
 
-import compiler::ast::expression::{ ExpressionNode };
+import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, ImplBlock, MethodDecl };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::interpret::calls::{ Callee };
+import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::interpret::integer::{ IntegerKind, IntegerOperation, TrueValue };
-import compiler::interpret::interpreter::{ Interpreter, Operand };
-import compiler::interpret::memory::{ AccessFault, Address, AllocationKind, Element, Scalar };
+import compiler::interpret::layout::{ Layout };
+import compiler::interpret::memory::{ AccessFault, Address, AllocationKind, Element, Memory, Scalar };
 import compiler::interpret::outcome::{ Stop };
+import compiler::resolver::decl_index::{ OverloadId };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
+import compiler::resolver::res::{ DefId, DefKey };
+import compiler::types::{ FloatKind, TypeKind };
 import compiler::types::type_ref::{ TypeRef };
+import std::collections::hashmap::{ HashMap };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 
-/// A machine rule's argument: its value and its type as written at the call.
+/// A machine rule's argument: its value and its type as given at the call.
 type struct MachineArgument {
     value:         Scalar;
     argument_type: TypeRef;
 }
 
-implement struct Interpreter {
-    /// Run the machine rule for `callee`, its arguments evaluated left to
-    /// right first.
-    machine(mut &this, callee: Callee, receiver: ExpressionNode*, arguments: &[mut ExpressionNode*],
-            result: TypeRef, span: SourceSpan) -> Result<Operand, Stop> {
-        if (receiver != null) { return Result::Err(Interpreter::not_covered("a method with no body to interpret", span)); }
-        mut values: [MachineArgument] = [];
-        for (mut i: i64 = 0; i < arguments.length(); i++) {
-            const operand: Operand = this.evaluate(arguments[i])?;
-            match (operand) {
-                Operand::Value(value) => { values.push(MachineArgument { value: value, argument_type: arguments[i].resolved_type }); }
-                Operand::Place(place) => { values.push(MachineArgument { value: Scalar::Pointer(place), argument_type: arguments[i].resolved_type }); }
-                Operand::Nothing => { }
-            }
+type struct Machine {
+    ctx:    mut CompilationContext*;
+    layout: Layout;
+    memory: Memory;
+    /// What the program wrote to its standard output.
+    output: String;
+    /// What the program wrote to its standard error.
+    errors: String;
+    /// The standard error stream `fdopen` answered, or null before it.
+    error_stream: Address;
+    steps:        u64;
+    step_limit:   u64;
+    /// Where the random sources' stream is (`fill_random`).
+    random_state: u64;
+    /// The read-only bytes made for each text of the program, by where the
+    /// compiler keeps the text.
+    literals:     HashMap<u64, i64>;
+    /// The storage of each module-level variable reached so far.
+    globals:      HashMap<DefKey, i64>;
+
+    /// A machine for the program analysed in `ctx`, stopping after
+    /// `step_limit` steps.
+    static new(ctx: mut CompilationContext*, step_limit: u64) -> Machine {
+        return Machine {
+            ctx: ctx, layout: Layout::new(ctx.type_arena), memory: Memory::new(),
+            output: String::new(), errors: String::new(), error_stream: Address::null(),
+            steps: 0, step_limit: step_limit, random_state: 0,
+            literals: HashMap::<u64, i64>::new(), globals: HashMap::<DefKey, i64>::new(),
+        };
+    }
+
+    /// The steps a run takes before it is stopped, unless the command
+    /// line says otherwise.
+    const DEFAULT_STEP_LIMIT: u64 = 200000000;
+
+    /// Count one step, refusing to go past the limit.
+    step(mut &this, span: SourceSpan) -> Result<(), Stop> {
+        this.steps = this.steps + 1;
+        if (this.steps > this.step_limit) { return Result::Err(Stop::step_limit(span)); }
+        return Result::Ok(());
+    }
+
+    /// How a run whose `main` gave `code` ended: one that leaves a heap
+    /// block allocated has leaked, which is a violation.
+    finish(&this, code: i32, span: SourceSpan) -> Result<i32, Stop> {
+        const leaked: i64 = this.memory.leaked();
+        if (leaked > 0) {
+            return Result::Err(Stop::violation(f"{leaked} heap block(s) still allocated at exit: a leak", span));
         }
-        return match (callee.intrinsic) {
-            IntrinsicKind::Call        => { this.foreign(callee, &values, result, span) }
+        return Result::Ok(code);
+    }
+
+    // ---- Reports ----
+
+    /// A violation of a memory rule, at `span`.
+    static fault(fault: AccessFault, span: SourceSpan) -> Stop {
+        return Machine::violation(fault.describe(), span);
+    }
+
+    static violation(text: string, span: SourceSpan) -> Stop {
+        return Stop::violation(String::from_str(Str::new(text)), span);
+    }
+
+    static not_covered(text: string, span: SourceSpan) -> Stop {
+        return Stop::not_covered(String::from_str(Str::new(text)), span);
+    }
+
+    static panic(text: string, span: SourceSpan) -> Stop {
+        return Stop::panic(String::from_str(Str::new(text)), span);
+    }
+
+    /// What stops a read of an integer's bits from `value`, which holds
+    /// none: an integer made from an address is not covered, since its bits
+    /// would be its allocation's made-up base (tools/CryoSmith/INTERPRETER.md
+    /// section 4.1); any other value is the violation `what`.
+    static no_integer_bits(value: Scalar, what: string, span: SourceSpan) -> Stop {
+        return match (value) {
+            Scalar::AddressInteger(_, _) => { Machine::not_covered("a read of the bits of an integer made from an address", span) }
+            _ => { Machine::violation(what, span) }
+        };
+    }
+
+    // ---- Memory through the reports ----
+
+    /// New storage for a value of type `t`, uninitialised.
+    allocate(mut &this, t: TypeRef, kind: AllocationKind) -> Address {
+        return Address::at(this.memory.allocate(this.layout.element(t), 1, kind), 0);
+    }
+
+    /// The scalar at `address`, or the violation reading it is.
+    load(&this, address: Address, span: SourceSpan) -> Result<Scalar, Stop> {
+        return match (this.memory.read(address)) {
+            Result::Ok(value)  => { Result::Ok(value) }
+            Result::Err(fault) => { Result::Err(Machine::fault(fault, span)) }
+        };
+    }
+
+    /// Store `value` at `address`, or report the violation storing it is.
+    store(mut &this, address: Address, value: Scalar, span: SourceSpan) -> Result<(), Stop> {
+        const fault: AccessFault = this.memory.write(address, value);
+        if (!fault.is_none()) { return Result::Err(Machine::fault(fault, span)); }
+        return Result::Ok(());
+    }
+
+    /// `address`, reached as a value of type `t`: a heap block reached for
+    /// the first time takes `t` as its element type.  Null is refused.
+    reach(mut &this, address: Address, t: TypeRef, span: SourceSpan) -> Result<Address, Stop> {
+        if (address.is_null()) { return Result::Err(Machine::fault(AccessFault::NullAddress, span)); }
+        this.memory.shape(address.allocation, this.layout.element(t));
+        return Result::Ok(address);
+    }
+
+    /// The number of the variant the enum value at `place` holds.
+    variant_of(&this, place: Address, span: SourceSpan) -> Result<i64, Stop> {
+        return match (this.load(place, span)?) {
+            Scalar::Integer(bits, _) => { Result::Ok(bits as i64) }
+            _ => { Result::Err(Machine::violation("an enum value whose variant cell holds no variant number", span)) }
+        };
+    }
+
+    /// Make the enum value at `place` one of variant `variant`.
+    set_variant(mut &this, place: Address, variant: i64, span: SourceSpan) -> Result<(), Stop> {
+        return this.store(place, Scalar::Integer(variant as u64, IntegerKind::new(64, false)), span);
+    }
+
+    // ---- Module-level variables ----
+
+    /// The storage of the module-level variable `definition`, or none
+    /// before it is first reached.
+    global(&this, definition: DefId) -> Option<Address> {
+        return match (this.globals.get(&this.ctx.defs.table_key(definition))) {
+            Option::Some(allocation) => { Option::Some(Address::at(allocation, 0)) }
+            Option::None             => { Option::None }
+        };
+    }
+
+    /// Storage for the module-level variable `definition`, of type `t`,
+    /// uninitialised.
+    add_global(mut &this, definition: DefId, t: TypeRef) -> Address {
+        const place: Address = this.allocate(t, AllocationKind::Global);
+        this.globals.insert(this.ctx.defs.table_key(definition), place.allocation);
+        return place;
+    }
+
+    /// Fill the value of type `t` at `place` with zeros: integers 0,
+    /// booleans false, pointers null.
+    zero(mut &this, place: Address, t: TypeRef, span: SourceSpan) -> Result<(), Stop> {
+        for (mut cell: i64 = 0; cell < this.layout.cells(t); cell++) {
+            const value: Scalar = match (this.byte_filled(this.layout.cell_type(t, cell), 0)) {
+                Option::Some(filled) => { filled }
+                Option::None => { return Result::Err(Machine::not_covered("a module-level enum or union with no initializer", span)); }
+            };
+            this.store(place.plus(cell), value, span)?;
+        }
+        return Result::Ok(());
+    }
+
+    /// The scalar of type `t` whose every byte is `byte`; none where a cell
+    /// cannot say: one wider than a byte is filled only with zeros, since a
+    /// cell holds a value, not the bytes of one.
+    private byte_filled(&this, t: TypeRef, byte: u8) -> Option<Scalar> {
+        if (!t.is_valid()) { return Option::None; }
+        match (this.layout.integer_kind(t)) {
+            Option::Some(kind) => {
+                if (kind.width != 8 && byte != 0) { return Option::None; }
+                return Option::Some(Scalar::Integer(kind.reduce(byte as u128), kind));
+            }
+            Option::None => { }
+        }
+        if (byte != 0) { return Option::None; }
+        return match (this.layout.kind_of(t)) {
+            TypeKind::Bool  => { Option::Some(Scalar::Boolean(false)) }
+            TypeKind::Float => { Option::Some(Scalar::Float(0.0, this.layout.float_kind(t).unwrap())) }
+            TypeKind::Pointer | TypeKind::Reference | TypeKind::String | TypeKind::Function => { Option::Some(Scalar::Pointer(Address::null())) }
+            _ => { Option::None }
+        };
+    }
+
+    // ---- Trait objects ----
+
+    /// The function a trait object whose table is `table` runs for the
+    /// method at `slot` of the trait `declaring` - the object's own or a
+    /// supertrait: that trait's implementation among those the table holds
+    /// (`object_table_traits`, and the implementations the type checker
+    /// recorded with the table) gives it.
+    object_method(&this, table: ImplBlock*, declaring: DefId, slot: i64, span: SourceSpan) -> Result<FunctionDecl*, Stop> {
+        const traits: [DefId] = this.ctx.generic_registry.object_table_traits(table.trait_def);
+        if (traits.length() != table.object_table_blocks.length()) {
+            return Result::Err(Machine::violation("a trait object whose table records another number of implementations than it has traits", span));
+        }
+        mut implementation: mut ImplBlock* = null;
+        for (mut k: i64 = 0; k < traits.length(); k++) {
+            if (traits[k].equals(declaring)) { implementation = table.object_table_blocks[k]; }
+        }
+        if (implementation == null) {
+            return Result::Err(Machine::violation("a trait object call naming a trait its table does not hold", span));
+        }
+        const chosen: DeclarationNode* = this.ctx.generic_registry.trait_item_method(implementation, slot);
+        const method: MethodDecl* = if (chosen == null) { null } else { DeclarationNode::method_of(chosen) };
+        const routine: FunctionDecl* = if (method == null) { null } else { DeclarationNode::fn_of(method.func) };
+        if (routine == null || routine.body == null) {
+            return Result::Err(Machine::violation("a trait object whose implementation has no method at the call's slot", span));
+        }
+        return Result::Ok(routine);
+    }
+
+    // ---- Declarations with no body ----
+
+    /// Run the rule for the declaration `entry`, which lowers as `kind`,
+    /// over `values`: its result, if it has one.
+    run(mut &this, kind: IntrinsicKind, entry: OverloadId, values: &[MachineArgument], result: TypeRef,
+        span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        return match (kind) {
+            IntrinsicKind::Call        => { this.foreign(entry, values, result, span) }
             IntrinsicKind::Panic       => {
-                const message: String = this.c_string(this.address_argument(&values, 0, span)?, span)?;
+                const message: String = this.c_string(this.address_argument(values, 0, span)?, span)?;
                 Result::Err(Stop::panic(message, span))
             }
-            IntrinsicKind::Location    => { this.location(result, span) }
-            IntrinsicKind::DropInPlace => {
-                const element: TypeRef = this.layout.pointee(values[0].argument_type);
-                const target: Address = this.reach(this.address_argument(&values, 0, span)?, element, span)?;
-                this.drop_place(target, element, span)?;
-                Result::Ok(Operand::Nothing)
-            }
-            // The value is taken out by its bits: a value that is not `Copy`
-            // leaves its storage moved-from, which only a `write` or a free
-            // may meet without a fault.
-            IntrinsicKind::PointerRead => {
-                const element: TypeRef = this.layout.pointee(values[0].argument_type);
-                const source: Address = this.reach(this.address_argument(&values, 0, span)?, element, span)?;
-                this.taken(this.operand_at(source, element, span)?, element, span)
-            }
-            // The storage is filled whatever it held, and nothing is released.
-            IntrinsicKind::PointerWrite => {
-                const element: TypeRef = this.layout.pointee(values[0].argument_type);
-                if (values.length() < 2) { return Result::Ok(Operand::Nothing); }
-                const target: Address = this.reach(this.address_argument(&values, 0, span)?, element, span)?;
-                const written: Operand = if (this.layout.is_aggregate(element)) {
-                    Operand::Place(this.address_argument(&values, 1, span)?)
-                } else {
-                    Operand::Value(values[1].value)
-                };
-                this.store_operand(target, element, written, values[1].argument_type, span)?;
-                Result::Ok(Operand::Nothing)
-            }
-            IntrinsicKind::Trap        => { Result::Err(Stop::panic(String::from_str(Str::new("trap")), span)) }
-            IntrinsicKind::Bswap16     => { this.integer_result(IntegerKind::new(16, false).byte_swapped(this.integer_argument(&values, 0, span)?), result, span) }
-            IntrinsicKind::Bswap32     => { this.integer_result(IntegerKind::new(32, false).byte_swapped(this.integer_argument(&values, 0, span)?), result, span) }
-            IntrinsicKind::Bswap64     => { this.integer_result(IntegerKind::new(64, false).byte_swapped(this.integer_argument(&values, 0, span)?), result, span) }
-            IntrinsicKind::Popcount32  => { this.integer_result(IntegerKind::new(32, false).set_bits(this.integer_argument(&values, 0, span)?), result, span) }
-            IntrinsicKind::Popcount64  => { this.integer_result(IntegerKind::new(64, false).set_bits(this.integer_argument(&values, 0, span)?), result, span) }
-            IntrinsicKind::Clz32       => { this.integer_result(IntegerKind::new(32, false).leading_zero_bits(this.integer_argument(&values, 0, span)?), result, span) }
-            IntrinsicKind::Clz64       => { this.integer_result(IntegerKind::new(64, false).leading_zero_bits(this.integer_argument(&values, 0, span)?), result, span) }
-            IntrinsicKind::Ctz32       => { this.integer_result(IntegerKind::new(32, false).trailing_zero_bits(this.integer_argument(&values, 0, span)?), result, span) }
-            IntrinsicKind::Ctz64       => { this.integer_result(IntegerKind::new(64, false).trailing_zero_bits(this.integer_argument(&values, 0, span)?), result, span) }
-            IntrinsicKind::Rotl32      => { this.rotation(IntegerKind::new(32, false), &values, true, result, span) }
-            IntrinsicKind::Rotl64      => { this.rotation(IntegerKind::new(64, false), &values, true, result, span) }
-            IntrinsicKind::Rotr32      => { this.rotation(IntegerKind::new(32, false), &values, false, result, span) }
-            IntrinsicKind::Rotr64      => { this.rotation(IntegerKind::new(64, false), &values, false, result, span) }
-            IntrinsicKind::WrappingAdd8        => { this.wrapping(IntegerKind::new(8, false),   IntegerOperation::Add, &values, result, span) }
-            IntrinsicKind::WrappingAdd16       => { this.wrapping(IntegerKind::new(16, false),  IntegerOperation::Add, &values, result, span) }
-            IntrinsicKind::WrappingAdd32       => { this.wrapping(IntegerKind::new(32, false),  IntegerOperation::Add, &values, result, span) }
-            IntrinsicKind::WrappingAdd64       => { this.wrapping(IntegerKind::new(64, false),  IntegerOperation::Add, &values, result, span) }
-            IntrinsicKind::WrappingAdd128      => { this.wrapping(IntegerKind::new(128, false), IntegerOperation::Add, &values, result, span) }
-            IntrinsicKind::WrappingSubtract8   => { this.wrapping(IntegerKind::new(8, false),   IntegerOperation::Subtract, &values, result, span) }
-            IntrinsicKind::WrappingSubtract16  => { this.wrapping(IntegerKind::new(16, false),  IntegerOperation::Subtract, &values, result, span) }
-            IntrinsicKind::WrappingSubtract32  => { this.wrapping(IntegerKind::new(32, false),  IntegerOperation::Subtract, &values, result, span) }
-            IntrinsicKind::WrappingSubtract64  => { this.wrapping(IntegerKind::new(64, false),  IntegerOperation::Subtract, &values, result, span) }
-            IntrinsicKind::WrappingSubtract128 => { this.wrapping(IntegerKind::new(128, false), IntegerOperation::Subtract, &values, result, span) }
-            IntrinsicKind::WrappingMultiply8   => { this.wrapping(IntegerKind::new(8, false),   IntegerOperation::Multiply, &values, result, span) }
-            IntrinsicKind::WrappingMultiply16  => { this.wrapping(IntegerKind::new(16, false),  IntegerOperation::Multiply, &values, result, span) }
-            IntrinsicKind::WrappingMultiply32  => { this.wrapping(IntegerKind::new(32, false),  IntegerOperation::Multiply, &values, result, span) }
-            IntrinsicKind::WrappingMultiply64  => { this.wrapping(IntegerKind::new(64, false),  IntegerOperation::Multiply, &values, result, span) }
-            IntrinsicKind::WrappingMultiply128 => { this.wrapping(IntegerKind::new(128, false), IntegerOperation::Multiply, &values, result, span) }
-            _ => { Result::Err(Interpreter::not_covered("this intrinsic", span)) }
+            IntrinsicKind::Trap        => { Result::Err(Machine::panic("trap", span)) }
+            IntrinsicKind::Bswap16     => { this.integer_result(IntegerKind::new(16, false).byte_swapped(this.integer_argument(values, 0, span)?), result, span) }
+            IntrinsicKind::Bswap32     => { this.integer_result(IntegerKind::new(32, false).byte_swapped(this.integer_argument(values, 0, span)?), result, span) }
+            IntrinsicKind::Bswap64     => { this.integer_result(IntegerKind::new(64, false).byte_swapped(this.integer_argument(values, 0, span)?), result, span) }
+            IntrinsicKind::Popcount32  => { this.integer_result(IntegerKind::new(32, false).set_bits(this.integer_argument(values, 0, span)?), result, span) }
+            IntrinsicKind::Popcount64  => { this.integer_result(IntegerKind::new(64, false).set_bits(this.integer_argument(values, 0, span)?), result, span) }
+            IntrinsicKind::Clz32       => { this.integer_result(IntegerKind::new(32, false).leading_zero_bits(this.integer_argument(values, 0, span)?), result, span) }
+            IntrinsicKind::Clz64       => { this.integer_result(IntegerKind::new(64, false).leading_zero_bits(this.integer_argument(values, 0, span)?), result, span) }
+            IntrinsicKind::Ctz32       => { this.integer_result(IntegerKind::new(32, false).trailing_zero_bits(this.integer_argument(values, 0, span)?), result, span) }
+            IntrinsicKind::Ctz64       => { this.integer_result(IntegerKind::new(64, false).trailing_zero_bits(this.integer_argument(values, 0, span)?), result, span) }
+            IntrinsicKind::Rotl32      => { this.rotation(IntegerKind::new(32, false), values, true, result, span) }
+            IntrinsicKind::Rotl64      => { this.rotation(IntegerKind::new(64, false), values, true, result, span) }
+            IntrinsicKind::Rotr32      => { this.rotation(IntegerKind::new(32, false), values, false, result, span) }
+            IntrinsicKind::Rotr64      => { this.rotation(IntegerKind::new(64, false), values, false, result, span) }
+            IntrinsicKind::WrappingAdd8        => { this.wrapping(IntegerKind::new(8, false),   IntegerOperation::Add, values, result, span) }
+            IntrinsicKind::WrappingAdd16       => { this.wrapping(IntegerKind::new(16, false),  IntegerOperation::Add, values, result, span) }
+            IntrinsicKind::WrappingAdd32       => { this.wrapping(IntegerKind::new(32, false),  IntegerOperation::Add, values, result, span) }
+            IntrinsicKind::WrappingAdd64       => { this.wrapping(IntegerKind::new(64, false),  IntegerOperation::Add, values, result, span) }
+            IntrinsicKind::WrappingAdd128      => { this.wrapping(IntegerKind::new(128, false), IntegerOperation::Add, values, result, span) }
+            IntrinsicKind::WrappingSubtract8   => { this.wrapping(IntegerKind::new(8, false),   IntegerOperation::Subtract, values, result, span) }
+            IntrinsicKind::WrappingSubtract16  => { this.wrapping(IntegerKind::new(16, false),  IntegerOperation::Subtract, values, result, span) }
+            IntrinsicKind::WrappingSubtract32  => { this.wrapping(IntegerKind::new(32, false),  IntegerOperation::Subtract, values, result, span) }
+            IntrinsicKind::WrappingSubtract64  => { this.wrapping(IntegerKind::new(64, false),  IntegerOperation::Subtract, values, result, span) }
+            IntrinsicKind::WrappingSubtract128 => { this.wrapping(IntegerKind::new(128, false), IntegerOperation::Subtract, values, result, span) }
+            IntrinsicKind::WrappingMultiply8   => { this.wrapping(IntegerKind::new(8, false),   IntegerOperation::Multiply, values, result, span) }
+            IntrinsicKind::WrappingMultiply16  => { this.wrapping(IntegerKind::new(16, false),  IntegerOperation::Multiply, values, result, span) }
+            IntrinsicKind::WrappingMultiply32  => { this.wrapping(IntegerKind::new(32, false),  IntegerOperation::Multiply, values, result, span) }
+            IntrinsicKind::WrappingMultiply64  => { this.wrapping(IntegerKind::new(64, false),  IntegerOperation::Multiply, values, result, span) }
+            IntrinsicKind::WrappingMultiply128 => { this.wrapping(IntegerKind::new(128, false), IntegerOperation::Multiply, values, result, span) }
+            _ => { Result::Err(Machine::not_covered("this intrinsic", span)) }
         };
     }
 
     /// `rotlN(value, n)` and `rotrN(value, n)`: `value` at `kind`'s width
     /// rotated by `n` modulo the width (stdlib/core/intrinsics.cryo); a
     /// rotation right is the rotation left by the rest of the width.
-    rotation(&this, kind: IntegerKind, values: &[MachineArgument], left: boolean, result: TypeRef, span: SourceSpan) -> Result<Operand, Stop> {
+    private rotation(&this, kind: IntegerKind, values: &[MachineArgument], left: boolean, result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
         const value: u128 = this.integer_argument(values, 0, span)?;
         const amount: u32 = (this.count_argument(values, 1, span)? as u32) % kind.width;
         const by: u32 = if (left) { amount } else { kind.width - amount };
@@ -120,175 +298,175 @@ implement struct Interpreter {
     /// `wrapping_addN(a, b)`, `wrapping_subtractN` and `wrapping_multiplyN`:
     /// the operation at `kind`'s width, reduced modulo 2^width whatever the
     /// build's overflow checks (stdlib/core/intrinsics.cryo).
-    wrapping(&this, kind: IntegerKind, operation: IntegerOperation, values: &[MachineArgument], result: TypeRef,
-             span: SourceSpan) -> Result<Operand, Stop> {
+    private wrapping(&this, kind: IntegerKind, operation: IntegerOperation, values: &[MachineArgument], result: TypeRef,
+                     span: SourceSpan) -> Result<Option<Scalar>, Stop> {
         const left: u128 = this.integer_argument(values, 0, span)?;
         const right: u128 = this.integer_argument(values, 1, span)?;
         return this.integer_result(operation.apply(kind, left, right, kind).bits, result, span);
     }
 
     /// A foreign function, by the C symbol it binds.
-    foreign(mut &this, callee: Callee, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Operand, Stop> {
-        const symbol: Str = Str::new(this.ctx.intern_table.shown(this.ctx.decl_index.entry_symbol(callee.entry)));
-        if (symbol == Str::new("malloc")) {
-            const bytes: i64 = this.count_argument(values, 0, span)?;
-            return Result::Ok(Operand::Value(Scalar::Pointer(Address::at(this.memory.allocate_heap(bytes), 0))));
-        }
-        // C11 `aligned_alloc(alignment, size)`: a heap block, which every
-        // alignment suits, released by `free`.
-        if (symbol == Str::new("aligned_alloc")) {
-            const bytes: i64 = this.count_argument(values, 1, span)?;
-            return Result::Ok(Operand::Value(Scalar::Pointer(Address::at(this.memory.allocate_heap(bytes), 0))));
-        }
-        if (symbol == Str::new("free")) {
-            this.free(this.address_argument(values, 0, span)?, span)?;
-            return Result::Ok(Operand::Nothing);
-        }
-        if (symbol == Str::new("realloc")) {
-            return Result::Ok(Operand::Value(Scalar::Pointer(this.reallocate(this.address_argument(values, 0, span)?, this.count_argument(values, 1, span)?, span)?)));
-        }
-        if (symbol == Str::new("memcpy") || symbol == Str::new("memmove")) {
-            const target: Address = this.address_argument(values, 0, span)?;
-            this.copy_bytes(target, values[0].argument_type, this.address_argument(values, 1, span)?, values[1].argument_type,
-                this.count_argument(values, 2, span)?, span)?;
-            return Result::Ok(Operand::Value(Scalar::Pointer(target)));
-        }
-        if (symbol == Str::new("memset")) {
-            const target: Address = this.address_argument(values, 0, span)?;
-            this.set_bytes(target, values[0].argument_type, this.count_argument(values, 1, span)?,
-                this.count_argument(values, 2, span)?, span)?;
-            return Result::Ok(Operand::Value(Scalar::Pointer(target)));
-        }
-        if (symbol == Str::new("memcmp")) {
-            const order: i64 = this.compare_bytes(this.address_argument(values, 0, span)?, this.address_argument(values, 1, span)?,
-                this.count_argument(values, 2, span)?, span)?;
-            return this.integer_result(order as u64, result, span);
-        }
-        if (symbol == Str::new("memchr")) {
-            const found: Address = this.find_byte(this.address_argument(values, 0, span)?, this.count_argument(values, 1, span)?,
-                this.count_argument(values, 2, span)?, span)?;
-            return Result::Ok(Operand::Value(Scalar::Pointer(found)));
-        }
-        if (symbol == Str::new("strlen")) {
-            const text: String = this.c_string(this.address_argument(values, 0, span)?, span)?;
-            return this.integer_result(text.length() as u64, result, span);
-        }
-        if (symbol == Str::new("printf")) {
-            const written: i64 = this.print_formatted(values, span)?;
-            return this.integer_result(written as u64, result, span);
-        }
-        if (symbol == Str::new("putchar")) {
-            const byte: i64 = this.count_argument(values, 0, span)?;
-            this.output.push_byte(byte as u8);
-            return this.integer_result(byte as u64, result, span);
-        }
-        if (symbol == Str::new("fflush")) { return this.integer_result(0, result, span); }
-        // The standard error stream: `fdopen` of its descriptor answers the
-        // stream's address, and `fwrite` and `fputc` through it write to
-        // the run's standard error.
-        if (symbol == Str::new("fdopen")) {
-            if (this.count_argument(values, 0, span)? != Interpreter::STANDARD_ERROR_DESCRIPTOR) {
-                return Result::Err(Interpreter::not_covered("`fdopen` of a descriptor other than standard error", span));
+    private foreign(mut &this, entry: OverloadId, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        const symbol: string = this.ctx.intern_table.shown(this.ctx.decl_index.entry_symbol(entry));
+        return match (symbol) {
+            "malloc" => { Machine::address_result(Address::at(this.memory.allocate_heap(this.count_argument(values, 0, span)?), 0)) }
+            // C11 `aligned_alloc(alignment, size)`: a heap block, which every
+            // alignment suits, released by `free`.
+            "aligned_alloc" => { Machine::address_result(Address::at(this.memory.allocate_heap(this.count_argument(values, 1, span)?), 0)) }
+            "free" => {
+                this.free(this.address_argument(values, 0, span)?, span)?;
+                Result::Ok(Option::None)
             }
-            if (this.error_stream.is_null()) {
-                const allocation: i64 = this.memory.allocate(Element::byte(), 1, AllocationKind::Stack);
-                this.memory.seal(allocation);
-                this.error_stream = Address::at(allocation, 0);
+            "realloc" => {
+                Machine::address_result(this.reallocate(this.address_argument(values, 0, span)?, this.count_argument(values, 1, span)?, span)?)
             }
-            return Result::Ok(Operand::Value(Scalar::Pointer(this.error_stream)));
-        }
-        if (symbol == Str::new("fwrite")) {
-            this.standard_error_argument(values, 3, span)?;
-            const count: i64 = this.count_argument(values, 2, span)?;
-            const text: String = this.byte_run(this.address_argument(values, 0, span)?, this.count_argument(values, 1, span)? * count, span)?;
-            this.errors.append(text.as_str());
-            return this.integer_result(count as u64, result, span);
-        }
-        if (symbol == Str::new("fputc")) {
-            this.standard_error_argument(values, 1, span)?;
-            const byte: i64 = this.count_argument(values, 0, span)?;
-            this.errors.push_byte(byte as u8);
-            return this.integer_result(byte as u64, result, span);
-        }
-        // The operating system's random sources: `SystemFunction036`
-        // (`RtlGenRandom`) fills its buffer and answers true, `getrandom`
-        // fills it and answers the count.
-        if (symbol == Str::new("SystemFunction036")) {
-            this.fill_random(this.address_argument(values, 0, span)?, this.count_argument(values, 1, span)?, span)?;
-            return this.integer_result(1, result, span);
-        }
-        if (symbol == Str::new("getrandom")) {
-            const count: i64 = this.count_argument(values, 1, span)?;
-            this.fill_random(this.address_argument(values, 0, span)?, count, span)?;
-            return this.integer_result(count as u64, result, span);
-        }
-        // The host's console queries: a run's standard output is never a
-        // console, so it is the same bytes on every host.
-        if (symbol == Str::new("_get_osfhandle")) { return this.integer_result(0, result, span); }
-        if (symbol == Str::new("GetConsoleMode")) { return this.integer_result(0, result, span); }
-        return Result::Err(Stop::not_covered(f"the foreign function `{symbol}`", span));
+            "memcpy" | "memmove" => {
+                const target: Address = this.address_argument(values, 0, span)?;
+                this.copy_bytes(target, values[0].argument_type, this.address_argument(values, 1, span)?, values[1].argument_type,
+                    this.count_argument(values, 2, span)?, span)?;
+                Machine::address_result(target)
+            }
+            "memset" => {
+                const target: Address = this.address_argument(values, 0, span)?;
+                this.set_bytes(target, values[0].argument_type, (this.count_argument(values, 1, span)? & 255) as u8,
+                    this.count_argument(values, 2, span)?, span)?;
+                Machine::address_result(target)
+            }
+            "memcmp" => {
+                const order: i64 = this.compare_bytes(this.address_argument(values, 0, span)?, this.address_argument(values, 1, span)?,
+                    this.count_argument(values, 2, span)?, span)?;
+                this.integer_result(order as u64, result, span)
+            }
+            "memchr" => {
+                Machine::address_result(this.find_byte(this.address_argument(values, 0, span)?, this.count_argument(values, 1, span)?,
+                    this.count_argument(values, 2, span)?, span)?)
+            }
+            "strlen" => {
+                const text: String = this.c_string(this.address_argument(values, 0, span)?, span)?;
+                this.integer_result(text.length() as u64, result, span)
+            }
+            "printf" => {
+                const written: i64 = this.print_formatted(values, span)?;
+                this.integer_result(written as u64, result, span)
+            }
+            "putchar" => {
+                const byte: i64 = this.count_argument(values, 0, span)?;
+                this.output.push_byte(byte as u8);
+                this.integer_result(byte as u64, result, span)
+            }
+            "fflush" => { this.integer_result(0, result, span) }
+            // The standard error stream: `fdopen` of its descriptor answers the
+            // stream's address, and `fwrite` and `fputc` through it write to
+            // the run's standard error.
+            "fdopen" => {
+                if (this.count_argument(values, 0, span)? != Machine::STANDARD_ERROR_DESCRIPTOR) {
+                    return Result::Err(Machine::not_covered("`fdopen` of a descriptor other than standard error", span));
+                }
+                if (this.error_stream.is_null()) {
+                    const allocation: i64 = this.memory.allocate(this.layout.byte(), 1, AllocationKind::Stack);
+                    this.memory.seal(allocation);
+                    this.error_stream = Address::at(allocation, 0);
+                }
+                Machine::address_result(this.error_stream)
+            }
+            "fwrite" => {
+                this.standard_error_argument(values, 3, span)?;
+                const count: i64 = this.count_argument(values, 2, span)?;
+                const text: String = this.byte_run(this.address_argument(values, 0, span)?, this.count_argument(values, 1, span)? * count, span)?;
+                this.errors.append(text.as_str());
+                this.integer_result(count as u64, result, span)
+            }
+            "fputc" => {
+                this.standard_error_argument(values, 1, span)?;
+                const byte: i64 = this.count_argument(values, 0, span)?;
+                this.errors.push_byte(byte as u8);
+                this.integer_result(byte as u64, result, span)
+            }
+            // The operating system's random sources: `SystemFunction036`
+            // (`RtlGenRandom`) fills its buffer and answers true, `getrandom`
+            // fills it and answers the count.
+            "SystemFunction036" => {
+                this.fill_random(this.address_argument(values, 0, span)?, this.count_argument(values, 1, span)?, span)?;
+                this.integer_result(1, result, span)
+            }
+            "getrandom" => {
+                const count: i64 = this.count_argument(values, 1, span)?;
+                this.fill_random(this.address_argument(values, 0, span)?, count, span)?;
+                this.integer_result(count as u64, result, span)
+            }
+            // The host's console queries: a run's standard output is never a
+            // console, so it is the same bytes on every host.
+            "_get_osfhandle" | "GetConsoleMode" => { this.integer_result(0, result, span) }
+            _ => { Result::Err(Stop::not_covered(f"the foreign function `{symbol}`", span)) }
+        };
+    }
+
+    // ---- Arguments and results ----
+
+    private static address_result(address: Address) -> Result<Option<Scalar>, Stop> {
+        return Result::Ok(Option::Some(Scalar::Pointer(address)));
     }
 
     /// `value` as the integer result of type `t`.
-    integer_result(&this, value: u128, t: TypeRef, span: SourceSpan) -> Result<Operand, Stop> {
+    private integer_result(&this, value: u128, t: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
         match (this.layout.integer_kind(t)) {
-            Option::Some(kind) => { return Result::Ok(Operand::Value(Scalar::Integer(kind.reduce(value), kind))); }
+            Option::Some(kind) => { return Result::Ok(Option::Some(Scalar::Integer(kind.reduce(value), kind))); }
             Option::None => { }
         }
-        if (this.layout.cells(t) == 0) { return Result::Ok(Operand::Nothing); }
-        return Result::Err(Interpreter::violation("a machine rule whose result is no integer", span));
+        if (this.layout.cells(t) == 0) { return Result::Ok(Option::None); }
+        return Result::Err(Machine::violation("a machine rule whose result is no integer", span));
     }
 
     /// The bits of the integer argument at `index`, as its type stores them.
-    integer_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<u128, Stop> {
-        if (index >= values.length()) { return Result::Err(Interpreter::violation("a machine call missing an argument", span)); }
+    private integer_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<u128, Stop> {
+        if (index >= values.length()) { return Result::Err(Machine::violation("a machine call missing an argument", span)); }
         return match (values[index].value) {
             Scalar::Integer(bits, _) => { Result::Ok(bits) }
-            _ => { Result::Err(Interpreter::no_integer_bits(values[index].value, "a machine call given no integer where one is taken", span)) }
+            _ => { Result::Err(Machine::no_integer_bits(values[index].value, "a machine call given no integer where one is taken", span)) }
         };
     }
 
     address_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<Address, Stop> {
-        if (index >= values.length()) { return Result::Err(Interpreter::violation("a foreign call missing an argument", span)); }
+        if (index >= values.length()) { return Result::Err(Machine::violation("a foreign call missing an argument", span)); }
         return match (values[index].value) {
             Scalar::Pointer(address) => { Result::Ok(address) }
-            _ => { Result::Err(Interpreter::violation("a foreign call given no address where one is taken", span)) }
+            _ => { Result::Err(Machine::violation("a foreign call given no address where one is taken", span)) }
         };
     }
 
     /// The stream argument at `index`, which must be the standard error
     /// stream `fdopen` answered.
-    standard_error_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<(), Stop> {
+    private standard_error_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<(), Stop> {
         const stream: Address = this.address_argument(values, index, span)?;
         if (this.error_stream.is_null() || stream.allocation != this.error_stream.allocation) {
-            return Result::Err(Interpreter::not_covered("a stream write other than to standard error", span));
+            return Result::Err(Machine::not_covered("a stream write other than to standard error", span));
         }
         return Result::Ok(());
     }
 
-    count_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<i64, Stop> {
-        if (index >= values.length()) { return Result::Err(Interpreter::violation("a foreign call missing an argument", span)); }
+    private count_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<i64, Stop> {
+        if (index >= values.length()) { return Result::Err(Machine::violation("a foreign call missing an argument", span)); }
         return match (values[index].value) {
             Scalar::Integer(bits, kind) => { Result::Ok(TrueValue::of(kind, bits).signed_value()) }
-            _ => { Result::Err(Interpreter::no_integer_bits(values[index].value, "a foreign call given no integer where one is taken", span)) }
+            _ => { Result::Err(Machine::no_integer_bits(values[index].value, "a foreign call given no integer where one is taken", span)) }
         };
     }
 
     // ---- The allocator ----
 
     /// `free`: the start of a live heap block, or null.
-    free(mut &this, address: Address, span: SourceSpan) -> Result<(), Stop> {
+    private free(mut &this, address: Address, span: SourceSpan) -> Result<(), Stop> {
         if (address.is_null()) { return Result::Ok(()); }
         const allocation: i64 = address.allocation;
         match (this.memory.allocations[allocation].kind) {
             AllocationKind::Heap => { }
-            _ => { return Result::Err(Interpreter::violation("`free` of storage the allocator did not give", span)); }
+            _ => { return Result::Err(Machine::violation("`free` of storage the allocator did not give", span)); }
         }
         if (!this.memory.allocations[allocation].live) {
-            return Result::Err(Interpreter::violation("`free` of a heap block already freed", span));
+            return Result::Err(Machine::violation("`free` of a heap block already freed", span));
         }
         if (address.offset != 0) {
-            return Result::Err(Interpreter::violation("`free` of an address inside a heap block", span));
+            return Result::Err(Machine::violation("`free` of an address inside a heap block", span));
         }
         this.memory.end(allocation);
         return Result::Ok(());
@@ -296,7 +474,7 @@ implement struct Interpreter {
 
     /// `realloc`: a new block of `bytes` holding the old one's elements as
     /// far as both reach, the old one freed.
-    reallocate(mut &this, address: Address, bytes: i64, span: SourceSpan) -> Result<Address, Stop> {
+    private reallocate(mut &this, address: Address, bytes: i64, span: SourceSpan) -> Result<Address, Stop> {
         const block: i64 = this.memory.allocate_heap(bytes);
         if (address.is_null()) { return Result::Ok(Address::at(block, 0)); }
         const old: i64 = address.allocation;
@@ -306,63 +484,90 @@ implement struct Interpreter {
             mut cells: i64 = this.memory.allocations[old].length;
             if (this.memory.allocations[block].length < cells) { cells = this.memory.allocations[block].length; }
             const fault: AccessFault = this.memory.copy(Address::at(block, 0), Address::at(old, 0), cells);
-            if (!fault.is_none()) { return Result::Err(this.fault(fault, span)); }
+            if (!fault.is_none()) { return Result::Err(Machine::fault(fault, span)); }
         }
         this.free(address, span)?;
         return Result::Ok(Address::at(block, 0));
     }
 
-    /// `memcpy` and `memmove`: `bytes` bytes, as elements of the type the
-    /// addresses point at, or of the type the source block holds.
-    copy_bytes(mut &this, target: Address, target_type: TypeRef, source: Address, source_type: TypeRef,
-               bytes: i64, span: SourceSpan) -> Result<(), Stop> {
-        if (bytes == 0) { return Result::Ok(()); }
-        mut pointee: TypeRef = this.layout.pointee(source_type);
-        if (!pointee.is_valid() || this.layout.cells(pointee) == 0) { pointee = this.layout.pointee(target_type); }
-        mut element: Element = Element::none();
-        if (pointee.is_valid() && this.layout.cells(pointee) > 0) {
-            element = this.layout.element(pointee);
-        } else if (!source.is_null() && this.memory.allocations[source.allocation].element.cells > 0) {
-            element = this.memory.allocations[source.allocation].element;
-        } else {
-            return Result::Err(Interpreter::not_covered("a byte copy between untyped addresses", span));
+    // ---- Runs of bytes ----
+
+    /// The byte of `address`'s allocation its cell starts at; none for a
+    /// cell inside an enum's payload, an optional or a union.
+    byte_offset(&this, address: Address) -> Option<i64> {
+        const element: Element = this.memory.allocations[address.allocation].element;
+        // A block no typed access has reached holds no cells, and an
+        // address into it is its start.
+        const cells: i64 = if (element.cells > 0) { element.cells } else { 1 };
+        return match (this.layout.cell_bytes(element.element_type, address.offset % cells)) {
+            Option::Some(inside) => { Option::Some((address.offset / cells) * element.bytes + inside) }
+            Option::None         => { Option::None }
+        };
+    }
+
+    /// How many cells from `address` on the next `bytes` bytes are, or why
+    /// they are no whole number of them.
+    private cells_spanning(&this, address: Address, bytes: i64, span: SourceSpan) -> Result<i64, Stop> {
+        const element: Element = this.memory.allocations[address.allocation].element;
+        match (this.byte_offset(address)) {
+            Option::Some(start) if (element.bytes > 0) => {
+                const end: i64 = start + bytes;
+                match (this.layout.cells_before(element.element_type, end % element.bytes)) {
+                    Option::Some(inside) => { return Result::Ok((end / element.bytes) * element.cells + inside - address.offset); }
+                    Option::None         => { }
+                }
+            }
+            _ => { }
         }
-        if (bytes % element.bytes != 0) { return Result::Err(Interpreter::not_covered("a byte copy of part of an element", span)); }
-        if (!target.is_null()) { this.memory.shape(target.allocation, element); }
-        if (!source.is_null()) { this.memory.shape(source.allocation, element); }
-        const fault: AccessFault = this.memory.copy(target, source, (bytes / element.bytes) * element.cells);
-        if (!fault.is_none()) { return Result::Err(this.fault(fault, span)); }
+        return Result::Err(Machine::not_covered("a run of bytes that begins or ends inside a value", span));
+    }
+
+    /// Give the heap block at `address`, when nothing typed has reached it,
+    /// the elements `pointer_type` points at.
+    private shape_as_pointed(mut &this, address: Address, pointer_type: TypeRef) -> void {
+        const pointee: TypeRef = this.layout.pointee(pointer_type);
+        if (pointee.is_valid()) { this.memory.shape(address.allocation, this.layout.element(pointee)); }
+    }
+
+    /// `memcpy` and `memmove`: `bytes` bytes, whole cells of both.  A heap
+    /// block nothing typed has reached takes its elements from what the
+    /// addresses point at, or from the block beside it.
+    private copy_bytes(mut &this, target: Address, target_type: TypeRef, source: Address, source_type: TypeRef,
+                       bytes: i64, span: SourceSpan) -> Result<(), Stop> {
+        if (bytes == 0) { return Result::Ok(()); }
+        if (target.is_null() || source.is_null()) { return Result::Err(Machine::fault(AccessFault::NullAddress, span)); }
+        this.shape_as_pointed(source, source_type);
+        this.shape_as_pointed(source, target_type);
+        this.shape_as_pointed(target, target_type);
+        this.shape_as_pointed(target, source_type);
+        this.memory.shape(target.allocation, this.memory.allocations[source.allocation].element);
+        if (this.memory.allocations[source.allocation].element.cells == 0) {
+            return Result::Err(Machine::not_covered("a byte copy from storage nothing typed has reached", span));
+        }
+        const cells: i64 = this.cells_spanning(source, bytes, span)?;
+        if (this.cells_spanning(target, bytes, span)? != cells) {
+            return Result::Err(Machine::not_covered("a byte copy between values laid out differently", span));
+        }
+        const fault: AccessFault = this.memory.copy(target, source, cells);
+        if (!fault.is_none()) { return Result::Err(Machine::fault(fault, span)); }
         return Result::Ok(());
     }
 
-    /// `memset`: `bytes` bytes at `target`, each set to `value`'s low byte,
-    /// as elements of the one-cell scalar type `target_type` points at.  An
-    /// element of one byte takes the byte; a wider one is set only to zero -
-    /// the integer 0 or the null address - since a cell holds a value, not
-    /// the bytes of one.
-    set_bytes(mut &this, target: Address, target_type: TypeRef, value: i64, bytes: i64, span: SourceSpan) -> Result<(), Stop> {
+    /// `memset`: `bytes` bytes at `target`, whole cells, each set to `byte`.
+    private set_bytes(mut &this, target: Address, target_type: TypeRef, byte: u8, bytes: i64, span: SourceSpan) -> Result<(), Stop> {
         if (bytes == 0) { return Result::Ok(()); }
-        const element: TypeRef = this.layout.pointee(target_type);
-        if (!element.is_valid() || this.layout.cells(element) != 1) {
-            return Result::Err(Interpreter::not_covered("a `memset` of anything but one-cell scalars", span));
-        }
-        const element_bytes: i64 = this.layout.bytes(element);
-        const byte: i64 = value & 255;
-        if (bytes % element_bytes != 0) { return Result::Err(Interpreter::not_covered("a `memset` of part of an element", span)); }
-        if (element_bytes != 1 && byte != 0) {
-            return Result::Err(Interpreter::not_covered("a `memset` of wider values to a byte other than zero", span));
-        }
-        mut zero: Scalar = Scalar::Pointer(Address::null());
-        match (this.layout.integer_kind(element)) {
-            Option::Some(kind) => { zero = Scalar::Integer(kind.reduce(byte as u64), kind); }
-            Option::None => {
-                if (!this.layout.is_address(element)) {
-                    return Result::Err(Interpreter::not_covered("a `memset` of values that are neither integers nor addresses", span));
-                }
+        if (target.is_null()) { return Result::Err(Machine::fault(AccessFault::NullAddress, span)); }
+        this.shape_as_pointed(target, target_type);
+        const element: Element = this.memory.allocations[target.allocation].element;
+        if (element.cells == 0) { return Result::Err(Machine::not_covered("a `memset` of storage nothing typed has reached", span)); }
+        const cells: i64 = this.cells_spanning(target, bytes, span)?;
+        for (mut i: i64 = 0; i < cells; i++) {
+            const at: Address = target.plus(i);
+            match (this.byte_filled(this.layout.cell_type(element.element_type, at.offset % element.cells), byte)) {
+                Option::Some(value) => { this.store(at, value, span)?; }
+                Option::None => { return Result::Err(Machine::not_covered("a `memset` of a value that cannot be told from its bytes", span)); }
             }
         }
-        this.memory.shape(target.allocation, this.layout.element(element));
-        for (mut i: i64 = 0; i < bytes / element_bytes; i++) { this.store(target.plus(i), zero, span)?; }
         return Result::Ok(());
     }
 
@@ -370,7 +575,7 @@ implement struct Interpreter {
     /// unsigned bytes in order; the difference of the first pair that
     /// differs, or 0.  Each cell read must hold a byte: comparing the bytes
     /// of wider values is not run.
-    compare_bytes(&this, left: Address, right: Address, count: i64, span: SourceSpan) -> Result<i64, Stop> {
+    private compare_bytes(&this, left: Address, right: Address, count: i64, span: SourceSpan) -> Result<i64, Stop> {
         for (mut i: i64 = 0; i < count; i++) {
             const first: i64 = this.byte_at(left.plus(i), span)?;
             const second: i64 = this.byte_at(right.plus(i), span)?;
@@ -382,7 +587,7 @@ implement struct Interpreter {
     /// `memchr`: the address of the first of the `count` bytes at `start`
     /// equal to `byte` read as an unsigned byte, or null.  Each cell read
     /// must hold a byte, as `compare_bytes` requires.
-    find_byte(&this, start: Address, byte: i64, count: i64, span: SourceSpan) -> Result<Address, Stop> {
+    private find_byte(&this, start: Address, byte: i64, count: i64, span: SourceSpan) -> Result<Address, Stop> {
         const sought: i64 = byte & 255;
         for (mut i: i64 = 0; i < count; i++) {
             if (this.byte_at(start.plus(i), span)? == sought) { return Result::Ok(start.plus(i)); }
@@ -391,14 +596,14 @@ implement struct Interpreter {
     }
 
     /// The unsigned byte the cell at `address` holds.
-    byte_at(&this, address: Address, span: SourceSpan) -> Result<i64, Stop> {
+    private byte_at(&this, address: Address, span: SourceSpan) -> Result<i64, Stop> {
         const value: Scalar = this.load(address, span)?;
         return match (value) {
             Scalar::Integer(bits, kind) => {
-                if (kind.width != 8) { return Result::Err(Interpreter::not_covered("a byte comparison of values wider than a byte", span)); }
+                if (kind.width != 8) { return Result::Err(Machine::not_covered("a byte comparison of values wider than a byte", span)); }
                 Result::Ok((bits & 255) as i64)
             }
-            _ => { Result::Err(Interpreter::no_integer_bits(value, "a byte comparison reading a value that is no byte", span)) }
+            _ => { Result::Err(Machine::no_integer_bits(value, "a byte comparison reading a value that is no byte", span)) }
         };
     }
 
@@ -406,13 +611,13 @@ implement struct Interpreter {
     /// sequence, the same in every run on every host, so a run's output
     /// never depends on it unless the program's does on the bytes, which no
     /// program CryoSmith writes does (a map's order is never observed).
-    fill_random(mut &this, address: Address, count: i64, span: SourceSpan) -> Result<(), Stop> {
+    private fill_random(mut &this, address: Address, count: i64, span: SourceSpan) -> Result<(), Stop> {
         if (count <= 0) { return Result::Ok(()); }
-        if (address.is_null()) { return Result::Err(Interpreter::violation("random bytes asked for into the null pointer", span)); }
+        if (address.is_null()) { return Result::Err(Machine::violation("random bytes asked for into the null pointer", span)); }
         const byte: IntegerKind = IntegerKind::new(8, false);
-        this.memory.shape(address.allocation, Element::byte());
+        this.memory.shape(address.allocation, this.layout.byte());
         for (mut i: i64 = 0; i < count; i++) {
-            this.random_state = this.random_state.wrapping_add(Interpreter::RANDOM_STEP);
+            this.random_state = this.random_state.wrapping_add(Machine::RANDOM_STEP);
             this.store(address.plus(i), Scalar::Integer(this.random_state >> 56, byte), span)?;
         }
         return Result::Ok(());
@@ -430,27 +635,27 @@ implement struct Interpreter {
     /// The bytes from `address` up to the first zero byte.
     c_string(&this, address: Address, span: SourceSpan) -> Result<String, Stop> {
         mut text: String = String::new();
-        for (mut i: i64 = 0; i < Interpreter::LONGEST_C_STRING; i++) {
+        for (mut i: i64 = 0; i < Machine::LONGEST_C_STRING; i++) {
             const value: Scalar = this.load(address.plus(i), span)?;
             match (value) {
                 Scalar::Integer(bits, _) => {
                     if (bits == 0) { return Result::Ok(text); }
                     text.push_byte(bits as u8);
                 }
-                _ => { return Result::Err(Interpreter::no_integer_bits(value, "a C string holding a value that is no byte", span)); }
+                _ => { return Result::Err(Machine::no_integer_bits(value, "a C string holding a value that is no byte", span)); }
             }
         }
-        return Result::Err(Interpreter::violation("a C string with no terminating zero byte", span));
+        return Result::Err(Machine::violation("a C string with no terminating zero byte", span));
     }
 
     /// `count` bytes from `address`.
-    byte_run(&this, address: Address, count: i64, span: SourceSpan) -> Result<String, Stop> {
+    private byte_run(&this, address: Address, count: i64, span: SourceSpan) -> Result<String, Stop> {
         mut text: String = String::new();
         for (mut i: i64 = 0; i < count; i++) {
             const value: Scalar = this.load(address.plus(i), span)?;
             match (value) {
                 Scalar::Integer(bits, _) => { text.push_byte(bits as u8); }
-                _ => { return Result::Err(Interpreter::no_integer_bits(value, "a byte run holding a value that is no byte", span)); }
+                _ => { return Result::Err(Machine::no_integer_bits(value, "a byte run holding a value that is no byte", span)); }
             }
         }
         return Result::Ok(text);
@@ -458,7 +663,7 @@ implement struct Interpreter {
 
     /// `printf`: the format's text, each conversion the standard library's
     /// print path writes replaced by its argument; how many bytes it wrote.
-    print_formatted(mut &this, values: &[MachineArgument], span: SourceSpan) -> Result<i64, Stop> {
+    private print_formatted(mut &this, values: &[MachineArgument], span: SourceSpan) -> Result<i64, Stop> {
         const format: String = this.c_string(this.address_argument(values, 0, span)?, span)?;
         const bytes: Str = format.as_str();
         mut next: i64 = 1;
@@ -499,42 +704,49 @@ implement struct Interpreter {
                 written = written + text.length();
                 this.output.append(text.as_str());
             } else if (conversion == 100 || conversion == 105 || conversion == 117) {
-                if (next >= values.length()) { return Result::Err(Interpreter::violation("a `printf` conversion with no argument", span)); }
+                if (next >= values.length()) { return Result::Err(Machine::violation("a `printf` conversion with no argument", span)); }
                 const value: TrueValue = match (values[next].value) {
                     Scalar::Integer(bits, kind) => { TrueValue::of(kind, bits) }
-                    _ => { return Result::Err(Interpreter::no_integer_bits(values[next].value, "a `printf` integer conversion given no integer", span)); }
+                    _ => { return Result::Err(Machine::no_integer_bits(values[next].value, "a `printf` integer conversion given no integer", span)); }
                 };
                 const text: String = if (value.negative) { f"-{value.magnitude}" } else { f"{value.magnitude}" };
                 next = next + 1;
                 written = written + text.length();
                 this.output.append(text.as_str());
             } else {
-                return Result::Err(Interpreter::not_covered("this `printf` conversion", span));
+                return Result::Err(Machine::not_covered("this `printf` conversion", span));
             }
         }
         return Result::Ok(written);
     }
 
-    /// The `Location` the call at `span` builds: its file, line and column,
-    /// and an empty function name.
-    location(mut &this, t: TypeRef, span: SourceSpan) -> Result<Operand, Stop> {
-        const place: Address = this.temporary(t);
-        this.store(place.plus(this.layout.field_offset(t, 0)), Scalar::Pointer(this.text_bytes(Str::new(span.file))), span)?;
-        this.store(place.plus(this.layout.field_offset(t, 1)), Scalar::Integer(span.start_line as u64, IntegerKind::new(32, false)), span)?;
-        this.store(place.plus(this.layout.field_offset(t, 2)), Scalar::Integer(span.start_col as u64, IntegerKind::new(32, false)), span)?;
-        this.store(place.plus(this.layout.field_offset(t, 3)), Scalar::Pointer(this.text_bytes(Str::new(""))), span)?;
-        return Result::Ok(Operand::Place(place));
+    /// Fill `place` with the `Location` of type `t` the call at `span`
+    /// builds: its file, line and column, and an empty function name.
+    write_location(mut &this, place: Address, t: TypeRef, span: SourceSpan) -> Result<(), Stop> {
+        const number: IntegerKind = IntegerKind::new(32, false);
+        this.store(place.plus(this.layout.field_offset(t, 0)), Scalar::Pointer(this.literal(span.file, Str::new(span.file).length())), span)?;
+        this.store(place.plus(this.layout.field_offset(t, 1)), Scalar::Integer(span.start_line as u64, number), span)?;
+        this.store(place.plus(this.layout.field_offset(t, 2)), Scalar::Integer(span.start_col as u64, number), span)?;
+        return this.store(place.plus(this.layout.field_offset(t, 3)), Scalar::Pointer(this.literal("", 0)), span);
     }
 
-    /// A read-only allocation holding `text` and a terminating zero byte.
-    text_bytes(mut &this, text: Str) -> Address {
-        const allocation: i64 = this.memory.allocate(Element::byte(), text.length() + 1, AllocationKind::Stack);
-        const byte: IntegerKind = IntegerKind::new(8, false);
-        for (mut i: i64 = 0; i < text.length(); i++) {
-            this.memory.write(Address::at(allocation, i), Scalar::Integer(text.byte_at(i).unwrap_or(0) as u64, byte));
+    /// The read-only bytes of `text`, `length` of them, and a zero byte
+    /// after them: made once for each text the compiler keeps.
+    literal(mut &this, text: string, length: i64) -> Address {
+        const bytes: u8* = text as u8*;
+        const key: u64 = bytes as u64;
+        match (this.literals.get(&key)) {
+            Option::Some(made) => { return Address::at(made, 0); }
+            Option::None       => { }
         }
-        this.memory.write(Address::at(allocation, text.length()), Scalar::Integer(0, byte));
+        const allocation: i64 = this.memory.allocate(this.layout.byte(), length + 1, AllocationKind::Stack);
+        const byte: IntegerKind = IntegerKind::new(8, false);
+        for (mut i: i64 = 0; i < length; i++) {
+            this.memory.write(Address::at(allocation, i), Scalar::Integer(bytes[i] as u64, byte));
+        }
+        this.memory.write(Address::at(allocation, length), Scalar::Integer(0, byte));
         this.memory.seal(allocation);
+        this.literals.insert(key, allocation);
         return Address::at(allocation, 0);
     }
 

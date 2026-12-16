@@ -278,7 +278,7 @@ first.
 | `& \| ^ ~` | on the bits at the result type's width |
 | `<< >>` | arithmetic right shift on a signed type, logical on an unsigned one; a shift amount not below the width is a violation |
 | unary `-` | wrapping negation |
-| `== != < <= > >=` | integers compare by their true values whatever their types (docs/cryo.md section 2.9); booleans, addresses and enums as the type checker allows |
+| `== != < <= > >=` | integers compare by their true values whatever their types (docs/cryo.md section 2.9); `string`s by their bytes; booleans, addresses and enums as the type checker allows |
 | implicit widening | the value kept, at the wider type: an unsigned value widens as unsigned and a signed one as signed |
 | `as` between integers | reduced to the target width (sign-extended from a signed source, zero-extended from an unsigned one, truncated when narrowing) |
 | `if` expression, ternary | the condition, then the chosen arm only |

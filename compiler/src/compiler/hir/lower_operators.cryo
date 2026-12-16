@@ -3,8 +3,7 @@
 
 namespace compiler::hir::lower_operators;
 
-import compiler::ast::{ LiteralKind };
-import compiler::ast::expression::{ BinaryExpr, ExpressionNode, LiteralExpr, UnaryExpr };
+import compiler::ast::expression::{ BinaryExpr, ExpressionNode, UnaryExpr };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::hir::body::{ ExpressionId, HirStatement, HirStatementKind, LocalId, LocalKind, ScopeId, ScopeKind };
 import compiler::hir::conversion::{ Conversion };
@@ -31,18 +30,21 @@ implement struct HirLowering {
         if (operator == TokenType::AmpAmp || operator == TokenType::PipePipe) {
             return this.short_circuit(node, binary, operator == TokenType::AmpAmp);
         }
-        const compares: boolean = match (operator) {
-            TokenType::EqualEqual | TokenType::ExclaimEqual | TokenType::LAngle
-            | TokenType::RAngle | TokenType::LessEqual | TokenType::GreaterEqual => { true }
-            _ => { false }
-        };
         const left: ExpressionId = this.expression(binary.left)?;
-        if (compares) { return this.comparison(node, binary, left); }
-        return this.arithmetic(node, binary, operator, left, node.resolved_type);
+        const operation: BinaryOperation = HirLowering::written_operation(operator, node.span)?;
+        if (operation.is_comparison()) { return this.comparison(node, binary, operation, left); }
+        return this.arithmetic(node, binary, operation, left, node.resolved_type);
     }
 
-    /// `left operator right`, computed at the type `result`.
-    private arithmetic(mut &this, node: ExpressionNode*, binary: BinaryExpr*, operator: TokenType, left: ExpressionId,
+    private static written_operation(operator: TokenType, span: SourceSpan) -> Result<BinaryOperation, LoweringFailure> {
+        return match (BinaryOperation::written_by(operator)) {
+            Option::Some(operation) => { Result::Ok(operation) }
+            Option::None            => { Result::Err(LoweringFailure::of("an operator with no operation", span)) }
+        };
+    }
+
+    /// `left operation right`, computed at the type `result`.
+    private arithmetic(mut &this, node: ExpressionNode*, binary: BinaryExpr*, operation: BinaryOperation, left: ExpressionId,
                        result: TypeRef) -> Result<ExpressionId, LoweringFailure> {
         if (binary.append_entry.is_valid()) {
             const first: ExpressionId = this.converted(left, result, binary.left)?;
@@ -56,26 +58,12 @@ implement struct HirLowering {
         if (Conversion::is_address(this.kind_of(left))) {
             const address: ExpressionId = this.read(left, binary.left);
             const count: ExpressionId = this.value(binary.right)?;
-            const step: BinaryOperation = match (operator) {
-                TokenType::Plus  => { BinaryOperation::Advance }
-                TokenType::Minus => { BinaryOperation::Retreat }
-                _ => { return Result::Err(LoweringFailure::of("an operator no address has", node.span)); }
+            const step: BinaryOperation = match (operation.stepping()) {
+                Option::Some(stepping) => { stepping }
+                Option::None           => { return Result::Err(LoweringFailure::of("an operator no address has", node.span)); }
             };
             return Result::Ok(this.add(HirExpressionKind::Binary(step, address, count), this.type_of(address), node));
         }
-        const operation: BinaryOperation = match (operator) {
-            TokenType::Plus           => { BinaryOperation::Add }
-            TokenType::Minus          => { BinaryOperation::Subtract }
-            TokenType::Star           => { BinaryOperation::Multiply }
-            TokenType::Slash          => { BinaryOperation::Divide }
-            TokenType::Percent        => { BinaryOperation::Remainder }
-            TokenType::Amp            => { BinaryOperation::And }
-            TokenType::Pipe           => { BinaryOperation::Or }
-            TokenType::Caret          => { BinaryOperation::Xor }
-            TokenType::LessLess       => { BinaryOperation::ShiftLeft }
-            TokenType::GreaterGreater => { BinaryOperation::ShiftRight }
-            _ => { return Result::Err(LoweringFailure::of("an operator with no operation", node.span)); }
-        };
         const first: ExpressionId = this.converted(left, result, binary.left)?;
         const second: ExpressionId = if (operation.is_shift()) { this.value(binary.right)? } else { this.value_as(binary.right, result)? };
         return Result::Ok(this.add(HirExpressionKind::Binary(operation, first, second), result, node));
@@ -84,20 +72,13 @@ implement struct HirLowering {
     /// `left` compared with the right operand.  Two integers compare by
     /// their true values, so each stays at its own type; every other pair
     /// compares at one.
-    private comparison(mut &this, node: ExpressionNode*, binary: BinaryExpr*, left: ExpressionId) -> Result<ExpressionId, LoweringFailure> {
+    private comparison(mut &this, node: ExpressionNode*, binary: BinaryExpr*, operation: BinaryOperation,
+                       left: ExpressionId) -> Result<ExpressionId, LoweringFailure> {
         const right: ExpressionId = this.expression(binary.right)?;
-        const operation: BinaryOperation = match (binary.op.kind) {
-            TokenType::EqualEqual   => { BinaryOperation::Equal }
-            TokenType::ExclaimEqual => { BinaryOperation::NotEqual }
-            TokenType::LAngle       => { BinaryOperation::Less }
-            TokenType::LessEqual    => { BinaryOperation::LessEqual }
-            TokenType::RAngle       => { BinaryOperation::Greater }
-            _                       => { BinaryOperation::GreaterEqual }
-        };
-        const by_identity: boolean = binary.op.kind == TokenType::EqualEqual || binary.op.kind == TokenType::ExclaimEqual;
+        const by_identity: boolean = operation == BinaryOperation::Equal || operation == BinaryOperation::NotEqual;
         const left_kind: TypeKind = this.kind_of(left);
         const right_kind: TypeKind = this.kind_of(right);
-        const with_null: boolean = HirLowering::is_null(binary.left) || HirLowering::is_null(binary.right);
+        const with_null: boolean = ExpressionNode::is_null_literal(binary.left) || ExpressionNode::is_null_literal(binary.right);
         if (left_kind == TypeKind::Enum && right_kind == TypeKind::Enum) {
             const first: ExpressionId = this.add(HirExpressionKind::Discriminant(left), this.arena.get_i64(), binary.left);
             const second: ExpressionId = this.add(HirExpressionKind::Discriminant(right), this.arena.get_i64(), binary.right);
@@ -106,9 +87,7 @@ implement struct HirLowering {
         if (left_kind == TypeKind::String && right_kind == TypeKind::String && by_identity && !with_null) {
             const first: ExpressionId = this.read(left, binary.left);
             const second: ExpressionId = this.read(right, binary.right);
-            const same: boolean = binary.op.kind == TokenType::EqualEqual;
-            const by_content: BinaryOperation = if (same) { BinaryOperation::StringEqual } else { BinaryOperation::StringNotEqual };
-            return Result::Ok(this.add(HirExpressionKind::Binary(by_content, first, second), node.resolved_type, node));
+            return Result::Ok(this.add(HirExpressionKind::Binary(operation.between_strings(), first, second), node.resolved_type, node));
         }
         mut common: TypeRef = TypeRef::invalid();
         if (left_kind == TypeKind::Float || right_kind == TypeKind::Float) {
@@ -125,11 +104,6 @@ implement struct HirLowering {
         const first: ExpressionId = if (common.is_valid()) { this.converted(left, common, binary.left)? } else { this.read(left, binary.left) };
         const second: ExpressionId = if (common.is_valid()) { this.converted(right, common, binary.right)? } else { this.read(right, binary.right) };
         return Result::Ok(this.add(HirExpressionKind::Binary(operation, first, second), node.resolved_type, node));
-    }
-
-    private static is_null(node: ExpressionNode*) -> boolean {
-        const literal: LiteralExpr* = ExpressionNode::literal_of(node);
-        return literal != null && literal.literal_kind == LiteralKind::Null;
     }
 
     /// `left && right` or `left || right`: the right operand is computed
@@ -159,7 +133,7 @@ implement struct HirLowering {
             this.places.insert(binary.left as u64, target);
             updated = this.value_as(binary.desugared_call, held)?;
         } else {
-            updated = this.arithmetic(node, binary, base, updated, held)?;
+            updated = this.arithmetic(node, binary, HirLowering::written_operation(base, node.span)?, updated, held)?;
         }
         this.store(target, updated, node, &statements);
         return Result::Ok(this.end_block(outer, statements, Option::None, this.arena.get_void(), node));

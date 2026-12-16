@@ -23,6 +23,7 @@ import compiler::lex::lexer::{ Lexer };
 import compiler::resolver::res::{ Res };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::interpret::interpreter::{ Interpreter, Operand };
+import compiler::interpret::machine::{ Machine };
 import compiler::interpret::memory::{ Address, CellState, Scalar };
 import compiler::interpret::outcome::{ Stop };
 import compiler::types::{ TypeKind };
@@ -42,17 +43,17 @@ implement struct Interpreter {
     /// following a borrow or a pointer to the value it reaches.
     subject(mut &this, expression: ExpressionNode*) -> Result<Subject, Stop> {
         const t: TypeRef = expression.resolved_type;
-        match (this.layout.kind_of(t)) {
+        match (this.machine.layout.kind_of(t)) {
             TypeKind::Reference => {
                 const target: Address = this.pointer_of(expression)?;
                 return Result::Ok(Subject {
-                    place: target, subject_type: this.layout.type_of(t).as_reference().referent, through_reference: true,
+                    place: target, subject_type: this.machine.layout.type_of(t).as_reference().referent, through_reference: true,
                 });
             }
             TypeKind::Pointer => {
                 const target: Address = this.pointer_of(expression)?;
                 return Result::Ok(Subject {
-                    place: target, subject_type: this.layout.type_of(t).as_pointer().pointee, through_reference: true,
+                    place: target, subject_type: this.machine.layout.type_of(t).as_pointer().pointee, through_reference: true,
                 });
             }
             _ => { }
@@ -78,7 +79,7 @@ implement struct Interpreter {
                 for (mut i: i64 = 0; i < tuple_pattern.elements.length(); i++) {
                     const sub: Pattern* = tuple_pattern.sub_at(i);
                     if (sub == null) { continue; }
-                    if (!this.matches(sub, place.plus(this.layout.field_offset(t, i)), this.layout.field_type(t, i))?) {
+                    if (!this.matches(sub, place.plus(this.machine.layout.field_offset(t, i)), this.machine.layout.field_type(t, i))?) {
                         return Result::Ok(false);
                     }
                 }
@@ -99,13 +100,13 @@ implement struct Interpreter {
     /// own width, a boolean by value, and a string by content.  The type
     /// check holds the literal's kind to the value's type.
     matches_literal(mut &this, literal: LiteralPattern*, place: Address, span: SourceSpan) -> Result<boolean, Stop> {
-        const text: string = this.ctx.intern_table.resolve(literal.value);
-        const value: Scalar = this.load(place, span)?;
+        const text: string = this.machine.ctx.intern_table.resolve(literal.value);
+        const value: Scalar = this.machine.load(place, span)?;
         match (literal.literal_kind) {
             LiteralKind::Integer => {
                 return match (LiteralPattern::integer_bits(text, literal.suffix)) {
                     Option::Some(bits) => { this.integer_equals(value, bits, span) }
-                    Option::None => { Result::Err(Interpreter::violation("an integer pattern past u128::MAX", span)) }
+                    Option::None => { Result::Err(Machine::violation("an integer pattern past u128::MAX", span)) }
                 };
             }
             LiteralKind::Char => { return this.integer_equals(value, Lexer::char_literal_value(text) as u128, span); }
@@ -115,11 +116,11 @@ implement struct Interpreter {
             }
             LiteralKind::String => {
                 return match (value) {
-                    Scalar::Pointer(address) => { Result::Ok(this.c_string(address, span)? == text) }
-                    _ => { Result::Err(Interpreter::violation("a string pattern tested against a value that is no string", span)) }
+                    Scalar::Pointer(address) => { Result::Ok(this.machine.c_string(address, span)? == text) }
+                    _ => { Result::Err(Machine::violation("a string pattern tested against a value that is no string", span)) }
                 };
             }
-            _ => { return Result::Err(Interpreter::violation("a literal pattern of a kind the type check refuses", span)); }
+            _ => { return Result::Err(Machine::violation("a literal pattern of a kind the type check refuses", span)); }
         }
     }
 
@@ -128,7 +129,7 @@ implement struct Interpreter {
     integer_equals(&this, value: Scalar, bits: u128, span: SourceSpan) -> Result<boolean, Stop> {
         return match (value) {
             Scalar::Integer(held, kind) => { Result::Ok(kind.reduce(bits) == held) }
-            _ => { Result::Err(Interpreter::no_integer_bits(value, "an integer pattern tested against a value that is no integer", span)) }
+            _ => { Result::Err(Machine::no_integer_bits(value, "an integer pattern tested against a value that is no integer", span)) }
         };
     }
 
@@ -136,7 +137,7 @@ implement struct Interpreter {
     /// range `range`, both bounds taken at the value's own width and compared
     /// by its signedness.
     matches_range(mut &this, range: RangePattern*, place: Address, span: SourceSpan) -> Result<boolean, Stop> {
-        const value: Scalar = this.load(place, span)?;
+        const value: Scalar = this.machine.load(place, span)?;
         const low: u128 = this.range_bound(range, range.low, range.low_suffix, span)?;
         const high: u128 = this.range_bound(range, range.high, range.high_suffix, span)?;
         return match (value) {
@@ -145,18 +146,18 @@ implement struct Interpreter {
                 Result::Ok(at.compare(&TrueValue::of(kind, kind.reduce(low))) >= 0
                     && at.compare(&TrueValue::of(kind, kind.reduce(high))) <= 0)
             }
-            _ => { Result::Err(Interpreter::no_integer_bits(value, "a range pattern tested against a value that is no integer", span)) }
+            _ => { Result::Err(Machine::no_integer_bits(value, "a range pattern tested against a value that is no integer", span)) }
         };
     }
 
     /// The bits of one bound of `range`, written `bound` with the lexer's
     /// `suffix`: a character's code point or an integer's two's complement.
     range_bound(&this, range: RangePattern*, bound: SymbolStr, suffix: string, span: SourceSpan) -> Result<u128, Stop> {
-        const text: string = this.ctx.intern_table.resolve(bound);
+        const text: string = this.machine.ctx.intern_table.resolve(bound);
         if (range.literal_kind == LiteralKind::Char) { return Result::Ok(Lexer::char_literal_value(text) as u128); }
         return match (LiteralPattern::integer_bits(text, suffix)) {
             Option::Some(bits) => { Result::Ok(bits) }
-            Option::None => { Result::Err(Interpreter::violation("a range bound past u128::MAX", span)) }
+            Option::None => { Result::Err(Machine::violation("a range bound past u128::MAX", span)) }
         };
     }
 
@@ -173,27 +174,27 @@ implement struct Interpreter {
             match (constant.res.require("interpret: constant pattern")) {
                 Res::Local(symbol)   => { constant_place = this.local(symbol, span)?; }
                 Res::Def(definition) => { constant_place = this.global(definition, span)?; }
-                _ => { return Result::Err(Interpreter::violation("a constant pattern whose name names no constant", span)); }
+                _ => { return Result::Err(Machine::violation("a constant pattern whose name names no constant", span)); }
             }
         }
-        const value: Scalar = this.load(place, span)?;
-        const wanted: Scalar = this.load(constant_place, span)?;
+        const value: Scalar = this.machine.load(place, span)?;
+        const wanted: Scalar = this.machine.load(constant_place, span)?;
         return match (value) {
             Scalar::Integer(held, _) => { this.integer_equals(wanted, held, span) }
             Scalar::Float(held, _) => {
                 match (wanted) {
                     Scalar::Float(other, _) => { Result::Ok(held == other) }
-                    _ => { Result::Err(Interpreter::violation("a float constant pattern whose constant is no float", span)) }
+                    _ => { Result::Err(Machine::violation("a float constant pattern whose constant is no float", span)) }
                 }
             }
             Scalar::Boolean(held) => { Result::Ok(match (wanted) { Scalar::Boolean(other) => { held == other } _ => { false } }) }
             Scalar::Pointer(address) => {
                 match (wanted) {
-                    Scalar::Pointer(other) => { Result::Ok(this.c_string(address, span)? == this.c_string(other, span)?) }
-                    _ => { Result::Err(Interpreter::violation("a string constant pattern whose constant is no string", span)) }
+                    Scalar::Pointer(other) => { Result::Ok(this.machine.c_string(address, span)? == this.machine.c_string(other, span)?) }
+                    _ => { Result::Err(Machine::violation("a string constant pattern whose constant is no string", span)) }
                 }
             }
-            _ => { Result::Err(Interpreter::not_covered("a constant pattern over a value that is no integer, float, boolean or string", span)) }
+            _ => { Result::Err(Machine::not_covered("a constant pattern over a value that is no integer, float, boolean or string", span)) }
         };
     }
 
@@ -213,39 +214,31 @@ implement struct Interpreter {
     matches_variant(mut &this, e: EnumPattern*, place: Address, t: TypeRef, span: SourceSpan) -> Result<boolean, Stop> {
         const variant: i64 = match (e.resolved_member) {
             MemberPin::Variant(v) => { v }
-            _ => { return Result::Err(Interpreter::violation("an enum pattern the type checker did not pin to a variant", span)); }
+            _ => { return Result::Err(Machine::violation("an enum pattern the type checker did not pin to a variant", span)); }
         };
-        if (this.variant_of(place, span)? != variant) { return Result::Ok(false); }
+        if (this.machine.variant_of(place, span)? != variant) { return Result::Ok(false); }
         for (mut i: i64 = 0; i < e.elements.length(); i++) {
-            const element_place: Address = place.plus(this.layout.payload_offset(t, variant, i));
-            const element_type: TypeRef = this.layout.payload_type(t, variant, i);
+            const element_place: Address = place.plus(this.machine.layout.payload_offset(t, variant, i));
+            const element_type: TypeRef = this.machine.layout.payload_type(t, variant, i);
             const ok: boolean = match (e.elements[i]) {
                 PatternElement::Binding(_)  => { true }
                 PatternElement::Wildcard(_) => { true }
                 PatternElement::Sub(sub)    => { this.matches(sub.pattern, element_place, element_type)? }
                 PatternElement::LiteralInt(literal) => {
-                    this.integer_equals(this.load(element_place, span)?, literal.value as u128, span)?
+                    this.integer_equals(this.machine.load(element_place, span)?, literal.value as u128, span)?
                 }
                 PatternElement::LiteralFloat(literal) => {
                     // Compared as the compiled test compares it: the literal
                     // rounded to the payload's width, then `==`.
-                    match (this.load(element_place, span)?) {
+                    match (this.machine.load(element_place, span)?) {
                         Scalar::Float(held, kind) => { held == FloatValue::at(literal.value, kind) }
-                        _ => { return Result::Err(Interpreter::violation("a float pattern tested against a value that is no float", span)); }
+                        _ => { return Result::Err(Machine::violation("a float pattern tested against a value that is no float", span)); }
                     }
                 }
             };
             if (!ok) { return Result::Ok(false); }
         }
         return Result::Ok(true);
-    }
-
-    /// The variant number of the enum value at `place`.
-    variant_of(&this, place: Address, span: SourceSpan) -> Result<i64, Stop> {
-        return match (this.load(place, span)?) {
-            Scalar::Integer(bits, _) => { Result::Ok(bits as i64) }
-            _ => { Result::Err(Interpreter::violation("an enum value whose variant cell holds no variant number", span)) }
-        };
     }
 
     /// Bind the names of `pattern`, which matched the subject's value of
@@ -258,8 +251,8 @@ implement struct Interpreter {
             PatternKind::Enum(e) => {
                 const variant: i64 = match (e.resolved_member) { MemberPin::Variant(v) => { v } _ => { 0 } };
                 for (mut i: i64 = 0; i < e.elements.length(); i++) {
-                    const element_place: Address = place.plus(this.layout.payload_offset(t, variant, i));
-                    const element_type: TypeRef = this.layout.payload_type(t, variant, i);
+                    const element_place: Address = place.plus(this.machine.layout.payload_offset(t, variant, i));
+                    const element_type: TypeRef = this.machine.layout.payload_type(t, variant, i);
                     match (e.elements[i]) {
                         PatternElement::Binding(binding) => {
                             this.bind_name(binding.sym_id, element_place, element_type, binding.written_mut, subject, binding.span)?;
@@ -271,8 +264,8 @@ implement struct Interpreter {
             }
             PatternKind::Tuple(tuple_pattern) => {
                 for (mut i: i64 = 0; i < tuple_pattern.elements.length(); i++) {
-                    const element_place: Address = place.plus(this.layout.field_offset(t, i));
-                    const element_type: TypeRef = this.layout.field_type(t, i);
+                    const element_place: Address = place.plus(this.machine.layout.field_offset(t, i));
+                    const element_type: TypeRef = this.machine.layout.field_type(t, i);
                     const binding: PatternBinding* = tuple_pattern.binding_at(i);
                     if (binding != null) {
                         this.bind_name(binding.sym_id, element_place, element_type, binding.written_mut, subject, binding.span)?;
@@ -323,15 +316,15 @@ implement struct Interpreter {
             this.release_taken_apart(&subject, moved_before, span)?;
             return Result::Ok(value);
         }
-        return Result::Err(Interpreter::violation("a `match` no arm of which matches its subject", span));
+        return Result::Err(Machine::violation("a `match` no arm of which matches its subject", span));
     }
 
     /// How many cells of a subject matched by value are moved out.
     moved_cells(&this, subject: &Subject) -> i64 {
         if (subject.through_reference) { return 0; }
         mut moved: i64 = 0;
-        for (mut c: i64 = 0; c < this.layout.cells(subject.subject_type); c++) {
-            if (this.memory.state(subject.place.plus(c)) == CellState::Moved) { moved = moved + 1; }
+        for (mut c: i64 = 0; c < this.machine.layout.cells(subject.subject_type); c++) {
+            if (this.machine.memory.state(subject.place.plus(c)) == CellState::Moved) { moved = moved + 1; }
         }
         return moved;
     }
