@@ -1,0 +1,192 @@
+/// The legacy tree
+///
+/// The old front end - the declaration passes, the type check,
+/// monomorphization and the lowering into THIR - reads the name layer's
+/// answers from the syntax nodes it walks and writes its own onto them.  The
+/// name layer records its answers in `Resolutions`, by node, and writes no
+/// node.  This pass gives the old front end the tree it expects: it walks
+/// every module's tree once the name layer is done with all of them and
+/// writes each answer onto the node it was recorded for.
+///
+/// It is the old front end's, and goes with it.
+///
+/// Every answer recorded is written exactly once.  A node can be reached
+/// twice - the parser lists an `extern` block's global among the program's
+/// items as well as in the block - and is stamped the first time.  The walk
+/// counts the nodes it stamps, and a count that differs from what the table
+/// recorded is a node the walk did not reach, which stops the compiler
+/// here: a node left without its answer would otherwise read as one the
+/// name layer never answered, and be blamed on the program.
+
+namespace compiler::passes::legacy_tree;
+
+import compiler::ast::declaration::{
+    DeclarationNode, DeclKind, DestructureDecl, EnumDecl, FunctionDecl, GenericParamDecl,
+    ImplBlock, IntrinsicDecl, StructDecl, TraitDecl, TypeAliasDecl, UnionDecl, VarDecl
+};
+import compiler::ast::node::{ ProgramNode };
+import compiler::ast::node_id::{ NodeId };
+import compiler::ast::{ PatternBinding };
+import compiler::ast::pattern::{ BindingPattern, EnumPattern, Pattern, TuplePattern };
+import compiler::ast::walk::{ Walk };
+import compiler::resolver::res::{ DefId };
+import compiler::resolver::resolutions::{ Resolutions };
+import compiler::resolver::symbol_id::{ SymbolID };
+import std::core::intrinsics;
+import std::fmt;
+
+type struct LegacyTree {
+private:
+    table:   Resolutions*;
+    /// Answers written onto nodes so far.
+    written: u64;
+    /// The nodes whose definition, and whose binding, have been written.
+    defined: [boolean];
+    bound:   [boolean];
+
+public:
+    /// Write every answer `table` holds for the trees of `programs` onto
+    /// their nodes.
+    static stamp(table: Resolutions*, programs: &[ProgramNode*]) -> void {
+        mut defined: [boolean] = [];
+        mut bound: [boolean] = [];
+        for (mut n: u64 = 0; n < table.node_count(); n++) {
+            defined.push(false);
+            bound.push(false);
+        }
+        mut tree: LegacyTree = LegacyTree { table: table, written: 0, defined: defined, bound: bound };
+        for (mut i: i64 = 0; i < programs.length(); i++) {
+            if (programs[i] != null) { tree.walk_program(programs[i]); }
+        }
+        if (tree.written != table.answers_recorded()) {
+            panic(fmt::format("the name layer recorded %llu answers and %llu were written onto the tree",
+                table.answers_recorded(), tree.written).into_raw(), intrinsics::location());
+        }
+    }
+
+    /// The definition recorded for `d`, counted the first time `d` is
+    /// reached with one.
+    definition_of(mut &this, d: DeclarationNode*) -> DefId {
+        const def: DefId = this.table.definition(d.id);
+        if (def.is_valid() && !this.defined[d.id.position() as i64]) {
+            this.defined[d.id.position() as i64] = true;
+            this.written = this.written + 1;
+        }
+        return def;
+    }
+
+    /// The binding recorded for the node `id` names, counted the first time
+    /// the node is reached with one.
+    binding_of(mut &this, id: NodeId) -> SymbolID {
+        const s: SymbolID = this.table.binding(id);
+        if (s.is_valid() && !this.bound[id.position() as i64]) {
+            this.bound[id.position() as i64] = true;
+            this.written = this.written + 1;
+        }
+        return s;
+    }
+
+    /// Each generic parameter header of `params`, which the walk does not
+    /// visit as a node.
+    stamp_generic_params(mut &this, params: &[DeclarationNode*]) -> void {
+        for (mut i: i64 = 0; i < params.length(); i++) {
+            mut gp: mut GenericParamDecl* = DeclarationNode::generic_param_of(params[i]);
+            if (gp != null) { gp.sym_id = this.binding_of(params[i].id); }
+        }
+    }
+
+    /// The bindings among the elements of an enum or tuple pattern.
+    stamp_pattern_elements(mut &this, p: Pattern*) -> void {
+        for (mut i: i64 = 0; i < p.element_count(); i++) {
+            mut pb: mut PatternBinding* = p.binding_element(i);
+            if (pb != null) { pb.sym_id = this.binding_of(pb.id); }
+        }
+    }
+}
+
+implement trait Walk for struct LegacyTree {
+    /// The program's items, then its `static_assert` conditions.
+    walk_program(mut &this, n: ProgramNode*) -> void {
+        ProgramNode::walk_children(n, this);
+        for (mut i: i64 = 0; i < n.static_asserts.length(); i++) {
+            this.walk_expr(n.static_asserts[i].cond);
+        }
+    }
+
+    walk_var(mut &this, d: DeclarationNode*, n: mut VarDecl*) -> void {
+        n.def = this.definition_of(d);
+        n.set_sym_id(this.binding_of(d.id));
+        VarDecl::walk_children(n, this);
+    }
+
+    walk_destructure(mut &this, d: DeclarationNode*, n: mut DestructureDecl*) -> void {
+        for (mut i: i64 = 0; i < n.bindings.length(); i++) {
+            n.bindings[i].sym_id = this.binding_of(n.bindings[i].id);
+        }
+        DestructureDecl::walk_children(n, this);
+    }
+
+    walk_function(mut &this, d: DeclarationNode*, n: mut FunctionDecl*) -> void {
+        n.def = this.definition_of(d);
+        this.stamp_generic_params(&n.generic_params);
+        FunctionDecl::walk_children(n, this);
+    }
+
+    walk_intrinsic(mut &this, d: DeclarationNode*, n: IntrinsicDecl*) -> void {
+        match (d.kind) {
+            DeclKind::Intrinsic(written) => { written.def = this.definition_of(d); }
+            _ => { }
+        }
+        IntrinsicDecl::walk_children(n, this);
+    }
+
+    walk_struct(mut &this, d: DeclarationNode*, n: mut StructDecl*) -> void {
+        n.def = this.definition_of(d);
+        this.stamp_generic_params(&n.generic_params);
+        StructDecl::walk_children(n, this);
+    }
+
+    walk_union(mut &this, d: DeclarationNode*, n: mut UnionDecl*) -> void {
+        n.def = this.definition_of(d);
+        this.stamp_generic_params(&n.generic_params);
+        UnionDecl::walk_children(n, this);
+    }
+
+    walk_trait(mut &this, d: DeclarationNode*, n: mut TraitDecl*) -> void {
+        n.def = this.definition_of(d);
+        n.sym_id = this.binding_of(d.id);
+        this.stamp_generic_params(&n.generic_params);
+        TraitDecl::walk_children(n, this);
+    }
+
+    walk_type_alias(mut &this, d: DeclarationNode*, n: mut TypeAliasDecl*) -> void {
+        n.def = this.definition_of(d);
+        this.stamp_generic_params(&n.generic_params);
+        TypeAliasDecl::walk_children(n, this);
+    }
+
+    walk_enum(mut &this, d: DeclarationNode*, n: mut EnumDecl*) -> void {
+        n.def = this.definition_of(d);
+        this.stamp_generic_params(&n.generic_params);
+        EnumDecl::walk_children(n, this);
+    }
+
+    walk_impl(mut &this, d: DeclarationNode*, n: mut ImplBlock*) -> void {
+        this.stamp_generic_params(&n.generic_params);
+        ImplBlock::walk_children(n, this);
+    }
+
+    walk_binding_pattern(mut &this, p: mut Pattern*, n: mut BindingPattern*) -> void {
+        n.binding_sym = this.binding_of(p.id);
+    }
+
+    walk_enum_pattern(mut &this, p: mut Pattern*, n: mut EnumPattern*) -> void {
+        this.stamp_pattern_elements(p);
+        EnumPattern::walk_children(n, this);
+    }
+
+    walk_tuple_pattern(mut &this, p: mut Pattern*, n: mut TuplePattern*) -> void {
+        this.stamp_pattern_elements(p);
+        TuplePattern::walk_children(n, this);
+    }
+}

@@ -223,7 +223,7 @@ type struct NameResolver {
                     this.ctx.emit_diagnostic(d);
                 }
             }
-            gp.sym_id = this.resolver.declare_generic_param(gp.name, gp_decl.span);
+            this.ctx.resolutions.bind(gp_decl.id, this.resolver.declare_generic_param(gp.name, gp_decl.span));
         }
     }
 
@@ -311,7 +311,7 @@ type struct NameResolver {
         };
         this.resolver.record_resolution(decl.span, sym_id);
         this.resolver.export_symbol(sym_id);
-        node.def = this.resolver.get_symbol(sym_id).def;
+        this.ctx.resolutions.define(decl.id, this.resolver.get_symbol(sym_id).def);
         if (!node.is_mutable) { this.record_const_value(Res::Def(this.resolver.get_symbol(sym_id).def), node); }
         this.resolver.restore_scope(saved_module, saved_scope);
     }
@@ -322,10 +322,10 @@ type struct NameResolver {
     /// function or extern function that is a language item is claimed here,
     /// where its definition is minted.
     stamp_function_def(&this, fn_node_decl: DeclarationNode*, sym_id: SymbolID) -> void {
-        const fn_node: mut FunctionDecl* = DeclarationNode::fn_of(fn_node_decl);
-        fn_node.def = this.resolver.get_symbol(sym_id).def;
-        this.ctx.decl_index.keep_declaration(fn_node.def, fn_node_decl);
-        this.ctx.claim_language_item(fn_node.def, fn_node_decl);
+        const def: DefId = this.resolver.get_symbol(sym_id).def;
+        this.ctx.resolutions.define(fn_node_decl.id, def);
+        this.ctx.decl_index.keep_declaration(def, fn_node_decl);
+        this.ctx.claim_language_item(def, fn_node_decl);
     }
 
     /// Whether a node compiler-written code made reaches the walk already
@@ -357,11 +357,12 @@ type struct NameResolver {
     /// a trait's own `FunctionDecl`).  An owner the head could not name
     /// registers nothing: the head's own error has been reported.
     define_method(&this, owner: DefId, func_decl: DeclarationNode*, decl: DeclarationNode*) -> DefId {
-        const func: mut FunctionDecl* = DeclarationNode::fn_of(func_decl);
+        const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
         if (!owner.is_valid()) { return DefId::invalid(); }
-        func.def = this.ctx.define_method(owner, this.ctx.module_def_of(this.resolver.current_module),
+        const def: DefId = this.ctx.define_method(owner, this.ctx.module_def_of(this.resolver.current_module),
             func.name, func_decl.span, decl);
-        return func.def;
+        this.ctx.resolutions.define(func_decl.id, def);
+        return def;
     }
 
     /// Declare the constants a struct, union or inherent `implement` block
@@ -385,15 +386,16 @@ type struct NameResolver {
                     fmt::format("a generic type cannot declare constants, and `%s` is declared on one", leaf),
                     decl.name_span);
             }
-            constant.def = this.ctx.defs.register(owner, this.ctx.module_def_of(this.resolver.current_module),
+            const def: DefId = this.ctx.defs.register(owner, this.ctx.module_def_of(this.resolver.current_module),
                 constant.name, DefKind::Value, decl.span);
-            this.ctx.decl_index.keep_declaration(constant.def, decl);
-            if (!this.ctx.const_table.declare_type_constant(owner, constant.name, constant.def)) {
+            this.ctx.resolutions.define(decl.id, def);
+            this.ctx.decl_index.keep_declaration(def, decl);
+            if (!this.ctx.const_table.declare_type_constant(owner, constant.name, def)) {
                 this.ctx.emit_error_at(ErrorCode::E0205_REDEFINED_SYMBOL,
                     fmt::format("the constant `%s` is declared twice on this type", leaf),
                     decl.name_span);
             }
-            this.record_const_value(Res::Def(constant.def), constant);
+            this.record_const_value(Res::Def(def), constant);
             this.walk_decl(decl);
         }
     }
@@ -507,7 +509,7 @@ type struct NameResolver {
                     var_node.name, decl.span, visibility)
             };
             this.resolver.record_resolution(decl.span, sym_id);
-            var_node.def = this.resolver.get_symbol(sym_id).def;
+            this.ctx.resolutions.define(decl.id, this.resolver.get_symbol(sym_id).def);
             // The export set is what `exports_named` reads, so a public
             // module-level declaration left out of it cannot be resolved
             // across modules by the name layer at all - which is what
@@ -602,32 +604,35 @@ type struct NameResolver {
                     this.resolver.current_scope, decl.span, this.resolver.current_module);
                 const intr_declared: SymbolID = this.resolver.declare(sym);
                 this.resolver.export_symbol(intr_declared);
-                intr_node.def = this.resolver.get_symbol(intr_declared).def;
+                this.ctx.resolutions.define(decl.id, this.resolver.get_symbol(intr_declared).def);
             }
             DeclKind::Trait(trait_node) => {
                 const sym_id: SymbolID = this.resolver.declare_type(
                     trait_node.name, decl.span, this.symbol_visibility(trait_node.visibility));
-                trait_node.sym_id = sym_id;
-                trait_node.def = this.type_def_of(sym_id);
+                const def: DefId = this.type_def_of(sym_id);
+                this.ctx.resolutions.bind(decl.id, sym_id);
+                this.ctx.resolutions.define(decl.id, def);
                 this.export_unless_private(sym_id, trait_node.visibility);
                 // Registered here, before any module's names are resolved, so
                 // a projection written in any of them can ask which
                 // associated types the trait declares.
-                this.ctx.generic_registry.register_trait_decl(trait_node.def, trait_node);
-                this.ctx.claim_language_item(trait_node.def, decl);
+                this.ctx.generic_registry.register_trait_decl(def, trait_node);
+                this.ctx.claim_language_item(def, decl);
             }
             DeclKind::Enum(enum_node) => {
+                mut def: DefId = DefId::invalid();
                 if (!enum_node.binding_namespace.is_valid()) {
                     const sym_id: SymbolID = this.resolver.declare_type(
                         enum_node.name, decl.span, this.symbol_visibility(enum_node.visibility));
-                    enum_node.def = this.type_def_of(sym_id);
+                    def = this.type_def_of(sym_id);
                     this.export_unless_private(sym_id, enum_node.visibility);
                 } else {
-                    enum_node.def = this.type_def_of(this.declare_c_imported(
+                    def = this.type_def_of(this.declare_c_imported(
                         enum_node.binding_namespace, enum_node.name, decl.span));
                 }
-                this.record_enum_decl(enum_node);
-                this.ctx.claim_language_item(enum_node.def, decl);
+                this.ctx.resolutions.define(decl.id, def);
+                this.record_enum_decl(def, enum_node);
+                this.ctx.claim_language_item(def, decl);
             }
             DeclKind::Struct(struct_node) => {
                 // A C-imported struct (binding_namespace set) is reachable
@@ -635,6 +640,7 @@ type struct NameResolver {
                 // decl_index qualified key); declaring its bare name in the
                 // file scope here would shadow same-named types in other
                 // modules.
+                mut def: DefId = DefId::invalid();
                 if (!struct_node.binding_namespace.is_valid()) {
                     // A `private` type is nameable only inside its own
                     // module, the same rule a `private` function gets
@@ -644,37 +650,40 @@ type struct NameResolver {
                     // two answers about one name.
                     const sym_id: SymbolID = this.resolver.declare_type(
                         struct_node.name, decl.span, this.symbol_visibility(struct_node.visibility));
-                    struct_node.def = this.type_def_of(sym_id);
+                    def = this.type_def_of(sym_id);
                     this.export_unless_private(sym_id, struct_node.visibility);
                 } else {
-                    struct_node.def = this.type_def_of(this.declare_c_imported(
+                    def = this.type_def_of(this.declare_c_imported(
                         struct_node.binding_namespace, struct_node.name, decl.span));
                 }
-                this.ctx.claim_language_item(struct_node.def, decl);
+                this.ctx.resolutions.define(decl.id, def);
+                this.ctx.claim_language_item(def, decl);
             }
             DeclKind::Union(union_node) => {
                 // Same binding_namespace rule as structs (see above).
+                mut def: DefId = DefId::invalid();
                 if (!union_node.binding_namespace.is_valid()) {
                     const sym_id: SymbolID = this.resolver.declare_type(
                         union_node.name, decl.span, this.symbol_visibility(union_node.visibility));
-                    union_node.def = this.type_def_of(sym_id);
+                    def = this.type_def_of(sym_id);
                     this.export_unless_private(sym_id, union_node.visibility);
                 } else {
-                    union_node.def = this.type_def_of(this.declare_c_imported(
+                    def = this.type_def_of(this.declare_c_imported(
                         union_node.binding_namespace, union_node.name, decl.span));
                 }
-                this.ctx.claim_language_item(union_node.def, decl);
+                this.ctx.resolutions.define(decl.id, def);
+                this.ctx.claim_language_item(def, decl);
             }
             DeclKind::TypeAlias(alias_node) => {
                 this.ctx.note_alias_decl(decl);
                 if (!alias_node.binding_namespace.is_valid()) {
                     const sym_id: SymbolID = this.resolver.declare_type(
                         alias_node.alias_name, decl.span, this.symbol_visibility(alias_node.visibility));
-                    alias_node.def = this.type_def_of(sym_id);
+                    this.ctx.resolutions.define(decl.id, this.type_def_of(sym_id));
                     this.export_unless_private(sym_id, alias_node.visibility);
                 } else {
-                    alias_node.def = this.type_def_of(this.declare_c_imported(
-                        alias_node.binding_namespace, alias_node.alias_name, decl.span));
+                    this.ctx.resolutions.define(decl.id, this.type_def_of(this.declare_c_imported(
+                        alias_node.binding_namespace, alias_node.alias_name, decl.span)));
                 }
             }
             // A module declaration introduces no name of this module,
@@ -694,22 +703,16 @@ type struct NameResolver {
     /// once the declaring walk has stamped it.  Functions are kept where
     /// they are stamped, extern ones included (`stamp_function_def`).
     keep_declared(&this, node: DeclarationNode*) -> void {
-        const d: DefId = match (node.kind) {
-            DeclKind::Variable(v)        => { v.def }
-            DeclKind::Intrinsic(i)       => { i.def }
-            DeclKind::Trait(t)           => { t.def }
-            DeclKind::TypeAlias(a)       => { a.def }
-            DeclKind::Enum(e)            => { e.def }
-            DeclKind::Union(u)           => { u.def }
-            DeclKind::Struct(s)          => { s.def }
+        match (node.kind) {
+            DeclKind::Variable(_) | DeclKind::Intrinsic(_) | DeclKind::Trait(_) | DeclKind::TypeAlias(_)
+            | DeclKind::Enum(_) | DeclKind::Union(_) | DeclKind::Struct(_) => {
+                this.ctx.decl_index.keep_declaration(this.ctx.resolutions.definition(node.id), node);
+            }
             DeclKind::Extern(_) | DeclKind::Import(_) | DeclKind::Module(_)
             | DeclKind::Variant(_) | DeclKind::Field(_) | DeclKind::GenericParam(_)
             | DeclKind::Impl(_) | DeclKind::Destructure(_) | DeclKind::Function(_)
-            | DeclKind::Method(_) => {
-                DefId::invalid()
-            }
-        };
-        this.ctx.decl_index.keep_declaration(d, node);
+            | DeclKind::Method(_) => {}
+        }
     }
 
 
@@ -2882,7 +2885,7 @@ type struct NameResolver {
                             span:    pb.span,
                         }));
                     }
-                    _ => { pb.sym_id = this.declare_pattern_binding(pb.name, pb.span); }
+                    _ => { this.ctx.resolutions.bind(pb.id, this.declare_pattern_binding(pb.name, pb.span)); }
                 }
                 continue;
             }
@@ -3037,9 +3040,9 @@ type struct NameResolver {
     /// wherever a compile-time integer is wanted.  Kept under the enum's
     /// definition, which a use's stamp carries; called once the declaration
     /// has one.
-    record_enum_decl(&this, node: EnumDecl*) -> void {
+    record_enum_decl(&this, def: DefId, node: EnumDecl*) -> void {
         if (this.ctx == null || this.ctx.const_table == null) { return; }
-        this.ctx.const_table.register_enum(node);
+        this.ctx.const_table.register_enum(def, node);
     }
 
     /// The module in `m`'s `export` closure that publicly exports `name`, or
@@ -3684,7 +3687,7 @@ implement trait Walk for struct NameResolver {
             const bound_as: SymbolStr = if (param.is_receiver()) { this.this_sym } else { param.name };
             const param_sym: SymbolID = this.resolver.declare_parameter(bound_as, param_decl.span);
             this.resolver.record_resolution(param_decl.span, param_sym);
-            param.set_sym_id(param_sym);
+            this.ctx.resolutions.bind(param_decl.id, param_sym);
             // After `declare_generics`, so a parameter spelled `T` is answered
             // as the generic param it names rather than searched for as a type.
             this.stamp_annotation(param.type_annotation);
@@ -3732,14 +3735,15 @@ implement trait Walk for struct NameResolver {
 
         // Every method is a definition of the type before any body is
         // walked.
-        this.define_body_methods(node.def, &node.methods);
+        const def: DefId = this.ctx.resolutions.definition(d.id);
+        this.define_body_methods(def, &node.methods);
         const outer_owner: ResBase = this.this_owner;
         const outer_owner_decl: DeclarationNode* = this.this_owner_decl;
         const outer_owner_sym: SymbolID = this.this_owner_sym;
-        this.this_owner = ResBase::Def(node.def);
-        this.this_owner_decl = if (node.def.is_valid()) { d } else { null };
+        this.this_owner = ResBase::Def(def);
+        this.this_owner_decl = if (def.is_valid()) { d } else { null };
         this.this_owner_sym = SymbolID::invalid();
-        this.declare_type_constants(node.def, node.generic_params.length() > 0, &node.constants);
+        this.declare_type_constants(def, node.generic_params.length() > 0, &node.constants);
         for (mut i: i64 = 0; i < node.methods.length(); i++) {
             this.walk_decl(node.methods[i]);
         }
@@ -3780,14 +3784,15 @@ implement trait Walk for struct NameResolver {
 
         // Every method is a definition of the type before any body is
         // walked.
-        this.define_body_methods(node.def, &node.methods);
+        const def: DefId = this.ctx.resolutions.definition(d.id);
+        this.define_body_methods(def, &node.methods);
         const outer_owner: ResBase = this.this_owner;
         const outer_owner_decl: DeclarationNode* = this.this_owner_decl;
         const outer_owner_sym: SymbolID = this.this_owner_sym;
-        this.this_owner = ResBase::Def(node.def);
-        this.this_owner_decl = if (node.def.is_valid()) { d } else { null };
+        this.this_owner = ResBase::Def(def);
+        this.this_owner_decl = if (def.is_valid()) { d } else { null };
         this.this_owner_sym = SymbolID::invalid();
-        this.declare_type_constants(node.def, node.generic_params.length() > 0, &node.constants);
+        this.declare_type_constants(def, node.generic_params.length() > 0, &node.constants);
         this.this_owner = outer_owner;
         this.this_owner_decl = outer_owner_decl;
         this.this_owner_sym = outer_owner_sym;
@@ -3840,7 +3845,7 @@ implement trait Walk for struct NameResolver {
         }
         this.resolver.enter_scope(ScopeKind::Trait, this.resolver.intern_table.resolve(node.name), d.span);
         const outer_trait: DefId = this.this_trait;
-        this.this_trait = match (this.bare_name_res(node.sym_id)) {
+        this.this_trait = match (this.bare_name_res(this.ctx.resolutions.binding(d.id))) {
             ResSlot::Answered(r) => { r.def_id() }
             _                    => { DefId::invalid() }
         };
@@ -3904,7 +3909,7 @@ implement trait Walk for struct NameResolver {
         const outer_owner_sym: SymbolID = this.this_owner_sym;
         this.this_owner = ResBase::TraitThis(this.this_trait);
         this.this_owner_decl = if (this.this_trait.is_valid()) { d } else { null };
-        this.this_owner_sym = node.sym_id;
+        this.this_owner_sym = this.ctx.resolutions.binding(d.id);
         for (mut i: i64 = 0; i < node.methods.length(); i++) {
             this.walk_decl(node.methods[i]);
         }
@@ -4027,7 +4032,7 @@ implement trait Walk for struct NameResolver {
             // Record the declaration span so downstream passes (TypeResolution,
             // Sema) can map the declaration's span -> SymbolID for type write-back.
             this.resolver.record_resolution(d.span, sym_id);
-            node.set_sym_id(sym_id);
+            this.ctx.resolutions.bind(d.id, sym_id);
             // A local `const` is a constant under its binding, which every
             // use the scope rules give it is stamped with; a `mut` local is
             // not one.
@@ -4063,7 +4068,7 @@ implement trait Walk for struct NameResolver {
             const sym_id: SymbolID = this.resolver.declare_variable(
                 b.local_name, b.name_span, b.is_mutable, SymbolVisibility::Private);
             this.resolver.record_resolution(b.name_span, sym_id);
-            node.bindings[i].sym_id = sym_id;
+            this.ctx.resolutions.bind(b.id, sym_id);
         }
     }
 
@@ -4117,7 +4122,7 @@ implement trait Walk for struct NameResolver {
                 const param: mut VarDecl* = DeclarationNode::var_of(param_decl);
                 const param_sym: SymbolID = this.resolver.declare_parameter(param.name, param_decl.span);
                 this.resolver.record_resolution(param_decl.span, param_sym);
-                param.set_sym_id(param_sym);
+                this.ctx.resolutions.bind(param_decl.id, param_sym);
             }
             this.visit_block_contents(node.body);
             this.resolver.exit_scope();
@@ -4436,7 +4441,7 @@ implement trait Walk for struct NameResolver {
         for (mut i: i64 = 0; i < node.parameters.length(); i++) {
             const param_decl: DeclarationNode* = node.parameters[i];
             const param: mut VarDecl* = DeclarationNode::var_of(param_decl);
-            param.set_sym_id(this.resolver.declare_parameter(param.name, param_decl.span));
+            this.ctx.resolutions.bind(param_decl.id, this.resolver.declare_parameter(param.name, param_decl.span));
             this.stamp_annotation(param.type_annotation);
         }
         this.stamp_annotation(node.return_type_ann);
@@ -4519,7 +4524,7 @@ implement trait Walk for struct NameResolver {
                 c.res.answer(r);
                 p.kind = PatternKind::Constant(c);
             }
-            _ => { node.binding_sym = this.declare_pattern_binding(node.name, p.span); }
+            _ => { this.ctx.resolutions.bind(p.id, this.declare_pattern_binding(node.name, p.span)); }
         }
     }
 
@@ -4643,7 +4648,7 @@ type struct NameDeclarationPass {
         mut kept: i64 = 0;
         for (mut i: i64 = 0; i < ctx.c_refs.length(); i++) {
             const r: CRecordRef = ctx.c_refs[i];
-            const def: DefId = NameDeclarationPass::type_decl_def(r.decl);
+            const def: DefId = if (r.decl == null) { DefId::invalid() } else { ctx.resolutions.definition(r.decl.id) };
             if (!def.is_valid()) {
                 ctx.c_refs[kept] = r;
                 kept++;
@@ -4656,17 +4661,6 @@ type struct NameDeclarationPass {
         }
     }
 
-    /// The id a type declaration node was declared under; invalid for none.
-    static type_decl_def(node: DeclarationNode*) -> DefId {
-        if (node == null) { return DefId::invalid(); }
-        if (DeclarationNode::struct_of(node) != null)    { return (DeclarationNode::struct_of(node)).def; }
-        if (DeclarationNode::union_of(node) != null)     { return (DeclarationNode::union_of(node)).def; }
-        const en: EnumDecl* = DeclarationNode::enum_of(node);
-        if (en != null) { return en.def; }
-        const alias: TypeAliasDecl* = DeclarationNode::alias_of(node);
-        if (alias != null) { return alias.def; }
-        return DefId::invalid();
-    }
 }
 
 /// Wrapper struct so the entry point is a static method.  Cross-module
@@ -4797,8 +4791,8 @@ type struct NameResolutionPass {
     static alias_decl(ctx: CompilationContext*, d: DefId) -> TypeAliasDecl* {
         if (!d.is_valid()) { return null; }
         for (mut i: i64 = 0; i < ctx.alias_decls.length(); i++) {
-            const a: TypeAliasDecl* = DeclarationNode::alias_of(ctx.alias_decls[i].decl);
-            if (a.def.equals(d)) { return a; }
+            const declared: DeclarationNode* = ctx.alias_decls[i].decl;
+            if (ctx.resolutions.definition(declared.id).equals(d)) { return DeclarationNode::alias_of(declared); }
         }
         return null;
     }
