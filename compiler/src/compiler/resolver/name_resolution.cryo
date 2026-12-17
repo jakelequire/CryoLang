@@ -331,16 +331,25 @@ type struct NameResolver {
         this.ctx.claim_language_item(def, fn_node_decl);
     }
 
-    /// Whether a node compiler-written code made reaches the walk already
-    /// answered: a reference to a language item is answered by the item's
-    /// definition once every module has declared its names, before any is
-    /// resolved, and that answer stands.  One whose item no declaration
-    /// claims (a build without the standard library) stays `Lang`, which no
-    /// scope answers either.  A node written in the source is `Pending`.
-    static answered_before_walk(slot: ResSlot) -> boolean {
+    /// Whether the node `id`, whose slot is `slot`, reaches the walk with
+    /// no spelling for a scope to answer: one a synthesizer answered where
+    /// it made it, or one compiler-written code made naming a language item
+    /// (`Lang`), which is answered here with the item by the identity of the
+    /// declaration claiming it - as the path `Item::member` where
+    /// `relative`.  One whose item no declaration claims (a build without
+    /// the standard library) keeps naming the item, and no scope answers it
+    /// either.  A node written in the source is `Pending`.
+    answered_before_walk(mut &this, id: NodeId, slot: ResSlot, relative: boolean) -> boolean {
         return match (slot) {
             ResSlot::Answered(_) => { true }
-            ResSlot::Lang(_)     => { true }
+            ResSlot::Lang(item)  => {
+                const claimed: DefId = this.ctx.generic_registry.wellknown(item);
+                if (claimed.is_valid()) {
+                    const answer: Res = if (relative) { Res::TypeRelative(ResBase::Def(claimed), 1) } else { Res::Def(claimed) };
+                    this.ctx.resolutions.answer(id, ResSlot::Pending, answer);
+                }
+                true
+            }
             _                    => { false }
         };
     }
@@ -2036,7 +2045,17 @@ type struct NameResolver {
     /// otherwise compile until something asks it for a method.  So is one
     /// writing more arguments than its trait has positions (E0317).
     stamp_trait_ref_identity(mut &this, tref: mut TraitRef*) -> void {
-        if (tref == null || tref.path.length() == 0) { return; }
+        if (tref == null) { return; }
+        match (tref.language_item) {
+            Option::Some(item) => {
+                // A bound compiler-written code places on a language item:
+                // the item, by identity, where it is claimed.
+                const claimed: DefId = this.ctx.generic_registry.wellknown(item);
+                if (claimed.is_valid()) { this.ctx.resolutions.answer(tref.id, ResSlot::Pending, Res::Def(claimed)); }
+                return;
+            }
+            Option::None => { }
+        }
         if (tref.resolved.is_valid()) { return; }
         mut written: string = this.resolver.intern_table.resolve(tref.path[0]);
         for (mut i: i64 = 1; i < tref.path.length(); i++) {
@@ -2075,9 +2094,9 @@ type struct NameResolver {
         };
     }
 
-    /// The trait the reference `tref` names: settled on the node for a
-    /// language item compiler-written code names, recorded by the name layer
-    /// otherwise.  Invalid when it names no trait, or was refused.
+    /// The trait the reference `tref` names: answered on the node where a
+    /// synthesizer made it, recorded by the name layer otherwise.  Invalid
+    /// when it names no trait, or was refused.
     trait_ref_def(&this, tref: TraitRef*) -> DefId {
         if (tref.resolved.is_valid()) { return tref.resolved; }
         return match (this.ctx.resolutions.name(tref.id, ResSlot::Pending)) {
@@ -2814,13 +2833,7 @@ type struct NameResolver {
         // (bindgen's C-import types), and its answer stands: the walk is not
         // asked to second-guess it, and a spelling it could not place is not
         // refused over a stamp that placed it.
-        match (this.ctx.resolutions.name(n.id, n.res)) {
-            ResSlot::Answered(_) => { return; }
-            // Compiler-written code naming a language item no declaration
-            // claims; no scope is asked for its spelling.
-            ResSlot::Lang(_)     => { return; }
-            _                    => { }
-        }
+        if (this.answered_before_walk(n.id, this.ctx.resolutions.name(n.id, n.res), false)) { return; }
         match (this.type_spelling_res(n.name, n.span)) {
             ResSlot::Answered(r) => {
                 this.ctx.resolutions.answer(n.id, n.res, r);
@@ -4203,11 +4216,8 @@ implement trait Walk for struct NameResolver {
     }
 
     walk_identifier(mut &this, e: mut ExpressionNode*, node: mut IdentifierExpr*) -> void {
-        // A call an f-string lowered to names its builder by the language
-        // item, answered before the walk; its spelling is not the writing
-        // module's to answer, and its answer stands.  An item no declaration
-        // claims leaves the slot `Lang`, which no scope answers either.
-        if (NameResolver::answered_before_walk(this.ctx.resolutions.name(e.id, node.res))) { return; }
+        // One a synthesizer answered where it made it keeps that answer.
+        if (this.answered_before_walk(e.id, this.ctx.resolutions.name(e.id, node.res), false)) { return; }
         // A bare identifier in expression position names a VALUE, so it is
         // asked in the value namespace alone: a type spelled the same is not
         // an answer, and when a module holds both a type and a function under
@@ -4256,7 +4266,7 @@ implement trait Walk for struct NameResolver {
         // before the walk; its scope segment is not the writing module's to
         // look up, and its answer stands.  The types written beside it are,
         // as on any path.
-        if (NameResolver::answered_before_walk(this.ctx.resolutions.name(e.id, node.scope_res))) {
+        if (this.answered_before_walk(e.id, this.ctx.resolutions.name(e.id, node.scope_res), true)) {
             this.stamp_type_argument_list(&node.scope_generic_args);
             this.stamp_type_argument_list(&node.generic_args);
             this.stamp_annotation_tree(node.impl_trait);
@@ -4341,7 +4351,16 @@ implement trait Walk for struct NameResolver {
 
     walk_member_access(mut &this, e: mut ExpressionNode*, node: mut MemberAccessExpr*) -> void {
         // The member itself is resolved by the type check, which knows the
-        // object's type.
+        // object's type.  A language trait's method compiler-written code
+        // calls is answered with the trait, by identity, where it is
+        // claimed.
+        match (node.language_item) {
+            Option::Some(item) => {
+                const claimed: DefId = this.ctx.generic_registry.wellknown(item);
+                if (claimed.is_valid()) { this.ctx.resolutions.answer(e.id, ResSlot::Pending, Res::Def(claimed)); }
+            }
+            Option::None => { }
+        }
         MemberAccessExpr::walk_children(node, this);
         this.stamp_type_argument_list(&node.generic_args);
     }
@@ -4696,7 +4715,7 @@ implement trait Walk for struct NameResolver {
     walk_enum_pattern(mut &this, p: mut Pattern*, node: mut EnumPattern*) -> void {
         // A desugaring's `Option::Some` names the language's enum, answered
         // before the walk; only its bindings are this scope's.
-        if (!NameResolver::answered_before_walk(this.ctx.resolutions.name(p.id, node.res))) {
+        if (!this.answered_before_walk(p.id, this.ctx.resolutions.name(p.id, node.res), false)) {
             const enum_sym: SymbolID = this.resolver.type_binding(
                 node.enum_name, this.resolver.current_scope);
             if (enum_sym.is_valid()) {
