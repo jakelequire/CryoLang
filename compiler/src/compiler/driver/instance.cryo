@@ -59,6 +59,7 @@ import compiler::driver::artifacts::{ ASTOutput, IROutput, TokenStream };
 import compiler::ast::declaration::{ DeclarationNode, ImportDecl };
 import compiler::ast::dumper::{ ASTDumper };
 import compiler::ast::node::{ ProgramNode };
+import compiler::ast::node_id::{ NodeNumbering };
 import compiler::codegen::llvm_types::{ LModule, LTargetMachine };
 import compiler::codegen::passes::{
     codegen_emit_job, CodegenPasses, EmitJob, EmitTarget
@@ -2570,10 +2571,13 @@ type struct CompilerInstance {
     // the caller performs the buffer-releasing failure return.
     // ========================================================================
 
-    /// Frontend: Lexing, Parsing, ConfigGating, ASTValidation, CHeaderImport
-    /// over every module in topological order.  Records each module's parse
-    /// tree into `ast_buf` and the module_graph AST table (for out-of-band LSP
-    /// consumers).
+    /// Frontend: Lexing, Parsing, then the expansion that completes the tree
+    /// as written - ConfigGating, the C header import and the automatic
+    /// imports, with ASTValidation between them - over every module in
+    /// topological order.  Each module's nodes are numbered from the start of
+    /// its parse to the end of its expansion, and nothing adds to the tree or
+    /// removes from it after.  Records each module's tree into `ast_buf` and
+    /// the module_graph AST table (for out-of-band LSP consumers).
     run_frontend(&this, ctx: mut CompilationContext*, pipeline: mut PassRegistry*,
                  ast_buf: void*) -> boolean {
         const order: &[u32] = &ctx.module_graph.topo_order;
@@ -2581,14 +2585,19 @@ type struct CompilerInstance {
         Log::debug(LogArea::Driver, f"frontend over {n} modules");
         pipeline.set_passes([PassID::Lexing, PassID::Parsing,
                              PassID::ConfigGating,
-                             PassID::ASTValidation, PassID::CHeaderImport]);
+                             PassID::ASTValidation, PassID::CHeaderImport,
+                             PassID::AutoImport]);
         pipeline.validate();
 
         for (mut i: u32 = 0; i < n; i++) {
             const mod_idx: u32 = order[i];
             ctx.options.yield_between_modules();
             ctx.switch_to_module(mod_idx as i64);
-            if (!pipeline.run_all(ctx)) {
+            NodeNumbering::open();
+            const written: boolean = pipeline.run_all(ctx);
+            const numbered: u64 = NodeNumbering::close();
+            Log::debug(LogArea::Driver, f"{numbered} nodes written in {ctx.module_graph.modules[mod_idx].file_path}");
+            if (!written) {
                 Log::error(LogArea::Driver, f"the frontend failed for module {ctx.module_graph.modules[mod_idx].file_path}");
                 return false;
             }
@@ -2606,8 +2615,8 @@ type struct CompilerInstance {
         return true;
     }
 
-    /// Module resolution, in two sweeps over every module: AutoImport +
-    /// ImportResolution + NameDeclaration, then NameResolution.
+    /// Module resolution, in two sweeps over every module: ImportResolution +
+    /// NameDeclaration, then NameResolution.
     ///
     /// The sweeps are separate because an import is answered from the declaring
     /// module's EXPORTS, which exist only once that module has been declared.
@@ -2624,11 +2633,11 @@ type struct CompilerInstance {
         const order: &[u32] = &ctx.module_graph.topo_order;
         const n: u32 = order.length() as u32;
 
-        pipeline.set_passes([PassID::AutoImport, PassID::ImportResolution,
-                             PassID::NameDeclaration]);
+        pipeline.set_passes([PassID::ImportResolution, PassID::NameDeclaration]);
         {
             mut initial3: ProvisionSet = ProvisionSet::empty();
             initial3.mark(Provision::ASTValidated);
+            initial3.mark(Provision::ImportsDiscovered);
             pipeline.validate_with_initial(initial3);
         }
 
@@ -2638,6 +2647,7 @@ type struct CompilerInstance {
             ctx.provisions.mark(Provision::Tokens);
             ctx.provisions.mark(Provision::AST);
             ctx.provisions.mark(Provision::ASTValidated);
+            ctx.provisions.mark(Provision::ImportsDiscovered);
             if (!pipeline.run_all(ctx)) {
                 return false;
             }
