@@ -37,7 +37,7 @@ import compiler::ast::declaration::{
     ImplBlock, ImportDecl, IntrinsicDecl, StructDecl, TraitDecl, TypeAliasDecl, UnionDecl, VarDecl
 };
 import compiler::ast::expression::{
-    BinaryExpr, CallExpr, CoalesceExpr, ExpressionNode, IdentifierExpr, MatchExpr, MemberAccessExpr, NewExpr,
+    BinaryExpr, CallExpr, CoalesceExpr, ExpressionNode, FormatPiece, FormatStringExpr, IdentifierExpr, MatchExpr, MemberAccessExpr, NewExpr,
     PipeExpr, ScopeResolutionExpr, StructExpr
 };
 import compiler::ast::node::{ ProgramNode };
@@ -46,6 +46,9 @@ import compiler::ast::pattern::{
     BindingPattern, ConstantPattern, EnumPattern, MatchArmNode, Pattern, PatternKind, TuplePattern
 };
 import compiler::ast::statement::{ Stmt };
+import compiler::ast::{ LiteralKind };
+import compiler::lex::{ Token, TokenType };
+import compiler::resolver::lang_item::{ LangItem };
 import compiler::ast::walk::{ Walk };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::resolver::intern_table::{ InternTable };
@@ -249,6 +252,23 @@ public:
         }
     }
 
+    /// A call of the language's builder function `item` at `span`, its
+    /// callee answered as the name layer answered the node `id`.
+    builder_call(mut &this, id: NodeId, item: LangItem, span: SourceSpan) -> mut ExpressionNode* {
+        const answer: ResSlot = this.name_of(id);
+        mut spelling: SymbolStr = this.intern.intern(item.name());
+        match (answer) {
+            ResSlot::Answered(Res::Def(d)) => { spelling = this.defs.leaf_of(d).spelling(); }
+            _                              => { }
+        }
+        mut callee: mut ExpressionNode* = ExpressionNode::identifier_expr(spelling, span);
+        callee.generated = true;
+        ExpressionNode::identifier_of(callee).res = answer;
+        mut call: mut ExpressionNode* = ExpressionNode::call_expr(callee, span);
+        call.generated = true;
+        return call;
+    }
+
     /// `T?` as the `Option<T>` the old front end reads, in place: the
     /// `Option` the name layer answered it with, at the `?`, over the type
     /// written before it.  Where no declaration claims the language's
@@ -411,6 +431,43 @@ implement trait Walk for struct LegacyTree {
         coalesce.add_arm(none_arm);
 
         e.kind = made.kind;
+        this.walk_expr(e);
+    }
+
+    /// An f-string, as the chain of builder calls it means:
+    /// `format_append_display(format_append_literal(format_new(), "a "), &x)`
+    /// for `f"a {x}"`, each builder the function the name layer answered
+    /// its node with, and the spec of a `format_append_spec` hole its last
+    /// argument.  The calls are the compiler's; the holes are written code.
+    /// The chain is built from the pieces as written, then walked.
+    walk_format_string(mut &this, e: mut ExpressionNode*, n: FormatStringExpr*) -> void {
+        mut chain: mut ExpressionNode* = this.builder_call(e.id, LangItem::FormatNew, e.span);
+        for (mut i: i64 = 0; i < n.pieces.length(); i++) {
+            const piece: FormatPiece* = n.pieces[i];
+            const call: mut ExpressionNode* = this.builder_call(piece.callee, piece.builder, e.span);
+            ExpressionNode::call_of(call).add_argument(chain);
+            if (piece.value == null) {
+                mut text: mut ExpressionNode* = ExpressionNode::literal(piece.text, LiteralKind::String, e.span);
+                ExpressionNode::literal_of(text).byte_length = piece.byte_length;
+                text.generated = true;
+                ExpressionNode::call_of(call).add_argument(text);
+            } else {
+                // The hole by reference, exempt from the refusal of the
+                // address of a literal, so `f"{42}"` is written.
+                const ampersand: Token = Token::new(TokenType::Amp, "&", e.span.start_line as int, e.span.start_col as int);
+                mut reference: mut ExpressionNode* = ExpressionNode::synthetic_unary(ampersand, piece.value, e.span);
+                reference.generated = true;
+                ExpressionNode::call_of(call).add_argument(reference);
+                if (piece.builder == LangItem::FormatAppendSpec) {
+                    mut spec: mut ExpressionNode* = ExpressionNode::literal(piece.text, LiteralKind::String, e.span);
+                    spec.generated = true;
+                    ExpressionNode::call_of(call).add_argument(spec);
+                }
+            }
+            chain = call;
+        }
+        e.kind = chain.kind;
+        e.generated = true;
         this.walk_expr(e);
     }
 

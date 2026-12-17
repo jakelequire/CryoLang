@@ -21,6 +21,7 @@ import compiler::resolver::res::{ DefId, FamilyOwner, Res, ResBase, ResSlot };
 import std::fmt;
 import compiler::resolver::decl_index::{ DeclarationIndex, OverloadId };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
+import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::ast::declaration::{ DeclarationNode, GenericParamDecl, ImplBlock, VarDecl };
 import compiler::ast::pattern::{ MatchArmNode, StaticMatchArmNode };
@@ -312,6 +313,11 @@ type struct ExpressionNode {
     }
 
     /// `condition ? true_expr : false_expr` at `span`.
+    /// An f-string at `span`, its pieces in the order they are written.
+    static format_string_expr(pieces: [mut FormatPiece*], span: SourceSpan) -> mut ExpressionNode* {
+        return ExpressionNode::of(ExprKind::FormatString(new FormatStringExpr { pieces: pieces }), span);
+    }
+
     /// `value ?? fallback` at `span`, its operator at `operator`; the
     /// value it holds when present is bound by the node `binding` as
     /// `binding_name`.
@@ -838,6 +844,7 @@ type enum ExprKind {
     New(mut NewExpr*);
     ObjectConversion(mut ObjectConversionExpr*);
     Coalesce(mut CoalesceExpr*);
+    FormatString(mut FormatStringExpr*);
     Pipe(mut PipeExpr*);
     ScopeResolution(mut ScopeResolutionExpr*);
     Sizeof(mut SizeofExpr*);
@@ -1084,6 +1091,66 @@ type struct UnaryExpr {
 }
 
 implement trait Allocate for struct UnaryExpr {
+    static allocate(size: u64, align: u64) -> mut void* {
+        return cryo_ast_arena_alloc(size, align);
+    }
+}
+
+
+/// An f-string, `f"text {value} {value:?} {value:spec}"`: a `String` the
+/// language's builder functions make, one call per piece, from the one
+/// `format_new` makes (named by the expression's own node).  The calls are
+/// made after the name layer; until then the tree holds the pieces as written.
+type struct FormatStringExpr {
+    pieces: [mut FormatPiece*];
+
+    /// The values the holes format, in the order they are written.
+    static walk_children<V>(n: FormatStringExpr*, v: mut &V) -> void where V: Walk {
+        for (mut i: i64 = 0; i < n.pieces.length(); i++) {
+            if (n.pieces[i].value != null) { v.walk_expr(n.pieces[i].value); }
+        }
+    }
+}
+
+implement trait Allocate for struct FormatStringExpr {
+    static allocate(size: u64, align: u64) -> mut void* {
+        return cryo_ast_arena_alloc(size, align);
+    }
+}
+
+/// One piece of an f-string: a run of text, or a hole formatting a value.
+type struct FormatPiece {
+    /// The language's builder function that appends the piece:
+    /// `format_append_literal` for text, `format_append_display`,
+    /// `format_append_debug` (`:?`), `format_append_debug_pretty`
+    /// (`:#?`) or `format_append_spec` (any other spec) for a hole.
+    builder: LangItem;
+    /// The node the name layer answers `builder` on.
+    callee:  NodeId;
+    /// A hole's value, or null for text.
+    value:   mut ExpressionNode*;
+    /// Text: what it says, its escapes decoded.  A hole with a spec: the
+    /// spec as written.  Otherwise empty.
+    text:    string;
+    /// The length of text in bytes, which a decoded escape can make other
+    /// than the written length.
+    byte_length: i64;
+
+    static text_piece(text: string, byte_length: i64) -> mut FormatPiece* {
+        return new FormatPiece {
+            builder: LangItem::FormatAppendLiteral, callee: NodeNumbering::take(), value: null,
+            text: text, byte_length: byte_length,
+        };
+    }
+
+    static hole(builder: LangItem, value: mut ExpressionNode*, spec: string) -> mut FormatPiece* {
+        return new FormatPiece {
+            builder: builder, callee: NodeNumbering::take(), value: value, text: spec, byte_length: 0,
+        };
+    }
+}
+
+implement trait Allocate for struct FormatPiece {
     static allocate(size: u64, align: u64) -> mut void* {
         return cryo_ast_arena_alloc(size, align);
     }
