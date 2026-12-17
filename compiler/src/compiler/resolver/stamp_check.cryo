@@ -1,12 +1,16 @@
 /// The name layer's exit check.
 ///
 /// Every written name is resolved once, where it is written: the name layer
-/// stamps the node that carries it, or refuses it there (a refusal is an
-/// answer too).  This walks a module's whole tree after the name layer has
-/// run over it and counts every name-bearing slot still unanswered - an
-/// identifier, a path's scope segment, a struct literal's or `new`'s type
-/// name, an enum pattern's enum, a constant named by a pattern, a written
-/// type name, an impl's target, a trait a bound names.
+/// records an answer for the node that carries it, or refuses it there (a
+/// refusal is an answer too).  This walks every module's tree as written
+/// once the name layer is done with all of them, reading the answers from
+/// the name layer's table, and counts every name-bearing node left without
+/// one - an identifier, a path's scope segment, a struct literal's or
+/// `new`'s type name, an enum pattern's enum, a constant named by a pattern,
+/// a written type name, an impl's target, a trait a bound names.  Where the
+/// name layer recorded that a node is read another way (`Reading`), the
+/// node is checked as it is read: a comparison read as a call is checked as
+/// the call.
 ///
 /// It is a walk of its own, not a tally the name layer keeps: a node the
 /// name layer never reached is exactly the defect, and a tally kept by the
@@ -28,8 +32,15 @@ import compiler::ast::expression::{
     ExpressionNode, IdentifierExpr, NewExpr, ScopeResolutionExpr, StructExpr
 };
 import compiler::ast::node::{ ProgramNode };
-import compiler::ast::pattern::{ ConstantPattern, EnumPattern, Pattern };
+import compiler::ast::pattern::{ BindingPattern, ConstantPattern, EnumPattern, Pattern, TuplePattern };
+import compiler::ast::expression::{ BinaryExpr };
+import compiler::ast::node::{ Node };
+import compiler::ast::{ PatternBinding };
+import compiler::resolver::res::{ Res };
+import compiler::resolver::resolutions::{ Reading, Resolutions };
+import std::core::option::{ Option };
 import compiler::ast::walk::{ Walk };
+import compiler::ast::node_id::{ NodeId };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::resolver::res::{ ResSlot };
 import std::fmt;
@@ -64,6 +75,8 @@ implement enum StampSite {
 }
 
 type struct StampCheck {
+    /// What the name layer recorded.
+    table: Resolutions*;
     /// Name-bearing slots found unanswered.
     unanswered: u64;
     /// Where the first one was written, and what it is.
@@ -75,8 +88,8 @@ type struct StampCheck {
     /// spent; empty in every real build.
     plant: string;
 
-    static new(plant: string) -> StampCheck {
-        return StampCheck { unanswered: 0, first_site: "", plant: plant };
+    static new(plant: string, table: Resolutions*) -> StampCheck {
+        return StampCheck { table: table, unanswered: 0, first_site: "", plant: plant };
     }
 
     /// A slot no resolver answered.  `Lang` is a claimed language item,
@@ -88,14 +101,49 @@ type struct StampCheck {
         };
     }
 
-    note(mut &this, slot: &ResSlot, what: StampSite, span: SourceSpan) -> void {
+    /// The name-bearing node `id`, whose own slot is `written`: answered
+    /// when the table recorded an answer for it, or when compiler-written
+    /// code carried one on the node.
+    note(mut &this, id: NodeId, written: ResSlot, what: StampSite, span: SourceSpan) -> void {
+        this.note_slot(this.table.name(id, written), what, span);
+    }
+
+    note_slot(mut &this, slot: ResSlot, what: StampSite, span: SourceSpan) -> void {
         mut planted: boolean = false;
         if (this.plant.length() > 0 && this.plant == what.label()) {
             planted = true;
             this.plant = "";
         }
-        if (!planted && !StampCheck::unanswered_slot(slot)) { return; }
+        if (!planted && !StampCheck::unanswered_slot(&slot)) { return; }
         this.note_missing(what, span);
+    }
+
+    /// How the node `id` is read, when the name layer recorded a reading.
+    reading_of(&this, id: NodeId) -> Option<Reading> {
+        return match (this.table.reading(id)) {
+            Option::Some(r) => { Option::Some(*r) }
+            Option::None    => { Option::None }
+        };
+    }
+
+    /// The elements of an enum or tuple pattern, in order: a name read as
+    /// a constant is a constant pattern, answered by its reading; a nested
+    /// pattern is walked.
+    check_pattern_elements(mut &this, p: Pattern*) -> void {
+        for (mut i: i64 = 0; i < p.element_count(); i++) {
+            const pb: PatternBinding* = p.binding_element(i);
+            if (pb != null) {
+                match (this.reading_of(pb.id)) {
+                    Option::Some(Reading::ConstantElement(r)) => {
+                        this.note_slot(ResSlot::Answered(r), StampSite::ConstantPattern, pb.span);
+                    }
+                    _ => { }
+                }
+                continue;
+            }
+            const sub: mut Pattern* = p.sub_element(i);
+            if (sub != null) { this.walk_node(Node::Pattern(sub)); }
+        }
     }
 
     note_missing(mut &this, what: StampSite, span: SourceSpan) -> void {
@@ -122,37 +170,75 @@ implement trait Walk for struct StampCheck {
     }
 
     walk_identifier(mut &this, e: mut ExpressionNode*, n: mut IdentifierExpr*) -> void {
-        this.note(&n.res, StampSite::Identifier, e.span);
+        this.note(e.id, n.res, StampSite::Identifier, e.span);
         IdentifierExpr::walk_children(n, this);
     }
 
     walk_scope_resolution(mut &this, e: mut ExpressionNode*, n: mut ScopeResolutionExpr*) -> void {
-        this.note(&n.scope_res, StampSite::PathScope, n.scope_span);
+        this.note(e.id, n.scope_res, StampSite::PathScope, n.scope_span);
         ScopeResolutionExpr::walk_children(n, this);
     }
 
     walk_struct_literal(mut &this, e: mut ExpressionNode*, n: mut StructExpr*) -> void {
-        this.note(&n.res, StampSite::StructLiteral, e.span);
+        this.note(e.id, n.res, StampSite::StructLiteral, e.span);
         StructExpr::walk_children(n, this);
     }
 
     walk_new(mut &this, e: mut ExpressionNode*, n: mut NewExpr*) -> void {
         // `new Path(args)` names no type: its call's callee carries the stamp.
-        if (!n.has_value()) { this.note(&n.res, StampSite::NewType, e.span); }
+        if (!n.has_value()) { this.note(e.id, n.res, StampSite::NewType, e.span); }
         NewExpr::walk_children(n, this);
     }
 
+    /// A comparison the name layer read as a call is checked as the call.
+    walk_binary(mut &this, e: mut ExpressionNode*, n: BinaryExpr*) -> void {
+        match (this.reading_of(e.id)) {
+            Option::Some(Reading::CallWithTypeArguments) => {
+                this.walk_expr(n.call_reading);
+                return;
+            }
+            _ => { }
+        }
+        BinaryExpr::walk_children(n, this);
+    }
+
+    walk_binding_pattern(mut &this, p: mut Pattern*, n: mut BindingPattern*) -> void {
+        match (this.reading_of(p.id)) {
+            Option::Some(Reading::ConstantPattern(r)) => {
+                this.note_slot(ResSlot::Answered(r), StampSite::ConstantPattern, p.span);
+            }
+            _ => { }
+        }
+    }
+
+    /// An enum pattern, or the constant pattern a payload-less path is read
+    /// as; the path the name layer answered for it is checked as a path.
     walk_enum_pattern(mut &this, p: mut Pattern*, n: mut EnumPattern*) -> void {
-        this.note(&n.res, StampSite::EnumPattern, n.enum_span);
-        EnumPattern::walk_children(n, this);
+        match (this.reading_of(p.id)) {
+            Option::Some(Reading::ConstantPath(r)) => {
+                this.walk_expr(n.written_path);
+                this.note_slot(ResSlot::Answered(r), StampSite::ConstantPattern, p.span);
+                return;
+            }
+            Option::Some(Reading::TypePath) => {
+                this.note(p.id, n.res, StampSite::EnumPattern, n.enum_span);
+                this.walk_expr(n.written_path);
+            }
+            _ => { this.note(p.id, n.res, StampSite::EnumPattern, n.enum_span); }
+        }
+        this.check_pattern_elements(p);
+    }
+
+    walk_tuple_pattern(mut &this, p: mut Pattern*, n: mut TuplePattern*) -> void {
+        this.check_pattern_elements(p);
     }
 
     walk_constant_pattern(mut &this, p: Pattern*, n: ConstantPattern*) -> void {
-        this.note(&n.res, StampSite::ConstantPattern, p.span);
+        this.note(p.id, n.res, StampSite::ConstantPattern, p.span);
     }
 
     walk_impl(mut &this, d: DeclarationNode*, n: mut ImplBlock*) -> void {
-        this.note(&n.res, StampSite::ImplTarget, n.target_type_span);
+        this.note(d.id, n.res, StampSite::ImplTarget, n.target_type_span);
         ImplBlock::walk_children(n, this);
     }
 
@@ -163,7 +249,7 @@ implement trait Walk for struct StampCheck {
         if (ann == null) { return; }
         match (*ann) {
             TypeAnnotation::Named(n) => {
-                if (n != null) { this.note(&n.res, StampSite::TypeName, n.span); }
+                if (n != null) { this.note(n.id, n.res, StampSite::TypeName, n.span); }
             }
             TypeAnnotation::Pointer(p)   => { if (p != null) { this.walk_annotation(p.inner); } }
             TypeAnnotation::Reference(r) => { if (r != null) { this.walk_annotation(r.inner); } }
@@ -203,7 +289,10 @@ implement trait Walk for struct StampCheck {
     walk_trait_ref(mut &this, r: &TraitRef) -> void {
         // No path: a language item compiler-written code names, which no
         // resolver answers; it is settled once the item is claimed.
-        if (!r.resolved.is_valid() && !r.refused && r.path.length() > 0) {
+        const named: ResSlot = this.table.name(r.id, ResSlot::Pending);
+        const answered: boolean = r.resolved.is_valid() || r.refused || this.table.refused(r.id)
+            || !StampCheck::unanswered_slot(&named);
+        if (!answered && r.path.length() > 0) {
             this.note_missing(StampSite::TraitInBound, r.span);
         }
         this.walk_annotations(&r.type_args);
