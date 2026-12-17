@@ -56,7 +56,7 @@ import compiler::ast::pattern::{
     BindingPattern, ConstantPattern, DirectiveArgKind, DirectiveNode, EnumPattern, MatchArmNode,
     Pattern, PatternKind, StaticMatchArmNode, TuplePattern
 };
-import compiler::ast::statement::{ BlockStmt, ForStmt, StaticMatchStmt, Stmt, StmtKind };
+import compiler::ast::statement::{ BlockStmt, ForInStmt, ForStmt, StaticMatchStmt, Stmt, StmtKind };
 import compiler::ast::walk::{ Walk };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::diag::source_span::{ SourceSpan };
@@ -2231,6 +2231,20 @@ type struct NameResolver {
         }
     }
 
+    /// Answer the node `id`, syntax that names the language item `item`,
+    /// with the declaration that claims it, by its identity; false, and the
+    /// node answered `Err`, where nothing in the build claims it, for the
+    /// caller to report as the syntax it is.
+    answer_language_item(mut &this, id: NodeId, item: LangItem) -> boolean {
+        const claimed: DefId = this.ctx.generic_registry.wellknown(item);
+        if (claimed.is_valid()) {
+            this.ctx.resolutions.answer(id, ResSlot::Pending, Res::Def(claimed));
+            return true;
+        }
+        this.ctx.resolutions.answer(id, ResSlot::Pending, Res::Err);
+        return false;
+    }
+
     /// Answer the node `id`, syntax that means the language's `Option`
     /// (`T?`, `??`), with it: by the identity of the declaration that
     /// claims it and not by its spelling, so a type of that name a module
@@ -2240,12 +2254,7 @@ type struct NameResolver {
     /// to write it.
     answer_language_option(mut &this, id: NodeId, at: SourceSpan, message: string, label: string,
                            instead: string) -> void {
-        const option: DefId = this.ctx.generic_registry.wellknown(LangItem::Option);
-        if (option.is_valid()) {
-            this.ctx.resolutions.answer(id, ResSlot::Pending, Res::Def(option));
-            return;
-        }
-        this.ctx.resolutions.answer(id, ResSlot::Pending, Res::Err);
+        if (this.answer_language_item(id, LangItem::Option)) { return; }
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE, message);
         d = d.at_with_label(at, label);
         d = d.help(instead + ", or declare an enum with `![language(\"option\")]`");
@@ -2256,13 +2265,7 @@ type struct NameResolver {
     /// `Err`, reporting at `at` unless `refused` says the f-string has
     /// been reported already.
     answer_format_builder(mut &this, id: NodeId, item: LangItem, at: SourceSpan, refused: mut boolean*) -> void {
-        const builder: DefId = this.ctx.generic_registry.wellknown(item);
-        if (builder.is_valid()) {
-            this.ctx.resolutions.answer(id, ResSlot::Pending, Res::Def(builder));
-            return;
-        }
-        this.ctx.resolutions.answer(id, ResSlot::Pending, Res::Err);
-        if (*refused) { return; }
+        if (this.answer_language_item(id, item) || *refused) { return; }
         *refused = true;
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0202_UNDEFINED_FUNCTION,
             fmt::format("an f-string is built by the language's `%s`, and nothing in this build declares it",
@@ -4535,6 +4538,63 @@ implement trait Walk for struct NameResolver {
             if (node.pieces[i].value != null) { this.walk_expr(node.pieces[i].value); }
             this.answer_format_builder(node.pieces[i].callee, node.pieces[i].builder, e.span, &refused);
         }
+    }
+
+    /// `for (x in collection) body` binds what the loop it means binds, in
+    /// that loop's scopes: the iterator, in a block that holds the loop;
+    /// then, in the loop's body, the item, in the `Some` arm's scope - a
+    /// name, or one a tuple pattern takes apart in a block of its own - with
+    /// `body` inside; and the `None` arm's scope, holding a block.  The
+    /// statement is answered with the language's `Option`, its `next` node
+    /// with the language's `Iterator`; where either is not claimed the loop
+    /// is refused once.  A written name a constant answers compares each
+    /// item with it, as a name does in any enum pattern.
+    walk_for_in(mut &this, s: Stmt*, node: ForInStmt*) -> void {
+        this.resolver.enter_scope(ScopeKind::Block, "<block>", s.span);
+        const iterator: SymbolID = this.resolver.declare_variable(node.iterator_name, s.span, true,
+            SymbolVisibility::Private);
+        this.ctx.resolutions.bind(node.iterator, iterator);
+        this.walk_expr(node.collection);
+        const option: boolean = this.answer_language_item(s.id, LangItem::Option);
+        const iterates: boolean = this.answer_language_item(node.next, LangItem::Iterator);
+        if (!option || !iterates) {
+            const missing: LangItem = if (iterates) { LangItem::Option } else { LangItem::Iterator };
+            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE,
+                fmt::format("a `for` loop is built on the language item `%s`, and nothing in this build claims it",
+                    missing.name()).into_raw());
+            d = d.at_with_label(s.span, "this loop");
+            d = d.help(fmt::format("write a `loop` over the iterator, or claim the item with `![language(\"%s\")]`",
+                missing.name()).into_raw());
+            this.ctx.emit_diagnostic(d);
+        }
+
+        this.resolver.enter_scope(ScopeKind::Block, "<block>", s.span);
+        this.resolver.note_use(iterator);
+        this.resolver.enter_scope(ScopeKind::Block, "<match-arm>", s.span);
+        match (this.pattern_constant(node.binding_name, node.binding_span)) {
+            ResSlot::Answered(r) => { this.ctx.resolutions.read_as(node.binding, Reading::ConstantElement(r)); }
+            _ => {
+                this.ctx.resolutions.bind(node.binding,
+                    this.declare_pattern_binding(node.binding_name, node.binding_span));
+            }
+        }
+        if (node.pattern != null) {
+            this.resolver.enter_scope(ScopeKind::Block, "<block>",
+                SourceSpan::covering(node.binding_span, node.body.span));
+            this.resolver.note_use(this.ctx.resolutions.binding(node.binding));
+            this.walk_decl(node.pattern);
+            this.walk_stmt(node.body);
+            this.resolver.exit_scope();
+        } else {
+            this.walk_stmt(node.body);
+        }
+        this.resolver.exit_scope();
+        this.resolver.enter_scope(ScopeKind::Block, "<match-arm>", s.span);
+        this.resolver.enter_scope(ScopeKind::Block, "<block>", s.span);
+        this.resolver.exit_scope();
+        this.resolver.exit_scope();
+        this.resolver.exit_scope();
+        this.resolver.exit_scope();
     }
 
     walk_block(mut &this, s: Stmt*, node: BlockStmt*) -> void {

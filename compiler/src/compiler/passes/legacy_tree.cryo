@@ -45,7 +45,8 @@ import compiler::ast::node_id::{ NodeId };
 import compiler::ast::pattern::{
     BindingPattern, ConstantPattern, EnumPattern, MatchArmNode, Pattern, PatternKind, TuplePattern
 };
-import compiler::ast::statement::{ Stmt };
+import compiler::ast::statement::{ DeclStmt, ForInStmt, MatchStmt, Stmt, StmtKind };
+import compiler::types::generic_registry::{ GenericRegistry };
 import compiler::ast::{ LiteralKind };
 import compiler::lex::{ Token, TokenType };
 import compiler::resolver::lang_item::{ LangItem };
@@ -76,6 +77,9 @@ private:
     /// The definitions, for the spelling of a language item written for
     /// syntax that names it.
     defs:    DefTable*;
+    /// The language items' declarations, for the position of the method a
+    /// `for` loop calls in the trait that declares it.
+    registry: GenericRegistry*;
     intern:  mut InternTable*;
     /// Answers written onto nodes so far.
     written: u64;
@@ -93,9 +97,10 @@ private:
 public:
     /// Write every answer `table` holds for the trees of `programs` onto
     /// their nodes.
-    static stamp(table: Resolutions*, defs: DefTable*, intern: mut InternTable*, programs: &[ProgramNode*]) -> void {
+    static stamp(table: Resolutions*, defs: DefTable*, registry: GenericRegistry*, intern: mut InternTable*,
+                 programs: &[ProgramNode*]) -> void {
         mut tree: LegacyTree = LegacyTree {
-            table: table, defs: defs, intern: intern, written: 0,
+            table: table, defs: defs, registry: registry, intern: intern, written: 0,
             defined: LegacyTree::unmarked(table.node_count()), bound: LegacyTree::unmarked(table.node_count()),
             named: LegacyTree::unmarked(table.node_count()), membered: LegacyTree::unmarked(table.node_count()),
             refused: LegacyTree::unmarked(table.node_count()), read: LegacyTree::unmarked(table.node_count()),
@@ -469,6 +474,107 @@ implement trait Walk for struct LegacyTree {
         e.kind = chain.kind;
         e.generated = true;
         this.walk_expr(e);
+    }
+
+    /// `for (x in collection) body`, as the loop it means:
+    ///
+    ///     {
+    ///         mut __cryo_for_iter_N = collection;
+    ///         loop {
+    ///             match (__cryo_for_iter_N.next()) {
+    ///                 Option::Some(x) => { body }
+    ///                 Option::None    => { break; }
+    ///             }
+    ///         }
+    ///     }
+    ///
+    /// `next` the method of the `Iterator` the name layer answered, and
+    /// `Option` its answer for the statement.  The iterator holds the
+    /// temporaries of `collection` until the loop ends: it may borrow them.
+    /// A tuple pattern binds the item instead, and the arm's body is
+    /// `{ mut <pattern> = __cryo_for_item_N; body }`, so each name owns its
+    /// part of the item.  The iterator and the arms' heads are the
+    /// compiler's.  The loop is built from the statement as written, then
+    /// walked.
+    walk_for_in(mut &this, s: Stmt*, n: ForInStmt*) -> void {
+        const span: SourceSpan = s.span;
+        const option: ResSlot = this.name_of(s.id);
+        mut option_spelling: SymbolStr = SymbolStr::empty();
+        match (option) {
+            ResSlot::Answered(Res::Def(d)) => { option_spelling = this.defs.leaf_of(d).spelling(); }
+            _                              => { }
+        }
+
+        mut iterator: mut VarDecl* = VarDecl::new(n.iterator_name);
+        iterator.set_mutable(true);
+        iterator.set_auto(true);
+        iterator.set_initializer(n.collection);
+        mut iterator_declaration: mut DeclarationNode* = DeclarationNode::of(DeclKind::Variable(iterator), span);
+        iterator_declaration.id = n.iterator;
+        iterator_declaration.generated = true;
+        mut declared: mut Stmt* = Stmt::of(StmtKind::Decl(new DeclStmt {
+            declaration: iterator_declaration, temporaries_outlive_statement: true,
+        }), span);
+        declared.generated = true;
+
+        mut held: mut ExpressionNode* = ExpressionNode::identifier_expr(n.iterator_name, span);
+        held.generated = true;
+        ExpressionNode::identifier_of(held).res = ResSlot::Answered(Res::Local(this.table.binding(n.iterator)));
+        const next_name: SymbolStr = this.intern.intern("next");
+        mut next_member: mut ExpressionNode* = ExpressionNode::member_access_expr(held, next_name, span, span);
+        next_member.generated = true;
+        match (this.name_of(n.next)) {
+            ResSlot::Answered(Res::Def(t)) => {
+                ExpressionNode::member_access_of(next_member).set_resolved_trait_item(t,
+                    this.registry.trait_item_slot(t, next_name));
+            }
+            _ => { }
+        }
+        mut next_call: mut ExpressionNode* = ExpressionNode::call_expr(next_member, span);
+        next_call.generated = true;
+
+        mut some_pattern: mut Pattern* = Pattern::enum_variant(option_spelling, this.intern.intern("Some"), n.binding_span);
+        some_pattern.generated = true;
+        some_pattern.enum_payload().res = option;
+        some_pattern.enum_payload().add_element(PatternElement::Binding(new PatternBinding {
+            id: n.binding, name: n.binding_name, span: n.binding_span, sym_id: SymbolID::invalid(),
+            resolved_type: TypeRef::invalid(), written_mut: false, aliases_caller: false,
+            generated: n.pattern != null
+        }));
+        mut some_arm: mut MatchArmNode* = MatchArmNode::new(span);
+        some_arm.add_pattern(some_pattern);
+        if (n.pattern == null) {
+            some_arm.set_body(n.body);
+        } else {
+            mut item: mut ExpressionNode* = ExpressionNode::identifier_expr(n.binding_name, n.binding_span);
+            item.generated = true;
+            ExpressionNode::identifier_of(item).res = ResSlot::Answered(Res::Local(this.table.binding(n.binding)));
+            DeclarationNode::destructure_of(n.pattern).initializer = item;
+            const taken_apart: Stmt* = Stmt::block(SourceSpan::covering(n.binding_span, n.body.span));
+            taken_apart.as_block().add_statement(Stmt::decl_stmt(n.pattern, n.binding_span));
+            taken_apart.as_block().add_statement(n.body);
+            some_arm.set_body(taken_apart);
+        }
+
+        mut none_pattern: mut Pattern* = Pattern::enum_variant(option_spelling, this.intern.intern("None"), span);
+        none_pattern.generated = true;
+        none_pattern.enum_payload().res = option;
+        mut none_arm: mut MatchArmNode* = MatchArmNode::new(span);
+        none_arm.add_pattern(none_pattern);
+        const leave: Stmt* = Stmt::block(span);
+        leave.as_block().add_statement(Stmt::break_stmt(span));
+        none_arm.set_body(leave);
+
+        const arms: mut MatchStmt* = MatchStmt::new(next_call);
+        arms.add_arm(some_arm);
+        arms.add_arm(none_arm);
+        const repeated_body: Stmt* = Stmt::block(span);
+        repeated_body.as_block().add_statement(Stmt::of(StmtKind::Match(arms), span));
+        const whole: Stmt* = Stmt::block(span);
+        whole.as_block().add_statement(declared);
+        whole.as_block().add_statement(Stmt::loop_stmt(repeated_body, span));
+        (s as mut Stmt*).kind = whole.kind;
+        this.walk_stmt(s);
     }
 
     walk_var(mut &this, d: DeclarationNode*, n: mut VarDecl*) -> void {

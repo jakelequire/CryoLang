@@ -45,16 +45,15 @@ import compiler::ast::pattern::{
 };
 import compiler::ast::statement::{
     AsmBlockStmt, AsmConstraintKind, AsmDialect, AsmOpDir, AsmOperand, AsmPiece, BlockStmt,
-    DeclStmt, MatchStmt, StaticMatchStmt, Stmt, StmtKind
+    DeclStmt, ForInStmt, MatchStmt, StaticMatchStmt, Stmt, StmtKind
 };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::diag::suggestion::{ Applicability, Suggestion, SuggestionPart };
-import compiler::parser::expr_parser::{ g_for_in_counter };
 import compiler::resolver::qualified_name::{ QualifiedName };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::utils::keyword::{ Keyword };
-import compiler::ast::node_id::{ NodeNumbering };
+import compiler::ast::node_id::{ NodeId, NodeNumbering };
 
 
 /// A generic parameter list as written: its parameters, and the bounds
@@ -3838,28 +3837,9 @@ implement struct Parser {
         // header's own `(` by the `in` after the group.
         const has_paren: boolean = !this.paren_group_then_in() && this.match_tok(TokenType::LParen);
 
-        // For-in syntax: `for (x in iter) body` desugars at parse time into
-        //
-        //     {
-        //         mut __cryo_for_iter_N = <collection>;
-        //         loop {
-        //             match (__cryo_for_iter_N.next()) {
-        //                 Option::Some(x) => { <body> }
-        //                 Option::None    => { break; }
-        //             }
-        //         }
-        //     }
-        //
-        // The collection expression is evaluated exactly once (it becomes
-        // the initializer of `__cryo_for_iter_N`).  Type inference for the
-        // iterator binding piggybacks on the `is_auto` carve-out in sema
-        // (same path lambda bindings use); the binding's type is taken
-        // from the initializer once the latter is resolved.  Drop of the
-        // iterator is handled by the existing scope-exit drop synthesis
-        // on the outer block.
-        //
-        // The binding may instead be a tuple pattern, `for ((i, x) in it)`,
-        // taken apart as a destructure declaration takes it apart.
+        // For-in: `for (x in iter) body`, whose binding may instead be a
+        // tuple pattern, `for ((i, x) in it)`, taken apart as a destructure
+        // declaration takes it apart.
         const binds_pattern: boolean = this.paren_group_then_in();
         if (binds_pattern || (this.check(TokenType::Identifier) && this.peek_at(1).kind == TokenType::KwIn)) {
             const iter_tok: Token = this.current();             // bound name (`x`), or the pattern's `(`
@@ -3884,7 +3864,7 @@ implement struct Parser {
             if (has_paren) { this.consume(TokenType::RParen, "`)`"); }
             const body: Stmt* = this.parse_statement_or_block();
             const full_span: SourceSpan = this.span_from(start);
-            return this.build_for_in_desugar(iter_tok, pattern, collection, body, full_span);
+            return this.build_for_in(iter_tok, pattern, collection, body, full_span);
         }
 
         // C-style for: for (init; cond; update) body
@@ -3935,101 +3915,23 @@ implement struct Parser {
         return whole;
     }
 
-    /// Synthesise the desugaring of `for (x in collection) body` into:
-    ///
-    ///     {
-    ///         mut __cryo_for_iter_N = collection;
-    ///         loop {
-    ///             match (__cryo_for_iter_N.next()) {
-    ///                 Option::Some(x) => { body }
-    ///                 Option::None    => { break; }
-    ///             }
-    ///         }
-    ///     }
-    ///
-    /// where `next` is `std::core::iter::Iterator`'s and `Option` is
-    /// `std::core::option::Option`, each named by its definition rather than
-    /// by a spelling the user's scope could answer.
-    ///
-    /// Each for-in gets a fresh `N` so nested / sibling loops never alias.
-    /// The iterator binding carries `is_auto = true`; sema's existing
-    /// initializer-type back-fill (same path used for lambda-bound `const`
-    /// vars) supplies its type.  The user's loop variable is bound by the
-    /// `Some(x)` arm pattern, which already means `break` / `continue` /
-    /// `return` inside the body behave like an ordinary `loop`.
-    ///
-    /// A tuple `pattern` binds the item instead, as a destructure declaration
-    /// would bind it: the arm binds `__cryo_for_item_N`, and its body is
-    ///
-    ///     { mut <pattern> = __cryo_for_item_N; body }
-    ///
-    /// so each name owns its part of the item, and is released at the end of
-    /// the iteration unless the body gives it away.
-    build_for_in_desugar(&this, iter_tok: Token, pattern: mut DestructureDecl*,
-                         collection: mut ExpressionNode*, body: Stmt*, full_span: SourceSpan) -> Stmt* {
-        // Fresh synthetic name `__cryo_for_iter_N`.
-        g_for_in_counter += 1;
-        const iter_str:  string    = fmt::format("__cryo_for_iter_%u", g_for_in_counter).into_raw();
-        const iter_name: SymbolStr = this.ctx.intern(iter_str);
-
-        mut iter_span: SourceSpan = this.span_from_token(iter_tok);
-        mut user_name: SymbolStr  = this.intern_lexeme(iter_tok);
+    /// `for (x in collection) body`, or with a tuple pattern in place of
+    /// `x`, as the statement it is.  The body is always a block: a
+    /// statement written alone is wrapped in one.  The iterator the loop
+    /// holds, and the item a pattern takes apart, are named for their nodes.
+    build_for_in(&this, iter_tok: Token, pattern: mut DestructureDecl*,
+                 collection: mut ExpressionNode*, body: Stmt*, full_span: SourceSpan) -> Stmt* {
+        const iterator: NodeId = NodeNumbering::take();
+        const binding: NodeId = NodeNumbering::take();
+        mut binding_span: SourceSpan = this.span_from_token(iter_tok);
+        mut binding_name: SymbolStr  = this.intern_lexeme(iter_tok);
+        mut written: mut DeclarationNode* = null;
         if (pattern != null) {
-            iter_span = pattern.tuples[0].span;
-            user_name = this.ctx.intern(fmt::format("__cryo_for_item_%u", g_for_in_counter).into_raw());
+            binding_span = pattern.tuples[0].span;
+            binding_name = this.ctx.intern(fmt::format("__cryo_for_item_%llu", binding.position()).into_raw());
+            written = DeclarationNode::of(DeclKind::Destructure(pattern), binding_span);
         }
-
-        // `mut __cryo_for_iter_N = collection;`
-        mut iter_var: mut VarDecl* = VarDecl::new(iter_name);
-        iter_var.set_mutable(true);
-        iter_var.set_auto(true);                      // type from initializer
-        iter_var.set_initializer(collection);
-        // The iterator, and the `Some` / `None` heads below, are the
-        // compiler's: nothing is written at their spans, which cover the
-        // whole loop and the user's binding.
-        mut iter_decl: mut DeclarationNode* = DeclarationNode::of(DeclKind::Variable(iter_var), full_span);
-        iter_decl.generated = true;
-        // A temporary in the iterable lives until the loop ends: the
-        // iterator may borrow it (`make().iterate_references()`), so it is
-        // released with the block below, after the loop.
-        const iter_decl_stmt: mut Stmt* = Stmt::of(StmtKind::Decl(new DeclStmt {
-            declaration: iter_decl, temporaries_outlive_statement: true,
-        }), full_span);
-        iter_decl_stmt.generated = true;
-
-        // `__cryo_for_iter_N.next()` - match scrutinee.  The call is
-        // `Iterator::next`: the loop is defined over the language's
-        // `Iterator`, so the member is that trait's, never a method that is
-        // merely spelled `next`.  Sema refuses a scrutinee that does not
-        // implement the trait before this call is bound.
-        const iter_ident:  mut ExpressionNode*    = ExpressionNode::identifier_expr(iter_name, full_span);
-        iter_ident.generated = true;
-        const next_name:   SymbolStr          = this.ctx.intern("next");
-        mut next_member:   mut ExpressionNode*  = ExpressionNode::member_access_expr(
-            iter_ident, next_name, full_span, full_span);
-        next_member.generated = true;
-        this.ctx.note_lang_ref(Node::Expr(next_member), LangItem::Iterator);
-        const next_call:   mut ExpressionNode*      = ExpressionNode::call_expr(
-            next_member, full_span);
-        next_call.generated = true;
-
-        // `Option::Some(x) => { body }`
-        const some_pat: mut Pattern* = this.lang_variant_pattern(LangItem::Option, "Some", iter_span);
-        some_pat.generated = true;
-        const pb: mut PatternBinding* = new PatternBinding {
-            id: NodeNumbering::take(),
-            name: user_name, span: iter_span, sym_id: SymbolID::invalid(),
-            resolved_type: TypeRef::invalid(), written_mut: false, aliases_caller: false,
-            generated: pattern != null
-        };
-        some_pat.enum_payload().add_element(PatternElement::Binding(pb));
-
-        mut some_arm: mut MatchArmNode* = MatchArmNode::new(full_span);
-        some_arm.add_pattern(some_pat);
-        // The user's body block becomes the arm body verbatim.  If the
-        // body parsed as a non-block statement, wrap it so the arm body
-        // is always a block (matches the rest of the parser's invariant).
-        const some_body: Stmt* = if (body == null) {
+        const block_body: Stmt* = if (body == null) {
             Stmt::block(full_span)
         } else {
             match (body.kind) {
@@ -4041,47 +3943,13 @@ implement struct Parser {
                 }
             }
         };
-        if (pattern == null) {
-            some_arm.set_body(some_body);
-        } else {
-            // `{ mut <pattern> = __cryo_for_item_N; body }`.  The item is
-            // the compiler's; the pattern is the source's, so the block
-            // spans it and the body.
-            const item: mut ExpressionNode* = ExpressionNode::identifier_expr(user_name, iter_span);
-            item.generated = true;
-            pattern.initializer = item;
-            const destructure: mut DeclarationNode* = DeclarationNode::of(DeclKind::Destructure(pattern), iter_span);
-            const taken_apart: Stmt* = Stmt::block(SourceSpan::covering(iter_span, some_body.span));
-            taken_apart.as_block().add_statement(Stmt::decl_stmt(destructure, iter_span));
-            taken_apart.as_block().add_statement(some_body);
-            some_arm.set_body(taken_apart);
-        }
-
-        // `Option::None => { break; }`
-        const none_pat: mut Pattern* = this.lang_variant_pattern(LangItem::Option, "None", full_span);
-        none_pat.generated = true;
-
-        mut none_arm: mut MatchArmNode* = MatchArmNode::new(full_span);
-        none_arm.add_pattern(none_pat);
-        const none_body: Stmt* = Stmt::block(full_span);
-        none_body.as_block().add_statement(Stmt::break_stmt(full_span));
-        none_arm.set_body(none_body);
-
-        // `match (__cryo_for_iter_N.next()) { Some(x)=>..., None=>... }`
-        const arms: mut MatchStmt* = MatchStmt::new(next_call);
-        arms.add_arm(some_arm);
-        arms.add_arm(none_arm);
-
-        // `loop { <match> }`
-        const loop_body: Stmt* = Stmt::block(full_span);
-        loop_body.as_block().add_statement(Stmt::of(StmtKind::Match(arms), full_span));
-        const loop_stmt: Stmt* = Stmt::loop_stmt(loop_body, full_span);
-
-        // `{ <iter_decl_stmt>; <loop_stmt>; }`
-        const outer: Stmt* = Stmt::block(full_span);
-        outer.as_block().add_statement(iter_decl_stmt);
-        outer.as_block().add_statement(loop_stmt);
-        return outer;
+        return Stmt::for_in_stmt(new ForInStmt {
+            binding: binding, binding_name: binding_name, binding_span: binding_span,
+            pattern: written, collection: collection, body: block_body,
+            iterator: iterator,
+            iterator_name: this.ctx.intern(fmt::format("__cryo_for_iter_%llu", iterator.position()).into_raw()),
+            next: NodeNumbering::take(),
+        }, full_span);
     }
 
     /// Whether a parenthesised group opens at the current token and is
