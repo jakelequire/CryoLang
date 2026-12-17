@@ -83,6 +83,10 @@ endif
 STAGE2_EXE   := $(ROOT)/compiler/build/cryoc.exe
 TOOL_EXE     := $(ROOT)/compiler/build/cryo.exe
 PIN_EXE      := $(ROOT)/bin/cryo.exe
+# The compiler pinned beside each pinned tool, which the tool runs from its
+# own directory: bin/cryo builds by running bin/cryoc.
+PIN_COMPILER     := $(ROOT)/bin/cryoc
+PIN_COMPILER_EXE := $(ROOT)/bin/cryoc.exe
 
 # The triple a NATIVE build resolves to, asked of the pinned compiler.
 #
@@ -371,12 +375,13 @@ Tests and gates
                          its text says (`cryogate doc-snippets`).
 
 Pins and release
-  make pin               Refresh bin/cryo and bin/cryo.exe, each a copy of the
-                         compiler (compiler/build/cryoc), and their sidecars
-                         (Windows host: through WSL).
+  make pin               Refresh the pins and their sidecars: bin/cryo and
+                         bin/cryo.exe, the tool (compiler/build/cryo), and
+                         bin/cryoc and bin/cryoc.exe, the compiler it runs
+                         (compiler/build/cryoc) (Windows host: through WSL).
   make verify-pin        Each pin matches its sidecar's sha256 and is stamped
-                         with the commit the sidecar names, both name the
-                         same commit, and the Windows pin has no 32-bit base
+                         with the commit the sidecar names, all name the
+                         same commit, and the Windows pins have no 32-bit base
                          relocation (`cryogate verify-pin`; builds cryogate).
   make verify-pin-clean  The same, and the pins were built from a clean tree.
   make release           The host's release: release-linux, or on Windows
@@ -415,7 +420,8 @@ Side effects beyond the named output
   lsp             replaces bin/cryolsp and tools/CryoLSP/build/cryolsp (Windows:
                   moves held copies into tools/CryoLSP/build/retired/).
   install-lsp     uninstalls the VS Code extension it replaces.
-  pin             rewrites both pins; copies LLVM-C.dll and libclang.dll to bin/.
+  pin             rewrites the four pins; copies LLVM-C.dll, libclang.dll and
+                  OpenSSL's two DLLs to bin/.
   selfhost-check  Linux host: deletes stdlib/.bin and compiler/build.  Windows
                   host: rewrites stdlib/.bin/<triple> and compiler/build/self,
                   and keeps the Linux arm's copy of its sources in WSL's
@@ -460,10 +466,10 @@ help:
 # the pin already there when its sha256 matches, the local pin cache, or the
 # pin's asset of the `pins` release (scripts/fetch-pin.sh says how).
 ifeq ($(HOST_OS),windows)
-$(PIN) $(PIN_EXE): %: %.pin.txt
+$(PIN) $(PIN_EXE) $(PIN_COMPILER) $(PIN_COMPILER_EXE): %: %.pin.txt
 	@powershell -NoProfile -ExecutionPolicy Bypass -File "$(subst /,\,$(ROOT)/scripts/fetch-pin.ps1)" "$(subst /,\,$@)"
 else
-$(PIN) $(PIN_EXE): %: %.pin.txt
+$(PIN) $(PIN_EXE) $(PIN_COMPILER) $(PIN_COMPILER_EXE): %: %.pin.txt
 	@sh "$(ROOT)/scripts/fetch-pin.sh" "$@"
 endif
 
@@ -477,7 +483,7 @@ endif
 # built from, which is what `cryo version` reports.  The stamp is a region of
 # the binary rewritten in place, so no object changes.  The pin outputs are
 # excluded from the dirty check, as `cryogate pin` excludes them from its own:
-# a pin refresh rewrites bin/ between stamping its two halves.
+# a pin refresh rewrites bin/ between stamping one pin and the next.
 #
 # `cryo` names the two binaries, and the compiler's rule runs only when a prerequisite
 # is newer than it - any .cryo under compiler/src or stdlib, the compiler's
@@ -487,7 +493,7 @@ endif
 # commit.  The binary is touched last: an up-to-date build or an unchanged
 # stamp leaves it as it was, older than what made the rule run.
 CRYO_PROFILE  := release
-STAMP_EXCLUDE := bin/cryo,bin/cryo.pin.txt,bin/cryo.exe,bin/cryo.exe.pin.txt
+STAMP_EXCLUDE := bin/cryo,bin/cryo.pin.txt,bin/cryoc,bin/cryoc.pin.txt,bin/cryo.exe,bin/cryo.exe.pin.txt,bin/cryoc.exe,bin/cryoc.exe.pin.txt
 RUNTIME_SOURCES := $(call rwildcard,$(ROOT)/runtime,*.cryo) $(ROOT)/runtime/cryoconfig
 ifeq ($(HOST_OS),windows)
 STAGE2_FILE := $(STAGE2_EXE)
@@ -592,11 +598,12 @@ $(STAGE2_EXE): $(CRYO_SOURCES)
 endif
 
 # ---- unified pin refresh ----------------------------------------------
-# `make pin` is the single canonical entry point: it refreshes both
-# bin/cryo (Linux ELF) and bin/cryo.exe (Windows PE) from the compiler
-# (compiler/build/cryoc; the tool is built from source with the pin and is
-# not pinned), routing through
-# the right toolchain for whichever host you're on.
+# `make pin` is the single canonical entry point: it refreshes the pins of
+# both systems, each the `cryo` tool and the compiler it runs - bin/cryo and
+# bin/cryoc (Linux ELF), bin/cryo.exe and bin/cryoc.exe (Windows PE) - from
+# compiler/build, routing through the right toolchain for whichever host
+# you're on.  The tool is pinned because only it fetches the packages the
+# tool's own build needs, and the compiler because only it compiles.
 #
 #   Linux host:   builds native cryo, then cross-builds cryo.exe via the
 #                 mingw-w64 toolchain + the .toolchains/llvm-win import
@@ -658,7 +665,8 @@ pin-impl: pin-linux-impl pin-windows-impl
 # it is order-only, so naming cryogate there rebuilds it halfway through,
 # over the running `cryogate heavy` that holds the lock.
 pin-linux-impl: cryo | $(CRYOGATE)
-	@$(CRYOGATE_COMMAND) pin --source "$(STAGE2)" --pin "$(PIN)" --stamp-profile=$(CRYO_PROFILE)
+	@$(CRYOGATE_COMMAND) pin --source "$(TOOL)" --pin "$(PIN)" --stamp-profile=$(CRYO_PROFILE)
+	@$(CRYOGATE_COMMAND) pin --source "$(STAGE2)" --pin "$(PIN_COMPILER)" --stamp-profile=$(CRYO_PROFILE)
 
 pin-windows-impl: pin-linux-impl
 	@if command -v $(MINGW_GCC) >/dev/null 2>&1 && [ -f "$(WIN_LLVM_LIB)" ] && [ -f "$(WIN_CLANG_LIB)" ]; then \
@@ -673,12 +681,16 @@ pin-windows-impl: pin-linux-impl
 	fi
 
 _pin-windows-do: cryo-exe
-	@$(CRYOGATE_COMMAND) pin --source "$(STAGE2_EXE)" --pin "$(PIN_EXE)" --strip-tool $(MINGW_STRIP) \
+	@$(CRYOGATE_COMMAND) pin --source "$(TOOL_EXE)" --pin "$(PIN_EXE)" --strip-tool $(MINGW_STRIP) \
+		--stamper "$(STAGE2)" --stamp-profile=$(CRYO_PROFILE)
+	@$(CRYOGATE_COMMAND) pin --source "$(STAGE2_EXE)" --pin "$(PIN_COMPILER_EXE)" --strip-tool $(MINGW_STRIP) \
 		--stamper "$(STAGE2)" --stamp-profile=$(CRYO_PROFILE)
 	@cp -f "$(WIN_LLVM_DLL)" "$(ROOT)/bin/LLVM-C.dll" 2>/dev/null \
 		&& echo "==> Runtime LLVM-C.dll copied to bin/ (gitignored)" || true
 	@cp -f "$(WIN_CLANG_DLL)" "$(ROOT)/bin/libclang.dll" 2>/dev/null \
 		&& echo "==> Runtime libclang.dll copied to bin/ (gitignored)" || true
+	@cp -f $(WIN_SSL_DLLS) "$(ROOT)/bin/" 2>/dev/null \
+		&& echo "==> OpenSSL's DLLs, which bin/cryo.exe loads, copied to bin/ (gitignored)" || true
 endif
 
 # ---- Cryo-language LSP server -----------------------------------------
@@ -864,9 +876,9 @@ selfhost-check: $(PIN) $(PIN_EXE) $(CRYOGATE)
 # Assert each committed pin's bytes match its .pin.txt sidecar sha256
 # (catches a binary committed without regenerating its sidecar, corruption,
 # or a hand-edited sidecar), and that the commit `cryo stamp` wrote into each
-# pin is the one its sidecar names, that both sidecars name one commit, and
-# that the Windows pin carries no 32-bit base relocation.  `cryogate
-# verify-pin` reads the stamp from the bytes, so both pins are checked on
+# pin is the one its sidecar names, that every sidecar names one commit, and
+# that the Windows pins carry no 32-bit base relocation.  `cryogate
+# verify-pin` reads the stamp from the bytes, so every pin is checked on
 # either host; cryogate is built by the pin it checks, which reads the pin's
 # bytes, not its behaviour.
 #   verify-pin        integrity (sha256 and stamped commit == sidecar)

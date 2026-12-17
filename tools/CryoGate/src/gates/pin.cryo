@@ -1,6 +1,9 @@
 ///! `cryogate verify-pin [--require-clean] [--pin <binary>]...`: each pinned
-///! compiler (`bin/cryo`, `bin/cryo.exe`) is exactly the bytes its
-///! `<binary>.pin.txt` sidecar describes.
+///! program is exactly the bytes its `<binary>.pin.txt` sidecar describes.
+///! Two programs are pinned for each system: the `cryo` tool (`bin/cryo`,
+///! `bin/cryo.exe`) and the compiler it runs from its own directory
+///! (`bin/cryoc`, `bin/cryoc.exe`), since the tool alone fetches a
+///! project's packages and the compiler alone compiles.
 ///!
 ///! For each pin:
 ///!
@@ -21,10 +24,10 @@
 ///!    release pin must: a pin built from a dirty tree is not reproducible
 ///!    from any commit.
 ///!
-///! Then the pair agrees: both sidecars name one `git-commit`.  A half-finished
-///! re-pin rewrites each sidecar beside the binary it just wrote, so each
-///! half verifies against its own sidecar while the two come from different
-///! commits, and each OS only ever loads its own half.
+///! Then the pins agree: every sidecar names one `git-commit`.  A
+///! half-finished re-pin rewrites each sidecar beside the binary it just
+///! wrote, so each pin verifies against its own sidecar while they come from
+///! different commits, and each OS only ever loads its own two.
 ///!
 ///! A pin whose binary and sidecar are both absent is skipped with a note (a
 ///! Linux-only checkout may not carry `bin/cryo.exe`); one without the other
@@ -35,7 +38,7 @@
 ///! makes a pin: the source copied to the pin's path, stripped, stamped again
 ///! (stripping rewrites the bytes the stamp's digest covers), and its sidecar
 ///! written from the result and from git.  `cryogate pin --through-wsl` runs
-///! `make pin-impl` in this checkout inside WSL, which makes both pins on a
+///! `make pin-impl` in this checkout inside WSL, which makes every pin on a
 ///! Windows host.
 
 namespace cryogate::gates::pin;
@@ -93,9 +96,9 @@ public type struct PinIntegrity {
         const require_clean: boolean = parsed.has(Str::new("--require-clean"));
         mut pins: Array<String> = parsed.values_of(Str::new("--pin"));
         if (pins.is_empty()) {
-            const binaries: PathBuf = repository.join(Str::new("bin"));
-            pins.push(String::from_str(binaries.as_path().join(Str::new("cryo")).as_path().as_str()));
-            pins.push(String::from_str(binaries.as_path().join(Str::new("cryo.exe")).as_path().as_str()));
+            for (pin in PinIntegrity::pins().iterate_references()) {
+                pins.push(String::from_str(repository.join(*pin).as_path().as_str()));
+            }
         }
 
         fmt::println("verify-pin - pinned compiler integrity");
@@ -121,6 +124,28 @@ public type struct PinIntegrity {
         }
         fmt::println("verify-pin: OK");
         return 0;
+    }
+
+    /// Every pin, by its path in the checkout: the tool and the compiler,
+    /// for Linux, then for Windows.
+    public static pins() -> Array<Str> {
+        mut pins: Array<Str> = Array::<Str>::new();
+        pins.push(Str::new("bin/cryo"));
+        pins.push(Str::new("bin/cryoc"));
+        pins.push(Str::new("bin/cryo.exe"));
+        pins.push(Str::new("bin/cryoc.exe"));
+        return pins;
+    }
+
+    /// Every pin and every sidecar, by its path in the checkout: the files
+    /// a re-pin rewrites.
+    public static pin_files() -> Array<String> {
+        mut files: Array<String> = Array::<String>::new();
+        for (pin in PinIntegrity::pins().iterate_references()) {
+            files.push(String::from_str(*pin));
+            files.push(f"{*pin}.pin.txt");
+        }
+        return files;
     }
 
     /// The sidecar beside `pin`: `bin/cryo` -> `bin/cryo.pin.txt`.
@@ -235,7 +260,7 @@ public type struct PinIntegrity {
         return PinVerdict { checked: true, ok: true, lines: lines };
     }
 
-    /// Every present pin was built from the same commit.  Silent when fewer
+    /// Every present pin was built from one commit.  Silent when fewer
     /// than two pins carry a sidecar: a Linux-only checkout has nothing to
     /// compare, and a gate that invents a failure there gets switched off.
     public static verify_pair(pins: &Array<String>) -> PinVerdict {
@@ -259,7 +284,7 @@ public type struct PinIntegrity {
         }
         if (agree) {
             const short: Str = if (first.length() > 12) { first.byte_substring(0, 12) } else { first };
-            lines.push(f"  [ ok ] pair: both pins built from {short}");
+            lines.push(f"  [ ok ] agreement: all {seen.length()} pins built from {short}");
             return PinVerdict { checked: false, ok: true, lines: lines };
         }
         lines.push(String::from_str(Str::new("  [FAIL] the pins disagree on the commit they were built from:")));
@@ -274,8 +299,8 @@ public type struct PinIntegrity {
                 }
             }
         }
-        lines.push(String::from_str(Str::new("           a re-pin refreshes both from one tree; one of these did")));
-        lines.push(String::from_str(Str::new("           not finish, and each half still matches its own sidecar")));
+        lines.push(String::from_str(Str::new("           a re-pin refreshes every pin from one tree; one of these")));
+        lines.push(String::from_str(Str::new("           did not finish, and each still matches its own sidecar")));
         return PinVerdict { checked: false, ok: false, lines: lines };
     }
 
@@ -504,8 +529,8 @@ public type struct PinRefresh {
             stamp.argument(pin);
             stamp.argument(f"--profile={profile}".as_str());
             // The pin outputs, which the refresh rewrites between stamping
-            // its two halves, are left out of the stamp's dirty check.
-            stamp.argument(Str::new("--exclude=bin/cryo,bin/cryo.pin.txt,bin/cryo.exe,bin/cryo.exe.pin.txt"));
+            // one pin and the next, are left out of the stamp's dirty check.
+            stamp.argument(f"--exclude={Text::joined(&PinIntegrity::pin_files(), Str::new(",")).as_str()}".as_str());
             stamp.directory(repository.as_str());
             if (!stamp.run().outcome.succeeded()) {
                 fmt::eprintln(f"ERROR: {stamper} could not stamp the stripped {pin}");
@@ -612,12 +637,9 @@ public type struct PinRefresh {
 
     /// The pathspecs that leave the pins and sidecars out of the dirty
     /// check: a refresh rewrites them, and must not read itself as a change.
-    private static excluded_paths() -> Array<Str> {
-        mut paths: Array<Str> = Array::<Str>::new();
-        paths.push(Str::new(":!bin/cryo"));
-        paths.push(Str::new(":!bin/cryo.pin.txt"));
-        paths.push(Str::new(":!bin/cryo.exe"));
-        paths.push(Str::new(":!bin/cryo.exe.pin.txt"));
+    private static excluded_paths() -> Array<String> {
+        mut paths: Array<String> = Array::<String>::new();
+        for (file in PinIntegrity::pin_files().iterate_references()) { paths.push(f":!{file.as_str()}"); }
         return paths;
     }
 

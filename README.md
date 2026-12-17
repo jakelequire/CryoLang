@@ -319,9 +319,10 @@ rebuilding the compiler also needs `llvm-20-dev`, and a release build
 `libzstd-dev` too. The `cryo` tool links OpenSSL (`libssl-dev`), and building it
 the first time downloads the two packages it uses. `make` and a C toolchain are
 needed in every case. On Windows,
-`bin/cryo.exe` needs `LLVM-C.dll` and `libclang.dll` beside it, which
-`scripts/fetch-windows-llvm.sh` downloads, and a mingw `gcc` for the link, with
-OpenSSL (MSYS2's `mingw-w64-x86_64-openssl`).
+the pinned compiler `bin/cryoc.exe` needs `LLVM-C.dll` and `libclang.dll`
+beside it, and the pinned tool `bin/cryo.exe` OpenSSL's two DLLs, which
+`scripts/fetch-windows-llvm.sh` downloads and `make pin` places there, and a
+mingw `gcc` for the link, with OpenSSL (MSYS2's `mingw-w64-x86_64-openssl`).
 [`CONTRIBUTING.md`](./CONTRIBUTING.md) has the details. To report a security issue, see
 [`SECURITY.md`](./SECURITY.md).
 

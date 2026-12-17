@@ -28,14 +28,18 @@ make help                # every target, and everything each one changes
 link to the checkout's standard library (`./install.sh --dev`). `docs/testing.md` says how to add a test
 and what each gate proves.
 
-### Pinned binary (`bin/cryo`)
+### Pinned binaries (`bin/cryo`, `bin/cryoc`)
 
-`bin/cryo` (and `bin/cryo.exe` on Windows) is a known-good self-hosted
-compiler. Every build target - `make cryo`, `make selfhost-check`,
-`make test` - drives off this pin. There is no longer a path back to a C++
-bootstrap: the compiler is the pin, and the pin is the compiler.
+`bin/cryoc` (and `bin/cryoc.exe` on Windows) is a known-good self-hosted
+compiler, and `bin/cryo` (`bin/cryo.exe`) the `cryo` tool that runs it from
+its own directory: the tool fetches the packages a build needs, and hands
+every compiling command to the compiler beside it. Every build target -
+`make cryo`, `make selfhost-check`, `make test` - drives off these pins.
+There is no longer a path back to a C++ bootstrap: the compiler is the pin,
+and the pin is the compiler.
 
-A pin's sidecar, `bin/cryo.pin.txt` or `bin/cryo.exe.pin.txt`, is committed
+A pin's sidecar, `bin/<program>.pin.txt` (`bin/cryo.pin.txt`,
+`bin/cryoc.exe.pin.txt`, ...), is committed
 and names the pin by its sha256. The binary itself is published as an asset
 of the repository's `pins` release. When the pin in `bin/` is missing or is
 not the one its sidecar names, `make` puts the right one in place
@@ -62,14 +66,14 @@ To refresh the pin:
 
 ```bash
 make cryo                # build the next-generation compiler via the current pin
-make pin                 # refresh both pins (bin/cryo + bin/cryo.exe), host-aware
+make pin                 # refresh the four pins (bin/cryo, bin/cryoc and their .exe), host-aware
 ```
 
 then publish each pin under the asset name `fetch-pin` gives it, before
 committing the sidecars that name them:
 
 ```bash
-for pin in bin/cryo bin/cryo.exe; do
+for pin in bin/cryo bin/cryoc bin/cryo.exe bin/cryoc.exe; do
     mkdir -p dist; cp "$pin" "dist/$(scripts/fetch-pin.sh --asset "$pin")"
     gh release upload pins "dist/$(scripts/fetch-pin.sh --asset "$pin")"
 done

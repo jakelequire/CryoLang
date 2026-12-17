@@ -1,13 +1,14 @@
 #!/bin/sh
 #
-# fetch-pin - put in place the pinned compiler a sidecar names.
+# fetch-pin - put in place the pinned program a sidecar names.
 #
-#   scripts/fetch-pin.sh bin/cryo            # or bin/cryo.exe
+#   scripts/fetch-pin.sh bin/cryo            # or bin/cryoc, bin/cryo.exe, bin/cryoc.exe
 #   scripts/fetch-pin.sh --asset bin/cryo    # print the pin's release asset name
 #
 # A pin's sidecar (`<pin>.pin.txt`, written by `make pin`) is the manifest:
 # its `sha256` names the pin.  A pin is published as an asset of the
-# repository's `pins` release, `cryo-pin-<first 16 hex of the sha256>-<os>`.
+# repository's `pins` release, `<program>-pin-<first 16 hex of the
+# sha256>-<os>`, the program `cryo` (the tool) or `cryoc` (the compiler).
 # The pin is taken from, in order:
 #
 #   1. the pin already in place, when its sha256 is the sidecar's;
@@ -34,7 +35,8 @@ case "$pin" in
     *.exe) platform=windows-x86_64.exe ;;
     *)     platform=linux-x86_64 ;;
 esac
-asset="cryo-pin-$(printf '%s' "$want" | cut -c1-16)-${platform}"
+program="$(basename "$pin" .exe)"
+asset="${program}-pin-$(printf '%s' "$want" | cut -c1-16)-${platform}"
 if [ "$asset_only" = 1 ]; then echo "$asset"; exit 0; fi
 
 digest() { sha256sum "$1" | cut -d' ' -f1; }

@@ -1,6 +1,6 @@
 # fetch-pin - put in place the pinned compiler a sidecar names.
 #
-#   scripts/fetch-pin.ps1 bin\cryo.exe          # or bin\cryo
+#   scripts/fetch-pin.ps1 bin\cryo.exe          # or bin\cryoc.exe, bin\cryo, bin\cryoc
 #   scripts/fetch-pin.ps1 -Asset bin\cryo.exe   # print the pin's release asset name
 #
 # The Windows twin of scripts/fetch-pin.sh, which says where a pin is taken
@@ -44,7 +44,10 @@ if ($want -eq '') {
 }
 $platform = 'linux-x86_64'
 if ($Pin.EndsWith('.exe')) { $platform = 'windows-x86_64.exe' }
-$name = "cryo-pin-$($want.Substring(0, 16))-$platform"
+# The program pinned: `cryo` (the tool) or `cryoc` (the compiler).
+$program = [System.IO.Path]::GetFileName($Pin)
+if ($program.EndsWith('.exe')) { $program = $program.Substring(0, $program.Length - 4) }
+$name = "$program-pin-$($want.Substring(0, 16))-$platform"
 if ($Asset) { Write-Output $name; exit 0 }
 
 $cache = $env:CRYO_PIN_CACHE

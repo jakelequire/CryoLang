@@ -256,7 +256,8 @@ EnumDecl           ::= "type"? "enum" Ident Generics? (":" Type)?
                        "{" (EnumVariant ("," | ";"))* "}"
                        (* the optional ":" Type is the explicit discriminant
                           base type, e.g. `type enum Foo : i32 { ... }` *)
-EnumVariant        ::= Ident
+EnumVariant        ::= Directive* EnumVariantBody
+EnumVariantBody    ::= Ident
                      | Ident "=" Expression
                      | Ident "(" Type ("," Type)* ")"
                        (* the Expression after "=" is the variant's
