@@ -417,8 +417,36 @@ type struct NameResolver {
         }
     }
 
+    /// Register every method the trait `node` declares as a definition of
+    /// the trait `owner`, where the trait is declared: before any module's
+    /// bodies are walked, so a method that is a language item is claimed
+    /// before any syntax built on it is resolved.  A trait's methods are
+    /// found by name alone, so a second method of a name already declared
+    /// is refused (E0205) and left undefined: an implementation would
+    /// otherwise be checked against whichever of the two a lookup met first.
+    define_trait_methods(&this, owner: DefId, node: TraitDecl*) -> void {
+        for (mut i: i64 = 0; i < node.methods.length(); i++) {
+            const method_decl: DeclarationNode* = node.methods[i];
+            const method: FunctionDecl* = DeclarationNode::fn_of(method_decl);
+            mut declared_before: boolean = false;
+            for (mut j: i64 = 0; !declared_before && j < i; j++) {
+                declared_before = DeclarationNode::fn_of(node.methods[j]).name.id == method.name.id;
+            }
+            if (declared_before) {
+                this.ctx.emit_error_at(ErrorCode::E0205_REDEFINED_SYMBOL,
+                    fmt::format("the method `%s` is declared twice in this trait",
+                        this.resolver.intern_table.resolve(method.name)),
+                    method_decl.name_span);
+                continue;
+            }
+            this.define_method(owner, method_decl, method_decl);
+        }
+    }
+
     /// Register every method written in a type's body as a definition of
-    /// the type `owner`.
+    /// the type `owner`, where the type is declared: before any module's
+    /// bodies are walked, so a method that is a language item is claimed
+    /// before any syntax built on it is resolved.
     define_body_methods(&this, owner: DefId, methods: &[DeclarationNode*]) -> void {
         for (mut i: i64 = 0; i < methods.length(); i++) {
             const method_decl: DeclarationNode* = methods[i];
@@ -634,6 +662,7 @@ type struct NameResolver {
                 // associated types the trait declares.
                 this.ctx.generic_registry.register_trait_decl(def, trait_node);
                 this.ctx.claim_language_item(def, decl);
+                this.define_trait_methods(def, trait_node);
             }
             DeclKind::Enum(enum_node) => {
                 mut def: DefId = DefId::invalid();
@@ -675,6 +704,7 @@ type struct NameResolver {
                 }
                 this.ctx.resolutions.define(decl.id, def);
                 this.ctx.claim_language_item(def, decl);
+                this.define_body_methods(def, &struct_node.methods);
             }
             DeclKind::Union(union_node) => {
                 // Same binding_namespace rule as structs (see above).
@@ -690,6 +720,7 @@ type struct NameResolver {
                 }
                 this.ctx.resolutions.define(decl.id, def);
                 this.ctx.claim_language_item(def, decl);
+                this.define_body_methods(def, &union_node.methods);
             }
             DeclKind::TypeAlias(alias_node) => {
                 this.ctx.note_alias_decl(decl);
@@ -2289,6 +2320,32 @@ type struct NameResolver {
         this.ctx.emit_diagnostic(d);
     }
 
+    /// The first of `items` no declaration claims, or `None`.
+    first_unclaimed(&this, items: &[LangItem]) -> Option<LangItem> {
+        for (item in items.iterate_references()) {
+            if (!this.ctx.generic_registry.wellknown(*item).is_valid()) { return Option::Some(*item); }
+        }
+        return Option::None;
+    }
+
+    /// Answer the node `id`, syntax built on the language item `items[0]`
+    /// that also calls or matches the rest of `items` - items declared
+    /// inside it, as `compare` is in `Ord` - with `items[0]`, by identity:
+    /// the compiler builds the syntax with each item's declaration, not its
+    /// spelling.  Where one of `items` is not claimed the node is answered
+    /// `Err` and the syntax spelled `what` refused at the first missing, as
+    /// `refuse_unclaimed_item` says.
+    answer_language_syntax(mut &this, id: NodeId, items: [LangItem], at: SourceSpan, what: string,
+                           label: string, instead: string) -> void {
+        match (this.first_unclaimed(&items)) {
+            Option::Some(missing) => {
+                this.ctx.resolutions.answer(id, Res::Err);
+                this.refuse_unclaimed_item(missing, at, what, label, instead);
+            }
+            Option::None => { this.answer_language_item(id, items[0]); }
+        }
+    }
+
     /// Answer the node `id`, syntax that means the language's `Option`
     /// (`T?`, `??`), with it: by the identity of the declaration that
     /// claims it and not by its spelling, so a type of that name a module
@@ -3840,10 +3897,9 @@ implement trait Walk for struct NameResolver {
             this.walk_decl(node.fields[i]);
         }
 
-        // Every method is a definition of the type before any body is
-        // walked.
+        // Every method is a definition of the type already: the type's
+        // declaration defined them (`define_body_methods`).
         const def: DefId = this.ctx.resolutions.definition(d.id);
-        this.define_body_methods(def, &node.methods);
         const outer_owner: ResBase = this.this_owner;
         const outer_owner_decl: DeclarationNode* = this.this_owner_decl;
         const outer_owner_sym: SymbolID = this.this_owner_sym;
@@ -3889,10 +3945,9 @@ implement trait Walk for struct NameResolver {
             this.walk_decl(node.fields[i]);
         }
 
-        // Every method is a definition of the type before any body is
-        // walked.
+        // Every method is a definition of the type already: the type's
+        // declaration defined them (`define_body_methods`).
         const def: DefId = this.ctx.resolutions.definition(d.id);
-        this.define_body_methods(def, &node.methods);
         const outer_owner: ResBase = this.this_owner;
         const outer_owner_decl: DeclarationNode* = this.this_owner_decl;
         const outer_owner_sym: SymbolID = this.this_owner_sym;
@@ -3980,27 +4035,14 @@ implement trait Walk for struct NameResolver {
         }
 
         // Every signature is declared before any body is walked, so a default
-        // body may call a sibling method declared after it.  A trait's methods
-        // are found by name alone, so a second method of a name already
-        // declared is refused (E0205) and left undeclared: an implementation
-        // would otherwise be checked against whichever of the two a lookup
-        // met first.
+        // body may call a sibling method declared after it: each method the
+        // trait's declaration defined (`define_trait_methods`).
         for (mut i: i64 = 0; i < node.methods.length(); i++) {
             const method_decl: DeclarationNode* = node.methods[i];
-            const method: FunctionDecl* = DeclarationNode::fn_of(method_decl);
-            mut declared_before: boolean = false;
-            for (mut j: i64 = 0; !declared_before && j < i; j++) {
-                declared_before = DeclarationNode::fn_of(node.methods[j]).name.id == method.name.id;
-            }
-            if (declared_before) {
-                this.ctx.emit_error_at(ErrorCode::E0205_REDEFINED_SYMBOL,
-                    fmt::format("the method `%s` is declared twice in this trait",
-                        this.resolver.intern_table.resolve(method.name)),
-                    method_decl.name_span);
-                continue;
-            }
-            this.resolver.declare_method(method.name, method_decl.span, SymbolVisibility::Public,
-                this.define_method(this.this_trait, method_decl, method_decl));
+            const def: DefId = this.ctx.resolutions.definition(method_decl.id);
+            if (!def.is_valid()) { continue; }
+            this.resolver.declare_method(DeclarationNode::fn_of(method_decl).name, method_decl.span,
+                SymbolVisibility::Public, def);
         }
 
         // A default body is source written in THIS file, and is the only place
@@ -4563,14 +4605,20 @@ implement trait Walk for struct NameResolver {
     }
 
     /// `value ?? fallback` means the language's `Option`, answered on the
-    /// operator, and binds what `value` holds when it is `Some` under a name
-    /// the compiler made, which nothing written can name; `fallback` is an
+    /// operator, and its variants `Some` and `None`, which must be claimed
+    /// too.  It binds what `value` holds when it is `Some` under a name the
+    /// compiler made, which nothing written can name; `fallback` is an
     /// expression of this scope.
     walk_coalesce(mut &this, e: mut ExpressionNode*, node: CoalesceExpr*) -> void {
         this.walk_expr(node.value);
-        this.answer_language_option(e.id, node.operator,
-            "`??` takes the language's `Option` apart, and nothing in this build declares it",
-            "this operator", "write the match on the value");
+        if (!this.ctx.generic_registry.wellknown(LangItem::Option).is_valid()) {
+            this.answer_language_option(e.id, node.operator,
+                "`??` takes the language's `Option` apart, and nothing in this build declares it",
+                "this operator", "write the match on the value");
+        } else {
+            this.answer_language_syntax(e.id, [LangItem::Option, LangItem::OptionSome, LangItem::OptionNone],
+                node.operator, "`??`", "this operator", "write the match on the value");
+        }
         const held: SymbolID = this.resolver.declare_generated_variable(node.binding_name, node.operator, false);
         this.ctx.resolutions.bind(node.binding, held);
         this.resolver.note_use(held);
@@ -4578,27 +4626,24 @@ implement trait Walk for struct NameResolver {
     }
 
     /// A range is a value of the language's range type its shape names
-    /// (`RangeExpr::item`), made by that type's `new`: answered on the
-    /// range, by the identity of the declaration claiming the item.  Where
-    /// nothing claims it the range is refused at its operator.
+    /// (`RangeExpr::item`), made by that type's `new`
+    /// (`RangeExpr::constructor`): answered on the range, by the identity of
+    /// the declaration claiming the item.  Where nothing claims the type or
+    /// its `new` the range is refused at its operator.
     walk_range(mut &this, e: mut ExpressionNode*, node: RangeExpr*) -> void {
         if (node.start != null) { this.walk_expr(node.start); }
-        if (!this.answer_language_item(e.id, node.item())) {
-            this.refuse_unclaimed_item(node.item(), node.operator, "a range", "this range",
-                "write the call of the range type's `new`");
-        }
+        this.answer_language_syntax(e.id, [node.item(), node.constructor()], node.operator, "a range",
+            "this range", "write the call of the range type's `new`");
         if (node.end != null) { this.walk_expr(node.end); }
     }
 
     /// `left <=> right` is the language's `Ord::compare`, answered on the
     /// comparison by the trait's identity.  Where nothing claims the trait
-    /// the comparison is refused at its operator.
+    /// or its `compare` the comparison is refused at its operator.
     walk_three_way_comparison(mut &this, e: mut ExpressionNode*, node: ThreeWayComparisonExpr*) -> void {
         this.walk_expr(node.left);
-        if (!this.answer_language_item(e.id, LangItem::Ord)) {
-            this.refuse_unclaimed_item(LangItem::Ord, node.operator, "`<=>`", "this comparison",
-                "write the call of `compare`");
-        }
+        this.answer_language_syntax(e.id, [LangItem::Ord, LangItem::OrdCompare], node.operator, "`<=>`",
+            "this comparison", "write the call of `compare`");
         this.walk_expr(node.right);
     }
 
@@ -4623,20 +4668,30 @@ implement trait Walk for struct NameResolver {
     /// compiler made, which the pattern takes apart in the same scope.
     /// Nothing written can name what the compiler made.  The statement is
     /// answered with the language's `Option`, its `next` node with the
-    /// language's `Iterator`; where either is not claimed the loop is
-    /// refused once.  A written name a constant answers compares each item
-    /// with it, as a name does in any enum pattern.
+    /// language's `Iterator`; where either is not claimed, or one of the
+    /// members the loop calls and matches (`Iterator::next`, `Some`,
+    /// `None`), both are answered `Err` and the loop is refused once.  A
+    /// written name a constant answers compares each item with it, as a
+    /// name does in any enum pattern.
     walk_for_in(mut &this, s: Stmt*, node: ForInStmt*) -> void {
         this.resolver.enter_scope(ScopeKind::Block, "<block>", s.span);
         const iterator: SymbolID = this.resolver.declare_generated_variable(node.iterator_name, s.span, true);
         this.ctx.resolutions.bind(node.iterator, iterator);
         this.resolver.note_use(iterator);
         this.walk_expr(node.collection);
-        const option: boolean = this.answer_language_item(s.id, LangItem::Option);
-        const iterates: boolean = this.answer_language_item(node.next, LangItem::Iterator);
-        if (!option || !iterates) {
-            this.refuse_unclaimed_item(if (iterates) { LangItem::Option } else { LangItem::Iterator }, s.span,
-                "a `for` loop", "this loop", "write a `loop` over the iterator");
+        const items: [LangItem] = [LangItem::Iterator, LangItem::IteratorNext, LangItem::Option,
+            LangItem::OptionSome, LangItem::OptionNone];
+        match (this.first_unclaimed(&items)) {
+            Option::Some(missing) => {
+                this.ctx.resolutions.answer(s.id, Res::Err);
+                this.ctx.resolutions.answer(node.next, Res::Err);
+                this.refuse_unclaimed_item(missing, s.span, "a `for` loop", "this loop",
+                    "write a `loop` over the iterator");
+            }
+            Option::None => {
+                this.answer_language_item(s.id, LangItem::Option);
+                this.answer_language_item(node.next, LangItem::Iterator);
+            }
         }
 
         this.resolver.enter_scope(ScopeKind::Block, "<match-arm>", s.span);

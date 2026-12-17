@@ -117,6 +117,44 @@ public:
         }
     }
 
+    /// Whether `answer`, the name layer's for syntax built on a language
+    /// item, refuses it: the item or one of its members is not claimed,
+    /// and the refusal is reported.
+    static refuses(answer: ResSlot) -> boolean {
+        return match (answer) {
+            ResSlot::Answered(Res::Err) => { true }
+            _                           => { false }
+        };
+    }
+
+    /// What refused syntax computes its value with in place of the member
+    /// of the language item it lacks: a name answered `Err`, which the type
+    /// check takes as reported, so nothing built on the missing item is
+    /// judged again.
+    static refused_value(span: SourceSpan) -> mut ExpressionNode* {
+        mut made: mut ExpressionNode* = ExpressionNode::identifier_expr(SymbolStr::empty(), span);
+        made.generated = true;
+        ExpressionNode::identifier_of(made).res = ResSlot::Answered(Res::Err);
+        return made;
+    }
+
+    /// The position, among the trait `t`'s declared methods, of the method
+    /// claimed as `item`; -1 where none of them is.  Asked of the
+    /// definitions the name layer recorded, since the trait's declaration
+    /// may not have been stamped yet: modules are stamped in an order no
+    /// syntax chose.
+    method_position(&this, t: DefId, item: LangItem) -> i64 {
+        const claimed: DefId = this.registry.wellknown(item);
+        const declaration: TraitDecl* = this.registry.get_trait_decl(t);
+        if (declaration == null || !claimed.is_valid()) { return -1; }
+        for (mut i: i64 = 0; i < declaration.methods.length(); i++) {
+            if (declaration.methods[i] != null && this.table.definition(declaration.methods[i].id) == claimed) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     static unmarked(count: u64) -> [boolean] {
         mut marks: [boolean] = [];
         for (mut n: u64 = 0; n < count; n++) { marks.push(false); }
@@ -467,8 +505,9 @@ implement trait Walk for struct LegacyTree {
 
     /// `value ?? fallback`, as the match it means:
     /// `match (value) { Option::Some(v) => { v } Option::None => { fallback } }`,
-    /// `Option` the item the name layer answered the operator with and `v`
-    /// the binding it declared, written at the operator.  The match is built
+    /// `Option` the item the name layer answered the operator with, `Some`
+    /// and `None` the variants claimed as its items, and `v` the binding it
+    /// declared, written at the operator.  The match is built
     /// from the operands as written, then walked.
     walk_coalesce(mut &this, e: mut ExpressionNode*, n: CoalesceExpr*) -> void {
         const option: ResSlot = this.name_of(e.id);
@@ -477,10 +516,16 @@ implement trait Walk for struct LegacyTree {
             ResSlot::Answered(Res::Def(d)) => { spelling = this.defs.leaf_of(d).spelling(); }
             _                              => { }
         }
-        const made: mut ExpressionNode* = ExpressionNode::match_expr(n.value, e.span);
+        mut scrutinee: mut ExpressionNode* = n.value;
+        if (LegacyTree::refuses(option)) {
+            this.walk_expr(n.value);
+            scrutinee = LegacyTree::refused_value(n.operator);
+        }
+        const made: mut ExpressionNode* = ExpressionNode::match_expr(scrutinee, e.span);
         mut coalesce: mut MatchExpr* = ExpressionNode::match_of(made);
 
-        mut some_pattern: mut Pattern* = Pattern::enum_variant(spelling, this.intern.intern("Some"), n.operator);
+        mut some_pattern: mut Pattern* = Pattern::enum_variant(spelling,
+            this.registry.lang_item_leaf(LangItem::OptionSome), n.operator);
         some_pattern.enum_payload().res = option;
         some_pattern.enum_payload().add_element(PatternElement::Binding(new PatternBinding {
             id: n.binding, name: n.binding_name, span: n.operator, sym_id: SymbolID::invalid(),
@@ -496,7 +541,8 @@ implement trait Walk for struct LegacyTree {
         some_arm.set_body(some_block);
         coalesce.add_arm(some_arm);
 
-        mut none_pattern: mut Pattern* = Pattern::enum_variant(spelling, this.intern.intern("None"), n.operator);
+        mut none_pattern: mut Pattern* = Pattern::enum_variant(spelling,
+            this.registry.lang_item_leaf(LangItem::OptionNone), n.operator);
         none_pattern.enum_payload().res = option;
         mut none_arm: mut MatchArmNode* = MatchArmNode::new(n.operator);
         none_arm.add_pattern(none_pattern);
@@ -512,11 +558,16 @@ implement trait Walk for struct LegacyTree {
     /// A range, as the call it means: `a..b` is `Range::new(a, b)`,
     /// `a..=b` `RangeInclusive::new(a, b)`, `a..` `RangeFrom::new(a)`, `..b`
     /// `RangeTo::new(b)` and `..` `RangeFull::new()`, the type the item the
-    /// name layer answered the range with, spelled as its declaration
-    /// spells it.  The call is built from the operands as written, then
-    /// walked.
+    /// name layer answered the range with and `new` the function claimed as
+    /// its constructor, each spelled as its declaration spells it.  The call
+    /// is built from the operands as written, then walked.
     walk_range(mut &this, e: mut ExpressionNode*, n: RangeExpr*) -> void {
         const item: ResSlot = this.name_of(e.id);
+        if (LegacyTree::refuses(item)) {
+            RangeExpr::walk_children(n, this);
+            e.kind = LegacyTree::refused_value(e.span).kind;
+            return;
+        }
         mut spelling: SymbolStr = this.intern.intern(n.item().name());
         mut scope: ResSlot = item;
         match (item) {
@@ -527,7 +578,7 @@ implement trait Walk for struct LegacyTree {
             _ => { }
         }
         const callee: mut ExpressionNode* =
-            ExpressionNode::scope_resolution_expr(spelling, this.intern.intern("new"), e.span);
+            ExpressionNode::scope_resolution_expr(spelling, this.registry.lang_item_leaf(n.constructor()), e.span);
         ExpressionNode::scope_resolution_of(callee).scope_res = scope;
         const made: mut ExpressionNode* = ExpressionNode::call_expr(callee, e.span);
         if (n.start != null) { ExpressionNode::call_of(made).add_argument(n.start); }
@@ -537,22 +588,30 @@ implement trait Walk for struct LegacyTree {
     }
 
     /// `a <=> b`, as the call it means: `a.compare(&b)`, `compare` the method
-    /// of the `Ord` the name layer answered the comparison with and marked
+    /// claimed as `Ord::compare`, in the `Ord` the name layer answered the
+    /// comparison with, and marked
     /// as requiring it, so a receiver that does not implement the trait is
     /// refused whatever `compare` it has.  The reference is the compiler's,
     /// exempt from the refusal of the address of a literal.  The call is
     /// built from the operands as written, then walked.
     walk_three_way_comparison(mut &this, e: mut ExpressionNode*, n: ThreeWayComparisonExpr*) -> void {
+        if (LegacyTree::refuses(this.name_of(e.id))) {
+            this.walk_expr(n.left);
+            this.walk_expr(n.right);
+            e.kind = LegacyTree::refused_value(e.span).kind;
+            return;
+        }
         const ampersand: Token = Token::new(TokenType::Amp, "&", n.operator.start_line as int,
             n.operator.start_col as int);
         const reference: mut ExpressionNode* = ExpressionNode::synthetic_unary(ampersand, n.right, n.right.span);
-        const compare: SymbolStr = this.intern.intern("compare");
+        const compare: SymbolStr = this.registry.lang_item_leaf(LangItem::OrdCompare);
         const member: mut ExpressionNode* = ExpressionNode::member_access_expr(n.left, compare, n.operator, e.span);
         mut access: mut MemberAccessExpr* = ExpressionNode::member_access_of(member);
         access.trait_required = true;
         match (this.name_of(e.id)) {
             ResSlot::Answered(Res::Def(t)) => {
-                access.set_resolved_trait_item(t, this.registry.trait_item_slot(t, compare));
+                access.set_resolved_trait_item(t,
+                    this.method_position(t, LangItem::OrdCompare));
             }
             _ => { }
         }
@@ -611,8 +670,9 @@ implement trait Walk for struct LegacyTree {
     ///         }
     ///     }
     ///
-    /// `next` the method of the `Iterator` the name layer answered, and
-    /// `Option` its answer for the statement.  The iterator holds the
+    /// `next` the method claimed as `Iterator::next`, in the `Iterator` the
+    /// name layer answered, `Option` its answer for the statement and `Some`
+    /// and `None` the variants claimed as its items.  The iterator holds the
     /// temporaries of `collection` until the loop ends: it may borrow them.
     /// A tuple pattern binds the item instead, and the arm's body is
     /// `{ mut <pattern> = __cryo_for_item_N; body }`, so each name owns its
@@ -643,20 +703,21 @@ implement trait Walk for struct LegacyTree {
         mut held: mut ExpressionNode* = ExpressionNode::identifier_expr(n.iterator_name, span);
         held.generated = true;
         ExpressionNode::identifier_of(held).res = ResSlot::Answered(Res::Local(this.table.binding(n.iterator)));
-        const next_name: SymbolStr = this.intern.intern("next");
+        const next_name: SymbolStr = this.registry.lang_item_leaf(LangItem::IteratorNext);
         mut next_member: mut ExpressionNode* = ExpressionNode::member_access_expr(held, next_name, span, span);
         next_member.generated = true;
         match (this.name_of(n.next)) {
             ResSlot::Answered(Res::Def(t)) => {
                 ExpressionNode::member_access_of(next_member).set_resolved_trait_item(t,
-                    this.registry.trait_item_slot(t, next_name));
+                    this.method_position(t, LangItem::IteratorNext));
             }
             _ => { }
         }
         mut next_call: mut ExpressionNode* = ExpressionNode::call_expr(next_member, span);
         next_call.generated = true;
 
-        mut some_pattern: mut Pattern* = Pattern::enum_variant(option_spelling, this.intern.intern("Some"), n.binding_span);
+        mut some_pattern: mut Pattern* = Pattern::enum_variant(option_spelling,
+            this.registry.lang_item_leaf(LangItem::OptionSome), n.binding_span);
         some_pattern.generated = true;
         some_pattern.enum_payload().res = option;
         some_pattern.enum_payload().add_element(PatternElement::Binding(new PatternBinding {
@@ -679,7 +740,8 @@ implement trait Walk for struct LegacyTree {
             some_arm.set_body(taken_apart);
         }
 
-        mut none_pattern: mut Pattern* = Pattern::enum_variant(option_spelling, this.intern.intern("None"), span);
+        mut none_pattern: mut Pattern* = Pattern::enum_variant(option_spelling,
+            this.registry.lang_item_leaf(LangItem::OptionNone), span);
         none_pattern.generated = true;
         none_pattern.enum_payload().res = option;
         mut none_arm: mut MatchArmNode* = MatchArmNode::new(span);
@@ -688,7 +750,8 @@ implement trait Walk for struct LegacyTree {
         leave.as_block().add_statement(Stmt::break_stmt(span));
         none_arm.set_body(leave);
 
-        const arms: mut MatchStmt* = MatchStmt::new(next_call);
+        const arms: mut MatchStmt* = MatchStmt::new(
+            if (LegacyTree::refuses(option)) { LegacyTree::refused_value(span) } else { next_call });
         arms.add_arm(some_arm);
         arms.add_arm(none_arm);
         const repeated_body: Stmt* = Stmt::block(span);
