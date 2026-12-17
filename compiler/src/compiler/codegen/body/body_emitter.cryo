@@ -10,7 +10,7 @@ import compiler::codegen::body::value_locals::{ ValueLocals };
 import compiler::codegen::context::{ CodegenContext };
 import compiler::codegen::llvm_types::{ LBasicBlock, LContext, LType, LTypeKind, LValue };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::mir::body::{ MirBody, MirLocalId, MirOrigin };
+import compiler::mir::body::{ MirBody, MirLocalId, MirOrigin, MirScopeId, MirSourceScope };
 import compiler::mir::instruction::{
     MirConstant, MirConstantValue, MirOperand, MirPlace, MirProjection, MirStatement, MirStatementKind
 };
@@ -63,6 +63,9 @@ type struct BodyEmitter {
     lambdas:   [LValue];
     /// Whether a panic unwinds in this build.
     unwinds:   boolean;
+    /// What a debugger knows each source scope as; null until something is
+    /// written in it.
+    scopes:    [mut void*];
 
     /// An emitter of `body` as `function_`, which is called as `plan` says,
     /// its result put at `result_at` where that is an address, and the
@@ -73,9 +76,10 @@ type struct BodyEmitter {
             cg: cg, arena: cg.ctx.type_arena, pending: pending, body: body, function_: function_,
             result_at: if (plan.sret_slot) { function_.get_param(0) } else { result_at }, plan: plan,
             uses: ValueLocals::of(body, BitSet::empty(body.locals.length())), locals: [], blocks: [], pads: [],
-            unwinding: LValue::null(), lambdas: [], unwinds: cg.ctx.options.unwinds() && !cg.ctx.options.freestanding(),
+            unwinding: LValue::null(), lambdas: [], unwinds: cg.ctx.options.unwinds() && !cg.ctx.options.freestanding(), scopes: [],
         };
         for (mut i: i64 = 0; i < body.nested.length(); i++) { emitter.lambdas.push(LValue::null()); }
+        emitter.scopes.resize(body.source_scopes.length(), null);
         cg.builder.position_at_end(LBasicBlock::append(function_, "entry"));
         return emitter;
     }
@@ -500,12 +504,29 @@ type struct BodyEmitter {
     }
 
     /// What is written next comes from `origin`, for a debugger.
-    private stand_at(&this, origin: &MirOrigin) -> void {
+    private stand_at(mut &this, origin: &MirOrigin) -> void {
         if (!this.cg.debug_info.is_on()) { return; }
         const program: mut void* = llvm::LLVMGetSubprogram(this.function_.raw);
         if (program == null || origin.span.start_line == 0) { return; }
-        llvm::LLVMSetCurrentDebugLocation2(this.cg.builder.raw,
-            llvm::LLVMDIBuilderCreateDebugLocation(LContext::current().raw, origin.span.start_line, origin.span.start_col, program, null));
+        llvm::LLVMSetCurrentDebugLocation2(this.cg.builder.raw, llvm::LLVMDIBuilderCreateDebugLocation(LContext::current().raw,
+            origin.span.start_line, origin.span.start_col, this.scope_of(origin.scope, program), null));
+    }
+
+    /// What a debugger knows the source scope `scope` of the function
+    /// `program` as: the function itself for the outermost, and a block in
+    /// the one around it for any other.
+    private scope_of(mut &this, scope: MirScopeId, program: mut void*) -> mut void* {
+        const at: i64 = scope.index as i64;
+        const written: &MirSourceScope = &this.body.source_scopes[at];
+        const outer: MirScopeId = match (written.parent) {
+            Option::Some(parent) => { parent }
+            Option::None         => { return program; }
+        };
+        if (this.scopes[at] == null) {
+            this.scopes[at] = llvm::LLVMDIBuilderCreateLexicalBlock(this.cg.debug_info.builder, this.scope_of(outer, program),
+                this.cg.debug_info.file, written.span.start_line, written.span.start_col);
+        }
+        return this.scopes[at];
     }
 
     private statement(mut &this, written: &MirStatement) -> void {
@@ -515,7 +536,22 @@ type struct BodyEmitter {
             MirStatementKind::BeginArguments(list)     => { this.argument_list(this.cg.intrinsics.get_or_decl_va_start(), list); }
             MirStatementKind::EndArguments(list)       => { this.argument_list(this.cg.intrinsics.get_or_decl_va_end(), list); }
             MirStatementKind::Assembly(assembly)       => { this.assembly(&assembly); }
-            MirStatementKind::StorageLive(_) | MirStatementKind::StorageDead(_) | MirStatementKind::Nop => { }
+            MirStatementKind::StorageLive(local)       => { this.mark(local, true); }
+            MirStatementKind::StorageDead(local)       => { this.mark(local, false); }
+            MirStatementKind::Nop                      => { }
+        }
+    }
+
+    /// Tell the optimizer that the storage of `local` is in use from here,
+    /// or no longer, so that locals never in use at once can share theirs.
+    private mark(mut &this, local: MirLocalId, begins: boolean) -> void {
+        if (this.cg.ctx.options.opt_level == 0) { return; }
+        match (this.locals[local.index as i64]) {
+            Held::At(storage) if (!this.uses.needs_none(local.index as i64)) => {
+                const size: u64 = this.cg.llvm_module.abi_size_of(this.mapped(this.body.local(local).local_type));
+                this.cg.intrinsics.mark_storage(storage, size, begins);
+            }
+            _ => { }
         }
     }
 

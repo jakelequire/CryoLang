@@ -759,6 +759,9 @@ LLVMMetadataRef LLVMDIBuilderCreateFunction(LLVMDIBuilderRef Builder,
     unsigned LineNo, LLVMMetadataRef Ty, LLVMBool IsLocalToUnit,
     LLVMBool IsDefinition, unsigned ScopeLine, int Flags, LLVMBool IsOptimized);
 
+LLVMMetadataRef LLVMDIBuilderCreateLexicalBlock(LLVMDIBuilderRef Builder,
+    LLVMMetadataRef Scope, LLVMMetadataRef File, unsigned Line, unsigned Column);
+
 void LLVMSetSubprogram(LLVMValueRef Func, LLVMMetadataRef SP);
 
 LLVMMetadataRef LLVMGetSubprogram(LLVMValueRef Func);
