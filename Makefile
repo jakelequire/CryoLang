@@ -264,7 +264,8 @@ Tests and gates
                          built in .verify/smith-corpus and
                          .verify/smith-corpus-swarm), deps-flow,
                          registry-flow and check-fast run
-                         concurrently and their objects are hashed
+                         concurrently and their objects are hashed,
+                         then census again with bodies compiled from MIR
                          (ARGS="--baseline HEAD --require-identical";
                          --baseline-stdlib builds the baseline against
                          HEAD's own stdlib, a home of its own in
@@ -986,7 +987,8 @@ registry-flow: $(STAGE2_FILE) $(TOOL_FILE) $(CRYOGATE)
 # Build once, then run census, examples, lsp-check, tool-check, cross-check,
 # incremental-instance-check, incremental-runtime-check, runtime-abi-check,
 # CryoSmith's pinned corpus (tests/smith-corpus), deps-flow, registry-flow and
-# check-fast at the same time, and hash the objects the census and examples compiled.
+# check-fast at the same time, hash the objects the census and examples compiled,
+# and run the census again with every body compiled from MIR.
 # ARGS="--baseline HEAD" also compares those objects against a compiler built
 # from HEAD's compiler/src (in a clone under .verify/, cached), which is the
 # evidence that a change moved no compiled output.  `cryogate verify`.
