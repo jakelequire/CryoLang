@@ -7,7 +7,7 @@
 namespace compiler::codegen::context;
 
 import compiler::codegen::{ llvm_types, type_map, abi };
-import compiler::codegen::state::{ loop_stack, value_table, function_registry, global_registry, string_cache, diag_sink };
+import compiler::codegen::state::{ function_registry, global_registry, string_cache, diag_sink };
 import compiler::codegen::ops::{ ir_flow_emitter, symbol_resolver, intrinsic_emitter, expr_ops, declaration_emitter };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::resolver::decl_index::{ DeclarationIndex };
@@ -32,10 +32,7 @@ import compiler::codegen::ops::symbol_resolver::{ SymbolResolver };
 import compiler::codegen::state::diag_sink::{ DiagSink };
 import compiler::codegen::state::function_registry::{ FunctionRegistry };
 import compiler::codegen::state::global_registry::{ GlobalRegistry };
-import compiler::codegen::state::loop_stack::{ LoopStack };
-import compiler::codegen::state::borrowed_temporaries::{ BorrowedTemporaries, BorrowedTemporary };
 import compiler::codegen::state::string_cache::{ StringCache };
-import compiler::codegen::state::value_table::{ ValueTable };
 import compiler::codegen::type_map::{ TypeMapper };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::symbol_str::{ SymbolStr };
@@ -57,9 +54,6 @@ type struct CodegenContext {
     //    to `type_mapper`, set by `wire()`. --
     abi: AbiClassifier;
 
-    // -- Local-scope bindings (named values + push/pop_scope undo log) --
-    values: ValueTable;
-
     // -- Function declarations (by-name and overload-aware) --
     functions: FunctionRegistry;
 
@@ -69,19 +63,8 @@ type struct CodegenContext {
     // -- Deduplicated string literal globals --
     str_cache: StringCache;
 
-    // -- Loop target stack --
-    // Push (break_bb, continue_bb) on loop entry; pop on loop exit.
-    // `break`/`continue` jump to the top of the stack.
-    loops: LoopStack;
-
-    // -- Values made and borrowed on the spot, released when their
-    //    statement ends --
-    temporaries: BorrowedTemporaries;
-
-    // -- Control-flow IR primitives (codegen_if/while/for/loop, allocas,
-    //    break/continue, terminator guards).  Holds back-pointers to
-    //    `builder` and `loops`, set by `wire()` after this context is at
-    //    a stable address. --
+    // -- Entry-block allocas.  Holds a back-pointer to `builder`, set by
+    //    `wire()` after this context is at a stable address. --
     flow: IRFlowEmitter;
 
     // -- Cross-module name resolution + extern declaration for functions
@@ -113,11 +96,6 @@ type struct CodegenContext {
     // -- Diagnostic routing + stripped-functions set --
     diag: DiagSink;
 
-    /// Sema's overload selection, for the calls drop glue builds: a
-    /// `.field.drop()` codegen synthesizes is resolved by the same walk as a
-    /// written call, so the emitter reads its pin and never derives a callee
-    /// from the receiver type.  Built on first use.
-    synth_binder: mut SemaVisitor*;
 
     /// Create a new codegen context for a module.
     static new(ctx: mut CompilationContext*, module_name: string) -> CodegenContext {
@@ -138,13 +116,10 @@ type struct CodegenContext {
             type_mapper: TypeMapper::new(ctx.type_arena, ctx.intern_table, ctx.diagnostics),
             abi:         AbiClassifier::for_triple(abi_triple),
 
-            values:    ValueTable::new(),
             functions: FunctionRegistry::new(),
             globals:   GlobalRegistry::new(),
             str_cache: StringCache::new(),
 
-            loops:      LoopStack::new(),
-            temporaries: BorrowedTemporaries::new(),
             flow:      IRFlowEmitter::null(),
             resolver:   SymbolResolver::null(),
             intrinsics: IntrinsicEmitter::null(),
@@ -155,92 +130,7 @@ type struct CodegenContext {
 
             ctx:  ctx,
             diag: DiagSink::new(ctx),
-            synth_binder: null,
         };
-    }
-
-    /// Bind a destructor call this module's codegen synthesized (see
-    /// `synth_binder`) to the receiver type's destructor, by identity.
-    bind_destructor_call(mut &this, call: ExpressionNode*) -> void {
-        if (this.synth_binder == null) {
-            this.synth_binder = SemaVisitor::synthesized_binder(this.ctx);
-        }
-        this.synth_binder.bind_destructor_call(call);
-    }
-
-    /// The statement `<name>.drop()` over `slot`, a value of type `ty` that
-    /// no binding names: the slot is bound to a fresh binding, so the
-    /// release lowers like any local's (a user `drop`, field glue, nothing
-    /// for a type with nothing to release).
-    slot_drop_statement(mut &this, slot: LValue, ty: TypeRef, name: SymbolStr,
-                        span: SourceSpan) -> Stmt* {
-        const binding: SymbolID = this.ctx.resolver.alloc_synthetic_binding();
-        this.values.set(binding, slot);
-        const id_node: mut ExpressionNode* = ExpressionNode::identifier_expr(name, span);
-        ExpressionNode::identifier_of(id_node).set_res(Res::Local(binding));
-        id_node.set_resolved_type(ty);
-        const drop_name: SymbolStr = this.ctx.generic_registry.lang_item_leaf(LangItem::DropDrop);
-        const callee: mut ExpressionNode* = ExpressionNode::member_access_expr(
-            id_node, drop_name, span, span);
-        const call: mut ExpressionNode* = ExpressionNode::call_expr(callee, span);
-        this.bind_destructor_call(call);
-        return Stmt::expr_stmt(call, span);
-    }
-
-    /// Record `slot`, where the value `e` made was stored to be borrowed,
-    /// for release when the statement being emitted ends.  Only a value no
-    /// binding owns and with something to release is recorded
-    /// (`OwnershipQuery::is_owning_temporary`).  Sets the temporary's
-    /// liveness flag here, where the value is known to exist.
-    record_borrowed_temporary(mut &this, e: ExpressionNode*, slot: LValue) -> void {
-        const whole: [i64] = [];
-        this.record_temporary(e, slot, &whole);
-    }
-
-    /// Record `slot` as `record_borrowed_temporary` does, for a value from
-    /// which the field at the path `moved` (positions from the value down)
-    /// was moved out: the value is released without it.
-    record_temporary(mut &this, e: ExpressionNode*, slot: LValue, moved: &[i64]) -> void {
-        if (!slot.is_valid() || !OwnershipQuery::is_owning_temporary(this.get_arena(),
-                this.ctx.generic_registry, this.get_intern(), e)) {
-            return;
-        }
-        const block: LBasicBlock = this.builder.get_insert_block();
-        if (!block.is_valid()) { return; }
-        const owner: LValue = block.get_parent();
-        if (!this.temporaries.accepts(owner)) { return; }
-        const flag: LValue = this.flow.temp_slot(LType::i1(), "temporary.live");
-        this.flow.zero_init_in_entry(owner, flag, LType::i1());
-        this.builder.build_store(LType::const_int(LType::i1(), 1, false), flag);
-        this.temporaries.record(BorrowedTemporary {
-            slot:  slot,
-            ty:    e.resolved_type,
-            span:  e.span,
-            block: block,
-            flag:  flag,
-            moved_from:  0,
-            moved_count: 0,
-        }, moved);
-    }
-
-    /// Record `slot`, where the value `e` that the statement being emitted
-    /// discards was stored, as that statement's newest temporary: it is
-    /// released first when the statement ends, before any temporary it may
-    /// borrow.  It is made where the statement ends, so it is live on the
-    /// one path that releases it and needs no liveness flag.
-    record_discarded_result(mut &this, e: ExpressionNode*, slot: LValue) -> void {
-        const block: LBasicBlock = this.builder.get_insert_block();
-        if (!slot.is_valid() || !block.is_valid() || !this.temporaries.accepts(block.get_parent())) { return; }
-        const whole: [i64] = [];
-        this.temporaries.record(BorrowedTemporary {
-            slot:  slot,
-            ty:    e.resolved_type,
-            span:  e.span,
-            block: block,
-            flag:  LValue::null(),
-            moved_from:  0,
-            moved_count: 0,
-        }, &whole);
     }
 
     /// Two-phase init step 2: wire up back-pointers on sub-components.
@@ -249,7 +139,7 @@ type struct CodegenContext {
     /// `wire()`'d.  Wiring before the move would leave back-pointers
     /// dangling at the source slot.
     wire(mut &this) -> void {
-        this.flow.wire(&this.builder, &this.loops);
+        this.flow.wire(&this.builder);
 
         this.type_mapper.wire(&this.llvm_module);
 
@@ -263,12 +153,12 @@ type struct CodegenContext {
 
         this.expr_ops.wire(&this.llvm_module, &this.builder, &this.type_mapper,
                            &this.abi,
-                           &this.values, &this.functions, &this.flow,
+                           &this.functions, &this.flow,
                            &this.resolver, &this.intrinsics, &this.diag, this.ctx);
 
         this.decl.wire(&this.llvm_module, &this.builder, &this.type_mapper,
                        &this.abi,
-                       &this.values, &this.functions, &this.globals,
+                       &this.functions, &this.globals,
                        &this.str_cache, &this.flow, &this.resolver,
                        &this.expr_ops, &this.intrinsics, &this.diag,
                        &this.debug_info, this.ctx);
@@ -291,78 +181,16 @@ type struct CodegenContext {
         return this.builder.build_struct_gep(mapped, base, elem as u32, name);
     }
 
-    /// The value of a reference of type `reference` to the place at
-    /// `address`: the address, or for a wide reference the slice's two
-    /// words read from it.
-    reference_to_place(mut &this, address: LValue, reference: TypeRef) -> LValue {
-        const t: Type* = this.arena_type(reference);
-        if (t == null || !t.is_wide_reference() || !address.is_valid()) { return address; }
-        return this.builder.build_load(this.type_mapper.map_type(reference), address, "slice.borrow");
-    }
-
-    /// The address of the place the reference `value` of type `reference`
-    /// refers to: the value, or for a wide reference a slot holding a copy
-    /// of the slice's two words, which are all a slice place is.
-    place_of_reference(mut &this, value: LValue, reference: Type*) -> LValue {
-        if (reference == null || !reference.is_wide_reference() || !value.is_valid()) { return value; }
-        const slot: LValue = this.flow.temp_slot(value.type_of(), "slice.place");
-        this.builder.build_store(value, slot);
-        return slot;
-    }
-
     // Convenience accessors that route through CompilationContext.  Kept
     // because the post-decomposition struct is slim and the accessors
     // are a stable API consumed by sub-components that don't import
     // `CompilationContext` directly.
-
-    /// Get the InternTable via ctx.intern_table.
-    get_intern(&this) -> mut InternTable* {
-        const c: CompilationContext* = this.ctx;
-        return c.intern_table;
-    }
-
-    /// Get the TypeArena reliably via ctx->type_arena.
-    get_arena(&this) -> mut TypeArena* {
-        const c: CompilationContext* = this.ctx;
-        return c.type_arena;
-    }
-
-    /// Get the DeclarationIndex reliably via ctx->decl_index.
-    get_decl_index(&this) -> mut DeclarationIndex* {
-        const c: CompilationContext* = this.ctx;
-        return c.decl_index;
-    }
 
     /// Resolve an interned SymbolStr to its string.
     resolve(&this, sym: SymbolStr) -> string {
         const c: CompilationContext* = this.ctx;
         const it: InternTable* = c.intern_table;
         return it.resolve(sym);
-    }
-
-    /// Look up a type in the arena.
-    /// Splits the chained `cg.get_arena().lookup(ty)` pattern into two
-    /// local-typed deref steps; chained method-call resolution across
-    /// pointer hops has historically been brittle here.
-    arena_type(&this, ty: TypeRef) -> Type* {
-        const c: CompilationContext* = this.ctx;
-        const a: TypeArena* = c.type_arena;
-        return a.lookup(ty);
-    }
-
-    /// Whether a Cryo type is a *signed* integer.  Used by the integer
-    /// coercion sites (return values, phi operands, match comparisons) to
-    /// pick `sext` vs `zext` when widening: a narrow signed value must be
-    /// sign-extended (`mut x: i64 = -1` is `-1`, not `0xFFFFFFFF`).
-    /// Returns `false` for non-integer / unresolvable types, which keeps
-    /// the historical `zext` behaviour for those cases (no regression).
-    int_type_is_signed(&this, ty: TypeRef) -> boolean {
-        const t: Type* = this.arena_type(ty);
-        if (t != null && t.kind == TypeKind::Int) {
-            const it: IntegerKind = t.int_kind();
-            return it.is_signed();
-        }
-        return false;
     }
 
     // Cleanup

@@ -376,13 +376,11 @@ type struct MoveChecker {
     /// moves to an identity.  A move is recorded
     /// (and ALLOWED) only when the owner is a bare local of a struct with no
     /// user `Drop`, moved at the branch depth it was declared at, so
-    /// drop_insertion can skip exactly these fields at the owner's scope exit
+    /// the owner's release can skip exactly these fields at its scope exit
     /// - no drop flags needed because the move is made on every path from the
     /// declaration and is gone at every scope exit after it.  Everything else
     /// stays a hard E0453.  An entry outlives its owner's scope, and is
-    /// cleared when the declaration is walked again.  Mirrors
-    /// drop_insertion's `pm_binding`/`pm_field`; the two passes MUST classify
-    /// the identical set (a divergence is a double-free or a leak).  Reset in
+    /// cleared when the declaration is walked again.  Reset in
     /// `enter_function`.  `pm_site[i]` is where the field was moved out,
     /// which a second move's report points back to.
     pm_binding: [u64];
@@ -429,8 +427,7 @@ type struct MoveChecker {
     /// loop body entered after the declaration makes it a hard E0453, because
     /// drop-skip without per-field drop flags is sound only for a move made
     /// on every path from the declaration to the owner's scope end.
-    /// Incremented around `merge_branches` / `walk_loop_body`;
-    /// mirrored in drop_insertion.
+    /// Incremented around `merge_branches` / `walk_loop_body`.
     branch_depth: i64;
 
     /// The `branch_depth` each binding of the function being walked was
@@ -943,8 +940,7 @@ type struct MoveChecker {
 
     /// Whether a value of this type owns a resource that the callee's
     /// by-value-param drop would free - i.e. reusing it after a by-value
-    /// move could double-free.  Mirrors drop_insertion::type_needs_drop:
-    /// Copy types never drop (the short-circuit matters because primitives
+    /// move could double-free.  Copy types never drop (the short-circuit matters because primitives
     /// carry a no-op `Drop` impl), and a non-Copy type drops only if it (or
     /// a transitive part) owns a destructor.  A non-Copy *non-droppable*
     /// type (e.g. builtin `string`, a primitive-only struct) is safe to
@@ -2309,8 +2305,6 @@ type struct MoveChecker {
     /// local.  Both halves must be seen: an unwalked initializer leaves the
     /// source usable after its fields were taken, and an unregistered field
     /// local can be given away twice - either way a value is released twice.
-    /// `DropInserter::walk_destructure_decl` records the same move and the
-    /// same bindings.
     walk_destructure_decl(mut &this, dd: DestructureDecl*) -> void {
         if (dd == null) { return; }
         if (dd.initializer != null) {
@@ -2348,10 +2342,7 @@ type struct MoveChecker {
     /// gives it.  Shared by call and `new` arguments so the two cannot drift.
     /// Only a transfer whose type actually needs drop can double-free on reuse;
     /// tracking non-droppable by-value arguments (e.g. builtin `string`) as
-    /// moves would flag harmless reuse as use-after-move.  DropInsertion
-    /// suppresses those drops the same way (its by-value-param drop is gated on
-    /// `type_needs_drop`), so gating here keeps the two passes on the identical
-    /// move set.
+    /// moves would flag harmless reuse as use-after-move.
     walk_argument(mut &this, arg: ExpressionNode*) -> void {
         if (arg == null) { return; }
         if (!this.arg_transfers_value(arg)) {
@@ -2688,15 +2679,11 @@ type struct MoveChecker {
         //     call, so walk it in READ context.  That still flags passing an
         //     already-moved value, but does not itself mark the argument moved.
         //   - a by-value transfer (`T` parameter): the value is moved into the
-        //     callee, which drops it at its scope exit (see drop_insertion's
-        //     by-value-param drop).  This duplicates the caller's storage, so
+        //     callee, which drops it at its scope exit.  This duplicates the caller's storage, so
         //     reusing the binding afterwards drops it twice.  Walk it in MOVE
         //     context (real=true) so a later use reports use-after-move and a
         //     loop-carried reuse - a guaranteed double free - is a hard error.
-        // This mirrors drop_insertion::read_call so both passes agree on which
-        // arguments transfer ownership; a mismatch (move_check seeing a borrow,
-        // drop_insertion a move) would silently double-free by-value owning
-        // arguments.  Copy args and explicit `&x`/pointer args fall out via the
+        // Copy args and explicit `&x`/pointer args fall out via the
         // Copy / address-of guards in `walk_expr_move`.
         for (mut i: i64 = 0; i < c.arguments.length(); i++) {
             this.walk_argument(c.arguments[i]);
@@ -2716,8 +2703,7 @@ type struct MoveChecker {
             if (left_id != null) {
                 // Plain assignment to a bare identifier is a pure write: it
                 // reinitializes the binding rather than reading it.  MOVE the
-                // RHS, as drop_insertion does when it suppresses the moved
-                // value's scope-exit drop: walking it in read context would
+                // RHS, whose value the binding now owns: walking it in read context would
                 // leave it Live here, so `x = y; f(y);` (non-Copy `y`) would
                 // compile and double-free `y`.  Then clear the LHS's moved
                 // state so a moved-then-reassigned local is Live again (keeps
@@ -2754,8 +2740,7 @@ type struct MoveChecker {
 
     /// The right operand of `&&` or `||` (`conditional`) runs on some paths
     /// only, so it is walked as a branch body is: a field moved out of it is
-    /// not an unconditional partial move, so it stays E0453.  Mirrored in
-    /// drop_insertion.
+    /// not an unconditional partial move, so it stays E0453.
     walk_conditional_operand(mut &this, operand: ExpressionNode*, conditional: boolean) -> void {
         if (conditional) { this.branch_depth += 1; }
         this.walk_expr_read(operand);
@@ -2771,7 +2756,7 @@ type struct MoveChecker {
             if (declared.is_unset()) {
                 // A pointer to storage that holds nothing yet is how a
                 // function is handed a place to fill; the binding is taken
-                // to hold a value from here, as drop insertion takes it.
+                // to hold a value from here.
                 if (u.borrowed_as_pointer) {
                     this.unmark_moved(sym);
                 } else if (!this.suppress_emit) {
@@ -2936,15 +2921,12 @@ type struct MoveChecker {
         if (n == null) { return; }
         // The value `new Path(args)` places moves into the allocation as a
         // by-value call argument moves; the call's own arguments are its
-        // call's.  drop_insertion::read_new walks it the same way, so the two
-        // passes agree on the move-set.
+        // call's.
         if (n.value != null) { this.walk_argument(n.value); }
         // `new T { field: local }` field initializers live in struct_init,
         // not arguments, and store-by-value (move for owning fields) exactly
-        // like a bare struct literal.  Walk them so this pass's move-set
-        // matches drop_insertion::read_new (the two MUST agree, see above);
-        // otherwise drop_insertion suppresses the field-init binding's
-        // scope-exit drop while move_check still thinks it is live.
+        // like a bare struct literal.  Walk them, or a binding moved into a
+        // field reads as live after the move.
         if (n.struct_init != null) { this.read_struct_lit(ExpressionNode::struct_of(n.struct_init)); }
         if (n.array_size != null)  { this.walk_expr_read(n.array_size); }
         return;
@@ -2968,8 +2950,7 @@ type struct MoveChecker {
     /// the owner is whole again and its later uses are not partial-move
     /// uses. Only an unconditional assignment does: one in a branch or a
     /// loop entered after the owner's declaration leaves the field moved on
-    /// the paths that skip it, so the entry stays. Mirrored in
-    /// drop_insertion, whose scope-exit drop then releases the field again.
+    /// the paths that skip it, so the entry stays.
     reinitialise_moved_field(mut &this, place: ExpressionNode*) -> void {
         if (place == null) { return; }
         const ma: MemberAccessExpr* = ExpressionNode::member_access_of(place);
@@ -3029,8 +3010,7 @@ type struct MoveChecker {
     /// Resolve `ty` to the underlying struct Type* whose per-field drop
     /// glue we can enumerate, peeling `InstantiatedType` wrappers.  Returns
     /// null for anything we can't safely drop field-by-field (unions, enums,
-    /// arrays, primitives).  Mirrors drop_insertion::aggregate_type_of so
-    /// both passes agree on which owners admit a partial move.  An instance
+    /// arrays, primitives).  An instance
     /// written over a generic body's own parameters (`Pair<K, V>` in
     /// `from_iterator<I>`) has no resolved type, and its template answers:
     /// it is the same kind of value, with the same fields, at every instance.
@@ -3223,8 +3203,8 @@ type struct MoveChecker {
         // Partial-move model ("allow + track" half): a non-Copy *droppable*
         // field moved out of a non-`Drop` owned local, at the depth the local
         // was declared at, is
-        // ALLOWED and recorded, so drop_insertion skips exactly this field at
-        // the owner's scope exit (per-field glue makes that sound).  Every
+        // ALLOWED and recorded, so the owner's release skips exactly this
+        // field at its scope exit (per-field glue makes that sound).  Every
         // other shape - `Drop` owner, in-branch (conditional) move, pattern
         // binding, non-droppable non-Copy field - keeps the hard E0453.
         // A loop's condition or update moves the field again on every
@@ -3392,14 +3372,6 @@ type struct MoveChecker {
     /// NOT gated on an arm binding the payload. The copy into the temporary
     /// happens whether or not a pattern names it, so `Some(_)` double-frees
     /// exactly like `Some(v)`.
-    ///
-    /// This restores an asymmetry rather than inventing a rule: DropInsertion
-    /// already hoists an owning non-identifier subject into a synthesized local
-    /// and walks it in MOVE context ("it's the rvalue init",
-    /// `hoist_match_subject`), which is what classifies it for the partial-move
-    /// drop-skip. The two passes MUST agree on that set - a divergence is a
-    /// double free or a leak - and only this side was reading the subject as a
-    /// plain read.
     ///
     /// Only the PROJECTION checks run, deliberately. Walking the subject as a
     /// full move would mark a bare identifier subject Moved, and `match (x)`
@@ -3826,7 +3798,8 @@ implement trait BodyPass for struct MoveChecker {
         // what is `Copy`.
         const closure: StructDecl* = DeclarationNode::struct_of(body.owner);
         if (closure != null && body.owner.generated && closure.is_generic()) { return; }
-        if (!this.ctx.options.pipeline.rewrites_tree() && body.has_code(this.registry)) { return; }
+        // A body with code is judged on its MIR.
+        if (body.has_code(this.registry)) { return; }
         const before: i64 = this.fatal;
         if (body.owner != this.owner) { this.enter_owner(body.owner); }
         this.walk_function(body.function);

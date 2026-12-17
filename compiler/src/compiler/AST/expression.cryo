@@ -77,16 +77,6 @@ implement enum CalleePin {
         };
     }
 
-    /// How a call with this pin lowers: the kind an intrinsic's
-    /// registration put on the pinned entry; `Call` for no pin - a call
-    /// through a value is never an intrinsic, whatever the value is named.
-    intrinsic_kind(&this, di: DeclarationIndex*) -> IntrinsicKind {
-        return match (&this) {
-            CalleePin::None         => { IntrinsicKind::Call }
-            CalleePin::Decl(e)      => { di.entry_intrinsic_kind(e) }
-            CalleePin::Instance(i)  => { di.entry_intrinsic_kind(di.entry_of_instance(i)) }
-        };
-    }
 }
 
 /// Every expression: what all kinds share, and which kind of expression it
@@ -268,7 +258,6 @@ type struct ExpressionNode {
             value:           null,
             array_size:      null,
             struct_init:     null,
-            unwind_cleanup:  [],
             res:             ResSlot::Pending,
             resolved_member: MemberPin::None,
             pin_carried:     false,
@@ -325,8 +314,6 @@ type struct ExpressionNode {
             condition:  condition,
             true_expr:  true_expr,
             false_expr: false_expr,
-            then_flag_writes: [],
-            else_flag_writes: [],
         }), span);
     }
 
@@ -337,8 +324,6 @@ type struct ExpressionNode {
             condition: condition,
             then_expr: then_expr,
             else_expr: else_expr,
-            then_flag_writes: [],
-            else_flag_writes: [],
         }), span);
     }
 
@@ -383,7 +368,6 @@ type struct ExpressionNode {
             array:          array,
             index:          index,
             desugared_call: null,
-            unwind_cleanup: [],
         }), span);
     }
 
@@ -397,8 +381,6 @@ type struct ExpressionNode {
             desugared_call:   null,
             desugar_by_bound: false,
             append_entry:     OverloadId::invalid(),
-            unwind_cleanup:   [],
-            right_flag_writes: [],
             call_reading:     null,
         }), span);
     }
@@ -413,7 +395,6 @@ type struct ExpressionNode {
             desugared_call:   null,
             desugar_by_bound: false,
             borrowed_as_pointer: false,
-            unwind_cleanup:   [],
         }), span);
     }
 
@@ -431,7 +412,6 @@ type struct ExpressionNode {
         return ExpressionNode::of(ExprKind::Match(new MatchExpr {
             subject:        subject,
             arms:           [],
-            unwind_cleanup: [],
         }), span);
     }
 
@@ -516,7 +496,6 @@ type struct ExpressionNode {
             bound_trait_args:   [],
             resolved_type_args: [],
             resolved_template:  TypeRef::invalid(),
-            unwind_cleanup:     [],
             turbofish_left_out: SourceSpan::none(),
         }), span);
     }
@@ -998,18 +977,7 @@ type struct BinaryExpr {
     /// invalid for any other operator or operand.
     append_entry: OverloadId;
 
-    /// `--panic=unwind` cleanup schedule for the synthesized divide-by-zero /
-    /// `INT_MIN / -1` guard (populated only for `/` and `%`), so the guard's
-    /// raise runs the frame's local destructors on unwind.  See
-    /// `CallExpr.unwind_cleanup`.  Empty on the default abort path.
-    unwind_cleanup: [Stmt*];
 
-    /// For `&&` and `||`, the drop-flag writes of a binding the right operand
-    /// moves, which runs on some paths only (`go && take(named)` moves
-    /// `named` when `go` holds): run once the right operand's value is
-    /// computed, so the binding's scope-exit release reads the flag.  Empty
-    /// until drop insertion, and for every other operator.
-    right_flag_writes: [Stmt*];
 
     /// For `L < R > (args)`, where `L` is a name, path or member and `R` a
     /// bare name, the call `L::<R>(args)` the same tokens spell once `R`
@@ -1070,10 +1038,6 @@ type struct UnaryExpr {
     /// holds nothing yet, so the move check lets it name a local that is not
     /// initialised; a reference may not.
     borrowed_as_pointer: boolean;
-    /// `--panic=unwind` with overflow checks: the frame's local destructors
-    /// a checked `-`, `++` or `--` runs before its panic unwinds.  See
-    /// `CallExpr.unwind_cleanup`.
-    unwind_cleanup: [Stmt*];
 
     static walk_children<V>(n: UnaryExpr*, v: mut &V) -> void where V: Walk {
         v.walk_expr(n.operand);
@@ -1092,9 +1056,6 @@ type struct TernaryExpr {
     condition:  mut ExpressionNode*;
     true_expr:  mut ExpressionNode*;
     false_expr: mut ExpressionNode*;
-    /// The drop-flag writes of each arm; see `IfExpr.then_flag_writes`.
-    then_flag_writes: [Stmt*];
-    else_flag_writes: [Stmt*];
 
     static walk_children<V>(n: TernaryExpr*, v: mut &V) -> void where V: Walk {
         v.walk_expr(n.condition);
@@ -1115,12 +1076,6 @@ type struct IfExpr {
     condition: mut ExpressionNode*;
     then_expr: mut ExpressionNode*;
     else_expr: mut ExpressionNode*;
-    /// Drop-flag writes drop insertion gives an arm that moves a binding on
-    /// its own path only (`if (c) { named } else { other() }` moves `named`
-    /// when `c` holds), run once that arm's value is computed: the binding's
-    /// scope-exit release reads the flag.  Empty until drop insertion.
-    then_flag_writes: [Stmt*];
-    else_flag_writes: [Stmt*];
 
     static walk_children<V>(n: IfExpr*, v: mut &V) -> void where V: Walk {
         v.walk_expr(n.condition);
@@ -1141,10 +1096,6 @@ type struct MatchExpr {
     subject: mut ExpressionNode*;
     arms:    [mut MatchArmNode*];
 
-    /// `--panic=unwind` cleanup schedule for the synthesized non-exhaustive
-    /// `no_match` guard, so a scrutinee matching no arm runs the frame's local
-    /// destructors on unwind.  See `CallExpr.unwind_cleanup`.
-    unwind_cleanup: [Stmt*];
 
     static walk_children<V>(n: MatchExpr*, v: mut &V) -> void where V: Walk {
         v.walk_expr(n.subject);
@@ -1278,15 +1229,6 @@ type struct CallExpr {
     /// silently ran the wrong body.  Invalid when sema didn't resolve the call.
     resolved_template: TypeRef;
 
-    /// Unwind cleanup schedule for `--panic=unwind`.  The ordered drop
-    /// statements for every droppable local live in the enclosing scopes at
-    /// this call site (innermost-first, reverse declaration order, guarded by
-    /// the same move/init flags as the normal-path drops).  DropInsertion
-    /// populates it only when a panic may unwind; codegen replays it in the
-    /// call's cleanup landing pad so a panic propagating out of the callee
-    /// runs local destructors before continuing to unwind.  Empty on the
-    /// default abort path, so emitted IR is unchanged there.
-    unwind_cleanup: [Stmt*];
 
     /// The `<` of a call written `f<T>(x)`, which name resolution read as
     /// `f::<T>(x)` (BinaryExpr.call_reading); the type check refuses the
@@ -1412,11 +1354,6 @@ type struct NewExpr {
     /// The `{ field: value, ... }` after the name, a struct literal.
     struct_init:  mut ExpressionNode*;
 
-    /// `--panic=unwind` cleanup schedule for the synthesized `new T[n]`
-    /// size-overflow guard (populated only for the array form), so the guard's
-    /// raise runs the frame's local destructors on unwind.  See
-    /// `CallExpr.unwind_cleanup`.
-    unwind_cleanup: [Stmt*];
 
     /// What `type_name` names, stamped by NameResolution from the scope the
     /// expression was written in.  A `new` names one type outright, so there is
@@ -1801,10 +1738,6 @@ type struct ArrayAccessExpr {
     /// its operands.
     desugared_call: mut ExpressionNode*;
 
-    /// `--panic=unwind` cleanup schedule for the synthesized array bounds check
-    /// (fat-array / fixed-array indexing), so an out-of-bounds index runs the
-    /// frame's local destructors on unwind.  See `CallExpr.unwind_cleanup`.
-    unwind_cleanup: [Stmt*];
 
     static walk_children<V>(n: ArrayAccessExpr*, v: mut &V) -> void where V: Walk {
         v.walk_expr(n.array);
@@ -2279,9 +2212,9 @@ implement trait Allocate for struct YieldExpr {
 // information, so the parser emits this node verbatim and semantic
 // analysis lowers it: `resolve_try_expr` builds the equivalent
 // `match` expression (with a `return` in the failure arm) and stores it
-// in `desugared`.  Every post-sema consumer (codegen, drop insertion,
-// move check) forwards through `desugared`, so they only ever deal with
-// an ordinary `match` expression.  `desugared` is null until sema runs.
+// in `desugared`.  Every post-sema consumer (HIR lowering, the move
+// check) forwards through `desugared`, so they only ever deal with an
+// ordinary `match` expression.  `desugared` is null until sema runs.
 type struct TryExpr {
     operand:   mut ExpressionNode*;
     desugared: mut ExpressionNode*;
@@ -2296,7 +2229,7 @@ type struct TryExpr {
     ///
     /// Sema replaces `expr?` with an equivalent `match` and stores it on
     /// `desugared`; every pass downstream reads that and never the operand
-    /// (codegen emits it, move-check and drop insertion walk it), so the
+    /// (HIR lowering lowers it, the move check walks it), so the
     /// async lowering must too. Walking BOTH would visit the operand twice,
     /// because the desugared `match` takes the very same operand node as its
     /// subject.

@@ -68,7 +68,7 @@ import compiler::driver::compilation_context::{
     BuildOptions, CompilationContext, HeapBackend, OutputKind, OutputOverride, PanicMode,
     Runtime, SourceOverride, YieldHook
 };
-import compiler::driver::compile_mode::{ BodyPipeline, CompileMode, EmittedForm };
+import compiler::driver::compile_mode::{ CompileMode, EmittedForm };
 import compiler::mir::body::{ MirPhase };
 import compiler::diag::{ ErrorCode };
 import compiler::modules::module_graph::{ ModuleInfo, ModuleOrigin, ModulePackage, PackageLibrary, PackageRoots };
@@ -163,8 +163,6 @@ type struct CompilerConfig {
     /// keeps the fast dynamic link.  Linux host only for v1.  Consumed at link
     /// time in `CodegenPasses::run_linking`; does not affect emitted IR.
     release_static:      boolean;
-    /// `--pipeline=tree|mir`, a development switch `cryo help` does not list.
-    pipeline:            BodyPipeline;
     /// `--mir-phase=built|elaborated`, when it is written: the phase of MIR a
     /// build writes as text, or `cryo interpret` runs.
     mir_phase:           Option<MirPhase>;
@@ -238,7 +236,6 @@ type struct CompilerConfig {
             overflow_checks_override: -1,
             incremental:         true,
             release_static:      false,
-            pipeline:            BodyPipeline::Mir,
             mir_phase:           Option::None,
             emitted_form:        EmittedForm::None,
             trace_releases:      false,
@@ -919,7 +916,6 @@ type struct CompilerInstance {
             config.target_triple);
         options.static_link = this.config.release_static;
         options.emit_llvm = this.config.emit_llvm || config.emit_llvm;
-        options.pipeline = this.config.pipeline;
         options.mir_phase = this.config.mir_phase;
         options.emitted_form = this.config.emitted_form;
         options.trace_releases = this.config.trace_releases;
@@ -1815,7 +1811,7 @@ type struct CompilerInstance {
                 ctx.options.opt_level, ctx.options.target_triple, keys_path.as_path());
         }
 
-        // Semantic analysis: GenericValidation + MoveCheck + DropInsertion +
+        // Semantic analysis: GenericValidation + MoveCheck + BodyLowering +
         // Codegen preparation.  Now that every module has been monomorphized and
         // specialized ASTs injected, GenericValidation can safely walk the
         // entire arena without false positives from not-yet-monomorphized
@@ -1825,28 +1821,13 @@ type struct CompilerInstance {
         // BodiesTypeChecked is an INCOMING
         // provision here (sema provided it earlier) so MoveCheck's requirement
         // is satisfied.
-        if (ctx.options.mode.lowers_ownership() && ctx.options.pipeline.rewrites_tree()) {
-            pipeline.set_passes([
-                PassID::GenericValidation,
-                PassID::MoveCheck,
-                PassID::BodyLowering,
-                PassID::DeadCodeAnalysis,
-                PassID::DropInsertion,
-                PassID::TypeLowering,
-            ]);
-        } else {
-            // Type lowering lays types out and refuses what only layouts
-            // can judge; it rewrites nothing, so a mode that runs the
-            // program itself still refuses what a build refuses.  Code
-            // generated from MIR has its releases there already.
-            pipeline.set_passes([
-                PassID::GenericValidation,
-                PassID::MoveCheck,
-                PassID::BodyLowering,
-                PassID::DeadCodeAnalysis,
-                PassID::TypeLowering,
-            ]);
-        }
+        pipeline.set_passes([
+            PassID::GenericValidation,
+            PassID::MoveCheck,
+            PassID::BodyLowering,
+            PassID::DeadCodeAnalysis,
+            PassID::TypeLowering,
+        ]);
         {
             mut initial6b: ProvisionSet = ProvisionSet::empty();
             initial6b.mark(Provision::ASTValidated);
@@ -1954,10 +1935,7 @@ type struct CompilerInstance {
         Log::debug(LogArea::Driver, f"codegen gate: analysis failed {phase6_failed}, codegen enabled {ctx.options.mode.codegen_enabled()}, {ctx.diagnostics.error_count} errors");
         if (!phase6_failed && ctx.options.mode.codegen_enabled()) {
             Log::debug(LogArea::Driver, f"generating code for {n} modules");
-            match (ctx.options.pipeline) {
-                BodyPipeline::Tree => { }
-                BodyPipeline::Mir  => { ctx.mir_bodies.link(); }
-            }
+            ctx.mir_bodies.link();
 
             // An executable's every caller is in this build, so an instance
             // none of its functions reaches is left out of every module.  So

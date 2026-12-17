@@ -16,7 +16,7 @@
 namespace compiler::codegen::ops::declaration_emitter;
 
 import compiler::codegen::{ abi, llvm, llvm_types, type_map, util };
-import compiler::codegen::state::{ value_table, function_registry, global_registry, string_cache, diag_sink };
+import compiler::codegen::state::{ function_registry, global_registry, string_cache, diag_sink };
 import compiler::codegen::ops::{ ir_flow_emitter, symbol_resolver, intrinsic_emitter, expr_ops };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::resolver::const_table::{ ConstEval };
@@ -57,7 +57,6 @@ import compiler::codegen::ops::symbol_resolver::{ SymbolResolver };
 import compiler::codegen::state::diag_sink::{ DiagSink };
 import compiler::codegen::state::global_registry::{ GlobalRegistry };
 import compiler::codegen::state::string_cache::{ StringCache };
-import compiler::codegen::state::value_table::{ ValueTable };
 import compiler::codegen::type_map::{ TypeMapper };
 import compiler::codegen::util::{ CodegenUtil };
 import compiler::resolver::intern_table::{ InternTable };
@@ -117,7 +116,6 @@ type struct DeclarationEmitter {
     builder:     LBuilder*;
     type_mapper: mut TypeMapper*;
     abi:         mut AbiClassifier*;
-    values:      mut ValueTable*;
     functions:   mut FunctionRegistry*;
     globals:     mut GlobalRegistry*;
     str_cache:   mut StringCache*;
@@ -151,7 +149,6 @@ type struct DeclarationEmitter {
             builder:     null,
             type_mapper: null,
             abi:         null,
-            values:      null,
             functions:   null,
             globals:     null,
             str_cache:   null,
@@ -168,7 +165,6 @@ type struct DeclarationEmitter {
     wire(mut &this,
          llvm_module: LModule*, builder: LBuilder*,
          type_mapper: mut TypeMapper*, abi: mut AbiClassifier*,
-         values: mut ValueTable*,
          functions: mut FunctionRegistry*, globals: mut GlobalRegistry*,
          str_cache: mut StringCache*,
          flow: mut IRFlowEmitter*, resolver: mut SymbolResolver*,
@@ -179,7 +175,6 @@ type struct DeclarationEmitter {
         this.builder     = builder;
         this.type_mapper = type_mapper;
         this.abi         = abi;
-        this.values      = values;
         this.functions   = functions;
         this.globals     = globals;
         this.str_cache   = str_cache;
@@ -1388,19 +1383,7 @@ type struct DeclarationEmitter {
         if (this.debug_info.is_on()) {
             llvm::LLVMSetCurrentDebugLocation2(this.builder.raw, null);
         }
-        this.values.push_scope();
         return fn_val;
-    }
-
-    /// Store `value`, a started global's computed initializer, into the
-    /// storage `codegen_global_var` gave it.
-    store_started_global(mut &this, k: i64, value: LValue) -> void {
-        if (!value.is_valid()) { return; }
-        const node_decl: DeclarationNode* = this.started.nodes[k];
-        const node: VarDecl* = DeclarationNode::var_of(node_decl);
-        const ty: LType = this.type_mapper.map_type(node.resolved_type);
-        this.builder.build_store(this.expr_ops.convert_number(value, node.initializer.resolved_type, ty),
-                                 this.started.slots[k]);
     }
 
     /// Close the initializer `begin_global_initializer` opened and have it
@@ -1409,7 +1392,6 @@ type struct DeclarationEmitter {
     /// it depends on, whose globals its own initializers may read; a
     /// program's come after every stdlib module's (`startup_priority`).
     finish_global_initializer(mut &this, fn_val: LValue) -> void {
-        this.values.pop_scope();
         this.builder.build_ret_void();
         const priority: u32 = PrebuiltStdlib::startup_priority(
             this.ctx.module_graph.builds_standard_library, this.ctx.active_order_position);
@@ -1448,26 +1430,6 @@ type struct DeclarationEmitter {
     /// two imports declaring one leaf (`a::FOO`, `b::FOO`) hold two.
     global_cache_slot(&this, node: VarDecl*) -> i64 {
         return this.ctx.global_entry_of_def(node.def).slot;
-    }
-
-    /// Generate the body of a function.  Called from the IRGeneratorVisitor.
-    ///
-    /// 1. Look up the LLVM function
-    /// 2. Create entry basic block
-    /// 3. Create allocas for parameters and store incoming values
-    /// 4. Push scope, bind parameter names
-    /// 5. The visitor will visit the body (a block)
-    /// 6. Handle implicit return for void functions
-    /// Enter the body of `func`, defined as `fn_val`: record its name for the
-    /// `Location`s made in it, and for a `![caller_location]` body the last
-    /// parameter, the address of its caller's `Location`.
-    open_caller_site(mut &this, fn_val: LValue, func_decl: DeclarationNode*) -> void {
-        const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
-        this.intrinsics.open_function(this.ctx.located_in(func));
-        this.caller_location = LValue::null();
-        if (!func.is_caller_located) { return; }
-        const n: u32 = llvm::LLVMCountParams(fn_val.raw);
-        this.caller_location = fn_val.get_param(n - 1);
     }
 
     /// Attach a DWARF DISubprogram to `fn_val` and set the builder's
@@ -1546,171 +1508,6 @@ type struct DeclarationEmitter {
         const loc: mut void* = llvm::LLVMDIBuilderCreateDebugLocation(
             LContext::current().raw, line, col, sp, null);
         llvm::LLVMSetCurrentDebugLocation2(this.builder.raw, loc);
-    }
-
-    /// Minimal prologue for a `![naked]` function: resolve the declared LLVM
-    /// function (registered by declare_function under its qualified name) and
-    /// open its entry block.  Deliberately emits NO parameter allocas, NO
-    /// arg-setup prologue, and pushes NO value scope - a naked body is a single
-    /// `asm { }` block that runs on the caller's frame and cannot name its
-    /// parameters.  Returns null (with a diagnostic) when no declaration
-    /// exists.  The caller caps the entry block with `unreachable` after
-    /// emitting the asm (inline asm is not a terminator; the asm performs the
-    /// real control transfer).
-    codegen_naked_prologue(mut &this, node_decl: DeclarationNode*) -> LValue {
-        const node: FunctionDecl* = DeclarationNode::fn_of(node_decl);
-        const fn_val: LValue = this.functions.get(this.free_function_symbol(node_decl));
-        if (!fn_val.is_valid()) {
-            const fname: string = this.resolve(node.name);
-            this.diag.emit_warning_at_span(ErrorCode::E0606_FUNCTION_GENERATION_ERROR,
-                fmt::format("codegen: naked function `%s` has no LLVM declaration in this module; body skipped.", fname),
-                node_decl.span);
-            return LValue::null();
-        }
-        const entry_bb: LBasicBlock = LBasicBlock::append(fn_val, "entry");
-        this.builder.position_at_end(entry_bb);
-        return fn_val;
-    }
-
-    codegen_function_prologue(mut &this, node_decl: DeclarationNode*) -> LValue {
-        const node: FunctionDecl* = DeclarationNode::fn_of(node_decl);
-        // The body attaches to the function `declare_function` made for THIS
-        // signature, held under the symbol both derive the same way.
-        const mangled_sym: SymbolStr = this.free_function_symbol(node_decl);
-        const fn_val: LValue = this.functions.get(mangled_sym);
-        if (!fn_val.is_valid()) {
-            // IRGeneration's declare-functions phase should have produced a
-            // declare for this function before any body is emitted. When it
-            // didn't, the body simply can't land; emit a warning rather than
-            // an error because the upstream gap is the real bug to fix, and a
-            // warning lets the build continue so downstream code can be
-            // exercised.
-            const fname: string = this.resolve(node.name);
-            this.diag.emit_warning_at_span(ErrorCode::E0606_FUNCTION_GENERATION_ERROR,
-                fmt::format("codegen: function `%s` has no LLVM declaration in this module; body skipped (the declare-functions phase should have produced one). Calls to this function will fail at link time.", fname),
-                node_decl.span);
-            return LValue::null();
-        }
-
-        const entry_bb: LBasicBlock = LBasicBlock::append(fn_val, "entry");
-        this.builder.position_at_end(entry_bb);
-
-        // DWARF: attach a DISubprogram + set the entry debug location
-        // BEFORE any body instructions, so the prologue allocas and the
-        // whole body inherit a !dbg location (the verifier requires one on
-        // inlinable calls in a function that carries debug info). No-op
-        // unless `-g`.
-        this.emit_debug_subprogram(fn_val, node_decl);
-        this.open_caller_site(fn_val, node_decl);
-
-        // Create allocas for each parameter and store the incoming value.
-        this.values.push_scope();
-
-        // Phase 1: if this function was declared with sret, LLVM
-        // parameter slot 0 is the hidden result pointer (not a regular
-        // source parameter).  Source parameters start at LLVM index 1.
-        // Codegen_return reads the same slot via LLVMGetParam(fn, 0).
-        const is_sret_fn: boolean = this.abi.sret_pointee_of(fn_val).is_valid();
-        mut llvm_idx: u32 = if (is_sret_fn) { 1 } else { 0 } as u32;
-
-        const fixed_count: u32 = DeclarationNode::fn_of(node_decl).fixed_param_count();
-        for (mut i: u32 = 0; i < fixed_count; i++) {
-            const param_decl: DeclarationNode* = node.parameters[i];
-            const param: VarDecl* = DeclarationNode::var_of(param_decl);
-            const param_name: string = this.resolve(param.name);
-            const param_ty: LType = this.type_mapper.map_type(param.resolved_type);
-
-            if (!param_ty.is_valid()) {
-                const fname: string = this.resolve(node.name);
-                this.diag.emit_warning_at_span(ErrorCode::E0642_PARAM_TYPE_ERROR,
-                    fmt::format("codegen: function `%s`, parameter `%s`: could not lower its type to LLVM; body skipped. Calls to this function will fail at link time.",
-                        fname, param_name),
-                    if (param != null) { param_decl.span } else { node_decl.span });
-                this.values.pop_scope();
-                return LValue::null();
-            }
-
-            llvm_idx += this.bind_incoming_parameter(fn_val, llvm_idx, param, param.resolved_type, param_ty);
-        }
-
-        // For variadic functions with an `args...` bucket, set up a va_list
-        // so the body can forward varargs to other variadic intrinsics via
-        // a v* variant (vsprintf, vfprintf, etc.).  Without this the `args`
-        // identifier has no LLVM value and every forwarding call codegens
-        // with a null operand.
-        const va_param: VarDecl* = CodegenUtil::variadic_param(node_decl);
-        if (va_param != null) {
-            this.expr_ops.emit_va_start_for_variadic(fn_val, va_param.name, va_param.sym_id);
-        } else {
-            this.expr_ops.emit_va_start_for_variadic(fn_val, SymbolStr::empty(), SymbolID::invalid());
-        }
-
-        // Program-main prologue: publish argc/argv to the standard library
-        // before the user's body runs, so `std::env::args()` returns the
-        // real argv instead of an empty slice.  `declare_function` widened
-        // main's LLVM signature to `i32 (i32, ptr, ptr)`, whether the source
-        // declares no parameters or `(argc, argv)`, so the incoming values
-        // are read via LLVMGetParam and forwarded through the regular
-        // function-resolution path.
-        // Suppressed under `no_runtime`: main's signature was NOT widened
-        // (no argc/argv/envp), so there are no synthetic params to publish,
-        // and `std::env` is not linked in a freestanding build.
-        if (node.def.is_valid() && node.def.equals(this.ctx.entry_fn)
-            && !this.ctx.options.freestanding()) {
-            this.emit_set_args_call(fn_val);
-            this.emit_set_env_call(fn_val);
-        }
-
-        return fn_val;
-    }
-
-    /// Bind source parameter `param`, of type `param_type` and LLVM type
-    /// `param_ty`, to the incoming value `fn_val` receives for it from LLVM
-    /// slot `llvm_idx` on, and answer how many slots it takes.
-    ///
-    /// - `byval`: the slot is a `ptr` to a caller-made copy, bound to the
-    ///   name as it is (the way `&this` is), so field access and loads
-    ///   reach that memory.  Storing it into an alloca of the struct would
-    ///   mistype the store and lose the copy's semantics.
-    /// - DirectPair (9 to 16 bytes): two register-shaped slots, stored at
-    ///   offsets 0 and 8 of an alloca of the source type.
-    /// - Direct: one slot, stored into an alloca of the source type.
-    /// A register-shaped slot is exactly as wide as the bytes of the struct
-    /// it carries, so neither store writes past the alloca.
-    bind_incoming_parameter(mut &this, fn_val: LValue, llvm_idx: u32, param: VarDecl*,
-                            param_type: TypeRef, param_ty: LType) -> u32 {
-        const param_name: string = this.resolve(param.name);
-        const byval_pointee: LType = this.abi.byval_pointee_of_param(fn_val, llvm_idx);
-        if (byval_pointee.is_valid()) {
-            const arg: LValue = LValue { raw: llvm::LLVMGetParam(fn_val.raw, llvm_idx) };
-            this.values.set(param.sym_id, arg);
-            return 1;
-        }
-
-        const pplan: ParamPlan = this.abi.classify_param(param_type);
-        if (pplan.cls == ArgClass::DirectPair && pplan.llvm_slots.length() == 2) {
-            const alloca: LValue = this.flow.create_entry_alloca(fn_val, param_name, param_ty);
-            const lo_arg: LValue = LValue { raw: llvm::LLVMGetParam(fn_val.raw, llvm_idx) };
-            const hi_arg: LValue = LValue { raw: llvm::LLVMGetParam(fn_val.raw, llvm_idx + 1) };
-            this.builder.build_store(lo_arg, alloca);
-            // GEP at byte offset 8 via an i8 base, mirroring the call-site
-            // DirectPair expansion.
-            const idx_buf: mut void* = libc::malloc(8);
-            const idx_slots: mut (mut void*)* = idx_buf as mut (mut void*)*;
-            idx_slots[0] = LType::const_int(LType::i64(), 8, false).raw;
-            const hi_ptr: LValue = this.builder.build_gep(
-                LType::i8(), alloca, idx_buf, 1, "param.hi.ptr");
-            libc::free(idx_buf);
-            this.builder.build_store(hi_arg, hi_ptr);
-            this.values.set(param.sym_id, alloca);
-            return 2;
-        }
-
-        const alloca: LValue = this.flow.create_entry_alloca(fn_val, param_name, param_ty);
-        const arg: LValue = LValue { raw: llvm::LLVMGetParam(fn_val.raw, llvm_idx) };
-        this.builder.build_store(arg, alloca);
-        this.values.set(param.sym_id, alloca);
-        return 1;
     }
 
     /// Emit `std::env::set_args(argc, argv)` at the entry of the program's
@@ -1845,314 +1642,6 @@ type struct DeclarationEmitter {
         builder.build_unreachable();
 
         if (saved_bb.is_valid()) { builder.position_at_end(saved_bb); }
-    }
-
-    /// Emit implicit void return ONLY for void/unit functions.
-    /// Non-void functions must have explicit returns from the source code.
-    /// If a non-void function's block has no terminator, body generation
-    /// failed; the caller will strip it back to a declare.
-    ///
-    /// `never` is the exception: it declares that control does not leave the
-    /// function normally, so falling off the end is unreachable rather than a
-    /// missing `return`.  The compiler cannot verify the claim - the divergent
-    /// primitives a `never` body ends in (`sys::exit`, `abort`) are typed
-    /// `void` - so the annotation is taken at its word, exactly as the call
-    /// side already does when it emits `unreachable` after a `never`-returning
-    /// call.  Without this the block stays unterminated and the body validator
-    /// discards the whole function.
-    codegen_function_epilogue(mut &this, node_decl: DeclarationNode*) -> void {
-        const node: FunctionDecl* = DeclarationNode::fn_of(node_decl);
-        const current_bb: LBasicBlock = this.builder.get_insert_block();
-        if (current_bb.is_valid() && !current_bb.has_terminator()) {
-            const ret_ty: TypeRef = node.resolved_return_type;
-            mut is_void: boolean = ret_ty.is_invalid();
-            mut is_never: boolean = false;
-            if (!is_void) {
-                const t: Type* = this.arena_type(ret_ty);
-                is_void = t != null && (t.kind == TypeKind::Void || t.kind == TypeKind::Unit);
-                is_never = t != null && t.kind == TypeKind::Never;
-            }
-            if (is_void) {
-                this.expr_ops.emit_va_end_if_variadic();
-                this.expr_ops.build_valueless_return(current_bb.get_parent());
-            } else if (is_never) {
-                this.expr_ops.emit_va_end_if_variadic();
-                this.builder.build_unreachable();
-            }
-            // Other non-void: intentionally leave unterminated. The caller
-            // detects this and strips the function body.
-        }
-
-        // Sweep orphaned blocks that body codegen left unterminated.
-        // The classic source is the merge block of an infinite `loop { ... }`
-        // (no `break`, so nothing branches into `loop.end`); the same shape
-        // appears for any control-flow scaffolding that creates a join block
-        // that ends up unused.  Without this fixup the function-body
-        // validator strips the WHOLE body to a declare, producing silent
-        // link-time `undefined reference` errors.
-        //
-        // Two unterminated-but-dead shapes need terminating:
-        //   (a) the block is empty (a pure join scaffold), or
-        //   (b) the block has NO predecessors (nothing branches to it) yet
-        //       still holds instructions - e.g. `loop.end` after an infinite
-        //       loop, into which end-of-scope drop glue for an owning local
-        //       was emitted.  These are unreachable, so `unreachable` is a
-        //       no-op for any real path.
-        // A reachable block left unterminated (a genuine missing `return` in
-        // a non-void function) HAS predecessors and is intentionally left
-        // alone so the validator strips the body.  The entry block is never
-        // swept on the no-predecessor rule: it has no predecessors by
-        // definition but is reachable as the function entry.
-        const fn_val: LValue = this.builder.get_insert_block().get_parent();
-        if (fn_val.is_valid()) {
-            const entry_bb: void* = llvm::LLVMGetEntryBasicBlock(fn_val.raw);
-            mut bb: mut void* = llvm::LLVMGetFirstBasicBlock(fn_val.raw);
-            while (bb != null) {
-                const lbb: LBasicBlock = LBasicBlock { raw: bb };
-                if (!lbb.has_terminator()) {
-                    const is_empty: boolean = llvm::LLVMGetFirstInstruction(bb) == null;
-                    mut no_preds: boolean = false;
-                    if (bb != entry_bb) {
-                        const bb_val: mut void* = llvm::LLVMBasicBlockAsValue(bb);
-                        no_preds = llvm::LLVMGetFirstUse(bb_val) == null;
-                    }
-                    if (is_empty || no_preds) {
-                        this.builder.position_at_end(lbb);
-                        this.builder.build_unreachable();
-                    }
-                }
-                bb = llvm::LLVMGetNextBasicBlock(bb);
-            }
-        }
-
-        this.values.clear_persistent();
-        this.values.pop_scope();
-    }
-
-    /// Generate function prologue for a method.  Prepends `this` parameter binding.
-    /// `owner` as in `declare_method`; its display name serves the diagnostics.
-    codegen_method_prologue(mut &this, node_decl: DeclarationNode*, owner: TypeRef) -> LValue {
-        const node: MethodDecl* = DeclarationNode::method_of(node_decl);
-        const func_decl: DeclarationNode* = node.func;
-        const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
-        if (func == null) { return LValue::null(); }
-
-        const intern: InternTable* = this.get_intern();
-        const type_str: string = if (owner.is_valid()) {
-            this.get_arena().resolve_display_name(owner)
-        } else { "" };
-        const method_str: string = intern.resolve(func.name);
-
-        // The body attaches to the function `declare_method` made, held
-        // under the entry's symbol - the one place both read it from.
-        const mangled_sym: SymbolStr = this.method_symbol(node_decl);
-        const fn_val: LValue = this.functions.get(mangled_sym);
-        if (!fn_val.is_valid()) {
-            // declare_method should have produced an LLVM declare for this
-            // method.  When it didn't (e.g. cross-module trait impls whose
-            // target lookup misses, or primitive impls whose target qualify
-            // resolves to a name DI doesn't know), the body simply can't
-            // land.  Emit a warning rather than an error so the build
-            // continues; calls to this method will surface as undefined
-            // references at link time, which is the correct visibility
-            // outcome until the upstream declare path is fixed.
-            this.diag.emit_warning_at_span(ErrorCode::E0619_METHOD_GENERATION_ERROR,
-                fmt::format("codegen: method `%s::%s` has no LLVM declaration in this module; body skipped (declare_method should have produced one). Calls to this method will fail at link time.",
-                    type_str, method_str),
-                func_decl.span);
-            return LValue::null();
-        }
-
-        const entry_bb: LBasicBlock = LBasicBlock::append(fn_val, "entry");
-        this.builder.position_at_end(entry_bb);
-        this.open_caller_site(fn_val, func_decl);
-
-        this.values.push_scope();
-
-        // Phase 1: if this method was declared with sret, LLVM
-        // parameter slot 0 is the hidden result pointer and the
-        // *real* parameters (including `this`) start at index 1.
-        // `codegen_return` reads the sret slot via LLVMGetParam(fn, 0)
-        // independently; here we only need to offset the receiver/
-        // user-param binding loop.
-        const is_sret_method: boolean = this.abi.sret_pointee_of(fn_val).is_valid();
-        const sret_off: u32 = if (is_sret_method) { 1 } else { 0 } as u32;
-
-        // Detect which receiver form an instance method has; every one has a
-        // receiver parameter, written or synthesized.
-        //   `&this` / `mut &this`: semantically a T*
-        //   `this`               : semantically a by-value T
-        //   `this: T*`           : a user-typed receiver
-        // The LLVM parameter layout depends on which case we're in; matches the
-        // logic in declare_method so the value table and LLVM params line up.
-        mut explicit_ref_idx: i64 = -1;    // parameters[i] is "&this"
-        mut explicit_val_idx: i64 = -1;    // parameters[i] is bare "this" (by-value self)
-        mut explicit_typed_idx: i64 = -1;  // parameters[i] is "this: T*" (user-typed self)
-        for (mut pc: i64 = 0; pc < func.parameters.length(); pc++) {
-            const pp_decl: DeclarationNode* = func.parameters[pc];
-            const pp: VarDecl* = DeclarationNode::var_of(pp_decl);
-            if (pp == null) { continue; }
-            if (pp.is_ref_receiver()) { explicit_ref_idx = pc; break; }
-            if (pp.is_value_receiver()) {
-                if (pp.type_annotation == null) {
-                    explicit_val_idx = pc;
-                } else {
-                    // `this: T*`: user wrote the type out, method takes
-                    // `this` as a regular typed parameter (e.g. Lexer's
-                    // helper methods that use this convention).
-                    explicit_typed_idx = pc;
-                }
-                break;
-            }
-        }
-
-        mut param_idx: u32 = 0 + sret_off;
-
-        // Bind `this` for instance methods.  All three forms produce a `this`
-        // named-value that's a pointer to the struct; for by-value `this` we
-        // alloca+store the struct so member-access GEPs work the same way.
-        if (!node.is_static) {
-            const target_ref: TypeRef = owner;
-            if (target_ref.is_invalid()) {
-                const ms: string = this.resolve(func.name);
-                this.diag.emit_error_at_span(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-                    fmt::format("codegen: method `%s::%s`: the owner has no type", type_str, ms),
-                    func_decl.span);
-                this.values.pop_scope();
-                return LValue::null();
-            }
-
-            // The receiver's binding is its parameter's, which every use of
-            // `this` in the body is stamped with.
-            mut recv_idx: i64 = explicit_ref_idx;
-            if (recv_idx < 0) { recv_idx = explicit_val_idx; }
-            if (recv_idx < 0) { recv_idx = explicit_typed_idx; }
-            const this_bind: SymbolID = if (recv_idx >= 0) {
-                DeclarationNode::var_of(func.parameters[recv_idx]).sym_id
-            } else {
-                SymbolID::invalid()
-            };
-            // LLVM index for the receiver is `sret_off` (0 normally, 1 when sret).
-            const arg0: LValue = LValue { raw: llvm::LLVMGetParam(fn_val.raw, sret_off) };
-            // A `&this` on the slice item receives the slice's two words, as
-            // a by-value `this` receives its value: `this` is the slot that
-            // holds them.
-            const receiver_t: Type* = if (explicit_ref_idx >= 0) {
-                this.arena_type(DeclarationNode::var_of(func.parameters[explicit_ref_idx]).resolved_type)
-            } else {
-                null
-            };
-            const wide_receiver: boolean = receiver_t != null && receiver_t.is_wide_reference();
-
-            // Number of LLVM slots the receiver occupies, so the user-param
-            // loop below starts at the right index.  Default 1 (a pointer for
-            // `&this`/typed, a single coerced value for a small by-value `this`).
-            mut recv_slots: u32 = 1;
-            if (explicit_val_idx >= 0 || wide_receiver) {
-                // By-value `this`: alloca it so downstream code (member access,
-                // method calls) can treat `this` as a pointer uniformly.  The
-                // receiver follows the same ABI as any by-value parameter: a
-                // `byval` pointer (>16 bytes), a `DirectPair` (9-16 bytes, two
-                // LLVM slots), or a single coerced/Direct slot (<= 8 bytes).
-                // Chaining makes the receiver an adapter that exceeds 8 bytes
-                // (`TakeIterator<TakeIterator<...>>`), so handling only the single-slot
-                // case dropped the receiver's upper half and corrupted `this`.
-                const target_mapped: LType = this.type_mapper.map_type(target_ref);
-                if (!target_mapped.is_valid()) {
-                    this.diag.emit_warning_at_span(ErrorCode::E0609_TYPE_MAPPING_ERROR,
-                        fmt::format("codegen: method `%s::%s`: could not lower the by-value `this` type to LLVM; body skipped. Calls to this method will fail at link time.",
-                            type_str, method_str),
-                        func_decl.span);
-                    this.values.pop_scope();
-                    return LValue::null();
-                }
-                const recv_byval_pointee: LType =
-                    this.abi.byval_pointee_of_param(fn_val, sret_off);
-                if (recv_byval_pointee.is_valid()) {
-                    // byval: the LLVM param IS a pointer to the receiver struct;
-                    // bind it directly (copy semantics already handled by the ABI).
-                    this.values.set(this_bind, arg0);
-                    recv_slots = 1;
-                } else {
-                    const recv_plan: ParamPlan = this.abi.classify_param(target_ref);
-                    if (recv_plan.cls == ArgClass::DirectPair
-                            && recv_plan.llvm_slots.length() == 2) {
-                        const slot: LValue = this.flow.create_entry_alloca(
-                            fn_val, "this", target_mapped);
-                        const lo_arg: LValue = LValue {
-                            raw: llvm::LLVMGetParam(fn_val.raw, sret_off) };
-                        const hi_arg: LValue = LValue {
-                            raw: llvm::LLVMGetParam(fn_val.raw, sret_off + 1) };
-                        this.builder.build_store(lo_arg, slot);
-                        const i8_ty: LType = LType::i8();
-                        const idx_buf: mut void* = libc::malloc(8);
-                        const idx_slots: mut (mut void*)* = idx_buf as mut (mut void*)*;
-                        const eight: LValue = LType::const_int(LType::i64(), 8, false);
-                        idx_slots[0] = eight.raw;
-                        const hi_ptr: LValue = this.builder.build_gep(
-                            i8_ty, slot, idx_buf, 1, "this.hi.ptr");
-                        libc::free(idx_buf);
-                        this.builder.build_store(hi_arg, hi_ptr);
-                        this.values.set(this_bind, slot);
-                        recv_slots = 2;
-                    } else {
-                        const slot: LValue = this.flow.create_entry_alloca(
-                            fn_val, "this", target_mapped);
-                        this.builder.build_store(arg0, slot);
-                        this.values.set(this_bind, slot);
-                        recv_slots = 1;
-                    }
-                }
-            } else if (explicit_typed_idx >= 0) {
-                // User-typed `this: T*`: LLVM param 0 is whatever the
-                // annotation resolves to (typically a ptr).  Bind `this`
-                // directly to that value, same as the `&this` path.
-                this.values.set(this_bind, arg0);
-            } else {
-                // `&this`: LLVM param 0 is already a ptr.
-                // Store the raw pointer directly in the value table (no alloca).
-                this.values.set(this_bind, arg0);
-            }
-
-            param_idx = recv_slots + sret_off;
-        }
-
-        // Bind the remaining user parameters.  Skip whichever self form this
-        // method uses (we already handled it above).  Cap iteration at the
-        // fixed-param count so a trailing `args...` bucket doesn't try to pull
-        // an LLVM param that doesn't exist.
-        const fixed_count: u32 = DeclarationNode::fn_of(func_decl).fixed_param_count();
-        for (mut i: u32 = 0; i < fixed_count; i++) {
-            const param_decl: DeclarationNode* = func.parameters[i];
-            const param: VarDecl* = DeclarationNode::var_of(param_decl);
-            if (param == null) { continue; }
-            if (i as i64 == explicit_ref_idx) { continue; }
-            if (i as i64 == explicit_val_idx) { continue; }
-            if (i as i64 == explicit_typed_idx) { continue; }
-
-            const param_name: string = this.resolve(param.name);
-            const param_ty: LType = this.type_mapper.map_type(param.resolved_type);
-            if (!param_ty.is_valid()) {
-                this.diag.emit_warning_at_span(ErrorCode::E0642_PARAM_TYPE_ERROR,
-                    fmt::format("codegen: method `%s::%s`, parameter `%s`: could not lower its type to LLVM; body skipped. Calls to this method will fail at link time.",
-                        type_str, method_str, param_name),
-                    if (param != null) { param_decl.span } else { func_decl.span });
-                this.values.pop_scope();
-                return LValue::null();
-            }
-
-            param_idx += this.bind_incoming_parameter(fn_val, param_idx, param, param.resolved_type, param_ty);
-        }
-
-        // A method's `args...` bucket is a va_list as a function's is.
-        const va_param: VarDecl* = CodegenUtil::variadic_param(func_decl);
-        if (va_param != null) {
-            this.expr_ops.emit_va_start_for_variadic(fn_val, va_param.name, va_param.sym_id);
-        } else {
-            this.expr_ops.emit_va_start_for_variadic(fn_val, SymbolStr::empty(), SymbolID::invalid());
-        }
-
-        return fn_val;
     }
 
     /// Map a function's return type to an LLVMType.
