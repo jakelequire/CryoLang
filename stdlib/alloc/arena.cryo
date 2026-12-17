@@ -4,7 +4,7 @@
 ///! Allocation is O(1); individual deallocation is unsupported; memory
 ///! is released all at once via `reset` (reuse the chunks) or `drop`
 ///! (free them). When the active chunk runs out, the Arena allocates a
-///! new one from the platform allocator and links it in.
+///! new one from the platform allocator.
 ///!
 ///! The usage pattern is "allocate a pile of stuff with related
 ///! lifetimes; throw them away together." Compiler passes, per-request
@@ -45,15 +45,14 @@ import std::core::drop::{ Drop };
 /// small arenas stay cheap despite the larger nominal chunk.
 public const DEFAULT_CHUNK_SIZE: u64 = 1048576;
 
-// Chunk: one contiguous region in the Arena's chunk list
+// Chunk: one contiguous region of an Arena
 
 private type struct Chunk {
     private data: mut u8*;
     private capacity: u64;
     private offset: u64;
-    private next: mut Chunk*;
 
-    /// Allocate a chunk: the small header (~40 B) on the C heap - too small to
+    /// Allocate a chunk: the small header (~24 B) on the C heap - too small to
     /// be worth a page-granular mapping, and freed alongside its data - and the
     /// big `data` buffer mapped straight from the OS so `Chunk::dealloc` can
     /// return it to the OS.  Returns null on OOM.
@@ -69,7 +68,6 @@ private type struct Chunk {
         chunk.data = data;
         chunk.capacity = capacity;
         chunk.offset = 0;
-        chunk.next = null;
         return chunk;
     }
 
@@ -133,7 +131,7 @@ private type struct Chunk {
     }
 }
 
-/// A bump allocator: hands out memory from a list of chunks mapped from the
+/// A bump allocator: hands out memory from chunks mapped from the
 /// OS, and frees nothing individually. `reset` makes every chunk's space
 /// reusable (invalidating everything handed out); dropping the arena, or
 /// `release`, returns the chunks to the OS. Also an `Allocator`, whose
@@ -148,18 +146,22 @@ private type struct Chunk {
 /// arena.reset();                              // p is no longer valid
 /// ```
 public type struct Arena {
-    private head: mut Chunk*;
+    // The chunks, in the order of their addresses, so that the one a pointer
+    // lies in is found without asking each: `GlobalAllocator` asks at every
+    // free.  The array is on the C heap; `room` is how many it has room for.
+    private chunks: mut (mut Chunk*)*;
+    private count: u64;
+    private room: u64;
     // Allocation frontier: the chunk `bump` advances into on the fast
-    // path. Distinct from `head` (the list anchor used by reset/capacity/
-    // release) so that, after a `reset`, allocation can march back through
-    // the already-allocated chunks and reuse them instead of prepending
-    // fresh ones every cycle. `null` until the first chunk is allocated.
+    // path.  After a `reset`, allocation marches through the chunks already
+    // there instead of adding fresh ones every cycle. `null` until the
+    // first chunk is allocated.
     private current: mut Chunk*;
     private chunk_size: u64;
 
     /// Create an arena whose chunks are `DEFAULT_CHUNK_SIZE` bytes each.
     public static new() -> Arena {
-        return Arena { head: null, current: null, chunk_size: DEFAULT_CHUNK_SIZE };
+        return Arena { chunks: null, count: 0, room: 0, current: null, chunk_size: DEFAULT_CHUNK_SIZE };
     }
 
     /// Create an arena with a custom chunk size. Requests larger than
@@ -170,7 +172,7 @@ public type struct Arena {
         if (chunk_size == 0) {
             panic("Arena::with_chunk_size: chunk_size must be non-zero", intrinsics::location());
         }
-        return Arena { head: null, current: null, chunk_size: chunk_size };
+        return Arena { chunks: null, count: 0, room: 0, current: null, chunk_size: chunk_size };
     }
 
     /// Reset every chunk's high-water mark to zero, making the arena's
@@ -183,38 +185,23 @@ public type struct Arena {
     /// ensure no references survive this call. To actually release the
     /// chunks back to the platform allocator, drop the arena.
     public reset(mut &this) -> void {
-        mut chunk: mut Chunk* = this.head;
-        loop {
-            if (chunk == null) { break; }
-            chunk.offset = 0;
-            chunk = chunk.next;
-        }
+        for (mut i: u64 = 0; i < this.count; i++) { this.chunks[i].offset = 0; }
         // Rewind the allocation frontier so the next `bump` reuses the
-        // chunks we just emptied rather than prepending new ones.
-        this.current = this.head;
+        // chunks we just emptied rather than adding new ones.
+        this.current = if (this.count > 0) { this.chunks[0] } else { null };
     }
 
     /// Total bytes currently held in chunks (including unused tail).
     public capacity(&this) -> u64 {
         mut total: u64 = 0;
-        mut chunk: Chunk* = this.head;
-        loop {
-            if (chunk == null) { break; }
-            total = total + chunk.capacity;
-            chunk = chunk.next;
-        }
+        for (mut i: u64 = 0; i < this.count; i++) { total += this.chunks[i].capacity; }
         return total;
     }
 
     /// Bytes handed out so far; this is the high-water mark for the arena.
     public used(&this) -> u64 {
         mut total: u64 = 0;
-        mut chunk: Chunk* = this.head;
-        loop {
-            if (chunk == null) { break; }
-            total = total + chunk.offset;
-            chunk = chunk.next;
-        }
+        for (mut i: u64 = 0; i < this.count; i++) { total += this.chunks[i].offset; }
         return total;
     }
 
@@ -227,7 +214,7 @@ public type struct Arena {
 
     /// Hand out `size` bytes aligned to `align` from the arena.  Returns
     /// `null` on out-of-memory or a zero-sized request.  Marches through
-    /// the chunk list (reusing chunks emptied by `reset`) before growing.
+    /// the chunks (reusing those emptied by `reset`) before growing.
     ![caller_location]
     public bump(mut &this, size: u64, align: u64) -> mut void* {
         if (size == 0) { return null; }
@@ -242,14 +229,13 @@ public type struct Arena {
         }
 
         // Frontier is full (or unset). Before allocating a fresh chunk, walk
-        // the whole chunk list for any chunk with room - this is what reuses
+        // all the chunks for any with room - this is what reuses
         // the chunks emptied by `reset` instead of growing the arena every
         // fill/reset cycle. The successful chunk becomes the new frontier, so
         // the walk only happens at chunk boundaries (amortized O(1)), not on
         // every allocation.
-        mut scan: mut Chunk* = this.head;
-        loop {
-            if (scan == null) { break; }
+        for (mut i: u64 = 0; i < this.count; i++) {
+            const scan: mut Chunk* = this.chunks[i];
             if (scan != this.current) {
                 const fit: mut u8* = scan.try_bump(block);
                 if (fit != null) {
@@ -257,7 +243,6 @@ public type struct Arena {
                     return fit;
                 }
             }
-            scan = scan.next;
         }
 
         // No existing chunk can satisfy us; allocate a new one. Requests
@@ -271,8 +256,10 @@ public type struct Arena {
         if (chunk == null) {
             return null;
         }
-        chunk.next = this.head;
-        this.head = chunk;
+        if (!this.insert(chunk)) {
+            Chunk::dealloc(chunk);
+            return null;
+        }
         this.current = chunk;
 
         const fit: mut u8* = chunk.try_bump(block);
@@ -281,23 +268,45 @@ public type struct Arena {
         return fit;
     }
 
+    /// How many chunks start at or below `address`.
+    private starting_by(&this, address: u64) -> u64 {
+        mut low: u64 = 0;
+        mut high: u64 = this.count;
+        while (low < high) {
+            const middle: u64 = low + (high - low) / 2;
+            if (this.chunks[middle].data as u64 <= address) { low = middle + 1; } else { high = middle; }
+        }
+        return low;
+    }
+
+    /// Put `chunk` where its address belongs; false when the array of chunks
+    /// cannot grow to take it.
+    private insert(mut &this, chunk: mut Chunk*) -> boolean {
+        if (this.count == this.room) {
+            const room: u64 = if (this.room == 0) { 8 } else { this.room * 2 };
+            const grown: mut u8* = libc::realloc(this.chunks as mut u8*, room * sizeof(Chunk*));
+            if (grown == null) { return false; }
+            this.chunks = grown as mut (mut Chunk*)*;
+            this.room = room;
+        }
+        const position: u64 = this.starting_by(chunk.data as u64);
+        libc::memmove(this.chunks + position + 1, this.chunks + position, (this.count - position) * sizeof(Chunk*));
+        this.chunks[position] = chunk;
+        this.count += 1;
+        return true;
+    }
+
     /// True when `ptr` lies inside any chunk this arena owns.  Used by
     /// `GlobalAllocator`'s free/realloc routing to recognise arena-backed
-    /// pointers so they are never handed to libc `free`.  Range-scan of
-    /// the chunk list (mirrors `capacity`); a pointer one-past-the-end of
-    /// a chunk is intentionally excluded.
+    /// pointers so they are never handed to libc `free`.  No two chunks
+    /// overlap, so only the last to start by `ptr` can hold it; a pointer
+    /// one-past-the-end of a chunk is intentionally excluded.
     public owns(&this, ptr: void*) -> boolean {
-        const addr: u64 = ptr as u64;
-        mut chunk: Chunk* = this.head;
-        loop {
-            if (chunk == null) { break; }
-            const base: u64 = chunk.data as u64;
-            if (addr >= base && addr < base + chunk.capacity) {
-                return true;
-            }
-            chunk = chunk.next;
-        }
-        return false;
+        const address: u64 = ptr as u64;
+        const before: u64 = this.starting_by(address);
+        if (before == 0) { return false; }
+        const chunk: Chunk* = this.chunks[before - 1];
+        return address - chunk.data as u64 < chunk.capacity;
     }
 
     /// Grow (or shrink) a block previously handed out by `bump`.  If
@@ -345,14 +354,11 @@ public type struct Arena {
     /// `Arena`'s `Drop` impl below; exposed as an inherent method so an
     /// arena can be emptied before it is dropped.
     public release(mut &this) -> void {
-        mut chunk: mut Chunk* = this.head;
-        loop {
-            if (chunk == null) { break; }
-            const next: mut Chunk* = chunk.next;
-            Chunk::dealloc(chunk);
-            chunk = next;
-        }
-        this.head = null;
+        for (mut i: u64 = 0; i < this.count; i++) { Chunk::dealloc(this.chunks[i]); }
+        libc::free(this.chunks as mut void*);
+        this.chunks = null;
+        this.count = 0;
+        this.room = 0;
         this.current = null;
     }
 }
