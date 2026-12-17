@@ -844,19 +844,19 @@ type struct NameResolver {
         return r;
     }
 
-    /// The module a written path names through an import alias at its head:
-    /// `J::Inner` with `import Json as J;` is the module `Json::Inner`.  The
-    /// head is `bound`, the binding the caller already looked up, and each
-    /// later segment names a sub-module of the module before it.  A match
-    /// naming none when the head is no module alias or a segment names no
-    /// sub-module.
-    alias_path_match(&this, bound: SymbolID, path: string, use_module: ModulePath) -> ModuleSpellingMatch {
+    /// The module the first `count` segments of a written path name through
+    /// an import alias at its head: `J::Inner` with `import Json as J;` is
+    /// the module `Json::Inner`.  The head is `bound`, the binding the caller
+    /// already looked up, and each later segment names a sub-module of the
+    /// module before it.  A match naming none when the head is no module
+    /// alias or a segment names no sub-module.
+    alias_path_match(&this, bound: SymbolID, path: &WrittenPath, count: i64,
+                     use_module: ModulePath) -> ModuleSpellingMatch {
         mut m: ModuleSpellingMatch = this.module_alias_match(bound);
         if (m.visible != 1) { return m; }
-        const segs: QualifiedName = QualifiedName::parse(this.resolver.intern_table, path);
-        for (mut i: i64 = 1; i < segs.parts.length(); i++) {
+        for (mut i: i64 = 1; i < count && i < path.length(); i++) {
             m = this.ctx.modules_written_as(
-                this.resolver.intern_table.resolve(segs.parts[i]), use_module, m.found);
+                this.resolver.intern_table.resolve(path.segments[i].name), use_module, m.found);
             if (m.visible != 1) { return m; }
         }
         return m;
@@ -1000,11 +1000,11 @@ type struct NameResolver {
                 ResSlot::Answered(_) => { continue; }
                 _                    => { }
             }
-            match (this.type_spelling_res(bare.name, bare.span)) {
+            match (this.type_spelling_res(&bare.path, bare.span)) {
                 ResSlot::Answered(r) => { this.ctx.resolutions.answer(bare.id, bare.res, r); }
                 _                    => {
                     if (this.ctx.module_of_file(bare.span.file).is_valid()) {
-                        undeclared.push(this.resolver.intern_table.resolve(bare.name));
+                        undeclared.push(bare.text(this.resolver.intern_table));
                         this.ctx.resolutions.answer(bare.id, bare.res, Res::Err);
                     }
                 }
@@ -1235,7 +1235,8 @@ type struct NameResolver {
         if (this.resolver.lookup_value(type_name.name, this.resolver.current_scope).is_valid()) {
             return false;
         }
-        return match (this.type_spelling_res(type_name.name, angle.right.span)) {
+        const written: WrittenPath = WrittenPath::single(type_name.name, angle.right.span);
+        return match (this.type_spelling_res(&written, angle.right.span)) {
             ResSlot::Answered(Res::Def(d))          => { this.resolver.defs.kind_of(d) == DefKind::Type }
             ResSlot::Answered(Res::PrimTy(_))       => { true }
             ResSlot::Answered(Res::GenericParam(_)) => { true }
@@ -1435,14 +1436,16 @@ type struct NameResolver {
     /// spelling reported what it could - a private declaration named by a
     /// path, a leaf a facade offers twice - before returning here, so those
     /// never arrive.
-    refuse_unbound_type(&this, name: SymbolStr, span: SourceSpan) -> boolean {
+    refuse_unbound_type(&this, path: &WrittenPath, span: SourceSpan) -> boolean {
         const use_module: ModulePath = this.ctx.module_of_file(span.file);
         if (!use_module.is_valid()) { return false; }
+        if (path.is_empty()) { return false; }
+        const name: SymbolStr = path.spelling(this.resolver.intern_table);
         const written: string = this.resolver.intern_table.resolve(name);
         const intern: InternTable* = this.resolver.intern_table;
 
-        if (Str::new(written).contains("::")) {
-            const prefix: string = QualifiedName::parent_of(written);
+        if (path.length() > 1) {
+            const prefix: string = path.text_of(path.length() - 1, intern);
             const mods: ModuleSpellingMatch = this.ctx.modules_written_as(prefix, use_module, ModulePath::none());
             if (mods.visible > 1) {
                 mut d: Diagnostic = Diagnostic::error(
@@ -1583,13 +1586,14 @@ type struct NameResolver {
     /// This is not a second attempt at the scope lookup.  A segment either
     /// binds in the writer's scope or spells a module path, never both, and
     /// which of the two it is has already been decided when this runs.
-    walk_module_rooted_type(&this, written: string,
+    walk_module_rooted_type(&this, path: &WrittenPath,
                             use_module: ModulePath, span: SourceSpan,
                             out_module: mut ModuleSpellingMatch*) -> ResSlot {
-        const prefix: string = QualifiedName::parent_of(written);
-        if (prefix.length() == 0) { return ResSlot::Pending; }
-        const leaf: Str = QualifiedName::leaf_of(written);
-        if (leaf.length() == 0) { return ResSlot::Pending; }
+        if (path.length() < 2) { return ResSlot::Pending; }
+        const leaf_sym: SymbolStr = path.leaf();
+        if (!leaf_sym.is_valid()) { return ResSlot::Pending; }
+        const prefix: string = path.text_of(path.length() - 1, this.resolver.intern_table);
+        const leaf: string = this.resolver.intern_table.resolve(leaf_sym);
 
         // A path rooted in an `extern module` alias: the alias is a module of
         // the resolver's own, not the graph's, bound in the writer's scope,
@@ -1598,23 +1602,21 @@ type struct NameResolver {
         // is the writing scope for every caller.  A head bound to an import
         // alias names the module the alias binds, and the segments after it
         // name that module's sub-modules; `out_module`, when given, receives
-        // the module the whole of `written` names that way.
+        // the module the whole path names that way.
         mut aliased: ModuleSpellingMatch = this.module_alias_match(SymbolID::invalid());
-        const head_bound: SymbolID = this.resolver.type_binding(
-            this.resolver.intern_table.intern(QualifiedName::head_of(prefix)), this.resolver.current_scope);
+        const head_bound: SymbolID = this.resolver.type_binding(path.head(), this.resolver.current_scope);
         if (head_bound.is_valid()) {
-            if (!Str::new(prefix).contains("::")) {
+            if (path.length() == 2) {
                 const hb: Symbol = this.resolver.get_symbol(head_bound);
                 const alias_ns: ModulePath = this.alias_module_of(&hb);
                 if (alias_ns.is_valid()) {
-                    const decl: SymbolID = this.resolver.export_in(
-                        alias_ns, this.resolver.intern_table.intern(leaf), Namespace::Type);
+                    const decl: SymbolID = this.resolver.export_in(alias_ns, leaf_sym, Namespace::Type);
                     if (!decl.is_valid()) { return ResSlot::Pending; }
                     return ResSlot::Answered(Res::Def(this.resolver.get_symbol(decl).def));
                 }
             }
-            aliased = this.alias_path_match(head_bound, prefix, use_module);
-            if (out_module != null) { *out_module = this.alias_path_match(head_bound, written, use_module); }
+            aliased = this.alias_path_match(head_bound, path, path.length() - 1, use_module);
+            if (out_module != null) { *out_module = this.alias_path_match(head_bound, path, path.length(), use_module); }
         }
 
         // A spelling two reachable modules share names neither of them, so the
@@ -1634,7 +1636,6 @@ type struct NameResolver {
         // refusal applies as anywhere else, so a name two of the facade's
         // children declare is ambiguous here and resolves to neither: saying
         // "cannot find" of it would be false, it is found twice.
-        const leaf_sym: SymbolStr = this.resolver.intern_table.intern(leaf);
         const offered: [SymbolID] = this.module_offerings(head.found, leaf_sym, Namespace::Type);
         if (offered.length() == 1) {
             return ResSlot::Answered(Res::Def(this.resolver.get_symbol(offered[0]).def));
@@ -1695,6 +1696,34 @@ type struct NameResolver {
         return ResSlot::Answered(Res::Err);
     }
 
+    /// Whether `r` names a type alias with parameters of its own.
+    names_generic_alias(&this, r: Res) -> boolean {
+        return match (r) {
+            Res::Def(d) => {
+                const alias: TypeAliasDecl* = NameResolutionPass::alias_decl(this.ctx, d);
+                alias != null && alias.generic_params.length() > 0
+            }
+            _ => { false }
+        };
+    }
+
+    /// Answer the scope segment with the type `base` names.  A type alias's
+    /// path is its target's, and the target may be stamped in a module
+    /// walked later: claimed now, and answered once every module's names
+    /// are (`NameResolutionPass::settle_alias_paths`).
+    answer_type_scope(&this, e: ExpressionNode*, node: mut ScopeResolutionExpr*, base: ResBase, trailing: u32) -> void {
+        match (base) {
+            ResBase::Def(d) => {
+                if (NameResolutionPass::alias_decl(this.ctx, d) != null) {
+                    if (this.ctx.resolutions.claim_alias(e.id, node.scope_res, d)) { this.ctx.note_alias_path(e); }
+                    return;
+                }
+            }
+            _ => { }
+        }
+        this.ctx.resolutions.answer(e.id, node.scope_res, Res::TypeRelative(base, trailing));
+    }
+
     /// Record which MODULE the scope segment of `Ns::member` names, as the file
     /// that wrote it can see.
     ///
@@ -1712,39 +1741,12 @@ type struct NameResolver {
     /// Reports only when the segment binds to NOTHING in scope and a module
     /// nevertheless carries the spelling - then the source has written a module
     /// path, and the two ways it can fail are worth naming where they happen.
+    ///
     /// `scope_sym` is the caller's already-answered lookup, not a second one:
     /// asking again here would be the same question with a second answer.  It
     /// is passed as the symbol rather than as a yes/no because a type-relative
     /// answer has to name the type it stopped on, and that name is exactly what
     /// the caller's lookup produced.
-    /// Answer the scope segment with the type `base` names.  A type alias's
-    /// path is its target's, and the target may be stamped in a module
-    /// walked later: claimed now, and answered once every module's names
-    /// are (`NameResolutionPass::settle_alias_paths`).
-    /// Whether `r` names a type alias with parameters of its own.
-    names_generic_alias(&this, r: Res) -> boolean {
-        return match (r) {
-            Res::Def(d) => {
-                const alias: TypeAliasDecl* = NameResolutionPass::alias_decl(this.ctx, d);
-                alias != null && alias.generic_params.length() > 0
-            }
-            _ => { false }
-        };
-    }
-
-    answer_type_scope(&this, e: ExpressionNode*, node: mut ScopeResolutionExpr*, base: ResBase, trailing: u32) -> void {
-        match (base) {
-            ResBase::Def(d) => {
-                if (NameResolutionPass::alias_decl(this.ctx, d) != null) {
-                    if (this.ctx.resolutions.claim_alias(e.id, node.scope_res, d)) { this.ctx.note_alias_path(e); }
-                    return;
-                }
-            }
-            _ => { }
-        }
-        this.ctx.resolutions.answer(e.id, node.scope_res, Res::TypeRelative(base, trailing));
-    }
-
     stamp_module_scope(&this, e: ExpressionNode*, node: mut ScopeResolutionExpr*,
                        scope_name: SymbolStr, scope_span: SourceSpan,
                        scope_sym: SymbolID) -> void {
@@ -1805,7 +1807,7 @@ type struct NameResolver {
             base = ResBase::PrimTy(scope_name);
             have_base = true;
         } else {
-            match (this.walk_module_rooted_type(written, use_module, scope_span, &through_alias)) {
+            match (this.walk_module_rooted_type(&node.scope, use_module, scope_span, &through_alias)) {
                 ResSlot::Answered(Res::Def(d)) => {
                     base = ResBase::Def(d);
                     have_base = true;
@@ -2000,7 +2002,7 @@ type struct NameResolver {
                 this.ctx.resolutions.answer(e.id, node.scope_res, Res::TypeRelative(ResBase::PrimTy(canon), trailing));
                 return;
             }
-            if (this.refuse_unbound_type(scope_name, scope_span)) {
+            if (this.refuse_unbound_type(&node.scope, scope_span)) {
                 this.ctx.resolutions.answer(e.id, node.scope_res, Res::Err);
             }
             return;
@@ -2058,12 +2060,7 @@ type struct NameResolver {
             Option::None => { }
         }
         if (tref.resolved.is_valid()) { return; }
-        mut written: string = this.resolver.intern_table.resolve(tref.path[0]);
-        for (mut i: i64 = 1; i < tref.path.length(); i++) {
-            written = written + "::" + this.resolver.intern_table.resolve(tref.path[i]);
-        }
-        const spelled: SymbolStr = this.resolver.intern_table.intern(written);
-        match (this.type_spelling_res(spelled, tref.span)) {
+        match (this.type_spelling_res(&tref.trait_path, tref.span)) {
             ResSlot::Answered(r) => {
                 match (r) {
                     Res::Def(_) => {
@@ -2077,7 +2074,7 @@ type struct NameResolver {
             _ => {
                 const outer: boolean = this.naming_trait;
                 this.naming_trait = true;
-                if (this.refuse_unbound_type(spelled, tref.span)) {
+                if (this.refuse_unbound_type(&tref.trait_path, tref.span)) {
                     this.ctx.resolutions.answer(tref.id, ResSlot::Pending, Res::Err);
                 }
                 this.naming_trait = outer;
@@ -2330,9 +2327,12 @@ type struct NameResolver {
     /// not a failed lookup: the type layer still resolves the name as it always
     /// did, and it is the only reason adding a stamp cannot change what a
     /// program compiles to.
-    type_spelling_res(&this, name: SymbolStr, span: SourceSpan) -> ResSlot {
+    type_spelling_res(&this, path: &WrittenPath, span: SourceSpan) -> ResSlot {
+        if (path.is_empty()) { return ResSlot::Pending; }
+        const name: SymbolStr = path.spelling(this.resolver.intern_table);
         const written: string = this.resolver.intern_table.resolve(name);
         if (written.length() == 0) { return ResSlot::Pending; }
+        const qualified: boolean = path.length() > 1;
 
         // A primitive names a builtin rather than a declaration, so the bare
         // lane below - which resolves against the writing module's declared
@@ -2345,7 +2345,7 @@ type struct NameResolver {
         // same one.  Two predicates for one question is a place for them to
         // disagree silently, and the keyword table cannot be the survivor: `()`
         // is punctuation, so no keyword spells the unit type.
-        if (ResBase::is_primitive_spelling(written)) {
+        if (!qualified && ResBase::is_primitive_spelling(written)) {
             return ResSlot::Answered(Res::PrimTy(name));
         }
 
@@ -2375,15 +2375,13 @@ type struct NameResolver {
         // `TypeRelative` states.  `I::Item` is that case and cannot be anything
         // else: no module is named `I`, so a refusal here would report a
         // failure the name layer has no standing to report.
-        if (Str::new(written).contains("::")) {
+        if (qualified) {
             // The annotation's OWN module rather than the cursor's, because a
             // qualified spelling means what the writing file's imports say it
             // means and the cursor is on whatever module the pass is walking.
             const q_module: ModulePath = this.ctx.module_of_file(span.file);
-            const head: Str = QualifiedName::head_of(written);
             const head_sym: SymbolID = this.resolver.type_binding(
-                this.resolver.intern_table.intern(head),
-                this.resolver.current_scope);
+                path.head(), this.resolver.current_scope);
             if (head_sym.is_valid()) {
                 mut hs: Symbol = this.resolver.get_symbol(head_sym);
                 // An import binds a NAME; it does not say what kind of thing
@@ -2403,8 +2401,7 @@ type struct NameResolver {
                     // The head is resolved and nothing after it is, so the
                     // count is what this walk did not account for rather than
                     // an estimate of what remains hard.
-                    const trailing: u32 =
-                        QualifiedName::segment_count(written) - 1;
+                    const trailing: u32 = (path.length() - 1) as u32;
                     mut hb: ResBase = ResBase::GenericParam(hs.id);
                     if (hs.kind == SymbolKind::Type) {
                         hb = ResBase::Def(hs.def);
@@ -2416,12 +2413,12 @@ type struct NameResolver {
                 // graph does not hold and the module lane below cannot see -
                 // so the path is module-rooted and the walk answers it.
                 if (this.alias_module_of(&hs).is_valid()) {
-                    return this.walk_module_rooted_type(written, ModulePath::none(), span, null);
+                    return this.walk_module_rooted_type(path, ModulePath::none(), span, null);
                 }
                 // The head names an import alias of a module: the path is
                 // rooted in that module.
                 if (this.module_alias_match(head_sym).visible == 1) {
-                    return this.walk_module_rooted_type(written, q_module, span, null);
+                    return this.walk_module_rooted_type(path, q_module, span, null);
                 }
             }
             // The head names neither a type nor a generic parameter, so the
@@ -2433,7 +2430,7 @@ type struct NameResolver {
             // which lane would answer first: a namespace some module
             // registered, or a scope the writing module owns.
             if (q_module.is_valid()) {
-                const q_prefix: string = QualifiedName::parent_of(written);
+                const q_prefix: string = path.text_of(path.length() - 1, this.resolver.intern_table);
                 const q_mods: ModuleSpellingMatch =
                     this.ctx.modules_written_as(q_prefix, q_module, ModulePath::none());
                 if (q_mods.matched > 0) {
@@ -2445,7 +2442,7 @@ type struct NameResolver {
                     // the writer cannot reach - recording a name the source may
                     // not legally spell as though it were fine.
                     const q_rooted: ResSlot =
-                        this.walk_module_rooted_type(written, q_module, span, null);
+                        this.walk_module_rooted_type(path, q_module, span, null);
                     if (!q_rooted.is_pending()) { return q_rooted; }
                 } else {
                     // No module in the program spells the prefix, so the head
@@ -2563,7 +2560,7 @@ type struct NameResolver {
         if (named == null || !this.trait_named(named).is_valid()) { return; }
         const at: SourceSpan = if (span.has_location()) { span } else { annotation_span(ann) };
         this.ctx.resolutions.restate(named.id, Res::Err);
-        const name: string = this.resolver.intern_table.resolve(named.name);
+        const name: string = named.text(this.resolver.intern_table);
         const shown: string = if (generic) { fmt::format("%s<...>", name).into_raw() } else { name };
         const written: string = before + shown + after;
         const message: string = if (written == name) {
@@ -2840,7 +2837,7 @@ type struct NameResolver {
         // asked to second-guess it, and a spelling it could not place is not
         // refused over a stamp that placed it.
         if (this.answered_before_walk(n.id, this.ctx.resolutions.name(n.id, n.res), false)) { return; }
-        match (this.type_spelling_res(n.name, n.span)) {
+        match (this.type_spelling_res(&n.path, n.span)) {
             ResSlot::Answered(r) => {
                 this.ctx.resolutions.answer(n.id, n.res, r);
                 // `I::Item`: which bound's associated type it is is asked
@@ -2853,7 +2850,7 @@ type struct NameResolver {
                 }
             }
             _                    => {
-                if (this.refuse_unbound_type(n.name, n.span)) { this.ctx.resolutions.answer(n.id, n.res, Res::Err); }
+                if (this.refuse_unbound_type(&n.path, n.span)) { this.ctx.resolutions.answer(n.id, n.res, Res::Err); }
             }
         }
     }
@@ -2914,7 +2911,7 @@ type struct NameResolver {
             // The written leaf: a qualified name's last segment, or the
             // projection node's member.
             const member_sym: SymbolStr = if (pp.ann != null) {
-                this.resolver.intern_table.intern(QualifiedName::leaf_of(this.resolver.intern_table.resolve(pp.ann.name)))
+                pp.ann.path.leaf()
             } else {
                 pp.proj.member
             };
@@ -3071,7 +3068,7 @@ type struct NameResolver {
         }
         const member_def: DefId = this.ctx.resolutions.member(path.id);
         const written: string = fmt::format("%s::%s",
-            this.resolver.intern_table.resolve(node.enum_name),
+            node.enum_path.text(this.resolver.intern_table),
             this.resolver.intern_table.resolve(node.variant_name)).into_raw();
         if (!member_def.is_valid()) {
             mut miss: Diagnostic = Diagnostic::error(ErrorCode::E0201_UNDEFINED_VARIABLE,
@@ -4025,8 +4022,10 @@ implement trait Walk for struct NameResolver {
         }
         // The type an impl head is FOR, stamped after `declare_generics` for
         // the same reason the trait side is: a name spelled like an impl
-        // generic is that param, not a type to search for.
-        match (this.type_spelling_res(node.target_type, decl.span)) {
+        // generic is that param, not a type to search for.  The target is
+        // one name: the grammar writes no path there.
+        const target_path: WrittenPath = WrittenPath::single(node.target_type, node.target_type_span);
+        match (this.type_spelling_res(&target_path, decl.span)) {
             ResSlot::Answered(r) => {
                 this.ctx.resolutions.answer(decl.id, node.res, r);
             }
@@ -4409,9 +4408,9 @@ implement trait Walk for struct NameResolver {
         // path answers nothing, the same question is asked of the type path it
         // contains, one segment shorter: that is what `Mod::Enum::Variant` is.
         // Any other answer means the whole path names the type being allocated.
-        const written: string = this.resolver.intern_table.resolve(node.type_name);
+        const count: i64 = node.type_path.length();
         mut do_split: boolean = false;
-        match (this.type_spelling_res(node.type_name, e.span)) {
+        match (this.type_spelling_res(&node.type_path, e.span)) {
             ResSlot::Answered(r) => {
                 match (r) {
                     Res::TypeRelative(_, _) => { do_split = true; }
@@ -4419,10 +4418,9 @@ implement trait Walk for struct NameResolver {
                 }
             }
             _ => {
-                if (Str::new(written).contains("::")) {
-                    const parent_sym: SymbolStr = this.resolver.intern_table.intern(
-                        QualifiedName::parent_of(written));
-                    match (this.type_spelling_res(parent_sym, e.span)) {
+                if (count > 1) {
+                    const parent: WrittenPath = node.type_path.leading(count - 1);
+                    match (this.type_spelling_res(&parent, e.span)) {
                         ResSlot::Answered(pr) => {
                             match (pr) {
                                 Res::Def(_) => { do_split = true; }
@@ -4434,11 +4432,8 @@ implement trait Walk for struct NameResolver {
                 }
             }
         }
-        const type_name: SymbolStr = if (do_split) {
-            this.resolver.intern_table.intern(QualifiedName::parent_of(written))
-        } else {
-            node.type_name
-        };
+        const type_path: WrittenPath = node.type_path.leading(if (do_split) { count - 1 } else { count });
+        const type_name: SymbolStr = type_path.spelling(this.resolver.intern_table);
         if (do_split) { this.ctx.resolutions.read_as(e.id, Reading::NewOfVariant); }
 
         // The node is stamped from the path it actually names - the type,
@@ -4446,7 +4441,7 @@ implement trait Walk for struct NameResolver {
         // classification answer instead records the enum by a `Def` that
         // carries no generic arguments, and `new Option<i64>::Some(41)` then
         // resolves to `Option` rather than `Option<i64>`.
-        match (this.type_spelling_res(type_name, e.span)) {
+        match (this.type_spelling_res(&type_path, e.span)) {
             ResSlot::Answered(r2) => { this.ctx.resolutions.answer(e.id, node.res, r2); }
             _                     => { }
         }
@@ -4483,7 +4478,7 @@ implement trait Walk for struct NameResolver {
     walk_struct_literal(mut &this, e: mut ExpressionNode*, node: mut StructExpr*) -> void {
         // Resolve struct type name
         const type_sym: SymbolID = this.resolver.type_binding(
-            node.struct_type, this.resolver.current_scope);
+            node.type_path.spelling(this.resolver.intern_table), this.resolver.current_scope);
         if (type_sym.is_valid()) {
             this.resolver.note_use(type_sym);
         }
@@ -4491,7 +4486,7 @@ implement trait Walk for struct NameResolver {
         // is the annotation's question rather than the single-segment scope
         // lookup a bare value name gets - `type_sym` above answers whether the
         // leaf binds here, which is not the same thing.
-        match (this.type_spelling_res(node.struct_type, e.span)) {
+        match (this.type_spelling_res(&node.type_path, e.span)) {
             ResSlot::Answered(r) => {
                 if (this.names_generic_alias(r)) {
                     NameResolutionPass::refuse_generic_alias_literal(this.ctx, node, e.span);
@@ -4501,7 +4496,7 @@ implement trait Walk for struct NameResolver {
                 }
             }
             _                    => {
-                if (this.refuse_unbound_type(node.struct_type, e.span)) {
+                if (this.refuse_unbound_type(&node.type_path, e.span)) {
                     this.ctx.resolutions.answer(e.id, node.res, Res::Err);
                 }
             }
@@ -4726,7 +4721,7 @@ implement trait Walk for struct NameResolver {
         // before the walk; only its bindings are this scope's.
         if (!this.answered_before_walk(p.id, this.ctx.resolutions.name(p.id, node.res), false)) {
             const enum_sym: SymbolID = this.resolver.type_binding(
-                node.enum_name, this.resolver.current_scope);
+                node.enum_path.spelling(this.resolver.intern_table), this.resolver.current_scope);
             if (enum_sym.is_valid()) {
                 this.resolver.note_use(enum_sym);
             }
@@ -4737,7 +4732,7 @@ implement trait Walk for struct NameResolver {
             // about.  Leading segments that name a module, or nothing, make a
             // payload-less path a value path: the answer itself is the
             // classification.
-            const prefix: ResSlot = this.type_spelling_res(node.enum_name, node.enum_span);
+            const prefix: ResSlot = this.type_spelling_res(&node.enum_path, node.enum_span);
             mut names_type: boolean = false;
             match (prefix) {
                 ResSlot::Answered(Res::Def(d)) => {
@@ -4961,7 +4956,7 @@ type struct NameResolutionPass {
     /// the literal would name the target over the alias's arguments, which
     /// nothing substitutes, so it is refused where it is written.
     static refuse_generic_alias_literal(ctx: mut CompilationContext*, node: StructExpr*, span: SourceSpan) -> void {
-        const written: string = ctx.resolver.intern_table.resolve(node.struct_type);
+        const written: string = node.type_path.text(ctx.resolver.intern_table);
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0233_UNDEFINED_SYMBOL,
             fmt::format("cannot build a `%s` literal: `%s` is a generic type alias, and a struct literal through one is not supported",
                 written, written));

@@ -390,7 +390,7 @@ implement enum TypeAnnotation {
     static spell(ann: TypeAnnotation*, intern: InternTable*) -> string {
         if (ann == null) { return ".."; }
         return match (*ann) {
-            TypeAnnotation::Named(n)      => { intern.resolve(n.name) }
+            TypeAnnotation::Named(n)      => { n.text(intern) }
             TypeAnnotation::Primitive(pr) => { intern.resolve(pr.name) }
             TypeAnnotation::Pointer(pt)   => {
                 fmt::format("%s*", TypeAnnotation::spell(pt.inner, intern)).into_raw()
@@ -426,6 +426,7 @@ implement enum TypeAnnotation {
             TypeAnnotation::Named(named) => {
                 const n: mut NamedAnnotation* = new NamedAnnotation {
                     id: NodeNumbering::copy_of(named.id),
+                    path: named.path.copy(),
                     name: named.name,
                     span: named.span,
                     pre_resolved: named.pre_resolved,
@@ -600,7 +601,8 @@ implement enum TypeAnnotation {
     static written(name: SymbolStr, span: SourceSpan) -> mut TypeAnnotation* {
         return new TypeAnnotation::Named(new NamedAnnotation {
             id: NodeNumbering::take(),
-            name:         name,
+            path:         WrittenPath::single(name, span),
+            name:         SymbolStr::empty(),
             span:         span,
             pre_resolved: TypeRef::invalid(),
             res:          ResSlot::Pending,
@@ -612,6 +614,7 @@ implement enum TypeAnnotation {
     static answered(name: SymbolStr, res: Res, span: SourceSpan) -> mut TypeAnnotation* {
         return new TypeAnnotation::Named(new NamedAnnotation {
             id: NodeNumbering::take(),
+            path:         WrittenPath::empty(),
             name:         name,
             span:         span,
             pre_resolved: TypeRef::invalid(),
@@ -658,6 +661,12 @@ type struct PrimitiveAnnotation {
 type struct NamedAnnotation {
     /// The node's identity in its module's tree (`NodeNumbering`).
     id: NodeId;
+    /// The name as written, which the name layer reads; empty on a name a
+    /// compiler pass builds, which carries its answer.  LegacyTree writes
+    /// `name` from it and empties it.
+    path:         WrittenPath;
+    /// The name's text, written by LegacyTree for the old front end, or by
+    /// the pass that builds the name.
     name:         SymbolStr;
     span:         SourceSpan;
     /// Pre-resolved TypeRef set by the AST substituter when this Named
@@ -685,6 +694,13 @@ type struct NamedAnnotation {
     /// spelling is what the writer typed, and two parameters may share it.
     param_sym(&this) -> SymbolID {
         return this.res.generic_param_sym();
+    }
+
+    /// The name's text to show: the path while it is there, the text
+    /// written for it afterwards.
+    text(&this, intern: InternTable*) -> string {
+        if (!this.path.is_empty()) { return this.path.text(intern); }
+        return intern.resolve(this.name);
     }
 
     /// The type parameter a FLAT type-relative spelling (`I::Item`) is
@@ -947,6 +963,32 @@ type struct WrittenPath {
         return WrittenPath { segments: [] };
     }
 
+    /// The one-segment path `name` at `span`.
+    static single(name: SymbolStr, span: SourceSpan) -> WrittenPath {
+        mut p: WrittenPath = WrittenPath::empty();
+        p.push(name, span, []);
+        return p;
+    }
+
+    /// The first `count` segments' names and spans, without the type
+    /// arguments written on them: the shorter path a lookup asks for.
+    leading(&this, count: i64) -> WrittenPath {
+        mut p: WrittenPath = WrittenPath::empty();
+        for (mut i: i64 = 0; i < count && i < this.segments.length(); i++) {
+            p.push(this.segments[i].name, this.segments[i].span, []);
+        }
+        return p;
+    }
+
+    /// A copy owning its own type arguments, each cloned.
+    copy(&this) -> WrittenPath {
+        mut p: WrittenPath = WrittenPath::empty();
+        for (mut i: i64 = 0; i < this.segments.length(); i++) {
+            p.push(this.segments[i].name, this.segments[i].span, TypeAnnotation::clone_list(&this.segments[i].type_args));
+        }
+        return p;
+    }
+
     /// Add the segment `name` at `span`, with the type arguments written on it.
     push(mut &this, name: SymbolStr, span: SourceSpan, type_args: [mut TypeAnnotation*]) -> void {
         this.segments.push(PathSegment { name: name, span: span, type_args: type_args });
@@ -989,16 +1031,27 @@ type struct WrittenPath {
     spelling_of(&this, count: i64, intern: mut InternTable*) -> SymbolStr {
         if (count <= 0) { return SymbolStr::empty(); }
         if (count == 1) { return this.segments[0].name; }
-        mut text: string = intern.resolve(this.segments[0].name);
-        for (mut i: i64 = 1; i < count; i++) {
-            text = fmt::format("%s::%s", text, intern.resolve(this.segments[i].name)).into_raw();
-        }
-        return intern.intern(text);
+        return intern.intern(this.text_of(count, intern));
     }
 
     /// Every segment's name joined by `::`.
     spelling(&this, intern: mut InternTable*) -> SymbolStr {
         return this.spelling_of(this.segments.length(), intern);
+    }
+
+    /// The first `count` segments' names joined by `::`, as text to show.
+    text_of(&this, count: i64, intern: InternTable*) -> string {
+        if (count <= 0) { return ""; }
+        mut text: string = intern.resolve(this.segments[0].name);
+        for (mut i: i64 = 1; i < count && i < this.segments.length(); i++) {
+            text = fmt::format("%s::%s", text, intern.resolve(this.segments[i].name)).into_raw();
+        }
+        return text;
+    }
+
+    /// Every segment's name joined by `::`, as text to show.
+    text(&this, intern: InternTable*) -> string {
+        return this.text_of(this.segments.length(), intern);
     }
 
     static walk_children<V>(p: WrittenPath*, v: mut &V) -> void where V: Walk {
@@ -1014,6 +1067,11 @@ type struct WrittenPath {
 type struct TraitRef {
     /// The node's identity in its module's tree (`NodeNumbering`).
     id: NodeId;
+    /// The trait's path as written, which the name layer reads; LegacyTree
+    /// writes `path` from it and empties it.  Empty on a bound compiler
+    /// code places on a language item.
+    trait_path: WrittenPath;
+    /// The path's segments, written by LegacyTree for the old front end.
     /// Empty on a bound compiler-written code places on a language item,
     /// `language_item`: no scope is asked for a spelling.
     path:      [SymbolStr];
@@ -1085,7 +1143,8 @@ implement trait Clone for struct TraitRef {
         for (mut i: i64 = 0; i < this.path.length(); i++)      { path_c.push(this.path[i]); }
         for (mut i: i64 = 0; i < this.type_args.length(); i++) { args_c.push(this.type_args[i]); }
         for (mut i: i64 = 0; i < this.argument_types.length(); i++) { types_c.push(this.argument_types[i]); }
-        return TraitRef { id: NodeNumbering::copy_of(this.id), path: path_c, language_item: this.language_item,
+        return TraitRef { id: NodeNumbering::copy_of(this.id), trait_path: this.trait_path.copy(), path: path_c,
+                          language_item: this.language_item,
                           resolved: this.resolved, refused: this.refused,
                           type_args: args_c, span: this.span, argument_types: types_c };
     }

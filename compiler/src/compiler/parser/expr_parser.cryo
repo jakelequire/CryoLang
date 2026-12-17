@@ -47,7 +47,6 @@ import compiler::ast::pattern::{
     StaticMatchArmNode, TuplePattern
 };
 import compiler::ast::statement::{ MatchStmt, Stmt, StmtKind };
-import compiler::resolver::qualified_name::{ QualifiedName };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::ast::node_id::{ NodeId, NodeNumbering };
 
@@ -583,7 +582,7 @@ implement struct Parser {
                 // bare-name path's `is_struct_literal_ahead()` guard, so it
                 // adds no new ambiguity beyond what already applies there.
                 const sr: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(expr);
-                const qname: SymbolStr = this.path_spelling(sr);
+                const qpath: WrittenPath = this.literal_path(sr);
                 // Deep-clone the member generic args; `sr` owns its pointees.
                 mut sl_gen: [mut TypeAnnotation*] = [];
                 for (mut gi: i64 = 0; gi < sr.generic_args.length(); gi++) {
@@ -593,7 +592,7 @@ implement struct Parser {
                 // literal's overall span covers `A::B::C::Type { ... }`.
                 const start_tok: Token = Token::new(TokenType::Identifier, "",
                     expr.span.start_line as int, expr.span.start_col as int);
-                expr = this.parse_struct_literal_body(qname, sl_gen, start_tok);
+                expr = this.parse_struct_literal_body(qpath, sl_gen, start_tok);
             } else if (this.check(TokenType::PlusPlus) || this.check(TokenType::MinusMinus)) {
                 // Postfix increment/decrement.  Mark the node so codegen
                 // returns the old (pre-update) value; prefix forms (handled
@@ -1165,7 +1164,7 @@ implement struct Parser {
             call.span = this.span_from(tok);
             return call;
         } else if (this.check(TokenType::LBrace) && !this.struct_lit_suppressed()) {
-            return this.parse_struct_literal_body(name, gen_args, tok);
+            return this.parse_struct_literal_body(WrittenPath::single(name, this.span_from_token(tok)), gen_args, tok);
         } else if (this.check(TokenType::ColonColon)) {
             this.advance(); // consume '::'
             mut scope: WrittenPath = WrittenPath::empty();
@@ -1207,11 +1206,11 @@ implement struct Parser {
         // `ModB::Widget { ... }` work for same-leaf-name types in different
         // modules (member generic args carry through for `Module::Type<T> {}`).
         if (this.check(TokenType::LBrace) && !this.struct_lit_suppressed() && this.is_struct_literal_ahead()) {
-            mut lit_name: SymbolStr = name;
+            mut lit_path: WrittenPath = WrittenPath::single(name, this.span_from_token(tok));
             mut lit_gen: [mut TypeAnnotation*] = [];
             const sr: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(expr);
             if (sr != null) {
-                lit_name = this.path_spelling(sr);
+                lit_path = this.literal_path(sr);
                 // Deep-clone: `sr` owns its `generic_args` pointees; a shallow
                 // alias would let both `sr` and the struct literal free the
                 // same nodes. Mirrors the `new Type {}` clone at the heap path.
@@ -1219,7 +1218,7 @@ implement struct Parser {
                     lit_gen.push(TypeAnnotation::clone_ptr(sr.generic_args[gi]));
                 }
             }
-            return this.parse_struct_literal_body(lit_name, lit_gen, tok);
+            return this.parse_struct_literal_body(lit_path, lit_gen, tok);
         }
 
         return expr;
@@ -1254,8 +1253,8 @@ implement struct Parser {
     }
 
     /// Parse the body of a struct literal after the name and optional generic args.
-    parse_struct_literal_body(mut &this, name: SymbolStr, gen_args: [mut TypeAnnotation*], start: Token) -> mut ExpressionNode* {
-        mut lit_e: mut ExpressionNode* = ExpressionNode::struct_expr(name, this.span_from_token(start));
+    parse_struct_literal_body(mut &this, path: WrittenPath, gen_args: [mut TypeAnnotation*], start: Token) -> mut ExpressionNode* {
+        mut lit_e: mut ExpressionNode* = ExpressionNode::written_struct_expr(path, this.span_from_token(start));
         mut lit: mut StructExpr* = ExpressionNode::struct_of(lit_e);
         if (gen_args.length() > 0) {
             lit.set_generic_args(gen_args);
@@ -1477,18 +1476,18 @@ implement struct Parser {
             return null;
         }
 
-        mut scope_name: SymbolStr = SymbolStr::empty();
-        mut scope_args: [mut TypeAnnotation*] = [];
+        // The scope is the target's path, its type arguments on the last
+        // segment.  Deep-cloned: the target annotation owns its pointees.
+        mut scope: WrittenPath = WrittenPath::empty();
         match (*target_ann) {
-            TypeAnnotation::Named(n)     => { scope_name = n.name; }
-            TypeAnnotation::Primitive(p) => { scope_name = p.name; }
+            TypeAnnotation::Named(n)     => { scope = n.path.copy(); }
+            TypeAnnotation::Primitive(p) => { scope = WrittenPath::single(p.name, p.span); }
             TypeAnnotation::Generic(g)   => {
                 match (*g.base) {
                     TypeAnnotation::Named(n) => {
-                        scope_name = n.name;
-                        // Deep-clone: `g` owns its pointees.
-                        for (mut gi: i64 = 0; gi < g.args.length(); gi++) {
-                            scope_args.push(TypeAnnotation::clone_ptr(g.args[gi]));
+                        scope = n.path.copy();
+                        if (!scope.is_empty()) {
+                            scope.segments[scope.length() - 1].type_args = TypeAnnotation::clone_list(&g.args);
                         }
                     }
                     _ => { }
@@ -1496,7 +1495,7 @@ implement struct Parser {
             }
             _ => { }
         }
-        if (!scope_name.is_valid()) {
+        if (scope.is_empty()) {
             this.report_error(ErrorCode::E0104_EXPECTED_TYPE,
                 "expected a type name after `for` in `(Trait for Type)::member`, as an impl head's target is written");
             return null;
@@ -1509,8 +1508,6 @@ implement struct Parser {
             return null;
         }
         this.advance(); // consume '::'
-        mut scope: WrittenPath = WrittenPath::empty();
-        scope.push(scope_name, head_span, scope_args);
         const sr: mut ExpressionNode* = this.parse_scope_member(scope, head_span);
         ExpressionNode::scope_resolution_of(sr).set_impl_trait(trait_ann);
         return sr;
@@ -1716,7 +1713,7 @@ implement struct Parser {
         const before_tail: i64 = path.length();
         this.append_path_segments(&path);
         const args_on_scope: boolean = path.length() != before_tail;
-        node.type_name = path.spelling(this.ctx.intern_table);
+        node.type_path = path.leading(path.length());
 
         if (this.check(TokenType::LParen)) {
             // `new Path(args)` places the value of the call `Path(args)`,
@@ -1773,7 +1770,7 @@ implement struct Parser {
             // pointer copy would let both arrays free the same nodes.
             mut gen: [mut TypeAnnotation*] = [];
             for (mut gi: i64 = 0; gi < node.generic_args.length(); gi++) { gen.push(TypeAnnotation::clone_ptr(node.generic_args[gi])); }
-            node.struct_init = this.parse_struct_literal_body(node.type_name, gen, start);
+            node.struct_init = this.parse_struct_literal_body(path.leading(path.length()), gen, start);
             new_e.span = this.span_from_token(start);
             return new_e;
         } else if (this.check(TokenType::LSquare)) {
@@ -2304,7 +2301,7 @@ implement struct Parser {
         }
 
         mut node: mut Pattern* = Pattern::enum_variant(
-            enum_path.spelling(this.ctx.intern_table), this.intern_lexeme(variant_tok), this.span_from_token(start));
+            SymbolStr::empty(), this.intern_lexeme(variant_tok), this.span_from_token(start));
         mut pat: mut EnumPattern* = node.enum_payload();
         pat.set_segment_spans(enum_path.span(), this.span_from_token(variant_tok));
         pat.enum_path = enum_path;
@@ -2576,12 +2573,13 @@ implement struct Parser {
 
     // Scope Resolution Helper
 
-    /// `sr`'s whole path, its scope's segments and its member joined by
-    /// `::`: the type a struct literal written after it names.
-    path_spelling(&this, sr: ScopeResolutionExpr*) -> SymbolStr {
-        const scope_s: string  = this.ctx.intern_table.resolve(sr.scope.spelling(this.ctx.intern_table));
-        const member_s: string = this.ctx.intern_table.resolve(sr.member_name);
-        return this.ctx.intern_table.intern(fmt::format("%s::%s", scope_s, member_s).as_str());
+    /// `sr`'s whole path, its scope's segments and its member, without the
+    /// type arguments written on them: the type a struct literal written
+    /// after it names.
+    literal_path(&this, sr: ScopeResolutionExpr*) -> WrittenPath {
+        mut path: WrittenPath = sr.scope.leading(sr.scope.length());
+        path.push(sr.member_name, sr.member_span, []);
+        return path;
     }
 
     /// The scope of a path continued past `psr`'s member: `psr`'s scope with
@@ -3010,7 +3008,8 @@ implement struct Parser {
         mut base_ann: mut TypeAnnotation* = new TypeAnnotation::Named(
             new NamedAnnotation {
                 id: NodeNumbering::take(),
-                name:         this.intern_lexeme(head_tok),
+                path:         WrittenPath::single(this.intern_lexeme(head_tok), this.span_from_token(head_tok)),
+                name:         SymbolStr::empty(),
                 span:         this.span_from_token(head_tok),
                 pre_resolved: TypeRef::invalid(),
                 res: ResSlot::Pending,
@@ -3119,8 +3118,7 @@ implement struct Parser {
         // Named type (user-defined)
         if (tok.kind == TokenType::Identifier) {
             this.advance();
-            mut qn: QualifiedName = QualifiedName::empty();
-            qn.push(this.ctx.get_intern_table(), tok.lexeme);
+            mut path: WrittenPath = WrittenPath::single(this.intern_lexeme(tok), this.span_from_token(tok));
 
             // Handle qualified names: A::B::C
             while (this.check(TokenType::ColonColon)) {
@@ -3137,11 +3135,10 @@ implement struct Parser {
                             next.lexeme));
                     break;
                 }
-                qn.push(this.ctx.get_intern_table(), next.lexeme);
+                path.push(this.intern_lexeme(next), this.span_from_token(next), []);
                 this.advance();
             }
 
-            const name: SymbolStr = this.ctx.intern(qn.display(this.ctx.get_intern_table()));
             // The name's span covers its whole path, `A::B::C`, as written.
             const path_span: SourceSpan = this.span_from(tok);
 
@@ -3151,7 +3148,8 @@ implement struct Parser {
                 const base_ann: mut TypeAnnotation* = new TypeAnnotation::Named(
                     new NamedAnnotation {
                         id: NodeNumbering::take(),
-                        name: name,
+                        path: path,
+                        name: SymbolStr::empty(),
                         span: path_span,
                         pre_resolved: TypeRef::invalid(),
                         res: ResSlot::Pending,
@@ -3172,7 +3170,8 @@ implement struct Parser {
 
             const named_ann: mut NamedAnnotation* = new NamedAnnotation {
                 id: NodeNumbering::take(),
-                name: name,
+                path: path,
+                name: SymbolStr::empty(),
                 span: path_span,
                 pre_resolved: TypeRef::invalid(),
                 res: ResSlot::Pending,
