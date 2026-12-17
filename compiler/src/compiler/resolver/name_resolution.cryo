@@ -27,7 +27,7 @@ import compiler::ast::{
     GenericAnnotation, ImportStyle, NamedAnnotation, ObjectAnnotation, OptionalAnnotation, PatternBinding, PatternElement,
     PatternSub, ProjectionAnnotation,
     TraitBound, TraitRef, TypeAnnotation, Visibility, declaration, expression, node,
-    pattern, statement
+    pattern, statement, WrittenPath
 };
 import compiler::ast::node_locator::{ annotation_span };
 import compiler::resolver::lang_item::{ LangItem };
@@ -167,7 +167,7 @@ type struct NameResolver {
     stamp_this_scope(mut &this, e: ExpressionNode*, node: mut ScopeResolutionExpr*) -> boolean {
         if (!node.scope_is_this_type) { return false; }
         if (this.this_owner_decl == null) { return false; }
-        if (node.scope_generic_args.length() > 0) { return false; }
+        if (node.scope.leaf_argument_count() > 0) { return false; }
         this.ctx.resolutions.answer(e.id, node.scope_res, Res::TypeRelative(this.this_owner, 1));
         this.ctx.resolutions.read_as(e.id, Reading::ThisType(this.this_owner, this.this_owner_decl));
         if (this.this_owner_sym.is_valid()) {
@@ -1746,6 +1746,7 @@ type struct NameResolver {
     }
 
     stamp_module_scope(&this, e: ExpressionNode*, node: mut ScopeResolutionExpr*,
+                       scope_name: SymbolStr, scope_span: SourceSpan,
                        scope_sym: SymbolID) -> void {
         const binds_in_scope: boolean = scope_sym.is_valid();
         if (this.ctx == null || this.ctx.module_graph == null) {
@@ -1761,12 +1762,12 @@ type struct NameResolver {
         // compare an unknown writer unequal to every real module and reject
         // what it cannot place.
         const use_module: ModulePath =
-            this.ctx.module_of_file(node.scope_span.file);
+            this.ctx.module_of_file(scope_span.file);
         if (!use_module.is_valid()) {
             return;
         }
 
-        const written: string = this.resolver.intern_table.resolve(node.scope_name);
+        const written: string = this.resolver.intern_table.resolve(scope_name);
         if (written.length() == 0) {
             return;
         }
@@ -1787,7 +1788,7 @@ type struct NameResolver {
         // scope segment names, the one member is what is left for the type
         // layer to finish.
         const trailing: u32 = 1;
-        mut base: ResBase = ResBase::PrimTy(node.scope_name);
+        mut base: ResBase = ResBase::PrimTy(scope_name);
         mut have_base: boolean = false;
         // The module the segment names through an import alias at its head,
         // which the walk below finds as it looks the head up.
@@ -1801,10 +1802,10 @@ type struct NameResolver {
             }
             have_base = true;
         } else if (ResBase::is_primitive_spelling(written)) {
-            base = ResBase::PrimTy(node.scope_name);
+            base = ResBase::PrimTy(scope_name);
             have_base = true;
         } else {
-            match (this.walk_module_rooted_type(written, use_module, node.scope_span, &through_alias)) {
+            match (this.walk_module_rooted_type(written, use_module, scope_span, &through_alias)) {
                 ResSlot::Answered(Res::Def(d)) => {
                     base = ResBase::Def(d);
                     have_base = true;
@@ -1930,7 +1931,7 @@ type struct NameResolver {
                 mut d: Diagnostic = Diagnostic::error(
                     ErrorCode::E0154_AMBIGUOUS_CALL,
                     fmt::format("`%s` names more than one module in scope", written));
-                d = d.at_with_label(node.scope_span, "ambiguous module path");
+                d = d.at_with_label(scope_span, "ambiguous module path");
                 d = d.with_note(fmt::format("it could be `%s` or `%s`", a, b));
                 d = d.with_note(
                     "write the path out in full to say which one is meant");
@@ -1954,13 +1955,13 @@ type struct NameResolver {
                 mut d: Diagnostic = Diagnostic::error(
                     ErrorCode::E0240_NAMESPACE_NOT_REACHABLE,
                     fmt::format("`%s` is not reachable from this module", written));
-                d = d.at_with_label(node.scope_span, "not reachable in this scope");
+                d = d.at_with_label(scope_span, "not reachable in this scope");
                 // The import names the WHOLE namespace: what makes the path
                 // unreachable is that its first segment binds to nothing here,
                 // and only the full path fixes that.
                 d = d.with_note(fmt::format("`%s` is the module it would name", owner));
                 d = this.with_import_alias_note(d, use_module, any);
-                this.ctx.emit_diagnostic(this.with_module_import_fix(d, node.scope_span, owner));
+                this.ctx.emit_diagnostic(this.with_module_import_fix(d, scope_span, owner));
                 this.ctx.resolutions.answer(e.id, node.scope_res, Res::Err);
             } else {
                 // Binds in the type namespace: a declaration wearing a
@@ -1999,7 +2000,7 @@ type struct NameResolver {
                 this.ctx.resolutions.answer(e.id, node.scope_res, Res::TypeRelative(ResBase::PrimTy(canon), trailing));
                 return;
             }
-            if (this.refuse_unbound_type(node.scope_name, node.scope_span)) {
+            if (this.refuse_unbound_type(scope_name, scope_span)) {
                 this.ctx.resolutions.answer(e.id, node.scope_res, Res::Err);
             }
             return;
@@ -2128,6 +2129,11 @@ type struct NameResolver {
             if (TypeAnnotation::is_inferred(args[i])) { continue; }
             this.stamp_annotation(args[i]);
         }
+    }
+
+    /// The type arguments written on each segment of `path`, in order.
+    stamp_path_arguments(mut &this, path: &WrittenPath) -> void {
+        for (mut i: i64 = 0; i < path.length(); i++) { this.stamp_type_argument_list(&path.segments[i].type_args); }
     }
 
     /// E0307 at `_` written where nothing infers it: in a declared type, an
@@ -4267,12 +4273,15 @@ implement trait Walk for struct NameResolver {
         // look up, and its answer stands.  The types written beside it are,
         // as on any path.
         if (this.answered_before_walk(e.id, this.ctx.resolutions.name(e.id, node.scope_res), true)) {
-            this.stamp_type_argument_list(&node.scope_generic_args);
+            this.stamp_path_arguments(&node.scope);
             this.stamp_type_argument_list(&node.generic_args);
             this.stamp_annotation_tree(node.impl_trait);
             return;
         }
         if (!this.stamp_this_scope(e, node)) {
+            // The scope's segments, spelled as one: the type door's question
+            // is asked of the whole scope, which a C import binds whole.
+            const scope_name: SymbolStr = node.scope.spelling(this.resolver.intern_table);
             // The scope segment names what owns the member: a type or a
             // module, so it is a question in the type namespace.  A
             // primitive's spelling names the primitive before any binding is
@@ -4283,10 +4292,10 @@ implement trait Walk for struct NameResolver {
             // through the type door, so a same-leaf function in a rib that
             // also binds the type does not hide it either.
             const scope_sym: SymbolID =
-                if (ResBase::is_primitive_spelling(this.resolver.intern_table.resolve(node.scope_name))) {
+                if (ResBase::is_primitive_spelling(this.resolver.intern_table.resolve(scope_name))) {
                     SymbolID::invalid()
                 } else {
-                    this.resolver.type_binding(node.scope_name, this.resolver.current_scope)
+                    this.resolver.type_binding(scope_name, this.resolver.current_scope)
                 };
             if (scope_sym.is_valid()) {
                 this.resolver.note_use(scope_sym);
@@ -4298,13 +4307,13 @@ implement trait Walk for struct NameResolver {
             // program, and it is also the base a type-relative answer records - so
             // the stamp is built from the lookup already performed rather than from
             // a second one asking the same question.
-            this.stamp_module_scope(e, node, scope_sym);
+            this.stamp_module_scope(e, node, scope_name, node.scope.span(), scope_sym);
         }
-        // The scope segment's own arguments (`Pair<String, String>::new`) and
+        // The scope segments' own arguments (`Pair<String, String>::new`) and
         // the member's (`Layout::of<Entry<K, V>>`) are written types in their
         // own right; what they name is settled here, where the writing scope
         // is still the current one.
-        this.stamp_type_argument_list(&node.scope_generic_args);
+        this.stamp_path_arguments(&node.scope);
         this.stamp_type_argument_list(&node.generic_args);
         // The trait of an impl-qualified path, `(Beta for P)::make`, is a
         // written type name like the arguments beside it.
@@ -4872,7 +4881,7 @@ type struct NameResolutionPass {
             const claimed: DefId = ctx.resolutions.name(node_e.id, node.scope_res).pending_alias();
             mut alias: TypeAliasDecl* = NameResolutionPass::alias_decl(ctx, claimed);
             mut answer: Res = Res::TypeRelative(ResBase::Def(claimed), 1);
-            if (alias != null && alias.generic_params.length() == 0 && node.scope_generic_args.length() > 0) {
+            if (alias != null && alias.generic_params.length() == 0 && node.scope.leaf_argument_count() > 0) {
                 NameResolutionPass::refuse_alias_type_args(ctx, node_e, node);
                 ctx.resolutions.settle_alias(node_e.id, Res::Err);
                 continue;
@@ -4914,7 +4923,7 @@ type struct NameResolutionPass {
                     }
                     _ => { }
                 }
-                if (with_arguments && node.scope_generic_args.length() == 0) {
+                if (with_arguments && node.scope.leaf_argument_count() == 0) {
                     ctx.resolutions.read_as(node_e.id, Reading::AliasArguments(target));
                 }
                 if (with_arguments || !next.is_valid()) { break; }
@@ -4936,9 +4945,9 @@ type struct NameResolutionPass {
     /// where it is written rather than answered with the alias, which owns
     /// no member.
     static refuse_generic_alias_path(ctx: mut CompilationContext*, e: ExpressionNode*, node: ScopeResolutionExpr*) -> void {
-        const written: string = ctx.resolver.intern_table.resolve(node.scope_name);
+        const written: string = ctx.resolver.intern_table.resolve(node.scope.spelling(ctx.resolver.intern_table));
         const member: string = ctx.resolver.intern_table.resolve(node.member_name);
-        const span: SourceSpan = if (node.scope_span.has_location()) { node.scope_span } else { e.span };
+        const span: SourceSpan = if (node.scope.span().has_location()) { node.scope.span() } else { e.span };
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0233_UNDEFINED_SYMBOL,
             fmt::format("cannot find `%s::%s`: `%s` is a generic type alias, and a path through one is not supported",
                 written, member, written));
@@ -4966,10 +4975,10 @@ type struct NameResolutionPass {
     /// target's arguments, so arguments written on it are too many rather
     /// than a second choice of the target's.
     static refuse_alias_type_args(ctx: mut CompilationContext*, e: ExpressionNode*, node: ScopeResolutionExpr*) -> void {
-        const written: string = ctx.resolver.intern_table.resolve(node.scope_name);
-        const n: i64 = node.scope_generic_args.length();
+        const written: string = ctx.resolver.intern_table.resolve(node.scope.spelling(ctx.resolver.intern_table));
+        const n: i64 = node.scope.leaf_argument_count();
         const plural: string = if (n == 1) { "" } else { "s" };
-        const span: SourceSpan = if (node.scope_span.has_location()) { node.scope_span } else { e.span };
+        const span: SourceSpan = if (node.scope.span().has_location()) { node.scope.span() } else { e.span };
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
             fmt::format("`%s` is a type alias with no type parameters, and %lld type argument%s %s written",
                 written, n, plural, if (n == 1) { "is" } else { "are" }));

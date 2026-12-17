@@ -19,7 +19,7 @@ import compiler::ast::{
     PatternBinding, PatternElement, PatternLiteralFloat, PatternLiteralInt,
     PatternSub, PatternWildcard, PointerAnnotation, PointerMark, PrimitiveAnnotation,
     ProjectionAnnotation, ReferenceAnnotation, statement, ThisTypeAnnotation,
-    TupleAnnotation, TypeAnnotation, TypeofAnnotation
+    TupleAnnotation, TypeAnnotation, TypeofAnnotation, PathSegment, WrittenPath
 };
 import compiler::ast::node_locator::{ annotation_span };
 import compiler::driver::compilation_context::{ CompilationContext };
@@ -543,18 +543,13 @@ implement struct Parser {
                 this.ctx.emit_diagnostic(diag);
                 expr = this.parse_member_access_expr(expr);
             } else if (this.check(TokenType::ColonColon)) {
-                // Scope resolution.  For chained paths like `alpha::utils::run`,
-                // join the prior `ScopeResolutionExpr`'s scope and member into
-                // a single dotted scope name so the full qualifier is
-                // preserved on the new node.  Without this, the parser
-                // collapses `alpha::utils::run` to a node whose `scope_name`
-                // is just `utils`, losing the `alpha` prefix and making it
-                // indistinguishable from a shorthand `utils::run`, which
-                // breaks both the codegen module-graph walk and the
-                // E0154 ambiguity detector.
+                // Scope resolution.  A path continued past its member
+                // (`alpha::utils::run`) makes the member a segment of the new
+                // node's scope, with the type arguments written on it
+                // (`future::Ready::<i32>::new`), so every segment of the
+                // qualifier is kept as written.
                 this.advance();
-                mut scope_name: SymbolStr = SymbolStr::empty();
-                mut carried_gen_args: [mut TypeAnnotation*] = [];
+                mut scope: WrittenPath = WrittenPath::empty();
                 const psr: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(expr);
                 if (psr != null) {
                     // An impl-qualified path names one member of one
@@ -565,31 +560,13 @@ implement struct Parser {
                             "`(Trait for Type)::member` names one member; it cannot be extended with `::`");
                         break;
                     }
-                    const scope_part: string  = this.ctx.intern_table.resolve(psr.scope_name);
-                    const member_part: string = this.ctx.intern_table.resolve(psr.member_name);
-                    if (scope_part.length() > 0) {
-                        scope_name = this.ctx.intern_table.intern(
-                            fmt::format("%s::%s", scope_part, member_part).as_str());
-                    } else {
-                        scope_name = psr.member_name;
-                    }
-                    // Carry the intermediate node's generic args forward as the new
-                    // scope's generic args. In `future::Ready<i32>::new`, the `<i32>`
-                    // was parsed as `future::Ready`'s member generic_args; folding
-                    // `future::Ready` into the scope path must preserve them as the
-                    // new scope's scope_generic_args, or owner-arg inference
-                    // (compute_static_owner_bindings) sees no turbofish and a
-                    // polymorphic-literal arg trips a spurious E0307. Deep-clone since
-                    // `psr` owns its pointees and outlives this fold.
-                    for (mut gi: i64 = 0; gi < psr.generic_args.length(); gi++) {
-                        carried_gen_args.push(TypeAnnotation::clone_ptr(psr.generic_args[gi]));
-                    }
+                    scope = this.continued_scope(psr);
                 } else {
-                    scope_name = this.get_expr_name(expr);
+                    scope.push(this.get_expr_name(expr), expr.span, []);
                 }
                 const head_id: IdentifierExpr* = ExpressionNode::identifier_of(expr);
                 const this_type_head: boolean = head_id != null && head_id.is_this_type_keyword;
-                expr = this.parse_scope_member(scope_name, carried_gen_args, expr.span);
+                expr = this.parse_scope_member(scope, expr.span);
                 ExpressionNode::scope_resolution_of(expr).scope_is_this_type = this_type_head;
             } else if (this.check(TokenType::LBrace)
                        && ExpressionNode::scope_resolution_of(expr) != null
@@ -606,10 +583,7 @@ implement struct Parser {
                 // bare-name path's `is_struct_literal_ahead()` guard, so it
                 // adds no new ambiguity beyond what already applies there.
                 const sr: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(expr);
-                const scope_s: string  = this.ctx.intern_table.resolve(sr.scope_name);
-                const member_s: string = this.ctx.intern_table.resolve(sr.member_name);
-                const qname: SymbolStr = this.ctx.intern_table.intern(
-                    fmt::format("%s::%s", scope_s, member_s).as_str());
+                const qname: SymbolStr = this.path_spelling(sr);
                 // Deep-clone the member generic args; `sr` owns its pointees.
                 mut sl_gen: [mut TypeAnnotation*] = [];
                 for (mut gi: i64 = 0; gi < sr.generic_args.length(); gi++) {
@@ -1194,7 +1168,9 @@ implement struct Parser {
             return this.parse_struct_literal_body(name, gen_args, tok);
         } else if (this.check(TokenType::ColonColon)) {
             this.advance(); // consume '::'
-            head = this.parse_scope_member(name, gen_args, this.span_from_token(tok));
+            mut scope: WrittenPath = WrittenPath::empty();
+            scope.push(name, this.span_from_token(tok), gen_args);
+            head = this.parse_scope_member(scope, this.span_from_token(tok));
         } else {
             // The args are attached to the identifier so the monomorphizer can
             // instantiate the named template for them and codegen can
@@ -1213,8 +1189,9 @@ implement struct Parser {
         // Check for scope resolution without generic args: Name::member
         if (this.check(TokenType::ColonColon)) {
             this.advance(); // consume '::'
-            const no_gen_args: [mut TypeAnnotation*] = [];
-            expr = this.parse_scope_member(name, no_gen_args, this.span_from_token(tok));
+            mut scope: WrittenPath = WrittenPath::empty();
+            scope.push(name, this.span_from_token(tok), []);
+            expr = this.parse_scope_member(scope, this.span_from_token(tok));
         }
 
         // Check for struct literal: Name { field: value }
@@ -1234,10 +1211,7 @@ implement struct Parser {
             mut lit_gen: [mut TypeAnnotation*] = [];
             const sr: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(expr);
             if (sr != null) {
-                const scope_s: string  = this.ctx.intern_table.resolve(sr.scope_name);
-                const member_s: string = this.ctx.intern_table.resolve(sr.member_name);
-                lit_name = this.ctx.intern_table.intern(
-                    fmt::format("%s::%s", scope_s, member_s).as_str());
+                lit_name = this.path_spelling(sr);
                 // Deep-clone: `sr` owns its `generic_args` pointees; a shallow
                 // alias would let both `sr` and the struct literal free the
                 // same nodes. Mirrors the `new Type {}` clone at the heap path.
@@ -1535,7 +1509,9 @@ implement struct Parser {
             return null;
         }
         this.advance(); // consume '::'
-        const sr: mut ExpressionNode* = this.parse_scope_member(scope_name, scope_args, head_span);
+        mut scope: WrittenPath = WrittenPath::empty();
+        scope.push(scope_name, head_span, scope_args);
+        const sr: mut ExpressionNode* = this.parse_scope_member(scope, head_span);
         ExpressionNode::scope_resolution_of(sr).set_impl_trait(trait_ann);
         return sr;
     }
@@ -1689,16 +1665,14 @@ implement struct Parser {
     ///
     /// A keyword is accepted as a segment because `new Enum::new` is legal -
     /// a variant may be spelled with one.
-    append_path_segments(mut &this, path: string) -> string {
-        mut out: string = path;
+    append_path_segments(mut &this, path: mut &WrittenPath) -> void {
         while (this.check(TokenType::ColonColon)
                && (this.peek_at(1).kind == TokenType::Identifier
                    || this.peek_at(1).kind.is_keyword())) {
             this.advance();
             const seg_tok: Token = this.advance();
-            out = fmt::format("%s::%s", out, seg_tok.lexeme).into_raw();
+            path.push(this.intern_lexeme(seg_tok), this.span_from_token(seg_tok), []);
         }
-        return out;
     }
 
     /// `new T`, `new E::V`, `new T { .. }`, `new T[n]` and `new Path(args)`.
@@ -1722,12 +1696,10 @@ implement struct Parser {
         // is spelled - the same rule every other path in the language follows.
         // Deciding at the parser is what made `new Lib::Widget` take `Lib` as
         // the type and fail in codegen.
-        mut path: string = this.append_path_segments(type_tok.lexeme);
-        // The path's last segment and the last token before its `::`, for the
-        // callee of `new Path(args)`.
-        mut leaf_tok: Token = this.peek_at(-1);
-        mut scope_end_tok: Token = this.peek_at(-3);
-        mut new_e: mut ExpressionNode* = ExpressionNode::new_expr(this.ctx.intern(path), this.span_from_token(start));
+        mut path: WrittenPath = WrittenPath::empty();
+        path.push(this.intern_lexeme(type_tok), this.span_from_token(type_tok), []);
+        this.append_path_segments(&path);
+        mut new_e: mut ExpressionNode* = ExpressionNode::new_expr(SymbolStr::empty(), this.span_from_token(start));
         mut node: mut NewExpr* = ExpressionNode::new_of(new_e);
 
         // Optional generic args on the type: `new Type<T> { .. }`.  The
@@ -1741,41 +1713,36 @@ implement struct Parser {
         // `new Option<i64>::Some(41)`, `new Cell<i32>::make(1)`.  The path is
         // continued here for the same reason it is not decided at all - the
         // segments are recorded and the split is resolution's.
-        const before_tail: i64 = this.pos;
-        path = this.append_path_segments(path);
-        const args_on_scope: boolean = this.pos != before_tail;
-        if (args_on_scope) {
-            leaf_tok = this.peek_at(-1);
-            scope_end_tok = this.peek_at(-3);
-        }
-        node.type_name = this.ctx.intern(path);
+        const before_tail: i64 = path.length();
+        this.append_path_segments(&path);
+        const args_on_scope: boolean = path.length() != before_tail;
+        node.type_name = path.spelling(this.ctx.intern_table);
 
         if (this.check(TokenType::LParen)) {
             // `new Path(args)` places the value of the call `Path(args)`,
             // written as an expression writes it, so the call is resolved,
             // checked and lowered as every call is: a variant, a static
             // method, a function.  Generic arguments written before the last
-            // segment are its scope's (`Option<i64>::Some`), on the last
-            // segment the callee's.
-            const leaf_span: SourceSpan = this.span_from_token(leaf_tok);
-            const type_span: SourceSpan = Parser::merge_spans(this.span_from_token(type_tok), leaf_span);
+            // segment are the segment's they follow (`Option<i64>::Some`),
+            // on the last segment the callee's.
+            const leaf_span: SourceSpan = path.segments[path.length() - 1].span;
+            const type_span: SourceSpan = path.span();
             mut callee: mut ExpressionNode* = null;
             mut call_gen_args: [mut TypeAnnotation*] = [];
-            if (Str::new(path).contains("::")) {
-                callee = ExpressionNode::scope_resolution_expr(
-                    this.ctx.intern(QualifiedName::parent_of(path)),
-                    this.ctx.intern(QualifiedName::leaf_of(path)), type_span);
-                mut sr: mut ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(callee);
-                sr.set_segment_spans(
-                    Parser::merge_spans(this.span_from_token(type_tok), this.span_from_token(scope_end_tok)),
-                    leaf_span);
+            if (path.length() > 1) {
+                mut scope: WrittenPath = WrittenPath::empty();
+                for (mut i: i64 = 0; i < path.length() - 1; i++) {
+                    scope.push(path.segments[i].name, path.segments[i].span, []);
+                }
                 if (args_on_scope) {
-                    sr.set_scope_generic_args(gen_args);
+                    scope.segments[before_tail - 1].type_args = gen_args;
+                    callee = ExpressionNode::written_path_expr(scope, path.leaf(), leaf_span, type_span);
                 } else {
-                    sr.set_generic_args(gen_args);
+                    callee = ExpressionNode::written_path_expr(scope, path.leaf(), leaf_span, type_span);
+                    ExpressionNode::scope_resolution_of(callee).set_generic_args(gen_args);
                 }
             } else {
-                callee = ExpressionNode::identifier_expr(this.ctx.intern(path), type_span);
+                callee = ExpressionNode::identifier_expr(path.head(), type_span);
                 call_gen_args = gen_args;
             }
             mut call: mut ExpressionNode* = ExpressionNode::call_expr(callee, type_span);
@@ -2328,22 +2295,19 @@ implement struct Parser {
         // `path_end_tok` tracks the last segment of the enum-path portion so
         // the LSP can span the path (`Option` / `A::B`) apart from the
         // variant (`Some` / `C`).
-        mut enum_path: string = first_tok.lexeme;
-        mut path_end_tok: Token = first_tok;
+        mut enum_path: WrittenPath = WrittenPath::empty();
+        enum_path.push(this.intern_lexeme(first_tok), this.span_from_token(first_tok), []);
         while (this.check(TokenType::ColonColon)) {
-            enum_path = fmt::format("%s::%s", enum_path, variant_tok.lexeme).into_raw();
-            path_end_tok = variant_tok;
+            enum_path.push(this.intern_lexeme(variant_tok), this.span_from_token(variant_tok), []);
             this.advance(); // consume '::'
             variant_tok = this.consume(TokenType::Identifier, "variant name");
         }
 
         mut node: mut Pattern* = Pattern::enum_variant(
-            this.ctx.intern(enum_path), this.intern_lexeme(variant_tok), this.span_from_token(start));
+            enum_path.spelling(this.ctx.intern_table), this.intern_lexeme(variant_tok), this.span_from_token(start));
         mut pat: mut EnumPattern* = node.enum_payload();
-        pat.set_segment_spans(
-            Parser::merge_spans(this.span_from_token(first_tok),
-                                    this.span_from_token(path_end_tok)),
-            this.span_from_token(variant_tok));
+        pat.set_segment_spans(enum_path.span(), this.span_from_token(variant_tok));
+        pat.enum_path = enum_path;
 
         // Optional destructuring: Variant(a, b, _)
         if (this.check(TokenType::LParen)) {
@@ -2612,12 +2576,38 @@ implement struct Parser {
 
     // Scope Resolution Helper
 
+    /// `sr`'s whole path, its scope's segments and its member joined by
+    /// `::`: the type a struct literal written after it names.
+    path_spelling(&this, sr: ScopeResolutionExpr*) -> SymbolStr {
+        const scope_s: string  = this.ctx.intern_table.resolve(sr.scope.spelling(this.ctx.intern_table));
+        const member_s: string = this.ctx.intern_table.resolve(sr.member_name);
+        return this.ctx.intern_table.intern(fmt::format("%s::%s", scope_s, member_s).as_str());
+    }
+
+    /// The scope of a path continued past `psr`'s member: `psr`'s scope with
+    /// its member as one more segment, carrying the type arguments written
+    /// on it.  A scope whose one segment has no name (the member followed an
+    /// expression that is no name) is not kept.  The type arguments are
+    /// copied, since `psr` owns its own.
+    continued_scope(&this, psr: ScopeResolutionExpr*) -> WrittenPath {
+        mut scope: WrittenPath = WrittenPath::empty();
+        const unnamed: boolean = psr.scope.length() == 1 && !psr.scope.head().is_valid();
+        if (!unnamed) {
+            for (mut i: i64 = 0; i < psr.scope.length(); i++) {
+                const segment: PathSegment* = &psr.scope.segments[i];
+                scope.push(segment.name, segment.span, TypeAnnotation::clone_list(&segment.type_args));
+            }
+        }
+        scope.push(psr.member_name, psr.member_span, TypeAnnotation::clone_list(&psr.generic_args));
+        return scope;
+    }
+
     /// Consume a member name after '::' has already been consumed, create a
     /// ScopeResolutionExpr, and parse any generic args on the member.
-    /// `scope_name`       - the left-hand identifier (e.g. "Foo" in Foo::bar)
-    /// `scope_gen_args`   - generic args on the scope (e.g. <T> in Foo<T>::bar), empty if none
-    /// `start_span`       - span of the left-hand side (for merged span)
-    parse_scope_member(mut &this, scope_name: SymbolStr, scope_gen_args: [mut TypeAnnotation*], start_span: SourceSpan) -> mut ExpressionNode* {
+    /// `scope`      - the segments before the `::` as written, each with its
+    ///                own type arguments (`Foo::<T>` in `Foo::<T>::bar`)
+    /// `start_span` - span of the left-hand side (for merged span)
+    parse_scope_member(mut &this, scope: WrittenPath, start_span: SourceSpan) -> mut ExpressionNode* {
         // Accept identifiers and any keyword as member names after '::'.
         // Keywords like `new`, `default`, `function`, `optional`, `type`
         // can all be used as static method / variant names.
@@ -2630,16 +2620,8 @@ implement struct Parser {
         const member_name: SymbolStr = this.intern_lexeme(member_tok);
         const member_span: SourceSpan = this.span_from_token(member_tok);
         const span: SourceSpan = Parser::merge_spans(start_span, member_span);
-        const sr_e: mut ExpressionNode* = ExpressionNode::scope_resolution_expr(scope_name, member_name, span);
+        const sr_e: mut ExpressionNode* = ExpressionNode::written_path_expr(scope, member_name, member_span, span);
         mut sr: mut ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(sr_e);
-        // Record the scope/member token spans separately so LSP hover can
-        // resolve each side of `Scope::member` independently.
-        sr.set_segment_spans(start_span, member_span);
-
-        // Set scope-level generic args if present (e.g. Foo<T>::bar)
-        if (scope_gen_args.length() > 0) {
-            sr.set_scope_generic_args(scope_gen_args);
-        }
 
         // Generic args on the member itself: `Foo::bar::<U>`.
         if (this.at_turbofish()) {
