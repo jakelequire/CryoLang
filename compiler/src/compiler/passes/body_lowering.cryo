@@ -5,6 +5,7 @@ namespace compiler::passes::body_lowering;
 import compiler::ast::bodies::{ Body };
 import compiler::ast::node_arena::{ cryo_alloc_arena_set_active };
 import compiler::ast::declaration::{ VarDecl };
+import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::driver::compile_mode::{ BodyPipeline, EmittedForm };
@@ -14,6 +15,9 @@ import compiler::hir::printer::{ HirPrinter };
 import compiler::mir::body::{ MirBody };
 import compiler::mir::builder::{ MirBuilder };
 import compiler::mir::elaboration::{ DropElaboration };
+import compiler::mir::initialization::{ InitializationWalk, MoveEffects };
+import compiler::mir::move_paths::{ MovePaths };
+import compiler::mir::ownership_check::{ OwnershipCheck };
 import compiler::mir::printer::{ MirPrinter };
 import compiler::mir::verifier::{ MirVerifier };
 import compiler::modules::module_graph::{ ModuleInfo };
@@ -44,7 +48,7 @@ type struct BodyLoweringPass {
         for (mut i: i64 = 0; i < globals.length(); i++) { pass.take(HirLowering::lower_global(ctx, globals[i])); }
         const bodies: &Slice<Body> = ctx.bodies.of_module(ctx.active_module_index);
         for (mut i: i64 = 0; i < bodies.length(); i++) {
-            if (bodies[i].has_code(ctx.generic_registry)) { pass.take(HirLowering::lower_function(ctx, bodies[i].declaration())); }
+            if (bodies[i].has_code(ctx.generic_registry) && !ctx.bodies.is_refused(&bodies[i])) { pass.take(HirLowering::lower_function(ctx, bodies[i].declaration())); }
         }
         match (form) {
             Option::Some(extension) => { pass.write(extension); }
@@ -77,10 +81,8 @@ type struct BodyLoweringPass {
     private lower(mut &this, source: HirBody*) -> void {
         mut body: MirBody = MirBuilder::build(this.ctx, source);
         MirVerifier::check(this.ctx, &body);
-        if (!this.ctx.options.mir_phase.drops_are_conditional()) {
-            DropElaboration::run(this.ctx, &body);
-            MirVerifier::check(this.ctx, &body);
-        }
+        if (!this.settle_ownership(source, &body)) { return; }
+        if (!this.ctx.options.mir_phase.drops_are_conditional()) { MirVerifier::check(this.ctx, &body); }
         match (this.ctx.options.emitted_form) {
             EmittedForm::Mir => { this.text.append(MirPrinter::print(this.ctx, &body)); }
             _                => { }
@@ -89,6 +91,30 @@ type struct BodyLoweringPass {
             BodyPipeline::Mir  => { this.ctx.mir_bodies.add(body); }
             BodyPipeline::Tree => { }
         }
+    }
+
+    /// Report what ownership refuses in `body` and in the lambdas written in
+    /// it, and decide the releases of each that has nothing refused, unless
+    /// they are to stay conditional; whether nothing was refused.
+    private settle_ownership(mut &this, source: HirBody*, body: mut MirBody*) -> boolean {
+        mut refused: [Diagnostic] = [];
+        {
+            const paths: MovePaths = MovePaths::of(this.ctx, body);
+            const effects: MoveEffects = MoveEffects::of(body, &paths);
+            const walk: InitializationWalk = InitializationWalk::over(body, &paths, &effects);
+            OwnershipCheck::run(this.ctx, source, body, &walk, &refused);
+            if (refused.is_empty() && !this.ctx.options.mir_phase.drops_are_conditional()) { DropElaboration::run(this.ctx, body, &walk); }
+        }
+        mut accepted: boolean = refused.is_empty();
+        refused.reverse();
+        loop {
+            match (refused.pop()) {
+                Option::Some(diagnostic) => { this.ctx.diagnostics.emit(diagnostic); }
+                Option::None             => { break; }
+            }
+        }
+        for (mut i: i64 = 0; i < body.nested.length(); i++) { accepted = this.settle_ownership(&source.nested[i], &body.nested[i]) && accepted; }
+        return accepted;
     }
 
     /// Write the module's text beside its objects.

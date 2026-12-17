@@ -5,7 +5,7 @@ namespace compiler::mir::initialization;
 
 import compiler::mir::body::{ MirBlock, MirBody, MirLocalId };
 import compiler::mir::dataflow::{ Flow, FlowAnalysis, FlowJoin };
-import compiler::mir::instruction::{ MirOperand };
+import compiler::mir::instruction::{ MirOperand, MirOperands };
 import compiler::mir::move_paths::{ MoveEffect, MovePathId, MovePaths };
 import compiler::utils::bit_set::{ BitSet };
 
@@ -18,33 +18,56 @@ type struct MirPoint {
 
 /// What each instruction of a body does to its paths.
 type struct MoveEffects {
-    statements:  [[[MoveEffect]]];
-    terminators: [[MoveEffect]];
-    /// What the end of each block does besides when it goes on without
+    /// Those of each instruction, one after another's: a block's statements,
+    /// its end, and what its end does besides when it goes on without
     /// unwinding.
-    completions: [[MoveEffect]];
+    private effects: [MoveEffect];
+    /// Where the effects of each of these start, and after the last the
+    /// number of them all.
+    private starts:  [i64];
+    /// By block, the position in `starts` of its first; after the last
+    /// block, one past the last of them.
+    private blocks:  [i64];
 
     static of(body: MirBody*, paths: &MovePaths) -> MoveEffects {
-        mut made: MoveEffects = MoveEffects { statements: [], terminators: [], completions: [] };
+        mut made: MoveEffects = MoveEffects { effects: [], starts: [0], blocks: [0] };
         for (mut b: i64 = 0; b < body.blocks.length(); b++) {
             const block: &MirBlock = &body.blocks[b];
-            mut statements: [[MoveEffect]] = [];
-            for (mut s: i64 = 0; s < block.statements.length(); s++) { statements.push(paths.effects_of_statement(&block.statements[s].kind)); }
-            made.statements.push(statements);
-            made.terminators.push(paths.effects_of_terminator(&block.terminator.kind));
-            made.completions.push(paths.effects_of_completion(&block.terminator.kind));
+            for (mut s: i64 = 0; s < block.statements.length(); s++) {
+                paths.effects_of_statement(&block.statements[s].kind, &made.effects);
+                made.starts.push(made.effects.length());
+            }
+            paths.effects_of_terminator(&block.terminator.kind, &made.effects);
+            made.starts.push(made.effects.length());
+            paths.effects_of_completion(&block.terminator.kind, &made.effects);
+            made.starts.push(made.effects.length());
+            made.blocks.push(made.starts.length() - 1);
         }
         made.fill(body, paths);
         return made;
     }
 
+    /// What the statement at `position` of `block` does, or the block's end
+    /// one past the last of them.
+    at(&this, block: i64, position: i64) -> &Slice<MoveEffect> { return this.listed(this.blocks[block] + position); }
+
+    terminator(&this, block: i64) -> &Slice<MoveEffect> { return this.listed(this.blocks[block + 1] - 2); }
+
+    /// What the end of `block` does besides when it goes on without
+    /// unwinding.
+    completion(&this, block: i64) -> &Slice<MoveEffect> { return this.listed(this.blocks[block + 1] - 1); }
+
+    statement_count(&this, block: i64) -> i64 { return this.blocks[block + 1] - this.blocks[block] - 2; }
+
+    private listed(&this, which: i64) -> &Slice<MoveEffect> { return this.effects.as_slice().subslice(this.starts[which], this.starts[which + 1]); }
+
     /// Each place lent to what may fill it, and no part of which was moved
     /// away on some way there, is given its value.
     private fill(mut &this, body: MirBody*, paths: &MovePaths) -> void {
         mut filled: [MirPoint] = [];
-        for (mut b: i64 = 0; b < this.statements.length(); b++) {
-            for (mut s: i64 = 0; s < this.statements[b].length(); s++) {
-                if (MoveEffects::lent(&this.statements[b][s]).is_some()) { filled.push(MirPoint { block: b, position: s }); }
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            for (mut s: i64 = 0; s < this.statement_count(b); s++) {
+                if (this.lent(b, s).is_some()) { filled.push(MirPoint { block: b, position: s }); }
             }
         }
         if (filled.is_empty()) { return; }
@@ -54,17 +77,24 @@ type struct MoveEffects {
         for (mut i: i64 = filled.length() - 1; i >= 0; i--) {
             if (!flow.start(filled[i].block, &gone)) { continue; }
             for (mut s: i64 = 0; s < filled[i].position; s++) { taken.statement(&gone, filled[i].block, s); }
-            const path: MovePathId = MoveEffects::lent(&this.statements[filled[i].block][filled[i].position]).unwrap();
+            const path: MovePathId = this.lent(filled[i].block, filled[i].position).unwrap();
             if (paths.holds_any_owner(&gone, path)) { filled.remove(i); }
         }
         for (mut i: i64 = 0; i < filled.length(); i++) {
-            const effects: mut &[MoveEffect] = &this.statements[filled[i].block][filled[i].position];
-            const path: MovePathId = MoveEffects::lent(effects).unwrap();
-            effects.push(MoveEffect::Gains(path));
+            const which: i64 = this.blocks[filled[i].block] + filled[i].position;
+            for (mut e: i64 = this.starts[which]; e < this.starts[which + 1]; e++) {
+                match (this.effects[e]) {
+                    MoveEffect::Lends(path) => { this.effects[e] = MoveEffect::Gains(path); }
+                    _                       => { }
+                }
+            }
         }
     }
 
-    private static lent(effects: &[MoveEffect]) -> Option<MovePathId> {
+    /// The path the statement at `position` of `block` lends, if it lends
+    /// one.
+    private lent(&this, block: i64, position: i64) -> Option<MovePathId> {
+        const effects: &Slice<MoveEffect> = this.at(block, position);
         for (mut i: i64 = 0; i < effects.length(); i++) {
             match (effects[i]) {
                 MoveEffect::Lends(path) => { return Option::Some(path); }
@@ -82,9 +112,9 @@ type struct MovedAway {
     paths:   MovePaths*;
     effects: MoveEffects*;
 
-    private follow(&this, gone: mut &BitSet, operands: [MirOperand*], effects: &[MoveEffect]) -> void {
+    private follow(&this, gone: mut &BitSet, operands: MirOperands, effects: &Slice<MoveEffect>) -> void {
         for (mut i: i64 = 0; i < operands.length(); i++) {
-            const moved: [MoveEffect] = this.paths.effects_of_operand(operands[i]);
+            const moved: [MoveEffect] = this.paths.effects_of_operand(operands.at(i));
             for (mut e: i64 = 0; e < moved.length(); e++) {
                 match (moved[e]) {
                     MoveEffect::Loses(path) => { this.paths.apply(gone, MoveEffect::Gains(path)); }
@@ -94,9 +124,9 @@ type struct MovedAway {
         }
         for (mut e: i64 = 0; e < effects.length(); e++) {
             match (effects[e]) {
-                MoveEffect::Gains(path)                           => { this.paths.apply(gone, MoveEffect::Loses(path)); }
-                MoveEffect::Loses(path) if (operands.is_empty())  => { this.paths.apply(gone, MoveEffect::Loses(path)); }
-                _                                                 => { }
+                MoveEffect::Gains(path)                             => { this.paths.apply(gone, MoveEffect::Loses(path)); }
+                MoveEffect::Loses(path) if (operands.length() == 0) => { this.paths.apply(gone, MoveEffect::Loses(path)); }
+                _                                                   => { }
             }
         }
     }
@@ -108,14 +138,14 @@ implement trait FlowAnalysis for MovedAway {
     entry(&this) -> BitSet { return BitSet::empty(this.paths.paths.length()); }
 
     statement(&this, held: mut &BitSet, block: i64, position: i64) -> void {
-        this.follow(held, this.body.blocks[block].statements[position].kind.operands(), &this.effects.statements[block][position]);
+        this.follow(held, this.body.blocks[block].statements[position].kind.operands(), this.effects.at(block, position));
     }
 
     terminator(&this, held: mut &BitSet, block: i64) -> void {
-        this.follow(held, this.body.blocks[block].terminator.kind.operands(), &this.effects.terminators[block]);
+        this.follow(held, this.body.blocks[block].terminator.kind.operands(), this.effects.terminator(block));
     }
 
-    completed(&this, held: mut &BitSet, block: i64) -> void { this.follow(held, [], &this.effects.completions[block]); }
+    completed(&this, held: mut &BitSet, block: i64) -> void { this.follow(held, MirOperands::none(), this.effects.completion(block)); }
 }
 
 /// The paths that hold their values, followed through a body.
@@ -126,7 +156,7 @@ type struct Initialization {
     /// How what holds on several ways to a block meets.
     meeting: FlowJoin;
 
-    private follow(&this, held: mut &BitSet, effects: &[MoveEffect]) -> void {
+    private follow(&this, held: mut &BitSet, effects: &Slice<MoveEffect>) -> void {
         for (mut i: i64 = 0; i < effects.length(); i++) { this.paths.apply(held, effects[i]); }
     }
 }
@@ -143,12 +173,12 @@ implement trait FlowAnalysis for Initialization {
     }
 
     statement(&this, held: mut &BitSet, block: i64, position: i64) -> void {
-        this.follow(held, &this.effects.statements[block][position]);
+        this.follow(held, this.effects.at(block, position));
     }
 
-    terminator(&this, held: mut &BitSet, block: i64) -> void { this.follow(held, &this.effects.terminators[block]); }
+    terminator(&this, held: mut &BitSet, block: i64) -> void { this.follow(held, this.effects.terminator(block)); }
 
-    completed(&this, held: mut &BitSet, block: i64) -> void { this.follow(held, &this.effects.completions[block]); }
+    completed(&this, held: mut &BitSet, block: i64) -> void { this.follow(held, this.effects.completion(block)); }
 }
 
 /// What is known of the paths of a body at one point of it.
@@ -177,6 +207,8 @@ type struct InitializationWalk {
         };
     }
 
+    paths(&this) -> MovePaths* { return this.surely.paths; }
+
     /// That no path holds its value.
     nothing(&this) -> Held {
         const size: i64 = this.surely.paths.paths.length();
@@ -200,13 +232,7 @@ type struct InitializationWalk {
         this.possibly.terminator(&held.possibly, block);
     }
 
-    /// What the statement at `position` of `block` does, or the block's end
-    /// one past the last of them.
-    effects_at(&this, block: i64, position: i64) -> &[MoveEffect] {
-        const effects: MoveEffects* = this.surely.effects;
-        if (position == effects.statements[block].length()) { return &effects.terminators[block]; }
-        return &effects.statements[block][position];
-    }
+    effects(&this) -> MoveEffects* { return this.surely.effects; }
 
     apply(&this, held: mut &Held, effect: MoveEffect) -> void {
         this.surely.paths.apply(&held.surely, effect);
@@ -217,7 +243,7 @@ type struct InitializationWalk {
     finish(&this, block: i64) -> Held {
         mut held: Held = this.nothing();
         this.start(block, &held);
-        for (mut s: i64 = 0; s < this.surely.effects.statements[block].length(); s++) { this.statement(&held, block, s); }
+        for (mut s: i64 = 0; s < this.surely.effects.statement_count(block); s++) { this.statement(&held, block, s); }
         return held;
     }
 }

@@ -121,11 +121,6 @@ type enum MirOperand {
 }
 
 implement enum MirOperand {
-    /// Add each of `operands` to `read`.
-    private static each(operands: &[MirOperand], read: mut &[MirOperand*]) -> void {
-        for (mut i: i64 = 0; i < operands.length(); i++) { read.push(&operands[i]); }
-    }
-
     /// The place it reads, if it reads one.
     place(&this) -> Option<MirPlace> {
         return match (this) {
@@ -142,6 +137,44 @@ implement enum MirOperand {
             MirOperand::Take(place)        => { MirOperand::Take(place.same()) }
             MirOperand::Constant(constant) => { MirOperand::Constant(constant) }
         };
+    }
+}
+
+/// The operands an instruction reads, in order, where they stand in it:
+/// those that have a place of their own, then those it keeps in a list.
+type struct MirOperands {
+    private own:      [MirOperand*; 3];
+    private count:    i64;
+    private listed:   [MirOperand]*;
+    private assembly: MirAssembly*;
+
+    static none() -> MirOperands {
+        return MirOperands { own: [null, null, null], count: 0, listed: null, assembly: null };
+    }
+
+    static one(operand: &MirOperand) -> MirOperands { return MirOperands::none().and(operand); }
+
+    private static list(operands: &[MirOperand]) -> MirOperands {
+        mut read: MirOperands = MirOperands::none();
+        read.listed = operands;
+        return read;
+    }
+
+    private and(&this, operand: &MirOperand) -> MirOperands {
+        mut read: MirOperands = *this;
+        read.own[read.count] = operand;
+        read.count += 1;
+        return read;
+    }
+
+    length(&this) -> i64 {
+        if (this.assembly != null) { return this.assembly.read_count(); }
+        return this.count + if (this.listed == null) { 0 } else { this.listed.length() };
+    }
+
+    at(&this, position: i64) -> MirOperand* {
+        if (this.assembly != null) { return this.assembly.read_at(position); }
+        return if (position < this.count) { this.own[position] } else { &(*this.listed)[position - this.count] };
     }
 }
 
@@ -235,21 +268,16 @@ type enum MirAggregateKind {
 
 implement enum MirRvalue {
     /// The operands it reads, in order.
-    operands(&this) -> [MirOperand*] {
-        mut read: [MirOperand*] = [];
-        match (this) {
+    operands(&this) -> MirOperands {
+        return match (this) {
             MirRvalue::Use(operand) | MirRvalue::Unary(_, operand) | MirRvalue::Convert(operand, _) | MirRvalue::Repeat(operand) => {
-                read.push(&operand);
+                MirOperands::one(&operand)
             }
-            MirRvalue::Binary(_, left, right) | MirRvalue::CheckedBinary(_, left, right) => {
-                read.push(&left);
-                read.push(&right);
-            }
-            MirRvalue::Aggregate(_, operands) | MirRvalue::Intrinsic(_, _, operands) => { MirOperand::each(&operands, &read); }
+            MirRvalue::Binary(_, left, right) | MirRvalue::CheckedBinary(_, left, right) => { MirOperands::one(&left).and(&right) }
+            MirRvalue::Aggregate(_, operands) | MirRvalue::Intrinsic(_, _, operands)     => { MirOperands::list(&operands) }
             MirRvalue::AddressOf(_) | MirRvalue::Discriminant(_) | MirRvalue::SizeOf(_) | MirRvalue::AlignOf(_)
-            | MirRvalue::StorageSizeOf(_) => { }
-        }
-        return read;
+            | MirRvalue::StorageSizeOf(_) => { MirOperands::none() }
+        };
     }
 }
 
@@ -276,21 +304,16 @@ type enum MirStatementKind {
 
 implement enum MirStatementKind {
     /// The operands it reads, in order.
-    operands(&this) -> [MirOperand*] {
-        mut read: [MirOperand*] = [];
-        match (this) {
-            MirStatementKind::Assign(_, value)   => { return value.operands(); }
+    operands(&this) -> MirOperands {
+        return match (this) {
+            MirStatementKind::Assign(_, value)   => { value.operands() }
             MirStatementKind::Assembly(assembly) => {
-                for (mut i: i64 = 0; i < assembly.operands.length(); i++) {
-                    match (&assembly.operands[i].value) {
-                        MirAssemblyValue::Read(operand) => { read.push(&operand); }
-                        MirAssemblyValue::Write(_) | MirAssemblyValue::ReadWrite(_) => { }
-                    }
-                }
+                mut read: MirOperands = MirOperands::none();
+                read.assembly = &assembly;
+                read
             }
-            _ => { }
-        }
-        return read;
+            _ => { MirOperands::none() }
+        };
     }
 
     is_nothing(&this) -> boolean {
@@ -306,6 +329,33 @@ type struct MirAssembly {
     pieces:   [AssemblyPiece];
     operands: [MirAssemblyOperand];
     clobbers: [string];
+
+    /// How many of `operands` are only read.
+    private read_count(&this) -> i64 {
+        mut count: i64 = 0;
+        for (mut i: i64 = 0; i < this.operands.length(); i++) {
+            match (&this.operands[i].value) {
+                MirAssemblyValue::Read(_) => { count++; }
+                MirAssemblyValue::Write(_) | MirAssemblyValue::ReadWrite(_) => { }
+            }
+        }
+        return count;
+    }
+
+    /// The one at `position` among those.
+    private read_at(&this, position: i64) -> MirOperand* {
+        mut before: i64 = 0;
+        for (mut i: i64 = 0; i < this.operands.length(); i++) {
+            match (&this.operands[i].value) {
+                MirAssemblyValue::Read(operand) => {
+                    if (before == position) { return &operand; }
+                    before++;
+                }
+                MirAssemblyValue::Write(_) | MirAssemblyValue::ReadWrite(_) => { }
+            }
+        }
+        return null;
+    }
 }
 
 type struct MirAssemblyOperand {
@@ -346,31 +396,26 @@ type enum MirTerminatorKind {
 
 implement enum MirTerminatorKind {
     /// The operands it reads, in order.
-    operands(&this) -> [MirOperand*] {
-        mut read: [MirOperand*] = [];
-        match (this) {
-            MirTerminatorKind::Switch(choice) => { read.push(&choice.value); }
+    operands(&this) -> MirOperands {
+        return match (this) {
+            MirTerminatorKind::Switch(choice) => { MirOperands::one(&choice.value) }
             MirTerminatorKind::Call(call)     => {
+                const given: MirOperands = MirOperands::list(&call.arguments);
                 match (&call.callee) {
-                    MirCallee::Value(callee) => { read.push(&callee); }
-                    _                        => { }
+                    MirCallee::Value(callee) => { given.and(&callee) }
+                    _                        => { given }
                 }
-                MirOperand::each(&call.arguments, &read);
             }
             MirTerminatorKind::Assert(made)   => {
-                read.push(&made.condition);
+                const asked: MirOperands = MirOperands::one(&made.condition);
                 match (&made.check) {
-                    MirCheck::Bounds(index, length) => {
-                        read.push(&index);
-                        read.push(&length);
-                    }
-                    MirCheck::ShiftAmount(amount, _) => { read.push(&amount); }
-                    _ => { }
+                    MirCheck::Bounds(index, length)  => { asked.and(&index).and(&length) }
+                    MirCheck::ShiftAmount(amount, _) => { asked.and(&amount) }
+                    _                                => { asked }
                 }
             }
-            _ => { }
-        }
-        return read;
+            _ => { MirOperands::none() }
+        };
     }
 
     /// What a panic in it does; none for one that cannot panic.

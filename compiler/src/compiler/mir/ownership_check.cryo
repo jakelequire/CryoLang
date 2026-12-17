@@ -16,7 +16,7 @@ import compiler::mir::borrow_check::{ BorrowCheck };
 import compiler::mir::move_out_check::{ MoveOutCheck };
 import compiler::mir::initialization::{ Held, InitializationWalk, MirPoint, MoveEffects };
 import compiler::mir::instruction::{
-    MirAssemblyValue, MirOperand, MirPlace, MirProjection, MirRvalue, MirStatementKind, MirTerminatorKind
+    MirAssemblyValue, MirOperand, MirOperands, MirPlace, MirProjection, MirRvalue, MirStatementKind, MirTerminatorKind
 };
 import compiler::mir::move_paths::{ MoveEffect, MoveLookup, MovePathId, MovePaths };
 import compiler::types::{ TypeKind };
@@ -64,22 +64,21 @@ type struct OwnershipCheck {
     paths:  MovePaths*;
     /// What may not be moved out of where it is, whatever the flow.
     kept:   MoveOutCheck*;
-    walk:   InitializationWalk;
+    walk:   InitializationWalk*;
     /// In the order of the source.
     found:  [OwnershipReport];
 
-    /// Add what is refused in `body`, built from `source`, and in the
-    /// lambdas written in it to `refused`.
-    static run(ctx: mut CompilationContext*, source: HirBody*, body: MirBody*, refused: mut &[Diagnostic]) -> void {
-        const paths: MovePaths = MovePaths::of(ctx, body);
-        const effects: MoveEffects = MoveEffects::of(body, &paths);
+    /// Add what is refused in `body`, built from `source`, to `refused`;
+    /// `walk` knows what holds its value in it.
+    static run(ctx: mut CompilationContext*, source: HirBody*, body: MirBody*, walk: InitializationWalk*, refused: mut &[Diagnostic]) -> void {
         const kept: MoveOutCheck = MoveOutCheck::over(ctx, source, body);
         mut check: OwnershipCheck = OwnershipCheck {
-            ctx: ctx, source: source, body: body, paths: &paths, kept: &kept, walk: InitializationWalk::over(body, &paths, &effects), found: [],
+            ctx: ctx, source: source, body: body, paths: walk.paths(), kept: &kept, walk: walk, found: [],
         };
+        mut held: Held = walk.nothing();
         for (mut b: i64 = 0; b < body.blocks.length(); b++) {
             // What unwinds only releases.
-            if (!body.blocks[b].cleanup) { check.block(b); }
+            if (!body.blocks[b].cleanup) { check.block(b, &held); }
         }
         for (mut i: i64 = 0; i < kept.refused.length(); i++) { refused.push(kept.refused[i].diagnostic.clone()); }
         check.found.reverse();
@@ -93,18 +92,16 @@ type struct OwnershipCheck {
             }
         }
         BorrowCheck::run(ctx, source, body, refused);
-        for (mut i: i64 = 0; i < body.nested.length(); i++) { OwnershipCheck::run(ctx, &source.nested[i], &body.nested[i], refused); }
     }
 
-    private block(mut &this, index: i64) -> void {
+    private block(mut &this, index: i64, held: mut &Held) -> void {
         const block: &MirBlock = &this.body.blocks[index];
-        mut held: Held = this.walk.nothing();
-        this.walk.start(index, &held);
+        this.walk.start(index, held);
         for (mut s: i64 = 0; s < block.statements.length(); s++) {
-            this.statement(&block.statements[s].kind, &held, MirPoint { block: index, position: s });
-            this.walk.statement(&held, index, s);
+            this.statement(&block.statements[s].kind, held, MirPoint { block: index, position: s });
+            this.walk.statement(held, index, s);
         }
-        this.terminator(&block.terminator.kind, &held, MirPoint { block: index, position: block.statements.length() });
+        this.terminator(&block.terminator.kind, held, MirPoint { block: index, position: block.statements.length() });
     }
 
     private statement(mut &this, statement: &MirStatementKind, held: mut &Held, at: MirPoint) -> void {
@@ -145,13 +142,13 @@ type struct OwnershipCheck {
 
     /// Each of an instruction's operands is read after the ones before it
     /// are moved.
-    private operands(mut &this, operands: [MirOperand*], held: mut &Held, at: MirPoint) -> void {
+    private operands(mut &this, operands: MirOperands, held: mut &Held, at: MirPoint) -> void {
         for (mut i: i64 = 0; i < operands.length(); i++) {
-            match (operands[i]) {
+            match (operands.at(i)) {
                 MirOperand::Copy(place) | MirOperand::Take(place) => { this.used(&place, PlaceUse::Read, held, at); }
                 MirOperand::Move(place) => {
                     this.used(&place, PlaceUse::Move, held, at);
-                    const moved: [MoveEffect] = this.paths.effects_of_operand(operands[i]);
+                    const moved: [MoveEffect] = this.paths.effects_of_operand(operands.at(i));
                     for (mut e: i64 = 0; e < moved.length(); e++) { this.walk.apply(held, moved[e]); }
                 }
                 MirOperand::Constant(_) => { }
@@ -243,7 +240,7 @@ type struct OwnershipCheck {
                     Option::Some(found) => { return Option::Some(found); }
                     Option::None        => { }
                 }
-                ended = this.gives(this.walk.effects_at(from.block, position), missing);
+                ended = this.gives(this.walk.effects().at(from.block, position), missing);
             }
             if (ended) { continue; }
             for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
@@ -264,12 +261,12 @@ type struct OwnershipCheck {
         for (mut i: i64 = 0; i < terminator.successor_count(); i++) {
             const after: MirBlockId = terminator.successor(i);
             if (after.index as i64 != next) { continue; }
-            if (terminator.unwinds_to(after) || !this.gives(&this.walk.surely.effects.completions[block], missing)) { return true; }
+            if (terminator.unwinds_to(after) || !this.gives(this.walk.effects().completion(block), missing)) { return true; }
         }
         return false;
     }
 
-    private gives(&this, effects: &[MoveEffect], missing: MovePathId) -> boolean {
+    private gives(&this, effects: &Slice<MoveEffect>, missing: MovePathId) -> boolean {
         for (mut i: i64 = 0; i < effects.length(); i++) {
             match (effects[i]) {
                 MoveEffect::Gains(given) if (this.paths.covers(given, missing)) => { return true; }
@@ -282,20 +279,20 @@ type struct OwnershipCheck {
     /// What the instruction there takes `missing` away by, if it does.
     private taken_by(&this, missing: MovePathId, block: i64, position: i64, around: boolean) -> Option<Absence> {
         const ends: boolean = position == this.body.blocks[block].statements.length();
-        const operands: [MirOperand*] = if (ends) {
+        const operands: MirOperands = if (ends) {
             this.body.blocks[block].terminator.kind.operands()
         } else {
             this.body.blocks[block].statements[position].kind.operands()
         };
         for (mut i: i64 = operands.length() - 1; i >= 0; i--) {
-            const taken: [MoveEffect] = this.paths.effects_of_operand(operands[i]);
+            const taken: [MoveEffect] = this.paths.effects_of_operand(operands.at(i));
             for (mut e: i64 = 0; e < taken.length(); e++) {
                 const takes: boolean = match (taken[e]) {
                     MoveEffect::Loses(gone)          => { this.paths.covers(gone, missing) }
                     MoveEffect::Narrows(whole, kept) => { this.paths.covers(whole, missing) && !this.paths.covers(kept, missing) }
                     _                                => { false }
                 };
-                if (takes) { return Option::Some(Absence::Moved(operands[i].place().unwrap(), around)); }
+                if (takes) { return Option::Some(Absence::Moved(operands.at(i).place().unwrap(), around)); }
             }
         }
         if (ends) { return Option::None; }

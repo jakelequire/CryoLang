@@ -8,7 +8,7 @@ namespace compiler::mir::move_paths;
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::mir::body::{ MirBlock, MirBody, MirLocalId };
 import compiler::mir::instruction::{
-    MirAssemblyValue, MirOperand, MirPlace, MirProjection, MirRvalue, MirStatementKind, MirTerminatorKind
+    MirAssemblyValue, MirOperand, MirOperands, MirPlace, MirProjection, MirRvalue, MirStatementKind, MirTerminatorKind
 };
 import compiler::types::{ TypeKind };
 import compiler::types::type_base::{ Type };
@@ -119,8 +119,7 @@ type struct MovePaths {
     }
 
     private statement(mut &this, statement: &MirStatementKind, displacing: mut &[MirStatementKind*]) -> void {
-        const read: [MirOperand*] = statement.operands();
-        for (mut i: i64 = 0; i < read.length(); i++) { this.moved(read[i]); }
+        this.moved(statement.operands());
         match (statement) {
             MirStatementKind::Assign(place, _)   => { this.follow(&place); }
             MirStatementKind::Displace(_, place) => {
@@ -140,8 +139,7 @@ type struct MovePaths {
     }
 
     private terminator(mut &this, terminator: &MirTerminatorKind) -> void {
-        const read: [MirOperand*] = terminator.operands();
-        for (mut i: i64 = 0; i < read.length(); i++) { this.moved(read[i]); }
+        this.moved(terminator.operands());
         match (terminator) {
             MirTerminatorKind::Call(call) => { this.follow(&call.destination); }
             MirTerminatorKind::Drop(drop) => { this.follow(&drop.place); }
@@ -149,10 +147,12 @@ type struct MovePaths {
         }
     }
 
-    private moved(mut &this, operand: MirOperand*) -> void {
-        match (operand) {
-            MirOperand::Move(place) => { this.follow(&place); }
-            _ => { }
+    private moved(mut &this, operands: MirOperands) -> void {
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            match (operands.at(i)) {
+                MirOperand::Move(place) => { this.follow(&place); }
+                _ => { }
+            }
         }
     }
 
@@ -331,10 +331,9 @@ type struct MovePaths {
 
     // ---- What instructions do ----
 
-    /// What `statement` does, in order.
-    effects_of_statement(&this, statement: &MirStatementKind) -> [MoveEffect] {
-        mut effects: [MoveEffect] = [];
-        this.moves(statement.operands(), &effects);
+    /// Add what `statement` does, in order, to `effects`.
+    effects_of_statement(&this, statement: &MirStatementKind, effects: mut &[MoveEffect]) -> void {
+        this.moves(statement.operands(), effects);
         match (statement) {
             MirStatementKind::Assign(place, value) => {
                 match (&value) {
@@ -344,13 +343,13 @@ type struct MovePaths {
                         if (this.ctx.type_arena.kind_of(this.body.type_of_place(this.ctx.type_arena, &place)) == TypeKind::Pointer) {
                             match (this.find(&reached)) {
                                 MoveLookup::Path(lent) if (this.path(lent).owns) => { effects.push(MoveEffect::Lends(lent)); }
-                                _                                                => { this.written(&reached, &effects); }
+                                _                                                => { this.written(&reached, effects); }
                             }
                         }
                     }
                     _ => { }
                 }
-                this.written(&place, &effects);
+                this.written(&place, effects);
             }
             MirStatementKind::Displace(local, place) => {
                 const into: MovePathId = MovePaths::of_local(local);
@@ -364,52 +363,48 @@ type struct MovePaths {
             MirStatementKind::Assembly(assembly)    => {
                 for (mut i: i64 = 0; i < assembly.operands.length(); i++) {
                     match (&assembly.operands[i].value) {
-                        MirAssemblyValue::Write(place) | MirAssemblyValue::ReadWrite(place) => { this.written(&place, &effects); }
+                        MirAssemblyValue::Write(place) | MirAssemblyValue::ReadWrite(place) => { this.written(&place, effects); }
                         MirAssemblyValue::Read(_) => { }
                     }
                 }
             }
             MirStatementKind::EndArguments(_) | MirStatementKind::Nop => { }
         }
-        return effects;
     }
 
-    /// What `terminator` does whichever way it ends.
-    effects_of_terminator(&this, terminator: &MirTerminatorKind) -> [MoveEffect] {
-        mut effects: [MoveEffect] = [];
-        this.moves(terminator.operands(), &effects);
+    /// Add what `terminator` does whichever way it ends to `effects`.
+    effects_of_terminator(&this, terminator: &MirTerminatorKind, effects: mut &[MoveEffect]) -> void {
+        this.moves(terminator.operands(), effects);
         match (terminator) {
             MirTerminatorKind::Drop(drop) => {
                 match (this.find(&drop.place)) {
-                    MoveLookup::Path(released) => { this.gone(released, &effects); }
+                    MoveLookup::Path(released) => { this.gone(released, effects); }
                     _                          => { }
                 }
             }
             _ => { }
         }
-        return effects;
     }
 
-    /// What `terminator` does besides when it goes on without unwinding.
-    effects_of_completion(&this, terminator: &MirTerminatorKind) -> [MoveEffect] {
-        mut effects: [MoveEffect] = [];
+    /// Add what `terminator` does besides when it goes on without unwinding
+    /// to `effects`.
+    effects_of_completion(&this, terminator: &MirTerminatorKind, effects: mut &[MoveEffect]) -> void {
         match (terminator) {
-            MirTerminatorKind::Call(call) => { this.written(&call.destination, &effects); }
+            MirTerminatorKind::Call(call) => { this.written(&call.destination, effects); }
             _ => { }
         }
-        return effects;
     }
 
     /// What reading `operand` does.
     effects_of_operand(&this, operand: MirOperand*) -> [MoveEffect] {
         mut effects: [MoveEffect] = [];
-        this.moves([operand], &effects);
+        this.moves(MirOperands::one(operand), &effects);
         return effects;
     }
 
-    private moves(&this, operands: [MirOperand*], effects: mut &[MoveEffect]) -> void {
+    private moves(&this, operands: MirOperands, effects: mut &[MoveEffect]) -> void {
         for (mut i: i64 = 0; i < operands.length(); i++) {
-            match (operands[i]) {
+            match (operands.at(i)) {
                 MirOperand::Move(place) => {
                     match (this.find(&place)) {
                         MoveLookup::Path(from) => { this.gone(from, effects); }

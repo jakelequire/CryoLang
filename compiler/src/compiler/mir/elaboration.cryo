@@ -40,7 +40,7 @@ type struct DropElaboration {
     body:     mut MirBody*;
     paths:    MovePaths*;
     effects:  MoveEffects*;
-    walk:     InitializationWalk;
+    walk:     InitializationWalk*;
     /// The paths a part of which may come or go without the rest.
     divided:  BitSet;
     /// The flag that says whether each path holds its value, for one that
@@ -51,14 +51,14 @@ type struct DropElaboration {
     /// Every block made to release a whole path, and every one built so.
     releases: [WholeRelease];
 
-    /// Decide the releases of `body` and of the lambdas written in it.
-    static run(ctx: mut CompilationContext*, body: mut MirBody*) -> void {
+    /// Decide the releases of `body`; `walk` knows what holds its value in
+    /// it as it was built.
+    static run(ctx: mut CompilationContext*, body: mut MirBody*, walk: InitializationWalk*) -> void {
         if (DropElaboration::releases_anything(body)) {
-            DropElaboration::decide_all(ctx, body);
+            DropElaboration::decide_all(ctx, body, walk);
             MirCleanup::run(body);
         }
         body.phase = MirPhase::Elaborated;
-        for (mut i: i64 = 0; i < body.nested.length(); i++) { DropElaboration::run(ctx, &body.nested[i]); }
     }
 
     /// Whether there is anything to decide in `body`: a release, or a store
@@ -85,11 +85,10 @@ type struct DropElaboration {
         return false;
     }
 
-    private static decide_all(ctx: mut CompilationContext*, body: mut MirBody*) -> void {
-        const paths: MovePaths = MovePaths::of(ctx, body);
-        const effects: MoveEffects = MoveEffects::of(body, &paths);
+    private static decide_all(ctx: mut CompilationContext*, body: mut MirBody*, walk: InitializationWalk*) -> void {
+        const paths: MovePaths* = walk.paths();
         mut elaboration: DropElaboration = DropElaboration {
-            ctx: ctx, body: body, paths: &paths, effects: &effects, walk: InitializationWalk::over(body, &paths, &effects),
+            ctx: ctx, body: body, paths: paths, effects: walk.effects(), walk: walk,
             divided: BitSet::empty(paths.paths.length()), flags: [], flagged: false, releases: [],
         };
         for (mut i: i64 = 0; i < paths.paths.length(); i++) { elaboration.flags.push(Option::None); }
@@ -114,18 +113,19 @@ type struct DropElaboration {
         for (mut b: i64 = 0; b < built; b++) {
             this.walk.start(b, &held);
             for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) {
-                this.divide(&this.effects.statements[b][s], &held);
+                this.divide(this.effects.at(b, s), &held);
                 this.walk.statement(&held, b, s);
             }
-            this.divide(&this.effects.terminators[b], &held);
+            this.divide(this.effects.terminator(b), &held);
             this.walk.terminator(&held, b);
-            this.divide(&this.effects.completions[b], &held);
+            this.divide(this.effects.completion(b), &held);
         }
         // What is displaced is in the parts it was in.
         for (mut b: i64 = 0; b < built; b++) {
-            for (mut s: i64 = 0; s < this.effects.statements[b].length(); s++) {
-                for (mut e: i64 = 0; e < this.effects.statements[b][s].length(); e++) {
-                    match (this.effects.statements[b][s][e]) {
+            for (mut s: i64 = 0; s < this.effects.statement_count(b); s++) {
+                const effects: &Slice<MoveEffect> = this.effects.at(b, s);
+                for (mut e: i64 = 0; e < effects.length(); e++) {
+                    match (effects[e]) {
                         MoveEffect::Passes(from, into) => { this.divide_alike(from, into); }
                         _                              => { }
                     }
@@ -140,7 +140,7 @@ type struct DropElaboration {
     }
 
     /// Note what `effects` takes apart.
-    private divide(mut &this, effects: &[MoveEffect], held: &Held) -> void {
+    private divide(mut &this, effects: &Slice<MoveEffect>, held: &Held) -> void {
         for (mut i: i64 = 0; i < effects.length(); i++) {
             match (effects[i]) {
                 MoveEffect::Gains(part)      => { this.divide_around(part, held, true); }
@@ -286,9 +286,10 @@ type struct DropElaboration {
         mut held: Held = this.walk.nothing();
         for (mut b: i64 = 0; b < built; b++) {
             this.walk.start(b, &held);
-            for (mut s: i64 = 0; s < this.effects.statements[b].length(); s++) {
-                for (mut e: i64 = 0; e < this.effects.statements[b][s].length(); e++) {
-                    match (this.effects.statements[b][s][e]) {
+            for (mut s: i64 = 0; s < this.effects.statement_count(b); s++) {
+                const effects: &Slice<MoveEffect> = this.effects.at(b, s);
+                for (mut e: i64 = 0; e < effects.length(); e++) {
+                    match (effects[e]) {
                         MoveEffect::Passes(from, into) => { this.flag_alike(from, into, &held); }
                         _                              => { }
                     }
@@ -397,7 +398,7 @@ type struct DropElaboration {
         for (statement in built) {
             const origin: MirOrigin = statement.origin;
             mut flagged: [MirStatementKind] = [];
-            this.follow_all(&this.effects.statements[block][position], &held, &flagged);
+            this.follow_all(this.effects.at(block, position), &held, &flagged);
             match (this.displaced(&statement.kind, &held)) {
                 Option::Some(kind) => { kept.push(MirStatement { kind: kind, origin: origin }); }
                 Option::None       => { kept.push(statement); }
@@ -408,7 +409,7 @@ type struct DropElaboration {
         }
         const origin: MirOrigin = this.body.blocks[block].terminator.origin;
         mut leaving: [MirStatementKind] = [];
-        this.follow_all(&this.effects.terminators[block], &held, &leaving);
+        this.follow_all(this.effects.terminator(block), &held, &leaving);
         // A release clears the flags it has asked.
         const releases: boolean = match (&this.body.blocks[block].terminator.kind) {
             MirTerminatorKind::Goto(_) | MirTerminatorKind::Drop(_) => { true }
@@ -423,7 +424,7 @@ type struct DropElaboration {
     /// Set the flags the end of `block` changes when it goes on.
     private complete(mut &this, block: i64, held: &Held) -> void {
         mut arriving: [MirStatementKind] = [];
-        this.follow_all(&this.effects.completions[block], held, &arriving);
+        this.follow_all(this.effects.completion(block), held, &arriving);
         if (arriving.is_empty()) { return; }
         const target: MirBlockId = match (&this.body.blocks[block].terminator.kind) {
             MirTerminatorKind::Call(call) => { match (call.target) { Option::Some(next) => { next } Option::None => { return; } } }
@@ -442,7 +443,7 @@ type struct DropElaboration {
         }
     }
 
-    private follow_all(&this, effects: &[MoveEffect], held: &Held, statements: mut &[MirStatementKind]) -> void {
+    private follow_all(&this, effects: &Slice<MoveEffect>, held: &Held, statements: mut &[MirStatementKind]) -> void {
         if (effects.is_empty() || !this.flagged) { return; }
         mut now: Held = held.copy();
         for (mut i: i64 = 0; i < effects.length(); i++) {
