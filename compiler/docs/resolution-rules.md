@@ -7,12 +7,14 @@ Where the code breaks one, the code is the defect.
 ## The five rules
 
 1. **Every written name is resolved once, where it is written.** The name
-   layer stamps the node that carries it with a definition, or refuses it at
-   that spot. No later pass looks a name up again from its text. A consumer
-   that finds an unstamped node treats it as a hard error, never as a cue to
+   layer records, under the identity of the node that carries it, a
+   definition, or refuses it at that spot; HIR lowering copies the answer
+   onto the HIR node it makes, and from there it travels with the node. No
+   later pass looks a name up again from its text. A consumer
+   that finds an unanswered node treats it as a hard error, never as a cue to
    try another lookup.  A pass that synthesizes a name-bearing node -
    desugaring, the async lowering, the AST cloner - knows what it refers
-   to, so it creates the node already stamped.
+   to, so it creates the node already answered.
 2. **Stores are keyed by identity.** Every write into a declaration store
    takes its key from a definition, type or module identity, or from a door.
 3. **A spelling reaches a lookup only through a door** from the list below.
@@ -26,7 +28,7 @@ Where the code breaks one, the code is the defect.
 const t: TypeRef = types_by_name.get(&intern("Point"));
 
 // Allowed: the name was bound where it was written; the table is asked by
-// the identity the stamp carries.
+// the identity the answer carries.
 const k: DefKind = defs.kind_of(node.def);
 
 // Rule 4, refused: identity text rebuilt into a key.
