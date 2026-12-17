@@ -28,7 +28,7 @@
 namespace compiler::passes::legacy_tree;
 
 import compiler::ast::{
-    GenericAnnotation, NamedAnnotation, PatternBinding, PatternElement, PatternSub,
+    GenericAnnotation, NamedAnnotation, OptionalAnnotation, PatternBinding, PatternElement, PatternSub,
     TraitBound, TraitRef, TypeAnnotation
 };
 import compiler::ast::declaration::{
@@ -49,7 +49,10 @@ import compiler::diag::source_span::{ SourceSpan };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::name_resolution::{ NameResolver };
 import compiler::resolver::qualified_name::{ QualifiedName };
-import compiler::resolver::res::{ DefId, Res, ResBase, ResSlot };
+import compiler::resolver::res::{ DefId, DefTable, Res, ResBase, ResSlot };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::ast::node_id::{ NodeNumbering };
 import compiler::resolver::resolutions::{ ImportedDefinitions, Reading, Resolutions };
 import compiler::resolver::symbol_id::{ SymbolID };
 import std::core::intrinsics;
@@ -65,6 +68,9 @@ type struct LaterReading {
 type struct LegacyTree {
 private:
     table:   Resolutions*;
+    /// The definitions, for the spelling of a language item written for
+    /// syntax that names it.
+    defs:    DefTable*;
     intern:  mut InternTable*;
     /// Answers written onto nodes so far.
     written: u64;
@@ -82,9 +88,9 @@ private:
 public:
     /// Write every answer `table` holds for the trees of `programs` onto
     /// their nodes.
-    static stamp(table: Resolutions*, intern: mut InternTable*, programs: &[ProgramNode*]) -> void {
+    static stamp(table: Resolutions*, defs: DefTable*, intern: mut InternTable*, programs: &[ProgramNode*]) -> void {
         mut tree: LegacyTree = LegacyTree {
-            table: table, intern: intern, written: 0,
+            table: table, defs: defs, intern: intern, written: 0,
             defined: LegacyTree::unmarked(table.node_count()), bound: LegacyTree::unmarked(table.node_count()),
             named: LegacyTree::unmarked(table.node_count()), membered: LegacyTree::unmarked(table.node_count()),
             refused: LegacyTree::unmarked(table.node_count()), read: LegacyTree::unmarked(table.node_count()),
@@ -225,7 +231,12 @@ public:
                 const params: [DeclarationNode*] = NameResolver::this_owner_params_of(decl);
                 node.name_self_type(owner, &params, later.path.span);
             }
-            Reading::AliasArguments(gen) => {
+            // The walk has written a `T?` target as `Option<T>` by now.
+            Reading::AliasArguments(target) => {
+                const gen: GenericAnnotation* = match (*target) {
+                    TypeAnnotation::Generic(g) => { g }
+                    _                          => { null }
+                };
                 mut args: [mut TypeAnnotation*] = [];
                 for (mut a: i64 = 0; a < gen.args.length(); a++) {
                     args.push(TypeAnnotation::clone_ptr(gen.args[a]));
@@ -234,6 +245,37 @@ public:
             }
             _ => { }
         }
+    }
+
+    /// `T?` as the `Option<T>` the old front end reads, in place: the
+    /// `Option` the name layer answered it with, at the `?`, over the type
+    /// written before it.  Where no declaration claims the language's
+    /// `Option`, the name is answered `Err`, as the name layer refused it.
+    write_optional(mut &this, ann: TypeAnnotation*, o: OptionalAnnotation*) -> void {
+        this.walk_annotation(o.inner);
+        mut spelling: SymbolStr = SymbolStr::empty();
+        match (this.name_of(o.id)) {
+            ResSlot::Answered(Res::Def(d)) => { spelling = this.defs.leaf_of(d).spelling(); }
+            _                              => { }
+        }
+        mut base: mut NamedAnnotation* = new NamedAnnotation {
+            id:           NodeNumbering::take(),
+            name:         spelling,
+            span:         o.question,
+            pre_resolved: TypeRef::invalid(),
+            res:          ResSlot::Pending,
+        };
+        this.stamp_name(o.id, &base.res);
+        mut args: [mut TypeAnnotation*] = [];
+        args.push(o.inner);
+        const written: mut TypeAnnotation* = ann as mut TypeAnnotation*;
+        *written = TypeAnnotation::Generic(new GenericAnnotation {
+            id:      NodeNumbering::take(),
+            base:    new TypeAnnotation::Named(base),
+            args:    args,
+            span:    o.span,
+            refused: false,
+        });
     }
 }
 
@@ -481,6 +523,7 @@ implement trait Walk for struct LegacyTree {
                     this.walk_annotations(&g.args);
                 }
             }
+            TypeAnnotation::Optional(o) => { if (o != null) { this.write_optional(ann, o); } }
             TypeAnnotation::Typeof(t) => { if (t != null) { this.walk_expr(t.operand); } }
             TypeAnnotation::ImplTrait(it) => { if (it != null) { this.walk_annotations(&it.bounds); } }
             TypeAnnotation::Projection(pj) => {

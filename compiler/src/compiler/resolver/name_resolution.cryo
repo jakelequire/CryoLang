@@ -24,12 +24,13 @@ import compiler::diag::edit_distance::{ find_best_candidate };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::suggestion::{ Suggestion };
 import compiler::ast::{
-    GenericAnnotation, ImportStyle, NamedAnnotation, ObjectAnnotation, PatternBinding, PatternElement,
+    GenericAnnotation, ImportStyle, NamedAnnotation, ObjectAnnotation, OptionalAnnotation, PatternBinding, PatternElement,
     PatternSub, ProjectionAnnotation,
     TraitBound, TraitRef, TypeAnnotation, Visibility, declaration, expression, node,
     pattern, statement
 };
 import compiler::ast::node_locator::{ annotation_span };
+import compiler::resolver::lang_item::{ LangItem };
 import compiler::passes::pass_id::{ PassResult };
 import compiler::driver::compilation_context::{ CompilationContext, CRecordRef };
 import compiler::modules::module_graph::{ ModuleSpellingMatch };
@@ -2201,6 +2202,10 @@ type struct NameResolver {
                     this.stamp_annotation(t.elements[i]);
                 }
             }
+            TypeAnnotation::Optional(o)    => {
+                this.stamp_annotation(o.inner);
+                this.answer_optional(o);
+            }
             TypeAnnotation::Generic(g)     => {
                 this.stamp_annotation_tree(g.base);
                 for (mut i: i64 = 0; i < g.args.length(); i++) {
@@ -2221,6 +2226,25 @@ type struct NameResolver {
             }
             _ => {}
         }
+    }
+
+    /// `T?` means the language's `Option`, by the identity of the
+    /// declaration that claims it and not by its spelling, so a type of that
+    /// name a module declares does not change it.  Refused at the `?` where
+    /// no declaration claims the item - a build with no standard library
+    /// that declares none.
+    answer_optional(mut &this, o: OptionalAnnotation*) -> void {
+        const option: DefId = this.ctx.generic_registry.wellknown(LangItem::Option);
+        if (option.is_valid()) {
+            this.ctx.resolutions.answer(o.id, ResSlot::Pending, Res::Def(option));
+            return;
+        }
+        this.ctx.resolutions.answer(o.id, ResSlot::Pending, Res::Err);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE,
+            "`T?` is the language's `Option<T>`, and nothing in this build declares it");
+        d = d.at_with_label(o.question, "an optional type");
+        d = d.help("write the type without `?`, or declare an enum with `![language(\"option\")]`");
+        this.ctx.emit_diagnostic(d);
     }
 
     /// What a written TYPE SPELLING refers to, as the file that WROTE it can
@@ -4681,9 +4705,10 @@ type struct NameResolutionPass {
                 const target: TypeAnnotation* = alias.target_annotation;
                 if (target == null) { break; }
                 mut base: TypeAnnotation* = target;
-                mut gen: GenericAnnotation* = null;
+                mut with_arguments: boolean = false;
                 match (*target) {
-                    TypeAnnotation::Generic(g) => { gen = g; base = g.base; }
+                    TypeAnnotation::Generic(g) => { with_arguments = true; base = g.base; }
+                    TypeAnnotation::Optional(_) => { with_arguments = true; }
                     _ => { }
                 }
                 mut next: DefId = DefId::invalid();
@@ -4703,12 +4728,18 @@ type struct NameResolutionPass {
                             _ => { }
                         }
                     }
+                    TypeAnnotation::Optional(o) => {
+                        match (ctx.resolutions.name(o.id, ResSlot::Pending)) {
+                            ResSlot::Answered(Res::Def(d)) => { next = d; answer = Res::TypeRelative(ResBase::Def(d), 1); }
+                            _                              => { }
+                        }
+                    }
                     _ => { }
                 }
-                if (gen != null && node.scope_generic_args.length() == 0) {
-                    ctx.resolutions.read_as(node_e.id, Reading::AliasArguments(gen));
+                if (with_arguments && node.scope_generic_args.length() == 0) {
+                    ctx.resolutions.read_as(node_e.id, Reading::AliasArguments(target));
                 }
-                if (gen != null || !next.is_valid()) { break; }
+                if (with_arguments || !next.is_valid()) { break; }
                 alias = NameResolutionPass::alias_decl(ctx, next);
             }
             if (alias != null && alias.generic_params.length() > 0) {
