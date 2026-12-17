@@ -8,8 +8,9 @@
 /// every module's tree once the name layer is done with all of them, writes
 /// each answer onto the node it was recorded for, and rewrites each node
 /// whose reading the name layer recorded into the node the old front end
-/// reads in its place.  A node the parser keeps as written - a pipe - is
-/// rewritten the same way, into the node the old front end has for it.
+/// reads in its place.  A node the parser keeps as written - a pipe, `T?`,
+/// `??` - is rewritten the same way, into the node the old front end has
+/// for it.
 ///
 /// It is the old front end's, and goes with it.
 ///
@@ -36,14 +37,15 @@ import compiler::ast::declaration::{
     ImplBlock, ImportDecl, IntrinsicDecl, StructDecl, TraitDecl, TypeAliasDecl, UnionDecl, VarDecl
 };
 import compiler::ast::expression::{
-    BinaryExpr, CallExpr, ExpressionNode, IdentifierExpr, MemberAccessExpr, NewExpr, PipeExpr,
-    ScopeResolutionExpr, StructExpr
+    BinaryExpr, CallExpr, CoalesceExpr, ExpressionNode, IdentifierExpr, MatchExpr, MemberAccessExpr, NewExpr,
+    PipeExpr, ScopeResolutionExpr, StructExpr
 };
 import compiler::ast::node::{ ProgramNode };
 import compiler::ast::node_id::{ NodeId };
 import compiler::ast::pattern::{
-    BindingPattern, ConstantPattern, EnumPattern, Pattern, PatternKind, TuplePattern
+    BindingPattern, ConstantPattern, EnumPattern, MatchArmNode, Pattern, PatternKind, TuplePattern
 };
+import compiler::ast::statement::{ Stmt };
 import compiler::ast::walk::{ Walk };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::resolver::intern_table::{ InternTable };
@@ -365,6 +367,50 @@ implement trait Walk for struct LegacyTree {
             ExpressionNode::call_of(made).add_argument(n.value);
             e.kind = made.kind;
         }
+        this.walk_expr(e);
+    }
+
+    /// `value ?? fallback`, as the match it means:
+    /// `match (value) { Option::Some(v) => { v } Option::None => { fallback } }`,
+    /// `Option` the item the name layer answered the operator with and `v`
+    /// the binding it declared, written at the operator.  The match is built
+    /// from the operands as written, then walked.
+    walk_coalesce(mut &this, e: mut ExpressionNode*, n: CoalesceExpr*) -> void {
+        const option: ResSlot = this.name_of(e.id);
+        mut spelling: SymbolStr = SymbolStr::empty();
+        match (option) {
+            ResSlot::Answered(Res::Def(d)) => { spelling = this.defs.leaf_of(d).spelling(); }
+            _                              => { }
+        }
+        const made: mut ExpressionNode* = ExpressionNode::match_expr(n.value, e.span);
+        mut coalesce: mut MatchExpr* = ExpressionNode::match_of(made);
+
+        mut some_pattern: mut Pattern* = Pattern::enum_variant(spelling, this.intern.intern("Some"), n.operator);
+        some_pattern.enum_payload().res = option;
+        some_pattern.enum_payload().add_element(PatternElement::Binding(new PatternBinding {
+            id: n.binding, name: n.binding_name, span: n.operator, sym_id: SymbolID::invalid(),
+            resolved_type: TypeRef::invalid(), written_mut: false, aliases_caller: false,
+            generated: true
+        }));
+        mut some_arm: mut MatchArmNode* = MatchArmNode::new(n.operator);
+        some_arm.add_pattern(some_pattern);
+        const held: mut ExpressionNode* = ExpressionNode::identifier_expr(n.binding_name, n.operator);
+        ExpressionNode::identifier_of(held).res = ResSlot::Answered(Res::Local(this.table.binding(n.binding)));
+        const some_block: Stmt* = Stmt::block(n.operator);
+        some_block.as_block().add_statement(Stmt::expr_stmt(held, n.operator));
+        some_arm.set_body(some_block);
+        coalesce.add_arm(some_arm);
+
+        mut none_pattern: mut Pattern* = Pattern::enum_variant(spelling, this.intern.intern("None"), n.operator);
+        none_pattern.enum_payload().res = option;
+        mut none_arm: mut MatchArmNode* = MatchArmNode::new(n.operator);
+        none_arm.add_pattern(none_pattern);
+        const none_block: Stmt* = Stmt::block(n.fallback.span);
+        none_block.as_block().add_statement(Stmt::expr_stmt(n.fallback, n.fallback.span));
+        none_arm.set_body(none_block);
+        coalesce.add_arm(none_arm);
+
+        e.kind = made.kind;
         this.walk_expr(e);
     }
 

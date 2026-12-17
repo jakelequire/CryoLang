@@ -49,13 +49,8 @@ import compiler::ast::pattern::{
 import compiler::ast::statement::{ MatchStmt, Stmt, StmtKind };
 import compiler::resolver::qualified_name::{ QualifiedName };
 import compiler::resolver::symbol_str::{ SymbolStr };
-import compiler::ast::node_id::{ NodeNumbering };
+import compiler::ast::node_id::{ NodeId, NodeNumbering };
 
-
-// Monotonic counter for synthetic `??`-desugar binding names.  Match-arm
-// bindings are arm-scoped so a fixed name would already be collision-free,
-// but a unique suffix keeps nested `??` readable in AST dumps and the LSP.
-mut g_coalesce_counter: u32 = 0;
 
 // Monotonic counter for synthetic `for-in` iterator bindings
 // (`__cryo_for_iter_N`).  Each for-in desugars to a block that owns a
@@ -163,67 +158,18 @@ implement struct Parser {
                 return left;
             }
             const span: SourceSpan = Parser::merge_spans(left.span, right.span);
-            left = this.desugar_null_coalesce(left, right, span,
-                                              this.span_from_token(op_tok));
+            const binding: NodeId = NodeNumbering::take();
+            const binding_name: SymbolStr = this.ctx.intern(
+                fmt::format("__cryo_coalesce_%llu", binding.position()).into_raw());
+            left = ExpressionNode::coalesce_expr(left, right, binding, binding_name,
+                                                 this.span_from_token(op_tok), span);
         }
         return left;
     }
 
-    /// `a ?? b` => `match (a) { Option::Some(v) => { v } Option::None => { b } }`.
-    /// `a` becomes the match scrutinee so it is evaluated exactly once, and
-    /// `b` lands in the `None` arm so it is only evaluated when `a` is `None`.
-    ///
-    /// Every node synthesized here carries `op_span` (the `??` token) rather
-    /// than the expression's own extent.  The resolution map keys a reference
-    /// by its span's START position alone, so a synthesized name stamped with
-    /// `span` - which begins where `left` begins - collides with `left`'s own
-    /// key and overwrites it: a bare identifier operand then resolves to the
-    /// arm binding instead of itself, which reads as never-referenced (a W0001
-    /// false positive, and the wrong target for LSP hover and go-to-definition).
-    /// No user expression can begin at the operator's column, so stamping the
-    /// synthesized nodes there cannot collide with one.  `match_expr` keeps the
-    /// full extent because it is not a name and nothing records against it.
-    desugar_null_coalesce(&this, left: mut ExpressionNode*, right: mut ExpressionNode*,
-                          span: SourceSpan, op_span: SourceSpan) -> mut ExpressionNode* {
-        g_coalesce_counter += 1;
-        const bind_str:  string    = fmt::format("__cryo_coalesce_%u", g_coalesce_counter).into_raw();
-        const bind_name: SymbolStr = this.ctx.intern(bind_str);
-
-        const match_expr: mut ExpressionNode* = ExpressionNode::match_expr(left, span);
-        mut coalesce: mut MatchExpr* = ExpressionNode::match_of(match_expr);
-
-        // Some(v) => { v }
-        const some_pat: mut Pattern* = this.lang_variant_pattern(LangItem::Option, "Some", op_span);
-        const pb: mut PatternBinding* = new PatternBinding {
-            id: NodeNumbering::take(),
-            name: bind_name, span: op_span, sym_id: SymbolID::invalid(),
-            resolved_type: TypeRef::invalid(), written_mut: false, aliases_caller: false,
-            generated: true
-        };
-        some_pat.enum_payload().add_element(PatternElement::Binding(pb));
-        mut some_arm: mut MatchArmNode* = MatchArmNode::new(op_span);
-        some_arm.add_pattern(some_pat);
-        const some_ident: mut ExpressionNode* = ExpressionNode::identifier_expr(bind_name, op_span);
-        const some_block: Stmt* = Stmt::block(op_span);
-        some_block.as_block().add_statement(Stmt::expr_stmt(some_ident, op_span));
-        some_arm.set_body(some_block);
-        coalesce.add_arm(some_arm);
-
-        // None => { b }
-        const none_pat: mut Pattern* = this.lang_variant_pattern(LangItem::Option, "None", op_span);
-        mut none_arm: mut MatchArmNode* = MatchArmNode::new(op_span);
-        none_arm.add_pattern(none_pat);
-        const none_block: Stmt* = Stmt::block(right.span);
-        none_block.as_block().add_statement(Stmt::expr_stmt(right, right.span));
-        none_arm.set_body(none_block);
-        coalesce.add_arm(none_arm);
-
-        return match_expr;
-    }
-
     /// `Item::variant` as a pattern, where `item` is an enum the language
     /// itself desugars through.  The pattern means the language's enum -
-    /// `x ?? d` and `for` are defined over `std::core::option::Option` -
+    /// a `for` loop is defined over `std::core::option::Option` -
     /// whatever the writing module's scope holds under that leaf, and the
     /// desugaring built the node, so it names the language item rather than
     /// leaving a spelling for the name layer to look up in the user's scope

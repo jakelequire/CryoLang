@@ -45,12 +45,13 @@ import compiler::ast::declaration::{
 };
 import compiler::ast::expression::{
     AlignofExpr, BinaryExpr,
-    CallExpr, CastExpr, ExpressionNode, IdentifierExpr,
+    CallExpr, CastExpr, CoalesceExpr, ExpressionNode, IdentifierExpr,
     LambdaExpr, MemberAccessExpr, NewExpr,
     ScopeResolutionExpr, SizeofExpr, StaticMatchExpr, StructExpr,
     TypeofExpr
 };
 import compiler::ast::node::{ Node, ProgramNode, StaticAssertItem };
+import compiler::ast::node_id::{ NodeId };
 import compiler::ast::pattern::{
     BindingPattern, ConstantPattern, DirectiveArgKind, DirectiveNode, EnumPattern, MatchArmNode,
     Pattern, PatternKind, StaticMatchArmNode, TuplePattern
@@ -2204,7 +2205,9 @@ type struct NameResolver {
             }
             TypeAnnotation::Optional(o)    => {
                 this.stamp_annotation(o.inner);
-                this.answer_optional(o);
+                this.answer_language_option(o.id, o.question,
+                    "`T?` is the language's `Option<T>`, and nothing in this build declares it",
+                    "an optional type", "write the type without `?`");
             }
             TypeAnnotation::Generic(g)     => {
                 this.stamp_annotation_tree(g.base);
@@ -2228,22 +2231,24 @@ type struct NameResolver {
         }
     }
 
-    /// `T?` means the language's `Option`, by the identity of the
-    /// declaration that claims it and not by its spelling, so a type of that
-    /// name a module declares does not change it.  Refused at the `?` where
-    /// no declaration claims the item - a build with no standard library
-    /// that declares none.
-    answer_optional(mut &this, o: OptionalAnnotation*) -> void {
+    /// Answer the node `id`, syntax that means the language's `Option`
+    /// (`T?`, `??`), with it: by the identity of the declaration that
+    /// claims it and not by its spelling, so a type of that name a module
+    /// declares does not change it.  Refused at `at` with `message` and
+    /// `label` where no declaration claims the item - a build with no
+    /// standard library that declares none - and `instead` is the other way
+    /// to write it.
+    answer_language_option(mut &this, id: NodeId, at: SourceSpan, message: string, label: string,
+                           instead: string) -> void {
         const option: DefId = this.ctx.generic_registry.wellknown(LangItem::Option);
         if (option.is_valid()) {
-            this.ctx.resolutions.answer(o.id, ResSlot::Pending, Res::Def(option));
+            this.ctx.resolutions.answer(id, ResSlot::Pending, Res::Def(option));
             return;
         }
-        this.ctx.resolutions.answer(o.id, ResSlot::Pending, Res::Err);
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE,
-            "`T?` is the language's `Option<T>`, and nothing in this build declares it");
-        d = d.at_with_label(o.question, "an optional type");
-        d = d.help("write the type without `?`, or declare an enum with `![language(\"option\")]`");
+        this.ctx.resolutions.answer(id, ResSlot::Pending, Res::Err);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE, message);
+        d = d.at_with_label(at, label);
+        d = d.help(instead + ", or declare an enum with `![language(\"option\")]`");
         this.ctx.emit_diagnostic(d);
     }
 
@@ -4471,6 +4476,29 @@ implement trait Walk for struct NameResolver {
 
     walk_alignof(mut &this, e: mut ExpressionNode*, node: mut AlignofExpr*) -> void {
         this.stamp_annotation(node.type_ann);
+    }
+
+    /// `value ?? fallback` means the language's `Option`, answered on the
+    /// operator, and binds what `value` holds when it is `Some`.  Its
+    /// scopes are those of the match it means: one for the `Some` arm,
+    /// which holds the binding, and one for the `None` arm, which holds
+    /// `fallback` in a block.
+    walk_coalesce(mut &this, e: mut ExpressionNode*, node: CoalesceExpr*) -> void {
+        this.walk_expr(node.value);
+        this.answer_language_option(e.id, node.operator,
+            "`??` takes the language's `Option` apart, and nothing in this build declares it",
+            "this operator", "write the match on the value");
+        this.resolver.enter_scope(ScopeKind::Block, "<match-arm>", node.operator);
+        const held: SymbolID = this.resolver.declare_variable(node.binding_name, node.operator, false,
+            SymbolVisibility::Private);
+        this.ctx.resolutions.bind(node.binding, held);
+        this.resolver.note_use(held);
+        this.resolver.exit_scope();
+        this.resolver.enter_scope(ScopeKind::Block, "<match-arm>", node.operator);
+        this.resolver.enter_scope(ScopeKind::Block, "<block>", node.fallback.span);
+        this.walk_expr(node.fallback);
+        this.resolver.exit_scope();
+        this.resolver.exit_scope();
     }
 
     walk_block(mut &this, s: Stmt*, node: BlockStmt*) -> void {
