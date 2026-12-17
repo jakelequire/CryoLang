@@ -113,11 +113,11 @@ HOST_TRIPLE_MK  := $(ROOT)/compiler/build/host-triple-$(HOST_OS).mk
 ifneq ($(filter-out $(NO_TRIPLE_GOALS),$(or $(MAKECMDGOALS),help)),)
 -include $(HOST_TRIPLE_MK)
 ifeq ($(HOST_OS),windows)
-$(HOST_TRIPLE_MK): $(PIN_EXE)
+$(HOST_TRIPLE_MK): $(PIN_EXE) $(PIN_COMPILER_EXE)
 	@if not exist "$(subst /,\,$(dir $@))" mkdir "$(subst /,\,$(dir $@))"
 	@for /f %%t in ('"$(subst /,\,$(PIN_EXE))" version --triple') do @echo HOST_TRIPLE := %%t> "$(subst /,\,$@)"
 else
-$(HOST_TRIPLE_MK): $(PIN)
+$(HOST_TRIPLE_MK): $(PIN) $(PIN_COMPILER)
 	@mkdir -p "$(dir $@)"
 	@printf 'HOST_TRIPLE := %s\n' "$$("$(PIN)" version --triple)" > "$@"
 endif
@@ -498,11 +498,11 @@ RUNTIME_SOURCES := $(call rwildcard,$(ROOT)/runtime,*.cryo) $(ROOT)/runtime/cryo
 ifeq ($(HOST_OS),windows)
 STAGE2_FILE := $(STAGE2_EXE)
 TOOL_FILE   := $(TOOL_EXE)
-STAGE2_PIN  := $(PIN_EXE)
+STAGE2_PINS := $(PIN_EXE) $(PIN_COMPILER_EXE)
 else
 STAGE2_FILE := $(STAGE2)
 TOOL_FILE   := $(TOOL)
-STAGE2_PIN  := $(PIN)
+STAGE2_PINS := $(PIN) $(PIN_COMPILER)
 endif
 
 # The gate runner (tools/CryoGate, built below by `make cryogate`); a recipe
@@ -516,7 +516,7 @@ CRYOGATE_DIR    := $(ROOT)/tools/CryoGate
 CRYOGATE        := $(CRYOGATE_DIR)/build/cryogate$(EXE_SUFFIX)
 CRYOGATE_TESTS  := $(CRYOGATE_DIR)/build/cryogate-test$(EXE_SUFFIX)
 CRYOGATE_INPUTS := $(call rwildcard,$(CRYOGATE_DIR)/src,*.cryo) $(CRYOGATE_DIR)/cryoconfig \
-                   $(call rwildcard,$(ROOT)/stdlib,*.cryo) $(RUNTIME_SOURCES) $(STAGE2_PIN)
+                   $(call rwildcard,$(ROOT)/stdlib,*.cryo) $(RUNTIME_SOURCES) $(STAGE2_PINS)
 ifeq ($(HOST_OS),windows)
 CRYOGATE_COMMAND := "$(subst /,\,$(CRYOGATE))"
 else
@@ -529,14 +529,14 @@ CRYOGATE_HEAVY  := $(CRYOGATE_COMMAND) heavy --
 CRYOSMITH_DIR    := $(ROOT)/tools/CryoSmith
 CRYOSMITH        := $(CRYOSMITH_DIR)/build/cryosmith$(EXE_SUFFIX)
 CRYOSMITH_INPUTS := $(call rwildcard,$(CRYOSMITH_DIR)/src,*.cryo) $(CRYOSMITH_DIR)/cryoconfig \
-                    $(call rwildcard,$(ROOT)/stdlib,*.cryo) $(RUNTIME_SOURCES) $(STAGE2_PIN)
+                    $(call rwildcard,$(ROOT)/stdlib,*.cryo) $(RUNTIME_SOURCES) $(STAGE2_PINS)
 ifeq ($(HOST_OS),windows)
 CRYOSMITH_COMMAND := "$(subst /,\,$(CRYOSMITH))"
 else
 CRYOSMITH_COMMAND := "$(CRYOSMITH)"
 endif
 STAGE2_INPUTS := $(CRYO_SOURCES) $(ROOT)/compiler/cryoconfig $(wildcard $(ROOT)/compiler/*.h) \
-                 $(RUNTIME_SOURCES) $(STAGE2_PIN) $(wildcard $(ROOT)/.git/index)
+                 $(RUNTIME_SOURCES) $(STAGE2_PINS) $(wildcard $(ROOT)/.git/index)
 
 # The tool compiles the compiler's library with its own sources, so it is out
 # of date whenever the compiler is.  Its lock is one more input once a fetch has
