@@ -3,17 +3,23 @@
 /// The text names the types, functions and globals of a program, so it is
 /// read beside the program it was written for.  A comment is `//` and the
 /// rest of its line.  Nothing read knows where in the source it comes from.
+///
+/// A name in the text is looked up in tables of what `ProgramNames` calls
+/// each of the program's definitions, built here from the whole program.
+/// That is a test's way back from printed text to a definition, and no part
+/// of the compiler asks it: a name the compiler meets is answered by the
+/// name layer.
 
-namespace compiler::mir::parser;
+namespace Main::reader;
 
-import compiler::ast::declaration::{ DeclarationNode, ImplBlock };
+import compiler::ast::declaration::{ DeclarationNode, ImplBlock, TraitDecl };
 import compiler::ast::statement::{ AsmConstraintKind, AsmDialect };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::body::{ BodyOwner, NestedId };
 import compiler::hir::conversion::{ Conversion };
 import compiler::hir::expression::{ AssemblyPiece, BinaryOperation, UnaryOperation };
-import compiler::hir::names::{ NamedProgram, NamedTraitMethod, ProgramNames };
+import compiler::hir::names::{ ProgramNames };
 import compiler::lex::lexer::{ Lexer };
 import compiler::mir::body::{
     MirBlock, MirBlockId, MirBody, MirLocal, MirLocalId, MirLocalKind, MirOrigin, MirPhase, MirScopeId, MirSourceScope, MirVariable
@@ -24,15 +30,83 @@ import compiler::mir::instruction::{
     MirStatement, MirStatementKind, MirSwitch, MirSwitchTarget, MirTerminator, MirTerminatorKind, MirUnwind
 };
 import compiler::resolver::decl_index::{ OverloadId };
-import compiler::resolver::res::{ DefId };
+import compiler::resolver::res::{ DefId, DefKind, FamilyOwner };
 import compiler::types::{ TypeKind };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::trait_checker::{ TraitChecker };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
+import std::collections::hashmap::{ HashMap };
 import std::collections::string::{ String };
 import std::core::{ TryFrom };
 import std::fmt::{ Display };
+
+/// A method by the trait that declares it and its position there.
+type struct NamedTraitMethod {
+    declaring: DefId;
+    slot:      i64;
+}
+
+/// A program's types, functions and globals by what `ProgramNames` calls
+/// them: nothing for a name that two of them have.
+type struct NamedProgram {
+    types:         HashMap<String, Option<TypeRef>>;
+    functions:     HashMap<String, Option<OverloadId>>;
+    globals:       HashMap<String, Option<DefId>>;
+    trait_methods: HashMap<String, Option<NamedTraitMethod>>;
+
+    static of(ctx: CompilationContext*) -> NamedProgram {
+        const names: ProgramNames = ProgramNames { ctx: ctx };
+        mut program: NamedProgram = NamedProgram {
+            types: HashMap::new(), functions: HashMap::new(), globals: HashMap::new(), trait_methods: HashMap::new(),
+        };
+        const types: [TypeRef] = ctx.type_arena.every_type();
+        for (mut i: i64 = 0; i < types.length(); i++) {
+            const held: TypeRef = ctx.type_arena.concrete(types[i]);
+            // No body has a type written with a type parameter or a
+            // projection, and a function template is no value's type.
+            if (ctx.type_arena.kind_of(types[i]) == TypeKind::FunctionTemplate
+                || ctx.type_arena.kind_of(ctx.type_arena.inst_generic_base(types[i])) == TypeKind::FunctionTemplate) { continue; }
+            if (ctx.type_arena.contains_generic_param(held) || ctx.type_arena.contains_projection(held)) { continue; }
+            const name: String = String::from(names.type_name(types[i]));
+            const only: boolean = match (program.types.get(name.as_str())) {
+                Option::Some(Option::Some(other)) => { other.equals(held) }
+                Option::Some(Option::None)        => { false }
+                Option::None                      => { true }
+            };
+            program.types.insert(name, if (only) { Option::Some(held) } else { Option::None });
+        }
+        const entries: [OverloadId] = ctx.decl_index.every_entry();
+        for (mut i: i64 = 0; i < entries.length(); i++) {
+            match (ctx.decl_index.entry_owner(entries[i])) {
+                // A template's own entries answer its members inside it, and
+                // nothing calls them.
+                FamilyOwner::Template(_) => { }
+                _ => { NamedProgram::record(&program.functions, names.function_name(entries[i]), entries[i]); }
+            }
+        }
+        const values: [DefId] = ctx.defs.of_kind(DefKind::Value);
+        for (mut i: i64 = 0; i < values.length(); i++) {
+            // A declaration of another target's is registered as no global.
+            if (ctx.decl_index.global_slot_of_def(values[i]) < 0) { continue; }
+            NamedProgram::record(&program.globals, String::from(names.definition(values[i])), values[i]);
+        }
+        const declared: [DefId] = ctx.defs.of_kind(DefKind::Type);
+        for (mut i: i64 = 0; i < declared.length(); i++) {
+            const declaration: TraitDecl* = ctx.generic_registry.get_trait_decl(declared[i]);
+            if (declaration == null) { continue; }
+            for (mut slot: i64 = 0; slot < declaration.methods.length(); slot++) {
+                NamedProgram::record(&program.trait_methods, names.trait_method(declared[i], slot), NamedTraitMethod { declaring: declared[i], slot: slot });
+            }
+        }
+        return program;
+    }
+
+    private static record<T>(table: mut &HashMap<String, Option<T>>, name: String, value: T) -> void where T: Copy {
+        const known: boolean = table.contains_key(name.as_str());
+        table.insert(name, if (known) { Option::None } else { Option::Some(value) });
+    }
+}
 
 /// Why a text is not MIR, and the line that says so.
 type struct MirTextFault {
