@@ -32,7 +32,8 @@
 ///!     method that no call site targets.  Method usage is read from the
 ///!     methods each call site names - its pin, and the definition a call in
 ///!     a generic body records (operator overloads included, via their
-///!     `desugared_call`); free-function usage from the resolution map.  Entry
+///!     `desugared_call`); free-function usage from the names that refer to
+///!     its definition.  Entry
 ///!     points (`main`, `![entry]`), tests, trait-impl methods, generic templates,
 ///!     mono specializations, and `![symbol(...)]` link-named functions are
 ///!     never flagged.  STATIC methods are also skipped: a static call pinned
@@ -46,7 +47,8 @@
 ///! only about private declarations, so a public or internal function
 ///! nothing in its package calls is never reported: it is there for other
 ///! packages to call.  Local/free-function usage is read from the resolver's
-///! `ResolutionMap`; method usage from resolved call targets.
+///! name layer's record of what each written name refers to; method usage
+///! from resolved call targets.
 ///!
 ///! Unused imports (W0003) are deliberately staged as a follow-up.
 ///!
@@ -63,7 +65,7 @@ import compiler::ast::{
 };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::passes::pass_id::{ PassResult };
-import compiler::resolver::{ resolver, symbol, symbol_str, resolution_map };
+import compiler::resolver::{ resolver, symbol, symbol_str };
 import std::collections::hashmap::{ HashMap };
 import std::fmt;
 import compiler::ast::declaration::{
@@ -83,7 +85,8 @@ import compiler::ast::statement::{ BlockStmt, DeclStmt, MatchStmt, Stmt, StmtKin
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::diag::suggestion::{ Applicability, Suggestion, SuggestionPart };
-import compiler::resolver::resolution_map::{ ResolutionMap };
+import compiler::ast::node_id::{ NodeId };
+import compiler::resolver::res::{ DefId };
 import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::resolver::{ Resolver };
@@ -183,11 +186,11 @@ type struct ArmName {
 /// checked as a method.
 type struct UnusedPatternNames {
     ctx:   mut CompilationContext*;
-    used:  HashMap<u64, boolean, GlobalAllocator, FnvHasher>*;
+    uses:  Resolver*;
     names: [ArmName];
 
     check_arms(mut &this, arms: &[mut MatchArmNode*]) -> void {
-        if (this.used == null) { return; }
+        if (this.uses == null) { return; }
         for (mut i: i64 = 0; i < arms.length(); i++) {
             const arm: MatchArmNode* = arms[i];
             if (arm == null || arm.generated) { continue; }
@@ -235,7 +238,7 @@ type struct UnusedPatternNames {
         if (!first.binding.is_valid() || !first.span.has_location()) { return; }
         const bound: string = this.ctx.resolve_str(first.name);
         if (bound == "" || Str::new(bound).starts_with("_")) { return; }
-        if (this.used.contains_key(&ResolutionMap::make_key(first.span))) { return; }
+        if (this.uses.symbol_used(first.binding)) { return; }
         mut parts: [SuggestionPart] = [];
         for (mut k: i64 = n; k < this.names.length(); k++) {
             const at: ArmName = this.names[k];
@@ -279,18 +282,17 @@ implement trait Walk for struct UnusedPatternNames {
 type struct DeadCodeChecker {
     ctx: mut CompilationContext*;
 
-    /// Set of declaration-span keys (see `ResolutionMap::make_key`) that are
-    /// referenced somewhere.  A binding counts as "used" when its declaring
-    /// span key is in this set.  The resolver's, shared by every module's
-    /// check; null without a resolver.  Covers identifier references: local
-    /// variables and free-function callees.
-    used: HashMap<u64, boolean, GlobalAllocator, FnvHasher>*;
+    /// The resolver, which records every symbol a written name refers to:
+    /// a binding counts as "used" when its symbol is one, a function when it
+    /// declares the definition of one.  Null without a resolver.  Covers
+    /// identifier references: local variables and free-function callees.
+    uses: Resolver*;
 
-    /// Set of method/function declaration-span keys that are the target of a
-    /// resolved call.  Populated by `harvest_module` from the methods every
-    /// call site names (`mark_named_methods`), which is the only reliable
-    /// signal for METHOD calls (`obj.foo()` is type-directed and not recorded
-    /// in the resolution map).  Also covers operator overloads via
+    /// The method and function declarations that are the target of a
+    /// resolved call, by node position.  Populated by `harvest_module` from
+    /// the methods every call site names (`mark_named_methods`), which is the only reliable
+    /// signal for METHOD calls (`obj.foo()` is type-directed, so the name
+    /// layer records no use of it).  Also covers operator overloads via
     /// `desugared_call`.
     method_used: HashMap<u64, boolean, GlobalAllocator, FnvHasher>;
 
@@ -308,7 +310,7 @@ type struct DeadCodeChecker {
     static new(ctx: mut CompilationContext*) -> DeadCodeChecker {
         return DeadCodeChecker {
             ctx:           ctx,
-            used:          null,
+            uses:          null,
             method_used:   HashMap::<u64, boolean, GlobalAllocator, FnvHasher>::new(),
             body_resolved: true,
         };
@@ -316,17 +318,14 @@ type struct DeadCodeChecker {
 
     // -- Usage set --
 
-    /// Read `used` from the resolver: the declaration of everything some
-    /// span resolves to (`Resolver::referenced_declarations`).
+    /// Read what the written names refer to from the resolver.
     build_used(mut &this) -> void {
-        const resolver: mut Resolver* = this.ctx.get_resolver();
-        if (resolver == null) { return; }
-        this.used = resolver.referenced_declarations();
+        this.uses = this.ctx.get_resolver();
     }
 
-    /// Whether some span resolves to the declaration whose span key is `key`.
-    is_referenced(&this, key: u64) -> boolean {
-        return this.used != null && this.used.contains_key(&key);
+    /// Whether a written name refers to the binding `sym`.
+    is_referenced(&this, sym: SymbolID) -> boolean {
+        return this.uses != null && this.uses.symbol_used(sym);
     }
 
     // -- Module walk (both lints) --
@@ -402,7 +401,7 @@ type struct DeadCodeChecker {
         mut arms: UnreachableArms = UnreachableArms { ctx: this.ctx };
         arms.walk_stmt(body);
         if (body_resolved) {
-            mut pattern_names: UnusedPatternNames = UnusedPatternNames { ctx: this.ctx, used: this.used, names: [] };
+            mut pattern_names: UnusedPatternNames = UnusedPatternNames { ctx: this.ctx, uses: this.uses, names: [] };
             pattern_names.walk_stmt(body);
         }
         this.body_resolved = true;
@@ -479,7 +478,7 @@ type struct DeadCodeChecker {
                 if (binding.discards || !binding.name_span.has_location()) { continue; }
                 const bound: string = this.ctx.resolve_str(binding.local_name);
                 if (bound == "" || Str::new(bound).starts_with("_")) { continue; }
-                if (this.is_referenced(ResolutionMap::make_key(binding.name_span))) { continue; }
+                if (this.is_referenced(binding.sym_id)) { continue; }
                 mut diag: Diagnostic = Diagnostic::warning(
                     ErrorCode::W0001_UNUSED_VARIABLE,
                     fmt::format("unused variable `%s`; prefix it with `_` to silence this warning", bound));
@@ -513,8 +512,7 @@ type struct DeadCodeChecker {
         const name: string = this.ctx.resolve_str(vd.name);
         if (name == "" || Str::new(name).starts_with("_")) { return; }
 
-        const key: u64 = ResolutionMap::make_key(span);
-        if (this.is_referenced(key)) { return; }
+        if (this.is_referenced(vd.sym_id)) { return; }
 
         mut diag: Diagnostic = Diagnostic::warning(
             ErrorCode::W0001_UNUSED_VARIABLE,
@@ -607,22 +605,24 @@ type struct DeadCodeChecker {
     // -- Method-usage harvest (for W0002) --
 
     /// Record a resolved call target (a method or specialized free function)
-    /// as used, keyed by its declaration span so it matches how the target
-    /// declaration is keyed in `report_module`.
+    /// as used, by the function node it was written as: a copy keeps the
+    /// identity of the node it copies, so a call of a specialization marks
+    /// the declaration `report_module` judges.
     mark_call_target(mut &this, node: DeclarationNode*) -> void {
         if (node == null) { return; }
-        mut key: u64 = 0;
+        mut id: NodeId = NodeId::none();
         if (DeclarationNode::method_of(node) != null) {
             const mn_decl: DeclarationNode* = node;
             const mn: MethodDecl* = DeclarationNode::method_of(mn_decl);
             if (mn.func == null) { return; }
-            key = ResolutionMap::make_key(mn.func.span);
+            id = mn.func.id;
         } else if (DeclarationNode::fn_of(node) != null) {
-            key = ResolutionMap::make_key(node.span);
+            id = node.id;
         } else {
             return;
         }
-        this.method_used.insert(key, true);
+        if (!id.is_valid()) { return; }
+        this.method_used.insert(id.position(), true);
     }
 
     /// Record every method a call names as used: the method its pin binds
@@ -871,10 +871,11 @@ type struct DeadCodeChecker {
         }
     }
 
-    /// True if this call target's declaration span is referenced anywhere.
-    is_target_used(&this, span: SourceSpan) -> boolean {
-        const key: u64 = ResolutionMap::make_key(span);
-        return this.method_used.contains_key(&key) || this.is_referenced(key);
+    /// Whether the function declared by `func_decl`, which declares `def`,
+    /// is the target of a call or what a written name refers to.
+    is_target_used(&this, func_decl: DeclarationNode*, def: DefId) -> boolean {
+        if (func_decl.id.is_valid() && this.method_used.contains_key(&func_decl.id.position())) { return true; }
+        return this.uses != null && this.uses.definition_used(def);
     }
 
     report_function(mut &this, func_decl: DeclarationNode*) -> void {
@@ -885,7 +886,7 @@ type struct DeadCodeChecker {
         if (func.is_specialization) { return; }               // mono-generated instance
         if (this.is_directive_excluded(func_decl)) { return; }
         if (!func_decl.span.has_location()) { return; }
-        if (this.is_target_used(func_decl.span)) { return; }
+        if (this.is_target_used(func_decl, func.def)) { return; }
 
         const name: string = this.ctx.resolve_str(func.name);
         if (name == "" || (func.def.is_valid() && func.def.equals(this.ctx.entry_fn))) { return; }
@@ -918,7 +919,7 @@ type struct DeadCodeChecker {
         if (f.origin_trait.is_valid()) { return; }            // trait-impl method
         if (this.is_directive_excluded(f_decl)) { return; }
         if (!f_decl.span.has_location()) { return; }
-        if (this.is_target_used(f_decl.span)) { return; }
+        if (this.is_target_used(f_decl, f.def)) { return; }
 
         const name: string = this.ctx.resolve_str(f.name);
         if (name == "") { return; }
@@ -958,7 +959,7 @@ type struct DeadCodePass {
         }
 
         mut chk: DeadCodeChecker = DeadCodeChecker::new(ctx);
-        chk.build_used();          // resolution-map usage (locals, free-fn callees)
+        chk.build_used();          // what written names refer to (locals, free-fn callees)
         chk.harvest_module(root);  // call targets (methods, operator overloads)
         chk.check_module(root);    // W0009 unreachable + W0001 unused locals
         chk.report_module(root);   // W0002 unused private functions/methods

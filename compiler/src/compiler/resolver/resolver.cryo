@@ -9,8 +9,8 @@ namespace compiler::resolver::resolver;
 
 import std::fmt;
 import compiler::modules::module_graph::{ ModuleGraph };
-import compiler::resolver::{ symbol_id, symbol_str, intern_table, symbol, scope, resolution_map };
-import compiler::resolver::res::{ DefId, Res, ResBase, DefTable, DefKind };
+import compiler::resolver::{ symbol_id, symbol_str, intern_table, symbol, scope };
+import compiler::resolver::res::{ DefId, DefKey, Res, ResBase, DefTable, DefKind };
 import compiler::resolver::decl_name::{ DeclName };
 import compiler::resolver::namespace_kind::{ Namespace };
 import compiler::diag;
@@ -20,7 +20,6 @@ import std::core::{ pair };
 import std::core::option::{ Option };
 import compiler::utils::log::{ Log, LogArea, LogLevel };
 import compiler::resolver::intern_table::{ InternTable };
-import compiler::resolver::resolution_map::{ ResolutionMap };
 import compiler::resolver::scope::{ ScopeID, ScopeKind };
 import compiler::resolver::symbol::{ Symbol, SymbolKind };
 import compiler::resolver::symbol_id::{ SymbolID, SymbolIds, SymbolKey };
@@ -361,13 +360,11 @@ type struct Resolver {
     global_scope:       ScopeID;
     current_scope:      ScopeID;
 
-    // Resolution map
-    resolution_map:     ResolutionMap;
-    /// `referenced_declarations`' set, and the map's record count and the
-    /// symbol count it was built at (-1: never built).
-    referenced:         HashMap<u64, boolean, GlobalAllocator, FnvHasher>;
-    referenced_records: u64;
-    referenced_symbols: i64;
+    /// The symbols a written name refers to somewhere, by key, and the
+    /// definitions they declare: what the unused-name lints ask.  A
+    /// declaration is not a use of itself.
+    used_symbols:       HashMap<u64, boolean, GlobalAllocator, FnvHasher>;
+    used_definitions:   HashMap<DefKey, boolean, GlobalAllocator, FnvHasher>;
 
     // Cross-module exports: [Pair<SymbolID, ModulePath>] avoids [[T]] codegen
     // paths.  [[SymbolID]] and HashMap<K, [SymbolID]>
@@ -454,10 +451,8 @@ type struct Resolver {
             next_scope_id:        2,
             global_scope:         global_id,
             current_scope:        global_id,
-            resolution_map:       ResolutionMap::new(),
-            referenced:           HashMap::<u64, boolean, GlobalAllocator, FnvHasher>::new(),
-            referenced_records:   0,
-            referenced_symbols:   -1,
+            used_symbols:         HashMap::<u64, boolean, GlobalAllocator, FnvHasher>::new(),
+            used_definitions:     HashMap::<DefKey, boolean, GlobalAllocator, FnvHasher>::new(),
             exports:              [],
             export_first:         HashMap::<u32, i64, GlobalAllocator, FnvHasher>::new(),
             export_last:          HashMap::<u32, i64, GlobalAllocator, FnvHasher>::new(),
@@ -1121,43 +1116,24 @@ type struct Resolver {
         this.prelude_modules = mods;
     }
 
-    // Resolution map access
+    // Uses
 
-    /// Record that a span resolved to a specific symbol.
-    record_resolution(mut &this, span: SourceSpan, sym_id: SymbolID) -> void {
-        this.resolution_map.record(span, sym_id);
+    /// Record that a written name refers to `sym_id`.
+    note_use(mut &this, sym_id: SymbolID) -> void {
+        if (!sym_id.is_valid()) { return; }
+        this.used_symbols.insert(sym_id.key(), true);
+        const def: DefId = this.get_symbol(sym_id).def;
+        if (def.is_valid()) { this.used_definitions.insert(this.defs.table_key(def), true); }
     }
 
-    /// The key (`ResolutionMap::make_key`) of the declaring span of every
-    /// symbol some span resolves to, less the entry a declaration records
-    /// for itself, so a declaration is never a use of itself.  The set is
-    /// the whole program's: it is built once and rebuilt only after the map
-    /// records again or a symbol is added.
-    referenced_declarations(mut &this) -> HashMap<u64, boolean, GlobalAllocator, FnvHasher>* {
-        const n: u64 = this.symbols.length() as u64;
-        if (this.referenced_symbols == n as i64
-                && this.referenced_records == this.resolution_map.records) {
-            return &this.referenced;
-        }
-        mut fresh: HashMap<u64, boolean, GlobalAllocator, FnvHasher> = HashMap::<u64, boolean, GlobalAllocator, FnvHasher>::new();
-        mut it: implement Iterator<Pair<u64, SymbolID>> = this.resolution_map.singles.iter();
-        loop {
-            match (it.next()) {
-                Option::Some(pair) => {
-                    const ref_key: u64  = pair.first;
-                    const sid: SymbolID = pair.second;
-                    if (!sid.is_valid() || sid.key() > n) { continue; }
-                    const decl_key: u64 = ResolutionMap::make_key(this.get_symbol(sid).declaring_span);
-                    if (ref_key != decl_key) { fresh.insert(decl_key, true); }
-                }
-                Option::None => { break; }
-            }
-        }
-        mem::swap(&fresh, &this.referenced);
-        mem::drop(fresh);
-        this.referenced_records = this.resolution_map.records;
-        this.referenced_symbols = n as i64;
-        return &this.referenced;
+    /// Whether a written name refers to `sym_id`.
+    symbol_used(&this, sym_id: SymbolID) -> boolean {
+        return sym_id.is_valid() && this.used_symbols.contains_key(&sym_id.key());
+    }
+
+    /// Whether a written name refers to a symbol that declares `def`.
+    definition_used(&this, def: DefId) -> boolean {
+        return def.is_valid() && this.used_definitions.contains_key(&this.defs.table_key(def));
     }
 
 
