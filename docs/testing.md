@@ -804,6 +804,12 @@ the comparison reads:
   must have moved; one that is unchanged, or in one run only, fails.  The
   synthesized objects are judged before a `moved:<project>` line, so such a
   line needs another of its project's objects to have moved.
+- `moved-everything:<population>` in `tests/started-passing` - every object
+  of one population (`tests`, `examples`, `stdlib` or `runtime`), for a
+  change to how all code is generated.  The population's objects are left out
+  of the comparison whole, no line about a part of it is judged, and more of
+  the objects both runs built must have moved than not.  Such a change proves
+  itself by what the programs do: their verdicts are compared as always.
 - `moved-runtime:<configuration>/<member>` in `tests/started-passing` - a
   member of the runtime archive of one configuration (`freestanding`,
   `hosted-abort` or `hosted-unwind`), written by the configuration and the

@@ -57,7 +57,7 @@ a move that the check let through is still the interpreter's own finding.
 
 ### 1.1 The second interpreter
 
-`cryo interpret --pipeline=mir <file>` runs the program from its MIR, the
+`cryo interpret --mir-phase=elaborated <file>` runs the program from its MIR, the
 graph of basic blocks the compiler builds of every body, in place of the
 typed tree. Both interpreters run on one **machine**
 (`interpret/machine.cryo`): the memory of section 4, the operators, the casts
@@ -78,7 +78,7 @@ handles are not counted again (section 6).
 The command line:
 
 ```
-cryo interpret <file> [--pipeline=mir] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N]
+cryo interpret <file> [--mir-phase=built|elaborated] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N]
 ```
 
 What the program writes to standard output is written there. The exit code
@@ -516,7 +516,7 @@ program as not covered, never as agreeing.
 comparison as configurations on the runner it shares with `smith-diff`
 (CryoGate's `smith/run/programs.cryo`): each seed is built at `-O0` and
 `-O2` as before and also run with `cryo interpret` and with `cryo interpret
---pipeline=mir`. The builds are judged first, exactly as without
+--mir-phase=elaborated`. The builds are judged first, exactly as without
 `--interpret`; a seed whose builds pass then passes when each interpreter
 prints the same line and exits 0, and the releases agree (below).
 `smith-diff --interpret` puts the reference interpreter among its others,
