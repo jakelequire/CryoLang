@@ -45,7 +45,8 @@ import compiler::ast::declaration::{
 };
 import compiler::ast::expression::{
     AlignofExpr, BinaryExpr,
-    CallExpr, CastExpr, CoalesceExpr, ExpressionNode, FormatStringExpr, IdentifierExpr,
+    CallExpr, CastExpr, CoalesceExpr, ExpressionNode, FormatStringExpr, IdentifierExpr, RangeExpr,
+    ThreeWayComparisonExpr,
     LambdaExpr, MemberAccessExpr, NewExpr,
     ScopeResolutionExpr, SizeofExpr, StaticMatchExpr, StructExpr,
     TypeofExpr
@@ -2243,6 +2244,21 @@ type struct NameResolver {
         }
         this.ctx.resolutions.answer(id, ResSlot::Pending, Res::Err);
         return false;
+    }
+
+    /// Refuse syntax spelled `what`, written at `at` and labelled there
+    /// `label`, which is built on the language item `item` and finds it
+    /// unclaimed: a build with no standard library that claims none.
+    /// `instead` is the other way to write it.
+    refuse_unclaimed_item(mut &this, item: LangItem, at: SourceSpan, what: string, label: string,
+                          instead: string) -> void {
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE,
+            fmt::format("%s is built on the language item `%s`, and nothing in this build claims it",
+                what, item.name()).into_raw());
+        d = d.at_with_label(at, label);
+        d = d.help(fmt::format("%s, or claim the item with `![language(\"%s\")]`",
+            instead, item.name()).into_raw());
+        this.ctx.emit_diagnostic(d);
     }
 
     /// Answer the node `id`, syntax that means the language's `Option`
@@ -4525,6 +4541,31 @@ implement trait Walk for struct NameResolver {
         this.resolver.exit_scope();
     }
 
+    /// A range is a value of the language's range type its shape names
+    /// (`RangeExpr::item`), made by that type's `new`: answered on the
+    /// range, by the identity of the declaration claiming the item.  Where
+    /// nothing claims it the range is refused at its operator.
+    walk_range(mut &this, e: mut ExpressionNode*, node: RangeExpr*) -> void {
+        if (node.start != null) { this.walk_expr(node.start); }
+        if (!this.answer_language_item(e.id, node.item())) {
+            this.refuse_unclaimed_item(node.item(), node.operator, "a range", "this range",
+                "write the call of the range type's `new`");
+        }
+        if (node.end != null) { this.walk_expr(node.end); }
+    }
+
+    /// `left <=> right` is the language's `Ord::compare`, answered on the
+    /// comparison by the trait's identity.  Where nothing claims the trait
+    /// the comparison is refused at its operator.
+    walk_three_way_comparison(mut &this, e: mut ExpressionNode*, node: ThreeWayComparisonExpr*) -> void {
+        this.walk_expr(node.left);
+        if (!this.answer_language_item(e.id, LangItem::Ord)) {
+            this.refuse_unclaimed_item(LangItem::Ord, node.operator, "`<=>`", "this comparison",
+                "write the call of `compare`");
+        }
+        this.walk_expr(node.right);
+    }
+
     /// An f-string's builders are the language's functions, answered by the
     /// identity of the declarations that claim them on the nodes that name
     /// them: the expression's own for `format_new`, each piece's for the one
@@ -4558,14 +4599,8 @@ implement trait Walk for struct NameResolver {
         const option: boolean = this.answer_language_item(s.id, LangItem::Option);
         const iterates: boolean = this.answer_language_item(node.next, LangItem::Iterator);
         if (!option || !iterates) {
-            const missing: LangItem = if (iterates) { LangItem::Option } else { LangItem::Iterator };
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE,
-                fmt::format("a `for` loop is built on the language item `%s`, and nothing in this build claims it",
-                    missing.name()).into_raw());
-            d = d.at_with_label(s.span, "this loop");
-            d = d.help(fmt::format("write a `loop` over the iterator, or claim the item with `![language(\"%s\")]`",
-                missing.name()).into_raw());
-            this.ctx.emit_diagnostic(d);
+            this.refuse_unclaimed_item(if (iterates) { LangItem::Option } else { LangItem::Iterator }, s.span,
+                "a `for` loop", "this loop", "write a `loop` over the iterator");
         }
 
         this.resolver.enter_scope(ScopeKind::Block, "<block>", s.span);

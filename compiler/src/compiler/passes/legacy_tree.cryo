@@ -9,8 +9,8 @@
 /// each answer onto the node it was recorded for, and rewrites each node
 /// whose reading the name layer recorded into the node the old front end
 /// reads in its place.  A node the parser keeps as written - a pipe, `T?`,
-/// `??` - is rewritten the same way, into the node the old front end has
-/// for it.
+/// `??`, an f-string, a `for` loop, a range, `<=>` - is rewritten the same
+/// way, into the node the old front end has for it.
 ///
 /// It is the old front end's, and goes with it.
 ///
@@ -38,7 +38,7 @@ import compiler::ast::declaration::{
 };
 import compiler::ast::expression::{
     BinaryExpr, CallExpr, CoalesceExpr, ExpressionNode, FormatPiece, FormatStringExpr, IdentifierExpr, MatchExpr, MemberAccessExpr, NewExpr,
-    PipeExpr, ScopeResolutionExpr, StructExpr
+    PipeExpr, RangeExpr, ScopeResolutionExpr, StructExpr, ThreeWayComparisonExpr
 };
 import compiler::ast::node::{ ProgramNode };
 import compiler::ast::node_id::{ NodeId };
@@ -435,6 +435,59 @@ implement trait Walk for struct LegacyTree {
         none_arm.set_body(none_block);
         coalesce.add_arm(none_arm);
 
+        e.kind = made.kind;
+        this.walk_expr(e);
+    }
+
+    /// A range, as the call it means: `a..b` is `Range::new(a, b)`,
+    /// `a..=b` `RangeInclusive::new(a, b)`, `a..` `RangeFrom::new(a)`, `..b`
+    /// `RangeTo::new(b)` and `..` `RangeFull::new()`, the type the item the
+    /// name layer answered the range with, spelled as its declaration
+    /// spells it.  The call is built from the operands as written, then
+    /// walked.
+    walk_range(mut &this, e: mut ExpressionNode*, n: RangeExpr*) -> void {
+        const item: ResSlot = this.name_of(e.id);
+        mut spelling: SymbolStr = this.intern.intern(n.item().name());
+        mut scope: ResSlot = item;
+        match (item) {
+            ResSlot::Answered(Res::Def(d)) => {
+                spelling = this.defs.leaf_of(d).spelling();
+                scope = ResSlot::Answered(Res::TypeRelative(ResBase::Def(d), 1));
+            }
+            _ => { }
+        }
+        const callee: mut ExpressionNode* =
+            ExpressionNode::scope_resolution_expr(spelling, this.intern.intern("new"), e.span);
+        ExpressionNode::scope_resolution_of(callee).scope_res = scope;
+        const made: mut ExpressionNode* = ExpressionNode::call_expr(callee, e.span);
+        if (n.start != null) { ExpressionNode::call_of(made).add_argument(n.start); }
+        if (n.end != null) { ExpressionNode::call_of(made).add_argument(n.end); }
+        e.kind = made.kind;
+        this.walk_expr(e);
+    }
+
+    /// `a <=> b`, as the call it means: `a.compare(&b)`, `compare` the method
+    /// of the `Ord` the name layer answered the comparison with and marked
+    /// as requiring it, so a receiver that does not implement the trait is
+    /// refused whatever `compare` it has.  The reference is the compiler's,
+    /// exempt from the refusal of the address of a literal.  The call is
+    /// built from the operands as written, then walked.
+    walk_three_way_comparison(mut &this, e: mut ExpressionNode*, n: ThreeWayComparisonExpr*) -> void {
+        const ampersand: Token = Token::new(TokenType::Amp, "&", n.operator.start_line as int,
+            n.operator.start_col as int);
+        const reference: mut ExpressionNode* = ExpressionNode::synthetic_unary(ampersand, n.right, n.right.span);
+        const compare: SymbolStr = this.intern.intern("compare");
+        const member: mut ExpressionNode* = ExpressionNode::member_access_expr(n.left, compare, n.operator, e.span);
+        mut access: mut MemberAccessExpr* = ExpressionNode::member_access_of(member);
+        access.trait_required = true;
+        match (this.name_of(e.id)) {
+            ResSlot::Answered(Res::Def(t)) => {
+                access.set_resolved_trait_item(t, this.registry.trait_item_slot(t, compare));
+            }
+            _ => { }
+        }
+        const made: mut ExpressionNode* = ExpressionNode::call_expr(member, e.span);
+        ExpressionNode::call_of(made).add_argument(reference);
         e.kind = made.kind;
         this.walk_expr(e);
     }
