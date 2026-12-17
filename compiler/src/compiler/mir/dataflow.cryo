@@ -6,7 +6,7 @@ namespace compiler::mir::dataflow;
 
 import compiler::mir::body::{ MirBlockId, MirBody };
 import compiler::mir::instruction::{ MirTerminatorKind };
-import compiler::utils::bit_set::{ BitSet };
+import compiler::utils::bit_set::{ BitSet, BitSets };
 
 /// What holds where several ways into a block meet.
 type enum FlowJoin {
@@ -37,15 +37,17 @@ type trait FlowAnalysis {
 
 /// What holds where each block of a body starts.
 type struct Flow {
-    /// None for a block control does not reach.
-    starts: [Option<BitSet>];
+    starts:  BitSets;
+    /// The blocks control reaches.
+    reached: BitSet;
 
     static solve<A>(body: &MirBody, analysis: &A) -> Flow where A: FlowAnalysis {
-        mut flow: Flow = Flow { starts: [] };
-        for (mut b: i64 = 0; b < body.blocks.length(); b++) { flow.starts.push(Option::None); }
         mut held: BitSet = analysis.entry();
         mut arriving: BitSet = held.copy();
-        flow.starts[0] = Option::Some(held.copy());
+        mut flow: Flow = Flow {
+            starts: BitSets::empty(body.blocks.length(), held.words.length() * 64), reached: BitSet::empty(body.blocks.length()),
+        };
+        flow.arrive(0, &held, analysis.join());
         // The blocks stand in the order control reaches them, so a sweep
         // through them settles all but what a loop brings back.
         mut changed: BitSet = BitSet::empty(body.blocks.length());
@@ -56,18 +58,15 @@ type struct Flow {
             for (mut block: i64 = 0; block < body.blocks.length(); block++) {
                 if (!changed.contains(block)) { continue; }
                 changed.remove(block);
-                match (&flow.starts[block]) {
-                    Option::Some(known) => { held.assign(&known); }
-                    Option::None        => { continue; }
-                }
+                flow.starts.copy_to(block, &held);
                 for (mut s: i64 = 0; s < body.blocks[block].statements.length(); s++) { analysis.statement(&held, block, s); }
                 analysis.terminator(&held, block);
                 const terminator: &MirTerminatorKind = &body.blocks[block].terminator.kind;
-                const next: [MirBlockId] = terminator.successors();
-                for (mut i: i64 = 0; i < next.length(); i++) {
-                    const to: i64 = next[i].index as i64;
+                for (mut i: i64 = 0; i < terminator.successor_count(); i++) {
+                    const next: MirBlockId = terminator.successor(i);
+                    const to: i64 = next.index as i64;
                     arriving.assign(&held);
-                    if (!terminator.unwinds_to(next[i])) { analysis.completed(&arriving, block); }
+                    if (!terminator.unwinds_to(next)) { analysis.completed(&arriving, block); }
                     if (flow.arrive(to, &arriving, analysis.join())) {
                         changed.insert(to);
                         settled = settled && to > block;
@@ -78,27 +77,25 @@ type struct Flow {
         return flow;
     }
 
-    /// What holds where `block` starts; none when control does not reach it.
-    start(&this, block: i64) -> Option<BitSet> {
-        return match (&this.starts[block]) {
-            Option::Some(known) => { Option::Some(known.copy()) }
-            Option::None        => { Option::None }
-        };
+    /// Have `held` hold what does where `block` starts.  False, with
+    /// nothing changed, when control does not reach it.
+    start(&this, block: i64, held: mut &BitSet) -> boolean {
+        if (!this.reached.contains(block)) { return false; }
+        this.starts.copy_to(block, held);
+        return true;
     }
 
     /// One more way into `block`, on which `arriving` holds.  Whether that
     /// changes what holds where it starts.
     private arrive(mut &this, block: i64, arriving: &BitSet, join: FlowJoin) -> boolean {
-        match (&this.starts[block]) {
-            Option::Some(known) => {
-                return match (join) {
-                    FlowJoin::Every => { known.intersect(arriving) }
-                    FlowJoin::Any   => { known.unite(arriving) }
-                };
-            }
-            Option::None => { }
+        if (!this.reached.contains(block)) {
+            this.reached.insert(block);
+            this.starts.assign(block, arriving);
+            return true;
         }
-        this.starts[block] = Option::Some(arriving.copy());
-        return true;
+        return match (join) {
+            FlowJoin::Every => { this.starts.intersect(block, arriving) }
+            FlowJoin::Any   => { this.starts.unite(block, arriving) }
+        };
     }
 }

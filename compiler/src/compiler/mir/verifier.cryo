@@ -20,9 +20,8 @@ import compiler::types::arena::{ TypeArena };
 import compiler::types::compound::{ FunctionType };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
-import compiler::utils::bit_set::{ BitSet };
+import compiler::utils::bit_set::{ BitSet, BitSets };
 import std::collections::string::{ String };
-import std::core::mem;
 import std::fmt::{ Display };
 
 /// A rule broken, and where.
@@ -157,18 +156,15 @@ type struct MirVerifier {
             this.block = left.pop().unwrap();
             const block: &MirBlock = &this.body.blocks[this.block];
             this.origin = block.terminator.origin;
-            const next: [MirBlockId] = block.terminator.kind.successors();
-            const unwound: Option<MirBlockId> = match (block.terminator.kind.unwind()) {
-                Option::Some(MirUnwind::Cleanup(target)) => { Option::Some(target) }
-                _                                        => { Option::None }
-            };
-            for (mut i: i64 = 0; i < next.length(); i++) {
-                const to: i64 = next[i].index as i64;
+            const count: i64 = block.terminator.kind.successor_count();
+            const unwound: boolean = block.terminator.kind.cleanup().is_some();
+            for (mut i: i64 = 0; i < count; i++) {
+                const to: i64 = block.terminator.kind.successor(i).index as i64;
                 if (to >= this.body.blocks.length()) {
                     this.refuse(f"there is no block bb{to}");
                     return;
                 }
-                const unwinds: boolean = unwound.is_some() && i == next.length() - 1;
+                const unwinds: boolean = unwound && i == count - 1;
                 const cleanup: boolean = this.body.blocks[to].cleanup;
                 if (block.cleanup) { if (!cleanup) { this.refuse(f"a cleanup block goes to bb{to}, which is none"); } }
                 else if (cleanup != unwinds) { this.refuse(f"{if (unwinds) { "unwinding" } else { "the block" }} goes to bb{to}, {if (cleanup) { "a cleanup block" } else { "which is no cleanup block" }}"); }
@@ -210,10 +206,10 @@ type struct MirVerifier {
         const storage: StorageFlow = StorageFlow { body: this.body };
         const flow: Flow = Flow::solve(this.body, &storage);
         // The storage there where each block ends.
-        mut ends: [BitSet] = [];
+        mut ends: BitSets = BitSets::empty(this.body.blocks.length(), this.body.locals.length());
         for (mut b: i64 = 0; b < this.body.blocks.length() && this.fault.is_none(); b++) {
             this.block = b;
-            this.live = flow.start(b).unwrap();
+            flow.start(b, &this.live);
             for (mut s: i64 = 0; s < this.body.blocks[b].statements.length(); s++) {
                 this.origin = this.body.blocks[b].statements[s].origin;
                 this.statement(&this.body.blocks[b].statements[s].kind);
@@ -221,24 +217,22 @@ type struct MirVerifier {
             }
             this.origin = this.body.blocks[b].terminator.origin;
             this.terminator(&this.body.blocks[b].terminator.kind);
-            mut end: BitSet = BitSet::empty(0);
-            mem::swap(&end, &this.live);
-            ends.push(end);
+            ends.assign(b, &this.live);
         }
-        for (mut b: i64 = 0; b < this.body.blocks.length() && this.fault.is_none(); b++) { this.joins(&flow, b, &ends[b]); }
+        for (mut b: i64 = 0; b < this.body.blocks.length() && this.fault.is_none(); b++) { this.joins(&flow, b, &ends); }
     }
 
     /// Every way into a block has the same storage there, but for the ways
-    /// into cleanup, which ends none.  `end` is what is there where
-    /// `block` ends.
-    private joins(mut &this, flow: &Flow, block: i64, end: &BitSet) -> void {
+    /// into cleanup, which ends none.  `ends` is what is there where each
+    /// block ends.
+    private joins(mut &this, flow: &Flow, block: i64, ends: &BitSets) -> void {
         this.block = block;
         this.origin = this.body.blocks[block].terminator.origin;
-        const next: [MirBlockId] = this.body.blocks[block].terminator.kind.successors();
-        for (mut i: i64 = 0; i < next.length(); i++) {
-            const to: i64 = next[i].index as i64;
+        const terminator: &MirTerminatorKind = &this.body.blocks[block].terminator.kind;
+        for (mut i: i64 = 0; i < terminator.successor_count(); i++) {
+            const to: i64 = terminator.successor(i).index as i64;
             if (this.body.blocks[to].cleanup) { continue; }
-            if (!end.is_within(&flow.start(to).unwrap())) { this.refuse(f"the jump to bb{to} leaves storage started that another way there does not"); }
+            if (!flow.starts.holds_all(to, ends, block)) { this.refuse(f"the jump to bb{to} leaves storage started that another way there does not"); }
         }
     }
 
@@ -303,7 +297,7 @@ type struct MirVerifier {
             MirConstantValue::Character(_) => { held == TypeKind::Char }
             MirConstantValue::String(_, _) => { held == TypeKind::String }
             MirConstantValue::Unit         => { held == TypeKind::Unit || held == TypeKind::Void }
-            MirConstantValue::Global(_) | MirConstantValue::Location(_, _) => { held == TypeKind::Pointer }
+            MirConstantValue::Global(_) | MirConstantValue::Location(_) => { held == TypeKind::Pointer }
             MirConstantValue::Null         => { Conversion::is_address(held) || held == TypeKind::Object }
             MirConstantValue::Function(_) | MirConstantValue::Lambda(_) => { held == TypeKind::Function }
         };

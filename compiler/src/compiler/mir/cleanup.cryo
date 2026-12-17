@@ -7,6 +7,7 @@ namespace compiler::mir::cleanup;
 
 import compiler::mir::body::{ MirBlock, MirBlockId, MirBody };
 import compiler::mir::instruction::{ MirStatement, MirTerminatorKind };
+import std::alloc::allocator::{ AllocationError };
 import std::core::mem;
 
 type struct MirCleanup {
@@ -22,7 +23,7 @@ type struct MirCleanup {
         tidied.skip_jumps();
         tidied.find_reached();
         tidied.find_followers();
-        tidied.rebuild();
+        if (!tidied.is_tidy()) { tidied.rebuild(); }
     }
 
     /// Send every jump to a block that only jumps on where that one
@@ -50,23 +51,24 @@ type struct MirCleanup {
         mut seen: [boolean] = [];
         seen.resize(this.body.blocks.length(), false);
         mut path: [MirBlockId] = [MirBlockId { index: 0 }];
-        mut left: [[MirBlockId]] = [this.body.blocks[0].terminator.kind.successors()];
+        // How many of the blocks each one on the path goes to are still to
+        // be followed.
+        mut left: [i64] = [this.body.blocks[0].terminator.kind.successor_count()];
         seen[0] = true;
         while (!path.is_empty()) {
             const top: i64 = path.length() - 1;
-            match (left[top].pop()) {
-                Option::Some(next) => {
-                    if (seen[next.index as i64]) { continue; }
-                    seen[next.index as i64] = true;
-                    path.push(next);
-                    left.push(this.body.block(next).terminator.kind.successors());
-                }
-                Option::None => {
-                    this.reached.push(path[top]);
-                    path.truncate(top);
-                    left.truncate(top);
-                }
+            if (left[top] == 0) {
+                this.reached.push(path[top]);
+                path.truncate(top);
+                left.truncate(top);
+                continue;
             }
+            left[top] -= 1;
+            const next: MirBlockId = this.body.block(path[top]).terminator.kind.successor(left[top]);
+            if (seen[next.index as i64]) { continue; }
+            seen[next.index as i64] = true;
+            path.push(next);
+            left.push(this.body.block(next).terminator.kind.successor_count());
         }
         this.reached.reverse();
     }
@@ -78,8 +80,8 @@ type struct MirCleanup {
         // The body itself starts at the first.
         arrivals[0] = 1;
         for (mut i: i64 = 0; i < this.reached.length(); i++) {
-            const next: [MirBlockId] = this.body.block(this.reached[i]).terminator.kind.successors();
-            for (mut n: i64 = 0; n < next.length(); n++) { arrivals[next[n].index as i64] += 1; }
+            const terminator: &MirTerminatorKind = &this.body.block(this.reached[i]).terminator.kind;
+            for (mut n: i64 = 0; n < terminator.successor_count(); n++) { arrivals[terminator.successor(n).index as i64] += 1; }
         }
         this.follows.resize(this.body.blocks.length(), false);
         for (mut i: i64 = 0; i < this.reached.length(); i++) {
@@ -90,12 +92,29 @@ type struct MirCleanup {
         }
     }
 
+    /// Whether every block already stands where it belongs, with nothing in
+    /// it to take out or to join it to.
+    private is_tidy(&this) -> boolean {
+        if (this.reached.length() != this.body.blocks.length()) { return false; }
+        mut next: i64 = 0;
+        for (mut pass: i64 = 0; pass < 2; pass++) {
+            for (mut i: i64 = 0; i < this.reached.length(); i++) {
+                const block: &MirBlock = this.body.block(this.reached[i]);
+                if (block.cleanup != (pass == 1)) { continue; }
+                if (this.reached[i].index as i64 != next || this.follows[next]) { return false; }
+                for (mut s: i64 = 0; s < block.statements.length(); s++) {
+                    if (block.statements[s].kind.is_nothing()) { return false; }
+                }
+                next += 1;
+            }
+        }
+        return true;
+    }
+
     /// Join each block to the ones that follow it, and number those left.
     private rebuild(mut &this) -> void {
-        mut built: [MirBlock] = [];
-        mem::swap(&built, &this.body.blocks);
-        mut blocks: [Option<MirBlock>] = Array::with_capacity(built.length());
-        for (block in built) { blocks.push(Option::Some(block)); }
+        mut blocks: [MirBlock] = [];
+        mem::swap(&blocks, &this.body.blocks);
         // The body keeps room for the blocks it is left with and no more:
         // every body of a program is held at once.
         mut left: i64 = 0;
@@ -108,36 +127,53 @@ type struct MirCleanup {
         for (mut pass: i64 = 0; pass < 2; pass++) {
             for (mut i: i64 = 0; i < this.reached.length(); i++) {
                 const at: i64 = this.reached[i].index as i64;
-                if (this.follows[at]) { continue; }
-                match (&blocks[at]) {
-                    Option::Some(block) if (block.cleanup == (pass == 1)) => { }
-                    _ => { continue; }
-                }
+                if (this.follows[at] || blocks[at].cleanup != (pass == 1)) { continue; }
                 places[at] = MirBlockId { index: this.body.blocks.length() as u32 };
-                const whole: MirBlock = this.joined(&blocks, at);
+                this.join(&blocks, at);
+                mut whole: MirBlock = MirBlock::ending(MirTerminatorKind::Unreachable, blocks[at].terminator.origin, false);
+                mem::swap(&whole, &blocks[at]);
                 this.body.blocks.push(whole);
             }
         }
         for (mut i: i64 = 0; i < this.body.blocks.length(); i++) { this.body.blocks[i].terminator.kind.retarget(&places); }
     }
 
-    /// The block at `first` and every one that follows it, as one.
-    private joined(&this, blocks: mut &[Option<MirBlock>], first: i64) -> MirBlock {
-        mut whole: MirBlock = blocks[first].take().unwrap();
-        whole.statements.retain((statement: &MirStatement) -> boolean { return !statement.kind.is_nothing(); });
+    /// The block that always runs right after the one at `block`, if one
+    /// does.
+    private follower(&this, blocks: &[MirBlock], block: i64) -> Option<i64> {
+        return match (&blocks[block].terminator.kind) {
+            MirTerminatorKind::Goto(next) if (this.follows[next.index as i64]) => { Option::Some(next.index as i64) }
+            _                                                                  => { Option::None }
+        };
+    }
+
+    /// Put in the block at `first` what every one that follows it does.
+    private join(&this, blocks: mut &[MirBlock], first: i64) -> void {
+        mut count: i64 = blocks[first].statements.length();
+        mut last: i64 = first;
         while (true) {
-            const next: i64 = match (&whole.terminator.kind) {
-                MirTerminatorKind::Goto(target) => { target.index as i64 }
-                _                               => { break; }
+            last = match (this.follower(blocks, last)) {
+                Option::Some(next) => { next }
+                Option::None       => { break; }
             };
-            if (!this.follows[next]) { break; }
-            const block: MirBlock = blocks[next].take().unwrap();
-            for (statement in block.statements) {
-                if (!statement.kind.is_nothing()) { whole.statements.push(statement); }
-            }
-            whole.terminator = block.terminator;
+            count += blocks[last].statements.length();
+            // The first that does anything gives its own list.
+            if (blocks[first].statements.is_empty()) { mem::swap(&blocks[first].statements, &blocks[last].statements); }
         }
-        whole.statements.shrink_to_fit();
-        return whole;
+        const whole: mut &[MirStatement] = &blocks[first].statements;
+        const _: Result<(), AllocationError> = whole.reserve_exact(count - whole.length());
+        last = first;
+        while (true) {
+            last = match (this.follower(blocks, last)) {
+                Option::Some(next) => { next }
+                Option::None       => { break; }
+            };
+            mut added: [MirStatement] = [];
+            mem::swap(&added, &blocks[last].statements);
+            for (statement in added) { whole.push(statement); }
+        }
+        if (last != first) { mem::swap(&blocks[first].terminator, &blocks[last].terminator); }
+        whole.retain((statement: &MirStatement) -> boolean { return !statement.kind.is_nothing(); });
+        whole.shrink_to_fit();
     }
 }

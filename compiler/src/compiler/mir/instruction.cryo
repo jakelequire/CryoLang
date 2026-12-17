@@ -150,9 +150,35 @@ type struct MirConstant {
     constant_type: TypeRef;
 }
 
+/// An integer by its bits, its type's sign carried to 128.  They are kept as
+/// two words, which lie anywhere a word does: an operand is as small as the
+/// place it may hold instead.
+type struct MirInteger {
+    private low:  u64;
+    private high: u64;
+
+    static of(bits: u128) -> MirInteger { return MirInteger { low: bits as u64, high: (bits >> 64) as u64 }; }
+
+    bits(&this) -> u128 { return (this.high as u128) << 64 | this.low as u128; }
+}
+
+/// What a `Location` says: a place in the source, and the function its code
+/// is written in.
+type struct MirLocation {
+    file:   string;
+    line:   u32;
+    column: u32;
+    inside: string;
+
+    static of(at: SourceSpan, inside: string) -> MirLocation {
+        return MirLocation { file: at.file, line: at.start_line, column: at.start_col, inside: inside };
+    }
+
+    span(&this) -> SourceSpan { return SourceSpan::new(this.file, this.line, this.column, this.line, this.column); }
+}
+
 type enum MirConstantValue {
-    /// An integer by its bits, its type's sign carried to 128.
-    Integer(u128);
+    Integer(MirInteger);
     Float(f64);
     Boolean(boolean);
     Character(u32);
@@ -166,9 +192,8 @@ type enum MirConstantValue {
     Lambda(NestedId);
     /// Where a global or a constant is.
     Global(DefId);
-    /// The address of the `Location` that names a place in the source and
-    /// the function its code is written in.
-    Location(SourceSpan, string);
+    /// The address of the `Location` that says this.
+    Location(MirLocation);
 }
 
 /// How a value is made.
@@ -358,37 +383,55 @@ implement enum MirTerminatorKind {
         };
     }
 
-    /// The blocks it can go to, the one it unwinds to last.
-    successors(&this) -> [MirBlockId] {
-        mut next: [MirBlockId] = [];
+    /// The block a panic in it goes on in, if there is one.
+    cleanup(&this) -> Option<MirBlockId> {
+        return match (this.unwind()) {
+            Option::Some(MirUnwind::Cleanup(block)) => { Option::Some(block) }
+            _                                       => { Option::None }
+        };
+    }
+
+    /// The block it goes to when it does not unwind; none for one that goes
+    /// nowhere, and for a switch, which has several.
+    completion(&this) -> Option<MirBlockId> {
+        return match (this) {
+            MirTerminatorKind::Goto(block)  => { Option::Some(block) }
+            MirTerminatorKind::Call(call)   => { call.target }
+            MirTerminatorKind::Drop(drop)   => { Option::Some(drop.target) }
+            MirTerminatorKind::Assert(made) => { Option::Some(made.target) }
+            _                               => { Option::None }
+        };
+    }
+
+    /// How many blocks it can go to.
+    successor_count(&this) -> i64 {
         match (this) {
-            MirTerminatorKind::Goto(block)    => { next.push(block); }
+            MirTerminatorKind::Switch(choice) => { return choice.targets.length() + 1; }
+            _                                 => { }
+        }
+        return if (this.completion().is_some()) { 1 } else { 0 } + if (this.cleanup().is_some()) { 1 } else { 0 };
+    }
+
+    /// The block at `position` of those it can go to, the one it unwinds to
+    /// last.
+    successor(&this, position: i64) -> MirBlockId {
+        match (this) {
             MirTerminatorKind::Switch(choice) => {
-                for (mut i: i64 = 0; i < choice.targets.length(); i++) { next.push(choice.targets[i].block); }
-                next.push(choice.otherwise);
+                return if (position < choice.targets.length()) { choice.targets[position].block } else { choice.otherwise };
             }
-            MirTerminatorKind::Call(call)     => {
-                match (call.target) {
-                    Option::Some(block) => { next.push(block); }
-                    Option::None        => { }
-                }
-            }
-            MirTerminatorKind::Drop(drop)     => { next.push(drop.target); }
-            MirTerminatorKind::Assert(made)   => { next.push(made.target); }
             _ => { }
         }
-        match (this.unwind()) {
-            Option::Some(MirUnwind::Cleanup(block)) => { next.push(block); }
-            _                                       => { }
-        }
-        return next;
+        return match (this.completion()) {
+            Option::Some(block) if (position == 0) => { block }
+            _                                      => { this.cleanup().unwrap() }
+        };
     }
 
     /// Whether `block` is where a panic in it goes on.
     unwinds_to(&this, block: MirBlockId) -> boolean {
-        return match (this.unwind()) {
-            Option::Some(MirUnwind::Cleanup(target)) => { target.equals(block) }
-            _                                        => { false }
+        return match (this.cleanup()) {
+            Option::Some(target) => { target.equals(block) }
+            Option::None         => { false }
         };
     }
 
