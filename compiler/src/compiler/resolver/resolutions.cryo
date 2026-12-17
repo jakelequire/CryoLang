@@ -9,19 +9,64 @@
 /// `LegacyTree` copies every answer recorded here onto the node it was
 /// recorded for, once the name layer is done with every module.
 ///
-/// An answer is recorded once.  A second answer for one node is the name
-/// layer reaching a node twice, which is its defect, and so is an answer for
-/// a node with no id: a node made after the module's tree was written is no
-/// part of the program as written, and the name layer is never handed one.
-/// Both stop the compiler where they happen.
+/// A definition or a binding is recorded once.  A second one for one node
+/// is the name layer declaring a node twice, which is its defect, and so is
+/// any answer for a node with no id: a node made after the module's tree was
+/// written is no part of the program as written, and the name layer is
+/// never handed one.  Both stop the compiler where they happen.  A name is
+/// answered as its node's slot is (`ResSlot::answer`): the first answer
+/// stands.
 
 namespace compiler::resolver::resolutions;
 
+import compiler::ast::{ GenericAnnotation, NamedAnnotation, TraitRef, WrittenTypeAnswers };
+import compiler::ast::declaration::{ DeclarationNode };
 import compiler::ast::node_id::{ NodeId };
-import compiler::resolver::res::{ DefId };
+import compiler::resolver::res::{ DefId, Res, ResBase, ResSlot };
 import compiler::resolver::symbol_id::{ SymbolID };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashmap::{ HashMap };
+import std::core::hash::{ FnvHasher };
 import std::core::intrinsics;
 import std::fmt;
+
+/// How a node is to be read where the tree as written leaves it to what a
+/// name refers to.  The old front end reads the node rewritten; the name
+/// layer records the reading and leaves the node as written.
+type enum Reading {
+    /// `f < T > (x)` where `T` names a type and no value: the call the
+    /// expression's `call_reading` spells, `f::<T>(x)`.
+    CallWithTypeArguments;
+    /// A pattern that is a bare name, where the name is a constant's: a
+    /// constant pattern, answered with what the name refers to.
+    ConstantPattern(Res);
+    /// A bare name among the elements of an enum or tuple pattern, where the
+    /// name is a constant's: the element compared against that constant.
+    ConstantElement(Res);
+    /// A payload-less path pattern whose leading segments name no type: a
+    /// constant pattern, answered with what its written path names.
+    ConstantPath(Res);
+    /// A payload-less path pattern whose leading segments name a type: the
+    /// pattern keeps its written path, for the type layer to ask whether the
+    /// type declares a constant by its leaf.
+    TypePath;
+    /// `new` of a path whose last segment is an enum's variant: the type is
+    /// the path without it.
+    NewOfVariant;
+    /// `This::member` where `This` names a type: that type, with the
+    /// parameters of the declaration it is written in as its arguments.
+    ThisType(ResBase, DeclarationNode*);
+    /// A path through a type alias whose target is a generic type written
+    /// with arguments: the path takes the target's arguments.
+    AliasArguments(GenericAnnotation*);
+}
+
+/// The definitions the brace entries of one import name: `definitions[k]`
+/// is named by the entry at position `entries[k]`.
+type struct ImportedDefinitions {
+    entries:     [i64];
+    definitions: [DefId];
+}
 
 type struct Resolutions {
 private:
@@ -31,12 +76,45 @@ private:
     /// parameter, a pattern's binding, a destructuring's binding, a type
     /// parameter, a trait's own name.
     bindings:    [SymbolID];
-    /// How many answers were recorded, for the stamping's own check.
+    /// What each name-bearing node refers to, by node: an identifier, a
+    /// path's scope segment, a written type's name, a struct literal's or
+    /// `new`'s type, an enum pattern's path, an implementation's target, a
+    /// trait reference.  `Pending` where the name layer recorded nothing.
+    names:       [ResSlot];
+    /// The definition a path's last segment names, where its scope segment
+    /// names a module, by node.
+    members:     [DefId];
+    /// The written types and trait references refused where they are
+    /// written, by node.
+    refusals:    [boolean];
+    /// What each import's brace entries name, by node.
+    imports:     HashMap<u64, ImportedDefinitions, GlobalAllocator, FnvHasher>;
+    /// How each node whose reading depends on a name is read, by node.
+    readings:    HashMap<u64, Reading, GlobalAllocator, FnvHasher>;
+    /// How many answers were recorded, for the stamping's own check: one
+    /// for each node given a definition, a binding, a name, a member or a
+    /// refusal, and one for each import with entries and each reading.
     recorded:    u64;
+
+    /// Record `slot` as what `node` refers to, counting the node the first
+    /// time it is given one.
+    record_name(mut &this, node: NodeId, slot: ResSlot) -> void {
+        const at: i64 = Resolutions::slot(node, this.names.length(), "a name");
+        match (this.names[at]) {
+            ResSlot::Pending => { this.recorded = this.recorded + 1; }
+            _                => { }
+        }
+        this.names[at] = slot;
+    }
 
 public:
     static new() -> Resolutions {
-        return Resolutions { definitions: [], bindings: [], recorded: 0 };
+        return Resolutions {
+            definitions: [], bindings: [], names: [], members: [], refusals: [],
+            imports: HashMap::<u64, ImportedDefinitions, GlobalAllocator, FnvHasher>::new(),
+            readings: HashMap::<u64, Reading, GlobalAllocator, FnvHasher>::new(),
+            recorded: 0,
+        };
     }
 
     /// Room for every node of the compilation, once every module's tree is
@@ -44,6 +122,9 @@ public:
     reserve_nodes(mut &this, count: u64) -> void {
         while ((this.definitions.length() as u64) < count) { this.definitions.push(DefId::invalid()); }
         while ((this.bindings.length() as u64) < count)    { this.bindings.push(SymbolID::invalid()); }
+        while ((this.names.length() as u64) < count)       { this.names.push(ResSlot::Pending); }
+        while ((this.members.length() as u64) < count)     { this.members.push(DefId::invalid()); }
+        while ((this.refusals.length() as u64) < count)    { this.refusals.push(false); }
     }
 
     /// Record that the declaration `node` declares `d`.  An invalid `d`
@@ -86,6 +167,124 @@ public:
         return this.bindings[node.position() as i64];
     }
 
+    /// What the name-bearing `node` refers to, as the name layer has left
+    /// it: what was recorded for it, or else `written`, the node's own slot
+    /// as the tree holds it (compiler-written code can carry its answer).
+    name(&this, node: NodeId, written: ResSlot) -> ResSlot {
+        if (!node.is_valid() || node.position() >= this.names.length() as u64) { return written; }
+        const recorded: ResSlot = this.names[node.position() as i64];
+        return match (recorded) {
+            ResSlot::Pending => { written }
+            _                => { recorded }
+        };
+    }
+
+    /// Answer the name-bearing `node`, whose own slot is `written`, with
+    /// `r`, unless it is answered already.
+    answer(mut &this, node: NodeId, written: ResSlot, r: Res) -> void {
+        match (this.name(node, written)) {
+            ResSlot::Pending => { this.record_name(node, ResSlot::Answered(r)); }
+            _                => { }
+        }
+    }
+
+    /// Answer `node` with `r` whatever it was answered with: a written type
+    /// that names a trait is refused as `Err` where it is written.
+    restate(mut &this, node: NodeId, r: Res) -> void {
+        this.record_name(node, ResSlot::Answered(r));
+    }
+
+    /// Claim the path `node`, whose scope segment's own slot is `written`,
+    /// for the type alias `alias`, to be answered with the alias's target
+    /// (`settle_alias`).  False when the segment was answered already.
+    claim_alias(mut &this, node: NodeId, written: ResSlot, alias: DefId) -> boolean {
+        match (this.name(node, written)) {
+            ResSlot::Pending => {
+                this.record_name(node, ResSlot::Alias(alias));
+                return true;
+            }
+            _ => { return false; }
+        }
+    }
+
+    /// Answer a path claimed for an alias with what the same path through
+    /// the alias's target is.
+    settle_alias(mut &this, node: NodeId, r: Res) -> void {
+        const at: i64 = Resolutions::slot(node, this.names.length(), "a name");
+        match (this.names[at]) {
+            ResSlot::Alias(_) => { this.names[at] = ResSlot::Answered(r); }
+            _                 => { }
+        }
+    }
+
+    /// Record that the last segment of the path `node` names `d`, unless one
+    /// was recorded already.
+    define_member(mut &this, node: NodeId, d: DefId) -> void {
+        if (!d.is_valid()) { return; }
+        const at: i64 = Resolutions::slot(node, this.members.length(), "a member");
+        if (this.members[at].is_valid()) { return; }
+        this.members[at] = d;
+        this.recorded = this.recorded + 1;
+    }
+
+    /// The definition the last segment of the path `node` names, or an
+    /// invalid id.
+    member(&this, node: NodeId) -> DefId {
+        if (!node.is_valid() || node.position() >= this.members.length() as u64) { return DefId::invalid(); }
+        return this.members[node.position() as i64];
+    }
+
+    /// Record that the written type or trait reference `node` is refused
+    /// where it is written.
+    refuse(mut &this, node: NodeId) -> void {
+        const at: i64 = Resolutions::slot(node, this.refusals.length(), "a refusal");
+        if (this.refusals[at]) { return; }
+        this.refusals[at] = true;
+        this.recorded = this.recorded + 1;
+    }
+
+    /// Whether `node` is refused where it is written.
+    refused(&this, node: NodeId) -> boolean {
+        if (!node.is_valid() || node.position() >= this.refusals.length() as u64) { return false; }
+        return this.refusals[node.position() as i64];
+    }
+
+    /// Record that the brace entry at position `entry` of the import `node`
+    /// names `d`.
+    import_entry(mut &this, node: NodeId, entry: i64, d: DefId) -> void {
+        const at: u64 = Resolutions::slot(node, this.names.length(), "an import") as u64;
+        if (!this.imports.contains_key(&at)) { this.recorded = this.recorded + 1; }
+        mut entries: mut &ImportedDefinitions = this.imports.get_or_insert(at,
+            ImportedDefinitions { entries: [], definitions: [] });
+        entries.entries.push(entry);
+        entries.definitions.push(d);
+    }
+
+    /// What the brace entries of the import `node` name, when anything was
+    /// recorded for them.
+    imported(&this, node: NodeId) -> Option<&ImportedDefinitions> {
+        if (!node.is_valid()) { return Option::None; }
+        const at: u64 = node.position();
+        return this.imports.get_reference(&at);
+    }
+
+    /// Record that `node` is read as `reading`.
+    read_as(mut &this, node: NodeId, reading: Reading) -> void {
+        const at: u64 = Resolutions::slot(node, this.names.length(), "a reading") as u64;
+        if (this.readings.contains_key(&at)) {
+            panic(fmt::format("node %llu was given a second reading", at).into_raw(), intrinsics::location());
+        }
+        this.readings.insert(at, reading);
+        this.recorded = this.recorded + 1;
+    }
+
+    /// How `node` is read, when a reading was recorded for it.
+    reading(&this, node: NodeId) -> Option<&Reading> {
+        if (!node.is_valid()) { return Option::None; }
+        const at: u64 = node.position();
+        return this.readings.get_reference(&at);
+    }
+
     /// How many answers were recorded.
     answers_recorded(&this) -> u64 { return this.recorded; }
 
@@ -104,5 +303,17 @@ public:
                 what, node.position(), length).into_raw(), intrinsics::location());
         }
         return node.position() as i64;
+    }
+}
+
+implement trait WrittenTypeAnswers for struct Resolutions {
+    name_of(&this, n: NamedAnnotation*) -> ResSlot { return this.name(n.id, n.res); }
+    refused_at(&this, id: NodeId, flag: boolean) -> boolean { return flag || this.refused(id); }
+    trait_of(&this, r: TraitRef*) -> DefId {
+        if (r.resolved.is_valid()) { return r.resolved; }
+        return match (this.name(r.id, ResSlot::Pending)) {
+            ResSlot::Answered(Res::Def(q)) => { q }
+            _                              => { DefId::invalid() }
+        };
     }
 }

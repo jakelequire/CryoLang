@@ -1709,12 +1709,7 @@ type struct CompilerInstance {
         ctx.frontend_complete = true;
         TimeTrace::span("stage", Str::new("parse"), Str::new(config.project_name), stage_start);
         stage_start = TimeTrace::now();
-        const names_answered: boolean = this.run_module_resolution(ctx, &pipeline, ast_buf);
-        // Also after a refusal: a tool reads the stamped tree of a program
-        // that failed.
-        const programs: [ProgramNode*] = ctx.module_graph.module_asts();
-        LegacyTree::stamp(ctx.resolutions, &programs);
-        if (!names_answered) {
+        if (!this.run_module_resolution(ctx, &pipeline, ast_buf)) {
             return this.project_failure_release(ctx, ast_buf);
         }
         TimeTrace::span("stage", Str::new("resolve names"), Str::new(config.project_name), stage_start);
@@ -2649,17 +2644,20 @@ type struct CompilerInstance {
             pipeline.validate_with_initial(initial3);
         }
 
-        for (mut i: u32 = 0; i < n; i++) {
+        mut declared: boolean = true;
+        for (mut i: u32 = 0; i < n && declared; i++) {
             CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf, order[i], n);
             ctx.provisions.clear();
             ctx.provisions.mark(Provision::Tokens);
             ctx.provisions.mark(Provision::AST);
             ctx.provisions.mark(Provision::ASTValidated);
             ctx.provisions.mark(Provision::ImportsDiscovered);
-            if (!pipeline.run_all(ctx)) {
-                return false;
-            }
+            declared = pipeline.run_all(ctx);
             pipeline.reset();
+        }
+        if (!declared) {
+            CompilerInstance::stamp_legacy_tree(ctx);
+            return false;
         }
 
         // Every module has declared its names, and with them claimed every
@@ -2668,7 +2666,6 @@ type struct CompilerInstance {
         PassRegistry::settle_lang_refs(ctx);
 
         pipeline.set_passes([PassID::NameResolution]);
-        mut stamps: StampCheck = StampCheck::new(this.config.plant_unanswered_name);
         {
             mut initial3b: ProvisionSet = ProvisionSet::empty();
             initial3b.mark(Provision::ASTValidated);
@@ -2688,14 +2685,18 @@ type struct CompilerInstance {
             ctx.provisions.mark(Provision::ModuleOrder);
             ctx.provisions.mark(Provision::NamesDeclared);
             if (!pipeline.run_all(ctx)) {
+                CompilerInstance::stamp_legacy_tree(ctx);
                 return false;
             }
             pipeline.reset();
-            if (!ctx.diagnostics.has_errors()) {
-                stamps.check_program(ctx.artifacts.ast.root);
-            }
         }
         NameResolutionPass::settle_alias_paths(ctx);
+        CompilerInstance::stamp_legacy_tree(ctx);
+        mut stamps: StampCheck = StampCheck::new(this.config.plant_unanswered_name);
+        if (!ctx.diagnostics.has_errors()) {
+            const programs: [ProgramNode*] = ctx.module_graph.module_asts();
+            for (mut i: i64 = 0; i < programs.length(); i++) { stamps.check_program(programs[i]); }
+        }
         // Every written name leaves the name layer answered (stamped, or
         // refused where it is written).  One left unanswered is the name
         // layer's defect, and a later stage that met it would either stop
@@ -2710,6 +2711,14 @@ type struct CompilerInstance {
             return false;
         }
         return true;
+    }
+
+    /// Give the old front end the tree it reads: every answer the name layer
+    /// recorded, written onto its node (`LegacyTree`).  Also after a
+    /// refusal: a tool reads the stamped tree of a program that failed.
+    static stamp_legacy_tree(ctx: mut CompilationContext*) -> void {
+        const programs: [ProgramNode*] = ctx.module_graph.module_asts();
+        LegacyTree::stamp(ctx.resolutions, ctx.intern_table, &programs);
     }
 
     /// TypeDeclaration: register all type NAMES in the arena across all modules

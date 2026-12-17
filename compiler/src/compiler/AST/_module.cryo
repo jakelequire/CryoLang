@@ -215,6 +215,31 @@ type enum TypeAnnotation {
 }
 
 
+/// What the name layer answered about written types, for a reader of an
+/// annotation: what each written name refers to, and which written types
+/// were refused where they are written.  The tree carries the answers once
+/// the name layer is done (`AnswersOnNodes`); while it runs they are in its
+/// table.
+type trait WrittenTypeAnswers {
+    /// What the written name `n` refers to.
+    name_of(&this, n: NamedAnnotation*) -> ResSlot;
+    /// Whether the written type `id` was refused where it is written;
+    /// `flag` is what its node carries.
+    refused_at(&this, id: NodeId, flag: boolean) -> boolean;
+    /// The trait the reference `r` names; invalid when it names none.
+    trait_of(&this, r: TraitRef*) -> DefId;
+}
+
+/// The answers the written types carry on their nodes.
+type struct AnswersOnNodes {}
+
+implement trait WrittenTypeAnswers for struct AnswersOnNodes {
+    name_of(&this, n: NamedAnnotation*) -> ResSlot { return n.res; }
+    refused_at(&this, id: NodeId, flag: boolean) -> boolean { return flag; }
+    trait_of(&this, r: TraitRef*) -> DefId { return r.definition(); }
+}
+
+
 // TypeAnnotation deep-copy
 
 implement enum TypeAnnotation {
@@ -228,14 +253,18 @@ implement enum TypeAnnotation {
     /// is unique program-wide. The annotation already carries what the name
     /// refers to, so this reads the answer rather than re-deriving one.
     static trait_def(ann: TypeAnnotation*) -> DefId {
-        if (ann == null) { return DefId::invalid(); }
-        return match (*ann) {
+        const on_nodes: AnswersOnNodes = AnswersOnNodes {};
+        return TypeAnnotation::trait_def_in(ann, &on_nodes);
+    }
+
+    /// `trait_def`, reading what the names refer to from `answers`.
+    static trait_def_in<A>(ann: TypeAnnotation*, answers: &A) -> DefId where A: WrittenTypeAnswers {
+        const head: TypeAnnotation* = TypeAnnotation::head_base(ann);
+        if (head == null) { return DefId::invalid(); }
+        return match (*head) {
             TypeAnnotation::Named(n) => {
-                n.res.require("TypeAnnotation::trait_identity").def_id()
+                answers.name_of(n).require("TypeAnnotation::trait_identity").def_id()
             }
-            TypeAnnotation::Generic(g)   => { TypeAnnotation::trait_def(g.base) }
-            TypeAnnotation::Reference(r) => { TypeAnnotation::trait_def(r.inner) }
-            TypeAnnotation::Pointer(p)   => { TypeAnnotation::trait_def(p.inner) }
             _ => { DefId::invalid() }
         };
     }
@@ -261,45 +290,56 @@ implement enum TypeAnnotation {
     /// defect, recorded there - except a leaf its synthesizer resolved
     /// outright, which carries a type and no written name to answer for.
     static refused(ann: TypeAnnotation*) -> boolean {
+        const on_nodes: AnswersOnNodes = AnswersOnNodes {};
+        return TypeAnnotation::refused_in(ann, &on_nodes);
+    }
+
+    /// `refused`, reading what the names refer to, and which written types
+    /// were refused, from `answers`.
+    static refused_in<A>(ann: TypeAnnotation*, answers: &A) -> boolean where A: WrittenTypeAnswers {
         if (ann == null) { return false; }
         return match (*ann) {
             TypeAnnotation::Named(n) => {
                 mut hit: boolean = false;
                 if (!n.pre_resolved.is_valid()) {
-                    match (n.res.require("TypeAnnotation::refused")) {
+                    match (answers.name_of(n).require("TypeAnnotation::refused")) {
                         Res::Err => { hit = true; }
                         _        => { }
                     }
                 }
                 hit
             }
-            TypeAnnotation::Pointer(p)   => { TypeAnnotation::refused(p.inner) }
-            TypeAnnotation::Reference(r) => { TypeAnnotation::refused(r.inner) }
-            TypeAnnotation::Array(a)     => { TypeAnnotation::refused(a.element) }
+            TypeAnnotation::Pointer(p)   => { TypeAnnotation::refused_in(p.inner, answers) }
+            TypeAnnotation::Reference(r) => { TypeAnnotation::refused_in(r.inner, answers) }
+            TypeAnnotation::Array(a)     => { TypeAnnotation::refused_in(a.element, answers) }
             TypeAnnotation::Tuple(t) => {
                 mut hit: boolean = false;
                 for (mut i: i64 = 0; i < t.elements.length(); i++) {
-                    if (TypeAnnotation::refused(t.elements[i])) { hit = true; }
+                    if (TypeAnnotation::refused_in(t.elements[i], answers)) { hit = true; }
                 }
                 hit
             }
             TypeAnnotation::Function(f) => {
                 mut hit: boolean = false;
                 for (mut i: i64 = 0; i < f.parameters.length(); i++) {
-                    if (TypeAnnotation::refused(f.parameters[i])) { hit = true; }
+                    if (TypeAnnotation::refused_in(f.parameters[i], answers)) { hit = true; }
                 }
-                if (TypeAnnotation::refused(f.return_type)) { hit = true; }
+                if (TypeAnnotation::refused_in(f.return_type, answers)) { hit = true; }
                 hit
             }
             TypeAnnotation::Generic(g) => {
-                mut hit: boolean = g.refused || TypeAnnotation::refused(g.base);
+                mut hit: boolean = answers.refused_at(g.id, g.refused) || TypeAnnotation::refused_in(g.base, answers);
                 for (mut i: i64 = 0; i < g.args.length(); i++) {
-                    if (TypeAnnotation::refused(g.args[i])) { hit = true; }
+                    if (TypeAnnotation::refused_in(g.args[i], answers)) { hit = true; }
                 }
                 hit
             }
-            TypeAnnotation::Projection(pj) => { pj.refused || TypeAnnotation::refused(pj.base) }
-            TypeAnnotation::Object(o)      => { o.refused || TypeAnnotation::refused(o.trait_annotation) }
+            TypeAnnotation::Projection(pj) => {
+                answers.refused_at(pj.id, pj.refused) || TypeAnnotation::refused_in(pj.base, answers)
+            }
+            TypeAnnotation::Object(o)      => {
+                answers.refused_at(o.id, o.refused) || TypeAnnotation::refused_in(o.trait_annotation, answers)
+            }
             // Only a call's or a path's own type argument may be `_`, and
             // those lists are not judged here; one anywhere else is refused
             // where it is written.
@@ -403,6 +443,7 @@ implement enum TypeAnnotation {
             }
             TypeAnnotation::Object(obj) => {
                 const o: mut ObjectAnnotation* = new ObjectAnnotation {
+                    id: NodeNumbering::copy_of(obj.id),
                     trait_annotation: TypeAnnotation::clone_ptr(obj.trait_annotation),
                     form:             obj.form,
                     span:             obj.span,
@@ -451,6 +492,7 @@ implement enum TypeAnnotation {
                     new_args.push(TypeAnnotation::clone_ptr(gen.args[i]));
                 }
                 const g: mut GenericAnnotation* = new GenericAnnotation {
+                    id: NodeNumbering::copy_of(gen.id),
                     base: TypeAnnotation::clone_ptr(gen.base),
                     args: new_args,
                     span: gen.span,
@@ -507,6 +549,7 @@ implement enum TypeAnnotation {
                 // clone, so the spec must re-resolve `Base::Member` against the
                 // substituted base rather than inherit the template's value.
                 const pj: mut ProjectionAnnotation* = new ProjectionAnnotation {
+                    id: NodeNumbering::copy_of(proj.id),
                     base:         TypeAnnotation::clone_ptr(proj.base),
                     member:       proj.member,
                     rooted_at:    proj.rooted_at,
@@ -712,6 +755,8 @@ implement enum ObjectForm {
 /// `trait_annotation`'s trait, reached through a table of its methods.
 /// `trait_annotation` is the trait's spelling, with its arguments.
 type struct ObjectAnnotation {
+    /// The node's identity in its module's tree (`NodeNumbering`).
+    id: NodeId;
     trait_annotation: mut TypeAnnotation*;
     form:             ObjectForm;
     span:             SourceSpan;
@@ -748,6 +793,8 @@ type struct TupleAnnotation {
 }
 
 type struct GenericAnnotation {
+    /// The node's identity in its module's tree (`NodeNumbering`).
+    id: NodeId;
     base: mut TypeAnnotation*;
     args: [mut TypeAnnotation*];
     span: SourceSpan;
@@ -795,6 +842,8 @@ type struct ThisTypeAnnotation {
 /// `refused` is set by the name layer when no trait answers the projection
 /// where it is written - it has reported it there - and every clone keeps it.
 type struct ProjectionAnnotation {
+    /// The node's identity in its module's tree (`NodeNumbering`).
+    id: NodeId;
     base:         mut TypeAnnotation*;
     member:       SymbolStr;
     rooted_at:    SymbolID;

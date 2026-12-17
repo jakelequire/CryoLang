@@ -5,58 +5,95 @@
 /// answers from the syntax nodes it walks and writes its own onto them.  The
 /// name layer records its answers in `Resolutions`, by node, and writes no
 /// node.  This pass gives the old front end the tree it expects: it walks
-/// every module's tree once the name layer is done with all of them and
-/// writes each answer onto the node it was recorded for.
+/// every module's tree once the name layer is done with all of them, writes
+/// each answer onto the node it was recorded for, and rewrites each node
+/// whose reading the name layer recorded into the node the old front end
+/// reads in its place.
 ///
 /// It is the old front end's, and goes with it.
 ///
 /// Every answer recorded is written exactly once.  A node can be reached
 /// twice - the parser lists an `extern` block's global among the program's
 /// items as well as in the block - and is stamped the first time.  The walk
-/// counts the nodes it stamps, and a count that differs from what the table
-/// recorded is a node the walk did not reach, which stops the compiler
+/// counts the answers it writes, and a count that differs from what the
+/// table recorded is a node the walk did not reach, which stops the compiler
 /// here: a node left without its answer would otherwise read as one the
 /// name layer never answered, and be blamed on the program.
+///
+/// A reading that copies syntax from elsewhere - a type alias's target
+/// arguments, the parameters `This` stands for - is applied once the walk
+/// is done, so what it copies carries its own answers.
 
 namespace compiler::passes::legacy_tree;
 
+import compiler::ast::{
+    GenericAnnotation, NamedAnnotation, PatternBinding, PatternElement, PatternSub,
+    TraitBound, TraitRef, TypeAnnotation
+};
 import compiler::ast::declaration::{
-    DeclarationNode, DeclKind, DestructureDecl, EnumDecl, FunctionDecl, GenericParamDecl,
-    ImplBlock, IntrinsicDecl, StructDecl, TraitDecl, TypeAliasDecl, UnionDecl, VarDecl
+    DeclarationNode, DeclKind, DestructureDecl, EnumDecl, EnumVariant, FunctionDecl, GenericParamDecl,
+    ImplBlock, ImportDecl, IntrinsicDecl, StructDecl, TraitDecl, TypeAliasDecl, UnionDecl, VarDecl
+};
+import compiler::ast::expression::{
+    BinaryExpr, CallExpr, ExpressionNode, IdentifierExpr, MemberAccessExpr, NewExpr,
+    ScopeResolutionExpr, StructExpr
 };
 import compiler::ast::node::{ ProgramNode };
 import compiler::ast::node_id::{ NodeId };
-import compiler::ast::{ PatternBinding };
-import compiler::ast::pattern::{ BindingPattern, EnumPattern, Pattern, TuplePattern };
+import compiler::ast::pattern::{
+    BindingPattern, ConstantPattern, EnumPattern, Pattern, PatternKind, TuplePattern
+};
 import compiler::ast::walk::{ Walk };
-import compiler::resolver::res::{ DefId };
-import compiler::resolver::resolutions::{ Resolutions };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::resolver::intern_table::{ InternTable };
+import compiler::resolver::name_resolution::{ NameResolver };
+import compiler::resolver::qualified_name::{ QualifiedName };
+import compiler::resolver::res::{ DefId, Res, ResBase, ResSlot };
+import compiler::resolver::resolutions::{ ImportedDefinitions, Reading, Resolutions };
 import compiler::resolver::symbol_id::{ SymbolID };
 import std::core::intrinsics;
+import std::core::option::{ Option };
 import std::fmt;
+
+/// A reading applied once the walk is done: the path it rewrites, and how.
+type struct LaterReading {
+    path:    mut ExpressionNode*;
+    reading: Reading;
+}
 
 type struct LegacyTree {
 private:
     table:   Resolutions*;
+    intern:  mut InternTable*;
     /// Answers written onto nodes so far.
     written: u64;
-    /// The nodes whose definition, and whose binding, have been written.
+    /// The nodes whose definition, binding, name, member, refusal, reading
+    /// and import entries have been written.
     defined: [boolean];
     bound:   [boolean];
+    named:   [boolean];
+    membered: [boolean];
+    refused: [boolean];
+    read:    [boolean];
+    imported: [boolean];
+    later:   [LaterReading];
 
 public:
     /// Write every answer `table` holds for the trees of `programs` onto
     /// their nodes.
-    static stamp(table: Resolutions*, programs: &[ProgramNode*]) -> void {
-        mut defined: [boolean] = [];
-        mut bound: [boolean] = [];
-        for (mut n: u64 = 0; n < table.node_count(); n++) {
-            defined.push(false);
-            bound.push(false);
-        }
-        mut tree: LegacyTree = LegacyTree { table: table, written: 0, defined: defined, bound: bound };
+    static stamp(table: Resolutions*, intern: mut InternTable*, programs: &[ProgramNode*]) -> void {
+        mut tree: LegacyTree = LegacyTree {
+            table: table, intern: intern, written: 0,
+            defined: LegacyTree::unmarked(table.node_count()), bound: LegacyTree::unmarked(table.node_count()),
+            named: LegacyTree::unmarked(table.node_count()), membered: LegacyTree::unmarked(table.node_count()),
+            refused: LegacyTree::unmarked(table.node_count()), read: LegacyTree::unmarked(table.node_count()),
+            imported: LegacyTree::unmarked(table.node_count()), later: [],
+        };
         for (mut i: i64 = 0; i < programs.length(); i++) {
             if (programs[i] != null) { tree.walk_program(programs[i]); }
+        }
+        for (mut i: i64 = 0; i < tree.later.length(); i++) {
+            LegacyTree::apply_later(tree.later[i]);
         }
         if (tree.written != table.answers_recorded()) {
             panic(fmt::format("the name layer recorded %llu answers and %llu were written onto the tree",
@@ -64,26 +101,79 @@ public:
         }
     }
 
-    /// The definition recorded for `d`, counted the first time `d` is
-    /// reached with one.
+    static unmarked(count: u64) -> [boolean] {
+        mut marks: [boolean] = [];
+        for (mut n: u64 = 0; n < count; n++) { marks.push(false); }
+        return marks;
+    }
+
+    /// Count the answer of kind `marks` for the node `id` the first time it
+    /// is written.
+    static count(marks: mut [boolean]*, id: NodeId, written: mut u64*) -> void {
+        const at: i64 = id.position() as i64;
+        if ((*marks)[at]) { return; }
+        (*marks)[at] = true;
+        *written = *written + 1;
+    }
+
+    /// The definition recorded for `d`.
     definition_of(mut &this, d: DeclarationNode*) -> DefId {
         const def: DefId = this.table.definition(d.id);
-        if (def.is_valid() && !this.defined[d.id.position() as i64]) {
-            this.defined[d.id.position() as i64] = true;
-            this.written = this.written + 1;
-        }
+        if (def.is_valid()) { LegacyTree::count(&this.defined, d.id, &this.written); }
         return def;
     }
 
-    /// The binding recorded for the node `id` names, counted the first time
-    /// the node is reached with one.
+    /// The binding recorded for the node `id` names.
     binding_of(mut &this, id: NodeId) -> SymbolID {
         const s: SymbolID = this.table.binding(id);
-        if (s.is_valid() && !this.bound[id.position() as i64]) {
-            this.bound[id.position() as i64] = true;
-            this.written = this.written + 1;
-        }
+        if (s.is_valid()) { LegacyTree::count(&this.bound, id, &this.written); }
         return s;
+    }
+
+    /// What the name-bearing node `id` was recorded as referring to;
+    /// `Pending` when nothing was.
+    name_of(mut &this, id: NodeId) -> ResSlot {
+        const slot: ResSlot = this.table.name(id, ResSlot::Pending);
+        match (slot) {
+            ResSlot::Pending => { }
+            _                => { LegacyTree::count(&this.named, id, &this.written); }
+        }
+        return slot;
+    }
+
+    /// Write what the node `id` refers to into its slot, `slot`.
+    stamp_name(mut &this, id: NodeId, slot: mut ResSlot*) -> void {
+        const recorded: ResSlot = this.name_of(id);
+        match (recorded) {
+            ResSlot::Pending => { }
+            _                => { *slot = recorded; }
+        }
+    }
+
+    /// The definition the last segment of the path `id` was recorded as
+    /// naming.
+    member_of(mut &this, id: NodeId) -> DefId {
+        const d: DefId = this.table.member(id);
+        if (d.is_valid()) { LegacyTree::count(&this.membered, id, &this.written); }
+        return d;
+    }
+
+    /// Whether the node `id` was refused where it is written.
+    refusal_of(mut &this, id: NodeId) -> boolean {
+        if (!this.table.refused(id)) { return false; }
+        LegacyTree::count(&this.refused, id, &this.written);
+        return true;
+    }
+
+    /// How the node `id` is read, counted the first time it is reached.
+    reading_of(mut &this, id: NodeId) -> Option<Reading> {
+        return match (this.table.reading(id)) {
+            Option::Some(r) => {
+                LegacyTree::count(&this.read, id, &this.written);
+                Option::Some(*r)
+            }
+            Option::None => { Option::None }
+        };
     }
 
     /// Each generic parameter header of `params`, which the walk does not
@@ -95,11 +185,53 @@ public:
         }
     }
 
-    /// The bindings among the elements of an enum or tuple pattern.
+    /// The elements of an enum or tuple pattern: a binding, or a constant
+    /// the element is compared against.
     stamp_pattern_elements(mut &this, p: Pattern*) -> void {
         for (mut i: i64 = 0; i < p.element_count(); i++) {
             mut pb: mut PatternBinding* = p.binding_element(i);
-            if (pb != null) { pb.sym_id = this.binding_of(pb.id); }
+            if (pb == null) { continue; }
+            match (this.reading_of(pb.id)) {
+                Option::Some(Reading::ConstantElement(r)) => {
+                    mut c: mut ConstantPattern* = ConstantPattern::new(pb.name);
+                    c.res.answer(r);
+                    p.set_element(i, PatternElement::Sub(new PatternSub {
+                        pattern: Pattern::of(PatternKind::Constant(c), pb.span),
+                        span:    pb.span,
+                    }));
+                }
+                _ => { pb.sym_id = this.binding_of(pb.id); }
+            }
+        }
+    }
+
+    /// A trait reference: the trait it names, or its refusal.
+    stamp_trait_ref(mut &this, r: mut TraitRef*) -> void {
+        match (this.name_of(r.id)) {
+            ResSlot::Answered(Res::Def(q)) => { r.resolved = q; }
+            ResSlot::Answered(Res::Err)    => { r.refused = true; }
+            _                              => { }
+        }
+        if (this.refusal_of(r.id)) { r.refused = true; }
+        this.walk_annotations(&r.type_args);
+    }
+
+    /// Apply a reading that copies syntax answered elsewhere.
+    static apply_later(later: LaterReading) -> void {
+        mut node: mut ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(later.path);
+        match (later.reading) {
+            Reading::ThisType(owner, decl) => {
+                const params: [DeclarationNode*] = NameResolver::this_owner_params_of(decl);
+                node.name_self_type(owner, &params, later.path.span);
+            }
+            Reading::AliasArguments(gen) => {
+                mut args: [mut TypeAnnotation*] = [];
+                for (mut a: i64 = 0; a < gen.args.length(); a++) {
+                    args.push(TypeAnnotation::clone_ptr(gen.args[a]));
+                }
+                node.scope_generic_args = args;
+            }
+            _ => { }
         }
     }
 }
@@ -111,6 +243,64 @@ implement trait Walk for struct LegacyTree {
         for (mut i: i64 = 0; i < n.static_asserts.length(); i++) {
             this.walk_expr(n.static_asserts[i].cond);
         }
+    }
+
+    walk_identifier(mut &this, e: mut ExpressionNode*, n: mut IdentifierExpr*) -> void {
+        this.stamp_name(e.id, &n.res);
+        IdentifierExpr::walk_children(n, this);
+    }
+
+    walk_scope_resolution(mut &this, e: mut ExpressionNode*, n: mut ScopeResolutionExpr*) -> void {
+        this.stamp_name(e.id, &n.scope_res);
+        n.set_member_def(this.member_of(e.id));
+        match (this.reading_of(e.id)) {
+            Option::Some(r) => { this.later.push(LaterReading { path: e, reading: r }); }
+            Option::None    => { }
+        }
+        ScopeResolutionExpr::walk_children(n, this);
+    }
+
+    walk_struct_literal(mut &this, e: mut ExpressionNode*, n: mut StructExpr*) -> void {
+        this.stamp_name(e.id, &n.res);
+        StructExpr::walk_children(n, this);
+    }
+
+    walk_new(mut &this, e: mut ExpressionNode*, n: mut NewExpr*) -> void {
+        match (this.reading_of(e.id)) {
+            Option::Some(Reading::NewOfVariant) => {
+                const written: string = this.intern.resolve(n.type_name);
+                n.set_variant_name(this.intern.intern(QualifiedName::leaf_of(written)));
+                n.type_name = this.intern.intern(QualifiedName::parent_of(written));
+            }
+            _ => { }
+        }
+        this.stamp_name(e.id, &n.res);
+        NewExpr::walk_children(n, this);
+    }
+
+    /// `f < T > (x)` read as a call: the type arguments go where `::<`
+    /// would have put them - on the call of a bare name, on the path or
+    /// member otherwise - and the expression becomes the call.
+    walk_binary(mut &this, e: mut ExpressionNode*, n: BinaryExpr*) -> void {
+        match (this.reading_of(e.id)) {
+            Option::Some(Reading::CallWithTypeArguments) => {
+                mut call: mut CallExpr* = ExpressionNode::call_of(n.call_reading);
+                const scope: mut ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(call.callee);
+                const member: mut MemberAccessExpr* = ExpressionNode::member_access_of(call.callee);
+                if (scope != null || member != null) {
+                    mut type_arguments: [mut TypeAnnotation*] = [];
+                    for (mut i: i64 = 0; i < call.generic_args.length(); i++) { type_arguments.push(call.generic_args[i]); }
+                    call.generic_args = [];
+                    if (scope != null) { scope.set_generic_args(type_arguments); }
+                    else { member.generic_args = type_arguments; }
+                }
+                e.kind = n.call_reading.kind;
+                this.walk_expr(e);
+                return;
+            }
+            _ => { }
+        }
+        BinaryExpr::walk_children(n, this);
     }
 
     walk_var(mut &this, d: DeclarationNode*, n: mut VarDecl*) -> void {
@@ -138,6 +328,17 @@ implement trait Walk for struct LegacyTree {
             _ => { }
         }
         IntrinsicDecl::walk_children(n, this);
+    }
+
+    walk_import(mut &this, d: DeclarationNode*, n: mut ImportDecl*) -> void {
+        match (this.table.imported(d.id)) {
+            Option::Some(entries) => {
+                LegacyTree::count(&this.imported, d.id, &this.written);
+                n.specific_defs = entries.definitions.clone();
+                n.specific_def_entries = entries.entries.clone();
+            }
+            Option::None => { }
+        }
     }
 
     walk_struct(mut &this, d: DeclarationNode*, n: mut StructDecl*) -> void {
@@ -171,16 +372,47 @@ implement trait Walk for struct LegacyTree {
         EnumDecl::walk_children(n, this);
     }
 
+    /// A variant's payload, and its discriminant: a constant expression
+    /// the name layer answers where the enum is declared.
+    walk_enum_variant(mut &this, d: DeclarationNode*, n: EnumVariant*) -> void {
+        EnumVariant::walk_children(n, this);
+        if (n.discriminant != null) { this.walk_expr(n.discriminant); }
+    }
+
     walk_impl(mut &this, d: DeclarationNode*, n: mut ImplBlock*) -> void {
+        this.stamp_name(d.id, &n.res);
         this.stamp_generic_params(&n.generic_params);
         ImplBlock::walk_children(n, this);
     }
 
     walk_binding_pattern(mut &this, p: mut Pattern*, n: mut BindingPattern*) -> void {
-        n.binding_sym = this.binding_of(p.id);
+        match (this.reading_of(p.id)) {
+            Option::Some(Reading::ConstantPattern(r)) => {
+                mut c: mut ConstantPattern* = ConstantPattern::new(n.name);
+                c.res.answer(r);
+                p.kind = PatternKind::Constant(c);
+            }
+            _ => { n.binding_sym = this.binding_of(p.id); }
+        }
     }
 
     walk_enum_pattern(mut &this, p: mut Pattern*, n: mut EnumPattern*) -> void {
+        this.stamp_name(p.id, &n.res);
+        match (this.reading_of(p.id)) {
+            Option::Some(Reading::ConstantPath(r)) => {
+                this.walk_expr(n.written_path);
+                mut c: mut ConstantPattern* = ConstantPattern::new(n.variant_name);
+                c.path = n.written_path;
+                c.res.answer(r);
+                p.kind = PatternKind::Constant(c);
+                return;
+            }
+            Option::Some(Reading::TypePath) => {
+                this.walk_expr(n.written_path);
+                n.path = n.written_path;
+            }
+            _ => { }
+        }
         this.stamp_pattern_elements(p);
         EnumPattern::walk_children(n, this);
     }
@@ -188,5 +420,70 @@ implement trait Walk for struct LegacyTree {
     walk_tuple_pattern(mut &this, p: mut Pattern*, n: mut TuplePattern*) -> void {
         this.stamp_pattern_elements(p);
         TuplePattern::walk_children(n, this);
+    }
+
+    /// A written type: each name in it, each refusal, and the expressions
+    /// it holds (an array's length, a `typeof` operand).
+    walk_annotation(mut &this, ann: TypeAnnotation*) -> void {
+        if (ann == null) { return; }
+        match (*ann) {
+            TypeAnnotation::Named(n) => {
+                if (n != null) { this.stamp_name(n.id, &n.res); }
+            }
+            TypeAnnotation::Pointer(p)   => { if (p != null) { this.walk_annotation(p.inner); } }
+            TypeAnnotation::Reference(r) => { if (r != null) { this.walk_annotation(r.inner); } }
+            TypeAnnotation::Object(o) => {
+                if (o != null) {
+                    if (this.refusal_of(o.id)) { o.refused = true; }
+                    this.walk_annotation(o.trait_annotation);
+                }
+            }
+            TypeAnnotation::Array(a) => {
+                if (a != null) {
+                    this.walk_annotation(a.element);
+                    this.walk_expr(a.size_expr);
+                }
+            }
+            TypeAnnotation::Function(f) => {
+                if (f != null) {
+                    this.walk_annotations(&f.parameters);
+                    this.walk_annotation(f.return_type);
+                }
+            }
+            TypeAnnotation::Tuple(t) => { if (t != null) { this.walk_annotations(&t.elements); } }
+            TypeAnnotation::Generic(g) => {
+                if (g != null) {
+                    if (this.refusal_of(g.id)) { g.refused = true; }
+                    this.walk_annotation(g.base);
+                    this.walk_annotations(&g.args);
+                }
+            }
+            TypeAnnotation::Typeof(t) => { if (t != null) { this.walk_expr(t.operand); } }
+            TypeAnnotation::ImplTrait(it) => { if (it != null) { this.walk_annotations(&it.bounds); } }
+            TypeAnnotation::Projection(pj) => {
+                if (pj != null) {
+                    match (this.name_of(pj.id)) {
+                        ResSlot::Answered(Res::Def(t)) => { pj.owner_trait = t; }
+                        _                              => { }
+                    }
+                    if (this.refusal_of(pj.id)) { pj.refused = true; }
+                    this.walk_annotation(pj.base);
+                }
+            }
+            _ => { }
+        }
+    }
+
+    walk_bound(mut &this, b: &TraitBound) -> void {
+        this.walk_annotation(b.subject);
+        this.walk_annotation(b.signature);
+        this.walk_trait_refs(&b.trait_refs);
+    }
+
+    walk_trait_refs(mut &this, rs: &[TraitRef]) -> void {
+        for (mut i: i64 = 0; i < rs.length(); i++) {
+            const r: TraitRef* = &rs[i];
+            this.stamp_trait_ref(r as mut TraitRef*);
+        }
     }
 }
