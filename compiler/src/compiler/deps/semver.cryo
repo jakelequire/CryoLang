@@ -35,6 +35,7 @@ namespace compiler::deps::semver;
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::slice::{ Slice };
+import std::core::cmp::{ Eq, Ord, Ordering };
 
 
 /// A parsed version.  The build metadata after `+` is accepted and does not
@@ -152,36 +153,23 @@ type struct Version with [Clone] {
         return written;
     }
 
-    /// Negative when this version orders below `other`, zero when they are
-    /// the same version, positive when above.  A pre-release orders below its
-    /// release; two pre-releases of one release order by their identifiers.
-    compare(&this, other: &Version) -> i64 {
-        if (this.major != other.major) { return this.major - other.major; }
-        if (this.minor != other.minor) { return this.minor - other.minor; }
-        if (this.patch != other.patch) { return this.patch - other.patch; }
-        const mine: boolean = this.pre_release.length() > 0;
-        const theirs: boolean = other.pre_release.length() > 0;
-        if (mine != theirs) { return if (mine) { -1 } else { 1 }; }
-        return Version::compare_identifiers(this.pre_release.as_str(), other.pre_release.as_str());
-    }
-
     /// Two pre-releases ordered identifier by identifier: numbers by their
     /// value (`rc.9` below `rc.10`) and below words, words by their text,
     /// and a run below a longer one it begins.
-    private static compare_identifiers(left: Str, right: Str) -> i64 {
+    private static compare_identifiers(left: Str, right: Str) -> Ordering {
         mut left_rest: Option<Str> = Option::Some(left);
         mut right_rest: Option<Str> = Option::Some(right);
         while (left_rest.is_some() && right_rest.is_some()) {
             const mine: (Str, Option<Str>) = Version::first_identifier(left_rest.unwrap());
             const theirs: (Str, Option<Str>) = Version::first_identifier(right_rest.unwrap());
-            const order: i64 = Version::compare_identifier(mine.0, theirs.0);
-            if (order != 0) { return order; }
+            const order: Ordering = Version::compare_identifier(mine.0, theirs.0);
+            if (order != Ordering::Equal) { return order; }
             left_rest = mine.1;
             right_rest = theirs.1;
         }
-        if (left_rest.is_some()) { return 1; }
-        if (right_rest.is_some()) { return -1; }
-        return 0;
+        if (left_rest.is_some()) { return Ordering::Greater; }
+        if (right_rest.is_some()) { return Ordering::Less; }
+        return Ordering::Equal;
     }
 
     /// The identifier `identifiers` starts with, and the ones after its dot.
@@ -196,14 +184,13 @@ type struct Version with [Clone] {
     }
 
     /// Two identifiers of a pre-release ordered: see `compare_identifiers`.
-    private static compare_identifier(left: Str, right: Str) -> i64 {
+    private static compare_identifier(left: Str, right: Str) -> Ordering {
         const left_number: boolean = Version::is_number(left);
-        if (left_number != Version::is_number(right)) { return if (left_number) { -1 } else { 1 }; }
+        if (left_number != Version::is_number(right)) { return if (left_number) { Ordering::Less } else { Ordering::Greater }; }
         // Of two numbers with no leading zero the one with more digits is the
         // larger, whatever their size.
-        if (left_number && left.length() != right.length()) { return left.length() - right.length(); }
-        if (left == right) { return 0; }
-        return if (left < right) { -1 } else { 1 };
+        if (left_number && left.length() != right.length()) { return left.length().compare(&right.length()); }
+        return left.compare(&right);
     }
 
     /// Whether `text` holds digits alone.
@@ -242,6 +229,25 @@ type struct Version with [Clone] {
         if (this.major > 0) { return f"{this.major}"; }
         return f"0.{this.minor}";
     }
+}
+
+/// Versions in order: by major, minor and patch, then a pre-release below
+/// its release, and two pre-releases of one release by their identifiers.
+implement trait Ord for struct Version {
+    compare(&this, other: &Version) -> Ordering {
+        if (this.major != other.major) { return this.major.compare(&other.major); }
+        if (this.minor != other.minor) { return this.minor.compare(&other.minor); }
+        if (this.patch != other.patch) { return this.patch.compare(&other.patch); }
+        const mine: boolean = this.pre_release.length() > 0;
+        const theirs: boolean = other.pre_release.length() > 0;
+        if (mine != theirs) { return if (mine) { Ordering::Less } else { Ordering::Greater }; }
+        return Version::compare_identifiers(this.pre_release.as_str(), other.pre_release.as_str());
+    }
+}
+
+/// Two versions are equal when they order as the same version.
+implement trait Eq for struct Version {
+    equals(&this, other: &Version) -> boolean { return this.compare(other) == Ordering::Equal; }
 }
 
 
@@ -345,17 +351,17 @@ type struct Comparison with [Clone] {
     /// Whether `version` meets this comparison, with no regard to the rule
     /// that keeps pre-releases out (`Alternative::satisfied_by`).
     internal accepts(&this, version: &Version) -> boolean {
-        const order: i64 = version.compare(&this.version);
+        const bound: &Version = &this.version;
         // Fewer than three components stand for every version that begins
         // with them.
         const begins: boolean = this.written < 3 && this.version.shares(version, this.written);
         return match (this.kind) {
-            ComparisonKind::Above   => { order > 0 && !begins }
-            ComparisonKind::AtLeast => { order >= 0 }
-            ComparisonKind::Below   => { order < 0 && !begins }
-            ComparisonKind::AtMost  => { order <= 0 || begins }
-            ComparisonKind::Exact   => { begins || (this.written == 3 && order == 0) }
-            _                       => { order >= 0 && this.version.shares(version, this.fixed()) }
+            ComparisonKind::Above   => { version > bound && !begins }
+            ComparisonKind::AtLeast => { version >= bound }
+            ComparisonKind::Below   => { version < bound && !begins }
+            ComparisonKind::AtMost  => { version <= bound || begins }
+            ComparisonKind::Exact   => { begins || (this.written == 3 && version == bound) }
+            _                       => { version >= bound && this.version.shares(version, this.fixed()) }
         };
     }
 
@@ -476,12 +482,12 @@ type struct Alternative with [Clone] {
         mut ceiling: Option<Version> = Option::None;
         for (mut i: i64 = 0; i < this.comparisons.length(); i++) {
             match (this.comparisons[i].floor()) {
-                Option::Some(bound) => { if (bound.compare(&floor) > 0) { floor = bound; } }
+                Option::Some(bound) => { if (bound > floor) { floor = bound; } }
                 Option::None        => { }
             }
             match (this.comparisons[i].ceiling()) {
                 Option::Some(bound) => {
-                    if (ceiling.is_none() || bound.compare(&ceiling.clone().unwrap()) < 0) { ceiling = Option::Some(bound); }
+                    if (ceiling.is_none() || bound < ceiling.clone().unwrap()) { ceiling = Option::Some(bound); }
                 }
                 Option::None => { }
             }
@@ -489,7 +495,7 @@ type struct Alternative with [Clone] {
         match (ceiling) {
             Option::Some(below) => {
                 const next_series: Version = floor.release_after(if (floor.major > 0) { 1 } else { 2 });
-                if (below.compare(&floor) <= 0 || below.compare(&next_series) > 0) { return Option::None; }
+                if (below <= floor || below > next_series) { return Option::None; }
                 return Option::Some(floor.series());
             }
             Option::None => { return Option::None; }
