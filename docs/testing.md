@@ -609,7 +609,7 @@ kept apart, so `expect` can say which stream a line belongs on:
   `file` is.
 
 The compiler's own forms of a program are tested this way: a project built
-with `--emit=hir` or `--emit=mir` is compared with the text it must give.
+with `--emit=thir` or `--emit=mir` is compared with the text it must give.
 Such a project names a `--target`, so that its text is the same on every
 host, and `cryogate expected-files --cryo <compiler> [--only NAME]` writes
 its expected directory again from what the compiler gives now; read the
@@ -618,7 +618,7 @@ difference before committing it.
 ```json
 {
   "outcome": "build",
-  "arguments": ["--emit=hir", "--target=x86_64-unknown-linux-gnu"],
+  "arguments": ["--emit=thir", "--target=x86_64-unknown-linux-gnu"],
   "expect": {
     "directory": "build/target/debug/x86_64-unknown-linux-gnu/local/ir",
     "directory_matches": "expected"

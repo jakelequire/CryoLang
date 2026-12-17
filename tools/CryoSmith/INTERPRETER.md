@@ -42,7 +42,7 @@ type-checked from source, in a compile mode of its own,
 ```
 parse -> resolve names -> declare -> resolve types -> type-check bodies
       -> monomorphise -> resolve generic expressions -> validate generics
-      -> check moves -> lower bodies to HIR and MIR -> lay types out
+      -> check moves -> lower bodies to THIR and MIR -> lay types out
       -> [interpret main]
 ```
 
