@@ -1,0 +1,181 @@
+/// What `value as T` may convert, and the refusals of what it may not:
+/// worded here from the two types alone, so every check of a body refuses
+/// the same cast with the same words.
+///
+/// Refused here: a cast no conversion makes (E0208) - of a slice reference,
+/// to `boolean`, between a value laid out in memory and a scalar, and into
+/// another type laid out in memory - and a constant `as char` that is no
+/// Unicode scalar value (E0010).
+
+namespace compiler::typeck::casts;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Suggestion };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::resolver::const_table::{ ConstantValue, FoldedInteger };
+import compiler::typeck::refusals::{ BodyRefusals };
+import compiler::types::{ TypeKind };
+import compiler::types::checker::{ TypeChecker };
+import compiler::types::generic::{ InstantiatedType };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::fmt;
+
+/// The value a cast converts, as far as the cast's refusal depends on it.
+type struct CastOperand {
+    value_type: TypeRef;
+    span:       SourceSpan;
+    /// Whether it is `this` in a method that borrows its receiver.  That
+    /// receiver is an address, typed as the value it refers to so that its
+    /// members read as the value's: `this as void*` converts a pointer to a
+    /// pointer, which is how a method passes its receiver to a C callback.
+    /// A receiver taken by value is the value itself.
+    is_address: boolean;
+    /// Whether it is written as a name or a field, so that it has an address
+    /// `&` can take.
+    is_place:   boolean;
+    /// Whether its type is one type where the cast is written, a type
+    /// parameter of the body among them.
+    is_settled: boolean;
+}
+
+type struct CastRefusals {
+    ctx:     mut CompilationContext*;
+    checker: TypeChecker*;
+
+    /// Refuse (E0208) the cast at `span` of `operand` to the type `target`
+    /// where no conversion makes it.
+    check(&this, operand: &CastOperand, target: TypeRef, span: SourceSpan) -> void {
+        const from: TypeRef = operand.value_type;
+        if (!from.is_valid() || !target.is_valid()) { return; }
+        if (this.ctx.type_arena.lookup(from).is_wide_reference() && from != target) {
+            this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0208_INVALID_CAST,
+                fmt::format("cannot cast `%s` to `%s`: a slice reference holds the slice's address and length, not the address of a slice",
+                    this.shown(from), this.shown(target)))
+                .at_with_label(span, "no conversion makes this value"));
+            return;
+        }
+        if (this.ctx.type_arena.kind_of(target) == TypeKind::Bool && operand.is_settled && !this.checker.can_assign(from, target)) {
+            const body: BodyRefusals = BodyRefusals { ctx: this.ctx, checker: this.checker };
+            this.ctx.emit_error_at(ErrorCode::E0208_INVALID_CAST,
+                fmt::format("cannot cast `%s` to `boolean`: nothing converts to `boolean`; %s", this.shown(from), body.truth_test_hint(from)),
+                span);
+            return;
+        }
+        if (!operand.is_address && this.checker.arg_type_names_one_type(from) && this.checker.arg_type_names_one_type(target)
+                && this.crosses_layout(from, target)) {
+            this.across_layout(operand, target, span);
+            return;
+        }
+        if (this.checker.arg_type_is_concrete(from) && this.checker.arg_type_is_concrete(target)
+                && this.makes_another_aggregate(from, target)) {
+            this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0208_INVALID_CAST,
+                fmt::format("cannot cast `%s` to `%s`: a struct, tuple or array value is cast only from a value of its own type",
+                    this.shown(from), this.shown(target)))
+                .at_with_label(span, "no conversion makes this value"));
+        }
+    }
+
+    private shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
+
+    private across_layout(&this, operand: &CastOperand, target: TypeRef, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0208_INVALID_CAST,
+            "invalid cast between an aggregate type (struct/tuple/array/enum with data) and a scalar or pointer: there is no valid representation for this conversion");
+        diag = diag.at(span);
+        if (this.shape_kind(target) == TypeKind::Pointer && this.is_aggregate(operand.value_type)) {
+            diag = diag.help(fmt::format("a `%s` value is not an address; to point at its storage, cast its address", this.shown(operand.value_type)));
+            if (operand.is_place) {
+                diag = diag.suggest(Suggestion::machine_applicable(operand.span.start_point(), "&", "cast the value's address"));
+            }
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0010) the cast at `span` to `char` of a constant of type
+    /// `value_type` that is no Unicode scalar value.  A `char` holds U+0000
+    /// through U+D7FF and U+E000 through U+10FFFF, so a constant outside
+    /// them - past U+10FFFF, a surrogate code point, or below zero - makes a
+    /// value no `char` holds, whenever it runs.  An operand its own type
+    /// does not hold was refused where it was computed.
+    constant_beyond_char(&this, folded: &ConstantValue, value_type: TypeRef, span: SourceSpan) -> void {
+        const operand_type: Type* = this.ctx.type_arena.lookup(value_type);
+        if (operand_type == null || operand_type.kind != TypeKind::Int) { return; }
+        const constant: ConstantValue = folded.in_type(operand_type.int_kind().to_string());
+        if (constant.overflow.is_some() || !constant.held()) { return; }
+        const value: FoldedInteger = constant.value;
+        const why: string = if (value.negative) { "it is below zero" }
+            else { if (value.bits > 0x10FFFF) { "it is past U+10FFFF, the last Unicode scalar value" }
+            else { if (value.bits >= 0xD800 && value.bits <= 0xDFFF) { "it is a surrogate code point, U+D800 to U+DFFF, which is no Unicode scalar value" }
+            else { "" } } };
+        if (why.length() == 0) { return; }
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0010_NUMBER_TOO_LARGE,
+            fmt::format("`as char` makes no `char` of %s: %s", value.to_decimal_string(), why))
+            .at_with_label(span, "no `char` holds this value")
+            .help("a `char` holds a Unicode scalar value: U+0000 to U+D7FF, or U+E000 to U+10FFFF"));
+    }
+
+    // ---- How a value is laid out ----
+
+    /// Whether `target` is a struct, tuple or array and `from` any other
+    /// type.  Such a value is laid out in memory, and no conversion builds
+    /// one from a pointer, a scalar or a different aggregate.  An
+    /// instantiation compares as the type it resolved to.
+    private makes_another_aggregate(&this, from: TypeRef, target: TypeRef) -> boolean {
+        const source: TypeRef = this.resolved(from);
+        const made: TypeRef = this.resolved(target);
+        if (!source.is_valid() || !made.is_valid() || source == made) { return false; }
+        return match (this.ctx.type_arena.kind_of(made)) {
+            TypeKind::Struct | TypeKind::Tuple | TypeKind::Array => { true }
+            _                                                    => { false }
+        };
+    }
+
+    /// The type an instantiation resolved to; any other type is itself.
+    /// Invalid for an instantiation not yet resolved.
+    private resolved(&this, ty: TypeRef) -> TypeRef {
+        const t: Type* = this.ctx.type_arena.lookup(ty);
+        if (t == null) { return TypeRef::invalid(); }
+        if (t.kind != TypeKind::InstantiatedType) { return ty; }
+        const instance: InstantiatedType* = t.as_instantiated();
+        return if (instance.has_resolved_type()) { instance.resolved_type } else { TypeRef::invalid() };
+    }
+
+    /// Whether a cast crosses between a value laid out in memory and a
+    /// scalar, in either direction.
+    private crosses_layout(&this, from: TypeRef, target: TypeRef) -> boolean {
+        const from_aggregate: boolean = this.is_aggregate(from);
+        if (from_aggregate == this.is_aggregate(target)) { return false; }
+        return this.shape_kind(if (from_aggregate) { target } else { from }).is_scalar_value();
+    }
+
+    /// Whether a value of `ty` is laid out in memory rather than held as one
+    /// scalar: a struct, tuple or array, or an enum a variant of which
+    /// carries data, laid out as its tag beside its payload.  An enum with no
+    /// data is its tag and casts as an integer.
+    private is_aggregate(&this, ty: TypeRef) -> boolean {
+        const shape: Type* = this.shape(ty);
+        if (shape == null) { return false; }
+        if (shape.kind == TypeKind::Enum) { return !shape.as_enum().is_simple_enum(); }
+        return shape.kind.is_aggregate_value();
+    }
+
+    /// The kind of value `ty` is laid out as (`shape`); `Error` for a type
+    /// that cannot be looked up.
+    private shape_kind(&this, ty: TypeRef) -> TypeKind {
+        const shape: Type* = this.shape(ty);
+        return if (shape == null) { TypeKind::Error } else { shape.kind };
+    }
+
+    /// The type `ty`'s value is laid out as: an instantiation's is the type
+    /// it resolved to, or before it has, its template's - a `String` is a
+    /// struct value whether or not its shape has been produced yet.  Null for
+    /// a type that cannot be looked up.
+    private shape(&this, ty: TypeRef) -> Type* {
+        const t: Type* = this.ctx.type_arena.lookup(ty);
+        if (t == null || t.kind != TypeKind::InstantiatedType) { return t; }
+        const instance: InstantiatedType* = t.as_instantiated();
+        return this.ctx.type_arena.lookup(if (instance.has_resolved_type()) { instance.resolved_type } else { instance.generic_base });
+    }
+}

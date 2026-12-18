@@ -15,11 +15,13 @@ import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::expression::{ HirBlock, HirExpression, HirExpressionKind, HirLocalKind, HirParameter, HirPatternKind, HirStatement, HirStatementKind };
-import compiler::hir::ids::{ HirExpressionId, HirStatementId, HirTypeId, OwnerId };
+import compiler::hir::ids::{ HirExpressionId, HirLocalId, HirPatternId, HirStatementId, HirTypeId, OwnerId };
 import compiler::hir::item::{ HirItemKind, HirSignature };
 import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
-import compiler::typeck::literals::{ ConstantReading, LiteralRules };
-import compiler::typeck::refusals::{ BodyRefusals };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::typeck::conversions::{ DeclaredType };
+import compiler::typeck::literals::{ LiteralRules };
+import compiler::typeck::refusals::{ BodyRefusals, GivenTo };
 import compiler::typeck::results::{ TypeckResults, WaitingExpression };
 import compiler::types::{ TypeKind };
 import compiler::types::checker::{ TypeChecker };
@@ -37,6 +39,8 @@ type struct BodyChecker {
     scope:    ResolutionContext;
     /// The type a `return` gives; invalid where it is not known.
     returned: TypeRef;
+    /// The type written for it; none where the signature writes none.
+    returned_as: Option<HirTypeId>;
     checker:  &TypeChecker;
     literals: LiteralRules;
     refusals: BodyRefusals;
@@ -109,6 +113,7 @@ type struct BodyChecker {
                 for (mut i: u32 = 0; i < owner.loop_count; i++) { left.push(false); }
                 mut check: BodyChecker = BodyChecker {
                     ctx: ctx, program: program, owner: owner, scope: scope.clone(), returned: TypeRef::invalid(),
+                    returned_as: signature.result,
                     checker: checker, literals: LiteralRules { ctx: ctx }, refusals: BodyRefusals { ctx: ctx, checker: checker },
                     results: TypeckResults::new(id, owner), is_open: false, receiver: signature.receiver,
                     reached: true, left: left,
@@ -226,45 +231,63 @@ type struct BodyChecker {
                 };
             }
             HirStatementKind::Let(pattern, annotation, initializer) => {
-                const declared: TypeRef = match (annotation) {
-                    Option::Some(type_) => { this.written_type(type_) }
-                    Option::None        => { TypeRef::invalid() }
-                };
-                const given: TypeRef = match (initializer) {
-                    Option::Some(value) => { this.value_for(value, declared) }
-                    Option::None        => { TypeRef::invalid() }
-                };
-                match (&this.owner.pattern(pattern).kind) {
-                    HirPatternKind::Binding(local) => {
-                        if (annotation.is_none() && initializer.is_none()) {
-                            this.refusals.untyped_local(this.owner.local(local).name, written.span);
-                        }
-                        this.results.locals[local.index as i64] = if (annotation.is_some()) { declared } else { given };
-                    }
-                    // The locals another pattern binds keep no type, and a
-                    // use of one waits.
-                    _ => { }
-                }
-                return given;
+                return this.let_statement(written.span, pattern, annotation, initializer);
             }
         }
     }
 
-    /// The type of `value`, given where a value of type `wanted` is taken.
-    /// One made only of literals is its exact value there, refused where an
-    /// integer type does not hold it.  One of another type waits for the
-    /// conversion between them.
-    value_for(mut &this, value: HirExpressionId, wanted: TypeRef) -> TypeRef {
-        const given: TypeRef = match (this.constant_of(value)) {
-            Option::Some(constant) => {
-                const by_value: boolean = this.literals.stored_by_value(&constant, wanted);
-                const typed: TypeRef = this.constant_as(value, &constant, &ConstantReading { expected: wanted, by_value: by_value });
-                this.literals.refuse_narrowing(&constant, wanted);
-                typed
-            }
-            Option::None => { this.expression(value, wanted) }
+    /// Check the declaration at `span`, the type of the value it binds
+    /// returned.  A local with no annotation has its initializer's type, and
+    /// none where that gives no value; the locals any other pattern binds
+    /// keep none, and a use of one waits.
+    private let_statement(mut &this, span: SourceSpan, pattern: HirPatternId, annotation: Option<HirTypeId>,
+                          initializer: Option<HirExpressionId>) -> TypeRef {
+        const bound: Option<HirLocalId> = match (&this.owner.pattern(pattern).kind) {
+            HirPatternKind::Binding(local) => { Option::Some(local) }
+            _                              => { Option::None }
         };
-        if (given.is_valid() && wanted.is_valid() && !this.is_never(given) && given != wanted) { this.wait(value, "conversion"); }
+        const declared: DeclaredType = DeclaredType {
+            named: match (annotation) {
+                Option::Some(type_) => { this.written_type(type_) }
+                Option::None        => { TypeRef::invalid() }
+            },
+            written: annotation, due_to: this.written_at(annotation),
+            given_to: match (bound) {
+                Option::Some(local) => { GivenTo::Local(this.ctx.resolve_str(this.owner.local(local).name)) }
+                Option::None        => { GivenTo::Destructure }
+            },
+        };
+        const given: TypeRef = match (initializer) {
+            Option::Some(value) => { this.value_for(value, &declared); this.results.type_of(value) }
+            Option::None        => { TypeRef::invalid() }
+        };
+        match (bound) {
+            Option::Some(local) => {
+                mut held: TypeRef = if (annotation.is_some()) { declared.named } else { given };
+                if (annotation.is_none()) {
+                    const name: SymbolStr = this.owner.local(local).name;
+                    match (initializer) {
+                        Option::Some(value) => {
+                            if (this.ctx.type_arena.kind_of(given) == TypeKind::Void) {
+                                this.refusals.valueless_local(name, this.written_value(value).owned, span);
+                                held = TypeRef::invalid();
+                            }
+                        }
+                        Option::None => { this.refusals.untyped_local(name, span); }
+                    }
+                }
+                this.results.locals[local.index as i64] = held;
+            }
+            Option::None => { }
+        }
         return given;
+    }
+
+    /// Where the type `id` is written; nowhere for none.
+    written_at(&this, id: Option<HirTypeId>) -> SourceSpan {
+        return match (id) {
+            Option::Some(written) => { this.owner.type_at(written).span }
+            Option::None          => { SourceSpan::none() }
+        };
     }
 }

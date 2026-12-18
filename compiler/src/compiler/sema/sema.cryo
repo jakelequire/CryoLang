@@ -116,10 +116,11 @@ import compiler::types::checker::{ TypeChecker, TypeCheckResult, TypeCompatibili
 import compiler::types::compound::{ ArrayType, ObjectType, PointerType, ReferenceType, TupleType };
 import compiler::types::generic::{ AssocProjectionType, GenericParamType, InstantiatedType };
 import compiler::types::generic_registry::{ GenericRegistry, TemplateEntry, TemplateKind };
+import compiler::typeck::casts::{ CastOperand, CastRefusals };
 import compiler::typeck::literals::{ ConstantReading, WrittenConstant };
 import compiler::typeck::operators::{ OperatorRefusals, OperatorTraitMap, WrittenOperand };
 import compiler::typeck::places::{ DecidingBinding, DecidingExpression, PlaceAccess, PlaceRefusals, ReadOnlyCause };
-import compiler::typeck::refusals::{ BodyRefusals };
+import compiler::typeck::refusals::{ BodyRefusals, GivenTo };
 import compiler::types::ownership::{ OwnershipQuery };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::types::resolver::{ ResolutionContext };
@@ -1255,7 +1256,7 @@ type struct SemaVisitor {
                             const ann_span: SourceSpan = annotation_span(this.state.return_type_ann);
                             this.diag.emit_declared_mismatch(
                                 ErrorCode::E0200_TYPE_MISMATCH, value_span, declared, this.state.return_type_ann, expr_type,
-                                "the function's declared return type doesn't match the value returned here",
+                                GivenTo::Return.reason(),
                                 ann_span, node.expression);
                         }
                     }
@@ -1808,12 +1809,7 @@ type struct SemaVisitor {
             // inferred: surface that rather than silently binding `void`.
             if (var_node.type_annotation == null && !var_node.has_resolved_type()
                     && !var_node.is_auto && init_is_void) {
-                const var_name: string = this.intern.resolve(var_node.name);
-                mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE,
-                    fmt::format("cannot infer the type of `%s`: its initializer produces no value (`void`); add a `: T` annotation or use a value-producing initializer", var_name));
-                diag = diag.at_with_label(decl.span, "binding has no inferable type");
-                diag = this.diag.refusals().explain_owning_assignment(diag, this.diag.owned_by_assignment(var_node.initializer));
-                this.ctx.emit_diagnostic(diag);
+                this.diag.refusals().valueless_local(var_node.name, this.diag.owned_by_assignment(var_node.initializer), decl.span);
             }
             if (imp_ann != null && init_type.is_valid()) {
                 this.verify_impl_trait_bounds(imp_ann, init_type, var_node);
@@ -1846,7 +1842,7 @@ type struct SemaVisitor {
                             this.diag.emit_declared_mismatch(
                                 ErrorCode::E0200_TYPE_MISMATCH, value_span, var_node.resolved_type,
                                 var_node.type_annotation, init_type,
-                                fmt::format("`%s` was declared with this type; the initializer must match", var_name).into_raw(),
+                                GivenTo::Local(var_name).reason(),
                                 ann_span, var_node.initializer);
                         }
                     }
@@ -1914,7 +1910,7 @@ type struct SemaVisitor {
                     const ann_span: SourceSpan = annotation_span(node.type_annotation);
                     this.diag.emit_declared_mismatch(
                         ErrorCode::E0200_TYPE_MISMATCH, value_span, node.resolved_type, node.type_annotation,
-                        init_type, "destructure pattern's declared type must match the initializer",
+                        init_type, GivenTo::Destructure.reason(),
                         ann_span, node.initializer);
                 }
             }
@@ -3191,7 +3187,7 @@ type struct SemaVisitor {
             // there, and a pair this skips is never checked again.
             if (bin.op.kind == TokenType::Equal && lhs.is_valid() && rhs.is_valid()
                 && !this.value_fits(rhs, lhs)
-                && !this.types.indirection_spelling_compatible(rhs, lhs)) {
+                && !this.checker.indirection_spelling_compatible(rhs, lhs)) {
                 match (this.convert_where_declared(bin.right, rhs, lhs)) {
                     TraitConversionOutcome::Converted(c) => { bin.right = c; }
                     TraitConversionOutcome::Refused => { }
@@ -3199,7 +3195,7 @@ type struct SemaVisitor {
                         const value_span: SourceSpan = if (bin.right != null) { bin.right.span } else { e.span };
                         this.diag.emit_type_mismatch_with_value(
                             ErrorCode::E0200_TYPE_MISMATCH, value_span, lhs, rhs,
-                            "the value assigned here doesn't match the type of the assignment target",
+                            GivenTo::Assignment.reason(),
                             bin.left.span, bin.right);
                     }
                 }
@@ -4201,7 +4197,7 @@ type struct SemaVisitor {
     /// `&this`, resolved, when that borrow is what `to` accepts, and null
     /// for any other value or declared type.
     borrow_of_receiver(mut &this, expr: mut ExpressionNode*, to: TypeRef) -> mut ExpressionNode* {
-        if (!this.cast_operand_is_byref_receiver(expr)) { return null; }
+        if (!this.names_borrowed_receiver(expr)) { return null; }
         const target: Type* = this.arena.lookup(to);
         if (target == null || target.kind != TypeKind::Reference) { return null; }
         const span: SourceSpan = expr.span;
@@ -4688,168 +4684,33 @@ type struct SemaVisitor {
             else { this.refuse_unresolved_body_annotation(cast.target_annotation); }
         }
         const to_ty: TypeRef = cast.resolved_target;
-        const from_t: Type* = this.arena.lookup(from_ty);
-        if (from_t != null && to_ty.is_valid() && from_t.is_wide_reference() && from_ty != to_ty) {
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0208_INVALID_CAST,
-                fmt::format("cannot cast `%s` to `%s`: a slice reference holds the slice's address and length, not the address of a slice",
-                    this.ctx.type_resolver.message_display(from_ty), this.ctx.type_resolver.message_display(to_ty)));
-            d = d.at_with_label(e.span, "no conversion makes this value");
-            this.ctx.emit_diagnostic(d);
-        } else if (from_ty.is_valid() && to_ty.is_valid()
-            && this.diag.kind_or_void(to_ty) == TypeKind::Bool
-            && this.calls.mismatch_judgeable(from_ty)
-            && !this.checker.can_assign(from_ty, to_ty)) {
-            this.ctx.emit_error_at(ErrorCode::E0208_INVALID_CAST,
-                fmt::format("cannot cast `%s` to `boolean`: nothing converts to `boolean`; %s",
-                    this.ctx.type_resolver.message_display(from_ty), this.diag.refusals().truth_test_hint(from_ty)),
-                e.span);
-        } else if (from_ty.is_valid() && to_ty.is_valid()
-            && !this.cast_operand_is_byref_receiver(cast.expression)
-            && this.types.arg_type_names_one_type(from_ty) && this.types.arg_type_names_one_type(to_ty)
-            && this.is_aggregate_scalar_cast(from_ty, to_ty)) {
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0208_INVALID_CAST,
-                "invalid cast between an aggregate type (struct/tuple/array/enum with data) and a scalar or pointer: there is no valid representation for this conversion");
-            d = d.at(e.span);
-            if (this.cast_shape_kind(to_ty) == TypeKind::Pointer && this.cast_shape_is_aggregate(from_ty)) {
-                d = d.help(fmt::format("a `%s` value is not an address; to point at its storage, cast its address",
-                    this.ctx.type_resolver.message_display(from_ty)));
-                // Only a place has an address to take.
-                if (ExpressionNode::identifier_of(cast.expression) != null
-                        || ExpressionNode::member_access_of(cast.expression) != null) {
-                    d = d.suggest(Suggestion::machine_applicable(cast.expression.span.start_point(), "&",
-                        "cast the value's address"));
-                }
-            }
-            this.ctx.emit_diagnostic(d);
-        } else if (from_ty.is_valid() && to_ty.is_valid()
-            && this.types.arg_type_is_concrete(from_ty) && this.types.arg_type_is_concrete(to_ty)
-            && this.is_cast_into_other_aggregate(from_ty, to_ty)) {
-            const to_name: string = this.ctx.type_resolver.message_display(to_ty);
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0208_INVALID_CAST,
-                fmt::format("cannot cast `%s` to `%s`: a struct, tuple or array value is cast only from a value of its own type",
-                    this.ctx.type_resolver.message_display(from_ty), to_name));
-            d = d.at_with_label(e.span, "no conversion makes this value");
-            this.ctx.emit_diagnostic(d);
-        }
-        if (from_ty.is_valid() && to_ty.is_valid() && this.diag.kind_or_void(to_ty) == TypeKind::Char) {
-            this.refuse_constant_beyond_char(e, cast.expression);
-        }
+        this.check_cast(cast.expression, from_ty, to_ty, e.span);
         return cast.resolved_target;
     }
 
-    /// Refuse (E0010) `<constant> as char` whose constant is no Unicode
-    /// scalar value.  A `char` holds U+0000 through U+D7FF and U+E000
-    /// through U+10FFFF, so a constant outside them - past U+10FFFF, a
-    /// surrogate code point, or below zero - makes a value no `char` holds,
-    /// whenever it runs.  A run-time operand is not judged here; an operand
-    /// its own type does not hold was refused where it was computed.
-    refuse_constant_beyond_char(&this, e: ExpressionNode*, operand: ExpressionNode*) -> void {
-        const operand_type: Type* = this.arena.lookup(operand.resolved_type);
-        if (operand_type == null || operand_type.kind != TypeKind::Int) { return; }
-        const evaluator: ConstEval = ConstEval::new(this.ctx.const_table, this.ctx.intern_table, null);
-        match (evaluator.fold_value(operand)) {
-            Option::Some(folded) => {
-                const constant: ConstantValue = folded.in_type(operand_type.int_kind().to_string());
-                if (constant.overflow.is_some() || !constant.held()) { return; }
-                const value: FoldedInteger = constant.value;
-                const why: string = if (value.negative) { "it is below zero" }
-                    else { if (value.bits > 0x10FFFF) { "it is past U+10FFFF, the last Unicode scalar value" }
-                    else { if (value.bits >= 0xD800 && value.bits <= 0xDFFF) { "it is a surrogate code point, U+D800 to U+DFFF, which is no Unicode scalar value" }
-                    else { "" } } };
-                if (why.length() == 0) { return; }
-                this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0010_NUMBER_TOO_LARGE,
-                    fmt::format("`as char` makes no `char` of %s: %s", value.to_decimal_string(), why))
-                    .at_with_label(e.span, "no `char` holds this value")
-                    .help("a `char` holds a Unicode scalar value: U+0000 to U+D7FF, or U+E000 to U+10FFFF"));
-            }
-            Option::None => { }
+    /// Refuse the cast at `span` of `operand`, of type `from`, to `target`
+    /// where nothing converts the one to the other (`CastRefusals`).
+    check_cast(&this, operand: ExpressionNode*, from: TypeRef, target: TypeRef, span: SourceSpan) -> void {
+        const refusals: CastRefusals = CastRefusals { ctx: this.ctx, checker: &this.checker };
+        refusals.check(&CastOperand {
+            value_type: from, span: operand.span, is_address: this.names_borrowed_receiver(operand),
+            is_place: ExpressionNode::identifier_of(operand) != null || ExpressionNode::member_access_of(operand) != null,
+            is_settled: this.calls.mismatch_judgeable(from),
+        }, target, span);
+        if (!from.is_valid() || !target.is_valid() || this.diag.kind_or_void(target) != TypeKind::Char) { return; }
+        match (ConstEval::new(this.ctx.const_table, this.ctx.intern_table, null).fold_value(operand)) {
+            Option::Some(folded) => { refusals.constant_beyond_char(&folded, from, span); }
+            Option::None         => { }
         }
     }
 
-    /// True when the cast operand is `this` inside a BY-REFERENCE method.
-    ///
-    /// Such a receiver is an address - it is passed as a pointer - but it is
-    /// typed as the owner so that member access inside the body reads as the
-    /// value it stands for.  So `this as void*` is pointer-to-pointer, not the
-    /// aggregate-to-scalar conversion E0208 exists to reject, and it is how the
-    /// C client-data idiom is spelled (`clang_visitChildren(cur, visitor, this
-    /// as void*)`).  A BY-VALUE receiver is a real aggregate and still reports:
-    /// there the cast has no representation, exactly as for any other value.
-    cast_operand_is_byref_receiver(&this, expr: ExpressionNode*) -> boolean {
+    /// Whether `expr` is `this` in a method that borrows its receiver: an
+    /// address, typed as the owner so that a member reads as the value's.
+    names_borrowed_receiver(&this, expr: ExpressionNode*) -> boolean {
         if (expr == null || !this.state.this_is_by_ref) { return false; }
         const id: IdentifierExpr* = ExpressionNode::identifier_of(expr);
         if (id == null) { return false; }
         return this.names_receiver(id);
-    }
-
-    /// True when a cast's target is a struct, tuple or array value and
-    /// its operand is of any other type.  Such a value is laid out in memory,
-    /// and no conversion builds one from a pointer, a scalar or a different
-    /// aggregate: code generation has only a bitcast to offer, which is
-    /// invalid between those representations.  An instantiation compares as
-    /// the type it resolved to.
-    is_cast_into_other_aggregate(&this, from: TypeRef, to: TypeRef) -> boolean {
-        const f: TypeRef = this.cast_subject(from);
-        const t: TypeRef = this.cast_subject(to);
-        if (!f.is_valid() || !t.is_valid() || f == t) { return false; }
-        const tt: Type* = this.arena.lookup(t);
-        if (tt == null) { return false; }
-        return tt.kind == TypeKind::Struct
-            || tt.kind == TypeKind::Tuple || tt.kind == TypeKind::Array;
-    }
-
-    /// The type an instantiation resolved to; any other type is itself.
-    /// Invalid for an instantiation not yet resolved.
-    cast_subject(&this, ty: TypeRef) -> TypeRef {
-        const t: Type* = this.arena.lookup(ty);
-        if (t == null) { return TypeRef::invalid(); }
-        if (t.kind != TypeKind::InstantiatedType) { return ty; }
-        const inst: InstantiatedType* = t.as_instantiated();
-        if (!inst.has_resolved_type()) { return TypeRef::invalid(); }
-        return inst.resolved_type;
-    }
-
-    /// True when a cast crosses between an aggregate value
-    /// (`cast_shape_is_aggregate`) and a scalar/pointer type (no valid LLVM
-    /// lowering).  A by-reference `this` is an address already and is not
-    /// asked here (`cast_operand_is_byref_receiver`).  An aggregate as the
-    /// TARGET is `is_cast_into_other_aggregate`'s.
-    is_aggregate_scalar_cast(&this, from: TypeRef, to: TypeRef) -> boolean {
-        const from_aggregate: boolean = this.cast_shape_is_aggregate(from);
-        const to_aggregate: boolean = this.cast_shape_is_aggregate(to);
-        if (from_aggregate == to_aggregate) { return false; }
-        if (from_aggregate) { return this.cast_shape_kind(to).is_scalar_value(); }
-        return this.cast_shape_kind(from).is_scalar_value();
-    }
-
-    /// Whether a value of `ty` is laid out in memory rather than held as one
-    /// scalar: a struct, tuple or array, or an enum a variant of which
-    /// carries data, laid out as its tag beside its payload.  An enum with no
-    /// data is its tag and casts as an integer.
-    cast_shape_is_aggregate(&this, ty: TypeRef) -> boolean {
-        const shape: Type* = this.cast_shape(ty);
-        if (shape == null) { return false; }
-        if (shape.kind == TypeKind::Enum) { return !shape.as_enum().is_simple_enum(); }
-        return shape.kind.is_aggregate_value();
-    }
-
-    /// The kind of value `ty` is laid out as (`cast_shape`); `Error` for a
-    /// type that cannot be looked up.
-    cast_shape_kind(&this, ty: TypeRef) -> TypeKind {
-        const shape: Type* = this.cast_shape(ty);
-        if (shape == null) { return TypeKind::Error; }
-        return shape.kind;
-    }
-
-    /// The type `ty`'s value is laid out as: an instantiation's is the type
-    /// it resolved to, or before it has, its template's - a `String` is a
-    /// struct value whether or not its shape has been produced yet.  Null for
-    /// a type that cannot be looked up.
-    cast_shape(&this, ty: TypeRef) -> Type* {
-        const t: Type* = this.arena.lookup(ty);
-        if (t == null || t.kind != TypeKind::InstantiatedType) { return t; }
-        const inst: InstantiatedType* = t.as_instantiated();
-        return this.arena.lookup(if (inst.has_resolved_type()) { inst.resolved_type } else { inst.generic_base });
     }
 
     /// Refuse the branch `second_expr` of a value-producing branch, of type

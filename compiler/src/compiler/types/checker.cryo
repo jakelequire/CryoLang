@@ -14,7 +14,7 @@ import compiler::lex::{ TokenType };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::compound::{
-    ArrayType, FunctionType, OptionalType, PointerType, ReferenceType
+    ArrayType, FunctionType, OptionalType, PointerType, ReferenceType, TupleType
 };
 import compiler::types::generic::{ InstantiatedType };
 import compiler::ast::{ ObjectForm };
@@ -714,6 +714,154 @@ type struct TypeChecker {
             TypeKind::Pointer   => { !ty.as_pointer().const_pointee }
             _                   => { false }
         };
+    }
+
+    /// True when two types differ only in how the SAME indirection is spelled -
+    /// `&T` vs `mut &T` vs `T*`.  BOTH sides must be indirections.
+    ///
+    /// This is `indirection_compatible` minus its call-site auto-ref clause, and
+    /// it is what a plain `=` must ask.  Auto-ref is something a CALL does: the
+    /// callee gets the address of a temporary the call site materializes.  An
+    /// assignment materializes nothing, so admitting the value<->pointer half
+    /// there waived the diagnosis for `p = 42` on a `i32*` - and since the
+    /// literal defaults to `i32`, it matched the pointee exactly and never even
+    /// reached a compatibility question.  What codegen then emitted was a 32-bit
+    /// store into the 64-bit pointer slot, leaving the high half of the previous
+    /// pointer in place.
+    indirection_spelling_compatible(&this, from_ty: TypeRef, to_ty: TypeRef) -> boolean {
+        if (this.widens_read_only(from_ty, to_ty)) { return false; }
+        if (this.pairs_slice_reference_with_pointer(from_ty, to_ty)) { return false; }
+        const f_peeled: TypeRef = this.peel_indirection(from_ty);
+        const t_peeled: TypeRef = this.peel_indirection(to_ty);
+        if (!f_peeled.is_valid() || !t_peeled.is_valid()) { return false; }
+        return this.is_same_type(f_peeled, t_peeled);
+    }
+
+    /// Whether one side is a slice reference and the other a pointer: a
+    /// slice reference holds the slice's own words, not the address of a
+    /// slice, so neither is spelled as the other.
+    pairs_slice_reference_with_pointer(&this, a: TypeRef, b: TypeRef) -> boolean {
+        const a_t: Type* = this.arena.lookup(a);
+        const b_t: Type* = this.arena.lookup(b);
+        if (a_t == null || b_t == null) { return false; }
+        return (a_t.is_wide_reference() && b_t.kind == TypeKind::Pointer)
+            || (b_t.is_wide_reference() && a_t.kind == TypeKind::Pointer);
+    }
+
+    /// Whether `from` only reads what it refers to (a `&T` borrow or a `T*`
+    /// pointer) and `to` gives write access to it: no spelling of an
+    /// indirection makes a read-only one writable.
+    widens_read_only(&this, from: TypeRef, to: TypeRef) -> boolean {
+        const f: Type* = this.arena.lookup(from);
+        if (f == null) { return false; }
+        const reads_only: boolean = match (f.kind) {
+            TypeKind::Reference => { !f.as_reference().is_mutable() }
+            TypeKind::Pointer   => { f.as_pointer().const_pointee }
+            _                   => { false }
+        };
+        return reads_only && this.gives_write_access(to);
+    }
+
+    /// Whether `t` is concrete enough for argument / assignment type-checking to
+    /// judge.  A `void` VALUE is never a mismatch, so it is skipped here;
+    /// everything else defers to `arg_type_part_is_concrete`.  The unit value
+    /// `()` is judged like any other: written where a pointer is wanted, it is
+    /// a mismatch.
+    ///
+    /// The void skip belongs at the TOP LEVEL only.  Applied to a component it
+    /// says `void*` cannot be judged, which silently disabled the check for every
+    /// `void*` argument and assignment in the tree - and `void*` is the type the
+    /// FFI and type-erasure seams are made of, so that is the last place the
+    /// check should be absent.
+    arg_type_is_concrete(&this, t: TypeRef) -> boolean {
+        if (!t.is_valid()) { return false; }
+        const ty: Type* = this.arena.lookup(t);
+        if (ty == null) { return false; }
+        if (ty.kind == TypeKind::Void) { return false; }
+        return this.arg_type_part_is_concrete(t, false);
+    }
+
+    /// Whether every part of `t` names a settled type - one a mismatch can be
+    /// judged against.  False for generic/bounded params, function TEMPLATES,
+    /// unreduced projections (`I::Item` is whatever the impl that binds `I`
+    /// says, which no type here is yet) and unresolved instantiations; recurses through
+    /// pointer/reference/array/optional/tuple and through a function signature.
+    ///
+    /// A `Function` is settled once its parameters and return type are: it is an
+    /// address with a known signature, structurally interned, so two spellings of
+    /// one signature share an id and a mismatch is real.  Treating the whole kind
+    /// as unjudgeable - which this inherited from the generic-INFERENCE predicate,
+    /// where the question is instead "can this pin a type variable?" - left a
+    /// callback field or parameter accepting any value at all, and the failure is
+    /// a call through the slot into whatever was stored there.
+    ///
+    /// An instantiation not yet minted is settled only when `unminted` is
+    /// true, and then only when each of its arguments is.
+    arg_type_part_is_concrete(&this, t: TypeRef, unminted: boolean) -> boolean {
+        if (!t.is_valid()) { return false; }
+        const ty: Type* = this.arena.lookup(t);
+        if (ty == null) { return false; }
+        if (ty.kind == TypeKind::GenericParam)     { return false; }
+        if (ty.kind == TypeKind::FunctionTemplate) { return false; }
+        if (ty.kind == TypeKind::AssocProjection)  { return false; }
+        if (ty.kind == TypeKind::Pointer) {
+            return this.arg_type_part_is_concrete(ty.as_pointer().pointee, unminted);
+        }
+        if (ty.kind == TypeKind::Reference) {
+            return this.arg_type_part_is_concrete(ty.as_reference().referent, unminted);
+        }
+        if (ty.kind == TypeKind::Array) {
+            return this.arg_type_part_is_concrete(ty.as_array().element, unminted);
+        }
+        if (ty.kind == TypeKind::Optional) {
+            return this.arg_type_part_is_concrete(ty.as_optional().wrapped, unminted);
+        }
+        if (ty.kind == TypeKind::Tuple) {
+            const tt: TupleType* = ty.as_tuple();
+            for (mut i: i64 = 0; i < tt.elements.length(); i++) {
+                if (!this.arg_type_part_is_concrete(tt.elements[i], unminted)) { return false; }
+            }
+            return true;
+        }
+        if (ty.kind == TypeKind::Function) {
+            const ft: FunctionType* = ty.as_function();
+            for (mut i: i64 = 0; i < ft.param_types.length(); i++) {
+                if (!this.arg_type_part_is_concrete(ft.param_types[i], unminted)) { return false; }
+            }
+            return this.arg_type_part_is_concrete(ft.return_type, unminted);
+        }
+        if (ty.kind == TypeKind::InstantiatedType) {
+            const inst: InstantiatedType* = ty.as_instantiated();
+            if (inst.has_resolved_type()) { return true; }
+            if (!unminted || inst.type_args.length() == 0) { return false; }
+            for (mut i: i64 = 0; i < inst.type_args.length(); i++) {
+                if (!this.arg_type_part_is_concrete(inst.type_args[i], unminted)) { return false; }
+            }
+            return true;
+        }
+        if (ty.kind == TypeKind::Object) {
+            const args: &[TypeRef] = &ty.as_object().args;
+            for (mut i: i64 = 0; i < args.length(); i++) {
+                if (!this.arg_type_part_is_concrete(args[i], unminted)) { return false; }
+            }
+        }
+        return true;
+    }
+
+    /// Whether `t` names one type: a settled type, or one whose
+    /// instantiations not yet minted each have arguments that name one
+    /// type.  Before monomorphization `String<GlobalAllocator>` is such an
+    /// instantiation, and it names one type as surely as its specialization
+    /// does - and so does `&String<GlobalAllocator>`, so the rule holds through
+    /// every pointer, reference and other compound, or an argument of that
+    /// type is never judged.  An argument that is a parameter, or holds one,
+    /// names none.
+    arg_type_names_one_type(&this, t: TypeRef) -> boolean {
+        if (!t.is_valid()) { return false; }
+        const ty: Type* = this.arena.lookup(t);
+        if (ty == null) { return false; }
+        if (ty.kind == TypeKind::Void) { return false; }
+        return this.arg_type_part_is_concrete(t, true);
     }
 
     /// Whether two branches of an expression that gives a value, of types

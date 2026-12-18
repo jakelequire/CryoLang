@@ -1,0 +1,305 @@
+/// The conversions of a body: the one implied where a value of one type is
+/// given to a place declared with another, and the one written `as`.
+///
+/// Whether a value becomes one of the type declared is decided here alone,
+/// and the steps that make it one are recorded with it.  Where it does not,
+/// the value is refused (E0200) with the reason the place wants its type.
+/// A conversion a method makes waits: it is a call.
+
+namespace compiler::typeck::conversions;
+
+import compiler::ast::declaration::{ ReceiverForm };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::expression::{ HirExpression, HirExpressionKind };
+import compiler::hir::ids::{ HirExpressionId, HirTypeId };
+import compiler::hir::types::{ HirPath, HirTypeKind };
+import compiler::resolver::decl_index::{ DeclarationIndex };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId };
+import compiler::thir::conversion::{ Conversion };
+import compiler::thir::expression::{ BorrowOrigin };
+import compiler::typeck::bodies::{ BodyChecker };
+import compiler::typeck::casts::{ CastOperand, CastRefusals };
+import compiler::typeck::literals::{ ConstantReading };
+import compiler::typeck::refusals::{ GivenTo };
+import compiler::typeck::results::{ Adjustment, AdjustmentStep };
+import compiler::types::{ RefMutability, TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::compound::{ ArrayType, ReferenceType };
+import compiler::types::hir_resolver;
+import compiler::types::ownership::{ OwnershipQuery };
+import compiler::types::recorded_heads::{ AssociatedType };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+
+
+/// The type declared for a value, and what a refusal of another says of it.
+type struct DeclaredType {
+    /// Invalid where nothing is declared.
+    named:    TypeRef;
+    /// The annotation that declares it, where one does.
+    written:  Option<HirTypeId>;
+    /// What says that the type is wanted.
+    due_to:   SourceSpan;
+    given_to: GivenTo;
+}
+
+/// Whether a value becomes one of the type declared for it.
+type enum Coercion {
+    /// It does, by these steps in order; by none when it is one already.
+    Made([Adjustment]);
+    /// A method would make it one, as the construct named.
+    Waits(string);
+    Mismatch;
+}
+
+implement struct BodyChecker {
+    // ---- A value given where a type is declared ----
+
+    /// Check `value`, given where a value of `declared` is taken, and make
+    /// it one.
+    value_for(mut &this, value: HirExpressionId, declared: &DeclaredType) -> void {
+        const given: TypeRef = this.value_wanted_as(value, declared.named);
+        this.give(value, given, declared);
+    }
+
+    /// Check `value` where a value of type `wanted` is taken.  One made only
+    /// of literals is its exact value there, refused where an integer type
+    /// does not hold it.  Its type, or an invalid one where its own check
+    /// reported an error: what it does not convert to is that error's
+    /// consequence.
+    value_wanted_as(mut &this, value: HirExpressionId, wanted: TypeRef) -> TypeRef {
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        const given: TypeRef = match (this.constant_of(value)) {
+            Option::Some(constant) => {
+                const by_value: boolean = this.literals.stored_by_value(&constant, wanted);
+                const typed: TypeRef = this.constant_as(value, &constant, &ConstantReading { expected: wanted, by_value: by_value });
+                this.literals.refuse_narrowing(&constant, wanted);
+                typed
+            }
+            Option::None => { this.expression(value, wanted) }
+        };
+        return if (this.ctx.diagnostics.errors_since(before) > 0) { TypeRef::invalid() } else { given };
+    }
+
+    /// Make `value`, of type `given`, one of the type `declared`, or refuse
+    /// it.
+    give(mut &this, value: HirExpressionId, given: TypeRef, declared: &DeclaredType) -> void {
+        if (!given.is_valid() || !declared.named.is_valid()) { return; }
+        match (this.coercion(value, given, declared)) {
+            Coercion::Made(steps)      => { if (!steps.is_empty()) { this.results.adjustments.insert(value.index, steps); } }
+            Coercion::Waits(construct) => { this.wait(value, construct); }
+            Coercion::Mismatch         => {
+                const name: string = match (declared.written) {
+                    Option::Some(annotation) => { this.written_name(declared.named, annotation) }
+                    Option::None             => { this.ctx.type_resolver.message_display(declared.named) }
+                };
+                this.refusals.mismatch(ErrorCode::E0200_TYPE_MISMATCH, this.owner.expression(value).span, declared.named, name, given,
+                    declared.given_to.reason(), declared.due_to, &Option::Some(this.written_value(value)));
+            }
+        }
+    }
+
+    /// Whether `value`, of type `from`, becomes one of the type `declared`:
+    /// as it is, by a conversion the language has, or through a trait.  A
+    /// value a pattern takes apart is converted through none.  An address
+    /// assigned may be written another way than the place's - `&T`, `mut &T`
+    /// or `T*` for one `T` - where it gives no write access it lacks.
+    private coercion(&this, value: HirExpressionId, from: TypeRef, declared: &DeclaredType) -> Coercion {
+        const to: TypeRef = declared.named;
+        if (from == to) { return Coercion::Made([]); }
+        const arena: TypeArena* = this.ctx.type_arena;
+        if (arena.contains_projection(from) || arena.contains_projection(to)) { return Coercion::Waits("associated type"); }
+        const is_assigned: boolean = match (declared.given_to) {
+            GivenTo::Assignment => { true }
+            _                   => { false }
+        };
+        if (this.checker.can_assign(from, to) || (is_assigned && this.checker.indirection_spelling_compatible(from, to))) {
+            return this.conversion_steps(from, to);
+        }
+        match (declared.given_to) {
+            GivenTo::Destructure => { return Coercion::Mismatch; }
+            _                    => { }
+        }
+        match (this.conversion_through_trait(from, to)) {
+            Option::Some(construct) => { return Coercion::Waits(construct); }
+            Option::None            => { }
+        }
+        if (this.is_borrowed_receiver(value) && arena.kind_of(to) == TypeKind::Reference) {
+            const borrowed: TypeRef = this.ctx.type_arena.get_reference_to(from, RefMutability::Immutable);
+            if (this.checker.can_assign(borrowed, to)) {
+                return Coercion::Made([Adjustment { step: AdjustmentStep::Borrow(BorrowOrigin::Receiver), gives: to }]);
+            }
+        }
+        return if (this.has_converter(from, to)) { Coercion::Waits("implicit converter") } else { Coercion::Mismatch };
+    }
+
+    /// The steps from a value of type `from` to one of type `to`, which it
+    /// may be given for.  Two types that are one, and a value that never
+    /// comes to be, need none.
+    private conversion_steps(&this, from: TypeRef, to: TypeRef) -> Coercion {
+        if (this.checker.is_same_type(from, to)) { return Coercion::Made([]); }
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        mut steps: [Adjustment] = [];
+        mut source: TypeRef = arena.concrete(from);
+        if (arena.kind_of(source) == TypeKind::Array) {
+            // An array stands for the address of its first element.
+            source = arena.get_pointer_to(source);
+            steps.push(Adjustment { step: AdjustmentStep::Borrow(BorrowOrigin::Argument), gives: source });
+        }
+        match (Conversion::between(arena, source, arena.concrete(to))) {
+            Option::Some(conversion) => {
+                steps.push(Adjustment { step: AdjustmentStep::Convert(conversion), gives: to });
+                return Coercion::Made(steps);
+            }
+            Option::None => { return Coercion::Waits("conversion"); }
+        }
+    }
+
+    /// The construct by which a trait may make a value of type `from` one of
+    /// type `to`: a slice lent by a container or a fixed array, a trait
+    /// object of a value behind an address, or the `Copy` target a value's
+    /// `Deref` reaches, read out of it.  None where no trait does.
+    private conversion_through_trait(&this, from: TypeRef, to: TypeRef) -> Option<string> {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const source: Type* = arena.lookup(from);
+        const target: Type* = arena.lookup(to);
+        if (target.is_wide_reference()) {
+            if (source.kind != TypeKind::Reference || arena.is_slice(source.as_reference().referent)) { return Option::None; }
+            const lender: TypeRef = source.as_reference().referent;
+            const lent: DefId = this.ctx.generic_registry.wellknown(
+                if (target.as_reference().is_mutable()) { LangItem::AsMutableSlice } else { LangItem::AsSlice });
+            const lends: boolean = arena.kind_of(lender) == TypeKind::Array || this.is_unsettled(lender)
+                || (lent.is_valid() && this.traits().type_implements_trait(lender, lent, 0));
+            return if (lends) { Option::Some("slice view") } else { Option::None };
+        }
+        if (target.kind == TypeKind::Object) {
+            return if (this.traits().object_value(target.as_object(), from).is_valid()) { Option::Some("trait object") } else { Option::None };
+        }
+        const dereferences: DefId = this.ctx.generic_registry.wellknown(LangItem::Deref);
+        if (!dereferences.is_valid() || (source.kind != TypeKind::Struct && source.kind != TypeKind::Enum
+                && source.kind != TypeKind::InstantiatedType)) {
+            return Option::None;
+        }
+        const reached: TypeRef = this.ctx.type_resolver.recorded_member(from, AssociatedType { declared_in: dereferences, slot: 0 }, &[]);
+        if (reached != to || !OwnershipQuery::is_copy(arena, this.ctx.generic_registry, this.ctx.intern_table, to)) { return Option::None; }
+        return Option::Some("read through deref");
+    }
+
+    /// Whether an `![implicit]` converter is registered from the type `from`
+    /// to `to`, or to the generic type `to` is an instance of.
+    private has_converter(&this, from: TypeRef, to: TypeRef) -> boolean {
+        const declared: DeclarationIndex* = this.ctx.decl_index;
+        if (declared.lookup_implicit_converter(from, to).is_valid()) { return true; }
+        const base: TypeRef = this.ctx.type_arena.inst_generic_base(to);
+        return base.is_valid() && declared.lookup_implicit_converter(from, base).is_valid();
+    }
+
+    /// Whether `id` is `this` in a method that borrows its receiver: an
+    /// address, typed as the value it refers to.
+    private is_borrowed_receiver(&this, id: HirExpressionId) -> boolean {
+        return this.is_receiver(id) && match (this.receiver) {
+            ReceiverForm::ByReference => { true }
+            _                         => { false }
+        };
+    }
+
+    // ---- Written conversions ----
+
+    /// Check `value as target`.  The operand is expected to be of no type:
+    /// a cast is written to make a conversion that is not implied, so
+    /// neither what surrounds it nor its target bounds the operand.
+    cast(mut &this, id: HirExpressionId, value: HirExpressionId, target: HirTypeId) -> TypeRef {
+        const span: SourceSpan = this.owner.expression(id).span;
+        const given: TypeRef = this.expression(value, TypeRef::invalid());
+        const made: TypeRef = this.written_type(target);
+        if (!made.is_valid()) {
+            return if (this.ctx.type_resolver.written_by_later_stage(this.owner, target)) { this.wait(id, "cast") } else { made };
+        }
+        const operand: &HirExpression = this.owner.expression(value);
+        const names_parameter: boolean = this.is_open && this.ctx.type_arena.contains_generic_param(given);
+        const refusals: CastRefusals = CastRefusals { ctx: this.ctx, checker: this.checker };
+        refusals.check(&CastOperand {
+            value_type: given, span: operand.span, is_address: this.is_borrowed_receiver(value),
+            is_place: match (&operand.kind) {
+                HirExpressionKind::Local(_) | HirExpressionKind::Member(_, _) => { true }
+                _                                                             => { false }
+            },
+            is_settled: names_parameter || this.checker.arg_type_names_one_type(given),
+        }, made, span);
+        if (given.is_valid() && this.ctx.type_arena.kind_of(made) == TypeKind::Char) {
+            match (this.constants().fold(this.owner, value)) {
+                Option::Some(folded) => { refusals.constant_beyond_char(&folded, given, span); }
+                Option::None         => { }
+            }
+        }
+        return made;
+    }
+
+    /// Check `id`, a `sizeof` or an `alignof` of the type `measured`, which
+    /// is recorded for what computes it.
+    layout_of(mut &this, id: HirExpressionId, measured: HirTypeId) -> TypeRef {
+        const named: TypeRef = this.written_type(measured);
+        if (named.is_valid()) {
+            this.results.written.insert(measured.index, named);
+        } else if (this.ctx.type_resolver.written_by_later_stage(this.owner, measured)) {
+            return this.wait(id, "size");
+        }
+        return this.ctx.type_arena.get_u64();
+    }
+
+    // ---- A declared type in a message ----
+
+    /// `ty` for a message, as the annotation `id` that declared it writes
+    /// it: an array written `Array<T>` shows as that instantiation, one
+    /// written `[T]` as `[T]`.  A part of `ty` the annotation does not spell
+    /// is as a message writes it.
+    private written_name(&this, ty: TypeRef, id: HirTypeId) -> string {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const t: Type* = arena.lookup(ty);
+        if (t == null) { return "?"; }
+        match (&this.owner.type_at(id).kind) {
+            HirTypeKind::Pointer(inner, _) => {
+                if (t.kind == TypeKind::Pointer) {
+                    return arena.spell_pointer(t.as_pointer(), this.written_name(t.as_pointer().pointee, inner));
+                }
+            }
+            HirTypeKind::Reference(inner, _) => {
+                if (t.kind == TypeKind::Reference) {
+                    const reference: ReferenceType* = t.as_reference();
+                    return (if (reference.is_mutable()) { "mut &" } else { "&" }) + this.written_name(reference.referent, inner);
+                }
+            }
+            HirTypeKind::Array(element, _) => {
+                const held: TypeRef = arena.default_array_element(ty);
+                if (held.is_valid()) { return "[" + this.written_name(held, element) + "]"; }
+                if (t.kind == TypeKind::Array) {
+                    const array: ArrayType* = t.as_array();
+                    return array.spelled(this.written_name(array.element, element));
+                }
+            }
+            HirTypeKind::Path(path) => {
+                const base: TypeRef = arena.inst_generic_base(ty);
+                if (!path.arguments.is_empty() && base.is_valid()) { return this.written_instance(ty, base, &path); }
+            }
+            _ => { }
+        }
+        return this.ctx.type_resolver.message_display(ty);
+    }
+
+    /// `ty`, an instance of `base`, with the arguments a message shows as
+    /// `path` writes them.
+    private written_instance(&this, ty: TypeRef, base: TypeRef, path: &HirPath) -> string {
+        mut arguments: [string] = [];
+        for (mut i: i64 = 0; i < this.ctx.type_resolver.arguments_shown(ty, base); i++) {
+            const argument: TypeRef = this.ctx.type_arena.inst_type_arg_at(ty, i);
+            arguments.push(if (i < path.arguments.length()) { this.written_name(argument, path.arguments[i]) } else {
+                this.ctx.type_resolver.message_display(argument)
+            });
+        }
+        const name: string = this.ctx.type_resolver.message_display(base);
+        return if (arguments.is_empty()) { name } else { f"{name}<{arguments.join(", ")}>".into_raw() };
+    }
+}
