@@ -193,15 +193,38 @@ private:
     target:    TypeKey;
 }
 
+/// What an implementation's head says of its trait, in the
+/// implementation's own parameters.
+type struct HeadTerms {
+    /// The type the head is for, over the arguments it writes: `Wrap<T>` in
+    /// `implement<T> trait Clone for Wrap<T>`, the parameter itself for a
+    /// head for every type.
+    subject:         TypeRef;
+    /// The trait's parameters by position: those the head writes, then the
+    /// defaults of those it leaves out.
+    trait_arguments: [TypeRef];
+    /// The type each associated type of the trait is bound to, by its
+    /// position in the trait; invalid for one the implementation does not
+    /// bind.
+    associated:      [TypeRef];
+}
+
 /// One `implement trait Tr for Target<...>` head, under the key it was
 /// registered by.  See `GenericRegistry::trait_heads`.
 type struct TraitImplHead {
     trait_id:   DefId;
     target:     TypeRef;
-    /// The implement block's declaration.
+    /// The implement block's declaration; null for a head read from HIR.
     block:      DeclarationNode*;
     /// Where the block is written.
     span:       SourceSpan;
+    /// None for a block registered before its head's types are resolved,
+    /// and for a monomorphized clone, whose types its template's head says.
+    terms:      Option<HeadTerms>;
+
+    static of_block(trait_id: DefId, target: TypeRef, block: DeclarationNode*) -> TraitImplHead {
+        return TraitImplHead { trait_id: trait_id, target: target, block: block, span: block.span, terms: Option::None };
+    }
 }
 
 /// A method a trait declares, by the trait and the method's position among
@@ -549,15 +572,55 @@ type struct GenericRegistry {
     register_trait_impl(mut &this, trait_id: DefId, target: TypeRef,
                         block: DeclarationNode*) -> void {
         if (block == null || !trait_id.is_valid() || !target.is_valid()) { return; }
-        const key: TraitImplKey = GenericRegistry::trait_impl_key(this.arena.defs, trait_id, target);
-        const slot: mut [i64]* = this.trait_head_index.get_or_insert(key, []);
-        for (mut i: i64 = 0; i < (*slot).length(); i++) {
-            if (this.trait_heads[(*slot)[i]].block == block) { return; }
+        if (this.head_position(trait_id, target, block) >= 0) { return; }
+        this.register_head(TraitImplHead::of_block(trait_id, target, block));
+    }
+
+    /// File `head` under its trait and target, or under its trait alone when
+    /// it has no target: a head for every type.
+    register_head(mut &this, head: TraitImplHead) -> void {
+        if (!head.target.is_valid()) {
+            this.blanket_heads.push(head);
+            return;
         }
+        const key: TraitImplKey = GenericRegistry::trait_impl_key(this.arena.defs, head.trait_id, head.target);
+        const slot: mut [i64]* = this.trait_head_index.get_or_insert(key, []);
         (*slot).push(this.trait_heads.length());
-        const for_target: mut [i64]* = this.target_head_index.get_or_insert(target.table_key(), []);
+        const for_target: mut [i64]* = this.target_head_index.get_or_insert(head.target.table_key(), []);
         (*for_target).push(this.trait_heads.length());
-        this.trait_heads.push(TraitImplHead { trait_id: trait_id, target: target, block: block, span: block.span });
+        this.trait_heads.push(head);
+    }
+
+    /// The position of `block`'s head in `trait_heads`, among those under
+    /// `(trait_id, target)`; -1 when it is not registered there.
+    private head_position(&this, trait_id: DefId, target: TypeRef, block: DeclarationNode*) -> i64 {
+        const key: TraitImplKey = GenericRegistry::trait_impl_key(this.arena.defs, trait_id, target);
+        match (this.trait_head_index.get_reference(&key)) {
+            Option::Some(slot) => {
+                for (mut i: i64 = 0; i < (*slot).length(); i++) {
+                    if (this.trait_heads[(*slot)[i]].block == block) { return (*slot)[i]; }
+                }
+            }
+            Option::None => { }
+        }
+        return -1;
+    }
+
+    /// Record what the registered head of `block` says of its trait, its
+    /// types resolved.  `target` is the type it is filed under, invalid for a
+    /// head for every type.
+    record_head_terms(mut &this, trait_id: DefId, target: TypeRef, block: DeclarationNode*, terms: HeadTerms) -> void {
+        if (target.is_valid()) {
+            const at: i64 = this.head_position(trait_id, target, block);
+            if (at >= 0) { this.trait_heads[at].terms = Option::Some(terms); }
+            return;
+        }
+        for (mut i: i64 = 0; i < this.blanket_heads.length(); i++) {
+            if (this.blanket_heads[i].block == block) {
+                this.blanket_heads[i].terms = Option::Some(terms);
+                return;
+            }
+        }
     }
 
     /// Register a head whose target is a parameter of its own under its
@@ -567,7 +630,7 @@ type struct GenericRegistry {
         for (mut i: i64 = 0; i < this.blanket_heads.length(); i++) {
             if (this.blanket_heads[i].block == block) { return; }
         }
-        this.blanket_heads.push(TraitImplHead { trait_id: trait_id, target: TypeRef::invalid(), block: block, span: block.span });
+        this.register_head(TraitImplHead::of_block(trait_id, TypeRef::invalid(), block));
     }
 
     /// The heads of `trait_id` whose target is a parameter of their own, in
@@ -633,7 +696,7 @@ type struct GenericRegistry {
     /// Record that `block`'s overlap check has run.
     mark_overlap_checked(mut &this, trait_id: DefId, block: DeclarationNode*) -> void {
         if (block == null || !trait_id.is_valid()) { return; }
-        this.overlap_checked.push(TraitImplHead { trait_id: trait_id, target: TypeRef::invalid(), block: block, span: block.span });
+        this.overlap_checked.push(TraitImplHead::of_block(trait_id, TypeRef::invalid(), block));
     }
 
     /// The heads under `(trait_id, target)`, in registration order.

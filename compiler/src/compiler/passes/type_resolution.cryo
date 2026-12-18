@@ -75,7 +75,7 @@ import compiler::types::compound::{
     ArrayType, FunctionType, OptionalType, PointerType, ReferenceType, TupleType
 };
 import compiler::types::generic::{ AssocProjectionType, InstantiatedType };
-import compiler::types::generic_registry::{ GenericRegistry, HeadBinding, TemplateEntry, TemplateKind };
+import compiler::types::generic_registry::{ GenericRegistry, HeadBinding, HeadTerms, TemplateEntry, TemplateKind };
 import compiler::types::ownership::{ OwnershipQuery };
 import compiler::types::resolver::{ ResolutionContext, TypeResolver };
 import compiler::types::substitution::{ TypeSubstitution };
@@ -587,6 +587,28 @@ type struct TypeResolutionRunner {
         }
     }
 
+    /// Record what the head of `impl_node`, an implementation of a trait,
+    /// says of it (`HeadTerms`), its associated types read off the block's
+    /// bindings; the associated types, by position.
+    record_head_terms(&this, impl_decl: DeclarationNode*, impl_node: mut ImplBlock*, impl_ctx: ResolutionContext*) -> [TypeRef] {
+        mut associated: [TypeRef] = [];
+        if (!impl_node.is_trait_impl()) { return associated; }
+        const trait_id: DefId = TypeAnnotation::trait_def(impl_node.trait_annotation);
+        if (!trait_id.is_valid()) { return associated; }
+        const decl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(trait_id);
+        if (decl == null) { return associated; }
+        for (mut i: i64 = 0; i < decl.assoc_types.length(); i++) {
+            const bound: TypeAnnotation* = impl_node.assoc_binding_at(decl, i);
+            associated.push(if (bound != null) { this.resolver.resolve(bound, impl_ctx) } else { TypeRef::invalid() });
+        }
+        mut terms: HeadTerms = HeadTerms { subject: this.impl_this_type(impl_node, impl_ctx), trait_arguments: [], associated: [] };
+        terms.trait_arguments.append(&impl_node.trait_arg_types);
+        terms.associated.append(&associated);
+        this.ctx.generic_registry.record_head_terms(trait_id,
+            this.ctx.decl_index.impl_owner(impl_node, this.ctx.type_arena, "type_resolution/head terms"), impl_decl, terms);
+        return associated;
+    }
+
     /// An implementation's methods against its trait's (E0312): each method
     /// the trait declares without a body is written, each method written is
     /// one the trait declares, and each agrees with the trait's declaration -
@@ -598,8 +620,10 @@ type struct TypeResolutionRunner {
     /// own type parameters are the written method's, by position.  Run where
     /// every signature is final, on the blocks the source wrote; the copies
     /// of a trait's defaults agree by construction and are not compared.
+    /// `associated` is what the implementation binds the trait's associated
+    /// types to (`record_head_terms`).
     check_impl_conformance(&this, impl_decl: DeclarationNode*, impl_node: mut ImplBlock*,
-                           impl_ctx: ResolutionContext*) -> void {
+                           impl_ctx: ResolutionContext*, associated: &[TypeRef]) -> void {
         if (impl_node == null || !impl_node.is_trait_impl()) { return; }
         if (impl_node.spec_owner.is_valid()) { return; }
         const trait_id: DefId = TypeAnnotation::trait_def(impl_node.trait_annotation);
@@ -645,10 +669,7 @@ type struct TypeResolutionRunner {
                                 impl_node.trait_arg_types[gi]);
             }
         }
-        for (mut si: i64 = 0; si < decl.assoc_types.length(); si++) {
-            const bound: TypeAnnotation* = impl_node.assoc_binding_at(decl, si);
-            terms.assoc.push(if (bound != null) { this.resolver.resolve(bound, impl_ctx) } else { TypeRef::invalid() });
-        }
+        terms.assoc.append(associated);
 
         for (mut ti: i64 = 0; ti < decl.methods.length(); ti++) {
             const tm_decl: DeclarationNode* = decl.methods[ti];
@@ -4122,7 +4143,8 @@ type struct TypeResolutionPasses {
                     runner.emit_method_signature_diagnostics(node.methods);
                     runner.check_implement_kind_keyword(node);
                     runner.check_implement_alias_target(node);
-                    runner.check_impl_conformance(stmt, node, &impl_ctx);
+                    const associated: [TypeRef] = runner.record_head_terms(stmt, node, &impl_ctx);
+                    runner.check_impl_conformance(stmt, node, &impl_ctx, &associated);
                     resolver.resolve_written_bounds(&node.where_bounds, &impl_ctx);
                 }
                 DeclKind::Struct(node) => {

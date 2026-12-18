@@ -1,0 +1,200 @@
+/// The heads of the program's trait implementations, on HIR: the trait each
+/// implements, the type it is for, the arguments it gives the trait's
+/// parameters and the types it binds the trait's associated types to,
+/// recorded in the generic registry.  It runs once every signature and
+/// type's contents are settled, module by module in the order the
+/// declaration stages walk them.
+///
+/// A binding or an argument that holds a part a later stage answers is
+/// recorded as none and counted, not refused.
+
+namespace compiler::declarations::heads;
+
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::ids::{ HirTypeId };
+import compiler::hir::item::{ HirImplementation, HirItemKind, HirTraitReference };
+import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
+import compiler::hir::types::{ HirTypeKind };
+import compiler::resolver::res::{ DefId };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::{ TypeKind };
+import compiler::types::generic_registry::{ HeadTerms, TemplateEntry, TraitImplHead };
+import compiler::types::hir_resolver;
+import compiler::types::resolver::{ ResolutionContext };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+
+/// An implementation's head, read: what its methods and bindings are
+/// written with.
+type struct ImplementationHead {
+    /// The type the methods are registered on; invalid for a head for one
+    /// of the implementation's own parameters, whose methods belong to no
+    /// type until one asks for them.
+    owner_type:      TypeRef;
+    /// The type arguments the head writes after its target.
+    written:         [HirTypeId];
+    /// The implementation's parameters standing for themselves, the
+    /// trait's bound to the arguments the head gives them, and `This` the
+    /// type the head is for.
+    scope:           ResolutionContext;
+    /// The trait implemented, and the arguments the head gives its
+    /// parameters; invalid and none for an implementation of no trait.
+    implemented:     DefId;
+    trait_arguments: [TypeRef];
+
+    static read(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner,
+                declared: &HirImplementation) -> ImplementationHead {
+        const owner_type: TypeRef = ctx.type_resolver.written_head_owner(owner, declared.target);
+        mut scope: ResolutionContext = ResolutionContext::new("");
+        ctx.type_resolver.bind_written_generics(&declared.generics, &scope);
+        mut written: [HirTypeId] = [];
+        match (&owner.type_at(declared.target).kind) {
+            HirTypeKind::Path(path) => { written.append(&path.arguments); }
+            _ => { }
+        }
+        if (owner_type.is_valid()) {
+            mut arguments: [TypeRef] = [];
+            for (mut i: i64 = 0; i < written.length(); i++) {
+                arguments.push(ctx.type_resolver.resolve_written(program, owner, written[i], &scope));
+            }
+            scope.set_this_type(ctx.type_resolver.owner_this_type(owner_type, &arguments, &scope));
+        } else {
+            scope.set_this_type(ctx.type_resolver.resolve_written(program, owner, declared.target, &scope));
+        }
+        mut implemented: DefId = DefId::invalid();
+        mut trait_arguments: [TypeRef] = [];
+        match (&declared.implemented) {
+            Option::Some(reference) => {
+                implemented = reference.definition;
+                trait_arguments = ImplementationHead::arguments_given(ctx, program, owner, &reference, &scope);
+            }
+            Option::None => { }
+        }
+        return ImplementationHead {
+            owner_type:      owner_type,
+            written:         written,
+            scope:           scope,
+            implemented:     implemented,
+            trait_arguments: trait_arguments,
+        };
+    }
+
+    /// The arguments the trait `reference` names is given by the head that
+    /// writes it, in `owner`: those written, then the defaults of those left
+    /// out, `This` the type the head is for; each bound to the trait's
+    /// parameter in `scope`.  None for a trait with no parameters, and for a
+    /// head whose arguments do not resolve or do not give each parameter one.
+    private static arguments_given(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner,
+                                   reference: &HirTraitReference, scope: mut ResolutionContext*) -> [TypeRef] {
+        const template: const TemplateEntry* = ctx.generic_registry.template_of(reference.definition);
+        if (template == null || template.param_count == 0 || reference.arguments.length() > template.param_count) { return []; }
+        mut written: [TypeRef] = [];
+        for (mut i: i64 = 0; i < reference.arguments.length(); i++) {
+            const argument: TypeRef = ctx.type_resolver.resolve_written(program, owner, reference.arguments[i], scope);
+            if (!argument.is_valid()) { return []; }
+            written.push(argument);
+        }
+        const given: [TypeRef] = ctx.type_resolver.written_trait_arguments(program, reference.definition, written, scope.this_type);
+        if (given.length() != template.param_count) { return []; }
+        for (mut i: i64 = 0; i < template.param_count; i++) {
+            scope.add_binding(template.param_syms[i], template.param_names[i], given[i]);
+        }
+        return given;
+    }
+}
+
+type struct HeadDeclarations {
+    ctx:     mut CompilationContext*;
+    program: &HirProgram;
+    /// The arguments and bindings left for a later stage.
+    waiting: i64;
+
+    /// Record the head of every trait implementation of `program`; whether
+    /// none was refused.  `waiting` counts what is left for a later stage.
+    static run(ctx: mut CompilationContext*, program: &HirProgram, waiting: mut i64*) -> boolean {
+        const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        mut stage: HeadDeclarations = HeadDeclarations { ctx: ctx, program: program, waiting: 0 };
+        const order: &[u32] = &ctx.module_graph.topo_order;
+        for (mut i: i64 = 0; i < order.length(); i++) {
+            match (program.module_at(order[i])) {
+                Option::Some(module_) => { stage.module_heads(module_); }
+                Option::None          => { }
+            }
+        }
+        *waiting = *waiting + stage.waiting;
+        return ctx.diagnostics.errors_since(snapshot) == 0;
+    }
+
+    private module_heads(mut &this, module_: &HirModule) -> void {
+        for (mut i: i64 = 0; i < module_.items.length(); i++) {
+            const owner: &HirOwner = this.program.owner(module_.items[i]);
+            match (&owner.item.kind) {
+                HirItemKind::Implementation(declared) => {
+                    match (&declared.implemented) {
+                        Option::Some(reference) => { this.head(owner, &declared, &reference); }
+                        Option::None            => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+
+    private head(mut &this, owner: &HirOwner, declared: &HirImplementation, reference: &HirTraitReference) -> void {
+        const read: ImplementationHead = ImplementationHead::read(this.ctx, this.program, owner, declared);
+        if (!read.scope.this_type.is_valid()) { return; }
+        if (this.ctx.generic_registry.template_of(read.implemented) != null) {
+            for (mut i: i64 = 0; i < reference.arguments.length(); i++) {
+                if (this.ctx.type_resolver.written_by_later_stage(owner, reference.arguments[i])) { this.waiting += 1; }
+            }
+        }
+        const associated: [TypeRef] = this.associated(owner, declared, reference, &read);
+        this.ctx.generic_registry.register_head(TraitImplHead {
+            trait_id: read.implemented,
+            target:   read.owner_type,
+            block:    null,
+            span:     owner.item.span,
+            terms:    Option::Some(HeadTerms {
+                subject:         read.scope.this_type,
+                trait_arguments: read.trait_arguments,
+                associated:      associated,
+            }),
+        });
+    }
+
+    /// The type each associated type of the trait is bound to, by position;
+    /// invalid for one the implementation does not bind or a later stage
+    /// answers.
+    private associated(mut &this, owner: &HirOwner, declared: &HirImplementation, reference: &HirTraitReference,
+                       read: &ImplementationHead) -> [TypeRef] {
+        mut bound: [TypeRef] = [];
+        const trait_type: Type* = this.ctx.type_arena.lookup(this.ctx.decl_index.type_of_def(read.implemented));
+        if (trait_type == null || trait_type.kind != TypeKind::Trait) { return bound; }
+        const names: &[SymbolStr] = &trait_type.as_trait().assoc_type_names;
+        for (mut i: i64 = 0; i < names.length(); i++) {
+            mut written: Option<HirTypeId> = Option::None;
+            for (mut j: i64 = 0; j < declared.associated_types.length(); j++) {
+                if (declared.associated_types[j].name == names[i]) { written = Option::Some(declared.associated_types[j].bound_type); }
+            }
+            // The one associated type of a trait with no parameters may be
+            // written as the trait's argument: `Iterator<i32>`.
+            if (written.is_none() && names.length() == 1 && reference.arguments.length() == 1
+                && this.ctx.generic_registry.template_of(read.implemented) == null) {
+                written = Option::Some(reference.arguments[0]);
+            }
+            match (written) {
+                Option::Some(id) => {
+                    if (this.ctx.type_resolver.written_by_later_stage(owner, id)) {
+                        this.waiting += 1;
+                        bound.push(TypeRef::invalid());
+                    } else {
+                        bound.push(this.ctx.type_resolver.resolve_written(this.program, owner, id, &read.scope));
+                    }
+                }
+                Option::None => { bound.push(TypeRef::invalid()); }
+            }
+        }
+        return bound;
+    }
+}
