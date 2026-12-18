@@ -72,6 +72,20 @@ type struct WrittenConstant {
         };
     }
 
+    /// Whether it is one literal, or `-` on one.
+    is_literal(&this) -> boolean { return this.form != ConstantForm::Computed; }
+
+    /// This number as the literal of its value, where it is read by it.
+    read_as_literal(&this) -> WrittenConstant {
+        mut form: ConstantForm = this.form;
+        if (this.is_read_by_value()) {
+            form = if (this.value.unwrap().negative) { ConstantForm::Negated } else { ConstantForm::Literal };
+        }
+        return WrittenConstant {
+            span: this.span, form: form, suffixed: this.suffixed, value: this.value, is_arithmetic: this.is_arithmetic,
+        };
+    }
+
     /// Whether it is read as the literal of its value where its value is
     /// what matters: `(200 + 100) / 2` is 150 in a `u8`, where computing it
     /// at that width would give 22.  A suffix names the type the expression
@@ -301,15 +315,74 @@ type struct LiteralRules {
                 Option::None => { }
             }
         }
-        const t: Type* = this.ctx.type_arena.lookup(peer);
-        const takes_peer: boolean = t != null && match (t.kind) {
+        const is_signed: boolean = match (this.integer_kind(peer)) {
+            Option::Some(kind) => { kind.is_signed() }
+            Option::None       => { false }
+        };
+        const takes_peer: boolean = this.reaches_beyond_default(peer) || (constant.form == ConstantForm::Negated && is_signed);
+        return ConstantReading { expected: if (takes_peer) { peer } else { expected }, by_value: false };
+    }
+
+    /// Whether a constant computed in its default type does not simply become
+    /// one of `ty`: a float narrower than `f64`, which no `f64` converts to,
+    /// and an integer type of 64 bits or more, whose values `i32` cuts off.
+    private reaches_beyond_default(&this, ty: TypeRef) -> boolean {
+        const t: Type* = this.ctx.type_arena.lookup(ty);
+        return t != null && match (t.kind) {
             TypeKind::Float => { t.float_kind().bit_width() < 64 }
-            TypeKind::Int   => {
-                t.int_kind().bit_width() >= 64 || (constant.form == ConstantForm::Negated && t.int_kind().is_signed())
-            }
+            TypeKind::Int   => { t.int_kind().bit_width() >= 64 }
             _               => { false }
         };
-        return ConstantReading { expected: if (takes_peer) { peer } else { expected }, by_value: false };
+    }
+
+    // ---- As an argument ----
+
+    /// Whether `ty` is a type a number's literal can be of.  A type
+    /// parameter is none: the literal's own type is what says what the
+    /// parameter stands for.
+    is_adoptable(&this, ty: TypeRef) -> boolean {
+        return match (this.ctx.type_arena.kind_of(ty)) {
+            TypeKind::Int | TypeKind::Float | TypeKind::Char => { ty.is_valid() }
+            _                                                => { false }
+        };
+    }
+
+    /// Whether `constant`, passed for a parameter of type `slot`, is of that
+    /// type.  One literal is, where the type can be a literal's: `1` for a
+    /// `u64`, `1.5` for an `f32`.  A negated one is where a signed type holds
+    /// it, so that `-1` takes no unsigned type and turns huge, and `-129` no
+    /// `i8`, where it would be 127; a 128-bit type's literals are bounded
+    /// where they are typed.  Any other computation is where its default type
+    /// would not become the parameter's, and a narrow integer leaves it to
+    /// the refusal of a value that changes.
+    adopts_parameter(&this, constant: &WrittenConstant, slot: TypeRef) -> boolean {
+        return match (constant.form) {
+            ConstantForm::Literal  => { this.is_adoptable(slot) }
+            ConstantForm::Computed => { this.reaches_beyond_default(slot) }
+            ConstantForm::Negated  => {
+                match (this.integer_kind(slot)) {
+                    Option::Some(kind) => { kind.is_signed() && (kind.literal_bound() == 0 || this.holds_literal(constant, slot)) }
+                    Option::None       => { this.reaches_beyond_default(slot) }
+                }
+            }
+        };
+    }
+
+    /// Whether `constant` is an integer literal, or `-` on one, whose value
+    /// the integer type `target`, of at most 64 bits, holds: as the bits of
+    /// its width, a negated one down to a signed type's minimum, and in a
+    /// pointer-sized signed type no further than the magnitude of that.
+    holds_literal(&this, constant: &WrittenConstant, target: TypeRef) -> boolean {
+        const kind: IntegerKind = match (this.integer_kind(target)) {
+            Option::Some(kind) => { kind }
+            Option::None       => { return false; }
+        };
+        const bound: u64 = kind.literal_bound();
+        if (bound == 0 || !constant.is_literal() || constant.value.is_none()) { return false; }
+        const is_negated: boolean = constant.form == ConstantForm::Negated;
+        if (is_negated && !kind.is_signed()) { return false; }
+        const is_signed_bound: boolean = is_negated || (kind.is_pointer_sized() && kind.is_signed());
+        return constant.value.unwrap().magnitude() <= (if (is_signed_bound) { (bound >> 1) + 1 } else { bound }) as u128;
     }
 
     /// How `constant` is typed as the right side of a compound assignment to

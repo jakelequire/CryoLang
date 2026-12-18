@@ -1,0 +1,462 @@
+/// The check of a call of a function: one a path names, chosen among its
+/// overloads by the arguments, or the value a local, a global or any other
+/// expression holds.  And of a function named as a value.
+///
+/// Each argument is typed where its parameter says what is expected, then
+/// held to it.  A function with type parameters, the members of a type and
+/// a value of a type parameter wait.
+
+namespace compiler::typeck::calls;
+
+import compiler::ast::{ LiteralKind };
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::expression::{ HirExpression, HirExpressionKind, HirPatternKind, HirStatementKind };
+import compiler::hir::ids::{ HirExpressionId };
+import compiler::hir::item::{ HirItemKind };
+import compiler::hir::origin::{ HirOrigin };
+import compiler::hir::types::{ HirPath };
+import compiler::resolver::decl_index::{ DeclarationIndex, OverloadId };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId, ResBase };
+import compiler::thir::expression::{ BorrowOrigin };
+import compiler::typeck::bodies::{ BodyChecker };
+import compiler::typeck::formats::{ FormatArgument, FormatCheck };
+import compiler::typeck::literals::{ ConstantReading };
+import compiler::typeck::places::{ PlaceAccess, ReadOnlyCause };
+import compiler::typeck::results::{ Adjustment, AdjustmentStep };
+import compiler::typeck::signatures::{ ArgumentFit, CallRefusals, SignatureRules, WrittenCall };
+import compiler::types::{ RefMutability, TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::compound::{ FunctionType };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::collections::string::{ String };
+import std::fmt;
+
+/// The function a path names: its definition, every overload of it with its
+/// signature, and whether any has type parameters.
+type struct NamedFunction {
+    definition: DefId;
+    entries:    [OverloadId];
+    signatures: [TypeRef];
+    is_generic: boolean;
+}
+
+implement struct BodyChecker {
+    private calls(&this) -> CallRefusals { return CallRefusals { ctx: this.ctx, checker: this.checker }; }
+
+    private signature_rules(&this) -> SignatureRules { return SignatureRules { arena: this.ctx.type_arena }; }
+
+    /// The function `path` names; none where it names anything else.
+    named_function(&this, path: &HirPath) -> Option<NamedFunction> {
+        const definition: DefId = match (path.base) {
+            ResBase::Def(named) => { named }
+            _                   => { return Option::None; }
+        };
+        const declared: DeclarationIndex* = this.ctx.decl_index;
+        if (!path.relative.is_empty() || !declared.func_type_of_def(definition).is_valid()) { return Option::None; }
+        mut named: NamedFunction = NamedFunction {
+            definition: definition, entries: declared.family_entries_of_def(definition), signatures: [],
+            is_generic: !path.arguments.is_empty(),
+        };
+        for (mut i: i64 = 0; i < named.entries.length(); i++) {
+            const signature: TypeRef = declared.entry_signature(named.entries[i]);
+            named.signatures.push(signature);
+            // A member of a generic type has the type's parameters.
+            if (this.ctx.type_arena.contains_generic_param(signature)
+                    || this.has_type_parameters(declared.entry_definition(named.entries[i]))) { named.is_generic = true; }
+        }
+        return Option::Some(named);
+    }
+
+    /// Whether the function `definition` declares type parameters.
+    private has_type_parameters(&this, definition: DefId) -> boolean {
+        return match (this.program.owner_of(this.ctx.defs.table_key(definition))) {
+            Option::Some(id) => {
+                match (&this.program.owner(id).item.kind) {
+                    HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => { !signature.generics.is_empty() }
+                    _                                                                    => { false }
+                }
+            }
+            Option::None => { false }
+        };
+    }
+
+    /// Refuse the function `named`, written at `id`, where it is not visible
+    /// here.  A generic body is checked for what its copies share, and who
+    /// may name a function is not asked there.
+    private refuse_hidden(&this, id: HirExpressionId, named: &NamedFunction, span: SourceSpan) -> void {
+        if (this.is_open || this.owner.expression(id).origin != HirOrigin::Written) { return; }
+        this.calls().hidden(named.definition, this.ctx.unit_module, span);
+    }
+
+    // ---- A function as a value ----
+
+    /// Check `id`, the function `named` as a value where one of type
+    /// `expected` is: the overload of that type, or the only one.  One of
+    /// several is refused where nothing is expected.
+    function_value(mut &this, id: HirExpressionId, path: &HirPath, named: &NamedFunction, expected: TypeRef) -> TypeRef {
+        if (named.is_generic) { return this.wait(id, "path"); }
+        const span: SourceSpan = this.owner.expression(id).span;
+        this.refuse_hidden(id, named, span);
+        mut chosen: OverloadId = this.ctx.decl_index.entry_of_def(named.definition);
+        mut differ: boolean = false;
+        for (mut i: i64 = 0; i < named.entries.length(); i++) {
+            if (named.signatures[i] != named.signatures[0]) { differ = true; }
+            if (named.signatures[i] == expected) { chosen = named.entries[i]; }
+        }
+        if (differ && !expected.is_valid()) {
+            mut overloads: [SourceSpan] = [];
+            for (mut i: i64 = 0; i < named.entries.length(); i++) { overloads.push(this.ctx.decl_index.entry_span(named.entries[i])); }
+            this.calls().undecided_value(this.path_text(path), span, &overloads, this.initialized_by(id), named.signatures[0]);
+            return TypeRef::invalid();
+        }
+        match (this.ctx.decl_index.function_effects(this.ctx.decl_index.entry_definition(chosen))) {
+            Option::Some(asked) => {
+                if (asked.caller_located) {
+                    this.calls().located_value(span);
+                    return TypeRef::invalid();
+                }
+            }
+            Option::None => { }
+        }
+        this.results.functions.insert(id.index, chosen);
+        return this.ctx.decl_index.entry_signature(chosen);
+    }
+
+    /// `path` as the program writes it last: the name of what it names.
+    path_text(&this, path: &HirPath) -> string {
+        return match (path.base) {
+            ResBase::Def(named) => { this.ctx.intern_table.shown(this.ctx.defs.leaf_of(named)) }
+            _                   => { "" }
+        };
+    }
+
+    /// The local declared with no type that `value` is the whole initializer
+    /// of, by its name; `f` where there is none.
+    private initialized_by(&this, value: HirExpressionId) -> string {
+        for (mut i: i64 = 0; i < this.owner.statements.length(); i++) {
+            match (&this.owner.statements[i].kind) {
+                HirStatementKind::Let(pattern, annotation, initializer) => {
+                    if (annotation.is_some() || initializer != Option::Some(value)) { continue; }
+                    match (&this.owner.pattern(pattern).kind) {
+                        HirPatternKind::Binding(local) => { return this.ctx.resolve_str(this.owner.local(local).name); }
+                        _                              => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+        return "f";
+    }
+
+    // ---- Calls ----
+
+    /// Check the call `id` of `callee` with `arguments`.
+    call(mut &this, id: HirExpressionId, callee: HirExpressionId, arguments: &[HirExpressionId]) -> TypeRef {
+        mut called: string = "the called function value";
+        mut is_computed: boolean = false;
+        match (&this.owner.expression(callee).kind) {
+            HirExpressionKind::Path(path) => {
+                match (this.named_function(&path)) {
+                    Option::Some(named) => { return this.call_of_function(id, callee, &path, &named, arguments); }
+                    Option::None        => { }
+                }
+                called = fmt::format("`%s`", this.path_text(&path)).into_raw();
+            }
+            HirExpressionKind::Local(local) => {
+                called = fmt::format("`%s`", this.ctx.resolve_str(this.owner.local(local).name)).into_raw();
+            }
+            HirExpressionKind::Member(_, _) => { called = "the called field"; }
+            HirExpressionKind::QualifiedPath(_, _) => { return this.wait(id, "call"); }
+            _ => { is_computed = true; }
+        }
+        const waiting: i64 = this.results.waiting.length();
+        const held: TypeRef = this.expression(callee, TypeRef::invalid());
+        // A callee that waits for its path is one thing with its call.
+        if (!held.is_valid()) {
+            if (this.results.waiting.length() > waiting) { return this.wait(id, "call"); }
+            return held;
+        }
+        const arena: TypeArena* = this.ctx.type_arena;
+        mut signature: TypeRef = held;
+        // A value the program computes is called through one address too.
+        if (is_computed && arena.kind_of(held) != TypeKind::Function) {
+            const reached: TypeRef = this.checker.peel_indirection(held);
+            if (reached.is_valid()) { signature = reached; }
+        }
+        const function_: FunctionType* = this.signature_rules().function(signature);
+        if (function_ == null) {
+            if (this.is_unsettled(held) || arena.contains_projection(held)) { return this.wait(id, "call of a bounded value"); }
+            this.arguments_for(arguments, &[]);
+            this.calls().not_callable(this.owner.expression(callee).span, held);
+            return TypeRef::invalid();
+        }
+        const given: [TypeRef] = this.arguments_for(arguments, &function_.param_types);
+        if (!this.calls().count(&this.written_call(id, arguments), called, function_)) {
+            this.give_arguments(arguments, &given, &function_.param_types);
+        }
+        return function_.return_type;
+    }
+
+    /// `id`, a call with `arguments`, as a refusal of it needs it.
+    private written_call(&this, id: HirExpressionId, arguments: &[HirExpressionId]) -> WrittenCall {
+        mut spans: [SourceSpan] = [];
+        for (mut i: i64 = 0; i < arguments.length(); i++) { spans.push(this.owner.expression(arguments[i]).span); }
+        return WrittenCall { span: this.owner.expression(id).span, arguments: spans };
+    }
+
+    /// Check the call `id` of the function `named` by `callee`.  The one
+    /// signature a function has takes each argument by the conversions the
+    /// language implies; among several, the arguments select one exactly.
+    private call_of_function(mut &this, id: HirExpressionId, callee: HirExpressionId, path: &HirPath, named: &NamedFunction,
+                             arguments: &[HirExpressionId]) -> TypeRef {
+        if (named.is_generic) { return this.wait(id, "call"); }
+        const rules: SignatureRules = this.signature_rules();
+        const declared: DeclarationIndex* = this.ctx.decl_index;
+        mut hints: [TypeRef] = rules.agreed_parameters(&named.signatures, arguments.length());
+        if (hints.is_empty()) { hints.append(&rules.function(declared.func_type_of_def(named.definition)).param_types); }
+        const waiting: i64 = this.results.waiting.length();
+        const given: [TypeRef] = this.arguments_for(arguments, &hints);
+        this.refuse_hidden(callee, named, this.owner.expression(id).span);
+        this.check_format(named.definition, arguments, &given);
+        const call: WrittenCall = this.written_call(id, arguments);
+        const name: string = this.path_text(path);
+        if (named.entries.length() == 1) {
+            const only: FunctionType* = rules.function(named.signatures[0]);
+            if (!this.calls().count(&call, fmt::format("function `%s`", name).into_raw(), only)) {
+                this.give_arguments(arguments, &given, &only.param_types);
+                if (only.is_variadic) { this.refuse_unreadable(arguments, &given, only.param_types.length()); }
+            }
+            return this.called(callee, named.entries[0]);
+        }
+        if (this.calls().count_of_family(&call, name, &named.signatures)) { return TypeRef::invalid(); }
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            if (given[i].is_valid()) { continue; }
+            // Only an argument's type says which is called.
+            return if (this.results.waiting.length() > waiting) { this.wait(id, "call") } else { TypeRef::invalid() };
+        }
+        const selected: i64 = rules.selected(&named.signatures, &given);
+        if (selected < 0) {
+            if (this.is_open) { return this.wait(id, "call"); }
+            this.calls().no_overload(&call, name, &named.signatures, &given, this.any_literal(arguments));
+            return TypeRef::invalid();
+        }
+        const chosen: FunctionType* = rules.function(named.signatures[selected]);
+        for (mut i: i64 = 0; i < chosen.param_types.length(); i++) { this.convert(arguments[i], given[i], chosen.param_types[i]); }
+        if (chosen.is_variadic) { this.refuse_unreadable(arguments, &given, chosen.param_types.length()); }
+        return this.called(callee, named.entries[selected]);
+    }
+
+    /// Record that `callee` is the function `entry`; what a call of it
+    /// gives.
+    private called(mut &this, callee: HirExpressionId, entry: OverloadId) -> TypeRef {
+        const signature: TypeRef = this.ctx.decl_index.entry_signature(entry);
+        this.results.functions.insert(callee.index, entry);
+        this.results.expressions[callee.index as i64] = signature;
+        return this.signature_rules().function(signature).return_type;
+    }
+
+    /// Whether a number's literal is among `arguments`.
+    private any_literal(&this, arguments: &[HirExpressionId]) -> boolean {
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            match (this.constant_of(arguments[i])) {
+                Option::Some(constant) => { if (constant.read_as_literal().is_literal()) { return true; } }
+                Option::None           => { }
+            }
+        }
+        return false;
+    }
+
+    /// Check the format of a call of `callee`, where that is a function
+    /// whose format is checked and the format is a string literal.
+    private check_format(&this, callee: DefId, arguments: &[HirExpressionId], given: &[TypeRef]) -> void {
+        if (arguments.is_empty() || !FormatCheck::applies_to(this.ctx, callee)) { return; }
+        const format: &HirExpression = this.owner.expression(arguments[0]);
+        match (&format.kind) {
+            HirExpressionKind::Literal(literal) => {
+                if (literal.kind != LiteralKind::String) { return; }
+                mut passed: [FormatArgument] = [];
+                for (mut i: i64 = 1; i < arguments.length(); i++) {
+                    passed.push(FormatArgument { span: this.owner.expression(arguments[i]).span, given: given[i] });
+                }
+                FormatCheck { ctx: this.ctx, format: literal.text, span: format.span, arguments: passed }.check();
+            }
+            _ => { }
+        }
+    }
+
+    /// Refuse each argument past the `declared` parameters of a variadic
+    /// function that it cannot read back.  Whether a value of a type
+    /// parameter can be, its bounds say.
+    private refuse_unreadable(mut &this, arguments: &[HirExpressionId], given: &[TypeRef], declared: i64) -> void {
+        const readable: DefId = this.ctx.generic_registry.wellknown(LangItem::VariadicArgument);
+        if (!readable.is_valid()) { return; }
+        for (mut i: i64 = declared; i < arguments.length(); i++) {
+            const kind: TypeKind = this.ctx.type_arena.kind_of(given[i]);
+            if (!given[i].is_valid() || kind == TypeKind::Error || kind == TypeKind::Pointer) { continue; }
+            if (kind == TypeKind::GenericParam) { this.wait(arguments[i], "bound"); continue; }
+            if (this.traits().type_implements_trait(given[i], readable, 0)) { continue; }
+            this.calls().unreadable_variadic(this.owner.expression(arguments[i]).span, given[i], readable);
+        }
+    }
+
+    // ---- Arguments ----
+
+    /// Check each of `arguments`, passed for parameters of the types
+    /// `wanted`; their types, an invalid one for an argument that was refused
+    /// or waits.
+    private arguments_for(mut &this, arguments: &[HirExpressionId], wanted: &[TypeRef]) -> [TypeRef] {
+        mut given: [TypeRef] = [];
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            given.push(this.argument(arguments[i], if (i < wanted.length()) { wanted[i] } else { TypeRef::invalid() }));
+        }
+        return given;
+    }
+
+    /// Check the argument `id`, passed for a parameter of type `wanted`,
+    /// invalid where none is known.  A number made only of literals is the
+    /// literal of its value.
+    private argument(mut &this, id: HirExpressionId, wanted: TypeRef) -> TypeRef {
+        const nothing: TypeRef = TypeRef::invalid();
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        if (this.records_pieces(id, wanted)) { return this.wait(id, "format arguments"); }
+        const given: TypeRef = match (this.constant_of(id)) {
+            Option::Some(constant) => {
+                const adopts: boolean = this.literals.adopts_parameter(&constant.read_as_literal(), wanted);
+                this.constant_as(id, &constant, &ConstantReading { expected: if (adopts) { wanted } else { nothing }, by_value: true })
+            }
+            Option::None => { this.expression(id, if (this.is_typed_by_parameter(id, wanted)) { wanted } else { nothing }) }
+        };
+        if (this.ctx.diagnostics.errors_since(before) > 0) { return nothing; }
+        if (this.ctx.type_arena.kind_of(given) != TypeKind::Void || !given.is_valid()) { return given; }
+        this.refusals.no_value(&this.written_value(id));
+        this.results.expressions[id.index as i64] = nothing;
+        return nothing;
+    }
+
+    /// Whether `id` is an f-string passed for a `fmt::Arguments`, which
+    /// takes its pieces and no text made of them.
+    private records_pieces(&this, id: HirExpressionId, wanted: TypeRef) -> boolean {
+        if (!wanted.is_valid() || this.owner.expression(id).origin != HirOrigin::FormattedString) { return false; }
+        const pieces: DefId = this.ctx.generic_registry.wellknown(LangItem::FormatArguments);
+        return pieces.is_valid() && this.ctx.decl_index.type_of_def(pieces) == wanted;
+    }
+
+    /// Whether the type `wanted` of a parameter says what is expected of the
+    /// argument `id`: of one whose type its own parts may leave open - an
+    /// aggregate, a call, a path, what gives a branch's value - and of a
+    /// function, a `null` or a constant shifted, each where the parameter's
+    /// type is one it can take.  Any other has its own type, which the
+    /// parameter then takes or not.
+    private is_typed_by_parameter(&this, id: HirExpressionId, wanted: TypeRef) -> boolean {
+        if (!wanted.is_valid()) { return false; }
+        const arena: TypeArena* = this.ctx.type_arena;
+        const is_function: boolean = arena.kind_of(wanted) == TypeKind::Function;
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Array(_) | HirExpressionKind::Tuple(_) | HirExpressionKind::Struct(_, _) | HirExpressionKind::Call(_, _)
+            | HirExpressionKind::MethodCall(_) | HirExpressionKind::QualifiedPath(_, _) | HirExpressionKind::Match(_, _) => { true }
+            HirExpressionKind::If(_, _, otherwise) => { otherwise.is_some() }
+            HirExpressionKind::Path(path)          => { is_function || this.named_function(&path).is_none() }
+            HirExpressionKind::Literal(literal)    => { is_function && literal.kind == LiteralKind::Null }
+            HirExpressionKind::Borrow(place)       => {
+                match (&this.owner.expression(place).kind) {
+                    HirExpressionKind::Array(_)   => { true }
+                    HirExpressionKind::Literal(_) => { arena.kind_of(wanted) == TypeKind::Reference }
+                    _                             => { false }
+                }
+            }
+            HirExpressionKind::Binary(operator, left, _) => {
+                operator.is_shift() && this.constant_of(left).is_some() && this.literals.is_adoptable(wanted)
+            }
+            _ => { false }
+        };
+    }
+
+    /// Hold each argument, of the type `given`, to the parameter it is
+    /// passed for.
+    private give_arguments(mut &this, arguments: &[HirExpressionId], given: &[TypeRef], wanted: &[TypeRef]) -> void {
+        for (mut i: i64 = 0; i < wanted.length(); i++) { this.give_argument(i, arguments[i], given[i], wanted[i]); }
+    }
+
+    /// Make the argument `id` at `position`, of type `own`, one of the type
+    /// `wanted` its parameter has, or refuse it.
+    private give_argument(mut &this, position: i64, id: HirExpressionId, own: TypeRef, wanted: TypeRef) -> void {
+        if (!own.is_valid() || !wanted.is_valid()) { return; }
+        const given: TypeRef = this.borrowed_as(id, own, wanted);
+        if (!given.is_valid() || given == wanted) { return; }
+        const arena: TypeArena* = this.ctx.type_arena;
+        if (arena.contains_projection(given) || arena.contains_projection(wanted)) {
+            this.wait(id, "associated type");
+            return;
+        }
+        // A value passed for a pointer to its own type is judged whatever
+        // the type is: no copy of the body gives the value an address.
+        if (!this.checker.value_for_pointer(given, wanted) && (!this.is_judged(given) || !this.is_judged(wanted))) { return; }
+        const is_held: boolean = match (this.constant_of(id)) {
+            Option::Some(constant) => { this.literals.holds_literal(&constant.read_as_literal(), wanted) }
+            Option::None           => { false }
+        };
+        const reason: string = match (this.calls().argument_fit(position, given, wanted, is_held)) {
+            ArgumentFit::Taken       => { this.convert(id, given, wanted); return; }
+            ArgumentFit::Refused(by) => { by }
+            ArgumentFit::Unlike      => {
+                match (this.conversion_through_trait(given, wanted)) {
+                    Option::Some(construct) => { this.wait(id, construct); return; }
+                    Option::None            => { }
+                }
+                if (this.checker.indirection_compatible(given, wanted)) { this.convert(id, given, wanted); return; }
+                if (this.has_converter(given, wanted)) { this.wait(id, "implicit converter"); return; }
+                CallRefusals::not_as_declared(position)
+            }
+        };
+        this.refusals.mismatch(ErrorCode::E0214_ARGUMENT_MISMATCH, this.owner.expression(id).span, wanted,
+            this.ctx.type_resolver.message_display(wanted), given, reason, SourceSpan::none(), &Option::Some(this.written_value(id)));
+    }
+
+    /// Whether `ty`, the type of an argument or of its parameter, is one a
+    /// mismatch can be judged against: one type, or in a generic body one
+    /// over the body's own parameters, each a type of its own there.
+    private is_judged(&this, ty: TypeRef) -> boolean {
+        return this.checker.arg_type_names_one_type(ty) || (this.is_open && this.ctx.type_arena.contains_generic_param(ty));
+    }
+
+    /// The type of the argument `id`, of type `given`, where a parameter of
+    /// type `wanted` writes through it: a borrow `&place` as written is one
+    /// for writing there, and a read-only one is refused, with no type.
+    private borrowed_as(mut &this, id: HirExpressionId, given: TypeRef, wanted: TypeRef) -> TypeRef {
+        const t: Type* = this.ctx.type_arena.lookup(given);
+        if (!this.checker.gives_write_access(wanted) || t.kind != TypeKind::Reference || t.as_reference().is_mutable()) { return given; }
+        const span: SourceSpan = this.owner.expression(id).span;
+        const access: PlaceAccess<HirExpressionId> = match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Borrow(place) => { this.place_access(place) }
+            _                                => { PlaceAccess::ReadOnly(ReadOnlyCause::Borrow, id) }
+        };
+        match (access) {
+            PlaceAccess::ReadOnly(cause, by) => {
+                this.places().borrow(cause, &this.deciding_expression(by), span);
+                return TypeRef::invalid();
+            }
+            PlaceAccess::Writable => { }
+        }
+        const writable: TypeRef = this.ctx.type_arena.get_reference_to(t.as_reference().referent, RefMutability::Mutable);
+        this.results.expressions[id.index as i64] = writable;
+        return writable;
+    }
+
+    /// Record what makes the argument `id`, of type `given`, one of the type
+    /// `wanted` that takes it.  A value given where a reference to one is
+    /// wanted is borrowed for the call.
+    private convert(mut &this, id: HirExpressionId, given: TypeRef, wanted: TypeRef) -> void {
+        const t: Type* = this.ctx.type_arena.lookup(wanted);
+        if (t.kind == TypeKind::Reference && this.checker.is_same_type(given, t.as_reference().referent)) {
+            const origin: BorrowOrigin = if (this.is_borrowed_receiver(id)) { BorrowOrigin::Receiver } else { BorrowOrigin::Argument };
+            this.results.adjustments.insert(id.index, [Adjustment { step: AdjustmentStep::Borrow(origin), gives: wanted }]);
+            return;
+        }
+        this.settle(id, &this.conversion_steps(given, wanted));
+    }
+}

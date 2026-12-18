@@ -1,0 +1,187 @@
+/// The check of a `printf` format against the arguments passed for it.
+///
+/// The C variadic ABI does not type-check what is passed, so a wrong
+/// conversion (`%s` on an integer, a `String` struct on `%s`, a missing
+/// argument) is undefined behaviour.  A format that is a string literal is
+/// read here, and an argument of another category than its `%` conversion
+/// expects is warned about (W0013), as are too few arguments.
+///
+/// More arguments than conversions is not: a `\0` in the format ends the C
+/// string, hides the conversions after it and would make every such format
+/// look short.  Ending early only ever undercounts them, so what is
+/// reported missing is missing.
+
+namespace compiler::typeck::formats;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId };
+import compiler::types::{ TypeKind };
+import compiler::types::generic_registry::{ GenericRegistry };
+import compiler::types::type_ref::{ TypeRef };
+import std::fmt;
+
+/// What a conversion reads its argument as, and what an argument is.
+type enum FormatCategory with [Eq] {
+    Integer;
+    Float;
+    /// A C `string`.
+    Text;
+    Pointer;
+    /// A struct, an enum, an array or a tuple, which no conversion reads.
+    Aggregate;
+}
+
+implement enum FormatCategory {
+    /// What the conversion `letter` expects; none for an unknown one, taken
+    /// to read no argument.
+    static of_conversion(letter: char) -> Option<FormatCategory> {
+        return match (letter) {
+            'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'c'       => { Option::Some(FormatCategory::Integer) }
+            'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A' => { Option::Some(FormatCategory::Float) }
+            's'                                           => { Option::Some(FormatCategory::Text) }
+            'p' | 'n'                                     => { Option::Some(FormatCategory::Pointer) }
+            _                                             => { Option::None }
+        };
+    }
+
+    /// What an argument of a type of this kind is; none where that cannot
+    /// be judged, a type still generic among them.
+    static of_argument(kind: TypeKind) -> Option<FormatCategory> {
+        return match (kind) {
+            TypeKind::Int | TypeKind::Char | TypeKind::Bool => { Option::Some(FormatCategory::Integer) }
+            TypeKind::Float                                 => { Option::Some(FormatCategory::Float) }
+            TypeKind::String                                => { Option::Some(FormatCategory::Text) }
+            TypeKind::Pointer | TypeKind::VaList            => { Option::Some(FormatCategory::Pointer) }
+            TypeKind::Struct | TypeKind::Enum | TypeKind::Array | TypeKind::Tuple | TypeKind::Optional => {
+                Option::Some(FormatCategory::Aggregate)
+            }
+            _                                               => { Option::None }
+        };
+    }
+
+    /// Whether a conversion that expects this reads an argument that is
+    /// `given`.  A C string is a pointer, so each is read as the other.
+    reads(&this, given: FormatCategory) -> boolean {
+        return match (this) {
+            FormatCategory::Text | FormatCategory::Pointer => { given == FormatCategory::Text || given == FormatCategory::Pointer }
+            _                                              => { *this == given }
+        };
+    }
+
+    shown(&this) -> string {
+        return match (this) {
+            FormatCategory::Integer   => { "an integer" }
+            FormatCategory::Float     => { "a float" }
+            FormatCategory::Text      => { "a C string (`string`)" }
+            FormatCategory::Pointer   => { "a pointer" }
+            FormatCategory::Aggregate => { "an aggregate (struct/array)" }
+        };
+    }
+}
+
+/// An argument passed for a format: where it is, and its type, invalid where
+/// it has none.
+type struct FormatArgument {
+    span:  SourceSpan;
+    given: TypeRef;
+}
+
+/// One call's format, written at `span`, and the arguments passed after it.
+type struct FormatCheck {
+    ctx:       mut CompilationContext*;
+    format:    string;
+    span:      SourceSpan;
+    arguments: [FormatArgument];
+
+    /// Whether `callee` is a function whose calls have their format checked:
+    /// the standard library's `printf` and `eprintf`, and the C `printf` its
+    /// `libc` module declares, each by the definition that claimed it.
+    static applies_to(ctx: CompilationContext*, callee: DefId) -> boolean {
+        if (!callee.is_valid()) { return false; }
+        const registry: GenericRegistry* = ctx.generic_registry;
+        return callee == registry.wellknown(LangItem::Printf)
+            || callee == registry.wellknown(LangItem::Eprintf)
+            || callee == registry.wellknown(LangItem::LibcPrintf);
+    }
+
+    /// Check each conversion against the argument it reads, then that there
+    /// is one for each.
+    check(&this) -> void {
+        const length: i64 = this.format.length() as i64;
+        mut wanted: i64 = 0;
+        mut i: i64 = 0;
+        while (i < length) {
+            if (this.format[i] != '%') { i += 1; continue; }
+            i += 1;
+            if (i >= length) { break; }
+            if (this.format[i] == '%') { i += 1; continue; }
+            while (i < length && FormatCheck::is_flag(this.format[i])) { i += 1; }
+            i = this.size(i, &wanted);
+            if (i < length && this.format[i] == '.') { i = this.size(i + 1, &wanted); }
+            while (i < length && FormatCheck::is_length(this.format[i])) { i += 1; }
+            if (i >= length) { break; }
+            match (FormatCategory::of_conversion(this.format[i])) {
+                Option::Some(expected) => { this.argument(wanted, expected, this.format[i]); wanted += 1; }
+                Option::None           => { }
+            }
+            i += 1;
+        }
+        if (wanted > this.arguments.length()) { this.too_few(wanted); }
+    }
+
+    /// Where the width or the precision written at `at` ends.  One written
+    /// `*` reads an integer argument of its own, the one at `wanted`.
+    private size(&this, at: i64, wanted: mut &i64) -> i64 {
+        const length: i64 = this.format.length() as i64;
+        mut i: i64 = at;
+        if (i < length && this.format[i] == '*') {
+            this.argument(*wanted, FormatCategory::Integer, '*');
+            *wanted += 1;
+            return i + 1;
+        }
+        while (i < length && this.format[i].is_digit()) { i += 1; }
+        return i;
+    }
+
+    private static is_flag(letter: char) -> boolean {
+        return letter == '-' || letter == '+' || letter == ' ' || letter == '#' || letter == '0';
+    }
+
+    private static is_length(letter: char) -> boolean {
+        return letter == 'h' || letter == 'l' || letter == 'L' || letter == 'z' || letter == 'j' || letter == 't';
+    }
+
+    /// Warn where the argument at `position` is not what the conversion
+    /// `letter` expects.  One that is missing is counted, not judged.
+    private argument(&this, position: i64, expected: FormatCategory, letter: char) -> void {
+        if (position >= this.arguments.length()) { return; }
+        const argument: &FormatArgument = &this.arguments[position];
+        if (!argument.given.is_valid()) { return; }
+        const given: FormatCategory = match (FormatCategory::of_argument(this.ctx.type_arena.kind_of(argument.given))) {
+            Option::Some(category) => { category }
+            Option::None           => { return; }
+        };
+        if (expected.reads(given)) { return; }
+        mut diag: Diagnostic = Diagnostic::warning(ErrorCode::W0013_FORMAT_STRING_MISMATCH,
+            fmt::format("`%%%c` expects %s, but this argument is %s", letter as i64, expected.shown(), given.shown()));
+        diag = diag.at(argument.span);
+        if (given == FormatCategory::Aggregate && expected == FormatCategory::Text) {
+            diag = diag.with_note("`%s` needs a C `string` (`i8*`); `Str`/`String` are length-prefixed structs, not NUL-terminated pointers");
+            diag = diag.help("format via an f-string instead, e.g. `println(f\"{value}\")`, or pass `value.as_pointer()` / `value.with_null()`");
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Warn that the format reads `wanted` arguments and fewer are passed.
+    private too_few(&this, wanted: i64) -> void {
+        mut diag: Diagnostic = Diagnostic::warning(ErrorCode::W0013_FORMAT_STRING_MISMATCH,
+            fmt::format("format string needs %lld argument(s), but only %lld were provided", wanted, this.arguments.length()));
+        diag = diag.at(this.span);
+        diag = diag.with_note("a `%` conversion with no matching argument reads a garbage value at runtime");
+        this.ctx.emit_diagnostic(diag);
+    }
+}

@@ -741,6 +741,19 @@ type struct TypeChecker {
 
     // Operation type checking
 
+    /// Whether an argument of pointer type `from` reaches the pointer
+    /// parameter `to`, as `compatibility` says they relate, only through a
+    /// cast: a pointer to a different pointee that neither `void*`, an upcast
+    /// nor an assignable pointee relates.  No call binds such an argument:
+    /// the callee would read the pointee as a type it is not.  A `const`
+    /// dropped from the pointee is not this question, and keeps its own
+    /// diagnosis.
+    pointer_needs_cast(&this, from: TypeRef, to: TypeRef, compatibility: TypeCompatibility) -> boolean {
+        if (compatibility != TypeCompatibility::ExplicitCast) { return false; }
+        if (this.arena.kind_of(from) != TypeKind::Pointer || this.arena.kind_of(to) != TypeKind::Pointer) { return false; }
+        return !this.is_const_drop(from, to) && !this.changes_inner_const(from, to);
+    }
+
     /// Whether a value of type `t` gives write access to what it refers
     /// to: `mut &T`, `virtual mut &Trait`, or a `mut T*`.
     gives_write_access(&this, t: TypeRef) -> boolean {
@@ -752,6 +765,47 @@ type struct TypeChecker {
             TypeKind::Pointer   => { !ty.as_pointer().const_pointee }
             _                   => { false }
         };
+    }
+
+    /// True when `arg` and `param` describe the same underlying type up to one
+    /// level of pointer/reference spelling - `&T`<->`&mut T`, `&T`<->`T*`, and a
+    /// value for `&T` (call-site auto-ref); never a `&T` or a `T*` for `T`,
+    /// whose value is read as `*reference` or `*pointer`, where the move
+    /// checker judges the read.  At least one side must be an
+    /// indirection, and the underlying types must be the SAME type: an
+    /// indirection is spelled differently, never converted, so a pointee that
+    /// only converts (`i32` for `i64`) leaves the callee reading memory as a
+    /// type it does not hold.
+    ///
+    /// Auto-ref is something a CALL does, so a plain `=` asks
+    /// `indirection_spelling_compatible` instead.  A value is never passed
+    /// for a `T*` parameter (`value_for_pointer`): the argument is written
+    /// `&x`, since nothing takes an address for it, and an enum constructor
+    /// given one would hold the value where its payload is the pointer.
+    ///
+    /// A reference parameter borrows a value of its referent's type whatever
+    /// that type is, a pointer among them: `T*` binds `&T*`.  Peeling both
+    /// sides would compare `T` with `T*` there.  A pointer parameter is not
+    /// widened the same way, since a `T**` is how a callee writes a pointer
+    /// back, and a temporary would swallow the write.
+    indirection_compatible(&this, arg_ty: TypeRef, param_ty: TypeRef) -> boolean {
+        if (this.widens_read_only(arg_ty, param_ty)) { return false; }
+        if (this.pairs_slice_reference_with_pointer(arg_ty, param_ty)) { return false; }
+        if (this.value_for_pointer(arg_ty, param_ty)) { return false; }
+        const a_peeled: TypeRef = this.peel_indirection(arg_ty);
+        const p_peeled: TypeRef = this.peel_indirection(param_ty);
+        if (!a_peeled.is_valid() && !p_peeled.is_valid()) { return false; }
+        // Reading the value an indirection reaches is explicit: a reference or
+        // a pointer passed where its target's type is declared is refused, and
+        // the value is passed as `*reference` or `*pointer`.
+        if (a_peeled.is_valid() && !p_peeled.is_valid()) { return false; }
+        const param_t: Type* = this.arena.lookup(param_ty);
+        if (param_t != null && param_t.kind == TypeKind::Reference && this.is_same_type(arg_ty, p_peeled)) {
+            return true;
+        }
+        const a_in: TypeRef = if (a_peeled.is_valid()) { a_peeled } else { arg_ty };
+        const p_in: TypeRef = if (p_peeled.is_valid()) { p_peeled } else { param_ty };
+        return this.is_same_type(a_in, p_in);
     }
 
     /// True when two types differ only in how the SAME indirection is spelled -

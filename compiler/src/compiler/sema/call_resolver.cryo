@@ -62,7 +62,9 @@ import compiler::ast::expression::{
 };
 import compiler::lex::{ Token, TokenType };
 import compiler::sema::sema::{ TraitConversionOutcome, SemaVisitor };
+import compiler::typeck::formats::{ FormatArgument, FormatCheck };
 import compiler::typeck::places::{ PlaceAccess, ReadOnlyCause };
+import compiler::typeck::signatures::{ ArgumentFit, CallRefusals, SignatureRules };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::diag::source_span::{ SourceSpan };
@@ -76,9 +78,8 @@ import compiler::modules::module_graph::{ ModulePath };
 import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::sema::diagnostics::{ Diagnostics, ShadowCandidate };
 import compiler::sema::helpers::{
-    is_adoptable_numeric_type, is_constant_numeric_expr, is_narrow_float_type,
-    is_negative_numeric_literal_expr, is_numeric_literal_expr, is_shift_of_constant_numeric_expr,
-    is_wide_int_type, sema_copy_type_refs, sema_expr_has_numeric_suffix
+    is_constant_numeric_expr, is_negative_numeric_literal_expr, is_numeric_literal_expr,
+    is_shift_of_constant_numeric_expr, sema_copy_type_refs, sema_expr_has_numeric_suffix
 };
 import compiler::sema::lambda_synth::{ LambdaSynth };
 import compiler::sema::literal_resolver::{ LiteralResolver };
@@ -113,18 +114,6 @@ import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import compiler::ast::node_id::{ NodeNumbering };
 
-// Format-argument categories for the `printf`/`eprintf` directive checker.
-// A `%` conversion expects one of these; each variadic argument's resolved
-// type maps to one; a category mismatch (or a wrong argument count) is
-// reported as W0013.  `PF_NONE` doubles as "no argument" (for `%%` and
-// unknown conversions) and "cannot judge" (an unresolved/generic argument):
-// both mean "skip".
-const PF_NONE:    i64 = 0;
-const PF_INT:     i64 = 1;   // %d %i %u %x %X %o %c
-const PF_FLOAT:   i64 = 2;   // %f %e %g %a (and their capitals)
-const PF_STRING:  i64 = 3;   // %s  (a C `string`)
-const PF_POINTER: i64 = 4;   // %p
-const PF_STRUCT:  i64 = 5;   // an aggregate argument - never valid for C printf
 
 /// One method selection.  `owner_inst` is the receiver when it is an
 /// instantiation not yet minted, whose template's methods are the
@@ -313,37 +302,6 @@ type struct CallResolver {
             ResSlot::Answered(r) => { r.def_id() }
             _                    => { DefId::invalid() }
         };
-    }
-
-    /// The index into `overloads` of the signature a call with `arg_types`
-    /// selects from one family, or -1 when none does.  A family with a single
-    /// signature is selected outright - argument conversion is checked
-    /// downstream, and a literal narrower than the parameter must not unpin
-    /// the only candidate.  Among several, the first whose parameters match
-    /// the arguments exactly (variadic: on the fixed prefix).
-    select_family_overload(&this, overloads: &[TypeRef], arg_types: &[TypeRef]) -> i64 {
-        if (overloads.length() == 1) { return 0; }
-        for (mut oi: i64 = 0; oi < overloads.length(); oi++) {
-            if (this.signature_accepts(overloads[oi], arg_types)) { return oi; }
-        }
-        return -1;
-    }
-
-    /// Whether the signature `sig` takes `arg_types` exactly (variadic: on
-    /// its fixed prefix).
-    signature_accepts(&this, sig: TypeRef, arg_types: &[TypeRef]) -> boolean {
-        const ot: Type* = this.arena.lookup(sig);
-        if (ot == null || ot.kind != TypeKind::Function) { return false; }
-        const fn_ty: FunctionType* = ot.as_function();
-        if (fn_ty.is_variadic) {
-            if (arg_types.length() < fn_ty.param_types.length()) { return false; }
-        } else if (fn_ty.param_types.length() != arg_types.length()) {
-            return false;
-        }
-        for (mut pi: i64 = 0; pi < fn_ty.param_types.length(); pi++) {
-            if (!this.overload_param_matches_arg(fn_ty.param_types[pi], arg_types[pi])) { return false; }
-        }
-        return true;
     }
 
 
@@ -771,7 +729,7 @@ type struct CallResolver {
                 // Inside the owner's own template body the argument is still the
                 // symbolic parameter, which is not numeric - so the body's own
                 // literals keep defaulting, exactly as before.
-                if (is_adoptable_numeric_type(this.arena, owner_args[p])
+                if (this.literals.rules().is_adoptable(owner_args[p])
                         || this.array_literal_into_array(call, i, owner_args[p])
                         || (i < call.arguments.length() && ExpressionNode::struct_of(call.arguments[i]) != null)) {
                     out[i] = owner_args[p];
@@ -953,6 +911,9 @@ type struct CallResolver {
         return this.ctx.decl_index.family_entries_of_def(callee);
     }
 
+    /// Which signature of a family a call means.
+    signature_rules(&this) -> SignatureRules { return SignatureRules { arena: this.arena }; }
+
     /// The entry a callee whose family is `entries` is when nothing chose
     /// among them: the family's only one.  Invalid for an overloaded family,
     /// which only a selection can pin.
@@ -987,16 +948,14 @@ type struct CallResolver {
             if (tm != null) { decl = tm.ast_node; }
         }
         if (!FunctionDecl::caller_located(decl)) { return ty; }
-        this.ctx.emit_error_at(ErrorCode::E0151_DIRECTIVE_MISPLACED,
-            "a `![caller_location]` function cannot be taken as a value: a call through the value would have no caller location to pass it",
-            expr.span);
+        this.diag.calls().located_value(expr.span);
         return TypeRef::invalid();
     }
 
 
     /// The entry of the bare callee's family that a call passing capturing
     /// closures selects, by the one selection a call's arguments make
-    /// (`select_family_overload`), each closure argument standing for the
+    /// (`SignatureRules::selected`), each closure argument standing for the
     /// function type it is called as - what the function-typed parameter it
     /// is passed to must be.  Invalid when the call is pinned already,
     /// passes no closure, or no signature accepts it.
@@ -1018,39 +977,9 @@ type struct CallResolver {
         for (mut ei: i64 = 0; ei < entries.length(); ei++) {
             overloads.push(this.ctx.decl_index.entry_signature(entries[ei]));
         }
-        const oi: i64 = this.select_family_overload(&overloads, &arg_types);
+        const oi: i64 = this.signature_rules().selected(&overloads, &arg_types);
         if (oi < 0) { return OverloadId::invalid(); }
         return entries[oi];
-    }
-
-    /// The parameter types a call of `argc` arguments to an overloaded
-    /// family hints its arguments with: at each position, the type every
-    /// signature of that arity agrees on, and none where they differ.  A
-    /// literal at such a position keeps its own default type - an integer
-    /// `i32` - and that is what selects among the signatures, never the
-    /// parameter type of whichever signature a lookup met first.  A method
-    /// call's arguments are hinted the same way.  Empty for a family with one
-    /// signature, or none of that arity, which hints as one declaration does.
-    family_param_hints(&this, callee: DefId, argc: i64) -> [TypeRef] {
-        const entries: [OverloadId] = this.family_entries(callee);
-        mut out: [TypeRef] = [];
-        if (entries.length() < 2) { return out; }
-        mut have: boolean = false;
-        for (mut ei: i64 = 0; ei < entries.length(); ei++) {
-            const t: Type* = this.arena.lookup(this.ctx.decl_index.entry_signature(entries[ei]));
-            if (t == null || t.kind != TypeKind::Function) { continue; }
-            const ft: FunctionType* = t.as_function();
-            if (ft.is_variadic || ft.param_types.length() != argc) { continue; }
-            if (!have) {
-                for (mut p: i64 = 0; p < argc; p++) { out.push(ft.param_types[p]); }
-                have = true;
-                continue;
-            }
-            for (mut p: i64 = 0; p < argc; p++) {
-                if (out[p] != ft.param_types[p]) { out[p] = TypeRef::invalid(); }
-            }
-        }
-        return out;
     }
 
     /// An f-string written directly as an argument whose parameter is
@@ -1165,17 +1094,7 @@ type struct CallResolver {
                 this.trait_checker().type_implements_trait(arg.resolved_type, readable, 0)
             };
             if (has) { continue; }
-            const shown: string = this.ctx.type_resolver.message_display(arg.resolved_type);
-            const trait_shown: string = this.intern.shown(this.ctx.defs.leaf_of(readable));
-            mut d: Diagnostic = Diagnostic::error(
-                ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
-                fmt::format("the trait bound `%s: %s` is not satisfied", shown, trait_shown));
-            d = d.at_with_label(arg.span, "passed as a variadic argument here");
-            d = d.with_note(fmt::format("a variadic argument is passed with no type, and is read back as a `%s` type or a pointer",
-                trait_shown));
-            d = d.help(fmt::format("convert the value to a type that implements `%s`, or format it with an f-string",
-                trait_shown));
-            this.ctx.emit_diagnostic(d);
+            this.diag.calls().unreadable_variadic(arg.span, arg.resolved_type, readable);
         }
     }
 
@@ -1186,8 +1105,8 @@ type struct CallResolver {
         // Compute the callee's param types for expected-type propagation: an
         // overloaded family's agreed positions, or the one signature a
         // callee has.
-        mut param_types: [TypeRef] = this.family_param_hints(
-            this.family_callee(call.callee), call.arguments.length());
+        mut param_types: [TypeRef] = this.signature_rules().agreed_parameters(
+            &this.family_signatures_of(this.family_callee(call.callee)), call.arguments.length());
         if (param_types.length() == 0) {
             const callee_fn_type: TypeRef = this.lookup_callee_function_type(call.callee);
             if (callee_fn_type.is_valid()) {
@@ -1327,58 +1246,19 @@ type struct CallResolver {
                     // A function named as a value takes the overload a
                     // function-typed parameter selects.
                     push_expected = true;
-                // A constant numeric expression - negated, or arithmetic over
-                // literals - is width-polymorphic exactly like the bare literal
-                // handled below, so a concrete slot has to reach the whole
-                // expression before its operands settle on a default width.
-                // The int side is deliberately narrow: a SIGNED slot holding the
-                // negation, so `-1` cannot adopt an unsigned slot and turn huge
-                // and `-129` cannot adopt an `i8` and pass 127; for the rest,
-                // a WIDE slot.  An expression made only of integer literals
-                // that folds reaches here as the literal of its value
-                // (`SemaVisitor::resolve_written_call`), so what is left is one
-                // holding a float or one no integer type holds, and a narrow
-                // integer slot keeps it at its default width, where it meets
-                // the narrowing check.  Neither hazard
-                // exists for a float slot, and a float that misses its slot is
-                // not merely imprecise: there is no float width coercion at the
-                // call boundary, so an f64-defaulted value reaches an `f32`
-                // parameter as a `double` against a `float` signature and the
-                // module fails verification with no source location.
-                } else if (is_negative_numeric_literal_expr(arg)
-                        && (this.literals.holds_negated_literal(arg, slot)
-                            || is_narrow_float_type(this.arena, slot))) {
-                    push_expected = true;
-                } else if ((ExpressionNode::binary_of(arg_node) != null
-                            || ExpressionNode::unary_of(arg_node) != null)
-                        && is_constant_numeric_expr(arg)
-                        && !is_negative_numeric_literal_expr(arg)
-                        && (is_wide_int_type(this.arena, slot)
-                            || is_narrow_float_type(this.arena, slot))) {
+                // A number made only of literals takes the slot's type where
+                // the slot can take the number.  One that folds to an integer
+                // reaches here as the literal of its value
+                // (`SemaVisitor::resolve_written_call`).
+                } else if (this.literals.adopts_parameter(arg, slot)) {
                     push_expected = true;
                 } else if (is_shift_of_constant_numeric_expr(arg_node)
                         && !is_constant_numeric_expr(arg)
-                        && is_adoptable_numeric_type(this.arena, slot)) {
+                        && this.literals.rules().is_adoptable(slot)) {
                     // A constant shifted by a run-time amount computes at the
                     // width it is given, so the slot's type reaches it as an
                     // initializer's does.  A shift that is constant throughout
                     // is the arm above's.
-                    push_expected = true;
-                } else if (ExpressionNode::literal_of(arg_node) != null
-                        && is_adoptable_numeric_type(this.arena, slot)) {
-                    // A numeric literal argument adopts the PARAMETER's type, the
-                    // same way one adopts a declaration's annotation.  The `else`
-                    // below otherwise CLEARS the hint, leaving the literal at its
-                    // default width: for floats that is fatal (a bare `1.5` takes
-                    // f64 and passes a `double` against a `float` signature, since
-                    // unlike integers there is no float coercion at the call
-                    // boundary, so `take_f32(1.5)` fails module verification), and
-                    // for integers it forces the caller to write the width by hand
-                    // - the parameter already states it, so `f(1)` binding a `u64`
-                    // slot should not need `f(1u64)`.  Restricted to a concrete
-                    // numeric slot: an unresolved generic parameter is a different
-                    // type kind, so the argument's own type still selects the
-                    // specialization.
                     push_expected = true;
                 } else if (ExpressionNode::if_of(arg_node) != null
                         || ExpressionNode::ternary_of(arg_node) != null
@@ -1642,7 +1522,7 @@ type struct CallResolver {
                     return field_return;
                 }
                 const value_type: TypeRef = visitor.resolve_expr(call.callee);
-                if (value_type.is_valid()) { this.refuse_call_of_non_function(call.callee.span, value_type); }
+                if (value_type.is_valid()) { this.diag.calls().not_callable(call.callee.span, value_type); }
                 return TypeRef::invalid();
             }
             mut through_reference: boolean = false;
@@ -1762,22 +1642,10 @@ type struct CallResolver {
             return TypeRef::invalid();
         }
         if (computed_type.is_valid()) {
-            this.refuse_call_of_non_function(call.callee.span, computed_type);
+            this.diag.calls().not_callable(call.callee.span, computed_type);
             return TypeRef::invalid();
         }
         return computed_type;
-    }
-
-    /// E0213: a call whose callee, written at `callee`, is a value of
-    /// `found`, which is no function.  A callee already refused (an error
-    /// type) is not reported twice.
-    refuse_call_of_non_function(mut &this, callee: SourceSpan, found: TypeRef) -> void {
-        const ft: Type* = this.arena.lookup(found);
-        if (ft != null && ft.kind == TypeKind::Error) { return; }
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0213_NON_CALLABLE,
-            fmt::format("expected function, found `%s`", this.ctx.type_resolver.message_display(found)));
-        d = d.at_with_label(callee, "call expression requires function");
-        this.ctx.emit_diagnostic(d);
     }
 
     /// E0213 for a call through a value of the type parameter `param`
@@ -1872,201 +1740,20 @@ type struct CallResolver {
         call.bind_arguments(this.arena, param_types);
     }
 
-    // -- printf/eprintf format-string checking (W0013) --
-    //
-    // The C variadic ABI does not type-check `printf`-family arguments, so a
-    // wrong specifier (`%s` on an integer, a `String` struct on `%s`, a
-    // missing or extra argument) is undefined behaviour.  When the format
-    // string is a literal we can parse its `%` conversions at compile time
-    // and warn on a category or count mismatch before it becomes UB.
 
-    /// Entry point: if `call` names a function whose format is checked
-    /// (`checks_format`) - by the declaration its callee is bound to,
-    /// whatever name it is written with - and its format is a string
-    /// literal, check the format's conversions against the variadic
-    /// arguments.
+    /// Check the format of `call`, where it calls a function whose format is
+    /// checked - by the declaration its callee is bound to, whatever name it
+    /// is written with - and the format is a string literal.
     check_printf_call(mut &this, call: CallExpr*) -> void {
-        const callee: DefId = this.family_callee(call.callee);
-        if (!this.checks_format(callee)) { return; }
-        if (call.arguments.length() == 0) { return; }
-        const fmt_arg: ExpressionNode* = call.arguments[0];
-        if (fmt_arg == null) { return; }
-        const lit: LiteralExpr* = ExpressionNode::literal_of(fmt_arg);
-        if (lit == null) { return; }   // runtime format: not checkable
-        if (lit.literal_kind != LiteralKind::String) { return; }
-        this.check_printf_directives(call, lit, fmt_arg.span);
-    }
-
-    /// Whether `callee` is a function whose calls have their format
-    /// checked: the standard library's `printf` and `eprintf`, and the C
-    /// `printf` its `libc` module declares - each by the definition that
-    /// claimed it.
-    checks_format(&this, callee: DefId) -> boolean {
-        if (!callee.is_valid()) { return false; }
-        const registry: GenericRegistry* = this.ctx.get_generic_registry();
-        return callee == registry.wellknown(LangItem::Printf)
-            || callee == registry.wellknown(LangItem::Eprintf)
-            || callee == registry.wellknown(LangItem::LibcPrintf);
-    }
-
-    /// Walk the format string's `%` conversions, checking each against the
-    /// corresponding variadic argument, then report a count mismatch.
-    check_printf_directives(mut &this, call: CallExpr*, lit: LiteralExpr*, span: SourceSpan) -> void {
-        const fmt: string = lit.value;
-        const n: i64 = fmt.length() as i64;
-        const provided: i64 = call.arguments.length() - 1;
-        mut arg_idx: i64 = 0;
-        mut i: i64 = 0;
-        while (i < n) {
-            if ((*(fmt + i) as char) != '%') { i += 1; continue; }
-            i += 1;
-            if (i >= n) { break; }                             // trailing '%'
-            if ((*(fmt + i) as char) == '%') { i += 1; continue; }  // %% literal
-
-            // flags
-            while (i < n && this.printf_is_flag(*(fmt + i) as char)) { i += 1; }
-            // width (a `*` takes an int argument)
-            if (i < n && (*(fmt + i) as char) == '*') {
-                arg_idx = this.printf_check_arg(call, arg_idx, provided, PF_INT, '*');
-                i += 1;
-            } else {
-                while (i < n && (*(fmt + i) as char).is_digit()) { i += 1; }
-            }
-            // precision
-            if (i < n && (*(fmt + i) as char) == '.') {
-                i += 1;
-                if (i < n && (*(fmt + i) as char) == '*') {
-                    arg_idx = this.printf_check_arg(call, arg_idx, provided, PF_INT, '*');
-                    i += 1;
-                } else {
-                    while (i < n && (*(fmt + i) as char).is_digit()) { i += 1; }
-                }
-            }
-            // length modifiers
-            while (i < n && this.printf_is_length(*(fmt + i) as char)) { i += 1; }
-            if (i >= n) { break; }
-            const conv: char = *(fmt + i) as char;
-            i += 1;
-            const cat: i64 = this.printf_conv_category(conv);
-            if (cat == PF_NONE) { continue; }   // unknown conversion: consumes no arg
-            arg_idx = this.printf_check_arg(call, arg_idx, provided, cat, conv);
+        if (!FormatCheck::applies_to(this.ctx, this.family_callee(call.callee)) || call.arguments.length() == 0) { return; }
+        const format: ExpressionNode* = call.arguments[0];
+        const literal: LiteralExpr* = ExpressionNode::literal_of(format);
+        if (literal == null || literal.literal_kind != LiteralKind::String) { return; }
+        mut passed: [FormatArgument] = [];
+        for (mut i: i64 = 1; i < call.arguments.length(); i++) {
+            passed.push(FormatArgument { span: call.arguments[i].span, given: call.arguments[i].resolved_type });
         }
-
-        // Only a shortfall (fewer arguments than conversions) is reported: a
-        // missing argument makes `printf` read a garbage value (real UB).
-        // An over-count is deliberately not flagged - it would false-positive
-        // whenever the format contains an embedded NUL, since a `\0` escape
-        // truncates the C string and hides the later conversions.
-        // Truncation can only ever undercount conversions, so it
-        // never produces a false shortfall.
-        if (arg_idx > provided) {
-            this.emit_printf_too_few(span, arg_idx, provided);
-        }
-    }
-
-    /// Check the argument at variadic position `arg_idx` against a directive
-    /// expecting `expected` (skipping when the argument is absent or its type
-    /// is unresolved), and return the next position.
-    printf_check_arg(mut &this, call: CallExpr*, arg_idx: i64, provided: i64,
-                     expected: i64, conv: char) -> i64 {
-        if (arg_idx >= provided) { return arg_idx + 1; }   // missing: counted below
-        const arg: ExpressionNode* = call.arguments[1 + arg_idx];
-        if (arg == null) { return arg_idx + 1; }
-        const actual: i64 = this.printf_arg_category(arg.resolved_type);
-        if (actual == PF_NONE) { return arg_idx + 1; }     // unresolved/generic: skip
-        if (!this.printf_cat_compatible(expected, actual)) {
-            this.emit_printf_type_mismatch(arg, conv, expected, actual);
-        }
-        return arg_idx + 1;
-    }
-
-    /// True when an argument of category `actual` is acceptable for a
-    /// directive expecting `expected`. `%s`/`%p` accept either a C string or
-    /// a pointer (a `char*` is both); the numeric categories are exact.
-    printf_cat_compatible(&this, expected: i64, actual: i64) -> boolean {
-        if (expected == PF_INT)     { return actual == PF_INT; }
-        if (expected == PF_FLOAT)   { return actual == PF_FLOAT; }
-        if (expected == PF_STRING)  { return actual == PF_STRING || actual == PF_POINTER; }
-        if (expected == PF_POINTER) { return actual == PF_POINTER || actual == PF_STRING; }
-        return false;
-    }
-
-    /// A human-readable name for a format category, for diagnostics.
-    printf_cat_name(&this, cat: i64) -> string {
-        if (cat == PF_INT)     { return "an integer"; }
-        if (cat == PF_FLOAT)   { return "a float"; }
-        if (cat == PF_STRING)  { return "a C string (`string`)"; }
-        if (cat == PF_POINTER) { return "a pointer"; }
-        if (cat == PF_STRUCT)  { return "an aggregate (struct/array)"; }
-        return "a value";
-    }
-
-    printf_is_flag(&this, c: char) -> boolean {
-        return c == '-' || c == '+' || c == ' ' || c == '#' || c == '0';
-    }
-
-    printf_is_length(&this, c: char) -> boolean {
-        return c == 'h' || c == 'l' || c == 'L' || c == 'z' || c == 'j' || c == 't';
-    }
-
-    /// The argument category a conversion character expects, or `PF_NONE`
-    /// for an unknown conversion (which we assume consumes no argument).
-    printf_conv_category(&this, c: char) -> i64 {
-        if (c == 'd' || c == 'i' || c == 'u' || c == 'x' || c == 'X'
-                || c == 'o' || c == 'c') { return PF_INT; }
-        if (c == 'f' || c == 'F' || c == 'e' || c == 'E'
-                || c == 'g' || c == 'G' || c == 'a' || c == 'A') { return PF_FLOAT; }
-        if (c == 's') { return PF_STRING; }
-        if (c == 'p' || c == 'n') { return PF_POINTER; }
-        return PF_NONE;
-    }
-
-    /// Map a resolved argument type to a format category. `PF_NONE` means the
-    /// type can't be judged (unresolved or still generic), so it is skipped.
-    printf_arg_category(&this, tref: TypeRef) -> i64 {
-        if (!tref.is_valid()) { return PF_NONE; }
-        const t: Type* = this.arena.lookup(tref);
-        if (t == null) { return PF_NONE; }
-        return match (t.kind) {
-            TypeKind::Int      => { PF_INT }
-            TypeKind::Char     => { PF_INT }
-            TypeKind::Bool     => { PF_INT }
-            TypeKind::Float    => { PF_FLOAT }
-            TypeKind::String   => { PF_STRING }
-            TypeKind::Pointer  => { PF_POINTER }
-            TypeKind::VaList   => { PF_POINTER }
-            TypeKind::Struct   => { PF_STRUCT }
-            TypeKind::Enum     => { PF_STRUCT }
-            TypeKind::Array    => { PF_STRUCT }
-            TypeKind::Tuple    => { PF_STRUCT }
-            TypeKind::Optional => { PF_STRUCT }
-            _                  => { PF_NONE }
-        };
-    }
-
-    emit_printf_type_mismatch(mut &this, arg: ExpressionNode*, conv: char,
-                              expected: i64, actual: i64) -> void {
-        mut d: Diagnostic = Diagnostic::warning(
-            ErrorCode::W0013_FORMAT_STRING_MISMATCH,
-            fmt::format("`%%%c` expects %s, but this argument is %s",
-                conv as i64, this.printf_cat_name(expected), this.printf_cat_name(actual)));
-        d = d.at(arg.span);
-        if (actual == PF_STRUCT && expected == PF_STRING) {
-            d = d.with_note("`%s` needs a C `string` (`i8*`); `Str`/`String` are length-prefixed structs, not NUL-terminated pointers");
-            d = d.help("format via an f-string instead, e.g. `println(f\"{value}\")`, or pass `value.as_pointer()` / `value.with_null()`");
-        }
-        this.ctx.emit_diagnostic(d);
-    }
-
-    emit_printf_too_few(mut &this, span: SourceSpan,
-                        expected: i64, provided: i64) -> void {
-        mut d: Diagnostic = Diagnostic::warning(
-            ErrorCode::W0013_FORMAT_STRING_MISMATCH,
-            fmt::format("format string needs %lld argument(s), but only %lld were provided",
-                expected, provided));
-        d = d.at(span);
-        d = d.with_note("a `%` conversion with no matching argument reads a garbage value at runtime");
-        this.ctx.emit_diagnostic(d);
+        FormatCheck { ctx: this.ctx, format: literal.value, span: format.span, arguments: passed }.check();
     }
 
 
@@ -2138,7 +1825,7 @@ type struct CallResolver {
             arg_types.push(arg.resolved_type);
         }
         for (mut pi: i64 = 0; pi < plain.length() && !written; pi++) {
-            if (this.signature_accepts(this.ctx.decl_index.entry_signature(plain[pi]), &arg_types)) { return null; }
+            if (this.signature_rules().accepts(this.ctx.decl_index.entry_signature(plain[pi]), &arg_types)) { return null; }
         }
         mut chosen: const TemplateEntry* = null;
         for (mut gi: i64 = 0; gi < generic.length(); gi++) {
@@ -3103,13 +2790,13 @@ type struct CallResolver {
         const overloads: [TypeRef] = this.family_signatures_of(callee);
         if (overloads.length() == 0) { return false; }
         if (overloads.length() > 1) {
-            return this.check_overloaded_free_call_arity(call_e, call, ident, overloads);
+            return this.diag.calls().count_of_family(&this.diag.written_call(call_e), this.intern.resolve(ident.name), &overloads);
         }
         const ft_raw: Type* = this.arena.lookup(overloads[0]);
         if (ft_raw == null || ft_raw.kind != TypeKind::Function) { return false; }
         const callee_text: string = fmt::format("function `%s`", this.intern.resolve(ident.name)).into_raw();
         if (call.generic_args.length() > 0) {
-            return this.argument_count_refused(call_e, call, callee_text, ft_raw.as_function());
+            return this.diag.calls().count(&this.diag.written_call(call_e), callee_text, ft_raw.as_function());
         }
         return this.check_call_against_signature(visitor, call_e, call, callee_text, ft_raw.as_function());
     }
@@ -3123,38 +2810,8 @@ type struct CallResolver {
     /// count is refused.
     check_call_against_signature(mut &this, visitor: mut SemaVisitor*, call_e: ExpressionNode*, call: mut CallExpr*,
                                  callee_text: string, ft: FunctionType*) -> boolean {
-        if (this.argument_count_refused(call_e, call, callee_text, ft)) { return true; }
+        if (this.diag.calls().count(&this.diag.written_call(call_e), callee_text, ft)) { return true; }
         this.check_args_against_params(visitor, &call.arguments, ft.param_types.as_slice());
-        return false;
-    }
-
-    /// Refuse a call `call_e` whose argument count `ft` does not take (E0216
-    /// too few, E0215 too many); true when refused.  A variadic callee's
-    /// declared parameters are parameters, each one required; only the tail
-    /// past them is unconstrained.
-    argument_count_refused(mut &this, call_e: ExpressionNode*, call: CallExpr*, callee_text: string,
-                           ft: FunctionType*) -> boolean {
-        const expected: i64 = ft.param_types.length();
-        const got: i64 = call.arguments.length();
-        if (got < expected) {
-            mut diag: Diagnostic = Diagnostic::error(
-                ErrorCode::E0216_TOO_FEW_ARGS,
-                fmt::format("%s takes %s%lld argument(s) but %lld were supplied", callee_text,
-                    if (ft.is_variadic) { "at least " } else { "" }, expected, got));
-            diag = diag.at_with_label(call_e.span,
-                fmt::format("missing %lld argument%s", expected - got, if (expected - got == 1) { "" } else { "s" }));
-            this.ctx.diagnostics.emit(this.diag.with_missing_arguments_fix(diag, call_e, &ft.param_types, got));
-            return true;
-        }
-        if (got > expected && !ft.is_variadic) {
-            mut diag: Diagnostic = Diagnostic::error(
-                ErrorCode::E0215_TOO_MANY_ARGS,
-                fmt::format("%s takes %lld argument(s) but %lld were supplied", callee_text, expected, got));
-            diag = diag.at_with_label(call_e.span,
-                fmt::format("unexpected argument%s", if (got - expected == 1) { "" } else { "s" }));
-            this.ctx.diagnostics.emit(this.diag.with_extra_arguments_fix(diag, call_e, &call.arguments, expected));
-            return true;
-        }
         return false;
     }
 
@@ -3165,28 +2822,6 @@ type struct CallResolver {
         mut sigs: [TypeRef] = [];
         for (mut i: i64 = 0; i < entries.length(); i++) { sigs.push(this.ctx.decl_index.entry_signature(entries[i])); }
         return sigs;
-    }
-
-    check_overloaded_free_call_arity(mut &this, call_e: ExpressionNode*, call: CallExpr*, ident: IdentifierExpr*,
-                                     overloads: [TypeRef]) -> boolean {
-        const got: i64 = call.arguments.length();
-        mut uniq_arity:  i64 = -1;
-        mut any_variadic: boolean = false;
-        mut matches:      boolean = false;
-        for (mut i: i64 = 0; i < overloads.length(); i++) {
-            const t: Type* = this.arena.lookup(overloads[i]);
-            if (t == null || t.kind != TypeKind::Function) { return false; }
-            const ft: FunctionType* = t.as_function();
-            if (ft.is_variadic) { any_variadic = true; continue; }
-            const ar: i64 = ft.param_types.length();
-            uniq_arity = this.diag.note_arity(uniq_arity, ar);
-            if (ar == got) { matches = true; }
-        }
-        if (any_variadic || matches) { return false; }
-        const expected_for_msg: i64 = if (uniq_arity >= 0) { uniq_arity } else { -1 };
-        const no_params: [TypeRef] = [];
-        this.diag.emit_method_arity_error(call_e, ident.name, "function", expected_for_msg, got, false, &no_params);
-        return true;
     }
 
     /// Non-emitting category check: do the call's args fit `params`?  Non-concrete
@@ -3202,27 +2837,12 @@ type struct CallResolver {
             if (!this.checker.arg_type_is_concrete(arg_ty))   { continue; }
             if (!this.checker.arg_type_is_concrete(param_ty)) { continue; }
             const compat: TypeCompatibility = this.checker.check_compatibility(arg_ty, param_ty);
-            if (compat == TypeCompatibility::Incompatible || this.pointer_needs_cast(arg_ty, param_ty, compat)) {
-                if (this.types.indirection_compatible(arg_ty, param_ty)) { continue; }
+            if (compat == TypeCompatibility::Incompatible || this.checker.pointer_needs_cast(arg_ty, param_ty, compat)) {
+                if (this.checker.indirection_compatible(arg_ty, param_ty)) { continue; }
                 return false;
             }
         }
         return true;
-    }
-
-    /// Whether an argument of pointer type `arg_ty` reaches the pointer
-    /// parameter `param_ty` only through a cast: a pointer to a different
-    /// pointee that neither `void*`, an upcast nor an assignable pointee
-    /// relates.  A method call binds no such argument, and neither does any
-    /// other call: the callee would read the pointee as a type it is not.
-    /// A `const` dropped from the pointee is not this question, and keeps its
-    /// own diagnosis.
-    pointer_needs_cast(&this, arg_ty: TypeRef, param_ty: TypeRef, compat: TypeCompatibility) -> boolean {
-        if (compat != TypeCompatibility::ExplicitCast) { return false; }
-        if (this.diag.kind_or_void(arg_ty) != TypeKind::Pointer || this.diag.kind_or_void(param_ty) != TypeKind::Pointer) {
-            return false;
-        }
-        return !this.checker.is_const_drop(arg_ty, param_ty) && !this.checker.changes_inner_const(arg_ty, param_ty);
     }
 
     /// True when a registered `![implicit]` converter bridges `arg_ty -> param_ty`.
@@ -3351,7 +2971,7 @@ type struct CallResolver {
             if (!this.checker.arg_type_is_concrete(arg_ty))   { continue; }
             if (!this.checker.arg_type_is_concrete(param_ty)) { continue; }
             if (this.checker.check_compatibility(arg_ty, param_ty) != TypeCompatibility::Incompatible) { continue; }
-            if (this.types.indirection_compatible(arg_ty, param_ty)) { continue; }
+            if (this.checker.indirection_compatible(arg_ty, param_ty)) { continue; }
             this.try_apply_implicit_conversion(visitor, &call.arguments, i, arg, arg_ty, param_ty);
         }
     }
@@ -3443,9 +3063,9 @@ type struct CallResolver {
         return true;
     }
 
-    /// Per-argument type checking for a 1:1 arg/param list.  Flags only hard
-    /// category mismatches / lossy narrowing / same-width sign reinterpret;
-    /// synthesizes implicit conversions where registered.
+    /// Per-argument type checking for a 1:1 arg/param list
+    /// (`CallRefusals::argument_fit`); synthesizes implicit conversions where
+    /// registered.
     check_args_against_params(mut &this, visitor: mut SemaVisitor*, args: mut &[mut ExpressionNode*],
                               param_types: &Slice<TypeRef>) -> void {
         const n: i64 = param_types.length() as i64;
@@ -3464,55 +3084,29 @@ type struct CallResolver {
             // an `f64`).  A value passed for a pointer to its own type is
             // judged whatever the type is: no instance gives the value an
             // address.
-            if (!this.types.checker.value_for_pointer(arg_ty, param_ty)) {
+            if (!this.checker.value_for_pointer(arg_ty, param_ty)) {
                 if (!this.mismatch_judgeable(arg_ty))   { continue; }
                 if (!this.mismatch_judgeable(param_ty)) { continue; }
             }
-            const compat: TypeCompatibility = this.checker.check_compatibility(arg_ty, param_ty);
-            if (compat == TypeCompatibility::Incompatible || this.pointer_needs_cast(arg_ty, param_ty, compat)) {
-                match (visitor.convert_through_trait(arg, arg_ty, param_ty)) {
-                    TraitConversionOutcome::Converted(c) => {
-                        args[i] = c;
-                        continue;
+            const reason: string = match (this.diag.calls().argument_fit(i, arg_ty, param_ty, this.literals.int_literal_fits_target(arg, param_ty))) {
+                ArgumentFit::Taken       => { continue; }
+                ArgumentFit::Refused(by) => { by }
+                ArgumentFit::Unlike      => {
+                    match (visitor.convert_through_trait(arg, arg_ty, param_ty)) {
+                        TraitConversionOutcome::Converted(c) => {
+                            args[i] = c;
+                            continue;
+                        }
+                        TraitConversionOutcome::Refused => { continue; }
+                        TraitConversionOutcome::Mismatch => { }
                     }
-                    TraitConversionOutcome::Refused => { continue; }
-                    TraitConversionOutcome::Mismatch => { }
+                    if (this.checker.indirection_compatible(arg_ty, param_ty)) { continue; }
+                    if (this.try_apply_implicit_conversion(visitor, args, i, arg, arg_ty, param_ty)) { continue; }
+                    CallRefusals::not_as_declared(i)
                 }
-                if (this.types.indirection_compatible(arg_ty, param_ty)) { continue; }
-                if (this.try_apply_implicit_conversion(visitor, args, i, arg, arg_ty, param_ty)) { continue; }
-                this.diag.emit_type_mismatch_with_value(
-                    ErrorCode::E0214_ARGUMENT_MISMATCH, arg.span, param_ty, arg_ty,
-                    fmt::format("argument %lld doesn't match the parameter's declared type", i + 1).into_raw(),
-                    SourceSpan::none(), arg);
-            } else if (this.checker.is_const_drop(arg_ty, param_ty)) {
-                this.diag.emit_type_mismatch_with_value(
-                    ErrorCode::E0214_ARGUMENT_MISMATCH, arg.span, param_ty, arg_ty,
-                    fmt::format("argument %lld is a read-only pointer, and the parameter writes through it; pass a `mut` pointer", i + 1).into_raw(),
-                    SourceSpan::none(), arg);
-            } else if (this.checker.changes_inner_const(arg_ty, param_ty)) {
-                this.diag.emit_type_mismatch_with_value(
-                    ErrorCode::E0214_ARGUMENT_MISMATCH, arg.span, param_ty, arg_ty,
-                    fmt::format("argument %lld doesn't match the parameter's declared type", i + 1).into_raw(),
-                    SourceSpan::none(), arg);
-            } else if (compat == TypeCompatibility::ExplicitCast
-                       && this.checker.is_numeric_pair(arg_ty, param_ty)
-                       && !this.literals.int_literal_fits_target(arg, param_ty)) {
-                // A numeric argument converts implicitly only where the
-                // parameter's type holds every value of the argument's; a
-                // literal that fits takes the parameter's type instead.
-                this.diag.emit_type_mismatch_with_value(
-                    ErrorCode::E0214_ARGUMENT_MISMATCH, arg.span, param_ty, arg_ty,
-                    fmt::format("argument %lld would change value for some `%s`, which `%s` cannot hold", i + 1,
-                        this.ctx.type_resolver.message_display(arg_ty), this.ctx.type_resolver.message_display(param_ty)).into_raw(),
-                    SourceSpan::none(), arg);
-            } else if (compat == TypeCompatibility::ExplicitCast
-                       && this.diag.kind_or_void(arg_ty) == TypeKind::Int
-                       && this.diag.kind_or_void(param_ty) == TypeKind::Char) {
-                this.diag.emit_type_mismatch_with_value(
-                    ErrorCode::E0214_ARGUMENT_MISMATCH, arg.span, param_ty, arg_ty,
-                    fmt::format("argument %lld doesn't match the parameter's declared type", i + 1).into_raw(),
-                    SourceSpan::none(), arg);
-            }
+            };
+            this.diag.emit_type_mismatch_with_value(
+                ErrorCode::E0214_ARGUMENT_MISMATCH, arg.span, param_ty, arg_ty, reason, SourceSpan::none(), arg);
         }
     }
 
@@ -3536,17 +3130,6 @@ type struct CallResolver {
         const mn: MethodDecl* = DeclarationNode::method_of(mn_decl);
         if (mn.func == null) { return DefId::invalid(); }
         return DeclarationNode::fn_of(mn.func).origin_trait;
-    }
-
-    /// `(&f32, i64)` - one parameter list, rendered.  `from` is where the
-    /// candidate's slice starts in the flat array, `n` how long it is.
-    render_param_list(&this, params: &[TypeRef], from: i64, n: i64) -> string {
-        mut s: string = "(";
-        for (mut i: i64 = 0; i < n; i++) {
-            if (i > 0) { s = s + ", "; }
-            s = s + this.ctx.type_resolver.message_display(params[from + i]);
-        }
-        return s + ")";
     }
 
     /// No member of an overload set accepts this call's arguments.
@@ -3589,8 +3172,9 @@ type struct CallResolver {
                     if (c + 1 == count) { note = note + " and "; }
                     else                { note = note + ", "; }
                 }
-                note = note + "`" + name_str
-                     + this.render_param_list(cand_params, c * argc, argc) + "`";
+                mut parameters: [TypeRef] = [];
+                for (mut p: i64 = 0; p < argc; p++) { parameters.push(cand_params[c * argc + p]); }
+                note = note + "`" + name_str + this.diag.calls().parameter_list(&parameters) + "`";
             }
             if (count > 0) { diag = diag.with_note(note); }
         }
@@ -3698,7 +3282,7 @@ type struct CallResolver {
                 if (want_trait.is_valid() && m_origin != want_trait) { continue; }
                 if (this.method_type_is_variadic(m.function_type)) { variadic_ok = true; continue; }
                 name_seen  += 1;
-                uniq_arity  = this.diag.note_arity(uniq_arity, m.param_types.length());
+                uniq_arity  = SignatureRules::shared_count(uniq_arity, m.param_types.length());
                 if (name_seen == 1) {
                     for (mut fi: i64 = 0; fi < m.param_types.length(); fi++) { first_params.push(m.param_types[fi]); }
                 }
@@ -3782,7 +3366,7 @@ type struct CallResolver {
                             tparams.push(pp.resolved_type);
                         }
                         name_seen  += 1;
-                        uniq_arity  = this.diag.note_arity(uniq_arity, tparams.length());
+                        uniq_arity  = SignatureRules::shared_count(uniq_arity, tparams.length());
                         if (name_seen == 1) {
                             for (mut fi: i64 = 0; fi < tparams.length(); fi++) { first_params.push(tparams[fi]); }
                         }
@@ -3840,7 +3424,7 @@ type struct CallResolver {
         if (variadic_ok) { return; }
         if (name_seen > 0) {
             if (name_seen > 1) { first_params = []; }
-            this.diag.emit_method_arity_error(call_e, member.member, "method", uniq_arity, argc, false, &first_params);
+            this.diag.emit_method_arity_error(call_e, member.member, "method", uniq_arity, false, &first_params);
         }
     }
 
@@ -3896,8 +3480,7 @@ type struct CallResolver {
                 unbound_in_body);
         } else if (!found.variadic && found.name_seen > 0) {
             const no_params: [TypeRef] = [];
-            this.diag.emit_method_arity_error(call_e, member.member, "method", found.uniq_arity,
-                found.argc, false, &no_params);
+            this.diag.emit_method_arity_error(call_e, member.member, "method", found.uniq_arity, false, &no_params);
         }
     }
 
@@ -3977,7 +3560,7 @@ type struct CallResolver {
         const fn_node: FunctionDecl* = DeclarationNode::fn_of(DeclarationNode::method_of(method_decl).func);
         if (fn_node.is_variadic) { found.variadic = true; return; }
         found.name_seen += 1;
-        found.uniq_arity = this.diag.note_arity(found.uniq_arity, params.length());
+        found.uniq_arity = SignatureRules::shared_count(found.uniq_arity, params.length());
         if (params.length() != found.argc) { return; }
         found.count += 1;
         found.declarations.push(method_decl);
@@ -4033,7 +3616,7 @@ type struct CallResolver {
     /// Pin `call` to the signature of `callee`'s family its arguments select,
     /// and answer that signature's return.  The family's entries come through
     /// the member-function door, by the declaration's owner and leaf; which
-    /// entry is the selection (`select_family_overload`).  Invalid, pinning
+    /// entry is the selection (`SignatureRules::selected`).  Invalid, pinning
     /// nothing, when an argument is untyped, when no signature accepts them,
     /// or when generic functions of the family tie for them.
     /// Shared by a bare call and a module-qualified one, whose path is
@@ -4054,7 +3637,7 @@ type struct CallResolver {
         for (mut ei: i64 = 0; ei < entries.length(); ei++) {
             overloads.push(this.ctx.decl_index.entry_signature(entries[ei]));
         }
-        const oi: i64 = this.select_family_overload(&overloads, &arg_types);
+        const oi: i64 = this.signature_rules().selected(&overloads, &arg_types);
         // Generic functions accept the arguments without any signature
         // matching them exactly, so a tie among them is not "no overload".
         const tied: boolean = this.report_free_generic_tie(call_e, call, callee, scope, &arg_types);
@@ -4104,7 +3687,7 @@ type struct CallResolver {
             const f: FunctionDecl* = DeclarationNode::fn_of(f_decl);
             if (f.generic_params.length() == 0) {
                 if (!written && !plain.is_valid()
-                        && this.signature_accepts(this.ctx.decl_index.entry_signature(entries[i]), arg_types)) {
+                        && this.signature_rules().accepts(this.ctx.decl_index.entry_signature(entries[i]), arg_types)) {
                     plain = entries[i];
                 }
                 continue;
@@ -4162,105 +3745,33 @@ type struct CallResolver {
 
     /// E0214 for a call to an overloaded family that no signature of the
     /// call's arity accepts, as for a method.  A family with no signature of
-    /// that arity is the arity check's to report.  An integer literal is
-    /// `i32` wherever the signatures differ in its type, so a literal only
-    /// another width accepts is refused here, with the help to write it.
-    /// `leaf` is the family's name as the candidates are shown.  An
-    /// argument of an instantiation not yet minted (`B0<u8>`) names one
-    /// type, so it is judged; an argument that holds a parameter is not.
+    /// that arity is the arity check's to report.  `leaf` is the family's
+    /// name as the candidates are shown.
     refuse_unmatched_family_call(mut &this, call_e: ExpressionNode*, call: CallExpr*, leaf: string,
                                  overloads: &[TypeRef], arg_types: &[TypeRef]) -> void {
-        if (this.state.in_symbolic_check || overloads.length() < 2) { return; }
-        const argc: i64 = arg_types.length();
+        if (this.state.in_symbolic_check) { return; }
         mut literal: boolean = false;
-        for (mut i: i64 = 0; i < argc; i++) {
-            if (!this.checker.arg_type_names_one_type(arg_types[i])) { return; }
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) {
             if (is_numeric_literal_expr(call.arguments[i]) || is_negative_numeric_literal_expr(call.arguments[i])) {
                 literal = true;
             }
         }
-        // The signatures of the call's arity, their parameters end to end.
-        mut cand_params: [TypeRef] = [];
-        mut count: i64 = 0;
-        for (mut oi: i64 = 0; oi < overloads.length(); oi++) {
-            const t: Type* = this.arena.lookup(overloads[oi]);
-            if (t == null || t.kind != TypeKind::Function) { continue; }
-            const ft: FunctionType* = t.as_function();
-            if (ft.param_types.length() != argc) { continue; }
-            for (mut p: i64 = 0; p < argc; p++) {
-                cand_params.push(ft.param_types[p]);
-                // A generic parameter takes a literal's type; it does not
-                // fix one.
-                if (this.types.contains_generic_param(ft.param_types[p])) { literal = false; }
-            }
-            count = count + 1;
-        }
-        if (count == 0) { return; }
-        mut cands: string = "candidates are ";
-        for (mut c: i64 = 0; c < count; c++) {
-            if (c > 0) { cands = cands + ", "; }
-            cands = cands + "`" + leaf + this.render_param_list(&cand_params, c * argc, argc) + "`";
-        }
-        mut diag: Diagnostic = Diagnostic::error(
-            ErrorCode::E0214_ARGUMENT_MISMATCH,
-            fmt::format("no overload of `%s` accepts these arguments", leaf));
-        diag = diag.at_with_label(call_e.span, fmt::format("no `%s` takes `%s`", leaf,
-            this.render_param_list(arg_types, 0, argc)));
-        diag = diag.with_note(cands);
-        if (literal) {
-            diag = diag.help(
-                "an integer literal is `i32` where the overloads differ in its type; write the type you mean with `as`");
-        }
-        this.ctx.emit_diagnostic(diag);
+        this.diag.calls().no_overload(&this.diag.written_call(call_e), leaf, overloads, arg_types, literal);
     }
 
-    /// Visibility is a GATE, not a tie-breaker.  Emits E0353 when
-    /// `callee` belongs to another module and is not public.
+    /// Refuse (E0353) `callee`, named at `span` in `use_module`, where it
+    /// belongs to another module and is not visible there.
     ///
-    /// Each early `return` is a deliberate refusal to judge, because the
-    /// failure mode this gate must not have is the FALSE POSITIVE, not
-    /// the miss:
-    ///
-    ///   - a symbolic/trial walk is in progress: those bind speculatively;
-    ///   - the callee has no owning namespace - an `extern "C"` twin or an
-    ///     intrinsic, which is not a module member to enforce against;
-    ///   - the use site is UNKNOWN.  `call_use_site_module` answers no module
-    ///     when nothing names the span's module, and no module is unequal to
-    ///     every real one - judging here would reject every call rather than
-    ///     none;
-    ///   - the use site IS the declaring module.  The use site is where the
-    ///     syntax was written, not the module the compiler stands in: a
-    ///     generic body is typed with the cursor on its receiver's module.
-    ///
-    /// This REPORTS; it does not change which symbol binds.  Removing a private
-    /// candidate from overload selection would silently rebind the call to a
-    /// different function, and a wrong bind is a miscompile that every gate in
-    /// this repo stays green through.  A hard error is the honest one.
+    /// A symbolic walk binds speculatively and is not judged.  Nor is a use
+    /// site that is unknown: `call_use_site_module` answers no module when
+    /// nothing names the span's, and no module is unequal to every real one,
+    /// so judging there would refuse every call.  The use site is where the
+    /// syntax was written, not the module the compiler stands in: a generic
+    /// body is typed with the cursor on its receiver's module.
     enforce_callee_visibility(mut &this, callee: DefId, use_module: ModulePath,
                               span: SourceSpan) -> void {
         if (this.state.in_symbolic_check) { return; }
-        if (!this.ctx.hidden_from(callee, use_module)) { return; }
-        const callee_str: string = this.intern.shown(this.ctx.defs.path_of(callee));
-        const is_internal: boolean = this.ctx.declared_visibility(callee) == Visibility::Internal;
-        mut d: Diagnostic = Diagnostic::error(
-            ErrorCode::E0353_PRIVATE_ACCESS,
-            fmt::format("`%s` is %s and cannot be called from `%s`",
-                callee_str, if (is_internal) { "internal" } else { "private" }, this.intern.shown(use_module.decl_name())));
-        d = d.at_with_label(span,
-            if (is_internal) {
-                fmt::format("`%s` is internal to its declaring package", callee_str)
-            } else {
-                fmt::format("`%s` is private to its declaring module", callee_str)
-            });
-        const home: ModulePath = this.ctx.declaring_module(callee);
-        d = d.with_note(
-            if (this.ctx.declared_visibility(this.ctx.module_def_of(home)) == Visibility::Internal) {
-                fmt::format("`%s` is an internal module, so nothing it declares reaches another package",
-                    this.intern.shown(home.decl_name()))
-            } else {
-                f"declare it `public` to allow calls from other modules"
-            });
-        this.ctx.emit_diagnostic(d);
+        this.diag.calls().hidden(callee, use_module, span);
     }
 
     /// Gate a function named in VALUE position (`const f: () -> i32 = door5;`).
@@ -4345,20 +3856,6 @@ type struct CallResolver {
         return this.overload_return_type(this.ctx.decl_index.entry_signature(e));
     }
 
-    overload_param_matches_arg(&this, param: TypeRef, arg: TypeRef) -> boolean {
-        if (param == arg) { return true; }
-        const pt: Type* = this.arena.lookup(param);
-        const at: Type* = this.arena.lookup(arg);
-        if (pt == null || at == null) { return false; }
-        if (pt.kind == TypeKind::Pointer && at.kind == TypeKind::Reference) {
-            return pt.as_pointer().pointee == at.as_reference().referent;
-        }
-        if (pt.kind == TypeKind::Reference && at.kind == TypeKind::Pointer) {
-            return pt.as_reference().referent == at.as_pointer().pointee;
-        }
-        return false;
-    }
-
     resolve_direct_call(mut &this, visitor: mut SemaVisitor*, call_e: ExpressionNode*, call: mut CallExpr*,
                         ident: IdentifierExpr*) -> TypeRef {
         // The name layer's own answer for this callee, and the only one asked.
@@ -4409,7 +3906,7 @@ type struct CallResolver {
                             }
                             // A local is a value, and one of no function type is
                             // not called: E0213 at the callee, as for a computed one.
-                            this.refuse_call_of_non_function(call.callee.span, fp_local);
+                            this.diag.calls().not_callable(call.callee.span, fp_local);
                             return TypeRef::invalid();
                         } else if (this.scopes.binds(sym)) {
                             // Bound, with no type: reported at the declaration.
@@ -4451,7 +3948,7 @@ type struct CallResolver {
                     fmt::format("`%s`", this.intern.resolve(ident.name)).into_raw(), g_t.as_function());
                 return g_t.as_function().return_type;
             }
-            this.refuse_call_of_non_function(call.callee.span, global_ty);
+            this.diag.calls().not_callable(call.callee.span, global_ty);
             return TypeRef::invalid();
         }
         // Bound, and to nothing callable: a callee no rib bound was refused
@@ -6204,7 +5701,7 @@ type struct CallResolver {
                                    member: mut MemberAccessExpr*, array: ArrayType*, writable: boolean) -> TypeRef {
         if (call.arguments.length() != 0) {
             const no_params: [TypeRef] = [];
-            this.diag.emit_method_arity_error(call_e, member.member, "method", 0, call.arguments.length(), false, &no_params);
+            this.diag.emit_method_arity_error(call_e, member.member, "method", 0, false, &no_params);
             return TypeRef::invalid();
         }
         const span: SourceSpan = if (member.member_span.has_location()) { member.member_span } else { call_e.span };
@@ -6386,8 +5883,7 @@ type struct CallResolver {
         }
         member.set_resolved_trait_item(declaring, slot);
         if (call.arguments.length() != params.length()) {
-            this.diag.emit_method_arity_error(call_e, member.member, "method", params.length(),
-                call.arguments.length(), false, &params);
+            this.diag.emit_method_arity_error(call_e, member.member, "method", params.length(), false, &params);
             return TypeRef::invalid();
         }
         this.check_args_against_params(visitor, &call.arguments, params.as_slice());
@@ -6590,8 +6086,7 @@ type struct CallResolver {
                         } else { null };
                         if (first != null && first.is_receiver()) { params.remove(0); }
                         if (call.arguments.length() != params.length()) {
-                            this.diag.emit_method_arity_error(call_e, member.member, "method", params.length(),
-                                call.arguments.length(), false, &params);
+                            this.diag.emit_method_arity_error(call_e, member.member, "method", params.length(), false, &params);
                             return TypeRef::invalid();
                         }
                         if (declared.generic_params.length() == 0
@@ -6799,7 +6294,7 @@ type struct CallResolver {
         // field is a value, and a value of no function type is not called.
         const nf: FieldAnswer = this.member.field_of(lookup_ref, member.member);
         if (nf.found() && nf.index >= 0) {
-            this.refuse_call_of_non_function(member_e.span, nf.ty);
+            this.diag.calls().not_callable(member_e.span, nf.ty);
             return TypeRef::invalid();
         }
 
@@ -8047,23 +7542,14 @@ type struct CallResolver {
     /// binding the value initializes with `example`.
     report_ambiguous_value(mut &this, entries: &[OverloadId], shown: string, span: SourceSpan,
                            value: ExpressionNode*, example: TypeRef) -> void {
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0154_AMBIGUOUS_CALL,
-            fmt::format("`%s` is overloaded, and nothing here says which overload is meant", shown));
-        d = d.at_with_label(span, fmt::format("%lld overloads", entries.length()));
-        for (mut i: i64 = 0; i < entries.length(); i++) {
-            const at: SourceSpan = this.ctx.decl_index.entry_span(entries[i]);
-            if (at.has_location()) {
-                d = d.with_note_at(fmt::format("an overload of `%s`", shown), at);
-            }
-        }
+        mut overloads: [SourceSpan] = [];
+        for (mut i: i64 = 0; i < entries.length(); i++) { overloads.push(this.ctx.decl_index.entry_span(entries[i])); }
         const binding: string = if (value != null && value == this.state.untyped_init && this.state.untyped_binding.is_valid()) {
             this.intern.resolve(this.state.untyped_binding)
         } else {
             "f"
         };
-        d = d.help(fmt::format("give the variable a function type to pick one: `const %s: %s = %s;`",
-            binding, this.ctx.type_resolver.message_display(example), shown));
-        this.ctx.emit_diagnostic(d);
+        this.diag.calls().undecided_value(shown, span, &overloads, binding, example);
     }
 
     /// The overload of `def`'s family a function taken as a VALUE names, when
@@ -8895,7 +8381,7 @@ type struct CallResolver {
             mut first_shared: i64 = -1;
             mut rest_fit: boolean = true;
             for (mut pi: i64 = 0; pi < arg_types.length(); pi++) {
-                if (this.overload_param_matches_arg(fn_ty.param_types[pi], arg_types[pi])) { continue; }
+                if (this.signature_rules().takes_exactly(fn_ty.param_types[pi], arg_types[pi])) { continue; }
                 const pt: Type* = this.arena.lookup(fn_ty.param_types[pi]);
                 const at: Type* = this.arena.lookup(arg_types[pi]);
                 const shared_for_exclusive: boolean = pt != null && at != null
@@ -9525,7 +9011,7 @@ type struct CallResolver {
             if (params.length() != arg_types.length()) { continue; }
             mut all_match: boolean = true;
             for (mut pi: i64 = 0; pi < params.length(); pi++) {
-                mut ok: boolean = this.overload_param_matches_arg(params[pi], arg_types[pi]);
+                mut ok: boolean = this.signature_rules().takes_exactly(params[pi], arg_types[pi]);
                 if (!ok && autoref) {
                     const pt: Type* = this.arena.lookup(params[pi]);
                     ok = pt != null && pt.kind == TypeKind::Reference
@@ -9558,7 +9044,7 @@ type struct CallResolver {
             if (p == null || !p.resolved_type.is_valid()) { return false; }
             const param: TypeRef = this.subst_params(&t.param_types, &binds, p.resolved_type);
             if (!param.is_valid()) { return false; }
-            if (this.overload_param_matches_arg(param, arg_types[i])) { continue; }
+            if (this.signature_rules().takes_exactly(param, arg_types[i])) { continue; }
             if (this.sema_arg_is_polymorphic_literal(call.arguments[i]) && this.literal_adopts_binding(param)) { continue; }
             return false;
         }
@@ -11999,7 +11485,7 @@ type struct CallResolver {
                     this.check_args_against_params(visitor, &call.arguments, params.as_slice());
                 } else {
                     this.diag.emit_method_arity_error(call_e, scope.member_name, "function",
-                        expected, got, ft.is_variadic, &ft.param_types);
+                        expected, ft.is_variadic, &ft.param_types);
                 }
             }
             return;
@@ -12117,8 +11603,7 @@ type struct CallResolver {
         const trait_args: [TypeRef] = this.binding.bound_argument_positions(tr);
         const params: [TypeRef] = this.bound_call_params(func, tr.definition(), &trait_args, owner_ty);
         if (params.length() != call.arguments.length()) {
-            this.diag.emit_method_arity_error(call_e, scope.member_name, "method", params.length(),
-                call.arguments.length(), false, &params);
+            this.diag.emit_method_arity_error(call_e, scope.member_name, "method", params.length(), false, &params);
             return;
         }
         this.check_args_against_params(visitor, &call.arguments, params.as_slice());
@@ -12139,12 +11624,12 @@ type struct CallResolver {
             if (et == null || et.kind != TypeKind::Function) { continue; }
             const ft: FunctionType* = et.as_function();
             if (ft.is_variadic) { return; }
-            uniq_arity = this.diag.note_arity(uniq_arity, ft.param_types.length());
+            uniq_arity = SignatureRules::shared_count(uniq_arity, ft.param_types.length());
             if (ft.param_types.length() == argc) { of_arity.push(ft); }
         }
         if (of_arity.length() == 0) {
             const no_params: [TypeRef] = [];
-            this.diag.emit_method_arity_error(call_e, scope.member_name, "method", uniq_arity, argc, false, &no_params);
+            this.diag.emit_method_arity_error(call_e, scope.member_name, "method", uniq_arity, false, &no_params);
             return;
         }
         // Several of the arity are one implementation's overloads: the one
@@ -12206,11 +11691,11 @@ type struct CallResolver {
                 if (func == null) { continue; }
                 if (func.is_variadic || func.parameters.length() == argc) { return; }
                 static_seen += 1;
-                arity = this.diag.note_arity(arity, func.parameters.length());
+                arity = SignatureRules::shared_count(arity, func.parameters.length());
             }
             if (static_seen > 0) {
                 const no_params: [TypeRef] = [];
-                this.diag.emit_method_arity_error(call_e, scope.member_name, "static method", arity, argc, false, &no_params);
+                this.diag.emit_method_arity_error(call_e, scope.member_name, "static method", arity, false, &no_params);
             }
             return;
         }
@@ -12233,7 +11718,7 @@ type struct CallResolver {
             if (!DeclarationIndex::holds_method(&named, m.ast_node)) { continue; }
             if (this.method_type_is_variadic(m.function_type)) { variadic_ok = true; continue; }
             name_seen  += 1;
-            uniq_arity  = this.diag.note_arity(uniq_arity, m.param_types.length());
+            uniq_arity  = SignatureRules::shared_count(uniq_arity, m.param_types.length());
             if (m.param_types.length() != argc) { continue; }
             if (!found) {
                 found = true;
@@ -12265,7 +11750,7 @@ type struct CallResolver {
         if (variadic_ok) { return; }
         if (name_seen > 0) {
             const no_params: [TypeRef] = [];
-            this.diag.emit_method_arity_error(call_e, scope.member_name, "static method", uniq_arity, argc, false, &no_params);
+            this.diag.emit_method_arity_error(call_e, scope.member_name, "static method", uniq_arity, false, &no_params);
         }
     }
 }
