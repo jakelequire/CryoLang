@@ -1,0 +1,228 @@
+/// The refusals about values made of parts - tuple, array and struct
+/// literals - and about `new` and `delete`: each worded here from types,
+/// names and places alone, as those of `BodyRefusals` are.
+///
+/// Refused here: a value whose type arguments or element type nothing says
+/// (E0307), a repeated element that is no plain-copy value (E0453), a struct
+/// literal that names an enum (E0209), an unknown field (E0204) or one its
+/// writer may not reach (E0353), that leaves out a field with no default
+/// (E0355) or sets other than one field of a union (E0363), `new` of no
+/// value (E0200) or of no variant (E0640), and `delete` of what is no
+/// pointer (E0200).
+
+namespace compiler::typeck::aggregates;
+
+import compiler::ast::{ Visibility };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::edit_distance::{ find_best_candidate };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Applicability, Suggestion };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::modules::module_graph::{ ModulePath };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::typeck::refusals::{ BodyRefusals };
+import compiler::types::{ TypeKind };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::types::user_defined::{ EnumType };
+import std::collections::str::{ Str };
+import std::fmt;
+
+/// A field a refusal is about.
+type struct NamedField {
+    name:       SymbolStr;
+    field_type: TypeRef;
+}
+
+type struct AggregateRefusals {
+    ctx: mut CompilationContext*;
+
+    private shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
+
+    // ---- Array literals ----
+
+    /// Refuse (E0307) the `[]` at `span`, where nothing says what it is an
+    /// array of.
+    untyped_empty_array(&this, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG, "cannot infer the element type of `[]`");
+        diag = diag.at_with_label(span, "empty, and nothing here says what it is an array of");
+        this.ctx.emit_diagnostic(diag.help("give it an expected type, as the annotation in `const values: [i32] = [];` does"));
+    }
+
+    /// Refuse (E0453) the `[value; n]` at `span`, whose element of type
+    /// `element` owns what it holds.
+    repeated_owner(&this, element: TypeRef, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0453_DOUBLE_FREE,
+            fmt::format("`[value; n]` stores one value in every slot, so its element must be a plain-copy type; `%s` is not, and the one value would be released once per slot",
+                this.shown(element)), span);
+    }
+
+    // ---- Struct literals ----
+
+    /// Refuse (E0307) the literal at `span` of the generic type `generic`,
+    /// of which nothing says an instance.
+    untyped_literal(&this, generic: TypeRef, span: SourceSpan) -> void {
+        const name: string = this.shown(generic);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
+            fmt::format("cannot infer the type arguments of `%s` for its literal", name));
+        diag = diag.at_with_label(span, "generic, and nothing here says which instance this builds");
+        this.ctx.emit_diagnostic(diag.help(fmt::format(
+            "write the type arguments, `%s::<...> { ... }`, or give the value an expected type", name)));
+    }
+
+    /// Refuse (E0209) the struct literal at `span` of the enum `named`.
+    literal_of_enum(&this, named: TypeRef, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0209_INVALID_OPERATION,
+            fmt::format("cannot build `%s` with a struct literal: it is an enum", this.shown(named)));
+        diag = diag.at_with_label(span, "a struct literal of an enum");
+        this.ctx.emit_diagnostic(diag.help("an enum's value is one of its variants, written by its path"));
+    }
+
+    /// Refuse (E0204) `name`, set at `span` in a literal of type `literal`,
+    /// which has the fields `declared` and not that one.
+    unknown_field(&this, name: SymbolStr, declared: [string], literal: TypeRef, span: SourceSpan) -> void {
+        const written: string = this.ctx.resolve_str(name);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0204_UNDEFINED_FIELD,
+            fmt::format("no field `%s` on type `%s`", written, this.shown(literal)));
+        diag = diag.at_with_label(span, "unknown field");
+        this.ctx.emit_diagnostic(diag.did_you_mean(written, declared, "field", span, false));
+    }
+
+    /// Refuse (E0353) the field `name` of `declaring`, of visibility
+    /// `visibility` and declared in `declared_in`, reached at `span` from
+    /// where it may not be.  `left_out` says a struct literal reached it by
+    /// leaving it out, which no edit at the literal can repair, so the
+    /// refusal says why instead.
+    unreachable_field(&this, name: SymbolStr, declaring: Type*, visibility: Visibility, declared_in: ModulePath, span: SourceSpan,
+                      left_out: boolean) -> void {
+        const owner: string = declaring.display_name();
+        const field: string = this.ctx.resolve_str(name);
+        const word: string = visibility.label();
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0353_PRIVATE_ACCESS,
+            fmt::format("field `%s` of `%s` is %s", field, owner, word));
+        diag = diag.at_with_label(span, fmt::format("%s field reached outside %s", word, this.outside_of(visibility, declared_in)));
+        if (left_out) {
+            diag = diag.help(fmt::format("a literal sets every field, the ones it leaves out included, so `%s` is built this way only where `%s` is reachable",
+                owner, field));
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Where a member of visibility `visibility` declared in `declared_in`
+    /// was reached from outside of: its module, or its package.
+    outside_of(&this, visibility: Visibility, declared_in: ModulePath) -> string {
+        if (visibility == Visibility::Internal) { return "its package"; }
+        return fmt::format("module `%s`", this.ctx.intern_table.shown(declared_in.decl_name())).into_raw();
+    }
+
+    /// Refuse (E0355) the literal at `span` of type `literal`, which leaves
+    /// out `missing`, fields with no default.  The fix writes each one into
+    /// the literal with a placeholder value of its type: after the last
+    /// value written there, at `last_written`, or before the closing brace
+    /// of a literal that writes none.
+    missing_fields(&this, missing: &[NamedField], literal: TypeRef, span: SourceSpan, last_written: SourceSpan,
+                   refusals: &BodyRefusals) -> void {
+        const single: boolean = missing.length() == 1;
+        mut names: [string] = [];
+        mut values: [string] = [];
+        for (mut i: i64 = 0; i < missing.length(); i++) {
+            const name: string = this.ctx.resolve_str(missing[i].name);
+            if (i < 4) { names.push(f"`{name}`".into_raw()); }
+            values.push(f"{name}: {refusals.placeholder(missing[i].field_type)}".into_raw());
+        }
+        mut listed: string = names.join(", ").into_raw();
+        if (missing.length() > names.length()) { listed = f"{listed}, and {missing.length() - names.length()} more".into_raw(); }
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0355_MISSING_FIELD_INIT,
+            fmt::format("missing field%s %s in initializer of `%s`", if (single) { "" } else { "s" }, listed, this.shown(literal)));
+        diag = diag.at_with_label(span, fmt::format("missing field%s %s", if (single) { "" } else { "s" }, listed));
+        if (span.has_location()) {
+            const written: string = values.join(", ").into_raw();
+            const brace: SourceSpan = SourceSpan::new(span.file, span.end_line, span.end_col - 1, span.end_line, span.end_col - 1);
+            const follows: boolean = last_written.has_location();
+            diag = diag.suggest(Suggestion::single(if (follows) { last_written.end_point() } else { brace },
+                (if (follows) { fmt::format(", %s", written) } else { fmt::format(" %s ", written) }).into_raw(),
+                if (single) { "add the missing field" } else { "add the missing fields" }, Applicability::HasPlaceholders));
+        }
+        this.ctx.emit_diagnostic(diag.help("a field declared with a default (`name: Type = value;`) may be left out of a literal"));
+    }
+
+    /// Refuse (E0363) the literal at `span` of the union `named`, which sets
+    /// `count` fields where its one live field is set.
+    union_arity(&this, named: TypeRef, count: i64, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0363_UNION_LITERAL_ARITY,
+            fmt::format("union literal of `%s` must initialize exactly one field, found %lld", this.shown(named), count));
+        this.ctx.emit_diagnostic(diag.at_with_label(span,
+            if (count == 0) { "no field initialized" } else { "more than one field initialized" }));
+    }
+
+    // ---- `new` and `delete` ----
+
+    /// Whether a value of type `ty` is one `new` can place: a type that
+    /// holds none has nothing to put in the memory.
+    is_placeable(&this, ty: TypeRef) -> boolean {
+        return match (this.ctx.type_arena.kind_of(ty)) {
+            TypeKind::Void | TypeKind::Unit | TypeKind::Never => { false }
+            _                                                 => { true }
+        };
+    }
+
+    /// Refuse (E0200) `new` of the call at `span`, which returns `returned`,
+    /// no value.
+    new_of_no_value(&this, returned: TypeRef, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
+            fmt::format("`new` places the value its call returns, and this call returns `%s`", this.shown(returned)));
+        diag = diag.at_with_label(span, "no value to place");
+        this.ctx.emit_diagnostic(diag.help("call it without `new`"));
+    }
+
+    /// Refuse (E0640) the `new owner::member` at `span`, `owner` being no
+    /// enum.
+    new_of_no_enum(&this, owner: string, member: string, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0640_INVALID_ENUM_VARIANT_ACCESS,
+            fmt::format("`new %s::%s` names no variant: `%s` is not an enum", owner, member, owner));
+        diag = diag.at_with_label(span, "not a variant");
+        this.ctx.diagnostics.emit(diag.help(fmt::format(
+            "only an enum has variants; `new %s::f(..)` places the value a function of `%s` returns", owner, owner)));
+    }
+
+    /// Refuse (E0640) the `new owner::member` at `span`, `member` being no
+    /// variant of `declared`, the enum `owner` names.
+    new_of_unknown_variant(&this, owner: string, member: string, declared: EnumType*, span: SourceSpan) -> void {
+        mut names: [string] = [];
+        mut views: [Str] = [];
+        for (mut i: i64 = 0; i < declared.variants.length(); i++) {
+            names.push(declared.variants[i].display_name(this.ctx.intern_table));
+            views.push(names[i]);
+        }
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0640_INVALID_ENUM_VARIANT_ACCESS,
+            fmt::format("enum `%s` has no variant `%s`", owner, member));
+        diag = diag.at_with_label(span, "unknown variant");
+        match (find_best_candidate(member, &views)) {
+            Option::Some(nearest) => { diag = diag.help(fmt::format("did you mean `%s::%s`?", owner, names[nearest])); }
+            Option::None          => { }
+        }
+        this.ctx.diagnostics.emit(diag);
+    }
+
+    /// Refuse (E0200) `delete` of the operand at `span`, of type `operand`,
+    /// unless it is a pointer: `delete` releases a pointee and frees its
+    /// block, and any other value has neither.  A trait object is refused
+    /// with its own note: what it points at has a size and a destructor only
+    /// its table knows, and the table holds neither.  An operand with no
+    /// type was reported.
+    delete_of_non_pointer(&this, operand: TypeRef, span: SourceSpan) -> void {
+        const t: Type* = this.ctx.type_arena.lookup(operand);
+        if (t == null || t.is_error() || t.kind == TypeKind::Pointer) { return; }
+        const is_object: boolean = t.kind == TypeKind::Object;
+        const message: string = fmt::format(
+            if (is_object) { "`delete` takes a pointer, and `%s` is a trait object" } else { "`delete` takes a pointer, and `%s` is not a pointer" },
+            this.shown(operand)).into_raw();
+        if (!is_object) {
+            this.ctx.emit_error_at(ErrorCode::E0200_TYPE_MISMATCH, message, span);
+            return;
+        }
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, message).at(span)
+            .with_note("a trait object's value has a size and a destructor that are not known where the object is used"));
+    }
+}

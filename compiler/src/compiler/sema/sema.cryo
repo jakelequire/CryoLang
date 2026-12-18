@@ -116,6 +116,8 @@ import compiler::types::checker::{ TypeChecker, TypeCheckResult, TypeCompatibili
 import compiler::types::compound::{ ArrayType, ObjectType, PointerType, ReferenceType, TupleType };
 import compiler::types::generic::{ AssocProjectionType, GenericParamType, InstantiatedType };
 import compiler::types::generic_registry::{ GenericRegistry, TemplateEntry, TemplateKind };
+import compiler::types::inference::{ InferCtx };
+import compiler::typeck::aggregates::{ AggregateRefusals, NamedField };
 import compiler::typeck::casts::{ CastOperand, CastRefusals };
 import compiler::typeck::literals::{ ConstantReading, WrittenConstant };
 import compiler::typeck::operators::{ OperatorRefusals, OperatorTraitMap, WrittenOperand };
@@ -2227,7 +2229,7 @@ type struct SemaVisitor {
                 TypeRef::invalid()
             }
             ExprKind::Delete(d) => {
-                this.refuse_delete_of_non_pointer(d.operand, this.resolve_expr(d.operand));
+                this.diag.aggregates().delete_of_non_pointer(this.resolve_expr(d.operand), d.operand.span);
                 this.arena.get_void()
             }
             // Made by this pass around an operand it already resolved; a
@@ -4147,30 +4149,6 @@ type struct SemaVisitor {
         TypeAnnotation::refused(ann);
     }
 
-    /// E0200 at `delete` of an operand that is not a pointer: `delete`
-    /// releases a pointee and frees its block, and any other value has
-    /// neither.  A trait object is refused with its own note: what it
-    /// points at has a size and a destructor only its table knows, and the
-    /// table holds neither yet.  An error-typed operand stays silent, its
-    /// error already reported.
-    refuse_delete_of_non_pointer(&this, operand: ExpressionNode*, operand_type: TypeRef) -> void {
-        const t: Type* = this.arena.lookup(operand_type);
-        if (t == null || t.is_error() || t.kind == TypeKind::Pointer) { return; }
-        if (t.kind == TypeKind::Object) {
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
-                fmt::format("`delete` takes a pointer, and `%s` is a trait object",
-                    this.ctx.type_resolver.message_display(operand_type)));
-            d = d.at(operand.span);
-            d = d.with_note("a trait object's value has a size and a destructor that are not known where the object is used");
-            this.ctx.emit_diagnostic(d);
-            return;
-        }
-        this.ctx.emit_error_at(ErrorCode::E0200_TYPE_MISMATCH,
-            fmt::format("`delete` takes a pointer, and `%s` is not a pointer",
-                this.ctx.type_resolver.message_display(operand_type)),
-            operand.span);
-    }
-
     /// Convert `expr`, of type `from`, where `to` is declared for it - a
     /// typed binding's initializer, a returned value, an assigned value, a
     /// struct literal's field: through a trait, and where no trait makes
@@ -5688,7 +5666,7 @@ type struct SemaVisitor {
                 const field_name_str: string = this.intern.resolve(lit.field_inits[i].field_name);
                 this.diag.emit_type_mismatch_with_value(
                     ErrorCode::E0200_TYPE_MISMATCH, value_expr.span, field_type, value_type,
-                    fmt::format("field `%s` expects this type", field_name_str).into_raw(), SourceSpan::none(), value_expr);
+                    GivenTo::Field(field_name_str).reason(), SourceSpan::none(), value_expr);
             }
         }
     }
@@ -5752,12 +5730,7 @@ type struct SemaVisitor {
         // field.  `struct_ref` and `struct_t` stay raw below for visibility
         // and arity.
         if (struct_t != null && struct_t.kind == TypeKind::Enum) {
-            mut not_struct: Diagnostic = Diagnostic::error(ErrorCode::E0209_INVALID_OPERATION,
-                fmt::format("cannot build `%s` with a struct literal: it is an enum",
-                    this.ctx.type_resolver.message_display(struct_ref)));
-            not_struct = not_struct.at_with_label(e.span, "a struct literal of an enum");
-            not_struct = not_struct.help("an enum's value is one of its variants, written by its path");
-            this.ctx.emit_diagnostic(not_struct);
+            this.diag.aggregates().literal_of_enum(struct_ref, e.span);
             return TypeRef::invalid();
         }
         const defaults: [TypeRef] = this.ctx.type_resolver.default_type_arguments(struct_ref);
@@ -5774,7 +5747,7 @@ type struct SemaVisitor {
                 const promoted_args: [TypeRef] = this.types.view_type_args_copy(promoted);
                 if (promoted != struct_ref
                         && (this.state.in_symbolic_check || !this.types.contains_generic_param(promoted))
-                        && CallResolver::keeps_written(&promoted_args, &written)) {
+                        && InferCtx::keeps_written(&promoted_args, &written)) {
                     lit_type = promoted;
                     field_owner = promoted;
                 } else {
@@ -5914,13 +5887,7 @@ type struct SemaVisitor {
         }
         if (is_union_lit) {
             if (lit.field_inits.length() != 1) {
-                const un_name: string = this.ctx.type_resolver.message_display(struct_ref);
-                mut udiag: Diagnostic = Diagnostic::error(ErrorCode::E0363_UNION_LITERAL_ARITY,
-                    fmt::format("union literal of `%s` must initialize exactly one field, found %lld",
-                        un_name, lit.field_inits.length()));
-                udiag = udiag.at_with_label(e.span,
-                    if (lit.field_inits.length() == 0) { "no field initialized" } else { "more than one field initialized" });
-                this.ctx.emit_diagnostic(udiag);
+                this.diag.aggregates().union_arity(struct_ref, lit.field_inits.length(), e.span);
             }
             return lit_type;
         }
@@ -5932,7 +5899,7 @@ type struct SemaVisitor {
         // through the literal's arguments.
         mut fields: [FieldAnswer] = [];
         if (struct_t != null && this.member.fields(lit_type, &fields)) {
-            mut missing: [FieldAnswer] = [];
+            mut missing: [NamedField] = [];
             for (mut k: i64 = 0; k < fields.length(); k++) {
                 mut covered: boolean = false;
                 for (mut fi: i64 = 0; fi < lit.field_inits.length(); fi++) {
@@ -5959,11 +5926,11 @@ type struct SemaVisitor {
                 if (fields[k].default_value != null) {
                     this.fill_field_default(e, lit, &fields[k]);
                 } else {
-                    missing.push(fields[k]);
+                    missing.push(NamedField { name: fields[k].name, field_type: fields[k].ty });
                 }
             }
             if (missing.length() > 0) {
-                this.report_missing_fields(e, lit, &missing, this.ctx.type_resolver.message_display(lit_type));
+                this.diag.aggregates().missing_fields(&missing, lit_type, e.span, this.last_written_value(e, lit), &this.diag.refusals());
             }
         }
         return lit_type;
@@ -5981,61 +5948,19 @@ type struct SemaVisitor {
                 names.push(this.intern.resolve(declared[i].name));
             }
         }
-        const name: string = this.intern.resolve(written.field_name);
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0204_UNDEFINED_FIELD,
-            fmt::format("no field `%s` on type `%s`", name, this.ctx.type_resolver.message_display(owner)));
-        d = d.at_with_label(written.span, "unknown field");
-        this.ctx.emit_diagnostic(d.did_you_mean(name, names, "field", written.span, false));
+        this.diag.aggregates().unknown_field(written.field_name, names, owner, written.span);
     }
 
-    /// E0355 on the literal `e`, which leaves out `missing`, fields with no
-    /// default of the type shown as `ty_name`.  The fix writes each one into
-    /// the literal with a placeholder value of its type, after the last
-    /// written field, or before the closing brace of a literal that writes
-    /// none.
-    report_missing_fields(mut &this, e: ExpressionNode*, lit: StructExpr*, missing: &[FieldAnswer],
-                          ty_name: string) -> void {
-        mut names_str: string = "";
-        const cap: i64 = if (missing.length() < 4) { missing.length() } else { 4 };
-        for (mut i: i64 = 0; i < cap; i++) {
-            const nm: string = this.intern.resolve(missing[i].name);
-            if (i == 0) { names_str = fmt::format("`%s`", nm).into_raw(); } else { names_str = fmt::format("%s, `%s`", names_str, nm).into_raw(); }
+    /// Where the last value the source writes in the literal `e` is; no
+    /// location where it writes none.  A field filled from its default is
+    /// spanned as the whole literal.
+    last_written_value(&this, e: ExpressionNode*, lit: StructExpr*) -> SourceSpan {
+        mut last: SourceSpan = SourceSpan::none();
+        for (mut i: i64 = 0; i < lit.field_inits.length(); i++) {
+            const value: ExpressionNode* = lit.field_inits[i].value;
+            if (value != null && value.span.has_location() && !lit.field_inits[i].span.same_as(&e.span)) { last = value.span; }
         }
-        if (missing.length() > cap) { names_str = fmt::format("%s, and %lld more", names_str, missing.length() - cap).into_raw(); }
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0355_MISSING_FIELD_INIT,
-            fmt::format("missing field%s %s in initializer of `%s`",
-                if (missing.length() == 1) { "" } else { "s" }, names_str, ty_name));
-        diag = diag.at_with_label(e.span,
-            if (missing.length() == 1) { fmt::format("missing field %s", names_str) } else { fmt::format("missing fields %s", names_str) });
-        // The last field the source wrote; one filled from a default is
-        // spanned as the whole literal.
-        mut last_written: ExpressionNode* = null;
-        for (mut fi: i64 = 0; fi < lit.field_inits.length(); fi++) {
-            const value: ExpressionNode* = lit.field_inits[fi].value;
-            if (value != null && value.span.has_location() && !lit.field_inits[fi].span.same_as(&e.span)) {
-                last_written = value;
-            }
-        }
-        mut written: string = "";
-        for (mut i: i64 = 0; i < missing.length(); i++) {
-            const entry: string = fmt::format("%s: %s", this.intern.resolve(missing[i].name),
-                this.diag.refusals().placeholder(missing[i].ty)).into_raw();
-            if (i == 0) { written = entry; } else { written = fmt::format("%s, %s", written, entry).into_raw(); }
-        }
-        if (e.span.has_location()) {
-            mut anchor: SourceSpan = SourceSpan::new(e.span.file, e.span.end_line, e.span.end_col - 1,
-                                                    e.span.end_line, e.span.end_col - 1);
-            mut insert: string = fmt::format(" %s ", written).into_raw();
-            if (last_written != null) {
-                anchor = last_written.span.end_point();
-                insert = fmt::format(", %s", written).into_raw();
-            }
-            diag = diag.suggest(Suggestion::single(anchor, insert,
-                if (missing.length() == 1) { "add the missing field" } else { "add the missing fields" },
-                Applicability::HasPlaceholders));
-        }
-        diag = diag.help("a field declared with a default (`name: Type = value;`) may be left out of a literal");
-        this.ctx.emit_diagnostic(diag);
+        return last;
     }
 
     /// Materialize a struct field's `= default` at a construction site that omits
@@ -6347,7 +6272,7 @@ type struct SemaVisitor {
                 fmt::format("constant `%s` of `%s` is %s",
                     this.intern.resolve(scope.member_name), this.ctx.type_resolver.message_display(found), word));
             d = d.at_with_label(e.span, fmt::format("%s constant reached outside %s", word,
-                this.member.outside_of(constant.visibility, entry.declared_in)));
+                this.diag.aggregates().outside_of(constant.visibility, entry.declared_in)));
             this.ctx.emit_diagnostic(d);
         }
         return entry.type_ref;
@@ -6408,13 +6333,9 @@ type struct SemaVisitor {
             if (!value_type.is_valid()) { return TypeRef::invalid(); }
             const vt: Type* = this.arena.lookup(value_type);
             if (vt == null || vt.is_error()) { return TypeRef::invalid(); }
-            if (vt.kind == TypeKind::Void || vt.kind == TypeKind::Unit || vt.kind == TypeKind::Never) {
-                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
-                    fmt::format("`new` places the value its call returns, and this call returns `%s`",
-                        this.ctx.type_resolver.message_display(value_type)));
-                d = d.at_with_label(new_expr.value.span, "no value to place");
-                d = d.help("call it without `new`");
-                this.ctx.emit_diagnostic(d);
+            const refusals: AggregateRefusals = this.diag.aggregates();
+            if (!refusals.is_placeable(value_type)) {
+                refusals.new_of_no_value(value_type, new_expr.value.span);
                 return TypeRef::invalid();
             }
             return this.arena.get_pointer_to(value_type);
@@ -6454,33 +6375,15 @@ type struct SemaVisitor {
             // ordinals.
             const e: Type* = this.types.unwrap_to_enum(named);
             if (e == null || e.kind != TypeKind::Enum) {
-                const owner_name: string = this.intern.resolve(new_expr.type_name);
-                const member: string = this.intern.resolve(new_expr.variant_name);
-                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0640_INVALID_ENUM_VARIANT_ACCESS,
-                    fmt::format("`new %s::%s` names no variant: `%s` is not an enum", owner_name, member, owner_name));
-                d = d.at_with_label(expr.span, "not a variant");
-                d = d.help(fmt::format("only an enum has variants; `new %s::f(..)` places the value a function of `%s` returns",
-                    owner_name, owner_name));
-                this.ctx.diagnostics.emit(d);
+                this.diag.aggregates().new_of_no_enum(this.intern.resolve(new_expr.type_name),
+                    this.intern.resolve(new_expr.variant_name), expr.span);
                 return TypeRef::invalid();
             }
             const et: EnumType* = e.as_enum();
             const vi: i64 = et.variant_index(new_expr.variant_name);
             if (vi < 0) {
-                const enum_name: string = this.intern.resolve(new_expr.type_name);
-                const member: string = this.intern.resolve(new_expr.variant_name);
-                mut cands: [string] = [];
-                mut views: [Str] = [];
-                for (mut i: i64 = 0; i < et.variants.length(); i++) {
-                    cands.push(et.variants[i].display_name(this.intern));
-                    views.push(cands[i]);
-                }
-                const found: Option<i64> = find_best_candidate(member, &views);
-                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0640_INVALID_ENUM_VARIANT_ACCESS,
-                    fmt::format("enum `%s` has no variant `%s`", enum_name, member));
-                d = d.at_with_label(expr.span, "unknown variant");
-                if (found.is_some()) { d = d.help(fmt::format("did you mean `%s::%s`?", enum_name, cands[found.unwrap()])); }
-                this.ctx.diagnostics.emit(d);
+                this.diag.aggregates().new_of_unknown_variant(this.intern.resolve(new_expr.type_name),
+                    this.intern.resolve(new_expr.variant_name), et, expr.span);
                 return TypeRef::invalid();
             }
             new_expr.set_resolved_member(MemberPin::Variant(vi));
@@ -6529,7 +6432,7 @@ type struct SemaVisitor {
         const saved_expected: TypeRef = this.state.expected_type;
         mut elem_type: TypeRef = TypeRef::invalid();
         for (mut i: i64 = 0; i < arr.elements.length(); i++) {
-            if (elem_expected.is_valid()) { this.state.expected_type = elem_expected; }
+            this.state.expected_type = elem_expected;
             mut t: TypeRef = this.resolve_value(arr.elements[i]);
             this.state.expected_type = saved_expected;
             mut target: TypeRef = elem_expected;
@@ -6554,7 +6457,7 @@ type struct SemaVisitor {
                     TraitConversionOutcome::Mismatch => {
                         this.diag.emit_type_mismatch_with_value(
                             ErrorCode::E0200_TYPE_MISMATCH, arr.elements[i].span, target, t,
-                            "array elements must all have the same type", SourceSpan::none(), arr.elements[i]);
+                            GivenTo::Element.reason(), SourceSpan::none(), arr.elements[i]);
                     }
                 }
             }
@@ -6591,10 +6494,7 @@ type struct SemaVisitor {
         if ((arr.repeat_count > 0 || arr.repeat_count_expr != null) && elem_type.is_valid()
                 && !this.symbolic.symbolic_type_unresolved(elem_type)
                 && !OwnershipQuery::is_copy(this.arena, this.ctx.generic_registry, this.intern, elem_type)) {
-            this.ctx.emit_error_at(ErrorCode::E0453_DOUBLE_FREE,
-                fmt::format("`[value; n]` stores one value in every slot, so its element must be a plain-copy type; `%s` is not, and the one value would be released once per slot",
-                    this.ctx.type_resolver.message_display(elem_type)),
-                e.span);
+            this.diag.aggregates().repeated_owner(elem_type, e.span);
         }
         if (!elem_type.is_valid() && this.state.expected_type.is_valid()
             && arr.elements.length() == 0 && arr.repeat_count == 0 && arr.repeat_count_expr == null) {
