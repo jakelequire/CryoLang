@@ -1,0 +1,219 @@
+/// The declarations of a module as text: each definition the module
+/// declares, in the order the name layer registered them, with what the
+/// declaration stages recorded for it - a type's fields, variants, methods
+/// and layout, a function's signature, a global's type - and then the trait
+/// implementations written in the module.  Everything is read from the
+/// tables and named by its whole path, so two builds that recorded the
+/// same declarations print the same text, whichever stages recorded them.
+
+namespace compiler::declarations::printer;
+
+import compiler::ast::{ Visibility };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::modules::module_graph::{ ModulePath };
+import compiler::resolver::decl_index::{ GlobalEntry, OverloadId };
+import compiler::resolver::intern_table::{ InternTable };
+import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
+import compiler::resolver::res::{ DefId, DefKind };
+import compiler::thir::names::{ ProgramNames };
+import compiler::types::{ TypeKind };
+import compiler::types::generic_registry::{ TemplateEntry, TraitImplHead };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::types::user_defined::{ EnumType, FieldInfo, MethodInfo, StructType, TraitType };
+import std::collections::string::{ String };
+
+type struct DeclarationPrinter {
+    ctx:    CompilationContext*;
+    names:  ProgramNames;
+    intern: InternTable*;
+    out:    String;
+
+    /// The text of the module at `index` in the module graph.
+    static print_module(ctx: CompilationContext*, index: i64) -> String {
+        mut printer: DeclarationPrinter = DeclarationPrinter {
+            ctx: ctx, names: ProgramNames { ctx: ctx }, intern: ctx.intern_table, out: String::new(),
+        };
+        const module_: DefId = ctx.module_graph.modules[index].def;
+        const declared: [DefId] = ctx.defs.of_module(module_);
+        for (mut i: i64 = 0; i < declared.length(); i++) { printer.definition(declared[i]); }
+        printer.implementations(ctx.module_graph.modules[index].path());
+        return printer.out;
+    }
+
+    private definition(mut &this, d: DefId) -> void {
+        match (this.ctx.defs.kind_of(d)) {
+            DefKind::Type                      => { this.type_definition(d); }
+            DefKind::Function                  => { this.function(d, "function"); }
+            DefKind::Method                    => { this.function(d, "method"); }
+            DefKind::Value                     => { this.value(d); }
+            DefKind::Implementation            => { this.out.append(f"implementation {this.names.definition(d)}\n"); }
+            // A variant is printed with its enum; a module declares itself,
+            // and a primitive and an instance are declared in no module.
+            DefKind::Variant | DefKind::Module
+            | DefKind::Primitive | DefKind::Instance => { }
+        }
+    }
+
+    // ---- Types ----
+
+    private type_definition(mut &this, d: DefId) -> void {
+        const declared: TypeRef = this.ctx.decl_index.type_of_def(d);
+        const t: Type* = this.ctx.type_arena.lookup(declared);
+        if (t == null) {
+            this.out.append(f"type {this.names.definition(d)}: no type\n");
+            return;
+        }
+        match (t.kind) {
+            TypeKind::Struct    => { this.structure(d, t.as_struct()); }
+            TypeKind::Enum      => { this.enumeration(d, t.as_enum()); }
+            TypeKind::Trait     => { this.trait_(d, t.as_trait()); }
+            TypeKind::TypeAlias => {
+                this.out.append(f"alias {this.head(d)} = {this.names.type_name(t.as_alias().target)}\n");
+            }
+            _ => { this.out.append(f"type {this.head(d)}: {this.names.type_name(declared)}\n"); }
+        }
+    }
+
+    private structure(mut &this, d: DefId, s: StructType*) -> void {
+        const keyword: string = if (s.is_union) { "union" } else { "struct" };
+        this.out.append(f"{keyword} {this.head(d)}\n");
+        if (s.repr_c)                 { this.out.append("    repr(C)\n"); }
+        if (s.repr_packed)            { this.out.append("    repr(packed)\n"); }
+        if (s.repr_transparent)       { this.out.append("    repr(transparent)\n"); }
+        if (s.min_alignment > 0)      { this.out.append(f"    align({s.min_alignment})\n"); }
+        if (s.custom_display.is_valid()) { this.out.append(f"    shown as {this.intern.shown(s.custom_display)}\n"); }
+        for (mut i: i64 = 0; i < s.fields.length(); i++) {
+            const field: &FieldInfo = &s.fields[i];
+            this.out.append(f"    {DeclarationPrinter::visibility(field.visibility)}field {this.intern.shown(field.decl_name())}: {this.names.type_name(field.field_type)}");
+            if (field.has_default()) { this.out.append(" = default"); }
+            this.out.append("\n");
+        }
+        this.methods(&s.methods);
+    }
+
+    private enumeration(mut &this, d: DefId, e: EnumType*) -> void {
+        this.out.append(f"enum {this.head(d)}\n");
+        if (e.repr_c)            { this.out.append("    repr(C)\n"); }
+        if (e.min_alignment > 0) { this.out.append(f"    align({e.min_alignment})\n"); }
+        if (e.custom_display.is_valid()) { this.out.append(f"    shown as {this.intern.shown(e.custom_display)}\n"); }
+        if (e.discriminant_type.is_valid()) { this.out.append(f"    discriminant {this.names.type_name(e.discriminant_type)}\n"); }
+        for (mut i: i64 = 0; i < e.variants.length(); i++) {
+            this.out.append(f"    variant {e.variants[i].display_name(this.intern)}");
+            const payload: &[TypeRef] = &e.variants[i].payload_types;
+            if (!payload.is_empty()) {
+                mut parts: [string] = [];
+                for (mut p: i64 = 0; p < payload.length(); p++) { parts.push(this.names.type_name(payload[p])); }
+                this.out.append(f"({parts.join(", ")})");
+            }
+            this.out.append(f" = {e.variants[i].tag_value}\n");
+        }
+        this.methods(&e.methods);
+    }
+
+    private trait_(mut &this, d: DefId, t: TraitType*) -> void {
+        this.out.append(f"trait {this.head(d)}\n");
+        for (mut i: i64 = 0; i < t.assoc_type_names.length(); i++) {
+            this.out.append(f"    type {this.intern.resolve(t.assoc_type_names[i])}\n");
+        }
+        for (mut i: i64 = 0; i < t.required_methods.length(); i++) {
+            this.out.append("    requires ");
+            this.method_line(&t.required_methods[i]);
+        }
+    }
+
+    /// The methods the type's record holds, in its order.
+    private methods(mut &this, methods: &[MethodInfo]) -> void {
+        for (mut i: i64 = 0; i < methods.length(); i++) {
+            this.out.append("    has ");
+            this.method_line(&methods[i]);
+        }
+    }
+
+    private method_line(mut &this, method: &MethodInfo) -> void {
+        const static_: string = if (method.is_static) { "static " } else { "" };
+        this.out.append(f"{static_}{this.intern.resolve(method.name)}: {this.names.type_name(method.function_type)}\n");
+    }
+
+    /// A type's path, with its template's parameters if it has any.
+    private head(&this, d: DefId) -> string {
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of(d);
+        if (template == null || template.param_names.is_empty()) { return this.names.definition(d); }
+        mut parameters: [string] = [];
+        for (mut i: i64 = 0; i < template.param_names.length(); i++) { parameters.push(this.intern.resolve(template.param_names[i])); }
+        return this.names.definition(d) + "<" + parameters.join(", ").into_raw() + ">";
+    }
+
+    // ---- Functions ----
+
+    private function(mut &this, d: DefId, keyword: string) -> void {
+        const entry: OverloadId = this.ctx.decl_index.entry_of_def(d);
+        if (!entry.is_valid()) {
+            const refused: string = if (this.ctx.defs.signature_refused(d)) { ": signature refused" } else { ": no signature" };
+            this.out.append(f"{keyword} {this.head(d)}{refused}\n");
+            return;
+        }
+        const signature: TypeRef = this.ctx.decl_index.entry_signature(entry);
+        this.out.append(f"{keyword} {this.head(d)}: {this.names.type_name(signature)}\n");
+        const implemented: DefId = this.ctx.decl_index.entry_trait(entry);
+        if (implemented.is_valid()) {
+            mut arguments: [string] = [];
+            match (this.ctx.decl_index.entry_trait_arguments(entry)) {
+                Option::Some(given) => { for (mut i: i64 = 0; i < (*given).length(); i++) { arguments.push(this.names.type_name((*given)[i])); } }
+                Option::None        => { }
+            }
+            const applied: string = if (arguments.is_empty()) { "" } else { "<" + arguments.join(", ").into_raw() + ">" };
+            this.out.append(f"    implements {this.names.definition(implemented)}{applied}\n");
+        }
+        const owner_return: TypeRef = this.ctx.decl_index.entry_owner_return(entry);
+        const t: Type* = this.ctx.type_arena.lookup(signature);
+        if (t != null && t.kind == TypeKind::Function && owner_return != t.as_function().return_type) {
+            this.out.append(f"    returns in its owner {this.names.type_name(owner_return)}\n");
+        }
+        if (this.ctx.decl_index.entry_intrinsic_kind(entry) != IntrinsicKind::Call) { this.out.append("    intrinsic\n"); }
+        if (this.ctx.decl_index.converts_implicitly(d)) { this.out.append("    implicit\n"); }
+    }
+
+    // ---- Values ----
+
+    private value(mut &this, d: DefId) -> void {
+        const global: GlobalEntry = this.ctx.decl_index.global_entry_of_def(d);
+        if (!global.valid) {
+            this.out.append(f"value {this.names.definition(d)}: not registered\n");
+            return;
+        }
+        this.out.append(f"value {this.names.definition(d)}: {this.names.type_name(global.type_ref)}\n");
+        if (global.thread_local)              { this.out.append("    thread local\n"); }
+        if (!global.extern_symbol.is_empty()) { this.out.append(f"    extern symbol {this.intern.resolve(global.extern_symbol)}\n"); }
+        if (global.owner.is_valid())          { this.out.append(f"    of {this.names.definition(global.owner)}\n"); }
+    }
+
+    // ---- Implementations ----
+
+    /// The trait implementations written in the module `written_in`, in the
+    /// order they were registered.
+    private implementations(mut &this, written_in: ModulePath) -> void {
+        const heads: &[TraitImplHead] = &this.ctx.generic_registry.trait_heads;
+        for (mut i: i64 = 0; i < heads.length(); i++) {
+            if (!this.written_in(&heads[i], written_in)) { continue; }
+            this.out.append(f"implement {this.names.definition(heads[i].trait_id)} for {this.names.type_name(heads[i].target)}\n");
+        }
+        const blankets: &[TraitImplHead] = &this.ctx.generic_registry.blanket_heads;
+        for (mut i: i64 = 0; i < blankets.length(); i++) {
+            if (!this.written_in(&blankets[i], written_in)) { continue; }
+            this.out.append(f"implement {this.names.definition(blankets[i].trait_id)} for every type\n");
+        }
+    }
+
+    private written_in(&this, head: &TraitImplHead, module_: ModulePath) -> boolean {
+        return this.ctx.module_of_file(head.span.file) == module_;
+    }
+
+    private static visibility(v: Visibility) -> string {
+        return match (v) {
+            Visibility::Public   => { "" }
+            Visibility::Internal => { "internal " }
+            Visibility::Private  => { "private " }
+        };
+    }
+}

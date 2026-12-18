@@ -7490,6 +7490,7 @@ Accepted by `build` / `run` / `test` / `check` as noted; run `cryo help flags` o
 | `--ast`               | Dump the AST after parsing.                                                                                                             |
 | `--emit-llvm`         | Emit LLVM IR (`.ll`) beside the object output, including a module that fails LLVM verification (the build still fails).                 |
 | `--emit=hir`          | Write each module's HIR, every declaration and body with each name resolved and each sugar that needs no type written out, as text (`.hir`). |
+| `--emit=declarations` | Write what each module declares as the declaration stages recorded it before any body is checked - each definition's type, fields, variants, signature and layout, and the trait implementations written in the module - as text (`.declarations`). |
 | `--emit=thir`         | Write each module's THIR, its checked bodies with every name, type and conversion decided, as text (`.thir`) beside where its `.ll` goes. |
 | `--emit=mir`          | Write each module's MIR, the same bodies as blocks of single steps, with every drop, check and panic path written, as text (`.mir`).     |
 | `--build-dir=PATH`    | Override `[project] output_dir`.                                                                                                        |
