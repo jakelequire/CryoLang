@@ -1,0 +1,885 @@
+/// The check of a use of a function or a method with type parameters of its
+/// own: the type arguments the use has, written or bound by its arguments,
+/// and whether they meet the where-clause.
+///
+/// A type argument not written is bound, in order, by the arguments that
+/// have a type of their own, by what the where-clause says of a parameter
+/// bound already, by the type expected of the result, and by the numbers
+/// made only of literals, which otherwise take the type their parameter was
+/// given.  What an argument that waits would bind is not known, so a use
+/// with a parameter left open then waits too.
+
+namespace compiler::typeck::generics;
+
+import compiler::ast::{ LiteralKind };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::expression::{ HirArray, HirExpressionKind };
+import compiler::hir::ids::{ HirExpressionId, HirTypeId, OwnerId };
+import compiler::hir::item::{ HirBound, HirItemKind, HirSignature, HirTraitReference };
+import compiler::hir::origin::{ HirOrigin };
+import compiler::hir::program::{ HirOwner, HirParameterBound };
+import compiler::hir::types::{ HirPath, HirTypeKind };
+import compiler::resolver::decl_index::{ OverloadId };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId };
+import compiler::typeck::bodies::{ BodyChecker };
+import compiler::typeck::signatures::{ CallRefusals, SignatureRules };
+import compiler::typeck::type_arguments::{ CallInference, GenericUse, InferenceRules, TypeArgumentRefusals, UnmetBound, UnmetCallableBound };
+import compiler::types::{ TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::compound::{ FunctionType };
+import compiler::types::generic::{ GenericParamType };
+import compiler::types::generic_registry::{ HeadBound, TraitImplHead };
+import compiler::types::head_unifier::{ HeadUnifier };
+import compiler::types::hir_resolver;
+import compiler::types::inference::{ InferCtx };
+import compiler::types::recorded_heads;
+import compiler::types::resolver::{ ResolutionContext };
+import compiler::types::trait_checker::{ BOUND_STEP_BUDGET, TraitChecker };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fmt;
+
+/// `F: (T) -> U`: the type that must be called so, and the signature.
+type struct CallableBound {
+    subject:   TypeRef;
+    signature: TypeRef;
+    span:      SourceSpan;
+}
+
+/// A function or a method with type parameters or a where-clause of its own,
+/// as one use of it sees it: a method's on the type of its receiver.
+type struct GenericFunction {
+    entry:       OverloadId;
+    definition:  DefId;
+    name:        string;
+    declared:    SourceSpan;
+    /// Its type parameters, and their names.
+    variables:   [TypeRef];
+    names:       [string];
+    /// How many of them have no default.
+    required:    i64;
+    /// The types of its parameters, a method's receiver left out, and of its
+    /// result.
+    parameters:  [TypeRef];
+    result:      TypeRef;
+    bounds:      [HeadBound];
+    /// The name of the parameter each bound is on, of the type the function
+    /// is a method of; empty for a bound on anything else.
+    owned:       [string];
+    callable:    [CallableBound];
+    is_method:   boolean;
+    is_implicit: boolean;
+    /// Whether what it gives is a body's to say.
+    waits:       boolean;
+}
+
+/// The type arguments of a use.
+type enum TypeArguments {
+    Bound([TypeRef]);
+    /// Something they follow from has no type yet.
+    Waits;
+    Refused;
+}
+
+/// Whether a use meets a where-clause.
+type enum BoundsAnswer {
+    Met;
+    Unmet(UnmetBound);
+    /// The receiver's type does not have the trait for the parameter of
+    /// this name, so it does not have the method.
+    Unavailable(string, UnmetBound);
+    Uncallable(UnmetCallableBound);
+    /// No bound of the body gives one that the copies of the body need, or
+    /// one is on neither a parameter of the function nor one of its type.
+    Undecided;
+}
+
+implement struct BodyChecker {
+    private type_arguments(&this) -> TypeArgumentRefusals { return TypeArgumentRefusals { ctx: this.ctx }; }
+
+    private inference_rules(&this) -> InferenceRules { return InferenceRules { arena: this.ctx.type_arena }; }
+
+    // ---- The function ----
+
+    /// The function `entry` where it has type parameters of its own.
+    generic_function(&this, entry: OverloadId) -> Option<GenericFunction> {
+        const item: &HirOwner = match (this.declared_method(entry)) {
+            Option::Some(written) => { written }
+            Option::None          => { return Option::None; }
+        };
+        match (&item.item.kind) {
+            HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => {
+                if (signature.generics.is_empty()) { return Option::None; }
+                const declared: FunctionType* = this.signature_rules().function(this.ctx.decl_index.entry_signature(entry));
+                mut scope: ResolutionContext = ResolutionContext::new("");
+                const seen: HeadUnifier = HeadUnifier::selecting(this.ctx.type_arena, &[]);
+                mut parameters: [TypeRef] = [];
+                parameters.append(&declared.param_types);
+                return Option::Some(this.generic_as_seen(entry, item, &signature, &scope, &seen, parameters, declared.return_type));
+            }
+            _ => { return Option::None; }
+        }
+    }
+
+    /// The function `entry`, declared by `item` with `signature` in `scope`,
+    /// of `parameters` and `result`; `seen` says what the parameters of the
+    /// type a method belongs to stand for.
+    generic_as_seen(&this, entry: OverloadId, item: &HirOwner, signature: &HirSignature, scope: mut &ResolutionContext, seen: &HeadUnifier,
+                    parameters: [TypeRef], result: TypeRef) -> GenericFunction {
+        const variables: [TypeRef] = this.ctx.type_resolver.bind_written_generics(&signature.generics, scope);
+        scope.symbolic_no_demand = true;
+        mut names: [string] = [];
+        mut required: i64 = 0;
+        for (mut i: i64 = 0; i < signature.generics.length(); i++) {
+            names.push(this.ctx.resolve_str(signature.generics[i].name));
+            if (signature.generics[i].default_type.is_none()) { required = i + 1; }
+        }
+        mut bounds: [HeadBound] = this.ctx.type_resolver.written_bounds(this.program, item, scope);
+        mut owned: [string] = [];
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            const parameter: GenericParamType* = this.ctx.type_arena.generic_param_or_null(bounds[i].subject);
+            const is_owned: boolean = parameter != null && !variables.contains(&bounds[i].subject)
+                && !this.ctx.type_arena.is_this_placeholder(parameter);
+            owned.push(if (is_owned) { this.ctx.type_resolver.message_display(bounds[i].subject) } else { "" });
+            bounds[i].subject = seen.resolved(bounds[i].subject);
+            for (mut k: i64 = 0; k < bounds[i].trait_arguments.length(); k++) {
+                bounds[i].trait_arguments[k] = seen.resolved(bounds[i].trait_arguments[k]);
+            }
+            for (mut k: i64 = 0; k < bounds[i].associated.length(); k++) { bounds[i].associated[k] = seen.resolved(bounds[i].associated[k]); }
+        }
+        mut is_implicit: boolean = false;
+        for (mut i: i64 = 0; i < item.item.directives.length(); i++) { if (item.item.directives[i].is("implicit")) { is_implicit = true; } }
+        return GenericFunction {
+            entry: entry, definition: item.item.definition, name: this.ctx.resolve_str(item.item.name), declared: item.item.name_span,
+            variables: variables, names: names, required: required, parameters: parameters, result: result, bounds: bounds, owned: owned,
+            callable: this.callable_bounds(item, scope, seen), is_method: signature.receiver.is_receiver(), is_implicit: is_implicit,
+            waits: signature.is_async || signature.is_variadic || !result.is_valid(),
+        };
+    }
+
+    /// The callable bounds of the where-clause of `item`, read in `scope`.
+    callable_bounds(&this, item: &HirOwner, scope: &ResolutionContext, seen: &HeadUnifier) -> [CallableBound] {
+        const written: &Slice<HirBound> = item.item.bounds();
+        mut callable: [CallableBound] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            match (written[i].signature) {
+                Option::Some(signature) => {
+                    callable.push(CallableBound {
+                        subject:   seen.resolved(this.ctx.type_resolver.resolve_written(this.program, item, written[i].subject, scope)),
+                        signature: seen.resolved(this.ctx.type_resolver.resolve_written(this.program, item, signature, scope)),
+                        span:      written[i].span,
+                    });
+                }
+                Option::None => { }
+            }
+        }
+        return callable;
+    }
+
+    /// Whether `ty` names a type parameter of `function_` itself.
+    names_own(&this, function_: &GenericFunction, ty: TypeRef) -> boolean {
+        mut named: [TypeRef] = [];
+        this.ctx.type_arena.generic_params_in(ty, &named);
+        for (mut i: i64 = 0; i < named.length(); i++) {
+            if (function_.variables.contains(&named[i])) { return true; }
+        }
+        return false;
+    }
+
+    /// The type each argument of a call of `function_` is expected to have,
+    /// `arguments` those known of its type arguments.  A parameter whose
+    /// type still names one of `function_` says nothing of its argument.
+    expected_of(&this, function_: &GenericFunction, arguments: &[TypeRef]) -> [TypeRef] {
+        const known: HeadUnifier = this.with_arguments(function_, arguments);
+        mut expected: [TypeRef] = [];
+        for (mut i: i64 = 0; i < function_.parameters.length(); i++) {
+            const wanted: TypeRef = function_.parameters[i];
+            if (!this.names_own(function_, wanted)) { expected.push(wanted); continue; }
+            const given: TypeRef = if (known.is_open(wanted)) { TypeRef::invalid() } else { this.ctx.type_resolver.reduce_projections(known.resolved(wanted), false) };
+            expected.push(if (this.ctx.type_arena.contains_generic_param(given)) { TypeRef::invalid() } else { given });
+        }
+        return expected;
+    }
+
+    /// What the type parameters of `function_` stand for where its type
+    /// arguments are `arguments`, an invalid one not known.
+    with_arguments(&this, function_: &GenericFunction, arguments: &[TypeRef]) -> HeadUnifier {
+        mut known: HeadUnifier = HeadUnifier::selecting(this.ctx.type_arena, &function_.variables);
+        for (mut i: i64 = 0; i < arguments.length() && i < function_.variables.length(); i++) {
+            if (arguments[i].is_valid()) { known.bindings.add(function_.variables[i], arguments[i]); }
+        }
+        return known;
+    }
+
+    /// The type of `function_` at the type arguments `arguments`.
+    instance_signature(&this, function_: &GenericFunction, arguments: &[TypeRef]) -> TypeRef {
+        const known: HeadUnifier = this.with_arguments(function_, arguments);
+        mut parameters: [TypeRef] = [];
+        for (mut i: i64 = 0; i < function_.parameters.length(); i++) {
+            parameters.push(this.ctx.type_resolver.reduce_projections(known.resolved(function_.parameters[i]), false));
+        }
+        return this.ctx.type_arena.get_function(
+            this.ctx.type_resolver.reduce_projections(known.resolved(function_.result), false), parameters, false);
+    }
+
+    // ---- Type arguments written ----
+
+    /// The type arguments `written` in a use of `function_`, invalid at each
+    /// `_` and none where none are written.  More or fewer than it has are
+    /// refused, at `span`; `shown` names it there.
+    written_arguments(&this, function_: &GenericFunction, shown: string, written: &[HirTypeId], span: SourceSpan) -> TypeArguments {
+        mut given: [TypeRef] = [];
+        if (written.is_empty()) { return TypeArguments::Bound(given); }
+        if (this.type_arguments().count(shown, &this.type_spans(written), function_.required, function_.variables.length(), span)) {
+            return TypeArguments::Refused;
+        }
+        if (written.length() != function_.variables.length()) { return TypeArguments::Waits; }
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            match (&this.owner.type_at(written[i]).kind) {
+                HirTypeKind::Inferred => { given.push(TypeRef::invalid()); continue; }
+                _                     => { }
+            }
+            if (this.ctx.type_resolver.written_refused(this.owner, written[i])) { return TypeArguments::Refused; }
+            const named: TypeRef = this.written_type(written[i]);
+            if (!named.is_valid()) { return TypeArguments::Waits; }
+            given.push(named);
+        }
+        return TypeArguments::Bound(given);
+    }
+
+    private type_spans(&this, written: &[HirTypeId]) -> [SourceSpan] {
+        mut spans: [SourceSpan] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) { spans.push(this.owner.type_at(written[i]).span); }
+        return spans;
+    }
+
+    /// Whether `arguments` are one for each type parameter of `function_`.
+    static binds_every(function_: &GenericFunction, arguments: &[TypeRef]) -> boolean {
+        for (mut i: i64 = 0; i < arguments.length(); i++) { if (!arguments[i].is_valid()) { return false; } }
+        return arguments.length() == function_.variables.length();
+    }
+
+    // ---- Type arguments inferred ----
+
+    /// The type arguments a call of `function_` with `arguments`, of the
+    /// types `given`, has where its result is expected to be `expected`.
+    /// `written` are those the call writes.
+    infer(&this, function_: &GenericFunction, written: &[TypeRef], arguments: &[HirExpressionId], given: &[TypeRef],
+          expected: TypeRef) -> CallInference {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const rules: InferenceRules = this.inference_rules();
+        mut variables: [TypeRef] = [];
+        variables.append(&function_.variables);
+        mut bound: InferCtx = InferCtx::for_template(arena, variables);
+        for (mut i: i64 = 0; i < written.length(); i++) { if (written[i].is_valid()) { bound.bind_slot(i, written[i]); } }
+        mut found: CallInference = CallInference::new();
+        mut is_waiting: boolean = false;
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            if (!given[i].is_valid()) { is_waiting = true; found.unjudged = true; continue; }
+            if (this.adopts_its_type(function_, arguments[i])) { continue; }
+            if (!this.is_open && arena.contains_generic_param(given[i])) { found.unjudged = true; continue; }
+            const wanted: TypeRef = function_.parameters[i];
+            const actual: TypeRef = this.lent_for(wanted, given[i]);
+            bound.conflict_from = TypeRef::invalid();
+            bound.conflict_to = TypeRef::invalid();
+            const fits: boolean = bound.unify(wanted, actual);
+            if (bound.conflict_from.is_valid()) {
+                // A method's argument of another type is its parameter's to
+                // refuse, once that is known.
+                if (function_.is_method || !rules.is_known(bound.conflict_from) || !rules.is_known(bound.conflict_to)) { continue; }
+                const slot: i64 = bound.binding_index(wanted);
+                found.conflict(i, bound.conflict_from, bound.conflict_to, slot >= 0 && slot < written.length() && written[slot].is_valid());
+                return found;
+            }
+            if (fits) { continue; }
+            if ((!rules.is_known(actual) && !this.is_judged(actual)) || this.ctx.generic_registry.is_template(actual)) {
+                found.unjudged = true;
+            } else if (found.misfit < 0) { found.misfit = i; }
+        }
+        this.bind_by_bounds(function_, &bound);
+        // What is left open may be the argument's that waits.
+        if (!is_waiting) {
+            if (expected.is_valid() && !arena.contains_generic_param(expected) && bound.bindings.contains(&TypeRef::invalid())) {
+                bound.unify(function_.result, expected);
+            }
+            for (mut i: i64 = 0; i < arguments.length(); i++) {
+                if (!this.adopts_its_type(function_, arguments[i])) { continue; }
+                const wanted: TypeRef = this.filled_by(arguments[i], function_.parameters[i]);
+                const slot: i64 = bound.binding_index(wanted);
+                if (slot < 0 || !bound.bindings[slot].is_valid()) { bound.unify(function_.parameters[i], given[i]); continue; }
+                const held: TypeRef = bound.bindings[slot];
+                if (function_.is_method || !rules.is_known(held) || rules.literal_adopts(held)) { continue; }
+                found.conflict(i, held, this.filled_by(arguments[i], given[i]), slot < written.length() && written[slot].is_valid());
+                return found;
+            }
+            this.bind_by_bounds(function_, &bound);
+        }
+        if (this.leaves_open(function_, &bound)) { found.unjudged = true; }
+        found.bindings.append(&bound.bindings);
+        return found;
+    }
+
+    /// Whether the argument `id` of a call of `function_` is a number, or an
+    /// array of them, of whichever type its parameter is given.
+    private adopts_its_type(&this, function_: &GenericFunction, id: HirExpressionId) -> boolean {
+        return this.is_unsuffixed_number(id) && !(function_.is_method && this.is_array_literal(id));
+    }
+
+    is_array_literal(&this, id: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Array(_) => { true }
+            _                           => { false }
+        };
+    }
+
+    /// What the numbers of the argument `id` fill in `ty`.
+    private filled_by(&this, id: HirExpressionId, ty: TypeRef) -> TypeRef {
+        return if (this.is_array_literal(id)) { this.inference_rules().filled_by_elements(ty) } else { ty };
+    }
+
+    /// The type an argument of type `given` is read as for a parameter of
+    /// type `wanted`: the slice it is lent as where `wanted` is a reference
+    /// to one, its own otherwise.
+    private lent_for(&this, wanted: TypeRef, given: TypeRef) -> TypeRef {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const wanted_type: Type* = arena.lookup(wanted);
+        const given_type: Type* = arena.lookup(given);
+        if (!wanted_type.is_wide_reference() || given_type.kind != TypeKind::Reference || given_type.is_wide_reference()) { return given; }
+        const container: TypeRef = given_type.as_reference().referent;
+        const element: TypeRef = if (arena.kind_of(container) == TypeKind::Array) { arena.lookup(container).as_array().element } else {
+            this.ctx.type_resolver.recorded_slice_element(container, this.ctx.generic_registry.wellknown(
+                if (wanted_type.as_reference().is_mutable()) { LangItem::AsMutableSlice } else { LangItem::AsSlice }))
+        };
+        if (!element.is_valid()) { return given; }
+        return arena.get_reference_to(arena.create_instantiation(arena.slice_template, &[element]), wanted_type.as_reference().mutability);
+    }
+
+    /// Bind what the where-clause of `function_` says of the parameters
+    /// bound already: a type one of them is bound to has associated types,
+    /// and is called with a signature.
+    private bind_by_bounds(&this, function_: &GenericFunction, bound: mut &InferCtx) -> void {
+        mut known: HeadUnifier = this.with_arguments(function_, &bound.bindings);
+        this.ctx.type_resolver.bind_associated_types(&function_.bounds, &known);
+        for (mut i: i64 = 0; i < function_.variables.length(); i++) {
+            const given: TypeRef = known.bindings.get(function_.variables[i]);
+            if (given.is_valid()) { bound.bind_slot(i, given); }
+        }
+        this.bind_by_signatures(&function_.callable, bound);
+    }
+
+    /// Bind what the signature of each of `callable` says, read off the type
+    /// its subject is bound to.
+    bind_by_signatures(&this, callable: &[CallableBound], bound: mut &InferCtx) -> void {
+        for (mut i: i64 = 0; i < callable.length(); i++) {
+            const subject: i64 = bound.binding_index(callable[i].subject);
+            if (subject < 0) { continue; }
+            const called: TypeRef = this.ctx.type_resolver.call_signature_of(bound.bindings[subject]);
+            if (!called.is_valid()) { continue; }
+            mut known: HeadUnifier = HeadUnifier::selecting(this.ctx.type_arena, &bound.params);
+            for (mut k: i64 = 0; k < bound.bindings.length(); k++) {
+                if (bound.bindings[k].is_valid()) { known.bindings.add(bound.params[k], bound.bindings[k]); }
+            }
+            bound.unify(this.ctx.type_resolver.reduce_projections(known.resolved(callable[i].signature), false), called);
+        }
+    }
+
+    /// Whether a bound on a parameter bound already names one that is not:
+    /// whether its subject has the trait, and so what that one is, is the
+    /// bound's to judge.
+    private leaves_open(&this, function_: &GenericFunction, bound: &InferCtx) -> boolean {
+        const known: HeadUnifier = this.with_arguments(function_, &bound.bindings);
+        for (mut i: i64 = 0; i < function_.bounds.length(); i++) {
+            const clause: &HeadBound = &function_.bounds[i];
+            if (known.is_open(clause.subject)) { continue; }
+            for (mut k: i64 = 0; k < clause.trait_arguments.length(); k++) { if (known.is_open(clause.trait_arguments[k])) { return true; } }
+            for (mut k: i64 = 0; k < clause.associated.length(); k++) { if (known.is_open(clause.associated[k])) { return true; } }
+        }
+        return false;
+    }
+
+    // ---- A call ----
+
+    /// The type arguments of the call at `span`, of `function_` by what is
+    /// written at `callee`, with `arguments` of the types `given`; refused
+    /// where they disagree, where nothing binds one, and where they do not
+    /// meet the where-clause.  `written` are those the call writes, by
+    /// `spans`.
+    arguments_bound(&this, function_: &GenericFunction, written: &[TypeRef], spans: &[HirTypeId], arguments: &[HirExpressionId],
+                    given: &[TypeRef], expected: TypeRef, span: SourceSpan, callee: SourceSpan) -> TypeArguments {
+        mut bound: [TypeRef] = [];
+        bound.append(written);
+        if (!BodyChecker::binds_every(function_, written)) {
+            const found: CallInference = this.infer(function_, written, arguments, given, expected);
+            mut names: [string] = [];
+            names.append(&function_.names);
+            const use: GenericUse = GenericUse {
+                name: function_.name, parameters: names, span: span, callee: callee, written: this.type_spans(spans),
+            };
+            if (found.conflict_argument >= 0) {
+                this.type_arguments().conflict(&use, this.owner.expression(arguments[found.conflict_argument]).span, &found);
+                return TypeArguments::Refused;
+            }
+            if (!found.all_bound()) {
+                if (given.contains(&TypeRef::invalid())) { return TypeArguments::Waits; }
+                // A method's parameter left open in a generic body is each
+                // copy's to bind, and an argument that does not fit is that
+                // parameter's to refuse.
+                if (function_.is_method && (this.is_open || found.unjudged || !this.takes_its_own(function_, given))) { return TypeArguments::Waits; }
+                if (arguments.is_empty() && function_.is_implicit && !expected.is_valid()) {
+                    this.type_arguments().implicit_without_expected(&use);
+                } else if (arguments.is_empty() || function_.is_method) {
+                    this.type_arguments().unbound(&use, arguments.length(), found.first_unbound());
+                } else if (found.misfit >= 0) {
+                    const misfit: HirExpressionId = arguments[found.misfit];
+                    const wanted: TypeRef = function_.parameters[found.misfit];
+                    this.refusals.mismatch(ErrorCode::E0214_ARGUMENT_MISMATCH, this.owner.expression(misfit).span, wanted,
+                        this.ctx.type_resolver.message_display(wanted), given[found.misfit], CallRefusals::not_as_declared(found.misfit),
+                        SourceSpan::none(), &Option::Some(this.written_value(misfit)));
+                } else if (found.unjudged) {
+                    return if (this.refuse_unmet(function_, &found.bindings, span)) { TypeArguments::Refused } else { TypeArguments::Waits };
+                } else { this.type_arguments().unbound_by_arguments(&use); }
+                return TypeArguments::Refused;
+            }
+            bound = found.bindings;
+        }
+        if (!this.is_open) {
+            for (mut i: i64 = 0; i < bound.length(); i++) {
+                if (this.ctx.type_arena.contains_generic_param(bound[i])) { return TypeArguments::Waits; }
+            }
+        }
+        return TypeArguments::Bound(bound);
+    }
+
+    /// Whether each parameter of `function_` that names no type parameter of
+    /// its own is given its very type.
+    private takes_its_own(&this, function_: &GenericFunction, given: &[TypeRef]) -> boolean {
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            if (given[i] != function_.parameters[i] && !this.names_own(function_, function_.parameters[i])) { return false; }
+        }
+        return true;
+    }
+
+    /// Hold the array literals among `arguments` to the parameters `wanted`
+    /// that their numbers now have: `[1, 2]` for a `[T]` that another
+    /// argument makes an `[i64]` is one.  One holding a number its parameter
+    /// is not keeps its own type.
+    settle_literals(mut &this, arguments: &[HirExpressionId], given: mut &[TypeRef], wanted: &[TypeRef]) -> void {
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            if (!this.is_array_literal(arguments[i]) || !this.is_unsuffixed_number(arguments[i]) || given[i] == wanted[i]) { continue; }
+            if (this.ctx.type_arena.contains_generic_param(wanted[i]) || !this.fits_numbers(arguments[i], wanted[i])) { continue; }
+            given[i] = this.expression(arguments[i], wanted[i]);
+        }
+    }
+
+    /// Whether each number in `id` can be what it fills in `ty`: an integer
+    /// any number, a real one only a real one.
+    private fits_numbers(&this, id: HirExpressionId, ty: TypeRef) -> boolean {
+        match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Array(held) => {
+                const element: TypeRef = this.inference_rules().filled_by_elements(ty);
+                match (&held) {
+                    HirArray::Elements(values) => {
+                        for (mut i: i64 = 0; i < values.length(); i++) { if (!this.fits_numbers(values[i], element)) { return false; } }
+                        return true;
+                    }
+                    HirArray::Repeat(value, _) => { return this.fits_numbers(value, element); }
+                }
+            }
+            HirExpressionKind::Unary(_, operand)       => { return this.fits_numbers(operand, ty); }
+            HirExpressionKind::Binary(_, left, right)  => { return this.fits_numbers(left, ty) && this.fits_numbers(right, ty); }
+            HirExpressionKind::Literal(literal)        => { return literal.kind != LiteralKind::Float || this.ctx.type_arena.kind_of(ty) == TypeKind::Float; }
+            _                                          => { return true; }
+        }
+    }
+
+    // ---- The where-clause ----
+
+    /// Refuse a use of `function_` at `span` whose type arguments
+    /// `arguments`, an invalid one not known, do not meet its where-clause;
+    /// whether it was refused.
+    refuse_unmet(&this, function_: &GenericFunction, arguments: &[TypeRef], span: SourceSpan) -> boolean {
+        match (this.meets_bounds(function_, arguments)) {
+            BoundsAnswer::Unmet(unmet) => {
+                this.type_arguments().unmet_bound(function_.name, function_.declared, &unmet, span, &this.traits());
+                return true;
+            }
+            BoundsAnswer::Uncallable(unmet) => {
+                this.type_arguments().unmet_callable_bound(function_.name, function_.declared, &unmet, span);
+                return true;
+            }
+            _ => { return false; }
+        }
+    }
+
+    /// Whether the type arguments `arguments` of `function_` meet its
+    /// where-clause.  What still names a parameter not known is left to
+    /// where it is.
+    meets_bounds(&this, function_: &GenericFunction, arguments: &[TypeRef]) -> BoundsAnswer {
+        const known: HeadUnifier = this.with_arguments(function_, arguments);
+        mut answer: BoundsAnswer = BoundsAnswer::Met;
+        for (mut i: i64 = 0; i < function_.bounds.length(); i++) {
+            const bound: &HeadBound = &function_.bounds[i];
+            if (known.is_open(bound.subject)) { continue; }
+            const asked: HeadBound = this.bound_at(bound, &known);
+            if (this.ctx.type_arena.contains_generic_param(asked.subject)) {
+                if (this.owner.origin == HirOrigin::Written && !this.is_given(&asked, 0)) { answer = BoundsAnswer::Undecided; }
+                continue;
+            }
+            if (this.has_trait(function_, bound, &asked)) { continue; }
+            const unmet: UnmetBound = UnmetBound {
+                subject: asked.subject, trait_def: bound.definition, trait_shown: this.trait_as_asked(bound, &known, asked.subject), span: bound.trait_span,
+            };
+            if (!function_.is_method || this.names_own(function_, bound.subject)) { return BoundsAnswer::Unmet(unmet); }
+            if (Str::new(function_.owned[i]).is_empty()) { answer = BoundsAnswer::Undecided; continue; }
+            return BoundsAnswer::Unavailable(function_.owned[i], unmet);
+        }
+        for (mut i: i64 = 0; i < function_.callable.length(); i++) {
+            const bound: &CallableBound = &function_.callable[i];
+            if (known.is_open(bound.subject) || known.is_open(bound.signature)) { continue; }
+            const subject: TypeRef = this.ctx.type_resolver.reduce_projections(known.resolved(bound.subject), false);
+            const required: TypeRef = this.ctx.type_resolver.reduce_projections(known.resolved(bound.signature), false);
+            if (!subject.is_valid() || !required.is_valid() || this.ctx.type_arena.contains_generic_param(subject)
+                    || this.ctx.type_arena.contains_generic_param(required) || this.ctx.type_resolver.call_signature_of(subject) == required) {
+                continue;
+            }
+            return BoundsAnswer::Uncallable(UnmetCallableBound {
+                parameter: this.ctx.type_resolver.message_display(bound.subject), subject: subject, required: required, span: bound.span,
+            });
+        }
+        return answer;
+    }
+
+    /// `bound` with the parameters `known` binds put in; an argument of the
+    /// trait still open is invalid.
+    private bound_at(&this, bound: &HeadBound, known: &HeadUnifier) -> HeadBound {
+        return HeadBound {
+            subject:         this.ctx.type_resolver.reduce_projections(known.resolved(bound.subject), false),
+            definition:      bound.definition,
+            trait_arguments: this.ctx.type_resolver.settled(&bound.trait_arguments, known),
+            associated:      this.ctx.type_resolver.settled(&bound.associated, known),
+            span:            bound.span,
+            trait_span:      bound.trait_span,
+        };
+    }
+
+    /// Whether the subject of `asked`, which names no type parameter, has
+    /// its trait; `bound` is that of `function_` it was asked for.  A trait
+    /// at an argument that does name one is had where some implementation is
+    /// for the subject.
+    private has_trait(&this, function_: &GenericFunction, bound: &HeadBound, asked: &HeadBound) -> boolean {
+        const traits: TraitChecker = this.traits();
+        const subject: TypeRef = asked.subject;
+        // What a thread a scope spawned borrows outlives it.
+        const scope: DefId = this.ctx.generic_registry.wellknown(LangItem::ThreadScope);
+        if (scope.is_valid() && this.ctx.defs.parent_of(function_.definition) == scope && traits.is_thread_safety_trait(asked.definition)) {
+            return traits.thread_safe_structurally(subject);
+        }
+        if (asked.associated.is_empty() && traits.judged_by_type(subject, asked.definition, &asked.trait_arguments, null)) {
+            return traits.type_implements_trait(subject, asked.definition, 0);
+        }
+        if (this.ctx.type_arena.kind_of(subject) == TypeKind::Object) { return traits.type_implements_trait(subject, asked.definition, 0); }
+        if (this.names_parameter(&asked.trait_arguments) || this.names_parameter(&asked.associated)) {
+            return !function_.variables.contains(&bound.subject)
+                || this.ctx.generic_registry.has_head_for(asked.definition, subject, this.ctx.intern_table);
+        }
+        return traits.recorded_implementation(asked.definition, &asked.trait_arguments, &asked.associated, subject, 0);
+    }
+
+    private names_parameter(&this, types: &[TypeRef]) -> boolean {
+        for (mut i: i64 = 0; i < types.length(); i++) {
+            if (!types[i].is_valid() || this.ctx.type_arena.contains_generic_param(types[i])) { return true; }
+        }
+        return false;
+    }
+
+    /// The trait `bound` names as it is required of `subject`,
+    /// `From<OtherError>`, a parameter `known` does not bind by its name.  A
+    /// trailing argument that its parameter's default gives the subject is
+    /// left out, as a use on the subject leaves it out.
+    private trait_as_asked(&this, bound: &HeadBound, known: &HeadUnifier, subject: TypeRef) -> string {
+        mut arguments: [TypeRef] = [];
+        for (mut i: i64 = 0; i < bound.trait_arguments.length(); i++) { arguments.push(known.resolved(bound.trait_arguments[i])); }
+        if (bound.associated.is_empty()) {
+            while (!arguments.is_empty()) {
+                mut before: [TypeRef] = [];
+                for (mut i: i64 = 0; i < arguments.length() - 1; i++) { before.push(arguments[i]); }
+                const filled: [TypeRef] = this.ctx.type_resolver.written_trait_arguments(this.program, bound.definition, before, subject);
+                if (filled.length() < arguments.length() || filled[arguments.length() - 1] != arguments[arguments.length() - 1]) { break; }
+                arguments.truncate(arguments.length() - 1);
+            }
+        }
+        for (mut i: i64 = 0; i < bound.associated.length(); i++) { arguments.push(known.resolved(bound.associated[i])); }
+        const name: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(bound.definition));
+        if (arguments.is_empty()) { return name; }
+        mut shown: [string] = [];
+        for (mut i: i64 = 0; i < arguments.length(); i++) { shown.push(this.ctx.type_resolver.message_display(arguments[i])); }
+        return f"{name}<{shown.join(", ")}>".into_raw();
+    }
+
+    // ---- What the body's own bounds give ----
+
+    /// Whether the subject of `asked`, which names a type parameter, has its
+    /// trait in every copy of the body: a parameter of the body by a bound
+    /// in scope, and an instance over one by an implementation whose own
+    /// where-clause those give.  Any other is left to the copy that makes it
+    /// a type, as is a trait a type has by its shape.
+    private is_given(&this, asked: &HeadBound, depth: i32) -> boolean {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const parameter: GenericParamType* = arena.generic_param_or_null(asked.subject);
+        if (parameter != null) {
+            if (arena.is_this_placeholder(parameter) || !this.scope.lookup_binding(parameter.param_sym).is_valid()) { return true; }
+            return this.is_given_to_every_type(asked) || this.is_bounded_by(asked, parameter);
+        }
+        if (arena.kind_of(asked.subject) != TypeKind::InstantiatedType || this.traits().is_structural_marker(asked.definition)) { return true; }
+        // A chain of bounds that never ends has no answer, and is reported
+        // where the where-clause takes the step.
+        if (depth >= BOUND_STEP_BUDGET) { return true; }
+        const heads: [const TraitImplHead*] = this.ctx.generic_registry.recorded_candidates(asked.definition, asked.subject);
+        for (mut i: i64 = 0; i < heads.length(); i++) {
+            match (&heads[i].terms) {
+                Option::Some(terms) => {
+                    match (this.ctx.type_resolver.head_bound_to(&terms, asked.subject, &asked.trait_arguments)) {
+                        Option::Some(unifier) => { if (this.are_given(&terms.bounds, &unifier, depth + 1)) { return true; } }
+                        Option::None          => { }
+                    }
+                }
+                Option::None => { }
+            }
+        }
+        return false;
+    }
+
+    /// Whether each of `bounds`, an implementation's whose parameters stand
+    /// for what `unifier` binds them to, holds in every copy of the body.
+    private are_given(&this, bounds: &[HeadBound], unifier: &HeadUnifier, depth: i32) -> boolean {
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            if (unifier.is_open(bounds[i].subject)) { continue; }
+            const asked: HeadBound = this.bound_at(&bounds[i], unifier);
+            if (this.ctx.type_arena.contains_generic_param(asked.subject) && !this.is_given(&asked, depth)) { return false; }
+        }
+        return true;
+    }
+
+    /// Whether an implementation for every type, with no where-clause, is of
+    /// the trait `asked` names at its arguments.
+    private is_given_to_every_type(&this, asked: &HeadBound) -> boolean {
+        const heads: &[TraitImplHead] = &this.ctx.generic_registry.blanket_heads;
+        for (mut i: i64 = 0; i < heads.length(); i++) {
+            if (heads[i].trait_id != asked.definition) { continue; }
+            match (&heads[i].terms) {
+                Option::Some(terms) => {
+                    if (terms.bounds.is_empty()
+                            && this.ctx.type_resolver.head_bound_to(&terms, asked.subject, &asked.trait_arguments).is_some()) { return true; }
+                }
+                Option::None => { }
+            }
+        }
+        return false;
+    }
+
+    /// Whether a bound in scope gives `parameter` the trait `asked` names, by
+    /// itself or as a trait it inherits.
+    private is_bounded_by(&this, asked: &HeadBound, parameter: GenericParamType*) -> boolean {
+        const bounds: [HirParameterBound] = this.program.bounds_of(parameter.param_sym);
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            if (!this.is_in_scope(bounds[i].owner)) { continue; }
+            const given: &HirTraitReference = this.program.bounding_trait(bounds[i]);
+            if (!given.definition.is_valid() || !this.traits().recorded_traits_from(given.definition).contains(&asked.definition)) { continue; }
+            const writer: &HirOwner = this.program.owner(bounds[i].owner);
+            mut written: [TypeRef] = [];
+            for (mut k: i64 = 0; k < given.arguments.length(); k++) {
+                written.push(this.ctx.type_resolver.resolve_written(this.program, writer, given.arguments[k], &this.scope));
+            }
+            const count: i64 = this.ctx.type_resolver.trait_parameter_count(given.definition);
+            mut associated: [TypeRef] = [];
+            for (mut k: i64 = count; k < written.length(); k++) { associated.push(written[k]); }
+            written.truncate(count);
+            const own: [TypeRef] = this.ctx.type_resolver.written_trait_arguments(this.program, given.definition, written, asked.subject);
+            const along: [TypeRef] = this.ctx.type_resolver.recorded_trait_arguments(given.definition, &own, asked.subject, asked.definition);
+            if (!BodyChecker::agree(&along, &asked.trait_arguments)) { continue; }
+            if (asked.associated.is_empty() || (given.definition == asked.definition && BodyChecker::agree(&associated, &asked.associated))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether the where-clause of `writer` holds in the body: the body's
+    /// own, and those of what holds it.
+    private is_in_scope(&this, writer: OwnerId) -> boolean {
+        if (writer == this.results.owner) { return true; }
+        return match (&this.program.owner(writer).item.kind) {
+            HirItemKind::Function(_) | HirItemKind::Intrinsic(_) => { false }
+            _                                                    => { true }
+        };
+    }
+
+    /// Whether two lists of arguments are the same where both say one.
+    private static agree(first: &[TypeRef], second: &[TypeRef]) -> boolean {
+        for (mut i: i64 = 0; i < first.length() && i < second.length(); i++) {
+            if (first[i].is_valid() && second[i].is_valid() && first[i] != second[i]) { return false; }
+        }
+        return true;
+    }
+
+    // ---- A call of a function ----
+
+    /// Check the call `id` by `callee` of `function_`, the function `path`
+    /// names there.
+    call_of_generic(mut &this, id: HirExpressionId, callee: HirExpressionId, path: &HirPath, function_: &GenericFunction,
+                    arguments: &[HirExpressionId], expected: TypeRef) -> TypeRef {
+        const span: SourceSpan = this.owner.expression(id).span;
+        mut written: [TypeRef] = [];
+        match (this.written_arguments(function_, function_.name, &path.arguments, span)) {
+            TypeArguments::Bound(named) => { written = named; }
+            TypeArguments::Waits        => { return this.wait(id, "call"); }
+            TypeArguments::Refused      => { this.arguments_for(arguments, &[]); return TypeRef::invalid(); }
+        }
+        const given: [TypeRef] = this.own_arguments(function_, arguments, &this.expected_of(function_, &written));
+        return this.call_at_arguments(id, callee, path, function_, &written, arguments, given, expected);
+    }
+
+    /// Check each of `arguments` of a call of `function_` where the types
+    /// `wanted` are expected; their types.
+    own_arguments(mut &this, function_: &GenericFunction, arguments: &[HirExpressionId], wanted: &[TypeRef]) -> [TypeRef] {
+        mut given: [TypeRef] = this.arguments_for(arguments, wanted);
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            if (given[i].is_valid() && !wanted[i].is_valid()) { given[i] = this.as_growable(arguments[i], given[i], function_.parameters[i]); }
+        }
+        return given;
+    }
+
+    /// Check the call `id` by `callee` of `function_`, its `arguments` of the
+    /// types `given` and `written` the type arguments it writes.
+    private call_at_arguments(mut &this, id: HirExpressionId, callee: HirExpressionId, path: &HirPath, function_: &GenericFunction,
+                              written: &[TypeRef], arguments: &[HirExpressionId], given: [TypeRef], expected: TypeRef) -> TypeRef {
+        const span: SourceSpan = this.owner.expression(id).span;
+        mut bound: [TypeRef] = [];
+        match (this.arguments_bound(function_, written, &path.arguments, arguments, &given, expected, span, this.owner.expression(callee).span)) {
+            TypeArguments::Bound(found) => { bound = found; }
+            TypeArguments::Waits        => { return this.wait(id, "call"); }
+            TypeArguments::Refused      => { return TypeRef::invalid(); }
+        }
+        // A call that does not meet the where-clause has a type all the
+        // same, so a use of its value is not refused for it.
+        this.refuse_unmet(function_, &bound, span);
+        match (this.meets_bounds(function_, &bound)) {
+            BoundsAnswer::Undecided => { return this.wait(id, "bound"); }
+            _                       => { }
+        }
+        const signature: TypeRef = this.instance_signature(function_, &bound);
+        const called: FunctionType* = this.signature_rules().function(signature);
+        if (!called.return_type.is_valid() || (!this.is_open && this.ctx.type_arena.contains_generic_param(called.return_type))) {
+            return this.wait(id, "call");
+        }
+        mut passed: [TypeRef] = given;
+        this.settle_literals(arguments, &passed, &called.param_types);
+        this.give_arguments(arguments, &passed, &called.param_types);
+        this.results.functions.insert(callee.index, function_.entry);
+        this.results.arguments.insert(callee.index, bound);
+        this.results.expressions[callee.index as i64] = signature;
+        return called.return_type;
+    }
+
+    /// Check the call `id` by `callee` of one of several functions of a
+    /// name, `generic` those that have type parameters and take as many
+    /// arguments and `plain` the signatures of the others that do; none where a
+    /// plain one takes the arguments exactly.
+    call_among_generic(mut &this, id: HirExpressionId, callee: HirExpressionId, path: &HirPath, generic: &[GenericFunction], plain: &[TypeRef],
+                       arguments: &[HirExpressionId], expected: TypeRef) -> Option<TypeRef> {
+        mut signatures: [TypeRef] = [];
+        signatures.append(plain);
+        for (mut i: i64 = 0; i < generic.length(); i++) {
+            const none: [TypeRef] = [];
+            signatures.push(this.ctx.type_arena.get_function(generic[i].result, this.expected_of(&generic[i], &none), false));
+        }
+        const given: [TypeRef] = this.arguments_for(arguments, &this.signature_rules().agreed_parameters(&signatures, arguments.length()));
+        if (given.contains(&TypeRef::invalid())) { return Option::Some(this.wait(id, "call")); }
+        if (path.arguments.is_empty() && this.signature_rules().selected_among(plain, &given) >= 0) { return Option::None; }
+        mut chosen: i64 = -1;
+        for (mut i: i64 = 0; i < generic.length(); i++) {
+            if (!path.arguments.is_empty() && path.arguments.length() != generic[i].variables.length()) { continue; }
+            match (this.written_arguments(&generic[i], generic[i].name, &path.arguments, this.owner.expression(id).span)) {
+                TypeArguments::Bound(written) => {
+                    if (!this.fits(&generic[i], &written, arguments, &given, expected)) { continue; }
+                    // Two that fit tie, and neither is called.
+                    if (chosen >= 0) { return Option::Some(this.wait(id, "call")); }
+                    chosen = i;
+                }
+                _ => { return Option::Some(this.wait(id, "call")); }
+            }
+        }
+        if (chosen < 0) { return Option::Some(this.wait(id, "call")); }
+        match (this.written_arguments(&generic[chosen], generic[chosen].name, &path.arguments, this.owner.expression(id).span)) {
+            TypeArguments::Bound(written) => {
+                return Option::Some(this.call_at_arguments(id, callee, path, &generic[chosen], &written, arguments, given, expected));
+            }
+            _ => { return Option::Some(this.wait(id, "call")); }
+        }
+    }
+
+    /// Whether `function_`, one of several of its name, takes `arguments` of
+    /// the types `given` exactly, by type arguments that meet its
+    /// where-clause.
+    private fits(&this, function_: &GenericFunction, written: &[TypeRef], arguments: &[HirExpressionId], given: &[TypeRef], expected: TypeRef) -> boolean {
+        mut bound: [TypeRef] = [];
+        bound.append(written);
+        if (!BodyChecker::binds_every(function_, written)) {
+            const found: CallInference = this.infer(function_, written, arguments, given, expected);
+            if (found.conflict_argument >= 0 || !found.all_bound()) { return false; }
+            bound = found.bindings;
+        }
+        const called: FunctionType* = this.signature_rules().function(this.instance_signature(function_, &bound));
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            if (this.signature_rules().takes_exactly(called.param_types[i], given[i])) { continue; }
+            if (!this.is_unsuffixed_number(arguments[i]) || !this.inference_rules().literal_adopts(called.param_types[i])) { return false; }
+        }
+        return match (this.meets_bounds(function_, &bound)) {
+            BoundsAnswer::Met | BoundsAnswer::Undecided => { true }
+            _                                           => { false }
+        };
+    }
+
+    // ---- A function as a value ----
+
+    /// Check `id`, the generic function `function_` that `path` names as a
+    /// value where one of type `expected` is: the instance whose type
+    /// arguments are written, or that the function type expected binds.
+    generic_value(mut &this, id: HirExpressionId, path: &HirPath, function_: &GenericFunction, expected: TypeRef) -> TypeRef {
+        const span: SourceSpan = this.owner.expression(id).span;
+        if (!path.arguments.is_empty() && path.arguments.length() != function_.variables.length()) { return this.wait(id, "path"); }
+        mut written: [TypeRef] = [];
+        match (this.written_arguments(function_, function_.name, &path.arguments, span)) {
+            TypeArguments::Bound(named) => { written = named; }
+            TypeArguments::Waits        => { return this.wait(id, "path"); }
+            TypeArguments::Refused      => { return TypeRef::invalid(); }
+        }
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        mut variables: [TypeRef] = [];
+        variables.append(&function_.variables);
+        mut bound: InferCtx = InferCtx::for_template(arena, variables);
+        for (mut i: i64 = 0; i < written.length(); i++) { bound.bind_slot(i, written[i]); }
+        if (arena.kind_of(expected) == TypeKind::Function && (this.is_open || !arena.contains_generic_param(expected))) {
+            bound.unify(this.ctx.decl_index.entry_signature(function_.entry), expected);
+        }
+        for (mut i: i64 = 0; i < bound.bindings.length(); i++) {
+            if (bound.bindings[i].is_valid()) { continue; }
+            const shown: string = if (path.arguments.is_empty()) { this.ctx.source_text(span) } else { function_.name };
+            this.type_arguments().undecided_value(function_.names[i], shown, fmt::format("%s::<...>", shown).into_raw(), span);
+            return TypeRef::invalid();
+        }
+        this.refuse_unmet(function_, &bound.bindings, span);
+        match (this.meets_bounds(function_, &bound.bindings)) {
+            BoundsAnswer::Undecided => { return this.wait(id, "bound"); }
+            _                       => { }
+        }
+        const signature: TypeRef = this.instance_signature(function_, &bound.bindings);
+        this.results.functions.insert(id.index, function_.entry);
+        this.results.arguments.insert(id.index, bound.bindings);
+        return signature;
+    }
+}

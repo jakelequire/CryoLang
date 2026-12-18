@@ -66,6 +66,7 @@ import compiler::typeck::formats::{ FormatArgument, FormatCheck };
 import compiler::typeck::methods::{ MethodRefusals, MethodRules, MissingMethod, OfferedImplementation, OfferedMethod, WrittenMethodCall };
 import compiler::typeck::places::{ PlaceAccess, ReadOnlyCause };
 import compiler::typeck::signatures::{ ArgumentFit, CallRefusals, SignatureRules };
+import compiler::typeck::type_arguments::{ CallInference, GenericUse, InferenceRules, TypeArgumentRefusals, UnmetBound, UnmetCallableBound };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::diag::source_span::{ SourceSpan };
@@ -172,47 +173,6 @@ type struct ArgCandidates {
     static new(argc: i64) -> ArgCandidates {
         return ArgCandidates { argc: argc, name_seen: 0, uniq_arity: -1, count: 0,
                                variadic: false, params: [], declarations: [] };
-    }
-}
-
-/// What inferring a generic call's type arguments found: a binding per
-/// parameter (invalid where none was found), or the argument whose type
-/// conflicts with what an earlier one bound, and the first argument whose
-/// type does not have its parameter's shape (`[u64; 4]` for `&[T; 3]`).
-/// An argument whose type is not known - one an earlier error left
-/// untyped, or one inference does not read - leaves the inference
-/// `unjudged`: such an argument may be what binds a parameter left open,
-/// so nothing can be said about the call from the rest.
-type struct CallInference {
-    bindings:          [TypeRef];
-    conflict_argument: i64;
-    conflict_from:     TypeRef;
-    conflict_to:       TypeRef;
-    misfit:            i64;
-    unjudged:          boolean;
-    /// Whether the binding the conflicting argument disagrees with is one
-    /// the call's own type arguments write, rather than one an earlier
-    /// argument bound.
-    conflict_written:  boolean;
-
-    static new() -> CallInference {
-        return CallInference {
-            bindings: [], conflict_argument: -1, conflict_from: TypeRef::invalid(),
-            conflict_to: TypeRef::invalid(), misfit: -1, unjudged: false, conflict_written: false,
-        };
-    }
-
-    /// Whether every parameter was bound.
-    all_bound(&this) -> boolean {
-        return this.first_unbound() < 0;
-    }
-
-    /// The position of the first parameter left unbound; -1 when none is.
-    first_unbound(&this) -> i64 {
-        for (mut i: i64 = 0; i < this.bindings.length(); i++) {
-            if (!this.bindings[i].is_valid()) { return i; }
-        }
-        return -1;
     }
 }
 
@@ -1903,47 +1863,14 @@ type struct CallResolver {
         if (dynamic.is_valid()) { arg.set_resolved_type(dynamic); }
     }
 
-    /// True when `t` bottoms out fully concrete (no open generic/bounded param,
-    /// not void/unit) - mirrors mono's `infer_type_is_concrete` for the E0214 gate.
-    free_infer_type_concrete(&this, t: TypeRef) -> boolean {
-        if (!t.is_valid()) { return false; }
-        const ty: Type* = this.arena.lookup(t);
-        if (ty == null) { return false; }
-        if (ty.kind == TypeKind::GenericParam)     { return false; }
-        if (ty.kind == TypeKind::FunctionTemplate) { return false; }
-        if (ty.kind == TypeKind::Function)         { return false; }
-        if (ty.kind == TypeKind::Unit)             { return false; }
-        if (ty.kind == TypeKind::Void)             { return false; }
-        if (ty.kind == TypeKind::Pointer)   { return this.free_infer_type_concrete(ty.as_pointer().pointee); }
-        if (ty.kind == TypeKind::Reference) { return this.free_infer_type_concrete(ty.as_reference().referent); }
-        if (ty.kind == TypeKind::Array)     { return this.free_infer_type_concrete(ty.as_array().element); }
-        if (ty.kind == TypeKind::Optional)  { return this.free_infer_type_concrete(ty.as_optional().wrapped); }
-        if (ty.kind == TypeKind::InstantiatedType) {
-            if (!ty.as_instantiated().has_resolved_type()) { return false; }
-        }
-        return true;
-    }
-
     /// What a polymorphic literal argument's own literals fill in `ty` (a
     /// parameter's type, or the argument's): `ty` itself for a scalar, its
     /// element for an array literal in `[T]` or `[T; N]`.
     literal_slot(&this, ty: TypeRef, arg: ExpressionNode*) -> TypeRef {
-        if (ExpressionNode::array_of(arg) == null) { return ty; }
-        const dynamic_elem: TypeRef = this.arena.default_array_element(ty);
-        if (dynamic_elem.is_valid()) { return dynamic_elem; }
-        const t: Type* = this.arena.lookup(ty);
-        if (t != null && t.kind == TypeKind::Array) { return t.as_array().element; }
-        return ty;
+        return if (ExpressionNode::array_of(arg) == null) { ty } else { this.inference_rules().filled_by_elements(ty) };
     }
 
-    /// Whether a polymorphic numeric literal can adopt the concrete binding `bnd`
-    /// already pinned for its generic param (any numeric / enum binding; not str/bool/struct).
-    literal_adopts_binding(&this, bnd: TypeRef) -> boolean {
-        if (!bnd.is_valid()) { return false; }
-        const ty: Type* = this.arena.lookup(bnd);
-        if (ty == null) { return false; }
-        return ty.kind == TypeKind::Int || ty.kind == TypeKind::Float || ty.kind == TypeKind::Enum;
-    }
+    inference_rules(&this) -> InferenceRules { return InferenceRules { arena: this.arena }; }
 
     /// Whether a call argument's `resolved_type` is authoritative enough pre-mono
     /// to drive an inference conflict / bound error.
@@ -1957,7 +1884,7 @@ type struct CallResolver {
     /// param in a concrete body's call type means inference has not finished.
     ///
     /// This only decides whether the argument may BIND. Both callers gate their
-    /// conflict report on `free_infer_type_concrete` for each side separately,
+    /// conflict report on `InferenceRules::is_known` for each side separately,
     /// so admitting an abstract type here cannot turn into a spurious E0214.
     free_infer_arg_reliable(&this, arg: ExpressionNode*) -> boolean {
         if (arg == null) { return false; }
@@ -2035,10 +1962,11 @@ type struct CallResolver {
             const inference: CallInference = this.infer_call_bindings(call, entry, tmpl_decl, &bindings);
             if (inference.conflict_argument < 0 && !inference.all_bound() && call.arguments.length() == 0) {
                 if (tmpl.is_implicit && !this.state.expected_type.is_valid()) {
-                    this.emit_free_cannot_infer(call_e, call, tmpl.name);
+                    this.diag.type_arguments().implicit_without_expected(
+                        &this.generic_use(call_e.span, call.callee.span, tmpl, &call.generic_args));
                 } else {
-                    this.report_unbound_type_parameter(call_e.span, call.callee, 0, &call.generic_args, tmpl,
-                        inference.first_unbound());
+                    this.diag.type_arguments().unbound(
+                        &this.generic_use(call_e.span, call.callee.span, tmpl, &call.generic_args), 0, inference.first_unbound());
                     *refused = true;
                 }
                 return TypeRef::invalid();
@@ -2513,13 +2441,11 @@ type struct CallResolver {
             ictx.conflict_to   = TypeRef::invalid();
             const fits: boolean = ictx.unify(param.resolved_type, actual);
             if (ictx.conflict_from.is_valid() && ictx.conflict_to.is_valid()
-                    && this.free_infer_type_concrete(ictx.conflict_from)
-                    && this.free_infer_type_concrete(ictx.conflict_to)) {
-                inference.conflict_argument = i;
-                inference.conflict_from = ictx.conflict_from;
-                inference.conflict_to = ictx.conflict_to;
+                    && this.inference_rules().is_known(ictx.conflict_from)
+                    && this.inference_rules().is_known(ictx.conflict_to)) {
                 const slot: i64 = ictx.binding_index(param.resolved_type);
-                inference.conflict_written = slot >= 0 && slot < written.length() && written[slot].is_valid();
+                inference.conflict(i, ictx.conflict_from, ictx.conflict_to,
+                    slot >= 0 && slot < written.length() && written[slot].is_valid());
                 return inference;
             }
             if (!fits && !ictx.conflict_from.is_valid()) {
@@ -2531,7 +2457,7 @@ type struct CallResolver {
                 // own parameters - is a misfit for a parameter it does not
                 // fit (`Wrap<T>` for `mut Wrap<U>*`).
                 const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(actual);
-                const judged: boolean = this.free_infer_type_concrete(actual) || this.symbolic.symbolic_names_one_type(actual);
+                const judged: boolean = this.inference_rules().is_known(actual) || this.symbolic.symbolic_names_one_type(actual);
                 if (!judged || (template != null && template.base_type == actual)) {
                     inference.unjudged = true;
                 } else if (inference.misfit < 0) {
@@ -2560,11 +2486,9 @@ type struct CallResolver {
             const f_idx: i64 = ictx.binding_index(this.literal_slot(param.resolved_type, arg));
             if (f_idx >= 0 && ictx.bindings[f_idx].is_valid()) {
                 const bnd: TypeRef = ictx.bindings[f_idx];
-                if (this.free_infer_type_concrete(bnd) && !this.literal_adopts_binding(bnd)) {
-                    inference.conflict_argument = i;
-                    inference.conflict_from = bnd;
-                    inference.conflict_to = this.literal_slot(lit_actual, arg);
-                    inference.conflict_written = f_idx < written.length() && written[f_idx].is_valid();
+                if (this.inference_rules().is_known(bnd) && !this.inference_rules().literal_adopts(bnd)) {
+                    inference.conflict(i, bnd, this.literal_slot(lit_actual, arg),
+                        f_idx < written.length() && written[f_idx].is_valid());
                     return inference;
                 }
                 continue;
@@ -2618,53 +2542,24 @@ type struct CallResolver {
         return this.infer_free_call_bindings(call, entry, tmpl_decl, &written);
     }
 
-    emit_free_call_bound_failure(mut &this, at: SourceSpan, tmpl_decl: DeclarationNode*,
-                                 tref: const TraitRef*, concrete: TypeRef, trait_name: SymbolStr) -> void {
-        const tmpl: FunctionDecl* = DeclarationNode::fn_of(tmpl_decl);
-        const trait_str: string = this.intern.resolve(trait_name);
-        const fn_str:    string = this.intern.resolve(tmpl.name);
-        const conc_str:  string = this.ctx.type_resolver.message_display(concrete);
-        mut d: Diagnostic = Diagnostic::error(
-            ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
-            fmt::format("the trait bound `%s: %s` is not satisfied", conc_str, trait_str));
-        d = d.at(at);
-        d = d.also_at_in(tref.span, tmpl_decl.name_span, fmt::format("required by this bound in `%s`", fn_str));
-        d = d.with_note(this.trait_checker().bound_failure_note(concrete, tref.definition(), trait_str, conc_str));
-        d = d.help(this.trait_checker().bound_failure_help(concrete, tref.definition(), trait_str, conc_str,
-            fmt::format("implement `%s` for `%s`, or pass an argument of a type that already does",
-                trait_str, conc_str).into_raw()));
-        this.ctx.emit_diagnostic(d);
-    }
-
-    emit_free_cannot_infer(mut &this, call_e: ExpressionNode*, call: CallExpr*, fn_name: SymbolStr) -> void {
-        const fn_str: string = this.intern.resolve(fn_name);
-        mut d: Diagnostic = Diagnostic::error(
-            ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
-            fmt::format("cannot infer the type argument for `%s`", fn_str));
-        d = d.at(call_e.span);
-        d = d.with_note("`![implicit]` recovers the type argument from the expected type, but this call is not in a typed context (e.g. a `const x: T = ...` initializer)");
-        d = d.help(fmt::format("write the type argument explicitly, `%s::<T>(...)`", fn_str));
-        d = d.suggest(CallResolver::type_arguments_fix(call.callee.span, "T"));
-        this.ctx.emit_diagnostic(d);
-    }
-
-    /// The fix writing a call's type arguments after its callee, `f::<A, B>`;
-    /// `names` stands in for the types until the author picks them.
-    static type_arguments_fix(callee: SourceSpan, names: string) -> Suggestion {
-        return Suggestion::single(callee.end_point(), fmt::format("::<%s>", names).into_raw(),
-            "write the type arguments", Applicability::HasPlaceholders);
-    }
-
-    /// The type parameters of `tmpl` as a type argument list would write
-    /// them, `T, U`.
-    type_parameter_list(&this, tmpl: FunctionDecl*) -> string {
-        mut names: string = "";
+    /// A use at `at` of the generic function `tmpl`, named by `callee`
+    /// there, with the type arguments `written`, as its refusals need it.
+    generic_use(&this, at: SourceSpan, callee: SourceSpan, tmpl: FunctionDecl*, written: &[mut TypeAnnotation*]) -> GenericUse {
+        mut names: [string] = [];
         for (mut i: i64 = 0; i < tmpl.generic_params.length(); i++) {
             const gp: GenericParamDecl* = DeclarationNode::generic_param_of(tmpl.generic_params[i]);
-            if (i > 0) { names = names + ", "; }
-            names = names + if (gp != null) { this.intern.resolve(gp.name) } else { "_" };
+            names.push(if (gp != null) { this.intern.resolve(gp.name) } else { "_" });
         }
-        return names;
+        return GenericUse {
+            name: this.intern.resolve(tmpl.name), parameters: names, span: at, callee: callee,
+            written: CallResolver::annotation_spans(written),
+        };
+    }
+
+    static annotation_spans(written: &[mut TypeAnnotation*]) -> [SourceSpan] {
+        mut spans: [SourceSpan] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) { spans.push(annotation_span(written[i])); }
+        return spans;
     }
 
     /// Report why inferring `call`'s type arguments to the generic function
@@ -2681,8 +2576,8 @@ type struct CallResolver {
                               inference: &CallInference) -> boolean {
         const tmpl: FunctionDecl* = DeclarationNode::fn_of(entry.ast_node);
         if (inference.conflict_argument >= 0) {
-            this.emit_free_infer_conflict(call_e, call, tmpl.name, call.arguments[inference.conflict_argument],
-                inference.conflict_from, inference.conflict_to, inference.conflict_written);
+            this.diag.type_arguments().conflict(&this.generic_use(call_e.span, call.callee.span, tmpl, &call.generic_args),
+                call.arguments[inference.conflict_argument].span, inference);
             return true;
         }
         if (inference.all_bound() || call.arguments.length() == 0) { return false; }
@@ -2704,81 +2599,16 @@ type struct CallResolver {
     /// call would reach code generation with no function to call.
     emit_unbound_from_arguments(mut &this, call_e: ExpressionNode*, call: CallExpr*, tmpl: FunctionDecl*,
                                 misfit: i64) -> void {
-        const fn_str: string = this.intern.resolve(tmpl.name);
         if (misfit >= 0) {
             const arg: ExpressionNode* = call.arguments[misfit];
             const param: VarDecl* = DeclarationNode::var_of(tmpl.parameters[misfit]);
             this.diag.emit_type_mismatch_with_value(
                 ErrorCode::E0214_ARGUMENT_MISMATCH, arg.span, param.resolved_type, arg.resolved_type,
-                fmt::format("argument %lld doesn't match the parameter's declared type", misfit + 1).into_raw(),
-                SourceSpan::none(), arg);
+                CallRefusals::not_as_declared(misfit), SourceSpan::none(), arg);
             return;
         }
-        mut d: Diagnostic = Diagnostic::error(
-            ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
-            fmt::format("cannot infer the type argument for `%s` from its arguments", fn_str));
-        d = d.at(call_e.span);
-        d = d.help(fmt::format("write the type arguments explicitly, `%s::<%s>(...)`", fn_str,
-            this.type_parameter_list(tmpl)));
-        d = d.suggest(CallResolver::type_arguments_fix(call.callee.span, this.type_parameter_list(tmpl)));
-        this.ctx.emit_diagnostic(d);
-    }
-
-    /// E0307 at a call, at `at`, whose type parameter nothing binds: not its
-    /// type arguments, which leave it to inference with `_` or by writing
-    /// none, not its `argument_count` arguments, and not the type its result
-    /// is expected to have.  The parameter at `open` is reported, at its `_`
-    /// where one is written; otherwise the fix writes the type arguments
-    /// after `callee`.
-    report_unbound_type_parameter(mut &this, at: SourceSpan, callee: ExpressionNode*, argument_count: i64,
-                                  written: &[mut TypeAnnotation*], tmpl: FunctionDecl*, open: i64) -> void {
-        if (open < 0 || open >= tmpl.generic_params.length()) { return; }
-        const fn_str: string = this.intern.resolve(tmpl.name);
-        const names: string = this.type_parameter_list(tmpl);
-        const open_param: GenericParamDecl* = DeclarationNode::generic_param_of(tmpl.generic_params[open]);
-        const open_name: string = if (open_param != null) { this.intern.resolve(open_param.name) } else { "?" };
-        const reason: string = if (argument_count == 0) {
-            "the call has no arguments to infer it from"
-        } else {
-            "none of the call's arguments names it"
-        };
-        const argument_list: string = if (argument_count == 0) { "()" } else { "(...)" };
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
-            fmt::format("cannot infer the type argument `%s` for `%s`", open_name, fn_str));
-        if (open < written.length()) {
-            d = d.at_with_label(annotation_span(written[open]), "nothing in the call says which type this is");
-            d = d.help(fmt::format("%s; write the type in place of `_`", reason));
-            d = d.suggest(Suggestion::single(annotation_span(written[open]), open_name,
-                fmt::format("write the type `%s` stands for", open_name), Applicability::HasPlaceholders));
-        } else {
-            d = d.at_with_label(at, "nothing in the call says which type it is");
-            d = d.help(fmt::format("%s; write the type arguments, `%s::<%s>%s`", reason, fn_str, names, argument_list));
-            if (callee != null && written.length() == 0) {
-                d = d.suggest(CallResolver::type_arguments_fix(callee.span, names));
-            }
-        }
-        this.ctx.emit_diagnostic(d);
-    }
-
-    emit_free_infer_conflict(mut &this, call_e: ExpressionNode*, call: CallExpr*, fn_name: SymbolStr,
-                             arg: ExpressionNode*, bound: TypeRef, got: TypeRef, written: boolean) -> void {
-        const fn_str:    string = this.intern.resolve(fn_name);
-        const bound_str: string = this.ctx.type_resolver.message_display(bound);
-        const got_str:   string = this.ctx.type_resolver.message_display(got);
-        mut d: Diagnostic = Diagnostic::error(
-            ErrorCode::E0214_ARGUMENT_MISMATCH,
-            fmt::format("conflicting types for the type parameter of `%s`", fn_str));
-        const anchor: SourceSpan = if (arg != null && arg.span.has_location()) { arg.span } else { call_e.span };
-        d = d.at_with_label(anchor,
-            fmt::format("expected `%s` (%s), found `%s`", bound_str,
-                if (written) { "written in the call's type arguments" } else { "inferred from an earlier argument" },
-                got_str));
-        if (written) {
-            d = d.help(fmt::format("change the written type argument to `%s`, or write `_` there to infer it from the arguments",
-                got_str));
-        }
-        d = d.with_note(fmt::format("a single type parameter cannot be both `%s` and `%s`", bound_str, got_str));
-        this.ctx.emit_diagnostic(d);
+        this.diag.type_arguments().unbound_by_arguments(
+            &this.generic_use(call_e.span, call.callee.span, tmpl, &call.generic_args));
     }
 
 
@@ -5785,7 +5615,7 @@ type struct CallResolver {
         // A method with type parameters of its own is unavailable above, so
         // any type argument written on the call is one too many.
         if (member.generic_args.length() > 0) {
-            this.report_excess_type_arguments(fmt::format("%s::%s",
+            this.diag.type_arguments().excess(fmt::format("%s::%s",
                     this.intern.resolve(this.ctx.defs.leaf_of(declaring).spelling()),
                     this.intern.resolve(member.member)).into_raw(),
                 0, member.generic_args.length(), at);
@@ -6069,8 +5899,8 @@ type struct CallResolver {
         const unbound_method: DeclarationNode* = this.binding.stash_method_call_bindings(obj_type, member, call,
             selected.chosen, &unbound_at);
         if (unbound_method != null) {
-            this.report_unbound_type_parameter(member.member_span, member_e, call.arguments.length(),
-                &member.generic_args, DeclarationNode::fn_of(unbound_method), unbound_at);
+            this.diag.type_arguments().unbound(&this.generic_use(member.member_span, member_e.span,
+                DeclarationNode::fn_of(unbound_method), &member.generic_args), call.arguments.length(), unbound_at);
             return TypeRef::invalid();
         }
         if (!this.check_method_call_bounds(member.member_span, selected.chosen, call,
@@ -6151,8 +5981,8 @@ type struct CallResolver {
             const unbound_method: DeclarationNode* = this.binding.stash_method_call_bindings(
                 member.object.resolved_type, member, call, null, &unbound_at);
             if (unbound_method != null) {
-                this.report_unbound_type_parameter(member.member_span, member_e, call.arguments.length(),
-                    &member.generic_args, DeclarationNode::fn_of(unbound_method), unbound_at);
+                this.diag.type_arguments().unbound(&this.generic_use(member.member_span, member_e.span,
+                    DeclarationNode::fn_of(unbound_method), &member.generic_args), call.arguments.length(), unbound_at);
                 return TypeRef::invalid();
             }
             // A field of the pointee's that holds a function, called: the
@@ -6484,28 +6314,13 @@ type struct CallResolver {
     /// does not.
     emit_method_bound_unmet(mut &this, member_e: ExpressionNode*, member: MemberAccessExpr*,
                             bound: &TraitBound, tref: &TraitRef, concrete: TypeRef) -> void {
-        const method_str: string = this.intern.resolve(member.member);
-        const trait_str:  string = this.intern.resolve(tref.path[tref.path.length() - 1]);
-        const param_str:  string = TypeAnnotation::spell(bound.subject, this.intern);
-        const conc_str:   string = this.ctx.type_resolver.message_display(concrete);
         const primary: SourceSpan = if (member.member_span.has_location()) { member.member_span } else { member_e.span };
-        mut d: Diagnostic = Diagnostic::error(
-            ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
-            fmt::format("the trait bound `%s: %s` is not satisfied", conc_str, trait_str));
-        d = d.at(primary);
-        d = d.with_note(fmt::format("method `%s` requires `%s: %s`", method_str, param_str, trait_str));
-        const ct: Type* = this.arena.lookup(concrete);
-        if (ct != null && ct.kind == TypeKind::GenericParam) {
-            d = this.binding.with_bound_fix(d, ct.as_generic_param(), conc_str, trait_str,
-                Applicability::MachineApplicable);
-        } else if (tref.definition() == this.ctx.generic_registry.wellknown(LangItem::Copy)) {
-            d = d.help(fmt::format(
-                "`%s` owns resources, so it isn't `Copy`, and `%s` is only available when `%s` is",
-                conc_str, method_str, param_str));
-        } else {
-            const help: string = this.trait_checker().bound_failure_help(concrete, tref.definition(),
-                trait_str, conc_str, "");
-            if (help != "") { d = d.help(help); }
+        mut d: Diagnostic = this.diag.methods().unavailable(member.member, TypeAnnotation::spell(bound.subject, this.intern), concrete,
+            tref.definition(), primary, &this.trait_checker());
+        const parameter: GenericParamType* = this.arena.generic_param_or_null(concrete);
+        if (parameter != null) {
+            d = this.binding.with_bound_fix(d, parameter, this.ctx.type_resolver.message_display(concrete),
+                this.intern.resolve(tref.path[tref.path.length() - 1]), Applicability::MachineApplicable);
         }
         this.ctx.emit_diagnostic(d);
     }
@@ -7750,7 +7565,7 @@ type struct CallResolver {
         }
         for (mut i: i64 = 0; i < bindings.length(); i++) {
             if (bindings[i].is_valid()) { continue; }
-            this.report_uninferable_value(this.ctx.type_resolver.message_display(entry.param_types[i]),
+            this.diag.type_arguments().undecided_value(this.ctx.type_resolver.message_display(entry.param_types[i]),
                 shown, with_args, span);
             return TypeRef::invalid();
         }
@@ -7763,20 +7578,6 @@ type struct CallResolver {
         const ty: TypeRef = this.subst_params(params, &bindings, sig);
         if (ty.is_valid()) { *out_args = bindings; }
         return ty;
-    }
-
-    /// E0307 for a generic function or method taken as a value whose type
-    /// parameter `pname` nothing binds.
-    report_uninferable_value(mut &this, pname: string, shown: string, with_args: string,
-                             span: SourceSpan) -> void {
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
-            fmt::format("cannot infer `%s` for `%s` used as a value", pname, shown));
-        d = d.at_with_label(span, "generic, and nothing here says which instance this names");
-        d = d.help(fmt::format(
-            "write the type arguments, `%s`, or give the binding a function type", with_args));
-        d = d.suggest(Suggestion::single(span, with_args, "write the type arguments",
-            Applicability::HasPlaceholders));
-        this.ctx.emit_diagnostic(d);
     }
 
     /// E0307 when a method call writes type arguments and not one for each
@@ -7803,65 +7604,16 @@ type struct CallResolver {
     }
 
     /// E0307 when a call or path writes type arguments for `params`, the
-    /// callee's type parameters, and does not write one for each: more than
-    /// there are parameters, or fewer than there are parameters with no
-    /// default.  A call writes every argument or none, `_` standing for one
-    /// it leaves to inference, so the fix for too few is to add a `_` for
-    /// each missing one.  True when it is reported; nothing written is
-    /// never refused.
+    /// callee's type parameters, and does not write one for each
+    /// (`TypeArgumentRefusals::count`).  True when it is reported.
     type_argument_count_refused(mut &this, written: &[mut TypeAnnotation*], params: &[DeclarationNode*],
                                 shown: string, span: SourceSpan) -> boolean {
-        if (written.length() == 0) { return false; }
         mut required: i64 = 0;
         for (mut i: i64 = 0; i < params.length(); i++) {
             const gp: GenericParamDecl* = DeclarationNode::generic_param_of(params[i]);
             if (gp != null && !gp.has_default_annotation()) { required = i + 1; }
         }
-        if (written.length() > params.length()) {
-            this.report_excess_type_arguments(shown, params.length(), written.length(), span);
-            return true;
-        }
-        if (written.length() >= required) { return false; }
-        this.report_missing_type_arguments(shown, required, written, span);
-        return true;
-    }
-
-    /// E0307 for fewer type arguments written on `shown` than its `required`
-    /// type parameters, with the edit that writes `_` for each one missing.
-    report_missing_type_arguments(mut &this, shown: string, required: i64, written: &[mut TypeAnnotation*],
-                                  span: SourceSpan) -> void {
-        const missing: i64 = required - written.length();
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
-            fmt::format("`%s` has %lld type parameter%s, and %lld type argument%s %s written", shown,
-                required, if (required == 1) { "" } else { "s" },
-                written.length(), if (written.length() == 1) { "" } else { "s" },
-                if (written.length() == 1) { "is" } else { "are" }));
-        d = d.at_with_label(span, "too few type arguments");
-        d = d.help("a call writes all of its type arguments or none of them; `_` leaves one to be inferred");
-        mut placeholders: string = "";
-        for (mut i: i64 = 0; i < missing; i++) { placeholders = placeholders + ", _"; }
-        const last: SourceSpan = annotation_span(written[written.length() - 1]);
-        if (last.has_location()) {
-            d = d.suggest(Suggestion::machine_applicable(last.end_point(), placeholders,
-                if (missing == 1) { "add `, _` to let the remaining type argument be inferred" }
-                else { "add `, _` for each remaining type argument to let them be inferred" }));
-        }
-        this.ctx.emit_diagnostic(d);
-    }
-
-    /// E0307 for more type arguments written on `shown` than its
-    /// `parameters` type parameters.
-    report_excess_type_arguments(mut &this, shown: string, parameters: i64, written: i64,
-                                 span: SourceSpan) -> void {
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
-            fmt::format("`%s` has %lld type parameter%s, and %lld type argument%s %s written", shown,
-                parameters, if (parameters == 1) { "" } else { "s" },
-                written, if (written == 1) { "" } else { "s" }, if (written == 1) { "is" } else { "are" }));
-        d = d.at_with_label(span, "too many type arguments");
-        if (parameters == 0) {
-            d = d.help(fmt::format("`%s` is not generic: remove the type arguments", shown));
-        }
-        this.ctx.emit_diagnostic(d);
+        return this.diag.type_arguments().count(shown, &CallResolver::annotation_spans(written), required, params.length(), span);
     }
 
     /// A method with type parameters of its own taken as a value,
@@ -8046,7 +7798,7 @@ type struct CallResolver {
         }
         for (mut i: i64 = 0; i < owner_args.length(); i++) {
             if (owner_args[i].is_valid()) { continue; }
-            this.report_uninferable_value(this.ctx.type_resolver.message_display(owner_entry.param_types[i]), shown,
+            this.diag.type_arguments().undecided_value(this.ctx.type_resolver.message_display(owner_entry.param_types[i]), shown,
                 fmt::format("%s::<...>::%s", this.intern.resolve(scope.scope_name),
                     this.intern.resolve(scope.member_name)).into_raw(),
                 scope_e.span);
@@ -8054,7 +7806,7 @@ type struct CallResolver {
         }
         for (mut i: i64 = 0; i < bindings.length(); i++) {
             if (bindings[i].is_valid()) { continue; }
-            this.report_uninferable_value(this.intern.resolve(DeclarationNode::generic_param_of(DeclarationNode::fn_of(DeclarationNode::method_of(node).func).generic_params[i]).name),
+            this.diag.type_arguments().undecided_value(this.intern.resolve(DeclarationNode::generic_param_of(DeclarationNode::fn_of(DeclarationNode::method_of(node).func).generic_params[i]).name),
                 shown, with_args, scope_e.span);
             return TypeRef::invalid();
         }
@@ -8933,7 +8685,7 @@ type struct CallResolver {
             const param: TypeRef = this.subst_params(&t.param_types, &binds, p.resolved_type);
             if (!param.is_valid()) { return false; }
             if (this.signature_rules().takes_exactly(param, arg_types[i])) { continue; }
-            if (this.sema_arg_is_polymorphic_literal(call.arguments[i]) && this.literal_adopts_binding(param)) { continue; }
+            if (this.sema_arg_is_polymorphic_literal(call.arguments[i]) && this.inference_rules().literal_adopts(param)) { continue; }
             return false;
         }
         return true;
@@ -9502,7 +9254,11 @@ type struct CallResolver {
         const tref: const TraitRef* = this.unmet_call_bound(tmpl_decl, param_syms, bindings, outer,
             &concrete, &shown);
         if (tref != null) {
-            this.emit_free_call_bound_failure(at, tmpl_decl, tref, concrete, shown);
+            const tmpl: FunctionDecl* = DeclarationNode::fn_of(tmpl_decl);
+            const unmet: UnmetBound = UnmetBound {
+                subject: concrete, trait_def: tref.definition(), trait_shown: this.intern.resolve(shown), span: tref.span,
+            };
+            this.diag.type_arguments().unmet_bound(this.intern.resolve(tmpl.name), tmpl_decl.name_span, &unmet, at, &this.trait_checker());
             return false;
         }
         mut subst: TypeSubstitution = TypeSubstitution::from_params(&outer.params, &outer.replacements);
@@ -9645,8 +9401,11 @@ type struct CallResolver {
             if (this.arena.contains_generic_param(concrete)) { continue; }
             const unmet: const TraitRef* = checker.unmet_parameter_trait(bound, concrete, &subst, 0);
             if (unmet == null) { continue; }
-            this.emit_free_call_bound_failure(at, m.func, unmet, concrete,
-                this.intern.intern(checker.trait_as_required(unmet, &subst, concrete)));
+            const refused: UnmetBound = UnmetBound {
+                subject: concrete, trait_def: unmet.definition(), trait_shown: checker.trait_as_required(unmet, &subst, concrete),
+                span: unmet.span,
+            };
+            this.diag.type_arguments().unmet_bound(this.intern.resolve(f.name), m.func.name_span, &refused, at, &checker);
             return false;
         }
         return true;
@@ -9773,44 +9532,11 @@ type struct CallResolver {
             mut subject: TypeRef = TypeRef::invalid();
             const required: TypeRef = this.ctx.type_resolver.unmet_callable_bound(bound, subst, &subject);
             if (!required.is_valid()) { continue; }
-            const actual: TypeRef = this.ctx.type_resolver.call_signature_of(subject);
             const subject_param: TypeRef = this.arena.create_generic_param(bound.subject_param(), SymbolStr::empty(), 0);
-            const subject_name: string = this.ctx.type_resolver.message_display(subject_param);
-            const required_shown: string = this.ctx.type_resolver.message_display(required);
-            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
-                fmt::format("the callable bound `%s: %s` is not satisfied", subject_name, required_shown));
-            diag = diag.at_with_label(at, if (actual.is_valid()) {
-                fmt::format("the argument for `%s` is called as `%s`", subject_name,
-                    this.ctx.type_resolver.message_display(actual)).into_raw()
-            } else {
-                fmt::format("the argument for `%s` is a `%s`, which is not called", subject_name,
-                    this.ctx.type_resolver.message_display(subject)).into_raw()
-            });
-            diag = diag.also_at_in(bound.span, tmpl_decl.name_span, fmt::format(
-                "required by this bound in `%s`", this.intern.resolve(tmpl.name)));
-            // A signature of the right arity that differs at a parameter
-            // takes the wrong type there: name the first one, beside the type
-            // the bound passes it (an iterator's item, for `map`).
-            const required_type: Type* = this.arena.lookup(required);
-            const actual_type: Type* = this.arena.lookup(actual);
-            if (required_type != null && actual_type != null
-                    && required_type.kind == TypeKind::Function && actual_type.kind == TypeKind::Function) {
-                const required_fn: FunctionType* = required_type.as_function();
-                const actual_fn: FunctionType* = actual_type.as_function();
-                mut differs: i64 = -1;
-                for (mut pi: i64 = 0; differs < 0 && pi < required_fn.param_types.length()
-                        && required_fn.param_types.length() == actual_fn.param_types.length(); pi++) {
-                    if (required_fn.param_types[pi] != actual_fn.param_types[pi]) { differs = pi; }
-                }
-                if (differs >= 0) {
-                    diag = diag.with_note(fmt::format("parameter %lld of the argument takes `%s`, and `%s` passes it `%s`",
-                        differs + 1, this.ctx.type_resolver.message_display(actual_fn.param_types[differs]),
-                        this.intern.resolve(tmpl.name), this.ctx.type_resolver.message_display(required_fn.param_types[differs])));
-                }
-            }
-            diag = diag.help(fmt::format(
-                "pass a function or closure that takes and returns exactly these types: `%s`", required_shown));
-            this.ctx.emit_diagnostic(diag);
+            const unmet: UnmetCallableBound = UnmetCallableBound {
+                parameter: this.ctx.type_resolver.message_display(subject_param), subject: subject, required: required, span: bound.span,
+            };
+            this.diag.type_arguments().unmet_callable_bound(this.intern.resolve(tmpl.name), tmpl_decl.name_span, &unmet, at);
             return false;
         }
         return true;
@@ -10793,7 +10519,7 @@ type struct CallResolver {
         d = d.help(fmt::format(
             "write the type arguments, `%s::<...>::%s%s`, or give the value an expected type", enum_str, member_str, args_tail));
         if (scope.scope_span.has_location()) {
-            d = d.suggest(CallResolver::type_arguments_fix(scope.scope_span, "..."));
+            d = d.suggest(TypeArgumentRefusals::written_after(scope.scope_span, "..."));
         }
         this.ctx.emit_diagnostic(d);
     }

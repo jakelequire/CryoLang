@@ -1,0 +1,349 @@
+/// The type arguments of a use of a generic function or method: what its
+/// arguments bind, and the refusals of the use, worded here from types,
+/// names and places alone.
+///
+/// Refused here: more or fewer type arguments written than the function has
+/// parameters, and a parameter nothing binds (E0307); two arguments that
+/// bind one parameter to different types (E0214); and a type argument that
+/// does not meet a bound of the where-clause (E0306).
+
+namespace compiler::typeck::type_arguments;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Applicability, Suggestion };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::resolver::res::{ DefId };
+import compiler::types::{ TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::compound::{ FunctionType };
+import compiler::types::trait_checker::{ TraitChecker };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::collections::string::{ String };
+import std::fmt;
+
+/// What inferring a generic call's type arguments found: a binding per
+/// parameter (invalid where none was found), or the argument whose type
+/// conflicts with what an earlier one bound, and the first argument whose
+/// type does not have its parameter's shape (`[u64; 4]` for `&[T; 3]`).
+/// An argument whose type is not known - one an earlier error left
+/// untyped, or one inference does not read - leaves the inference
+/// `unjudged`: such an argument may be what binds a parameter left open,
+/// so nothing can be said about the call from the rest.
+type struct CallInference {
+    bindings:          [TypeRef];
+    conflict_argument: i64;
+    conflict_from:     TypeRef;
+    conflict_to:       TypeRef;
+    misfit:            i64;
+    unjudged:          boolean;
+    /// Whether the binding the conflicting argument disagrees with is one
+    /// the call's own type arguments write, rather than one an earlier
+    /// argument bound.
+    conflict_written:  boolean;
+
+    static new() -> CallInference {
+        return CallInference {
+            bindings: [], conflict_argument: -1, conflict_from: TypeRef::invalid(),
+            conflict_to: TypeRef::invalid(), misfit: -1, unjudged: false, conflict_written: false,
+        };
+    }
+
+    /// Record that the argument at `position` gives a parameter bound to
+    /// `from` the type `to`.
+    conflict(mut &this, position: i64, from: TypeRef, to: TypeRef, is_written: boolean) -> void {
+        this.conflict_argument = position;
+        this.conflict_from = from;
+        this.conflict_to = to;
+        this.conflict_written = is_written;
+    }
+
+    /// Whether every parameter was bound.
+    all_bound(&this) -> boolean { return this.first_unbound() < 0; }
+
+    /// The position of the first parameter left unbound; -1 when none is.
+    first_unbound(&this) -> i64 {
+        for (mut i: i64 = 0; i < this.bindings.length(); i++) {
+            if (!this.bindings[i].is_valid()) { return i; }
+        }
+        return -1;
+    }
+}
+
+/// How the types of a call's arguments are read by its inference.
+type struct InferenceRules {
+    arena: TypeArena*;
+
+    /// Whether `ty` is one known type throughout, which another can
+    /// conflict with: no type parameter, no function's type, whose
+    /// parameters may still be found, and no instance not laid out yet.
+    is_known(&this, ty: TypeRef) -> boolean {
+        const t: Type* = this.arena.lookup(ty);
+        if (t == null) { return false; }
+        return match (t.kind) {
+            TypeKind::GenericParam | TypeKind::FunctionTemplate | TypeKind::Function | TypeKind::Unit | TypeKind::Void => { false }
+            TypeKind::Pointer          => { this.is_known(t.as_pointer().pointee) }
+            TypeKind::Reference        => { this.is_known(t.as_reference().referent) }
+            TypeKind::Array            => { this.is_known(t.as_array().element) }
+            TypeKind::Optional         => { this.is_known(t.as_optional().wrapped) }
+            TypeKind::InstantiatedType => { t.as_instantiated().has_resolved_type() }
+            _                          => { true }
+        };
+    }
+
+    /// Whether a number's literal takes the type `bound` that its parameter
+    /// is already bound to.
+    literal_adopts(&this, bound: TypeRef) -> boolean {
+        const kind: TypeKind = this.arena.kind_of(bound);
+        return bound.is_valid() && (kind == TypeKind::Int || kind == TypeKind::Float || kind == TypeKind::Enum);
+    }
+
+    /// What the elements of an array literal given for `ty` fill in it: the
+    /// element of a `[T]` or a `[T; N]`, and `ty` itself for any other.
+    filled_by_elements(&this, ty: TypeRef) -> TypeRef {
+        const growable: TypeRef = this.arena.default_array_element(ty);
+        if (growable.is_valid()) { return growable; }
+        const t: Type* = this.arena.lookup(ty);
+        return if (t != null && t.kind == TypeKind::Array) { t.as_array().element } else { ty };
+    }
+}
+
+/// A use of a generic function as its refusals need it.
+type struct GenericUse {
+    /// The function's name as messages write it.
+    name:       string;
+    /// The names of its type parameters.
+    parameters: [string];
+    /// The whole use, and the callee in it.
+    span:       SourceSpan;
+    callee:     SourceSpan;
+    /// Each type argument written.
+    written:    [SourceSpan];
+
+    /// Its type parameters as a type argument list writes them, `T, U`.
+    parameter_list(&this) -> String { return this.parameters.join(", "); }
+}
+
+/// A bound of a generic function that a use of it does not meet.
+type struct UnmetBound {
+    subject:     TypeRef;
+    trait_def:   DefId;
+    /// The trait as it is required, with its arguments.
+    trait_shown: string;
+    /// Where the bound names it.
+    span:        SourceSpan;
+}
+
+/// A callable bound (`F: (T) -> U`) that a use of a generic function does
+/// not meet.
+type struct UnmetCallableBound {
+    /// The type parameter it bounds.
+    parameter: string;
+    subject:   TypeRef;
+    required:  TypeRef;
+    span:      SourceSpan;
+}
+
+type struct TypeArgumentRefusals {
+    ctx: mut CompilationContext*;
+
+    private shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
+
+    /// The fix writing a call's type arguments after its callee, `f::<A, B>`;
+    /// `names` stands in for the types until the author picks them.
+    static written_after(callee: SourceSpan, names: string) -> Suggestion {
+        return Suggestion::single(callee.end_point(), fmt::format("::<%s>", names).into_raw(),
+            "write the type arguments", Applicability::HasPlaceholders);
+    }
+
+    // ---- The count of those written ----
+
+    /// Refuse (E0307) a use at `span` of `shown` that writes type arguments,
+    /// at `written`, and not one for each type parameter: more than the
+    /// `declared` it has, or fewer than the `required` with no default.  A
+    /// call writes every argument or none, `_` standing for one it leaves to
+    /// inference, so the fix for too few adds a `_` for each missing one.
+    /// Whether it was refused; nothing written never is.
+    count(&this, shown: string, written: &[SourceSpan], required: i64, declared: i64, span: SourceSpan) -> boolean {
+        if (written.is_empty()) { return false; }
+        if (written.length() > declared) {
+            this.excess(shown, declared, written.length(), span);
+            return true;
+        }
+        if (written.length() >= required) { return false; }
+        const missing: i64 = required - written.length();
+        mut diag: Diagnostic = TypeArgumentRefusals::wrong_count(shown, required, written.length());
+        diag = diag.at_with_label(span, "too few type arguments");
+        diag = diag.help("a call writes all of its type arguments or none of them; `_` leaves one to be inferred");
+        mut placeholders: string = "";
+        for (mut i: i64 = 0; i < missing; i++) { placeholders = placeholders + ", _"; }
+        const last: SourceSpan = written[written.length() - 1];
+        if (last.has_location()) {
+            diag = diag.suggest(Suggestion::machine_applicable(last.end_point(), placeholders,
+                if (missing == 1) { "add `, _` to let the remaining type argument be inferred" }
+                else { "add `, _` for each remaining type argument to let them be inferred" }));
+        }
+        this.ctx.emit_diagnostic(diag);
+        return true;
+    }
+
+    /// Refuse (E0307) `written` type arguments at `span` on `shown`, which
+    /// has `declared` type parameters, fewer.
+    excess(&this, shown: string, declared: i64, written: i64, span: SourceSpan) -> void {
+        mut diag: Diagnostic = TypeArgumentRefusals::wrong_count(shown, declared, written);
+        diag = diag.at_with_label(span, "too many type arguments");
+        if (declared == 0) { diag = diag.help(fmt::format("`%s` is not generic: remove the type arguments", shown)); }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    private static wrong_count(shown: string, parameters: i64, written: i64) -> Diagnostic {
+        return Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
+            fmt::format("`%s` has %lld type parameter%s, and %lld type argument%s %s written", shown,
+                parameters, if (parameters == 1) { "" } else { "s" },
+                written, if (written == 1) { "" } else { "s" }, if (written == 1) { "is" } else { "are" }));
+    }
+
+    // ---- What nothing binds ----
+
+    /// Refuse (E0214) the call `use`, whose argument at `argument` disagrees
+    /// with what one of its type parameters is bound to.
+    conflict(&this, use: &GenericUse, argument: SourceSpan, found: &CallInference) -> void {
+        const bound: string = this.shown(found.conflict_from);
+        const given: string = this.shown(found.conflict_to);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH,
+            fmt::format("conflicting types for the type parameter of `%s`", use.name));
+        diag = diag.at_with_label(if (argument.has_location()) { argument } else { use.span },
+            fmt::format("expected `%s` (%s), found `%s`", bound,
+                if (found.conflict_written) { "written in the call's type arguments" } else { "inferred from an earlier argument" },
+                given));
+        if (found.conflict_written) {
+            diag = diag.help(fmt::format("change the written type argument to `%s`, or write `_` there to infer it from the arguments",
+                given));
+        }
+        diag = diag.with_note(fmt::format("a single type parameter cannot be both `%s` and `%s`", bound, given));
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0307) the call `use`, none of whose arguments fixes a type
+    /// parameter.
+    unbound_by_arguments(&this, use: &GenericUse) -> void {
+        const names: string = use.parameter_list().into_raw();
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
+            fmt::format("cannot infer the type argument for `%s` from its arguments", use.name));
+        diag = diag.at(use.span);
+        diag = diag.help(fmt::format("write the type arguments explicitly, `%s::<%s>(...)`", use.name, names));
+        this.ctx.emit_diagnostic(diag.suggest(TypeArgumentRefusals::written_after(use.callee, names)));
+    }
+
+    /// Refuse (E0307) the call `use` of an `![implicit]` function with no
+    /// arguments, where no type is expected of it.
+    implicit_without_expected(&this, use: &GenericUse) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
+            fmt::format("cannot infer the type argument for `%s`", use.name));
+        diag = diag.at(use.span);
+        diag = diag.with_note("`![implicit]` recovers the type argument from the expected type, but this call is not in a typed context (e.g. a `const x: T = ...` initializer)");
+        diag = diag.help(fmt::format("write the type argument explicitly, `%s::<T>(...)`", use.name));
+        this.ctx.emit_diagnostic(diag.suggest(TypeArgumentRefusals::written_after(use.callee, "T")));
+    }
+
+    /// Refuse (E0307) the call `use`, whose type parameter at `open` nothing
+    /// binds: not its type arguments, which leave it to inference with `_`
+    /// or by writing none, not its `argument_count` arguments, and not the
+    /// type its result is expected to have.  It is reported at its `_` where
+    /// one is written; otherwise the fix writes the type arguments after the
+    /// callee.
+    unbound(&this, use: &GenericUse, argument_count: i64, open: i64) -> void {
+        if (open < 0 || open >= use.parameters.length()) { return; }
+        const parameter: string = use.parameters[open];
+        const reason: string = if (argument_count == 0) {
+            "the call has no arguments to infer it from"
+        } else {
+            "none of the call's arguments names it"
+        };
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
+            fmt::format("cannot infer the type argument `%s` for `%s`", parameter, use.name));
+        if (open < use.written.length()) {
+            diag = diag.at_with_label(use.written[open], "nothing in the call says which type this is");
+            diag = diag.help(fmt::format("%s; write the type in place of `_`", reason));
+            diag = diag.suggest(Suggestion::single(use.written[open], parameter,
+                fmt::format("write the type `%s` stands for", parameter), Applicability::HasPlaceholders));
+        } else {
+            const names: string = use.parameter_list().into_raw();
+            diag = diag.at_with_label(use.span, "nothing in the call says which type it is");
+            diag = diag.help(fmt::format("%s; write the type arguments, `%s::<%s>%s`", reason, use.name, names,
+                if (argument_count == 0) { "()" } else { "(...)" }));
+            if (use.callee.has_location() && use.written.is_empty()) {
+                diag = diag.suggest(TypeArgumentRefusals::written_after(use.callee, names));
+            }
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0307) the generic function or method `shown` as a value at
+    /// `span`, whose type parameter `parameter` nothing binds;
+    /// `with_arguments` is it with its type arguments written.
+    undecided_value(&this, parameter: string, shown: string, with_arguments: string, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
+            fmt::format("cannot infer `%s` for `%s` used as a value", parameter, shown));
+        diag = diag.at_with_label(span, "generic, and nothing here says which instance this names");
+        diag = diag.help(fmt::format("write the type arguments, `%s`, or give the binding a function type", with_arguments));
+        diag = diag.suggest(Suggestion::single(span, with_arguments, "write the type arguments", Applicability::HasPlaceholders));
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    // ---- Bounds ----
+
+    /// Refuse (E0306) a use at `span` of the function `name`, named where it
+    /// is declared at `declared`, that does not meet the bound `unmet`.
+    unmet_bound(&this, name: string, declared: SourceSpan, unmet: &UnmetBound, span: SourceSpan, checker: &TraitChecker) -> void {
+        const subject: string = this.shown(unmet.subject);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
+            fmt::format("the trait bound `%s: %s` is not satisfied", subject, unmet.trait_shown));
+        diag = diag.at(span);
+        diag = diag.also_at_in(unmet.span, declared, fmt::format("required by this bound in `%s`", name));
+        diag = diag.with_note(checker.bound_failure_note(unmet.subject, unmet.trait_def, unmet.trait_shown, subject));
+        diag = diag.help(checker.bound_failure_help(unmet.subject, unmet.trait_def, unmet.trait_shown, subject,
+            fmt::format("implement `%s` for `%s`, or pass an argument of a type that already does",
+                unmet.trait_shown, subject).into_raw()));
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0306) a use at `span` of the function `name`, named where it
+    /// is declared at `declared`, that does not meet the callable bound
+    /// `unmet`.
+    unmet_callable_bound(&this, name: string, declared: SourceSpan, unmet: &UnmetCallableBound, span: SourceSpan) -> void {
+        const actual: TypeRef = this.ctx.type_resolver.call_signature_of(unmet.subject);
+        const required: string = this.shown(unmet.required);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
+            fmt::format("the callable bound `%s: %s` is not satisfied", unmet.parameter, required));
+        diag = diag.at_with_label(span, if (actual.is_valid()) {
+            fmt::format("the argument for `%s` is called as `%s`", unmet.parameter, this.shown(actual)).into_raw()
+        } else {
+            fmt::format("the argument for `%s` is a `%s`, which is not called", unmet.parameter, this.shown(unmet.subject)).into_raw()
+        });
+        diag = diag.also_at_in(unmet.span, declared, fmt::format("required by this bound in `%s`", name));
+        // A signature of the right arity that differs at a parameter takes
+        // the wrong type there: name the first one, beside the type the
+        // bound passes it (an iterator's item, for `map`).
+        const required_type: Type* = this.ctx.type_arena.lookup(unmet.required);
+        const actual_type: Type* = this.ctx.type_arena.lookup(actual);
+        if (actual_type != null && required_type.kind == TypeKind::Function && actual_type.kind == TypeKind::Function) {
+            const wanted: FunctionType* = required_type.as_function();
+            const given: FunctionType* = actual_type.as_function();
+            mut differs: i64 = -1;
+            for (mut i: i64 = 0; differs < 0 && i < wanted.param_types.length()
+                    && wanted.param_types.length() == given.param_types.length(); i++) {
+                if (wanted.param_types[i] != given.param_types[i]) { differs = i; }
+            }
+            if (differs >= 0) {
+                diag = diag.with_note(fmt::format("parameter %lld of the argument takes `%s`, and `%s` passes it `%s`",
+                    differs + 1, this.shown(given.param_types[differs]), name, this.shown(wanted.param_types[differs])));
+            }
+        }
+        diag = diag.help(fmt::format(
+            "pass a function or closure that takes and returns exactly these types: `%s`", required));
+        this.ctx.emit_diagnostic(diag);
+    }
+}

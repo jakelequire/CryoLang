@@ -3,8 +3,8 @@
 /// expression holds.  And of a function named as a value.
 ///
 /// Each argument is typed where its parameter says what is expected, then
-/// held to it.  A function with type parameters, a member of a type a path
-/// names and a value of a type parameter wait.
+/// held to it.  A member of a type a path names and a value of a type
+/// parameter wait.
 
 namespace compiler::typeck::calls;
 
@@ -15,8 +15,9 @@ import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::hir::expression::{ HirExpression, HirExpressionKind, HirPatternKind, HirStatementKind };
 import compiler::hir::ids::{ HirExpressionId };
-import compiler::hir::item::{ HirItemKind };
+import compiler::hir::item::{ HirItemKind, HirSignature };
 import compiler::hir::origin::{ HirOrigin };
+import compiler::hir::program::{ HirOwner };
 import compiler::hir::types::{ HirPath };
 import compiler::resolver::decl_index::{ DeclarationIndex, OverloadId };
 import compiler::resolver::lang_item::{ LangItem };
@@ -24,6 +25,7 @@ import compiler::resolver::res::{ DefId, ResBase };
 import compiler::thir::expression::{ BorrowOrigin };
 import compiler::typeck::bodies::{ BodyChecker };
 import compiler::typeck::formats::{ FormatArgument, FormatCheck };
+import compiler::typeck::generics::{ GenericFunction };
 import compiler::typeck::literals::{ ConstantReading };
 import compiler::typeck::places::{ PlaceAccess, ReadOnlyCause };
 import compiler::typeck::results::{ Adjustment, AdjustmentStep };
@@ -67,22 +69,39 @@ implement struct BodyChecker {
             named.signatures.push(signature);
             // A member of a generic type has the type's parameters.
             if (this.ctx.type_arena.contains_generic_param(signature)
-                    || this.has_type_parameters(declared.entry_definition(named.entries[i]))) { named.is_generic = true; }
+                    || this.has_type_parameters(named.entries[i])) { named.is_generic = true; }
         }
         return Option::Some(named);
     }
 
-    /// Whether the function `definition` declares type parameters.
-    private has_type_parameters(&this, definition: DefId) -> boolean {
-        return match (this.program.owner_of(this.ctx.defs.table_key(definition))) {
-            Option::Some(id) => {
-                match (&this.program.owner(id).item.kind) {
-                    HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => { !signature.generics.is_empty() }
-                    _                                                                    => { false }
-                }
-            }
-            Option::None => { false }
+    /// Whether the function `entry` declares type parameters.
+    private has_type_parameters(&this, entry: OverloadId) -> boolean {
+        return match (this.written_signature(entry)) {
+            Option::Some(signature) => { !signature.generics.is_empty() }
+            Option::None            => { false }
         };
+    }
+
+    /// Whether the function `entry` is `async`: a call of it gives a future
+    /// made from its body, not the result it is written with.
+    private is_async(&this, entry: OverloadId) -> boolean {
+        return match (this.written_signature(entry)) {
+            Option::Some(signature) => { signature.is_async }
+            Option::None            => { false }
+        };
+    }
+
+    /// The signature the function `entry` is written with; none for one
+    /// with no declaration in the program.
+    private written_signature(&this, entry: OverloadId) -> Option<&HirSignature> {
+        const item: &HirOwner = match (this.declared_method(entry)) {
+            Option::Some(written) => { written }
+            Option::None          => { return Option::None; }
+        };
+        match (&item.item.kind) {
+            HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => { return Option::Some(&signature); }
+            _                                                                    => { return Option::None; }
+        }
     }
 
     /// Refuse the function `named`, written at `id`, where it is not visible
@@ -99,8 +118,18 @@ implement struct BodyChecker {
     /// `expected` is: the overload of that type, or the only one.  One of
     /// several is refused where nothing is expected.
     function_value(mut &this, id: HirExpressionId, path: &HirPath, named: &NamedFunction, expected: TypeRef) -> TypeRef {
-        if (named.is_generic) { return this.wait(id, "path"); }
         const span: SourceSpan = this.owner.expression(id).span;
+        if (named.is_generic) {
+            if (named.entries.length() != 1) { return this.wait(id, "path"); }
+            match (this.generic_function(named.entries[0])) {
+                Option::Some(function_) => {
+                    if (function_.waits) { return this.wait(id, "path"); }
+                    this.refuse_hidden(id, named, span);
+                    return this.generic_value(id, path, &function_, expected);
+                }
+                Option::None => { return this.wait(id, "path"); }
+            }
+        }
         this.refuse_hidden(id, named, span);
         mut chosen: OverloadId = this.ctx.decl_index.entry_of_def(named.definition);
         mut differ: boolean = false;
@@ -123,6 +152,7 @@ implement struct BodyChecker {
             }
             Option::None => { }
         }
+        if (this.is_async(chosen)) { return this.wait(id, "path"); }
         this.results.functions.insert(id.index, chosen);
         return this.ctx.decl_index.entry_signature(chosen);
     }
@@ -155,14 +185,23 @@ implement struct BodyChecker {
 
     // ---- Calls ----
 
-    /// Check the call `id` of `callee` with `arguments`.
-    call(mut &this, id: HirExpressionId, callee: HirExpressionId, arguments: &[HirExpressionId]) -> TypeRef {
+    /// Check the call `id` of `callee` with `arguments`, where a value of
+    /// type `expected` is expected.
+    call(mut &this, id: HirExpressionId, callee: HirExpressionId, arguments: &[HirExpressionId], expected: TypeRef) -> TypeRef {
         mut called: string = "the called function value";
         mut is_computed: boolean = false;
         match (&this.owner.expression(callee).kind) {
             HirExpressionKind::Path(path) => {
                 match (this.named_function(&path)) {
-                    Option::Some(named) => { return this.call_of_function(id, callee, &path, &named, arguments); }
+                    Option::Some(named) => {
+                        if (named.is_generic) {
+                            match (this.call_of_family(id, callee, &path, &named, arguments, expected)) {
+                                Option::Some(given) => { return given; }
+                                Option::None        => { }
+                            }
+                        }
+                        return this.call_of_function(id, callee, &path, &named, arguments);
+                    }
                     Option::None        => { }
                 }
                 called = fmt::format("`%s`", this.path_text(&path)).into_raw();
@@ -209,12 +248,51 @@ implement struct BodyChecker {
         return WrittenCall { span: this.owner.expression(id).span, arguments: spans };
     }
 
+    /// Check the call `id` by `callee` of the function `named`, some of whose
+    /// overloads have type parameters; none where one that has none takes
+    /// the arguments.  Only those of as many parameters are asked.
+    private call_of_family(mut &this, id: HirExpressionId, callee: HirExpressionId, path: &HirPath, named: &NamedFunction,
+                           arguments: &[HirExpressionId], expected: TypeRef) -> Option<TypeRef> {
+        const span: SourceSpan = this.owner.expression(id).span;
+        const call: WrittenCall = this.written_call(id, arguments);
+        mut generic: [GenericFunction] = [];
+        mut plain: [TypeRef] = [];
+        mut has_generic: boolean = false;
+        for (mut i: i64 = 0; i < named.entries.length(); i++) {
+            const signature: FunctionType* = this.signature_rules().function(named.signatures[i]);
+            match (this.generic_function(named.entries[i])) {
+                Option::Some(function_) => {
+                    has_generic = true;
+                    if (function_.waits) { return Option::Some(this.wait(id, "call")); }
+                    if (function_.parameters.length() == arguments.length()) { generic.push(function_); }
+                }
+                Option::None => {
+                    if (this.ctx.type_arena.contains_generic_param(named.signatures[i])) { return Option::Some(this.wait(id, "call")); }
+                    if (SignatureRules::takes_count(signature, arguments.length())) { plain.push(named.signatures[i]); }
+                }
+            }
+        }
+        if (!has_generic) { return Option::Some(this.wait(id, "call")); }
+        this.refuse_hidden(callee, named, span);
+        if (generic.is_empty() && plain.is_empty()) {
+            this.arguments_for(arguments, &[]);
+            if (named.entries.length() == 1) {
+                this.calls().count(&call, fmt::format("function `%s`", this.path_text(path)).into_raw(), this.signature_rules().function(named.signatures[0]));
+            } else { this.calls().count_of_family(&call, "function", this.path_text(path), &named.signatures); }
+            return Option::Some(TypeRef::invalid());
+        }
+        if (generic.is_empty()) { return if (path.arguments.is_empty()) { Option::None } else { Option::Some(this.wait(id, "call")) }; }
+        if (generic.length() == 1 && (plain.is_empty() || !path.arguments.is_empty())) {
+            return Option::Some(this.call_of_generic(id, callee, path, &generic[0], arguments, expected));
+        }
+        return this.call_among_generic(id, callee, path, &generic, &plain, arguments, expected);
+    }
+
     /// Check the call `id` of the function `named` by `callee`.  The one
     /// signature a function has takes each argument by the conversions the
     /// language implies; among several, the arguments select one exactly.
     private call_of_function(mut &this, id: HirExpressionId, callee: HirExpressionId, path: &HirPath, named: &NamedFunction,
                              arguments: &[HirExpressionId]) -> TypeRef {
-        if (named.is_generic) { return this.wait(id, "call"); }
         const rules: SignatureRules = this.signature_rules();
         const declared: DeclarationIndex* = this.ctx.decl_index;
         mut hints: [TypeRef] = rules.agreed_parameters(&named.signatures, arguments.length());
@@ -231,7 +309,7 @@ implement struct BodyChecker {
                 this.give_arguments(arguments, &given, &only.param_types);
                 if (only.is_variadic) { this.refuse_unreadable(arguments, &given, only.param_types.length()); }
             }
-            return this.called(callee, named.entries[0]);
+            return this.called(id, callee, named.entries[0]);
         }
         if (this.calls().count_of_family(&call, "function", name, &named.signatures)) { return TypeRef::invalid(); }
         for (mut i: i64 = 0; i < given.length(); i++) {
@@ -248,12 +326,13 @@ implement struct BodyChecker {
         const chosen: FunctionType* = rules.function(named.signatures[selected]);
         this.convert_arguments(arguments, &given, &chosen.param_types);
         if (chosen.is_variadic) { this.refuse_unreadable(arguments, &given, chosen.param_types.length()); }
-        return this.called(callee, named.entries[selected]);
+        return this.called(id, callee, named.entries[selected]);
     }
 
-    /// Record that `callee` is the function `entry`; what a call of it
-    /// gives.
-    private called(mut &this, callee: HirExpressionId, entry: OverloadId) -> TypeRef {
+    /// Record that `callee` is the function `entry`; what the call `id` of
+    /// it gives.
+    private called(mut &this, id: HirExpressionId, callee: HirExpressionId, entry: OverloadId) -> TypeRef {
+        if (this.is_async(entry)) { return this.wait(id, "call"); }
         const signature: TypeRef = this.ctx.decl_index.entry_signature(entry);
         this.results.functions.insert(callee.index, entry);
         this.results.expressions[callee.index as i64] = signature;
@@ -434,7 +513,7 @@ implement struct BodyChecker {
     /// Whether `ty`, the type of an argument or of its parameter, is one a
     /// mismatch can be judged against: one type, or in a generic body one
     /// over the body's own parameters, each a type of its own there.
-    private is_judged(&this, ty: TypeRef) -> boolean {
+    is_judged(&this, ty: TypeRef) -> boolean {
         return this.checker.arg_type_names_one_type(ty) || (this.is_open && this.ctx.type_arena.contains_generic_param(ty));
     }
 
