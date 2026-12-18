@@ -1,0 +1,204 @@
+/// The refusals about a member or an element reached in a value: each worded
+/// here from types, names and places alone, as those of `BodyRefusals` are.
+///
+/// Refused here: a value behind more than one raw pointer (E0222), a member
+/// its type does not have (E0204) - a position past a tuple's end, a field
+/// of a trait object or of a type parameter, a method read as a value - and
+/// `[]` on what is not indexed (E0200).
+
+namespace compiler::typeck::members;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Applicability, Suggestion, SuggestionPart };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::{ TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::fmt;
+
+/// A method named where a value is read.
+type struct ReadMethod {
+    name:              SymbolStr;
+    /// Written in parentheses that are then called: `(value.method)(x)`.
+    parenthesized:     boolean;
+    /// Whether calling it with no arguments is certain to type.
+    without_arguments: boolean;
+}
+
+/// What is said of a member a type does not have.
+type enum MissingMember {
+    /// A constant of that name is the type's, reached through the type.
+    Constant;
+    /// The names of the members it has.
+    Unknown([string]);
+}
+
+type struct MemberRefusals {
+    ctx: mut CompilationContext*;
+
+    private shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
+
+    /// Refuse (E0222) to reach a member of the value at `span`, of type
+    /// `given`, behind `pointers` raw pointers: `.` reads through one.
+    beyond_one_pointer(&this, given: TypeRef, pointers: i32, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0222_INVALID_DEREF,
+            fmt::format("`.` reads through one raw pointer, and `%s` holds more than one", this.shown(given)));
+        diag = diag.at_with_label(span, "more than one raw pointer before the value");
+        diag = diag.help("dereference every raw pointer but the last with `*`: `(*p).x` for `p: Foo**`");
+        // A `*` strips a raw pointer only when one is outermost; a borrow
+        // in front of the pointers would take the first `*` itself.
+        if (this.ctx.type_arena.kind_of(given) == TypeKind::Pointer
+                && span.has_location() && span.start_line == span.end_line && span.end_col > span.start_col) {
+            mut stars: string = "(";
+            for (mut k: i32 = 1; k < pointers; k++) { stars = fmt::format("%s*", stars).into_raw(); }
+            mut parts: [SuggestionPart] = [];
+            parts.push(SuggestionPart::new(SourceSpan::new(span.file, span.start_line, span.start_col,
+                                                           span.start_line, span.start_col), stars));
+            parts.push(SuggestionPart::new(SourceSpan::new(span.file, span.end_line, span.end_col,
+                                                           span.end_line, span.end_col), ")"));
+            diag = diag.suggest(Suggestion::multipart(parts, "dereference the outer pointers",
+                Applicability::MachineApplicable));
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    // ---- Positions of a tuple ----
+
+    /// Refuse (E0204) `written` after the `.` of a tuple, which is no
+    /// position.
+    no_position(&this, written: string, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0204_UNDEFINED_FIELD,
+            fmt::format("expected a tuple index after `.`, got `%s`", written), span);
+    }
+
+    /// Refuse (E0204) the position `position` of a tuple of `count` elements.
+    position_past_end(&this, position: i64, count: i64, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0204_UNDEFINED_FIELD,
+            fmt::format("tuple index %lld is out of bounds for tuple with %lld elements", position, count), span);
+    }
+
+    /// Refuse (E0200) to index a tuple, at `span`, with what is no literal:
+    /// its elements have types of their own, so which one is meant is known
+    /// where it is written.
+    position_not_written(&this, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0200_TYPE_MISMATCH,
+            "tuple index must be a non-negative integer literal; runtime indices are not supported on tuples", span);
+    }
+
+    // ---- Members a type does not have ----
+
+    /// Refuse (E0204) the field `name` of the trait object type `object`.
+    field_of_object(&this, name: SymbolStr, object: TypeRef, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0204_UNDEFINED_FIELD,
+            fmt::format("no field `%s` on `%s`: a trait object has no fields", this.ctx.resolve_str(name), this.shown(object)), span);
+    }
+
+    /// Refuse (E0204) the field `name` of a value of the type parameter
+    /// `parameter`: a bound gives a parameter methods, never fields, so the
+    /// read names nothing whatever each type argument happens to declare.
+    field_of_parameter(&this, name: SymbolStr, parameter: string, is_bounded: boolean, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0204_UNDEFINED_FIELD,
+            fmt::format("no field `%s` on type `%s`", this.ctx.resolve_str(name), parameter));
+        diag = diag.at_with_label(span, "unknown field");
+        diag = diag.with_note(if (is_bounded) {
+            fmt::format("`%s` is a type parameter; its bounds give it methods, not fields", parameter)
+        } else {
+            fmt::format("`%s` is a type parameter with no bound, so it has no fields", parameter)
+        });
+        this.ctx.emit_diagnostic(diag.help(fmt::format(
+            "read the field through a method of a trait `%s` is bounded by", parameter)));
+    }
+
+    /// Refuse (E0204) `method`, a method of the type named `type_name`, read
+    /// as a value: a method is reached only by calling it.
+    method_read(&this, method: &ReadMethod, type_name: string, span: SourceSpan) -> void {
+        const name: string = this.ctx.resolve_str(method.name);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0204_UNDEFINED_FIELD,
+            fmt::format("no field `%s` on type `%s`", name, type_name));
+        diag = diag.at_with_label(span, "a method, not a field");
+        // `(h.m)(x)` asks for a field's value to call; inserting `()` after
+        // the name would call the method and then call what it returns.
+        if (method.parenthesized) {
+            diag = diag.help(fmt::format(
+                "`%s` is a method; parentheses around the access ask for a field's value, so call the method without them: `.%s(...)`",
+                name, name));
+        } else if (method.without_arguments) {
+            diag = diag.suggest(Suggestion::machine_applicable(span, fmt::format("%s()", name).into_raw(),
+                fmt::format("`%s` is a method that takes no arguments; call it", name)));
+        } else {
+            diag = diag.help(fmt::format("`%s` is a method; call it with its arguments", name));
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0204) `name`, which the type named `type_name` has neither
+    /// as a field nor as a method.
+    unknown(&this, name: SymbolStr, type_name: string, missing: &MissingMember, span: SourceSpan) -> void {
+        const written: string = this.ctx.resolve_str(name);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0204_UNDEFINED_FIELD,
+            fmt::format("no field or method `%s` on type `%s`", written, type_name));
+        diag = diag.at_with_label(span, "unknown field or method");
+        match (missing) {
+            MissingMember::Constant => {
+                diag = diag.help(fmt::format("`%s` is a constant of `%s`, reached through the type", written, type_name));
+            }
+            MissingMember::Unknown(has) => {
+                // With no name near enough, the help lists what the type has;
+                // a long list is cut, since it then answers nothing at a glance.
+                const shown_max: i64 = 8;
+                mut listed: string = "";
+                for (mut i: i64 = 0; i < has.length() && i < shown_max; i++) {
+                    listed = if (i == 0) { fmt::format("`%s`", has[i]).into_raw() } else { fmt::format("%s, `%s`", listed, has[i]).into_raw() };
+                }
+                if (has.length() > shown_max) { listed = fmt::format("%s and %lld more", listed, has.length() - shown_max).into_raw(); }
+                const helped: i64 = diag.children.length();
+                // Fields and methods alike: whether the access or the call
+                // written takes the candidate depends on which it is, so no edit.
+                diag = diag.did_you_mean(written, has, "field or method", span, false);
+                if (diag.children.length() == helped && listed != "") {
+                    diag = diag.help(fmt::format("`%s` has %s", type_name, listed));
+                }
+            }
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0204) `name` on a value of `ty`, a type that declares no
+    /// members: a function's.
+    without_members(&this, name: SymbolStr, ty: TypeRef, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0204_UNDEFINED_FIELD,
+            fmt::format("no field or method `%s` on type `%s`", this.ctx.resolve_str(name), this.shown(ty)), span);
+    }
+
+    // ---- Indexing ----
+
+    /// Refuse (E0200) the `[]` at `span` on a value of type `indexed`, which
+    /// no trait answers.  `built_in` is why the built-in rules do not.
+    not_indexed(&this, indexed: TypeRef, built_in: string, span: SourceSpan) -> void {
+        const arena: TypeArena* = this.ctx.type_arena;
+        mut container: TypeRef = indexed;
+        mut t: Type* = arena.lookup(container);
+        while (t != null && t.kind == TypeKind::Reference) {
+            container = t.as_reference().referent;
+            t = arena.lookup(container);
+        }
+        if (t == null) { return; }
+        const name: string = this.shown(container);
+        const message: string = match (t.kind) {
+            // Only a bound gives a type parameter `Index`.
+            TypeKind::GenericParam => {
+                fmt::format("`%s` cannot be indexed with `[]`; no bound in scope gives it `Index<Idx>`", name).into_raw()
+            }
+            TypeKind::Struct | TypeKind::Enum | TypeKind::InstantiatedType => {
+                fmt::format("`%s` cannot be indexed with `[]`; add `implement trait Index<Idx> for %s`, which binds `type Output` and whose `index` returns `&Output`",
+                    name, name).into_raw()
+            }
+            _ => { built_in }
+        };
+        this.ctx.emit_error_at(ErrorCode::E0200_TYPE_MISMATCH, message, span);
+    }
+}

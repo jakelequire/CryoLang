@@ -49,6 +49,12 @@ implement struct BodyChecker {
                         return TypeRef::invalid();
                     }
                 }
+                HirExpressionKind::Index(text, _) => {
+                    if (this.ctx.type_arena.kind_of(this.results.type_of(text)) == TypeKind::String) {
+                        this.places().address_of_string_byte(true, written.span);
+                        return TypeRef::invalid();
+                    }
+                }
                 _ => { }
             }
         }
@@ -142,6 +148,39 @@ implement struct BodyChecker {
     /// Check that `id`, which an assignment, `++` or `--` (`op`, empty for
     /// an assignment) stores into, is a place, and one that may be written.
     check_written_place(&this, id: HirExpressionId, op: string) -> void {
+        if (this.is_place(id)) {
+            this.check_writable(id);
+            return;
+        }
+        const written: &HirExpression = this.owner.expression(id);
+        const what: string = match (&written.kind) {
+            HirExpressionKind::Literal(_)   => { "a literal" }
+            HirExpressionKind::Cast(_, _)   => { "the result of a cast" }
+            HirExpressionKind::Struct(_, _) => { "a struct literal" }
+            HirExpressionKind::Tuple(_)     => { "a tuple" }
+            HirExpressionKind::Array(_)     => { "an array literal" }
+            HirExpressionKind::Member(_, _) => { "a field of a value no variable holds" }
+            HirExpressionKind::Index(_, _)  => { "an element of a value no variable holds" }
+            _                               => { "a computed value" }
+        };
+        this.places().not_a_place(what, op, written.span);
+    }
+
+    /// Whether `id` names storage the program can store into: a variable, a
+    /// dereference, or a field or an element that is reached through an
+    /// indirection or is part of such a place.
+    private is_place(&this, id: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Local(_) | HirExpressionKind::Dereference(_) | HirExpressionKind::Path(_) => { true }
+            HirExpressionKind::Member(object, _) => { this.indirection(object).is_some() || this.is_place(object) }
+            HirExpressionKind::Index(array, _)   => { this.element_access(array).is_some() || this.is_place(array) }
+            _ => { false }
+        };
+    }
+
+    /// Refuse a write to the place `id` where its binding is `const`, or
+    /// where the indirection it is reached through only reads.
+    private check_writable(&this, id: HirExpressionId) -> void {
         const written: &HirExpression = this.owner.expression(id);
         match (&written.kind) {
             HirExpressionKind::Local(local) => {
@@ -149,24 +188,66 @@ implement struct BodyChecker {
                 if (binding.mutable || binding.kind == HirLocalKind::Receiver) { return; }
                 this.places().immutable_binding(this.ctx.resolve_str(binding.name), binding.keyword, written.span);
             }
-            HirExpressionKind::Dereference(_) => {
-                match (this.place_access(id)) {
-                    PlaceAccess::ReadOnly(cause, by) => { this.places().write(cause, &this.deciding_expression(by), written.span); }
-                    PlaceAccess::Writable            => { }
-                }
-            }
-            HirExpressionKind::Literal(_) => { this.places().not_a_place("a literal", op, written.span); }
-            HirExpressionKind::Cast(_, _) => { this.places().not_a_place("the result of a cast", op, written.span); }
-            HirExpressionKind::Struct(_, _) => { this.places().not_a_place("a struct literal", op, written.span); }
-            HirExpressionKind::Tuple(_)   => { this.places().not_a_place("a tuple", op, written.span); }
-            HirExpressionKind::Array(_)   => { this.places().not_a_place("an array literal", op, written.span); }
-            _                             => { this.places().not_a_place("a computed value", op, written.span); }
+            HirExpressionKind::Dereference(_)    => { this.refuse_write(this.place_access(id), written.span); }
+            HirExpressionKind::Member(object, _) => { this.check_part_writable(object, this.indirection(object), written.span); }
+            HirExpressionKind::Index(array, _)   => { this.check_part_writable(array, this.element_access(array), written.span); }
+            _ => { }
         }
     }
 
-    /// What stops `id` being written: for a local how it is declared, and
-    /// for a place behind a pointer or a reference what that gives.  A value
-    /// nothing holds is the program's own.
+    /// Refuse a write at `span` to a part of `holder` that `through`, the
+    /// indirection it is reached through, only reads, or that is part of a
+    /// place that may not be written.
+    private check_part_writable(&this, holder: HirExpressionId, through: Option<PlaceAccess<HirExpressionId>>,
+                                span: SourceSpan) -> void {
+        match (through) {
+            Option::Some(access) => { this.refuse_write(access, span); return; }
+            Option::None         => { }
+        }
+        const held: PlaceAccess<HirExpressionId> = this.place_access(holder);
+        match (held) {
+            PlaceAccess::ReadOnly(cause, _) => {
+                // A `const` binding is refused as the binding it is.
+                if (cause != ReadOnlyCause::ConstBinding) { this.refuse_write(held, span); return; }
+            }
+            PlaceAccess::Writable => { }
+        }
+        if (!this.is_unsettled(this.results.type_of(holder))) { this.check_writable(holder); }
+    }
+
+    /// Refuse a write at `span` where `access` only reads.
+    private refuse_write(&this, access: PlaceAccess<HirExpressionId>, span: SourceSpan) -> void {
+        match (access) {
+            PlaceAccess::ReadOnly(cause, by) => { this.places().write(cause, &this.deciding_expression(by), span); }
+            PlaceAccess::Writable            => { }
+        }
+    }
+
+    /// How writable what is reached through `id` is; none where its type is
+    /// no indirection.
+    private indirection(&this, id: HirExpressionId) -> Option<PlaceAccess<HirExpressionId>> {
+        return PlaceAccess::<HirExpressionId>::through(this.ctx.type_arena, this.results.type_of(id), id, false);
+    }
+
+    /// How writable an element of `array` is; none where its type is no
+    /// indirection.
+    private element_access(&this, array: HirExpressionId) -> Option<PlaceAccess<HirExpressionId>> {
+        return PlaceAccess::<HirExpressionId>::element_of(this.ctx.type_arena, this.results.type_of(array), array);
+    }
+
+    /// What stops a part of `holder` being written: the last indirection of
+    /// its type, or `holder` itself where that is none.
+    access_within(&this, holder: HirExpressionId) -> PlaceAccess<HirExpressionId> {
+        return match (this.indirection(holder)) {
+            Option::Some(access) => { access }
+            Option::None         => { this.place_access(holder) }
+        };
+    }
+
+    /// What stops `id` being written: for a local how it is declared, for a
+    /// place behind a pointer or a reference what that gives, and for a part
+    /// of a place what stops that.  A global, and a value nothing holds, is
+    /// the program's own.
     private place_access(&this, id: HirExpressionId) -> PlaceAccess<HirExpressionId> {
         match (&this.owner.expression(id).kind) {
             HirExpressionKind::Local(local) => {
@@ -182,6 +263,13 @@ implement struct BodyChecker {
                 const through: Option<PlaceAccess<HirExpressionId>> =
                     PlaceAccess::<HirExpressionId>::through(this.ctx.type_arena, this.results.type_of(pointer), pointer, true);
                 return through.unwrap_or(PlaceAccess::Writable);
+            }
+            HirExpressionKind::Member(object, _) => { return this.access_within(object); }
+            HirExpressionKind::Index(array, _) => {
+                return match (this.element_access(array)) {
+                    Option::Some(access) => { access }
+                    Option::None         => { this.place_access(array) }
+                };
             }
             _ => { return PlaceAccess::Writable; }
         }

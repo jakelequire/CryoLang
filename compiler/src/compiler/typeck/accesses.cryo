@@ -1,0 +1,295 @@
+/// The check of what is reached by a name in a value or by a position in it:
+/// `value.name` and `value[index]`, and of a path that names a global.
+///
+/// `.` and `[]` read through what stands in front of the value, and each
+/// step is recorded with the expression it is made of.  A member no field
+/// is, on a type whose `Deref` may reach one, and an index a trait answers,
+/// wait: each is a call.
+
+namespace compiler::typeck::accesses;
+
+import compiler::ast::{ LiteralKind };
+import compiler::ast::declaration::{ ReceiverForm };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::expression::{ HirExpressionKind };
+import compiler::hir::ids::{ HirExpressionId };
+import compiler::hir::item::{ HirItemKind };
+import compiler::hir::program::{ HirOwner };
+import compiler::hir::types::{ HirPath, HirSegment };
+import compiler::resolver::decl_index::{ OverloadId };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId, FamilyOwner, ResBase };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::typeck::bodies::{ BodyChecker };
+import compiler::typeck::members::{ MemberRefusals, MissingMember, ReadMethod };
+import compiler::typeck::results::{ Adjustment, AdjustmentStep, MemberAnswer };
+import compiler::typeck::shapes::{ StructShape };
+import compiler::types::{ TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::checker::{ TypeCheckResult };
+import compiler::types::compound::{ TupleType };
+import compiler::types::generic::{ GenericParamType };
+import compiler::types::recorded_heads::{ AssociatedType };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+
+implement struct BodyChecker {
+    private members(&this) -> MemberRefusals { return MemberRefusals { ctx: this.ctx }; }
+
+    // ---- Names ----
+
+    /// Check `id`, the path `path`.  One that names no global waits.
+    path(mut &this, id: HirExpressionId, path: &HirPath) -> TypeRef {
+        match (path.base) {
+            ResBase::Def(definition) => {
+                const held: TypeRef = this.ctx.decl_index.global_entry_of_def(definition).type_ref;
+                if (path.relative.is_empty() && held.is_valid()) { return held; }
+            }
+            _ => { }
+        }
+        return this.wait(id, "path");
+    }
+
+    // ---- Members ----
+
+    /// Check `object.name`.  What a member is taken of is expected to be of
+    /// no type.
+    member(mut &this, id: HirExpressionId, object: HirExpressionId, name: &HirSegment) -> TypeRef {
+        const given: TypeRef = this.expression(object, TypeRef::invalid());
+        if (!given.is_valid()) { return given; }
+        const pointers: i32 = this.checker.raw_pointers_before_value(given);
+        if (pointers > 1) {
+            this.members().beyond_one_pointer(given, pointers, this.owner.expression(object).span);
+            return TypeRef::invalid();
+        }
+        const span: SourceSpan = if (name.span.has_location()) { name.span } else { this.owner.expression(id).span };
+        const value: TypeRef = this.checker.behind_indirections(given);
+        const held: TypeRef = this.member_of(id, object, value, name.name, span);
+        if (held.is_valid()) { this.reach(object, given, value); }
+        return held;
+    }
+
+    /// The type of the member `name` of `object`, whose value is of type
+    /// `value`.
+    private member_of(mut &this, id: HirExpressionId, object: HirExpressionId, value: TypeRef, name: SymbolStr,
+                      span: SourceSpan) -> TypeRef {
+        const arena: TypeArena* = this.ctx.type_arena;
+        match (arena.kind_of(value)) {
+            TypeKind::Tuple => {
+                const written: string = this.ctx.resolve_str(name);
+                const position: i64 = TupleType::position_written(written);
+                if (position < 0) {
+                    this.members().no_position(written, span);
+                    return TypeRef::invalid();
+                }
+                return this.element(id, value, position, span);
+            }
+            TypeKind::Object => {
+                // One over a parameter is refused where its type is settled.
+                if (this.is_unsettled(value)) { return this.wait(id, "member"); }
+                this.members().field_of_object(name, value, span);
+                return TypeRef::invalid();
+            }
+            TypeKind::Array => {
+                if (this.ctx.resolve_str(name) == "length") { return arena.get_i64(); }
+            }
+            _ => { }
+        }
+        match (StructShape::of(this.ctx, value)) {
+            Option::Some(shape) => {
+                const position: i64 = shape.position(name);
+                if (position >= 0) {
+                    this.is_reachable(&shape, position, span, false);
+                    this.results.members.insert(id.index, MemberAnswer::Field(position));
+                    return this.read_as(object, value, shape.field_type(this.ctx, position));
+                }
+                if (this.writes_field(&shape, name)) { return this.wait(id, "member"); }
+            }
+            Option::None => { }
+        }
+        return this.no_field(id, value, name, span);
+    }
+
+    /// The element at `position` of a tuple of type `value`, recorded as
+    /// what `id` reads.
+    private element(mut &this, id: HirExpressionId, value: TypeRef, position: i64, span: SourceSpan) -> TypeRef {
+        const elements: &[TypeRef] = &this.ctx.type_arena.lookup(value).as_tuple().elements;
+        if (position >= elements.length()) {
+            this.members().position_past_end(position, elements.length(), span);
+            return TypeRef::invalid();
+        }
+        this.results.members.insert(id.index, MemberAnswer::Field(position));
+        return elements[position];
+    }
+
+    /// The type a field of type `field`, of `object`, is read as: its own,
+    /// except for a slice's element pointer.  A slice's two words carry no
+    /// mark of their own, so what may be done with its elements is decided
+    /// by how the slice is held: the pointer, declared read-only, reads as a
+    /// `mut T*` where the place holding the slice may be written.
+    private read_as(&this, object: HirExpressionId, value: TypeRef, field: TypeRef) -> TypeRef {
+        const pointer: Type* = this.ctx.type_arena.lookup(field);
+        if (pointer == null || pointer.kind != TypeKind::Pointer || !pointer.as_pointer().const_pointee
+                || !this.ctx.type_arena.is_slice(value) || !this.access_within(object).is_writable()) {
+            return field;
+        }
+        return this.ctx.type_arena.get_pointer_to_q(pointer.as_pointer().pointee, false);
+    }
+
+    /// Say why `name` is no field of the type `value`: refused where the
+    /// type has none, and left waiting where its `Deref` may reach one or
+    /// only the body's copies say what the type is.
+    private no_field(mut &this, id: HirExpressionId, value: TypeRef, name: SymbolStr, span: SourceSpan) -> TypeRef {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const parameter: GenericParamType* = arena.generic_param_or_null(value);
+        if (parameter != null && !arena.is_this_placeholder(parameter)) {
+            this.members().field_of_parameter(name, this.ctx.resolve_str(parameter.param_name),
+                this.program.is_bounded(parameter.param_sym), span);
+            return TypeRef::invalid();
+        }
+        if (this.is_unsettled(value)) { return this.wait(id, "member"); }
+        const owner: TypeRef = this.method_owner(value);
+        if (!owner.is_valid()) {
+            this.members().without_members(name, value, span);
+            return TypeRef::invalid();
+        }
+        const type_name: string = this.ctx.resolve_str(this.ctx.decl_index.lookup_type_name(owner));
+        const methods: [OverloadId] = this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(owner), name);
+        if (!methods.is_empty()) {
+            this.members().method_read(&ReadMethod {
+                name: name, parenthesized: false, without_arguments: this.called_without_arguments(&methods),
+            }, type_name, span);
+            return TypeRef::invalid();
+        }
+        if (this.dereferences(value)) { return this.wait(id, "member"); }
+        const definition: DefId = this.ctx.decl_index.def_of(value, arena);
+        const is_constant: boolean = this.ctx.const_table.type_constant(definition, name).is_valid();
+        const missing: MissingMember = if (is_constant) { MissingMember::Constant } else { MissingMember::Unknown(this.member_names(value, owner)) };
+        this.members().unknown(name, type_name, &missing, span);
+        return TypeRef::invalid();
+    }
+
+    /// The registered type `value` has its methods from: itself, or the
+    /// template it is an instance of; invalid for a type with none.
+    private method_owner(&this, value: TypeRef) -> TypeRef {
+        if (this.ctx.decl_index.registered_def(value).is_valid()) { return value; }
+        const base: TypeRef = this.ctx.type_arena.inst_generic_base(value);
+        return if (this.ctx.decl_index.registered_def(base).is_valid()) { base } else { TypeRef::invalid() };
+    }
+
+    /// Whether `value`'s type implements `Deref`.
+    private dereferences(&this, value: TypeRef) -> boolean {
+        const operator_trait: DefId = this.ctx.generic_registry.wellknown(LangItem::Deref);
+        return operator_trait.is_valid()
+            && this.ctx.type_resolver.recorded_member(value, AssociatedType { declared_in: operator_trait, slot: 0 }, &[]).is_valid();
+    }
+
+    /// Whether `methods`, a type's methods of one name, are one that borrows
+    /// its receiver to read it and takes nothing else: calling it then types
+    /// on any receiver that may be read.
+    private called_without_arguments(&this, methods: &[OverloadId]) -> boolean {
+        if (methods.length() != 1) { return false; }
+        const definition: DefId = this.ctx.decl_index.entry_definition(methods[0]);
+        const declared: &HirOwner = match (this.program.owner_of(this.ctx.defs.table_key(definition))) {
+            Option::Some(id) => { this.program.owner(id) }
+            Option::None     => { return false; }
+        };
+        return match (&declared.item.kind) {
+            HirItemKind::Function(signature) => {
+                const borrows: boolean = match (signature.receiver) {
+                    ReceiverForm::ByReference => { true }
+                    _                         => { false }
+                };
+                borrows && signature.generics.is_empty() && signature.parameters.length() == 1
+                    && !declared.local(signature.parameters[0].local).mutable
+            }
+            _ => { false }
+        };
+    }
+
+    /// The names of the fields of the type `value` and of the methods of
+    /// `owner`, the type it has them from.
+    private member_names(&this, value: TypeRef, owner: TypeRef) -> [string] {
+        mut names: [string] = match (StructShape::of(this.ctx, value)) {
+            Option::Some(shape) => { this.field_names(&shape) }
+            Option::None        => { return []; }
+        };
+        const methods: [SymbolStr] = this.ctx.decl_index.method_names(owner);
+        for (mut i: i64 = 0; i < methods.length(); i++) { names.push(this.ctx.resolve_str(methods[i])); }
+        return names;
+    }
+
+    // ---- Elements ----
+
+    /// Check `array[index]`.  The type expected of the element says nothing
+    /// of the index.
+    index(mut &this, id: HirExpressionId, array: HirExpressionId, index: HirExpressionId) -> TypeRef {
+        const nothing: TypeRef = TypeRef::invalid();
+        const given: TypeRef = this.expression(array, nothing);
+        // Where the body has type parameters, the bounds on one may say the
+        // type its index is wanted as.
+        if (!given.is_valid()) {
+            if (!this.is_open) { this.expression(index, nothing); }
+            return given;
+        }
+        const arena: TypeArena* = this.ctx.type_arena;
+        const value: TypeRef = this.behind_references(given);
+        if (arena.kind_of(this.checker.behind_indirections(given)) == TypeKind::GenericParam && arena.kind_of(value) != TypeKind::Pointer) {
+            return this.wait(id, "index");
+        }
+        const at: TypeRef = this.expression(index, nothing);
+        const span: SourceSpan = this.owner.expression(id).span;
+        if (arena.kind_of(value) == TypeKind::Tuple) {
+            const position: i64 = this.written_position(index);
+            if (position < 0) {
+                this.members().position_not_written(span);
+                return nothing;
+            }
+            const held: TypeRef = this.element(id, value, position, span);
+            if (held.is_valid()) { this.reach(array, given, value); }
+            return held;
+        }
+        if (!at.is_valid() && arena.kind_of(value) == TypeKind::Array) { return nothing; }
+        const result: TypeCheckResult = this.checker.check_index_access(given, at);
+        if (result.success) {
+            this.reach(array, given, value);
+            return result.result_type;
+        }
+        if (this.is_unsettled(given) || this.is_unsettled(at) || this.is_declared_type(given) || this.is_declared_type(at)) {
+            return this.wait(id, "index");
+        }
+        this.members().not_indexed(given, result.error_message, span);
+        return nothing;
+    }
+
+    /// The position the literal `index` writes; -1 for anything else.
+    private written_position(&this, index: HirExpressionId) -> i64 {
+        return match (&this.owner.expression(index).kind) {
+            HirExpressionKind::Literal(literal) => {
+                return if (literal.kind == LiteralKind::Integer) { TupleType::position_written(literal.text) } else { -1 };
+            }
+            _ => { -1 }
+        };
+    }
+
+    /// The type `ty` refers to through every reference in front of it.
+    private behind_references(&this, ty: TypeRef) -> TypeRef {
+        mut reached: TypeRef = ty;
+        while (this.ctx.type_arena.kind_of(reached) == TypeKind::Reference) { reached = this.checker.peel_indirection(reached); }
+        return reached;
+    }
+
+    // ---- Through pointers and references ----
+
+    /// Record the steps from the value of `object`, of type `given`, to what
+    /// it leads to, of type `value`.
+    private reach(mut &this, object: HirExpressionId, given: TypeRef, value: TypeRef) -> void {
+        mut steps: [Adjustment] = [];
+        mut reached: TypeRef = given;
+        while (reached != value) {
+            reached = this.checker.peel_indirection(reached);
+            steps.push(Adjustment { step: AdjustmentStep::Dereference, gives: reached });
+        }
+        if (!steps.is_empty()) { this.results.adjustments.insert(object.index, steps); }
+    }
+}
