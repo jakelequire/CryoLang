@@ -1,0 +1,120 @@
+/// The type declaration stage, on HIR: every struct, union, enum, trait and
+/// type alias the program declares gets its type in the arena and its
+/// definition's entry in the declaration index, every module's before any
+/// signature is resolved, so that a written type may name a type declared in
+/// any module.  A type is made empty here; what it holds is decided by the
+/// stages after.
+
+namespace compiler::declarations::types;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::ids::{ OwnerId };
+import compiler::hir::item::{ HirItem, HirItemKind };
+import compiler::hir::program::{ HirModule, HirProgram };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::type_ref::{ TypeRef };
+import std::fmt;
+
+type struct TypeDeclarations {
+    /// Declare the types of every module of `program`, in the order the
+    /// declaration stages walk the modules; whether none was refused.
+    static run(ctx: mut CompilationContext*, program: &HirProgram) -> boolean {
+        const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        ctx.install_prelude_modules();
+        const order: &[u32] = &ctx.module_graph.topo_order;
+        for (mut i: i64 = 0; i < order.length(); i++) {
+            match (program.module_at(order[i])) {
+                Option::Some(module_) => { TypeDeclarations::declare_module(ctx, program, module_); }
+                Option::None          => { }
+            }
+            ctx.register_primitive_types();
+        }
+        return ctx.diagnostics.errors_since(snapshot) == 0;
+    }
+
+    private static declare_module(ctx: mut CompilationContext*, program: &HirProgram, module_: &HirModule) -> void {
+        // Two types under one leaf in one namespace (E0207): two
+        // definitions whose parent - the module, or the alias module of a
+        // C import - is the same.  The same leaf in different modules does
+        // not collide.
+        mut seen: [u64] = [];
+        for (mut i: i64 = 0; i < module_.items.length(); i++) {
+            const item: &HirItem = &program.owner(module_.items[i]).item;
+            if (!TypeDeclarations::declares_type(item) || !item.definition.is_valid()) { continue; }
+            const parent: DefId = ctx.defs.parent_of(item.definition);
+            const at: i64 = if (parent.is_valid()) { ctx.defs.slot(parent) + 1 } else { 0 };
+            if (TypeDeclarations::repeats(&seen, at as u64, item.name)) {
+                ctx.emit_error_at(ErrorCode::E0207_REDEFINED_TYPE,
+                    fmt::format("type `%s` is defined multiple times", ctx.intern_table.shown(ctx.defs.path_of(item.definition))),
+                    item.span);
+            }
+        }
+        for (mut i: i64 = 0; i < module_.items.length(); i++) {
+            const item: &HirItem = &program.owner(module_.items[i]).item;
+            if (TypeDeclarations::declares_type(item) && item.definition.is_valid()) { TypeDeclarations::declare(ctx, item); }
+        }
+    }
+
+    private static declare(ctx: mut CompilationContext*, item: &HirItem) -> void {
+        const arena: mut TypeArena* = ctx.type_arena;
+        const key: SymbolStr = ctx.defs.path_of(item.definition).spelling();
+        match (&item.kind) {
+            HirItemKind::Struct(declared) => {
+                const made: TypeRef = arena.create_struct(key, ctx.declaring_module(item.definition), item.span);
+                ctx.decl_index.register_type(item.definition, made, declared.visibility);
+                // The arena learns which type is the slice template and
+                // which the thread scope where the type is made.
+                if (item.definition == ctx.generic_registry.wellknown(LangItem::Slice)) { arena.set_slice_template(made); }
+                if (item.definition == ctx.generic_registry.wellknown(LangItem::ThreadScope)) { arena.set_thread_scope(made); }
+            }
+            HirItemKind::Union(declared) => {
+                const made: TypeRef = arena.create_union(key, ctx.declaring_module(item.definition), item.span);
+                ctx.decl_index.register_type(item.definition, made, declared.visibility);
+            }
+            HirItemKind::Enum(declared) => {
+                const made: TypeRef = arena.create_enum(key, ctx.declaring_module(item.definition));
+                ctx.decl_index.register_type(item.definition, made, declared.visibility);
+            }
+            HirItemKind::Trait(declared) => {
+                const made: TypeRef = arena.create_trait(key, ctx.declaring_module(item.definition));
+                ctx.decl_index.register_type(item.definition, made, declared.visibility);
+            }
+            HirItemKind::TypeAlias(declared) => {
+                // The target is resolved with the other written types.
+                const made: TypeRef = arena.create_type_alias(key, TypeRef::invalid());
+                if (!declared.generics.is_empty()) { arena.lookup(made).as_alias().is_generic = true; }
+                ctx.decl_index.register_type(item.definition, made, declared.visibility);
+            }
+            HirItemKind::Function(_) | HirItemKind::Intrinsic(_) | HirItemKind::Implementation(_)
+            | HirItemKind::Global(_) | HirItemKind::Import(_) | HirItemKind::StaticAssertion(_, _)
+            | HirItemKind::Assembly(_) => { }
+        }
+    }
+
+    private static declares_type(item: &HirItem) -> boolean {
+        return match (&item.kind) {
+            HirItemKind::Struct(_) | HirItemKind::Union(_) | HirItemKind::Enum(_)
+            | HirItemKind::Trait(_) | HirItemKind::TypeAlias(_) => { true }
+            HirItemKind::Function(_) | HirItemKind::Intrinsic(_) | HirItemKind::Implementation(_)
+            | HirItemKind::Global(_) | HirItemKind::Import(_) | HirItemKind::StaticAssertion(_, _)
+            | HirItemKind::Assembly(_) => { false }
+        };
+    }
+
+    /// Whether `leaf` was already declared in the namespace at position
+    /// `at` (the parent's slot after one, 0 for none), recording it in
+    /// `seen` if it was not.
+    static repeats(seen: mut [u64]*, at: u64, leaf: SymbolStr) -> boolean {
+        const key: u64 = (at << 32) | (leaf.id as u64);
+        for (mut k: i64 = 0; k < (*seen).length(); k++) {
+            if ((*seen)[k] == key) { return true; }
+        }
+        (*seen).push(key);
+        return false;
+    }
+}

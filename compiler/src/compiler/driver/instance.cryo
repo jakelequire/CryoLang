@@ -42,6 +42,7 @@ import compiler::diag::source_span::{ ProgramFileNames, SourceSpan };
 import compiler::lex::lexer;
 import compiler::passes::legacy_tree::{ LegacyTree };
 import compiler::declarations::printer::{ DeclarationPrinter };
+import compiler::declarations::types::{ TypeDeclarations };
 import compiler::passes::link_names::{ LinkNames };
 import compiler::utils;
 import compiler::utils::log::{ Log, LogArea, LogLevel };
@@ -74,7 +75,7 @@ import compiler::driver::compilation_context::{
     BuildOptions, CompilationContext, HeapBackend, OutputKind, OutputOverride, PanicMode,
     Runtime, SourceOverride, YieldHook
 };
-import compiler::driver::compile_mode::{ CompileMode, EmittedForm };
+import compiler::driver::compile_mode::{ CompileMode, EmittedForm, FrontEnd };
 import compiler::mir::body::{ MirPhase };
 import compiler::diag::{ ErrorCode };
 import compiler::modules::module_graph::{ ModuleInfo, ModuleOrigin, ModulePackage, PackageLibrary, PackageRoots };
@@ -174,6 +175,8 @@ type struct CompilerConfig {
     mir_phase:           Option<MirPhase>;
     /// `--emit=<thir|mir>`: the form of each body written as text.
     emitted_form:        EmittedForm;
+    /// `--front-end=legacy|hir`.
+    front_end:           FrontEnd;
     /// `--trace-releases`.
     trace_releases:      boolean;
     /// `cryo build --no-link`: compile every module to its object and stop
@@ -244,6 +247,7 @@ type struct CompilerConfig {
             release_static:      false,
             mir_phase:           Option::None,
             emitted_form:        EmittedForm::None,
+            front_end:           FrontEnd::Legacy,
             trace_releases:      false,
             no_link:             false,
             no_std:              false,
@@ -924,6 +928,7 @@ type struct CompilerInstance {
         options.emit_llvm = this.config.emit_llvm || config.emit_llvm;
         options.mir_phase = this.config.mir_phase;
         options.emitted_form = this.config.emitted_form;
+        options.front_end = this.config.front_end;
         options.trace_releases = this.config.trace_releases;
         options.warnings_as_errors = this.config.warnings_as_errors;
         options.promoted_warnings = this.config.promoted_warnings.clone();
@@ -1713,10 +1718,18 @@ type struct CompilerInstance {
         ctx.frontend_complete = true;
         TimeTrace::span("stage", Str::new("parse"), Str::new(config.project_name), stage_start);
         stage_start = TimeTrace::now();
-        if (!this.run_module_resolution(ctx, &pipeline, ast_buf)) {
+        mut program: HirProgram = HirProgram::new();
+        if (!this.run_module_resolution(ctx, &pipeline, ast_buf, &program)) {
             return this.project_failure_release(ctx, ast_buf);
         }
         TimeTrace::span("stage", Str::new("resolve names"), Str::new(config.project_name), stage_start);
+        match (ctx.options.front_end) {
+            FrontEnd::Hir => {
+                CompilerInstance::declare_from_hir(ctx, &program);
+                return this.project_failure_release(ctx, ast_buf);
+            }
+            FrontEnd::Legacy => { }
+        }
         stage_start = TimeTrace::now();
         if (!this.collect_type_declarations(ctx, &pipeline, ast_buf)) {
             return this.project_failure_release(ctx, ast_buf);
@@ -1742,16 +1755,7 @@ type struct CompilerInstance {
         if (!this.process_directives(ctx, &pipeline, ast_buf)) {
             return this.project_failure_release(ctx, ast_buf);
         }
-        // What the declaration stages recorded, before any body is checked.
-        match (ctx.options.emitted_form) {
-            EmittedForm::Declarations => {
-                for (mut i: i64 = 0; i < ctx.module_graph.module_count() as i64; i++) {
-                    const text: String = DeclarationPrinter::print_module(ctx, i);
-                    ctx.write_module_text(i, "declarations", &text);
-                }
-            }
-            _ => { }
-        }
+        CompilerInstance::write_declarations(ctx);
         if (!this.typecheck_bodies(ctx, &pipeline, ast_buf)) {
             return this.project_failure_release(ctx, ast_buf);
         }
@@ -2645,8 +2649,11 @@ type struct CompilerInstance {
     /// every module first makes the invariant true by construction - the same
     /// reason `register_templates` runs across all modules before any
     /// DefaultExpansion consults the registry.
+    ///
+    /// The program is lowered to HIR into `program` once its names are
+    /// answered, while the build has no error.
     run_module_resolution(&this, ctx: mut CompilationContext*, pipeline: mut PassRegistry*,
-                          ast_buf: void*) -> boolean {
+                          ast_buf: void*, program: mut HirProgram*) -> boolean {
         const order: &[u32] = &ctx.module_graph.topo_order;
         const n: u32 = order.length() as u32;
 
@@ -2721,13 +2728,13 @@ type struct CompilerInstance {
             // The HIR is lowered from the tree as written, before the old
             // front end's stamping rewrites it.
             const hir_start: i64 = TimeTrace::now();
-            const program: HirProgram = HirLowering::lower(ctx);
+            *program = HirLowering::lower(ctx);
             TimeTrace::span("stage", Str::new("lower to HIR"), Str::new(""), hir_start);
             match (ctx.options.emitted_form) {
                 EmittedForm::Hir => {
                     const modules: &[HirModule] = program.modules();
                     for (mut i: i64 = 0; i < modules.length(); i++) {
-                        const text: String = HirPrinter::print_module(ctx, &program, &modules[i]);
+                        const text: String = HirPrinter::print_module(ctx, program, &modules[i]);
                         ctx.write_module_text(modules[i].index as i64, "hir", &text);
                     }
                 }
@@ -2749,6 +2756,35 @@ type struct CompilerInstance {
             return false;
         }
         return true;
+    }
+
+    /// What the declaration stages recorded, before any body is checked,
+    /// when the build was asked for it.
+    static write_declarations(ctx: mut CompilationContext*) -> void {
+        match (ctx.options.emitted_form) {
+            EmittedForm::Declarations => {
+                for (mut i: i64 = 0; i < ctx.module_graph.module_count() as i64; i++) {
+                    const text: String = DeclarationPrinter::print_module(ctx, i);
+                    ctx.write_module_text(i, "declarations", &text);
+                }
+            }
+            _ => { }
+        }
+    }
+
+    /// The front end on HIR, as far as it is built: the declaration stages
+    /// that read HIR, then the declarations written if asked, and then the
+    /// build stops before the first stage not built yet.  A program whose
+    /// names were refused has no HIR and stops with those refusals.
+    static declare_from_hir(ctx: mut CompilationContext*, program: &HirProgram) -> void {
+        if (ctx.diagnostics.has_errors()) { return; }
+        const stage_start: i64 = TimeTrace::now();
+        const declared: boolean = TypeDeclarations::run(ctx, program);
+        TimeTrace::span("stage", Str::new("declare types from HIR"), Str::new(""), stage_start);
+        if (!declared) { return; }
+        CompilerInstance::write_declarations(ctx);
+        ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
+            "the HIR front end is built through the type declaration stage; it stops before template registration");
     }
 
     /// Give the old front end the tree it reads: every answer the name layer

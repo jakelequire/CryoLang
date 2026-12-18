@@ -47,6 +47,7 @@ import compiler::ast::bodies::{ Body };
 import compiler::ast::node::{ Node, ProgramNode };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::declarations::types::{ TypeDeclarations };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::modules::module_graph::{ LexedSource, ModuleGraph };
 import compiler::modules::module_loader::{ ModuleLoader, PathLine };
@@ -515,17 +516,6 @@ type struct PassRegistry {
 
     // Type Declaration Pass
 
-    /// Whether a type named `leaf` under the parent at slot `at` was seen
-    /// before among one module's `seen`; it is recorded when it was not.
-    static type_repeats(seen: mut [u64]*, at: u64, leaf: SymbolStr) -> boolean {
-        const key: u64 = (at << 32) | (leaf.id as u64);
-        for (mut k: i64 = 0; k < (*seen).length(); k++) {
-            if ((*seen)[k] == key) { return true; }
-        }
-        (*seen).push(key);
-        return false;
-    }
-
     /// Walks top-level declarations to create Type objects in the arena.
     /// This pass bridges the gap between name resolution and type resolution:
     /// after this pass, every declared struct/enum/trait has a TypeRef.
@@ -569,7 +559,7 @@ type struct PassRegistry {
             if (!def.is_valid()) { continue; }
             const parent: DefId = ctx.defs.parent_of(def);
             const at: i64 = if (parent.is_valid()) { ctx.defs.slot(parent) + 1 } else { 0 };
-            if (PassRegistry::type_repeats(&seen_types, at as u64, leaf)) {
+            if (TypeDeclarations::repeats(&seen_types, at as u64, leaf)) {
                 ctx.emit_error_at(ErrorCode::E0207_REDEFINED_TYPE,
                     fmt::format("type `%s` is defined multiple times",
                         ctx.intern_table.shown(ctx.defs.path_of(def))),
@@ -667,48 +657,7 @@ type struct PassRegistry {
             }
         }
 
-        // Register primitive types in the DeclarationIndex so that
-        // an exact lookup finds them for `implement boolean { ... }` etc.
-        // Primitives are arena singletons; use direct getters, not lookup_by_name.
-        // Each type is registered under both the bare name ("i32") and the
-        // qualified name ("std::core::primitives::i32") so that codegen's
-        // declare_method / codegen_method_prologue can resolve the target type
-        // after qualify_symbol_sym prepends the namespace.
-        // A primitive is declared nowhere, so its definition is made here -
-        // once per compilation, since this stage runs per module and a
-        // second registration would be a second id for one primitive.
-        if (!ctx.decl_index.registered_def(arena.get_void()).is_valid()) {
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "void"), arena.get_void(), Visibility::Public);
-            // Unit type `()`, registered under its display name so trait
-            // impls (`implement trait Drop for () { ... }`) resolve through the
-            // same canonical-target path as the other primitives.  Without
-            // this, TypeResolution falls through to `qualify_symbol_sym` and
-            // over-qualifies the impl with the impl-body's defining namespace
-            // (e.g. `std::core::drop::()`), producing a mangled name the call
-            // site can't reconstruct from a bare receiver.
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "()"), arena.get_unit(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "boolean"), arena.get_bool(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "char"), arena.get_char(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "string"), arena.get_string(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "i8"), arena.get_i8(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "i16"), arena.get_i16(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "i32"), arena.get_i32(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "i64"), arena.get_i64(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "i128"), arena.get_i128(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "u8"), arena.get_u8(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "u16"), arena.get_u16(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "u32"), arena.get_u32(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "u64"), arena.get_u64(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "u128"), arena.get_u128(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "isize"), arena.get_isize(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "usize"), arena.get_usize(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "f32"), arena.get_f32(), Visibility::Public);
-            ctx.decl_index.register_type(PassRegistry::primitive_def(ctx, "f64"), arena.get_f64(), Visibility::Public);
-        }
-        // The alias keywords (`int`, `double`) register nothing: a name
-        // written with one folds to the primitive it spells before any
-        // index is asked (`ResBase::primitive_of_alias`), so no key holds
-        // a second spelling of one type.
+        ctx.register_primitive_types();
 
         if (Log::enabled(LogArea::Types, LogLevel::Debug)) {
             Log::debug(LogArea::Types, f"created {type_count} type declarations ({arena.type_count()} types in the arena)");
@@ -720,13 +669,6 @@ type struct PassRegistry {
 
     // DirectiveProcessing: see compiler/passes/directive_processing.cryo.
 
-
-    /// A primitive's definition: a root of the definition tree, its spelling
-    /// the leaf, the same id the name layer registered it as when a method
-    /// was written on it.
-    static primitive_def(ctx: mut CompilationContext*, spelling: string) -> DefId {
-        return ctx.defs.primitive(ctx.intern(spelling));
-    }
 
     // AutoImport Pass
 
