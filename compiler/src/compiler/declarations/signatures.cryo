@@ -1,7 +1,8 @@
 /// The signature stage, on HIR: each module's alias targets, then the
 /// signature of each function the module declares, then of each method its
-/// structs, unions and implementations of no trait declare, each an entry
-/// in the declaration index under its definition.  It runs once every type
+/// structs, unions and implementations declare, each an entry in the
+/// declaration index under its definition, and what each trait requires,
+/// recorded on the trait's arena type.  It runs once every type
 /// and template is declared, module by module in the order the declaration
 /// stages walk them, a module's aliases before its signatures, so a
 /// signature reads any alias its module or an earlier one declares.
@@ -20,7 +21,7 @@ import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::expression::{ HirLocalKind, HirParameter };
 import compiler::hir::ids::{ HirTypeId, OwnerId };
-import compiler::hir::item::{ HirAlias, HirGenericParameter, HirImplementation, HirItem, HirItemKind, HirSignature, HirStruct };
+import compiler::hir::item::{ HirAlias, HirGenericParameter, HirImplementation, HirItem, HirItemKind, HirSignature, HirStruct, HirTrait, HirTraitReference };
 import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
 import compiler::hir::types::{ HirTypeKind };
 import compiler::passes::type_resolution::{ TypeResolutionPasses };
@@ -43,6 +44,8 @@ type struct SignatureTypes {
     result:     TypeRef;
     /// Each parameter's, the receiver's first.
     parameters: [TypeRef];
+    /// Each parameter's but the receiver's.
+    arguments:  [TypeRef];
 }
 
 /// Where the methods of a struct, a union or an implementation are
@@ -62,6 +65,10 @@ type struct MethodOwner {
     /// Whether the owner's arena type records the methods, for an owner
     /// with no parameters of its own.
     recorded:   boolean;
+    /// The trait an implementation implements, and the arguments it gives
+    /// the trait's parameters; invalid and none for any other owner.
+    implemented:     DefId;
+    trait_arguments: [TypeRef];
 }
 
 type struct SignatureDeclarations {
@@ -196,8 +203,8 @@ type struct SignatureDeclarations {
         }
     }
 
-    /// The methods of each struct and union of the module, and of each of
-    /// its implementations of no trait.
+    /// The methods of each struct, union and implementation of the module,
+    /// and what each of its traits records.
     private static methods(ctx: mut CompilationContext*, program: &HirProgram, module_: &HirModule,
                            waiting: mut i64*) -> void {
         for (mut i: i64 = 0; i < module_.items.length(); i++) {
@@ -210,8 +217,49 @@ type struct SignatureDeclarations {
                     SignatureDeclarations::body_methods(ctx, program, &owner.item, &declared, waiting);
                 }
                 HirItemKind::Implementation(declared) => {
-                    if (declared.implemented.is_none()) {
-                        SignatureDeclarations::implementation_methods(ctx, program, owner, &declared, waiting);
+                    SignatureDeclarations::implementation_methods(ctx, program, owner, &declared, waiting);
+                }
+                HirItemKind::Trait(declared) => {
+                    SignatureDeclarations::trait_records(ctx, program, &owner.item, &declared, waiting);
+                }
+                _ => { }
+            }
+        }
+    }
+
+    /// What a trait declares, on its arena type: its associated types' names
+    /// and each method it requires, read with `This` the placeholder every
+    /// trait shares and the trait's parameters standing for themselves.  An
+    /// `async` method's result is the future a later stage names.
+    private static trait_records(ctx: mut CompilationContext*, program: &HirProgram, item: &HirItem,
+                                 declared: &HirTrait, waiting: mut i64*) -> void {
+        const trait_type: TypeRef = ctx.decl_index.type_of_def(item.definition);
+        if (!trait_type.is_valid()) { return; }
+        const recorded: Type* = ctx.type_arena.lookup(trait_type);
+        if (recorded.kind != TypeKind::Trait) { return; }
+        for (mut i: i64 = 0; i < declared.associated_types.length(); i++) {
+            recorded.as_trait().add_assoc_type(declared.associated_types[i].name);
+        }
+        mut scope: ResolutionContext = ResolutionContext::new("");
+        SignatureDeclarations::bind_generics(ctx, &declared.generics, &scope);
+        scope.set_this_type(ctx.type_arena.this_placeholder(ctx.intern_table.intern("This")));
+        for (mut i: i64 = 0; i < declared.methods.length(); i++) {
+            const owner: &HirOwner = program.owner(declared.methods[i]);
+            match (&owner.item.kind) {
+                HirItemKind::Function(signature) => {
+                    if (signature.is_async || SignatureDeclarations::waits(ctx, owner, &signature)) {
+                        *waiting = *waiting + 1;
+                        continue;
+                    }
+                    if (SignatureDeclarations::refused(ctx, owner, &signature)) { continue; }
+                    match (SignatureDeclarations::signature_types(ctx, program, owner, &signature, &scope, TypeRef::invalid())) {
+                        Option::Some(types) => {
+                            mut required: MethodInfo = MethodInfo::new(owner.item.name,
+                                ctx.type_arena.get_function(types.result, types.arguments, signature.is_variadic), signature.is_static);
+                            required.param_types.append(&types.arguments);
+                            recorded.as_trait().add_required_method(required);
+                        }
+                        Option::None => { }
                     }
                 }
                 _ => { }
@@ -234,13 +282,18 @@ type struct SignatureDeclarations {
             scope:      scope,
             head:       TypeSubstitution::empty(),
             recorded:   declared.generics.is_empty(),
+            implemented:     DefId::invalid(),
+            trait_arguments: [],
         };
         SignatureDeclarations::methods_of(ctx, program, &declared.members, &methods, waiting);
     }
 
-    /// The methods an implementation of no trait declares, on the type its
-    /// head is for, its own parameters standing for themselves and `This`
-    /// the type over the arguments the head writes.
+    /// The methods an implementation declares, on the type its head is for,
+    /// its own parameters standing for themselves and `This` the type over
+    /// the arguments the head writes; an implementation of a trait gives
+    /// each the trait and its arguments.  A head for one of its own
+    /// parameters is for every type, and its methods belong to none until a
+    /// type asks for them.
     private static implementation_methods(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner,
                                           declared: &HirImplementation, waiting: mut i64*) -> void {
         const owner_type: TypeRef = ctx.type_resolver.written_head_owner(owner, declared.target);
@@ -257,6 +310,15 @@ type struct SignatureDeclarations {
             arguments.push(ctx.type_resolver.resolve_written(program, owner, written[i], &scope));
         }
         scope.set_this_type(ctx.type_resolver.owner_this_type(owner_type, &arguments, &scope));
+        mut implemented: DefId = DefId::invalid();
+        mut trait_arguments: [TypeRef] = [];
+        match (&declared.implemented) {
+            Option::Some(reference) => {
+                implemented = reference.definition;
+                trait_arguments = SignatureDeclarations::trait_arguments(ctx, program, owner, &reference, &scope);
+            }
+            Option::None => { }
+        }
         const named: DefId = owner.named_definition(declared.target);
         const template: const TemplateEntry* = ctx.generic_registry.template_of(named);
         mut head: TypeSubstitution = TypeSubstitution::empty();
@@ -272,8 +334,33 @@ type struct SignatureDeclarations {
             scope:      scope,
             head:       head,
             recorded:   declared.generics.is_empty() && (owner_kind == TypeKind::Struct || owner_kind == TypeKind::Enum),
+            implemented:     implemented,
+            trait_arguments: trait_arguments,
         };
         SignatureDeclarations::methods_of(ctx, program, &declared.methods, &methods, waiting);
+    }
+
+    /// The arguments the trait `reference` names is given by the head that
+    /// writes it, in `owner`: those written, then the defaults of those left
+    /// out, `This` the type the head is for; each bound to the trait's
+    /// parameter in `scope`.  None for a trait with no parameters, and for a
+    /// head whose arguments do not resolve or do not give each parameter one.
+    private static trait_arguments(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner,
+                                   reference: &HirTraitReference, scope: mut ResolutionContext*) -> [TypeRef] {
+        const template: const TemplateEntry* = ctx.generic_registry.template_of(reference.definition);
+        if (template == null || template.param_count == 0 || reference.arguments.length() > template.param_count) { return []; }
+        mut written: [TypeRef] = [];
+        for (mut i: i64 = 0; i < reference.arguments.length(); i++) {
+            const argument: TypeRef = ctx.type_resolver.resolve_written(program, owner, reference.arguments[i], scope);
+            if (!argument.is_valid()) { return []; }
+            written.push(argument);
+        }
+        const given: [TypeRef] = ctx.type_resolver.written_trait_arguments(program, reference.definition, written, scope.this_type);
+        if (given.length() != template.param_count) { return []; }
+        for (mut i: i64 = 0; i < template.param_count; i++) {
+            scope.add_binding(template.param_syms[i], template.param_names[i], given[i]);
+        }
+        return given;
     }
 
     /// Bind each of `generics` to its parameter type in `scope`; the types,
@@ -301,7 +388,6 @@ type struct SignatureDeclarations {
             compiler::resolver::res::record_unregistered_def("signatures/methods");
             return;
         }
-        const no_trait_arguments: [TypeRef] = [];
         for (mut i: i64 = 0; i < members.length(); i++) {
             const owner: &HirOwner = program.owner(members[i]);
             const item: &HirItem = &owner.item;
@@ -318,7 +404,7 @@ type struct SignatureDeclarations {
                     match (SignatureDeclarations::signature_types(ctx, program, owner, &signature, &methods.scope,
                                                                   methods.owner_type)) {
                         Option::Some(types) => {
-                            SignatureDeclarations::method(ctx, owner, &signature, &types, methods, type_name, &no_trait_arguments);
+                            SignatureDeclarations::method(ctx, owner, &signature, &types, methods, type_name);
                         }
                         Option::None => { }
                     }
@@ -330,12 +416,12 @@ type struct SignatureDeclarations {
 
     /// Register the method `owner` declares, with its resolved `types`.
     private static method(ctx: mut CompilationContext*, owner: &HirOwner, signature: &HirSignature, types: &SignatureTypes,
-                          methods: &MethodOwner, type_name: SymbolStr, trait_arguments: &[TypeRef]) -> void {
+                          methods: &MethodOwner, type_name: SymbolStr) -> void {
         const item: &HirItem = &owner.item;
         const function_type: TypeRef = ctx.type_arena.get_function(types.result, types.parameters, signature.is_variadic);
         if (methods.template.is_valid()) {
             ctx.decl_index.register_template_method(methods.template, item.name, function_type, types.result,
-                DefId::invalid(), item.span, null);
+                methods.implemented, item.span, null);
         }
         mut owner_return: TypeRef = types.result;
         if (!methods.head.params.is_empty()) {
@@ -349,17 +435,13 @@ type struct SignatureDeclarations {
             _                         => { false }
         };
         mut receiver: ReceiverKind = ReceiverKind::None;
-        mut after_receiver: [TypeRef] = [];
-        mut after_any_receiver: [TypeRef] = [];
-        for (mut i: i64 = 0; i < types.parameters.length(); i++) {
-            const is_receiver: boolean = i == 0 && !signature.is_static && signature.receiver.is_receiver();
-            if (!is_receiver) { after_any_receiver.push(types.parameters[i]); }
-            if (is_receiver && by_reference) { continue; }
-            after_receiver.push(types.parameters[i]);
-        }
+        mut symbol_parameters: [TypeRef] = [];
         if (by_reference) {
             // `mut &this` borrows the receiver to change it.
             receiver = if (owner.local(signature.parameters[0].local).mutable) { ReceiverKind::MutRef } else { ReceiverKind::ImmutRef };
+            symbol_parameters.append(&types.arguments);
+        } else {
+            symbol_parameters.append(&types.parameters);
         }
         ctx.decl_index.register_method(methods.owner_type, type_name, MethodRegistration {
             definition:   item.definition,
@@ -368,20 +450,22 @@ type struct SignatureDeclarations {
             returned:     types.result,
             owner_return: owner_return,
             receiver:     receiver,
-            parameters:   after_receiver,
+            parameters:   symbol_parameters,
             is_variadic:  signature.is_variadic,
-            origin_trait: DefId::invalid(),
+            origin_trait: methods.implemented,
             link_symbol:  "",
             spec_args:    [],
             span:         item.span,
             declaration:  null,
-        }, trait_arguments, ctx.intern_table, ctx.type_arena);
+        }, &methods.trait_arguments, ctx.intern_table, ctx.type_arena);
         if (!methods.recorded) { return; }
+        mut arguments: [TypeRef] = [];
+        arguments.append(&types.arguments);
         const recorded: MethodInfo = MethodInfo {
             name:          item.name,
-            function_type: ctx.type_arena.get_function(types.result, after_any_receiver, signature.is_variadic),
+            function_type: ctx.type_arena.get_function(types.result, types.arguments, signature.is_variadic),
             is_static:     signature.is_static,
-            param_types:   after_any_receiver,
+            param_types:   arguments,
             ast_node:      null,
         };
         const owner_type: Type* = ctx.type_arena.lookup(methods.owner_type);
@@ -414,15 +498,16 @@ type struct SignatureDeclarations {
             Option::None => { }
         }
         mut parameters: [TypeRef] = [];
+        mut arguments: [TypeRef] = [];
         mut resolved: boolean = result.is_valid();
         for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
             const parameter: &HirParameter = &signature.parameters[i];
+            const is_receiver: boolean = owner.local(parameter.local).kind == HirLocalKind::Receiver;
+            mut parameter_type: TypeRef = TypeRef::invalid();
             match (parameter.parameter_type) {
                 Option::Some(written) => {
-                    const parameter_type: TypeRef = ctx.type_resolver.resolve_written(program, owner, written, &res_ctx);
-                    if (parameter_type.is_valid()) {
-                        parameters.push(parameter_type);
-                    } else {
+                    parameter_type = ctx.type_resolver.resolve_written(program, owner, written, &res_ctx);
+                    if (!parameter_type.is_valid()) {
                         resolved = false;
                         ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE,
                             fmt::format("cannot resolve %s for `%s`", "type", ctx.resolve_str(owner.local(parameter.local).name)),
@@ -430,14 +515,15 @@ type struct SignatureDeclarations {
                     }
                 }
                 Option::None => {
-                    if (owner.local(parameter.local).kind == HirLocalKind::Receiver && value_receiver.is_valid()) {
-                        parameters.push(value_receiver);
-                    }
+                    if (is_receiver) { parameter_type = value_receiver; }
                 }
             }
+            if (!parameter_type.is_valid()) { continue; }
+            parameters.push(parameter_type);
+            if (!is_receiver) { arguments.push(parameter_type); }
         }
         if (!resolved) { return Option::None; }
-        return Option::Some(SignatureTypes { result: result, parameters: parameters });
+        return Option::Some(SignatureTypes { result: result, parameters: parameters, arguments: arguments });
     }
 
     /// Whether a type of the signature holds a part a later stage answers.
