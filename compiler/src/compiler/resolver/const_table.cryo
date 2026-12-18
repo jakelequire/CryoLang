@@ -152,6 +152,15 @@ type struct ConstantTable {
     /// another variant or constant, and is no compile-time integer.
     folding_discriminants: [EnumVariant*];
 
+    /// The values constants written in HIR fold to, by the constant's
+    /// definition: an index into `folded`.  Only a success is kept.
+    folded_by_def: HashMap<DefKey, i64, GlobalAllocator, FnvHasher>;
+    folded:        [ConstantValue];
+    /// The constants and variants whose HIR expression is being folded: one
+    /// reached again from inside its own fold names itself, directly or
+    /// through another, and is no compile-time integer.
+    folding:       [DefId];
+
     /// The constants each type declares (`Point::ORIGIN`, `i32::MAX`),
     /// parallel arrays: the owning type's definition (a primitive's
     /// included), the constant's leaf, and the constant's definition.
@@ -171,6 +180,9 @@ public:
             enums:        [],
             enums_by_def: HashMap::<DefKey, i64, GlobalAllocator, FnvHasher>::new(),
             folding_discriminants: [],
+            folded_by_def: HashMap::<DefKey, i64, GlobalAllocator, FnvHasher>::new(),
+            folded:        [],
+            folding:       [],
             type_constant_owners: [],
             type_constant_leaves: [],
             type_constant_defs:   [],
@@ -223,8 +235,7 @@ public:
     /// and `annotated` whether it names a type at all.
     register(mut &this, answer: Res, init: ExpressionNode*,
              declared: string, annotated: boolean) -> void {
-        const int_typed: boolean = declared.length() > 0
-            && ResBase::reads_as_integer(ResBase::primitive_position(declared));
+        const int_typed: boolean = ConstantTable::holds_integer(declared);
         const existing: i64 = this.index_of(answer);
         if (existing >= 0) {
             this.entries[existing].init       = init;
@@ -277,6 +288,20 @@ public:
         this.enums_by_def.insert(key, idx);
     }
 
+    /// The value the constant `def` was recorded as folding to.
+    folded_value(&this, def: DefId) -> Option<ConstantValue> {
+        return match (this.folded_by_def.get(&this.defs.table_key(def))) {
+            Option::Some(i) => { Option::Some(this.folded[i]) }
+            Option::None    => { Option::None }
+        };
+    }
+
+    /// Record that the constant `def` folds to `value`.
+    record_folded(mut &this, def: DefId, value: ConstantValue) -> void {
+        this.folded_by_def.insert(this.defs.table_key(def), this.folded.length());
+        this.folded.push(value);
+    }
+
     /// The entry of the constant `answer` names, or -1 when it names no
     /// constant this table holds.
     index_of(&this, answer: Res) -> i64 {
@@ -306,6 +331,12 @@ public:
             TypeAnnotation::Primitive(p) => { ConstantTable::keyword_primitive(p.name, intern) }
             _ => { "" }
         };
+    }
+
+    /// Whether a constant declared with the primitive `declared` holds an
+    /// integer; "" is no primitive.
+    static holds_integer(declared: string) -> boolean {
+        return declared.length() > 0 && ResBase::reads_as_integer(ResBase::primitive_position(declared));
     }
 
     /// A keyword annotation's primitive, by its own spelling: an alias
@@ -530,6 +561,144 @@ implement trait Ord for struct FoldedInteger {
 }
 
 
+/// An operation a fold computes, as the refusal of its overflow writes it.
+type trait FoldedOperation {
+    /// Where the operation is written.
+    location(&this) -> SourceSpan;
+    /// Its source spelling.
+    written(&this) -> string;
+    /// The spelling of its left operand, or of its right one (a unary
+    /// operator's one operand), as an operand of another operator.
+    operand(&this, left: boolean) -> string;
+}
+
+/// An operation in the syntax tree.
+type struct SyntaxOperation {
+    node:   ExpressionNode*;
+    intern: InternTable*;
+}
+
+implement trait FoldedOperation for struct SyntaxOperation {
+    location(&this) -> SourceSpan { return this.node.span; }
+
+    written(&this) -> string { return ExpressionNode::spell(this.node, this.intern); }
+
+    operand(&this, left: boolean) -> string {
+        const binary: BinaryExpr* = ExpressionNode::binary_of(this.node);
+        if (binary != null) { return ExpressionNode::spell_operand(if (left) { binary.left } else { binary.right }, this.intern); }
+        return ExpressionNode::spell_operand(ExpressionNode::unary_of(this.node).operand, this.intern);
+    }
+}
+
+/// An integer `+`, `-`, `*`, `/` or `%`, or a negation, whose value the type
+/// it is computed in does not hold; for a `%`, whose division's quotient it
+/// does not hold.
+type struct ConstantOverflow {
+    location: SourceSpan;
+    operator: TokenType;
+    /// The left operand's value; none for a negation.
+    left:     Option<FoldedInteger>;
+    /// The right operand's value, or a negation's operand.
+    right:    FoldedInteger;
+    /// The type it is computed in, as a message names it.
+    type_name: string;
+    width:     u64;
+    signed:    boolean;
+    /// Its source spelling, and each operand's.
+    written:       string;
+    left_written:  string;
+    right_written: string;
+
+    /// The overflow of `at`, computed in the integer type `kind` that
+    /// `type_name` names.
+    static of<O>(at: &O, operator: TokenType, left: Option<FoldedInteger>, right: FoldedInteger,
+                 type_name: string, kind: IntegerKind) -> ConstantOverflow where O: FoldedOperation {
+        return ConstantOverflow {
+            location:      at.location(),
+            operator:      operator,
+            left:          left,
+            right:         right,
+            type_name:     type_name,
+            width:         kind.bit_width(),
+            signed:        kind.is_signed(),
+            written:       at.written(),
+            left_written:  if (left.is_some()) { at.operand(true) } else { "" },
+            right_written: at.operand(false),
+        };
+    }
+
+    /// The value `operator` gives the operands, with no type to hold it.
+    private computed(&this, operator: TokenType) -> Option<FoldedInteger> {
+        return match (this.left) {
+            Option::Some(left) => { left.apply(operator, this.right) }
+            Option::None       => { this.right.negate() }
+        };
+    }
+
+    /// The refusal (E0465).  `where` says when the operation is computed,
+    /// completing the label: `this overflows <where>`.  Its help writes the
+    /// operation computed in a type that holds the value.
+    refusal(&this, where: string) -> Diagnostic {
+        if (this.operator == TokenType::Percent) { return this.remainder_refusal(where); }
+        const computed: Option<FoldedInteger> = this.computed(this.operator);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0465_CONSTANT_OVERFLOW,
+            if (computed.is_some()) {
+                fmt::format("`%s` overflows `%s`: its value is %s, which `%s` does not hold",
+                    this.written, this.type_name, computed.unwrap().to_decimal_string(), this.type_name)
+            } else {
+                fmt::format("`%s` overflows `%s`: its value is past the range of every integer type", this.written, this.type_name)
+            });
+        refusal = refusal.at_with_label(this.location, fmt::format("this overflows %s", where));
+        // The value is kept by computing in the narrowest type that holds it
+        // and every value of the operation's type, so the other operand
+        // converts to it.
+        if (computed.is_some()) {
+            const wider: string = computed.unwrap().wider_type_holding(this.width, this.signed);
+            if (!Str::new(wider).is_empty()) {
+                refusal = refusal.help_with_example(
+                    fmt::format("where the value %s is meant, compute and keep it in `%s`, which holds it",
+                        computed.unwrap().to_decimal_string(), wider),
+                    if (this.left.is_none()) {
+                        fmt::format("-(%s as %s)", this.right_written, wider)
+                    } else {
+                        fmt::format("(%s as %s) %s %s", this.left_written, wider, this.operator.to_string(), this.right_written)
+                    });
+            }
+        }
+        return refusal;
+    }
+
+    /// The refusal of a `%`.  The quotient is one past the type's maximum,
+    /// which the next wider type holds, and in it the remainder is computed
+    /// without a panic; a 128-bit type has no wider one, so its remainder is
+    /// written as the value it is.
+    private remainder_refusal(&this, where: string) -> Diagnostic {
+        mut panics: Diagnostic = Diagnostic::error(ErrorCode::E0465_CONSTANT_OVERFLOW,
+            fmt::format("`%s` always panics: the division it is the remainder of has the quotient %s, which `%s` does not hold",
+                this.written, this.computed(TokenType::Slash).unwrap().to_decimal_string(), this.type_name));
+        panics = panics.at_with_label(this.location, fmt::format("this panics %s", where));
+        match (this.computed(TokenType::Percent)) {
+            Option::Some(value) => {
+                if (this.width < 128) {
+                    const wider: string = fmt::format("i%llu", this.width * 2).into_raw();
+                    panics = panics.help_with_example(
+                        fmt::format("where the remainder %s is meant, compute it in `%s`, which holds the quotient",
+                            value.to_decimal_string(), wider),
+                        fmt::format("(%s as %s) %s %s", this.left_written, wider, this.operator.to_string(), this.right_written));
+                } else {
+                    panics = panics.help_with_example(
+                        fmt::format("no integer type holds the quotient; where the remainder %s is meant, write it",
+                            value.to_decimal_string()),
+                        value.to_decimal_string());
+                }
+            }
+            Option::None => { }
+        }
+        return panics;
+    }
+}
+
+
 /// A folded integer and the integer type the program computes it in.
 ///
 /// `primitive` is that type: a constant's declared one, a cast's target, a
@@ -542,21 +711,81 @@ implement trait Ord for struct FoldedInteger {
 /// left shift drops the bits shifted past it.
 ///
 /// `overflow` is the first `+`, `-`, `*`, `/`, `%` or negation whose value its
-/// type does not hold, or null.  The program never has such a value -
+/// type does not hold, or none.  The program never has such a value -
 /// computing it panics, and a constant one is refused - so it is carried
 /// exactly and every value computed from it carries the mark: the one
 /// refusal is reported where the overflow is, and not again at each use.
 type struct ConstantValue {
     value: FoldedInteger;
     primitive: string;
-    overflow: ExpressionNode*;
+    overflow: Option<ConstantOverflow>;
 
     static untyped(value: FoldedInteger) -> ConstantValue {
-        return ConstantValue { value: value, primitive: "", overflow: null };
+        return ConstantValue { value: value, primitive: "", overflow: Option::None };
     }
 
     static typed(value: FoldedInteger, primitive: string) -> ConstantValue {
-        return ConstantValue { value: value, primitive: primitive, overflow: null };
+        return ConstantValue { value: value, primitive: primitive, overflow: Option::None };
+    }
+
+    /// The value of a literal of `kind` written `text` with `suffix`: an
+    /// integer's, a boolean's truth, or a character's Unicode scalar value,
+    /// read by the one decoder of a character literal.  A suffix names the
+    /// literal's type; an unsuffixed one has none.
+    static of_literal(kind: LiteralKind, text: string, suffix: string) -> Option<ConstantValue> {
+        return match (kind) {
+            LiteralKind::Boolean => {
+                Option::Some(ConstantValue::untyped(FoldedInteger::truth(Lexer::boolean_literal_value(text))))
+            }
+            LiteralKind::Char => {
+                Option::Some(ConstantValue::untyped(FoldedInteger::unsigned(Lexer::char_literal_value(text) as u128)))
+            }
+            LiteralKind::Integer => {
+                match (Lexer::integer_literal_value(text, suffix)) {
+                    Option::Some(v) => {
+                        const suffixed: boolean = ConstantValue::integer_kind_of(suffix).is_some();
+                        Option::Some(ConstantValue::typed(FoldedInteger::unsigned(v), if (suffixed) { suffix } else { "" }))
+                    }
+                    Option::None    => { Option::None }
+                }
+            }
+            _ => { Option::None }
+        };
+    }
+
+    /// The value cast to the primitive `target`: wrapped to it, in its type;
+    /// none for a target that holds no integer, and for "".
+    cast_to(&this, target: string) -> Option<ConstantValue> {
+        return match (ConstEval::wrap_to_primitive(target, this.value)) {
+            Option::Some(wrapped) => {
+                Option::Some(ConstantValue {
+                    value: wrapped,
+                    primitive: if (ConstantValue::integer_kind_of(target).is_some()) { target } else { "" },
+                    overflow: this.overflow,
+                })
+            }
+            Option::None => { Option::None }
+        };
+    }
+
+    /// The value of a constant this initializes, declared with the primitive
+    /// `declared`, "" for a type that is none, or with no type at all where
+    /// it is not `annotated`.  An integer-typed constant's value is its
+    /// initializer's in the declared type, as the stored global is: `const
+    /// C: u16 = ~u8::MIN` is the complement of a `u8`, 255, at every use, as
+    /// the program reads it.  A boolean one is its truth.  An unannotated
+    /// one has its initializer's type, and one made only of literals the
+    /// type it has where nothing expects one.
+    declared_as(&this, declared: string, annotated: boolean) -> Option<ConstantValue> {
+        if (ConstantValue::integer_kind_of(declared).is_some()) { return Option::Some(this.in_type(declared)); }
+        if (ConstantTable::holds_integer(declared)) {
+            return match (ConstEval::wrap_to_primitive(declared, this.value)) {
+                Option::Some(truth) => { Option::Some(ConstantValue::untyped(truth)) }
+                Option::None        => { Option::None }
+            };
+        }
+        if (!annotated && Str::new(this.primitive).is_empty()) { return Option::Some(this.in_type(this.value.default_primitive())); }
+        return Option::Some(*this);
     }
 
     /// The width and signedness of the integer primitive `primitive`, a
@@ -625,9 +854,24 @@ type struct ConstantValue {
         };
     }
 
+    /// The refusal (E0465) of the operation that overflowed in folding the
+    /// expression written at `whole` to this value; none when it overflowed
+    /// inside a constant the expression names, which is refused at that
+    /// constant's initializer and reported nothing more here.  `where`
+    /// completes the label, as `ConstantOverflow::refusal`'s does.
+    overflow_within(&this, whole: SourceSpan, where: string) -> Option<Diagnostic> {
+        return match (this.overflow) {
+            Option::Some(overflowed) => {
+                if (!overflowed.location.within(&whole)) { return Option::None; }
+                Option::Some(overflowed.refusal(where))
+            }
+            Option::None => { Option::None }
+        };
+    }
+
     /// `op this`, the unary expression `at`.  A negation its type does not
     /// hold overflows; a complement flips the bits of its type's width.
-    apply_unary(&this, at: ExpressionNode*, op: TokenType) -> Option<ConstantValue> {
+    apply_unary<O>(&this, at: &O, op: TokenType) -> Option<ConstantValue> where O: FoldedOperation {
         if (op == TokenType::Exclaim) {
             return Option::Some(ConstantValue::untyped(FoldedInteger::truth(this.value.is_zero())));
         }
@@ -640,7 +884,10 @@ type struct ConstantValue {
         }
         mut folded: ConstantValue = ConstantValue {
             value: result.unwrap(), primitive: this.primitive, overflow: this.overflow };
-        if (folded.overflow == null && !folded.held()) { folded.overflow = at; }
+        if (folded.overflow.is_none() && !folded.held()) {
+            folded.overflow = Option::Some(ConstantOverflow::of(at, op, Option::None, this.value, this.primitive,
+                ConstantValue::integer_kind_of(this.primitive).unwrap()));
+        }
         return Option::Some(folded);
     }
 
@@ -652,8 +899,8 @@ type struct ConstantValue {
     /// A `+`, `-`, `*` or `/` whose value its type does not hold overflows,
     /// and so does a `%` whose division's quotient it does not hold.  None
     /// past the range of every integer type and for a zero divisor.
-    apply(&this, at: ExpressionNode*, op: TokenType, other: ConstantValue) -> Option<ConstantValue> {
-        const carried: ExpressionNode* = if (this.overflow != null) { this.overflow } else { other.overflow };
+    apply<O>(&this, at: &O, op: TokenType, other: ConstantValue) -> Option<ConstantValue> where O: FoldedOperation {
+        const carried: Option<ConstantOverflow> = if (this.overflow.is_some()) { this.overflow } else { other.overflow };
         if (op == TokenType::LessLess || op == TokenType::GreaterGreater) {
             mut shifted: Option<FoldedInteger> = Option::None;
             if (op == TokenType::LessLess && ConstantValue::integer_kind_of(this.primitive).is_some()) {
@@ -681,13 +928,16 @@ type struct ConstantValue {
             return Option::Some(ConstantValue { value: computed.unwrap(), primitive: "", overflow: carried });
         }
         mut folded: ConstantValue = ConstantValue { value: computed.unwrap(), primitive: primitive, overflow: carried };
-        if (arithmetic && folded.overflow == null) {
+        if (arithmetic && folded.overflow.is_none()) {
             // A remainder is computed by the division it is the remainder
             // of, so that division's quotient is what must be held.
             const judged: ConstantValue = if (op == TokenType::Percent) {
                 ConstantValue::typed(left.value.divide(right.value, false).unwrap(), primitive)
             } else { folded };
-            if (!judged.held()) { folded.overflow = at; }
+            if (!judged.held()) {
+                folded.overflow = Option::Some(ConstantOverflow::of(at, op, Option::Some(left.value), right.value, primitive,
+                    ConstantValue::integer_kind_of(primitive).unwrap()));
+            }
         }
         return Option::Some(folded);
     }
@@ -754,28 +1004,7 @@ type struct ConstEval {
 
         const lit: LiteralExpr* = ExpressionNode::literal_of(expr);
         if (lit != null) {
-            if (lit.literal_kind == LiteralKind::Boolean) {
-                return Option::Some(ConstantValue::untyped(FoldedInteger::truth(Lexer::boolean_literal_value(lit.value))));
-            }
-            // A character is its Unicode scalar value, read by the one
-            // decoder of a character literal.
-            if (lit.literal_kind == LiteralKind::Char) {
-                return Option::Some(ConstantValue::untyped(
-                    FoldedInteger::unsigned(Lexer::char_literal_value(lit.value) as u128)));
-            }
-            if (lit.literal_kind != LiteralKind::Integer) { return Option::None; }
-            // A suffix names the literal's type; an unsuffixed one has none.
-            return match (Lexer::integer_literal_value(lit.value, lit.suffix)) {
-                Option::Some(v) => {
-                    const suffixed: boolean = ConstantValue::integer_kind_of(lit.suffix).is_some();
-                    Option::Some(ConstantValue {
-                        value: FoldedInteger::unsigned(v),
-                        primitive: if (suffixed) { lit.suffix } else { "" },
-                        overflow: null,
-                    })
-                }
-                Option::None    => { Option::None }
-            };
+            return ConstantValue::of_literal(lit.literal_kind, lit.value, lit.suffix);
         }
 
         const id: IdentifierExpr* = ExpressionNode::identifier_of(node);
@@ -794,18 +1023,7 @@ type struct ConstEval {
         if (fold_cast != null) {
             const target: string = this.primitive_name_of(fold_cast.target_annotation);
             return match (this.fold_value(fold_cast.expression)) {
-                Option::Some(v) => {
-                    match (ConstEval::wrap_to_primitive(target, v.value)) {
-                        Option::Some(wrapped) => {
-                            Option::Some(ConstantValue {
-                                value: wrapped,
-                                primitive: if (ConstantValue::integer_kind_of(target).is_some()) { target } else { "" },
-                                overflow: v.overflow,
-                            })
-                        }
-                        Option::None => { Option::None }
-                    }
-                }
+                Option::Some(v) => { v.cast_to(target) }
                 Option::None => { Option::None }
             };
         }
@@ -832,7 +1050,7 @@ type struct ConstEval {
         const u: UnaryExpr* = ExpressionNode::unary_of(node);
         if (u != null) {
             return match (this.fold_value(u.operand)) {
-                Option::Some(a) => { a.apply_unary(node, u.op.kind) }
+                Option::Some(a) => { a.apply_unary(&SyntaxOperation { node: node, intern: this.intern }, u.op.kind) }
                 Option::None    => { Option::None }
             };
         }
@@ -843,7 +1061,7 @@ type struct ConstEval {
             return match (this.fold_value(b.left)) {
                 Option::Some(x) => {
                     match (this.fold_value(b.right)) {
-                        Option::Some(y) => { x.apply(node, b.op.kind, y) }
+                        Option::Some(y) => { x.apply(&SyntaxOperation { node: node, intern: this.intern }, b.op.kind, y) }
                         Option::None    => { Option::None }
                     }
                 }
@@ -1235,13 +1453,8 @@ type struct ConstEval {
     /// must be able to succeed at a position that has one.  `Folding` is the
     /// cycle guard: a constant reached from its own initializer is not a
     /// compile-time integer, and without the guard the recursion has no floor.
-    ///
-    /// An integer-typed constant's value is its initializer's in the
-    /// declared type, as the stored global is: `const C: u16 = ~u8::MIN` is
-    /// the complement of a `u8`, 255, at every use, as the program reads it.
-    /// An unannotated one has its initializer's type, and one made only of
-    /// literals the type it has where nothing expects one.  A boolean one is
-    /// its truth.
+    /// The value is the initializer's as the declaration holds it
+    /// (`ConstantValue::declared_as`).
     fold_entry(&this, idx: i64) -> Option<ConstantValue> {
         if (this.table == null) { return Option::None; }
         if (idx < 0 || idx >= this.table.entries.length()) { return Option::None; }
@@ -1257,17 +1470,7 @@ type struct ConstEval {
         mut folded: Option<ConstantValue> = this.fold_value(init);
         if (folded.is_some()) {
             const v: ConstantValue = folded.unwrap();
-            const declared: string = this.table.entries[idx].declared;
-            if (ConstantValue::integer_kind_of(declared).is_some()) {
-                folded = Option::Some(v.in_type(declared));
-            } else if (this.table.entries[idx].int_typed) {
-                folded = match (ConstEval::wrap_to_primitive(declared, v.value)) {
-                    Option::Some(truth) => { Option::Some(ConstantValue::untyped(truth)) }
-                    Option::None        => { Option::None }
-                };
-            } else if (!this.table.entries[idx].annotated && Str::new(v.primitive).is_empty()) {
-                folded = Option::Some(v.in_type(v.value.default_primitive()));
-            }
+            folded = v.declared_as(this.table.entries[idx].declared, this.table.entries[idx].annotated);
         }
         return match (folded) {
             Option::Some(v) => {
@@ -1407,110 +1610,5 @@ type struct ConstEval {
             return Option::Some(FoldedInteger { bits: low | ~mask, negative: true });
         }
         return Option::Some(FoldedInteger::unsigned(low));
-    }
-
-    /// The refusal (E0465) of the operation that overflowed in folding
-    /// `whole` to `folded`, its operands computed in their common type;
-    /// None when it overflowed inside a constant `whole` names, which is
-    /// refused at that constant's initializer and reported nothing more
-    /// here.  `where` completes the label, as `overflow_refusal`'s does.
-    overflow_in(&this, whole: ExpressionNode*, folded: ConstantValue, where: string) -> Option<Diagnostic> {
-        const at: ExpressionNode* = folded.overflow;
-        if (at == null) { return Option::None; }
-        const span: SourceSpan = whole.span;
-        const inside: boolean = at.span.file == span.file
-            && (at.span.start_line > span.start_line
-                || (at.span.start_line == span.start_line && at.span.start_col >= span.start_col))
-            && (at.span.end_line < span.end_line
-                || (at.span.end_line == span.end_line && at.span.end_col <= span.end_col));
-        if (!inside) { return Option::None; }
-        const unary: UnaryExpr* = ExpressionNode::unary_of(at);
-        const binary: BinaryExpr* = ExpressionNode::binary_of(at);
-        const left: ExpressionNode* = if (binary != null) { binary.left } else { null };
-        const right: ExpressionNode* = if (binary != null) { binary.right } else { unary.operand };
-        const op: TokenType = if (binary != null) { binary.op.kind } else { unary.op.kind };
-        const right_value: ConstantValue = this.fold_value(right).unwrap();
-        mut primitive: string = right_value.primitive;
-        mut values: [FoldedInteger] = [];
-        if (left != null) {
-            const left_value: ConstantValue = this.fold_value(left).unwrap();
-            primitive = ConstantValue::common_primitive(left_value.primitive, right_value.primitive);
-            values.push(left_value.in_type(primitive).value);
-        }
-        values.push(right_value.in_type(primitive).value);
-        const kind: IntegerKind = ConstantValue::integer_kind_of(primitive).unwrap();
-        return Option::Some(ConstEval::overflow_refusal(at, op, left, right, values, primitive,
-            kind.bit_width(), kind.is_signed(), where, this.intern));
-    }
-
-    /// The refusal (E0465) of `e`, an integer `+`, `-`, `*`, `/` or `%`, or a
-    /// negation (`left` null), of the type `type_name` - `width` bits,
-    /// `signed` - whose operands are `values` and whose value that type does
-    /// not hold; for a `%`, whose division's quotient it does not hold.
-    /// `where` says when it is computed, completing the label: `this
-    /// overflows <where>`.  Its help writes the operation computed in a type
-    /// that holds the value.
-    static overflow_refusal(e: ExpressionNode*, op: TokenType, left: ExpressionNode*, right: ExpressionNode*,
-                            values: [FoldedInteger], type_name: string, width: u64, signed: boolean,
-                            where: string, intern: InternTable*) -> Diagnostic {
-        const written: string = ExpressionNode::spell(e, intern);
-        const remainder: boolean = op == TokenType::Percent;
-        const computed: Option<FoldedInteger> = if (left == null) { values[0].negate() }
-            else { values[0].apply(if (remainder) { TokenType::Slash } else { op }, values[1]) };
-        if (remainder) {
-            // The quotient is one past the type's maximum, which the next
-            // wider type holds, and in it the remainder is computed without
-            // a panic; a 128-bit type has no wider one, so its remainder is
-            // written as the value it is.
-            mut panics: Diagnostic = Diagnostic::error(ErrorCode::E0465_CONSTANT_OVERFLOW,
-                fmt::format("`%s` always panics: the division it is the remainder of has the quotient %s, which `%s` does not hold",
-                    written, computed.unwrap().to_decimal_string(), type_name));
-            panics = panics.at_with_label(e.span, fmt::format("this panics %s", where));
-            match (values[0].apply(op, values[1])) {
-                Option::Some(value) => {
-                    if (width < 128) {
-                        const wider: string = fmt::format("i%llu", width * 2).into_raw();
-                        panics = panics.help_with_example(
-                            fmt::format("where the remainder %s is meant, compute it in `%s`, which holds the quotient",
-                                value.to_decimal_string(), wider),
-                            fmt::format("(%s as %s) %s %s", ExpressionNode::spell_operand(left, intern), wider,
-                                op.to_string(), ExpressionNode::spell_operand(right, intern)));
-                    } else {
-                        panics = panics.help_with_example(
-                            fmt::format("no integer type holds the quotient; where the remainder %s is meant, write it",
-                                value.to_decimal_string()),
-                            value.to_decimal_string());
-                    }
-                }
-                Option::None => { }
-            }
-            return panics;
-        }
-        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0465_CONSTANT_OVERFLOW,
-            if (computed.is_some()) {
-                fmt::format("`%s` overflows `%s`: its value is %s, which `%s` does not hold",
-                    written, type_name, computed.unwrap().to_decimal_string(), type_name)
-            } else {
-                fmt::format("`%s` overflows `%s`: its value is past the range of every integer type", written, type_name)
-            });
-        refusal = refusal.at_with_label(e.span, fmt::format("this overflows %s", where));
-        // The value is kept by computing in the narrowest type that holds it
-        // and every value of the operation's type, so the other operand
-        // converts to it.
-        if (computed.is_some()) {
-            const wider: string = computed.unwrap().wider_type_holding(width, signed);
-            if (!Str::new(wider).is_empty()) {
-                refusal = refusal.help_with_example(
-                    fmt::format("where the value %s is meant, compute and keep it in `%s`, which holds it",
-                        computed.unwrap().to_decimal_string(), wider),
-                    if (left == null) {
-                        fmt::format("-(%s as %s)", ExpressionNode::spell_operand(right, intern), wider)
-                    } else {
-                        fmt::format("(%s as %s) %s %s", ExpressionNode::spell_operand(left, intern), wider, op.to_string(),
-                            ExpressionNode::spell_operand(right, intern))
-                    });
-            }
-        }
-        return refusal;
     }
 }

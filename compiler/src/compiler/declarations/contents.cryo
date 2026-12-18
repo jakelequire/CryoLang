@@ -1,0 +1,213 @@
+/// What the program's types hold and its values' types, on HIR: each struct's
+/// and union's fields and each enum's discriminant type, variants and tags,
+/// recorded on the arena type, and each module's and each type's global or
+/// constant with a written type, an entry in the declaration index under its
+/// definition.  It runs once every signature and alias target is settled,
+/// module by module in the order the declaration stages walk them.
+///
+/// A struct template's fields are recorded nowhere; an enum template's
+/// variants are recorded with its parameters standing for themselves.  A
+/// value with no written type has its initializer's, which the type check
+/// finds.  A field, payload or value whose type holds a part a later stage
+/// answers is left out and counted, not refused.
+
+namespace compiler::declarations::contents;
+
+import compiler::declarations::variant_tags::{ VariantTags };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::ids::{ HirTypeId, OwnerId };
+import compiler::hir::item::{ HirEnum, HirField, HirGlobal, HirItemKind, HirStruct, HirVariant };
+import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
+import compiler::resolver::res::{ DefId, DefKind };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::{ TypeKind };
+import compiler::types::hir_constants::{ HirConstants };
+import compiler::types::hir_resolver;
+import compiler::types::resolver::{ ResolutionContext };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::types::user_defined::{ EnumType, EnumVariantInfo, FieldInfo };
+import std::fmt;
+import std::fmt::{ Display };
+
+type struct ContentDeclarations {
+    ctx:     mut CompilationContext*;
+    program: &HirProgram;
+    /// The fields, payloads and values left for a later stage.
+    waiting: i64;
+
+    /// Record what every type of `program` holds and the type of every
+    /// value; whether none was refused.  `waiting` counts what is left for a
+    /// later stage.
+    static run(ctx: mut CompilationContext*, program: &HirProgram, waiting: mut i64*) -> boolean {
+        const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        mut stage: ContentDeclarations = ContentDeclarations { ctx: ctx, program: program, waiting: 0 };
+        const order: &[u32] = &ctx.module_graph.topo_order;
+        for (mut i: i64 = 0; i < order.length(); i++) {
+            match (program.module_at(order[i])) {
+                Option::Some(module_) => { stage.module_contents(module_); }
+                Option::None          => { }
+            }
+        }
+        *waiting = *waiting + stage.waiting;
+        return ctx.diagnostics.errors_since(snapshot) == 0;
+    }
+
+    private module_contents(mut &this, module_: &HirModule) -> void {
+        for (mut i: i64 = 0; i < module_.items.length(); i++) {
+            const owner: &HirOwner = this.program.owner(module_.items[i]);
+            match (&owner.item.kind) {
+                HirItemKind::Struct(declared) | HirItemKind::Union(declared) => {
+                    this.fields(owner, &declared);
+                    this.constants(&declared.members);
+                }
+                HirItemKind::Enum(declared)           => { this.variants(owner, &declared); }
+                HirItemKind::Implementation(declared) => { this.constants(&declared.methods); }
+                HirItemKind::Global(declared)         => { this.value(owner, &declared); }
+                _ => { }
+            }
+        }
+    }
+
+    /// The type `id`, written in `owner`, with the parameters `scope` binds;
+    /// none where a later stage answers it, counted, or where it does not
+    /// resolve, refused (E0203) with `message` at `span` unless a name it
+    /// writes was refused already.
+    private written_type<M>(mut &this, owner: &HirOwner, id: HirTypeId, scope: ResolutionContext*, span: SourceSpan,
+                            message: M) -> Option<TypeRef> where M: Display {
+        if (this.ctx.type_resolver.written_by_later_stage(owner, id)) {
+            this.waiting += 1;
+            return Option::None;
+        }
+        const resolved: TypeRef = this.ctx.type_resolver.resolve_written(this.program, owner, id, scope);
+        if (resolved.is_valid()) { return Option::Some(resolved); }
+        if (!this.ctx.type_resolver.written_refused(owner, id)) {
+            this.ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE, message, span);
+        }
+        return Option::None;
+    }
+
+    /// The fields of a struct or a union.  A field whose type does not
+    /// resolve is left out: the build stops on its refusal before a layout
+    /// is computed from the fields.  A template's are read here with its
+    /// parameters standing for themselves, so what is refused in one is
+    /// refused where it is written, and recorded nowhere: each instance's
+    /// are read from the template's item with its arguments.
+    private fields(mut &this, owner: &HirOwner, declared: &HirStruct) -> void {
+        const recorded: Type* = this.ctx.type_arena.lookup(this.ctx.decl_index.type_of_def(owner.item.definition));
+        if (recorded == null || recorded.kind != TypeKind::Struct) { return; }
+        mut scope: ResolutionContext = ResolutionContext::new("");
+        this.ctx.type_resolver.bind_written_generics(&declared.generics, &scope);
+        mut fields: [FieldInfo] = [];
+        for (mut i: i64 = 0; i < declared.fields.length(); i++) {
+            const field: &HirField = &declared.fields[i];
+            match (this.written_type(owner, field.field_type, &scope, field.span,
+                    fmt::format("cannot resolve type for field `%s` of `%s`", this.ctx.resolve_str(field.name),
+                        this.ctx.resolve_str(owner.item.name)))) {
+                Option::Some(field_type) => {
+                    mut info: FieldInfo = FieldInfo::new(field.name, field_type, field.visibility, true);
+                    info.defaulted = field.default_value.is_some();
+                    fields.push(info);
+                }
+                Option::None => { }
+            }
+        }
+        if (declared.generics.is_empty()) { recorded.as_struct().set_fields(fields); }
+    }
+
+    /// The variants of an enum, a template's parameters standing for
+    /// themselves in their payloads, each with its tag, and the type the
+    /// tags are stored in where the enum declares one.
+    private variants(mut &this, owner: &HirOwner, declared: &HirEnum) -> void {
+        const recorded: Type* = this.ctx.type_arena.lookup(this.ctx.decl_index.type_of_def(owner.item.definition));
+        if (recorded == null || recorded.kind != TypeKind::Enum) { return; }
+        const enumeration: mut EnumType* = recorded.as_enum();
+        mut scope: ResolutionContext = ResolutionContext::new("");
+        this.ctx.type_resolver.bind_written_generics(&declared.generics, &scope);
+        mut base: TypeRef = TypeRef::invalid();
+        match (declared.discriminant_type) {
+            Option::Some(written) => {
+                base = this.ctx.type_resolver.resolve_written(this.program, owner, written, &scope);
+                if (base.is_valid()) { enumeration.set_discriminant_type(base); }
+            }
+            Option::None => { }
+        }
+        const tags: [i64] = this.tags(owner, declared, base);
+        for (mut i: i64 = 0; i < declared.variants.length(); i++) {
+            const variant: &HirVariant = &declared.variants[i];
+            mut payload: [TypeRef] = [];
+            for (mut j: i64 = 0; j < variant.payload.length(); j++) {
+                match (this.written_type(owner, variant.payload[j], &scope, variant.span,
+                        fmt::format("cannot resolve payload type for variant `%s` of enum `%s`", this.ctx.resolve_str(variant.name),
+                            this.ctx.resolve_str(owner.item.name)))) {
+                    Option::Some(part) => { payload.push(part); }
+                    Option::None       => { }
+                }
+            }
+            enumeration.add_variant(EnumVariantInfo::new(variant.name, payload, tags[i] as u64));
+        }
+    }
+
+    /// The tag of each variant of `declared`, by position, as its 64-bit
+    /// pattern, stored in `base`.
+    private tags(&this, owner: &HirOwner, declared: &HirEnum, base: TypeRef) -> [i64] {
+        const constants: HirConstants = HirConstants::new(this.program, this.ctx.const_table, this.ctx.intern_table);
+        mut tags: VariantTags = VariantTags::new(this.ctx, owner.item.name, base);
+        for (mut i: i64 = 0; i < declared.variants.length(); i++) {
+            const variant: &HirVariant = &declared.variants[i];
+            mut at: Option<SourceSpan> = Option::None;
+            match (variant.discriminant) {
+                Option::Some(written) => {
+                    const span: SourceSpan = owner.expression(written).span;
+                    // A bare name that names nothing was refused by the name
+                    // layer, and such a program has no HIR.
+                    if (!tags.admits(variant.name, span, constants.discriminant(owner, declared, i), Option::None)) { continue; }
+                    at = Option::Some(span);
+                }
+                Option::None => { }
+            }
+            tags.take(variant.name, variant.span, at, constants.variant_tag(owner, declared, i));
+        }
+        return tags.tags;
+    }
+
+    /// The constants among a type's or an implementation's `members`.
+    private constants(mut &this, members: &[OwnerId]) -> void {
+        for (mut i: i64 = 0; i < members.length(); i++) {
+            const owner: &HirOwner = this.program.owner(members[i]);
+            match (&owner.item.kind) {
+                HirItemKind::Global(declared) => { this.value(owner, &declared); }
+                _ => { }
+            }
+        }
+    }
+
+    /// Register the value `owner` declares under its definition, with the
+    /// module it is mangled under (a C import's is the alias's) and the type
+    /// a type's constant belongs to.  A value a C library defines is linked
+    /// by its declared name.
+    private value(mut &this, owner: &HirOwner, declared: &HirGlobal) -> void {
+        const definition: DefId = owner.item.definition;
+        const scope: ResolutionContext = ResolutionContext::new("");
+        const written: HirTypeId = match (declared.global_type) {
+            Option::Some(id) => { id }
+            Option::None     => { return; }
+        };
+        match (this.written_type(owner, written, &scope, owner.item.span,
+                fmt::format("cannot resolve type for `%s`", this.ctx.resolve_str(owner.item.name)))) {
+            Option::Some(value_type) => {
+                const parent: DefId = this.ctx.defs.parent_of(definition);
+                const belongs: DefId = if (this.ctx.defs.kind_of(parent) == DefKind::Module) { DefId::invalid() } else { parent };
+                const name: SymbolStr = owner.item.name;
+                this.ctx.decl_index.register_global(definition, name, value_type, this.ctx.intern(owner.item.span.file),
+                    this.ctx.declaring_module(definition), false, belongs);
+                this.ctx.decl_index.set_decl_visibility(definition, declared.visibility);
+                if (declared.is_extern) { this.ctx.decl_index.record_global_extern_symbol(definition, name); }
+            }
+            Option::None => { }
+        }
+    }
+}
