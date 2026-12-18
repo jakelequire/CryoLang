@@ -52,6 +52,10 @@ import compiler::declarations::signatures::{ SignatureDeclarations };
 import compiler::declarations::traits::{ TraitDeclarations };
 import compiler::declarations::templates::{ TemplateDeclarations };
 import compiler::declarations::types::{ TypeDeclarations };
+import compiler::typeck::bodies::{ BodyChecker };
+import compiler::typeck::expressions;
+import compiler::typeck::printer::{ TypesPrinter };
+import compiler::typeck::results::{ TypeckResults };
 import compiler::passes::link_names::{ LinkNames };
 import compiler::utils;
 import compiler::utils::log::{ Log, LogArea, LogLevel };
@@ -1734,7 +1738,7 @@ type struct CompilerInstance {
         TimeTrace::span("stage", Str::new("resolve names"), Str::new(config.project_name), stage_start);
         match (ctx.options.front_end) {
             FrontEnd::Hir => {
-                CompilerInstance::declare_from_hir(ctx, &program);
+                if (CompilerInstance::declare_from_hir(ctx, &program)) { CompilerInstance::check_from_hir(ctx, &program); }
                 return this.project_failure_release(ctx, ast_buf);
             }
             FrontEnd::Legacy => { }
@@ -1767,6 +1771,10 @@ type struct CompilerInstance {
         CompilerInstance::write_declarations(ctx);
         if (!this.typecheck_bodies(ctx, &pipeline, ast_buf)) {
             return this.project_failure_release(ctx, ast_buf);
+        }
+        match (ctx.options.emitted_form) {
+            EmittedForm::Types => { TypesPrinter::write_tree(ctx, &program); }
+            _ => { }
         }
         TimeTrace::span("stage", Str::new("check bodies"), Str::new(config.project_name), stage_start);
         stage_start = TimeTrace::now();
@@ -2781,51 +2789,68 @@ type struct CompilerInstance {
         }
     }
 
-    /// The front end on HIR, as far as it is built: the declaration stages
-    /// that read HIR, then the declarations written if asked, and then the
-    /// build stops before the first stage not built yet.  A program whose
+    /// The declaration stages that read HIR, then the declarations written
+    /// if asked; whether every declaration is recorded.  A program whose
     /// names were refused has no HIR and stops with those refusals.
-    static declare_from_hir(ctx: mut CompilationContext*, program: &HirProgram) -> void {
-        if (ctx.diagnostics.has_errors()) { return; }
+    static declare_from_hir(ctx: mut CompilationContext*, program: &HirProgram) -> boolean {
+        if (ctx.diagnostics.has_errors()) { return false; }
         mut stage_start: i64 = TimeTrace::now();
         const declared: boolean = TypeDeclarations::run(ctx, program);
         TimeTrace::span("stage", Str::new("declare types from HIR"), Str::new(""), stage_start);
-        if (!declared) { return; }
+        if (!declared) { return false; }
         stage_start = TimeTrace::now();
         const registered: boolean = TemplateDeclarations::run(ctx, program);
         TimeTrace::span("stage", Str::new("register templates from HIR"), Str::new(""), stage_start);
-        if (!registered) { return; }
+        if (!registered) { return false; }
         stage_start = TimeTrace::now();
         mut waiting: i64 = 0;
         const named: boolean = SignatureDeclarations::aliases(ctx, program, &waiting) && TraitDeclarations::run(ctx, program);
         TimeTrace::span("stage", Str::new("resolve aliases and traits from HIR"), Str::new(""), stage_start);
-        if (!named) { return; }
+        if (!named) { return false; }
         stage_start = TimeTrace::now();
         mut heads: [RecordedHead] = [];
         const headed: boolean = HeadDeclarations::run(ctx, program, &waiting, &heads);
         TimeTrace::span("stage", Str::new("record implementation heads from HIR"), Str::new(""), stage_start);
-        if (!headed) { return; }
+        if (!headed) { return false; }
         stage_start = TimeTrace::now();
         const signed: boolean = SignatureDeclarations::run(ctx, program, &waiting);
         TimeTrace::span("stage", Str::new("resolve signatures from HIR"), Str::new(""), stage_start);
-        if (!signed) { return; }
+        if (!signed) { return false; }
         stage_start = TimeTrace::now();
         const recorded: boolean = ContentDeclarations::run(ctx, program, &waiting);
         TimeTrace::span("stage", Str::new("record types' contents from HIR"), Str::new(""), stage_start);
-        if (!recorded) { return; }
+        if (!recorded) { return false; }
         stage_start = TimeTrace::now();
         const written: boolean = DeclarationChecks::run(ctx, program);
         const agreed: boolean = CoherenceChecks::run(ctx, program, &heads) && written;
         TimeTrace::span("stage", Str::new("check declarations from HIR"), Str::new(""), stage_start);
-        if (!agreed) { return; }
+        if (!agreed) { return false; }
         stage_start = TimeTrace::now();
         const directed: boolean = DirectiveDeclarations::run(ctx, program) && DerivationChecks::run(ctx, program)
             && LinkNames::settle_written(ctx, program);
         TimeTrace::span("stage", Str::new("apply directives from HIR"), Str::new(""), stage_start);
-        if (!directed) { return; }
+        if (!directed) { return false; }
         CompilerInstance::write_declarations(ctx);
+        Log::debug(LogArea::Driver, f"declarations from HIR: {waiting} written types left for a later stage");
+        return true;
+    }
+
+    /// The check of bodies on HIR, as far as it is built, then the types it
+    /// decided written if asked.  The build stops here: the next stage
+    /// reads the type of every expression, and some have none yet.
+    static check_from_hir(ctx: mut CompilationContext*, program: &HirProgram) -> void {
+        const stage_start: i64 = TimeTrace::now();
+        const checked: [TypeckResults] = BodyChecker::run(ctx, program);
+        TimeTrace::span("stage", Str::new("check bodies on HIR"), Str::new(""), stage_start);
+        match (ctx.options.emitted_form) {
+            EmittedForm::Types => { TypesPrinter::write_results(ctx, program, &checked); }
+            _ => { }
+        }
+        if (ctx.diagnostics.has_errors()) { return; }
+        mut waiting: i64 = 0;
+        for (mut i: i64 = 0; i < checked.length(); i++) { waiting = waiting + checked[i].waiting.length(); }
         ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR, fmt::format(
-            "the HIR front end is built through directives (%d written types left for a later stage); it stops before bodies are checked",
+            "the HIR front end checks part of each body so far (%d expressions left for a later stage); it stops before THIR",
             waiting));
     }
 

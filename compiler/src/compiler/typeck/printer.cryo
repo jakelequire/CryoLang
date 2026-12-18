@@ -1,0 +1,133 @@
+/// The types of a module's bodies as text: each body by its definition's
+/// path, then a line for each expression it writes, by where the expression
+/// is, with its type.  Both front ends' checks are written by this one walk
+/// of the HIR, so the two texts hold the same lines and a line that differs
+/// is an expression the two type differently.
+///
+/// The old checker keeps its types on the syntax tree, whose expressions
+/// are found here by their places.  Where it typed several at one place, all
+/// their types are written, `|` between them.  An expression with no type
+/// is written `-`, and one whose construct the check on HIR does not type
+/// yet `?construct`.
+
+namespace compiler::typeck::printer;
+
+import compiler::ast::expression::{ ExpressionNode, UnaryExpr };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::expression::{ HirExpression };
+import compiler::hir::ids::{ HirExpressionId, OwnerId };
+import compiler::hir::origin::{ HirOrigin };
+import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
+import compiler::thir::names::{ ProgramNames };
+import compiler::typeck::results::{ TypeckResults };
+import compiler::types::type_ref::{ TypeRef };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashmap::{ HashMap };
+import std::collections::string::{ String };
+import std::core::hash::{ FnvHasher, Hash };
+
+/// A span, its file by where the compiler keeps the name.
+type struct PlaceKey with [Eq, Hash] {
+    file:         u64;
+    start_line:   u32;
+    start_column: u32;
+    end_line:     u32;
+    end_column:   u32;
+
+    static of(span: &SourceSpan) -> PlaceKey {
+        return PlaceKey {
+            file: span.file as u8* as u64, start_line: span.start_line, start_column: span.start_col,
+            end_line: span.end_line, end_column: span.end_col,
+        };
+    }
+}
+
+type struct TypesPrinter {
+    names:   ProgramNames;
+    program: &HirProgram;
+    /// The types the old checker gave the expressions at each place, or
+    /// none where the bodies were checked on HIR.
+    placed:  HashMap<PlaceKey, [TypeRef], GlobalAllocator, FnvHasher>;
+    /// What the check on HIR decided, by owner; empty for the old checker.
+    results: HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>;
+
+    private static new(ctx: CompilationContext*, program: &HirProgram) -> TypesPrinter {
+        return TypesPrinter {
+            names: ProgramNames { ctx: ctx }, program: program,
+            placed: HashMap::<PlaceKey, [TypeRef], GlobalAllocator, FnvHasher>::new(),
+            results: HashMap::<u32, &TypeckResults, GlobalAllocator, FnvHasher>::new(),
+        };
+    }
+
+    /// Write the types the old checker left on the expressions it typed.
+    static write_tree(ctx: mut CompilationContext*, program: &HirProgram) -> void {
+        mut printer: TypesPrinter = TypesPrinter::new(ctx, program);
+        for (mut i: i64 = 0; i < ctx.typed_expressions.length(); i++) {
+            const expression: ExpressionNode* = ctx.typed_expressions[i];
+            if (expression.generated || !expression.span.has_location() || !expression.resolved_type.is_valid()) { continue; }
+            // A borrow or a read the checker put around a value is at the
+            // value's place.
+            const inserted: UnaryExpr* = ExpressionNode::unary_of(expression);
+            if (inserted != null && inserted.is_synthetic) { continue; }
+            const none: [TypeRef] = [];
+            const held: mut &[TypeRef] = printer.placed.get_or_insert(PlaceKey::of(&expression.span), none);
+            if (!held.contains(&expression.resolved_type)) { held.push(expression.resolved_type); }
+        }
+        printer.write(ctx);
+    }
+
+    /// Write the types `results` hold.
+    static write_results(ctx: mut CompilationContext*, program: &HirProgram, results: &[TypeckResults]) -> void {
+        mut printer: TypesPrinter = TypesPrinter::new(ctx, program);
+        for (mut i: i64 = 0; i < results.length(); i++) { printer.results.insert(results[i].owner.index, &results[i]); }
+        printer.write(ctx);
+    }
+
+    private write(&this, ctx: CompilationContext*) -> void {
+        const modules: &[HirModule] = this.program.modules();
+        for (mut i: i64 = 0; i < modules.length(); i++) {
+            mut text: String = String::new();
+            for (mut k: i64 = 0; k < modules[i].items.length(); k++) {
+                const id: OwnerId = modules[i].items[k];
+                this.body(id, &text);
+                const members: &Slice<OwnerId> = this.program.owner(id).item.members();
+                for (mut m: i64 = 0; m < members.length(); m++) { this.body(members[m], &text); }
+            }
+            ctx.write_module_text(modules[i].index as i64, "types", &text);
+        }
+    }
+
+    private body(&this, id: OwnerId, text: mut &String) -> void {
+        const owner: &HirOwner = this.program.owner(id);
+        if (owner.body.is_none() || owner.origin != HirOrigin::Written) { return; }
+        text.append(f"{this.names.definition(owner.item.definition)}\n");
+        for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
+            const written: &HirExpression = &owner.expressions[i];
+            if (written.origin != HirOrigin::Written || !written.span.has_location()) { continue; }
+            const at: &SourceSpan = &written.span;
+            text.append(f"  {at.start_line}:{at.start_col}-{at.end_line}:{at.end_col} {this.shown(id, HirExpressionId { index: i as u32 }, at)}\n");
+        }
+    }
+
+    private shown(&this, owner: OwnerId, id: HirExpressionId, at: &SourceSpan) -> String {
+        match (this.results.get(&owner.index)) {
+            Option::Some(results) => {
+                if (results.type_of(id).is_valid()) { return String::from_str(this.names.type_name(results.type_of(id))); }
+                return match (results.waits_for(id)) {
+                    Option::Some(construct) => { f"?{construct}" }
+                    Option::None            => { String::from_str("-") }
+                };
+            }
+            Option::None => { }
+        }
+        match (this.placed.get_reference(&PlaceKey::of(at))) {
+            Option::Some(types) => {
+                mut shown: [string] = [];
+                for (mut i: i64 = 0; i < types.length(); i++) { shown.push(this.names.type_name(types[i])); }
+                return shown.join(" | ");
+            }
+            Option::None => { return String::from_str("-"); }
+        }
+    }
+}

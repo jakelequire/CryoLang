@@ -34,6 +34,7 @@ import compiler::passes::pass_id::{ PassResult, Provision };
 import compiler::declarations::conflicts::{ ConflictRefusals, MethodPlace };
 import compiler::declarations::refusals::{ DeclarationRefusals, EntryPoint };
 import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::driver::compile_mode::{ EmittedForm };
 import compiler::lex::{ Token, TokenType };
 import compiler::types::{
     arena, checker, compound, generic, generic_registry, ownership, RefMutability,
@@ -115,6 +116,7 @@ import compiler::types::checker::{ TypeChecker, TypeCheckResult, TypeCompatibili
 import compiler::types::compound::{ ArrayType, ObjectType, PointerType, ReferenceType, TupleType };
 import compiler::types::generic::{ AssocProjectionType, GenericParamType, InstantiatedType };
 import compiler::types::generic_registry::{ GenericRegistry, TemplateEntry, TemplateKind };
+import compiler::typeck::refusals::{ BodyRefusals };
 import compiler::types::ownership::{ OwnershipQuery };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::types::resolver::{ ResolutionContext };
@@ -1377,10 +1379,8 @@ type struct SemaVisitor {
     resolve_condition(mut &this, cond: mut ExpressionNode*) -> void {
         const ty: TypeRef = this.resolve_expr(cond);
         if (cond == null || !ty.is_valid() || !this.calls.mismatch_judgeable(ty)) { return; }
-        const want: TypeRef = this.arena.get_bool();
-        if (this.checker.can_assign(ty, want)) { return; }
-        this.diag.emit_type_mismatch_with_value(ErrorCode::E0200_TYPE_MISMATCH, cond.span,
-            want, ty, "a condition must be a `boolean`", SourceSpan::none(), cond);
+        if (this.checker.can_assign(ty, this.arena.get_bool())) { return; }
+        this.diag.refusals().condition(ty, this.diag.written_value(cond).unwrap());
     }
 
     visit_if(mut &this, stmt: Stmt*, node: IfStmt*) -> void {
@@ -1418,17 +1418,11 @@ type struct SemaVisitor {
     }
 
     visit_break(mut &this, stmt: Stmt*) -> void {
-        if (this.state.loop_depth == 0) {
-            this.ctx.emit_error_at(ErrorCode::E0400_INVALID_BREAK,
-                "`break` outside of a loop", stmt.span);
-        }
+        if (this.state.loop_depth == 0) { this.diag.refusals().break_outside_loop(stmt.span); }
     }
 
     visit_continue(mut &this, stmt: Stmt*) -> void {
-        if (this.state.loop_depth == 0) {
-            this.ctx.emit_error_at(ErrorCode::E0401_INVALID_CONTINUE,
-                "`continue` outside of a loop", stmt.span);
-        }
+        if (this.state.loop_depth == 0) { this.diag.refusals().continue_outside_loop(stmt.span); }
     }
 
     visit_unsafe_block(mut &this, stmt: Stmt*, node: UnsafeBlockStmt*) -> void {
@@ -1783,11 +1777,7 @@ type struct SemaVisitor {
         // the initializer's type.
         if (var_node.type_annotation == null && !var_node.has_resolved_type()
                 && !var_node.is_auto && !var_node.has_initializer()) {
-            const var_name: string = this.intern.resolve(var_node.name);
-            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE,
-                fmt::format("variable `%s` needs a type annotation or an initializer to infer from: write `: T` or `= <expr>`", var_name));
-            diag = diag.at_with_label(decl.span, "no `:` type and no `=` initializer to infer from");
-            this.ctx.emit_diagnostic(diag);
+            this.diag.refusals().untyped_local(var_node.name, decl.span);
         }
 
         if (!var_node.has_resolved_type() && var_node.type_annotation != null) {
@@ -1928,7 +1918,7 @@ type struct SemaVisitor {
                 mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE,
                     fmt::format("cannot infer the type of `%s`: its initializer produces no value (`void`); add a `: T` annotation or use a value-producing initializer", var_name));
                 diag = diag.at_with_label(decl.span, "binding has no inferable type");
-                diag = this.diag.explain_owning_assignment(diag, var_node.initializer);
+                diag = this.diag.refusals().explain_owning_assignment(diag, this.diag.owned_by_assignment(var_node.initializer));
                 this.ctx.emit_diagnostic(diag);
             }
             if (imp_ann != null && init_type.is_valid()) {
@@ -2229,6 +2219,15 @@ type struct SemaVisitor {
         const result: TypeRef = this.resolve_expr_shape(expr);
         if (result.is_valid()) { expr.set_resolved_type(result); }
         if (this.ctx.diagnostics.errors_since(before) > 0) { expr.has_error = true; }
+        match (this.ctx.options.emitted_form) {
+            EmittedForm::Types => {
+                // A copy's expressions are its original's, at the same
+                // places under other types.
+                const checked: FunctionDecl* = DeclarationNode::fn_of(this.state.current_func);
+                if (checked == null || !checked.copy_of.is_valid()) { this.ctx.typed_expressions.push(expr); }
+            }
+            _ => { }
+        }
         return result;
     }
 
@@ -5357,7 +5356,7 @@ type struct SemaVisitor {
             && !this.checker.can_assign(from_ty, to_ty)) {
             this.ctx.emit_error_at(ErrorCode::E0208_INVALID_CAST,
                 fmt::format("cannot cast `%s` to `boolean`: nothing converts to `boolean`; %s",
-                    this.ctx.type_resolver.message_display(from_ty), this.diag.truth_test_hint(from_ty)),
+                    this.ctx.type_resolver.message_display(from_ty), this.diag.refusals().truth_test_hint(from_ty)),
                 e.span);
         } else if (from_ty.is_valid() && to_ty.is_valid()
             && !this.cast_operand_is_byref_receiver(cast.expression)
@@ -6859,7 +6858,7 @@ type struct SemaVisitor {
         mut written: string = "";
         for (mut i: i64 = 0; i < missing.length(); i++) {
             const entry: string = fmt::format("%s: %s", this.intern.resolve(missing[i].name),
-                this.default_return_expr_for(missing[i].ty)).into_raw();
+                this.diag.refusals().placeholder(missing[i].ty)).into_raw();
             if (i == 0) { written = entry; } else { written = fmt::format("%s, %s", written, entry).into_raw(); }
         }
         if (e.span.has_location()) {
@@ -7572,54 +7571,14 @@ type struct SemaVisitor {
     /// message (a function, a method, a closure); `at` is where it is written.
     check_body_returns(mut &this, body_stmt: Stmt*, ret: TypeRef, subject: String, at: SourceSpan) -> void {
         if (body_stmt == null) { return; }
-        if (!this.return_type_requires_return(ret)) { return; }
-        if (this.patterns.never_completes(body_stmt)) { return; }
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0403_MISSING_RETURN,
-            f"{subject} is declared to return a value but reaches the end of its body without returning");
-        diag = diag.at(at);
-        diag = diag.with_note("every control-flow path through the body must end in `return <expr>`, a divergent call (e.g. `panic(...)`), or an infinite `loop { ... }` with no `break`");
-        diag = diag.with_note("if a missing path is unreachable, end it with `return <default>` or `panic(\"unreachable\")`");
+        const refusals: BodyRefusals = this.diag.refusals();
+        if (!refusals.requires_return(ret) || this.patterns.never_completes(body_stmt)) { return; }
         const body: BlockStmt* = body_stmt.as_block();
-        if (body.statements.length() > 0) {
-            const last: Stmt* = body.statements[body.statements.length() - 1];
-            if (last != null && last.span.has_location()) {
-                const anchor: SourceSpan = SourceSpan::new(last.span.file, last.span.end_line, last.span.end_col, last.span.end_line, last.span.end_col);
-                const placeholder: string = this.default_return_expr_for(ret);
-                // The `return` goes after the last statement, so before the
-                // body's closing brace: on a line of its own, unless that
-                // brace closes the body on the last statement's line.
-                const separator: string = if (last.span.end_line == body_stmt.span.end_line) { " " } else { "\n" };
-                diag = diag.suggest(Suggestion::single(anchor, fmt::format("%sreturn %s;", separator, placeholder).into_raw(),
-                    "add a `return` at the end of the body", Applicability::HasPlaceholders));
-            }
+        mut last: SourceSpan = SourceSpan::none();
+        if (body.statements.length() > 0 && body.statements[body.statements.length() - 1] != null) {
+            last = body.statements[body.statements.length() - 1].span;
         }
-        this.ctx.diagnostics.emit(diag);
-    }
-
-    default_return_expr_for(&this, ret_ty: TypeRef) -> string {
-        if (!ret_ty.is_valid()) { return "<value>"; }
-        const t: Type* = this.arena.lookup(ret_ty);
-        if (t == null) { return "<value>"; }
-        match (t.kind) {
-            TypeKind::Pointer  => { return "null"; }
-            TypeKind::Optional => { return "Option::None"; }
-            TypeKind::Bool     => { return "false"; }
-            TypeKind::String   => { return "\"\""; }
-            TypeKind::Float    => { return "0.0"; }
-            TypeKind::Int      => { return "0"; }
-            _ => {}
-        }
-        return fmt::format("<%s>", this.ctx.type_resolver.message_display(ret_ty)).into_raw();
-    }
-
-    return_type_requires_return(&this, ret: TypeRef) -> boolean {
-        if (!ret.is_valid()) { return false; }
-        const t: Type* = this.arena.lookup(ret);
-        if (t == null) { return false; }
-        if (t.kind == TypeKind::Void) { return false; }
-        if (t.kind == TypeKind::Unit) { return false; }
-        if (t.kind == TypeKind::Never) { return false; }
-        return true;
+        refusals.missing_return(subject, at, ret, last, body_stmt.span);
     }
 
 

@@ -1,0 +1,288 @@
+/// The refusals about what a body does: each worded here from types, names
+/// and places alone, so every check of a body refuses the same thing with
+/// the same words.
+///
+/// Refused here: a value of another type than the one wanted (the caller
+/// names the code), a condition that is no `boolean` (E0200), a local with
+/// nothing to take its type from (E0104), a `break` (E0400) or `continue`
+/// (E0401) outside any loop, and a body that reaches its end without
+/// returning the value it is declared to (E0403).
+
+namespace compiler::typeck::refusals;
+
+import compiler::ast::{ LiteralKind };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Applicability, Suggestion };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::expression::{ HirLiteral };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::{ TypeKind };
+import compiler::types::checker::{ TypeChecker };
+import compiler::types::generic::{ InstantiatedType };
+import compiler::types::ownership::{ OwnershipQuery };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::collections::string::{ String };
+import std::fmt;
+
+/// What a refused value is written as, as far as its fix depends on it.
+type struct WrittenValue {
+    span:     SourceSpan;
+    /// The literal it is; none for any other expression.
+    literal:  Option<HirLiteral>;
+    /// For `&place` as written, where the place is.
+    borrowed: Option<SourceSpan>;
+    /// For an assignment that gives no value, the type of what the place
+    /// assigned to owns; invalid for any other expression.
+    owned:    TypeRef;
+}
+
+type struct BodyRefusals {
+    ctx:     mut CompilationContext*;
+    checker: TypeChecker*;
+
+    /// Refuse, with `code`, a value of type `found` at `span` where
+    /// `expected`, written `expected_name`, is wanted.  `reason` is why it
+    /// is wanted and `due_to` the place that says so, either of which may be
+    /// empty; `value` is the expression, when the refusal is about one.
+    mismatch(&this, code: ErrorCode, span: SourceSpan, expected: TypeRef, expected_name: string, found: TypeRef,
+             reason: string, due_to: SourceSpan, value: &Option<WrittenValue>) -> void {
+        const wanted: TypeKind = this.ctx.type_arena.kind_of(expected);
+        const given: TypeKind = this.ctx.type_arena.kind_of(found);
+        mut diag: Diagnostic = Diagnostic::error(code, "mismatched types");
+        diag = diag.at_with_label(span,
+            fmt::format("expected `%s`, found `%s`", expected_name, this.ctx.type_resolver.message_display(found)));
+        if (due_to.has_location()) { diag = diag.also_at(due_to, "expected due to this"); }
+        if (reason != "") { diag = diag.with_note(reason); }
+        match (value) {
+            Option::Some(written) => { diag = this.explain_owning_assignment(diag, written.owned); }
+            Option::None          => { }
+        }
+        if (wanted == TypeKind::Bool) { diag = diag.with_note(this.truth_test_hint(found)); }
+        if (wanted == TypeKind::Char && given == TypeKind::Int) {
+            diag = diag.help("an integer becomes a `char` only through `as char`; a character is written in quotes, as `'A'` or `'\\0'`");
+        }
+        if (wanted == TypeKind::Int && given == TypeKind::Enum) {
+            if (this.ctx.type_arena.lookup(found).as_enum().is_simple_enum()) {
+                diag = diag.help(fmt::format("an enum value is not an integer: `as %s` converts it to its variant's discriminant, if that is what is meant",
+                    expected_name).into_raw());
+            } else {
+                diag = diag.help("an enum value is not an integer: `match` on it to take the integer it carries");
+            }
+        }
+        if (wanted == TypeKind::Enum && given == TypeKind::Int) {
+            diag = diag.help(fmt::format("an integer is not a value of `%s`: name one of its variants", expected_name).into_raw());
+        }
+        if (this.checker.changes_inner_const(found, expected)) {
+            diag = diag.with_note("a read-only level is added only at the outermost `*`: below it, every level keeps its `const` as written");
+        }
+        if (this.checker.value_for_pointer(found, expected)) {
+            diag = diag.help("a pointer holds the address of a value: write `&` before the value, as in `&x`");
+        }
+        match (value) {
+            Option::Some(written) => { diag = this.conversion_fix(diag, span, expected, found, expected_name, &written); }
+            Option::None          => { }
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0200) `value`, of type `found`, as the condition of an `if`,
+    /// a loop or a guard.
+    condition(&this, found: TypeRef, value: WrittenValue) -> void {
+        const wanted: TypeRef = this.ctx.type_arena.get_bool();
+        const span: SourceSpan = value.span;
+        this.mismatch(ErrorCode::E0200_TYPE_MISMATCH, span, wanted, this.ctx.type_resolver.message_display(wanted), found,
+            "a condition must be a `boolean`", SourceSpan::none(), &Option::Some(value));
+    }
+
+    /// `diag`, told why an assignment gives no value where what the place
+    /// assigned to owns is a `owned`; as it is when `owned` is invalid.
+    explain_owning_assignment(&this, diag: Diagnostic, owned: TypeRef) -> Diagnostic {
+        if (!owned.is_valid()) { return diag; }
+        return diag.with_note(fmt::format("an assignment has a value only where its type is `Copy`: the place assigned to owns the `%s`",
+                this.ctx.type_resolver.message_display(owned)))
+            .help("make the assignment a statement of its own, then say which place the value is used from");
+    }
+
+    /// How a truth test on a value of type `tested` is written, since no
+    /// type converts to `boolean`: as the comparison the test means.
+    truth_test_hint(&this, tested: TypeRef) -> string {
+        mut t: Type* = this.ctx.type_arena.lookup(tested);
+        if (t != null && t.kind == TypeKind::InstantiatedType) {
+            const instance: InstantiatedType* = t.as_instantiated();
+            if (instance.has_resolved_type()) { t = this.ctx.type_arena.lookup(instance.resolved_type); }
+        }
+        if (t == null) { return "write the comparison the test means, or `match` on it"; }
+        if (t.kind == TypeKind::Enum && !t.as_enum().is_simple_enum()) { return "`match` on it"; }
+        return match (t.kind) {
+            TypeKind::Int     => { "compare it explicitly, as in `n != 0`" }
+            TypeKind::Float   => { "compare it explicitly, as in `x != 0.0`" }
+            TypeKind::Char    => { "compare it explicitly, as in `c != '\\0'`" }
+            TypeKind::Pointer => { "compare it with `null` explicitly, as in `p != null`" }
+            TypeKind::String  => { "compare it with `null` explicitly, as in `s != null`" }
+            TypeKind::Enum    => { fmt::format("compare it with one of `%s`'s variants (`==`), or `match` on it",
+                                       this.ctx.type_resolver.message_display(tested)).into_raw() }
+            _                 => { "write the comparison the test means, or `match` on it" }
+        };
+    }
+
+    /// `diag` with the edit that makes `value` a value of `expected`, where
+    /// its kind and the two types settle one; with advice where a conversion
+    /// is possible but may not be what is meant.
+    private conversion_fix(&this, diag: Diagnostic, span: SourceSpan, expected: TypeRef, found: TypeRef,
+                           expected_name: string, value: &WrittenValue) -> Diagnostic {
+        if (!span.has_location()) { return diag; }
+        const want_kind: TypeKind = this.ctx.type_arena.kind_of(expected);
+        const found_kind: TypeKind = this.ctx.type_arena.kind_of(found);
+        const want_number: boolean = want_kind == TypeKind::Int || want_kind == TypeKind::Float;
+        const found_number: boolean = found_kind == TypeKind::Int || found_kind == TypeKind::Float;
+        // A value of another number type converts with `as`, as every
+        // conversion is written.  It may change the value - a narrower width
+        // truncates, a change of sign reinterprets - so whether the
+        // conversion is what the author means is not settled here: it is
+        // advice, not an edit.
+        if (value.literal.is_none() && want_number && found_number && value.span.has_location()) {
+            return diag.help(fmt::format("convert it with `as %s`, if a value that may change in the conversion is what is meant",
+                expected_name).into_raw());
+        }
+        // A reference or a pointer where its target's type is declared: the
+        // value it reaches is read explicitly, `*reference` or `*pointer`.
+        // Only a `Copy` target is read that way: reading an owning value out
+        // through the indirection is a second owner of what its storage still
+        // releases (E0453), so that edit is no fix.
+        const found_type: Type* = this.ctx.type_arena.lookup(found);
+        if (this.checker.indirection_for_target(found, expected)
+                && !OwnershipQuery::is_copy(this.ctx.type_arena, this.ctx.generic_registry, this.ctx.intern_table, expected)) {
+            return diag.help("the parameter takes the value, and the value is owned where the indirection points: clone it (`x.clone()`), or declare the parameter to take a reference");
+        }
+        if (found_type != null && found_kind == TypeKind::Reference && !found_type.is_wide_reference()
+                && this.checker.is_same_type(found_type.as_reference().referent, expected) && value.span.has_location()) {
+            // A reference the argument itself takes (`&value`) is dropped:
+            // the value it is taken of is what the parameter wants.
+            return match (value.borrowed) {
+                Option::Some(place) => {
+                    diag.suggest(Suggestion::single(value.span.up_to(place), "",
+                        "pass the value, not a reference to it", Applicability::MachineApplicable))
+                }
+                Option::None => {
+                    diag.suggest(Suggestion::single(value.span.start_point(), "*",
+                        "read the value the reference refers to", Applicability::MachineApplicable))
+                }
+            };
+        }
+        if (found_type != null && found_kind == TypeKind::Pointer
+                && this.checker.is_same_type(found_type.as_pointer().pointee, expected) && value.span.has_location()) {
+            return diag.suggest(Suggestion::single(value.span.start_point(), "*",
+                "read the value the pointer points to", Applicability::MachineApplicable));
+        }
+        return match (value.literal) {
+            Option::Some(literal) => { this.literal_fix(diag, span, want_kind, found_kind, expected_name, &literal) }
+            Option::None          => { diag }
+        };
+    }
+
+    /// `diag` with the edit that writes `literal` as a value of the kind
+    /// wanted, where its text already says one.
+    private literal_fix(&this, diag: Diagnostic, span: SourceSpan, wanted: TypeKind, found: TypeKind,
+                        expected_name: string, literal: &HirLiteral) -> Diagnostic {
+        if (wanted == TypeKind::Bool && literal.kind == LiteralKind::String && (literal.text == "true" || literal.text == "false")) {
+            return diag.suggest(Suggestion::machine_applicable(span, literal.text, "drop the quotes to write a `boolean`"));
+        }
+        if (wanted == TypeKind::Bool && literal.kind == LiteralKind::Integer && (literal.text == "0" || literal.text == "1")) {
+            return diag.suggest(Suggestion::machine_applicable(span, if (literal.text == "0") { "false" } else { "true" },
+                "use the boolean literal"));
+        }
+        if (wanted == TypeKind::String && (literal.kind == LiteralKind::Integer || literal.kind == LiteralKind::Float)) {
+            return diag.suggest(Suggestion::machine_applicable(span, fmt::format("\"%s\"", literal.text).into_raw(),
+                "wrap the literal in quotes to make it a string"));
+        }
+        if ((wanted == TypeKind::Int || wanted == TypeKind::Float) && found == TypeKind::String
+                && BodyRefusals::reads_as_number(literal.text)) {
+            return diag.suggest(Suggestion::machine_applicable(span, literal.text,
+                fmt::format("drop the quotes to write a `%s`", expected_name)));
+        }
+        return diag;
+    }
+
+    /// Whether `text` is an optional sign, then decimal digits with at most
+    /// one `.` among them.
+    private static reads_as_number(text: string) -> boolean {
+        const length: i64 = text.length() as i64;
+        const first: i64 = if (length > 0 && (text[0] == '-' || text[0] == '+')) { 1 } else { 0 };
+        if (first >= length) { return false; }
+        mut point: boolean = false;
+        for (mut i: i64 = first; i < length; i++) {
+            if (text[i].is_digit()) { continue; }
+            if (text[i] != '.' || point) { return false; }
+            point = true;
+        }
+        return true;
+    }
+
+    /// Refuse (E0104) the local `name`, declared at `span` with neither a
+    /// type nor an initializer.
+    untyped_local(&this, name: SymbolStr, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE,
+            fmt::format("variable `%s` needs a type annotation or an initializer to infer from: write `: T` or `= <expr>`",
+                this.ctx.resolve_str(name)));
+        diag = diag.at_with_label(span, "no `:` type and no `=` initializer to infer from");
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0400) the `break` at `span`, which no loop is around.
+    break_outside_loop(&this, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0400_INVALID_BREAK, "`break` outside of a loop", span);
+    }
+
+    /// Refuse (E0401) the `continue` at `span`, which no loop is around.
+    continue_outside_loop(&this, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0401_INVALID_CONTINUE, "`continue` outside of a loop", span);
+    }
+
+    /// Refuse (E0403) the body at `body`, declared to return `returned`,
+    /// which can reach its end without returning.  `subject` names what the
+    /// body belongs to, `at` is where that is written, and `last` the body's
+    /// last statement, with no location in an empty body.
+    missing_return(&this, subject: String, at: SourceSpan, returned: TypeRef, last: SourceSpan, body: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0403_MISSING_RETURN,
+            f"{subject} is declared to return a value but reaches the end of its body without returning");
+        diag = diag.at(at);
+        diag = diag.with_note("every control-flow path through the body must end in `return <expr>`, a divergent call (e.g. `panic(...)`), or an infinite `loop { ... }` with no `break`");
+        diag = diag.with_note("if a missing path is unreachable, end it with `return <default>` or `panic(\"unreachable\")`");
+        if (last.has_location()) {
+            // The `return` goes after the last statement, so before the
+            // body's closing brace: on a line of its own, unless that brace
+            // closes the body on the last statement's line.
+            const separator: string = if (last.end_line == body.end_line) { " " } else { "\n" };
+            diag = diag.suggest(Suggestion::single(last.end_point(),
+                fmt::format("%sreturn %s;", separator, this.placeholder(returned)).into_raw(),
+                "add a `return` at the end of the body", Applicability::HasPlaceholders));
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Whether a body declared to return `returned` must return.
+    requires_return(&this, returned: TypeRef) -> boolean {
+        if (this.ctx.type_arena.lookup(returned) == null) { return false; }
+        return match (this.ctx.type_arena.kind_of(returned)) {
+            TypeKind::Void | TypeKind::Unit | TypeKind::Never => { false }
+            _                                                 => { true }
+        };
+    }
+
+    /// What a fix writes where a value of type `wanted` goes.
+    placeholder(&this, wanted: TypeRef) -> string {
+        if (this.ctx.type_arena.lookup(wanted) == null) { return "<value>"; }
+        return match (this.ctx.type_arena.kind_of(wanted)) {
+            TypeKind::Pointer  => { "null" }
+            TypeKind::Optional => { "Option::None" }
+            TypeKind::Bool     => { "false" }
+            TypeKind::String   => { "\"\"" }
+            TypeKind::Float    => { "0.0" }
+            TypeKind::Int      => { "0" }
+            _                  => { fmt::format("<%s>", this.ctx.type_resolver.message_display(wanted)).into_raw() }
+        };
+    }
+}

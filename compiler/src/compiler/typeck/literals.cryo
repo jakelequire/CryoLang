@@ -1,0 +1,203 @@
+/// The type of a literal, and the refusals and warnings about the number it
+/// writes.
+///
+/// A type suffix settles a number's type outright.  One with no suffix takes
+/// the type expected where it is written, when that is a number type that
+/// can be written so, and its default otherwise: `f64` for a float, the
+/// first of `i32`, `i64` and `u64` that holds it for an integer.
+
+namespace compiler::typeck::literals;
+
+import compiler::ast::{ LiteralKind, ObjectForm };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Suggestion };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::expression::{ HirLiteral };
+import compiler::lex::lexer::{ Lexer };
+import compiler::resolver::const_table::{ FoldedInteger };
+import compiler::types::{ FloatKind, IntegerKind, TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::fmt;
+
+type struct LiteralRules {
+    ctx: mut CompilationContext*;
+
+    /// The type of `literal`, written at `span` where `expected` is
+    /// expected; invalid for no expectation.  `judge_suffix` asks for the
+    /// warning about a suffix the context settles anyway, which is judged
+    /// only where `expected` does not itself come from the literal.
+    type_of(&this, literal: &HirLiteral, span: SourceSpan, expected: TypeRef, judge_suffix: boolean) -> TypeRef {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        return match (literal.kind) {
+            LiteralKind::Integer => { this.integer(literal, span, expected, judge_suffix) }
+            LiteralKind::Float   => {
+                const suffixed: TypeRef = this.suffix_type(literal);
+                if (suffixed.is_valid() && judge_suffix) { this.warn_if_suffix_redundant(literal, span, expected, suffixed); }
+                if (suffixed.is_valid()) { return suffixed; }
+                this.without_suffix(literal, expected)
+            }
+            LiteralKind::String  => { arena.get_string() }
+            LiteralKind::Char    => { arena.get_char() }
+            LiteralKind::Boolean => { arena.get_bool() }
+            LiteralKind::Null    => { this.null_type(expected) }
+        };
+    }
+
+    /// The type of a `null` literal written where `expected` is
+    /// expected.
+    ///
+    /// The default is `void*`, not `void`: `void*` converts to any pointer,
+    /// and nothing else of type `void` may.  `void*` converts to no function
+    /// type and to no raw trait object, in either direction, so `null` takes
+    /// one of those as its own type where it is expected: it is the literal
+    /// that has many types, not the conversion that is wider.
+    null_type(&this, expected: TypeRef) -> TypeRef {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const wanted: Type* = arena.lookup(expected);
+        if (wanted != null && wanted.kind == TypeKind::Function) { return expected; }
+        if (wanted != null && wanted.kind == TypeKind::Object && wanted.as_object().form == ObjectForm::Raw) { return expected; }
+        return arena.get_pointer_to(arena.get_void());
+    }
+
+    private integer(&this, literal: &HirLiteral, span: SourceSpan, expected: TypeRef, judge_suffix: boolean) -> TypeRef {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const suffixed: TypeRef = this.suffix_type(literal);
+        // No integer type holds a value past `u128::MAX`, whatever the
+        // literal's position; the width bounds below stop at 64 bits.
+        if (Lexer::integer_literal_value(literal.text, literal.suffix).is_none()) {
+            this.ctx.emit_error_at(
+                ErrorCode::E0010_NUMBER_TOO_LARGE,
+                fmt::format("integer literal `%s` does not fit in 128 bits, the widest integer type", literal.text), span);
+            return if (suffixed.is_valid()) { suffixed } else { arena.get_u64() };
+        }
+        if (suffixed.is_valid()) {
+            // The bound is the suffix's, not the context's: `300u8` is
+            // refused where an `i32` is expected too.
+            const named: Type* = arena.lookup(suffixed);
+            if (named != null && named.kind == TypeKind::Int) {
+                this.refuse_out_of_range(literal, span, named.int_kind());
+            }
+            if (judge_suffix) { this.warn_if_suffix_redundant(literal, span, expected, suffixed); }
+            return suffixed;
+        }
+        const wanted: Type* = arena.lookup(expected);
+        if (wanted != null && wanted.kind == TypeKind::Int) {
+            const kind: IntegerKind = wanted.int_kind();
+            const bound: u64 = kind.literal_bound();
+            // A signed type takes a bit pattern as wide as it is, so one past
+            // its signed range is a warning.  The threshold is the magnitude
+            // of the type's minimum, which a negated literal writes.
+            if (!this.refuse_out_of_range(literal, span, kind) && bound != 0 && kind.is_signed()
+                    && literal.exceeds((bound >> 1) + 1)) {
+                mut diag: Diagnostic = Diagnostic::warning(
+                    ErrorCode::W0012_SIGNED_LITERAL_OUT_OF_RANGE,
+                    fmt::format("integer literal `%s` is outside the range of signed type `%s`; it is stored as its two's-complement bit pattern (wraps to a negative value)",
+                        literal.text, kind.to_string()));
+                diag = diag.at(span);
+                this.ctx.emit_diagnostic(diag);
+            }
+            return expected;
+        }
+        // A float holds an integer literal exactly up to its significand's
+        // reach, 2^24 for `f32` and 2^53 for `f64`; one in that range is
+        // that float, as `2` in `x + 2` with `x: f32`.  One beyond it keeps
+        // an integer type and meets the conversion rule.
+        if (wanted != null && wanted.kind == TypeKind::Float) {
+            const exact_bound: u64 = match (wanted.float_kind()) {
+                FloatKind::F32 => { 16777216 }
+                FloatKind::F64 => { 9007199254740992 }
+            };
+            if (!literal.exceeds(exact_bound)) { return expected; }
+        }
+        return this.default_integer(literal);
+    }
+
+    /// Refuse (E0010) the integer `literal` where `kind` does not hold it,
+    /// and say whether it was.  A type holds the bit patterns of its width;
+    /// a pointer-sized one is bounded at its narrowest width, and a signed
+    /// one of those holds no pattern past its signed range: either would be
+    /// a different value on a 32-bit target than on a 64-bit one.  A 128-bit
+    /// type holds every literal there is.
+    private refuse_out_of_range(&this, literal: &HirLiteral, span: SourceSpan, kind: IntegerKind) -> boolean {
+        const bound: u64 = kind.literal_bound();
+        const held: u64 = if (kind.is_pointer_sized() && kind.is_signed()) { (bound >> 1) + 1 } else { bound };
+        if (bound == 0 || !literal.exceeds(held)) { return false; }
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0010_NUMBER_TOO_LARGE,
+            fmt::format("integer literal `%s` is out of range for type `%s`", literal.text, kind.to_string()));
+        diag = diag.at(span);
+        if (kind.is_pointer_sized()) {
+            diag = diag.with_note(fmt::format("`%s` is 32 bits on a 32-bit target, so its literals are the values `%s` holds",
+                kind.to_string(), if (kind.is_signed()) { "i32" } else { "u32" }));
+        }
+        this.ctx.emit_diagnostic(diag);
+        return true;
+    }
+
+    /// Warn where a literal's suffix names the type it would have without
+    /// it, so that deleting the suffix changes nothing.
+    private warn_if_suffix_redundant(&this, literal: &HirLiteral, span: SourceSpan, expected: TypeRef, suffixed: TypeRef) -> void {
+        if (this.without_suffix(literal, expected) != suffixed) { return; }
+        mut diag: Diagnostic = Diagnostic::warning(
+            ErrorCode::W0014_REDUNDANT_NUMERIC_SUFFIX,
+            fmt::format("redundant type suffix `%s` on numeric literal `%s`; the surrounding context already types it",
+                literal.suffix, literal.text));
+        diag = diag.at_with_label(span, "the suffix changes nothing here");
+        // The suffix ends the literal as written, with the `_` that may
+        // separate it from the digits.
+        const written: string = literal.text;
+        const length: i64 = written.length() as i64;
+        mut cut: i64 = literal.suffix.length() as i64;
+        if (cut < length && written[length - cut - 1] == '_') { cut += 1; }
+        if (span.start_line == span.end_line && cut > 0 && (span.end_col as i64) > cut) {
+            const at: SourceSpan = SourceSpan::new(span.file, span.end_line, span.end_col - (cut as u32), span.end_line, span.end_col);
+            diag = diag.suggest(Suggestion::machine_applicable(at, "", fmt::format("remove the suffix `%s`", literal.suffix)));
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// The type the number `literal` takes with its suffix left out: a type
+    /// of its own kind that is expected, or its default.
+    private without_suffix(&this, literal: &HirLiteral, expected: TypeRef) -> TypeRef {
+        const is_float: boolean = literal.kind == LiteralKind::Float;
+        const wanted: Type* = this.ctx.type_arena.lookup(expected);
+        if (wanted != null && wanted.kind == (if (is_float) { TypeKind::Float } else { TypeKind::Int })) { return expected; }
+        return if (is_float) { this.ctx.type_arena.get_f64() } else { this.default_integer(literal) };
+    }
+
+    /// The type of an integer literal nothing else settles: the one a
+    /// constant made only of literals takes for the same value.
+    private default_integer(&this, literal: &HirLiteral) -> TypeRef {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const magnitude: u128 = Lexer::integer_literal_value(literal.text, literal.suffix).unwrap_or(u128::MAX);
+        return match (FoldedInteger::unsigned(magnitude).default_primitive()) {
+            "i32" => { arena.get_i32() }
+            "i64" => { arena.get_i64() }
+            _     => { arena.get_u64() }
+        };
+    }
+
+    /// The type the literal's suffix names; invalid for none.  The lexer
+    /// takes no other suffix.
+    private suffix_type(&this, literal: &HirLiteral) -> TypeRef {
+        const arena: TypeArena* = this.ctx.type_arena;
+        return match (literal.suffix) {
+            "i8"   => { arena.get_i8() }
+            "i16"  => { arena.get_i16() }
+            "i32"  => { arena.get_i32() }
+            "i64"  => { arena.get_i64() }
+            "i128" => { arena.get_i128() }
+            "u8"   => { arena.get_u8() }
+            "u16"  => { arena.get_u16() }
+            "u32"  => { arena.get_u32() }
+            "u64"  => { arena.get_u64() }
+            "u128" => { arena.get_u128() }
+            "f32"  => { arena.get_f32() }
+            "f64"  => { arena.get_f64() }
+            _      => { TypeRef::invalid() }
+        };
+    }
+}

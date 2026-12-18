@@ -1,14 +1,7 @@
 /// LiteralResolver
 ///
-/// Types literal expressions and answers the literal-shape questions the call /
-/// binary resolvers ask.  Integer and float literals are width-polymorphic: when
-/// a concrete `expected_type` is in scope they adopt it (with an overflow check);
-/// otherwise they fall back to the canonical default width.
-///
-/// This collaborator owns the *single* literal-default rule.  The width->bound
-/// mapping and the default-width selection both live in `Helpers`
-/// (`sema_int_unsigned_bound` / `sema_default_int_type`) so there is one source
-/// of truth.
+/// Types literal expressions (by `LiteralRules`) and answers the
+/// literal-shape questions the call / binary resolvers ask.
 
 namespace compiler::sema::literal_resolver;
 
@@ -18,23 +11,20 @@ import compiler::types::arena::{ TypeArena };
 import compiler::types::compound;
 import compiler::lex;
 import compiler::lex::{ Token, TokenType };
-import compiler::lex::lexer::{ Lexer };
-import compiler::ast::{ LiteralKind, ObjectForm };
+import compiler::ast::{ LiteralKind };
 import compiler::ast::expression::{ BinaryExpr, ExpressionNode, LiteralExpr, UnaryExpr };
 import compiler::resolver::const_table::{ ConstEval };
 import compiler::diag::{ ErrorCode };
 import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::expression::{ HirLiteral };
+import compiler::typeck::literals::{ LiteralRules };
 import compiler::sema::state::{ SemaState };
 import compiler::sema::helpers::{
-    int_literal_exceeds, is_constant_numeric_expr, is_negative_numeric_literal_expr, is_numeric_literal_expr, sema_default_int_type,
-    sema_expr_has_numeric_suffix, sema_int_unsigned_bound, sema_numeric_suffix_type, try_fold_const_integer
+    is_constant_numeric_expr, is_negative_numeric_literal_expr, is_numeric_literal_expr, sema_expr_has_numeric_suffix,
+    try_fold_const_integer
 };
 import std::fmt;
-import compiler::diag::diagnostic::{ Diagnostic };
-import compiler::diag::source_span::{ SourceSpan };
-import compiler::diag::suggestion::{ Suggestion };
-import compiler::types::{ FloatKind, IntegerKind, TypeKind };
-import compiler::utils::keyword::{ Keyword };
+import compiler::types::{ IntegerKind, TypeKind };
 
 type struct LiteralResolver {
     arena: mut TypeArena*;
@@ -51,245 +41,21 @@ type struct LiteralResolver {
         this.state = state;
     }
 
-    /// Type a literal of any kind.
+    /// Type a literal of any kind.  A declaration with no written type types
+    /// its initializer again under the type the first reading gave, so a
+    /// suffix is judged only while the node has no type yet.
     resolve_literal(&this, e: ExpressionNode*, lit: LiteralExpr*) -> TypeRef {
-        return match (lit.literal_kind) {
-            LiteralKind::Integer => { this.resolve_integer_literal(e, lit) }
-            LiteralKind::Float   => { this.resolve_float_literal(e, lit) }
-            LiteralKind::String  => { this.arena.get_string() }
-            LiteralKind::Char    => { this.arena.get_char() }
-            LiteralKind::Boolean => { this.arena.get_bool() }
-            LiteralKind::Null    => { this.resolve_null_literal() }
-        };
-    }
-
-    /// Type the `null` literal.
-    ///
-    /// The default is `void*` (Pointer to Void) rather than bare Void: the
-    /// `void* <-> T*` rule in TypeChecker then admits it in any concrete
-    /// pointer position without a dedicated `void -> Pointer` widening, so an
-    /// arbitrary void-typed expression still cannot widen.
-    ///
-    /// A function type is the one pointer-shaped type that rule does not
-    /// reach, and it must not be added to it: `void*` and `(A) -> R` are the
-    /// same `i8*` after `map_type`, but the conversion between them is
-    /// explicit in BOTH directions, and relaxing that would let any `void*`
-    /// become a callable.  So `null` adopts the expected function type
-    /// instead - it is the literal that is polymorphic, exactly as an integer
-    /// literal adopts an expected width, not the conversion that is widened.
-    /// Without this, a null function pointer needs a cast in precisely the
-    /// positions that check assignability (annotated binding, `return`,
-    /// struct-literal field) while a data pointer beside it in the same
-    /// literal needs none.
-    resolve_null_literal(&this) -> TypeRef {
-        return this.null_literal_type(this.state.expected_type);
+        return this.rules().type_of(&LiteralResolver::written(lit), e.span, this.state.expected_type, !e.has_resolved_type());
     }
 
     /// The type of a `null` literal written where `expected` is
-    /// expected (invalid for no expectation).  Code built after the type
-    /// check - the async lowering's literals - is typed by this same rule.
-    null_literal_type(&this, expected: TypeRef) -> TypeRef {
-        if (expected.is_valid()) {
-            const exp: Type* = this.arena.lookup(expected);
-            if (exp != null && exp.kind == TypeKind::Function) {
-                return expected;
-            }
-            // A raw trait-object pointer is the other: `null` is its value
-            // with both words null.
-            if (exp != null && exp.kind == TypeKind::Object && exp.as_object().form == ObjectForm::Raw) {
-                return expected;
-            }
-        }
-        return this.arena.get_pointer_to(this.arena.get_void());
-    }
+    /// expected (invalid for no expectation).
+    null_literal_type(&this, expected: TypeRef) -> TypeRef { return this.rules().null_type(expected); }
 
-    /// Type an integer literal.  Adopts an integer `expected_type` (bounds-checked
-    /// against its width); otherwise falls back to the default width.
-    resolve_integer_literal(&this, e: ExpressionNode*, lit: LiteralExpr*) -> TypeRef {
-        // A type suffix names the literal's type outright, so it settles the
-        // question before either the expected-type adoption or the magnitude
-        // default: `7u64` is a u64 wherever it appears.  The width bound is
-        // then checked against what the author wrote rather than against the
-        // surrounding context, so `300u8` is caught even in an i32 position.
-        // Where the suffix disagrees with the context, the literal keeps its
-        // own type and ordinary assignment checking reports the mismatch -
-        // previously the suffix was validated by the lexer and then discarded,
-        // so a contradiction was silently resolved in the context's favour.
-        const suffixed: TypeRef = sema_numeric_suffix_type(this.arena, Keyword::new(lit.suffix));
-        // No integer type holds a value past `u128::MAX`, whatever the
-        // literal's position; the width bounds below stop at 64 bits.
-        if (Lexer::integer_literal_value(lit.value, lit.suffix).is_none()) {
-            this.ctx.emit_error_at(
-                ErrorCode::E0010_NUMBER_TOO_LARGE,
-                fmt::format("integer literal `%s` does not fit in 128 bits, the widest integer type",
-                    lit.value),
-                e.span);
-            return if (suffixed.is_valid()) { suffixed } else { this.arena.get_u64() };
-        }
-        if (suffixed.is_valid()) {
-            const st: Type* = this.arena.lookup(suffixed);
-            if (st != null && st.kind == TypeKind::Int) {
-                const sit: IntegerKind = st.int_kind();
-                const smax: u64 = sema_int_unsigned_bound(sit.narrowest_bit_width());
-                if (smax != 0 && int_literal_exceeds(lit, smax)) {
-                    this.refuse_literal_out_of_range(e, lit, sit);
-                } else if (sit.is_pointer_sized() && sit.is_signed()
-                        && int_literal_exceeds(lit, (smax >> 1) + 1)) {
-                    this.refuse_literal_out_of_range(e, lit, sit);
-                }
-            }
-            this.warn_if_suffix_redundant(e, lit, suffixed);
-            return suffixed;
-        }
-        if (this.state.expected_type.is_valid()) {
-            const exp: Type* = this.arena.lookup(this.state.expected_type);
-            if (exp != null && exp.kind == TypeKind::Int) {
-                const it: IntegerKind = exp.int_kind();
-                // Bound the literal by what fits in the target's bit width (its
-                // unsigned max).  Catches genuine overflow (`u8 = 99999999`) while
-                // admitting two's-complement bit-pattern initializers up to the
-                // width.  128-bit bounds exceed u64, so they are left unchecked
-                // (sema_int_unsigned_bound returns 0 there).
-                // A pointer-sized type is bounded at its narrowest width, and
-                // holds no bit pattern past its signed range: either would be
-                // a different value on a 32-bit target than on a 64-bit one.
-                const max_mag: u64 = sema_int_unsigned_bound(it.narrowest_bit_width());
-                if (max_mag != 0 && int_literal_exceeds(lit, max_mag)) {
-                    this.refuse_literal_out_of_range(e, lit, it);
-                } else if (it.is_pointer_sized() && it.is_signed()
-                        && int_literal_exceeds(lit, (max_mag >> 1) + 1)) {
-                    this.refuse_literal_out_of_range(e, lit, it);
-                } else if (max_mag != 0 && it.is_signed()) {
-                    // The literal fits the width's bit pattern but, for a signed
-                    // type, exceeds the representable signed range: a bare
-                    // `i8 = 200` stores the two's-complement pattern (-56).  This
-                    // is deliberate (bit-pattern initializers up to the width are
-                    // admitted), so it is a lint (W0012), not an error.  Threshold
-                    // at 2^(w-1) = (max_mag >> 1) + 1 so a valid min-magnitude
-                    // negative (`i8 = -128`, whose literal magnitude is 128) is
-                    // NOT flagged: only magnitudes strictly beyond 2^(w-1) - which
-                    // are representable as neither a positive nor the negative
-                    // min - warn.
-                    const signed_min_mag: u64 = (max_mag >> 1) + 1;
-                    if (int_literal_exceeds(lit, signed_min_mag)) {
-                        mut diag: Diagnostic = Diagnostic::warning(
-                            ErrorCode::W0012_SIGNED_LITERAL_OUT_OF_RANGE,
-                            fmt::format("integer literal `%s` is outside the range of signed type `%s`; it is stored as its two's-complement bit pattern (wraps to a negative value)",
-                                lit.value, it.to_string()));
-                        diag = diag.at(e.span);
-                        this.ctx.emit_diagnostic(diag);
-                    }
-                }
-                return this.state.expected_type;
-            }
-            // A float holds an integer literal exactly up to its significand's
-            // reach, 2^24 for `f32` and 2^53 for `f64`; one in that range is
-            // that float, as `2` in `x + 2` with `x: f32`.  One beyond it keeps
-            // an integer type and meets the conversion rule.
-            if (exp != null && exp.kind == TypeKind::Float) {
-                const exact_bound: u64 = match (exp.float_kind()) {
-                    FloatKind::F32 => { 16777216 }
-                    FloatKind::F64 => { 9007199254740992 }
-                };
-                if (!int_literal_exceeds(lit, exact_bound)) {
-                    return this.state.expected_type;
-                }
-            }
-        }
-        // No integer expected-type hint: pick the narrowest default width that
-        // holds the literal's magnitude (i32 -> i64 -> u64).
-        return sema_default_int_type(this.arena, lit);
-    }
+    private rules(&this) -> LiteralRules { return LiteralRules { ctx: this.ctx }; }
 
-    /// E0010 for integer literal `lit`, which `it` does not hold.  A
-    /// pointer-sized type is named with the width it is held to.
-    refuse_literal_out_of_range(&this, e: ExpressionNode*, lit: LiteralExpr*, it: IntegerKind) -> void {
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0010_NUMBER_TOO_LARGE,
-            fmt::format("integer literal `%s` is out of range for type `%s`", lit.value, it.to_string()));
-        diag = diag.at(e.span);
-        if (it.is_pointer_sized()) {
-            diag = diag.with_note(fmt::format("`%s` is 32 bits on a 32-bit target, so its literals are the values `%s` holds",
-                it.to_string(), if (it.is_signed()) { "i32" } else { "u32" }));
-        }
-        this.ctx.emit_diagnostic(diag);
-    }
-
-    /// Type a float literal: a type suffix settles it, else adopt a float
-    /// `expected_type`, else default to f64.
-    resolve_float_literal(&this, e: ExpressionNode*, lit: LiteralExpr*) -> TypeRef {
-        const suffixed: TypeRef = sema_numeric_suffix_type(this.arena, Keyword::new(lit.suffix));
-        if (suffixed.is_valid()) {
-            this.warn_if_suffix_redundant(e, lit, suffixed);
-            return suffixed;
-        }
-        if (this.state.expected_type.is_valid()) {
-            const exp: Type* = this.arena.lookup(this.state.expected_type);
-            if (exp != null && exp.kind == TypeKind::Float) {
-                return this.state.expected_type;
-            }
-        }
-        return this.arena.get_f64();
-    }
-
-    /// Warn when a literal's type suffix names exactly the type the literal
-    /// would have had anyway, so deleting it is provably behaviour-preserving.
-    /// Redundancy is decided by re-running the no-suffix rule (adopt a numeric
-    /// expected type, else the width default) and comparing: a suffix is only
-    /// reported where the surrounding context already settles the same type.
-    /// Where it does NOT - a bare `mut x = 7u64`, or a generic parameter
-    /// reachable from no other argument - the suffix is load-bearing and stays
-    /// silent.
-    warn_if_suffix_redundant(&this, e: ExpressionNode*, lit: LiteralExpr*, suffixed: TypeRef) -> void {
-        // Judge only the FIRST resolution. An un-annotated `mut x = 7u64` is
-        // typed by resolving its initializer, after which the declaration
-        // re-resolves that same literal with the now-known type as the expected
-        // type - a context derived FROM this suffix. Comparing against it would
-        // call every such suffix redundant and delete the only thing typing the
-        // local. On a re-resolution the node already carries its type, which is
-        // exactly the signal that the surrounding context is no longer
-        // independent of it.
-        if (e.has_resolved_type()) { return; }
-        const contextual: TypeRef = this.type_without_suffix(lit);
-        if (!contextual.is_valid()) { return; }
-        if (contextual != suffixed) { return; }
-        mut diag: Diagnostic = Diagnostic::warning(
-            ErrorCode::W0014_REDUNDANT_NUMERIC_SUFFIX,
-            fmt::format("redundant type suffix `%s` on numeric literal `%s`; the surrounding context already types it",
-                lit.suffix, lit.value));
-        diag = diag.at_with_label(e.span, "the suffix changes nothing here");
-        // The suffix ends the literal as written, with the `_` that may
-        // separate it from the digits.
-        const value: string = lit.value;
-        const value_len: i64 = value.length() as i64;
-        mut cut: i64 = lit.suffix.length() as i64;
-        if (cut < value_len && value[value_len - cut - 1] == '_') { cut += 1; }
-        if (e.span.start_line == e.span.end_line && cut > 0 && (e.span.end_col as i64) > cut) {
-            const written: SourceSpan = SourceSpan::new(e.span.file, e.span.end_line,
-                e.span.end_col - (cut as u32), e.span.end_line, e.span.end_col);
-            diag = diag.suggest(Suggestion::machine_applicable(written, "",
-                fmt::format("remove the suffix `%s`", lit.suffix)));
-        }
-        this.ctx.emit_diagnostic(diag);
-    }
-
-    /// The type this literal would take with its suffix removed.
-    type_without_suffix(&this, lit: LiteralExpr*) -> TypeRef {
-        if (lit.literal_kind == LiteralKind::Float) {
-            if (this.state.expected_type.is_valid()) {
-                const fexp: Type* = this.arena.lookup(this.state.expected_type);
-                if (fexp != null && fexp.kind == TypeKind::Float) {
-                    return this.state.expected_type;
-                }
-            }
-            return this.arena.get_f64();
-        }
-        if (this.state.expected_type.is_valid()) {
-            const exp: Type* = this.arena.lookup(this.state.expected_type);
-            if (exp != null && exp.kind == TypeKind::Int) {
-                return this.state.expected_type;
-            }
-        }
-        return sema_default_int_type(this.arena, lit);
+    static written(lit: LiteralExpr*) -> HirLiteral {
+        return HirLiteral { kind: lit.literal_kind, text: lit.value, suffix: lit.suffix, byte_length: lit.byte_length };
     }
 
     /// Whether the current `expected_type` hint is a concrete integer type (so a
@@ -312,15 +78,15 @@ type struct LiteralResolver {
         const t: Type* = this.arena.lookup(target);
         if (t == null || t.kind != TypeKind::Int) { return false; }
         const it: IntegerKind = t.int_kind();
-        const max_mag: u64 = sema_int_unsigned_bound(it.narrowest_bit_width());
+        const max_mag: u64 = it.literal_bound();
         if (max_mag == 0) { return false; }
         if (negated) {
-            return it.is_signed() && !int_literal_exceeds(lit, (max_mag >> 1) + 1);
+            return it.is_signed() && !LiteralResolver::written(lit).exceeds((max_mag >> 1) + 1);
         }
         if (it.is_pointer_sized() && it.is_signed()) {
-            return !int_literal_exceeds(lit, (max_mag >> 1) + 1);
+            return !LiteralResolver::written(lit).exceeds((max_mag >> 1) + 1);
         }
-        return !int_literal_exceeds(lit, max_mag);
+        return !LiteralResolver::written(lit).exceeds(max_mag);
     }
 
     /// An expression made only of integer literals (`(200 + 100) / 2`,
@@ -365,7 +131,7 @@ type struct LiteralResolver {
         const t: Type* = this.arena.lookup(target);
         if (t == null || t.kind != TypeKind::Int) { return expr; }
         const it: IntegerKind = t.int_kind();
-        if (sema_int_unsigned_bound(it.narrowest_bit_width()) == 0) { return expr; }
+        if (it.literal_bound() == 0) { return expr; }
         const folded: Option<i128> = try_fold_const_integer(expr);
         if (folded.is_none() || !LiteralResolver::holds_value(it, folded.unwrap())) { return expr; }
         return this.literal_of_value(expr);
@@ -376,7 +142,7 @@ type struct LiteralResolver {
     /// pattern), or down to a signed type's minimum, and a pointer-sized
     /// signed type no further than its signed range.
     static holds_value(it: IntegerKind, v: i128) -> boolean {
-        const max_mag: u64 = sema_int_unsigned_bound(it.narrowest_bit_width());
+        const max_mag: u64 = it.literal_bound();
         if (v >= 0) {
             if (it.is_pointer_sized() && it.is_signed()) { return v <= (max_mag / 2) as i128; }
             return v <= max_mag as i128;
@@ -398,7 +164,7 @@ type struct LiteralResolver {
         const t: Type* = this.arena.lookup(target);
         if (t == null || t.kind != TypeKind::Int) { return false; }
         const it: IntegerKind = t.int_kind();
-        const max_mag: u64 = sema_int_unsigned_bound(it.narrowest_bit_width());
+        const max_mag: u64 = it.literal_bound();
         if (max_mag == 0) { return false; }
         const folded: Option<i128> = try_fold_const_integer(expr);
         if (folded.is_none()) { return false; }
@@ -431,7 +197,7 @@ type struct LiteralResolver {
     holds_negated_literal(&this, arg: ExpressionNode*, ty: TypeRef) -> boolean {
         if (!this.is_signed_int_type(ty)) { return false; }
         const it: IntegerKind = this.arena.lookup(ty).int_kind();
-        if (sema_int_unsigned_bound(it.narrowest_bit_width()) == 0) { return true; }
+        if (it.literal_bound() == 0) { return true; }
         return this.int_literal_fits_target(arg, ty);
     }
 
@@ -459,7 +225,7 @@ type struct LiteralResolver {
         if (t == null || t.kind != TypeKind::Int) { return Option::None; }
         const it: IntegerKind = t.int_kind();
         const value: i128 = folded.unwrap();
-        const bound: u64 = sema_int_unsigned_bound(it.narrowest_bit_width());
+        const bound: u64 = it.literal_bound();
         if (value < 0 && !it.is_signed()) {
             if (!LiteralResolver::is_bit_pattern(operand)) { return Option::Some(TypeRef::invalid()); }
             const pattern_held: boolean = bound == 0 || value >= -((bound / 2) as i128) - 1;

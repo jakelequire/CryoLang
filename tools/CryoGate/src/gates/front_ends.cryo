@@ -1,0 +1,233 @@
+///! `cryogate declarations` and `cryogate types`, each with
+///! `--cryo <compiler> [--work DIR] PROJECT...`: what the two front ends
+///! decide about a program, compared.  Each project is built twice with
+///! `--emit=` the form compared, once by each front end, for one target so
+///! that the text is the same on every host, and each module of the
+///! project's own that either build wrote is compared.  The HIR front end
+///! stops after the stages built so far, so its build fails; the text it
+///! wrote before stopping is what is compared.
+///!
+///! Declarations are compared line by line, whatever order each front end
+///! lists them in: a line only one writes differs.  Types are compared
+///! expression by expression (`TypedLines`): one the two type differently
+///! differs, and one the HIR check does not type yet is counted by the
+///! construct it waits for.  Both totals go only down as the HIR front
+///! end's stages are built.  Every differing line is in the run's log, one
+///! file per project.
+
+namespace cryogate::gates::front_ends;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::fmt;
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+
+import cryogate::core::child::{ Completion, Job };
+import cryogate::core::host::{ Host };
+import cryogate::core::log::{ RunLogs };
+import cryogate::core::options::{ Options, Parsed };
+import cryogate::core::text::{ Text };
+import cryogate::core::tree::{ Tree };
+import cryogate::core::typed_lines::{ TypedLines };
+
+/// The target every build is for, so that the text is the same on each
+/// host.
+const TARGET: string = "x86_64-unknown-linux-gnu";
+
+/// Which of a front end's decisions are compared.
+type enum ComparedForm {
+    Declarations;
+    Types;
+}
+
+implement enum ComparedForm {
+    /// The subcommand, the `--emit=` value and the text files' extension.
+    name(&this) -> Str {
+        return match (this) {
+            ComparedForm::Declarations => { Str::new("declarations") }
+            ComparedForm::Types        => { Str::new("types") }
+        };
+    }
+}
+
+/// One project's two builds and the modules they wrote.
+type struct FrontEndComparison {
+    form:    ComparedForm;
+    project: PathBuf;
+    work:    PathBuf;
+
+    /// Run the subcommand that compares `form`, with `arguments` from index
+    /// `first`.
+    public static run(form: ComparedForm, repository: Path, logs: &RunLogs, arguments: &Array<String>, first: i64) -> i32 {
+        const command: Str = form.name();
+        mut options: Options = Options::new(f"cryogate {command} --cryo <compiler> [--work DIR] PROJECT...".as_str());
+        options.valued(Str::new("--cryo"));
+        options.valued(Str::new("--work"));
+        const parsed: Parsed = match (options.parse(arguments, first)) {
+            Result::Ok(parsed)  => { parsed }
+            Result::Err(reason) => { fmt::eprintln(f"cryogate {command}: {reason}"); return 2; }
+        };
+        const named: Option<Str> = parsed.value(Str::new("--cryo"));
+        if (named.is_none() || parsed.positionals().is_empty() || parsed.separated()) {
+            fmt::eprintln(f"cryogate {command}: usage: {options.usage()}");
+            return 2;
+        }
+        const compiler: String = Host::absolute(named.unwrap());
+        const work: PathBuf = match (parsed.value(Str::new("--work"))) {
+            Option::Some(given) => { PathBuf::from(Host::absolute(given).as_str()) }
+            Option::None        => { logs.directory().join(command) }
+        };
+        mut total: Counts = Counts::none();
+        mut failed: i64 = 0;
+        for (written in parsed.positionals().iterate_references()) {
+            const project: PathBuf = repository.join(written.as_str());
+            const name: String = String::from_str(project.as_path().file_name().unwrap_or(written.as_str()));
+            const comparison: FrontEndComparison = FrontEndComparison { form: form, project: project, work: work.join(name.as_str()) };
+            match (comparison.compare(repository, compiler.as_str(), logs, name.as_str())) {
+                Result::Ok(counts) => {
+                    total.add(&counts);
+                    fmt::println(f"  {name}: {counts.describe(form)}");
+                }
+                Result::Err(reason) => { failed++; fmt::println(f"  FAILED  {name}: {reason}"); }
+            }
+        }
+        const verdict: string = if (failed == 0 && total.differing_lines == 0) { "OK" } else { "DIFFER" };
+        fmt::println(f"{command}: {verdict} -- {total.describe(form)}, {failed} project(s) failed; the lines are in {logs.directory()}");
+        return if (failed == 0 && total.differing_lines == 0) { 0 } else { 1 };
+    }
+
+    /// Build the project with each front end and compare what each wrote.
+    private compare(&this, repository: Path, compiler: Str, logs: &RunLogs, name: Str) -> Result<Counts, String> {
+        const form: Str = this.form.name();
+        const legacy: PathBuf = this.build(repository, compiler, Str::new("legacy"), logs.file(f"{form}-{name}-legacy".as_str()).as_str())?;
+        const hir: PathBuf = this.build(repository, compiler, Str::new("hir"), logs.file(f"{form}-{name}-hir".as_str()).as_str())?;
+        mut names: Array<String> = this.written(legacy.as_path())?;
+        for (entry in this.written(hir.as_path())?.iterate_references()) {
+            if (!names.contains(entry)) { names.push(entry.clone()); }
+        }
+        names.sort();
+        mut counts: Counts = Counts::none();
+        mut report: String = String::new();
+        for (entry in names.iterate_references()) {
+            const from_legacy: String = FrontEndComparison::text(legacy.join(entry.as_str()).as_path());
+            const from_hir: String = FrontEndComparison::text(hir.join(entry.as_str()).as_path());
+            counts.modules++;
+            const differing: Array<String> = match (this.form) {
+                ComparedForm::Declarations => { FrontEndComparison::differing_declarations(from_legacy.as_str(), from_hir.as_str()) }
+                ComparedForm::Types => {
+                    mut typed: TypedLines = TypedLines::new();
+                    match (typed.judge(from_legacy.as_str(), from_hir.as_str())) {
+                        Result::Ok(_)       => { }
+                        Result::Err(reason) => { return Result::Err(f"{entry}: {reason}"); }
+                    }
+                    counts.typed.add(&typed);
+                    typed.differing
+                }
+            };
+            if (differing.is_empty()) { continue; }
+            counts.differing_modules++;
+            counts.differing_lines += differing.length();
+            report.append(f"== {entry}\n");
+            for (line in differing.iterate_references()) { report.append(f"{line}\n"); }
+        }
+        const log: String = logs.file(f"{form}-{name}".as_str());
+        match (File::write_text(Path::from(log.as_str()), report.as_str())) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { return Result::Err(f"cannot write {log}: {error}"); }
+        }
+        return Result::Ok(counts);
+    }
+
+    /// The lines one front end's declarations hold and the other's do not.
+    private static differing_declarations(legacy: Str, hir: Str) -> Array<String> {
+        mut differing: Array<String> = Array::<String>::new();
+        for (line in Text::lines_only_in(legacy, hir).iterate_references()) { differing.push(f"legacy | {line}"); }
+        for (line in Text::lines_only_in(hir, legacy).iterate_references()) { differing.push(f"hir    | {line}"); }
+        return differing;
+    }
+
+    /// Build the project with the front end `front_end` into its own
+    /// directory; the directory its modules' text is written in.  The HIR
+    /// front end's build is expected to stop; a build that wrote nothing
+    /// failed.
+    private build(&this, repository: Path, compiler: Str, front_end: Str, log: Str) -> Result<PathBuf, String> {
+        const directory: PathBuf = this.work.join(front_end);
+        if (directory.as_path().exists()) {
+            match (Directory::remove_all(directory.as_path())) {
+                Result::Ok(_)      => { }
+                Result::Err(error) => { return Result::Err(f"cannot remove {directory}: {error}"); }
+            }
+        }
+        mut job: Job = Job::new(compiler);
+        job.argument(Str::new("build"));
+        job.argument(f"--stdlib={repository.join(Str::new("stdlib"))}".as_str());
+        job.argument(f"--front-end={front_end}".as_str());
+        job.argument(f"--emit={this.form.name()}".as_str());
+        job.argument(f"--target={TARGET}".as_str());
+        job.argument(Str::new("--no-link"));
+        job.argument(f"--build-dir={directory}".as_str());
+        job.directory(this.project.as_path().as_str());
+        job.default_c_compiler();
+        job.log_to(log);
+        const done: Completion = job.run();
+        if (!directory.as_path().exists() || this.written(directory.as_path())?.is_empty()) {
+            return Result::Err(f"the {front_end} front end wrote no {this.form.name()} ({done.outcome.describe()}); see {log}");
+        }
+        return Result::Ok(directory);
+    }
+
+    /// The text files of the project's own modules under the build directory
+    /// `directory`, by their path below it.
+    private written(&this, directory: Path) -> Result<Array<String>, String> {
+        const extension: String = f".{this.form.name()}";
+        mut found: Array<String> = Array::<String>::new();
+        for (name in Tree::files(directory, &Array::<String>::new())?.iterate_references()) {
+            const local: boolean = name.as_str().contains("/local/") || name.as_str().contains("\\local\\");
+            if (local && name.as_str().ends_with(extension.as_str())) { found.push(name.clone()); }
+        }
+        return Result::Ok(found);
+    }
+
+    /// The text of `file`; empty for a module one build did not write.
+    private static text(file: Path) -> String {
+        return match (File::read_text(file)) {
+            Result::Ok(text) => { text }
+            Result::Err(_)   => { String::new() }
+        };
+    }
+}
+
+/// What one project's comparison found, or several projects' together.
+type struct Counts {
+    modules:           i64;
+    differing_modules: i64;
+    differing_lines:   i64;
+    /// Where types are compared, what judging them found.
+    typed:             TypedLines;
+
+    static none() -> Counts {
+        return Counts { modules: 0, differing_modules: 0, differing_lines: 0, typed: TypedLines::new() };
+    }
+
+    add(mut &this, other: &Counts) -> void {
+        this.modules += other.modules;
+        this.differing_modules += other.differing_modules;
+        this.differing_lines += other.differing_lines;
+        this.typed.add(&other.typed);
+    }
+
+    describe(&this, form: ComparedForm) -> String {
+        const compared: String = f"{this.modules} module(s) compared, {this.differing_modules} differ, {this.differing_lines} line(s) differ";
+        return match (form) {
+            ComparedForm::Declarations => { compared }
+            ComparedForm::Types => {
+                f"{compared}, {this.typed.alike} typed alike, {this.typed.waiting_count()} waiting ({this.typed.waiting_text()})"
+            }
+        };
+    }
+}

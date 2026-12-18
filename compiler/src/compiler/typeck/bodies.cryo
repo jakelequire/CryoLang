@@ -1,0 +1,253 @@
+/// The check of each body on HIR: a function's, a method's, and the one a
+/// trait gives a method, checked once at the trait with `This` a parameter.
+/// A body is checked in the scope its signature was read in: its own type
+/// parameters and its owner's standing for themselves, `This` the type the
+/// owner is for, and each parameter and the receiver a local of its type.
+///
+/// Whether a body can reach its end is read off the same walk: an
+/// expression control never comes back from has the type `never`.
+
+namespace compiler::typeck::bodies;
+
+import compiler::declarations::heads::{ ImplementationHead };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::expression::{ HirBlock, HirExpression, HirExpressionKind, HirLocalKind, HirParameter, HirPatternKind, HirStatement, HirStatementKind };
+import compiler::hir::ids::{ HirExpressionId, HirStatementId, HirTypeId, OwnerId };
+import compiler::hir::item::{ HirItemKind, HirSignature };
+import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
+import compiler::typeck::literals::{ LiteralRules };
+import compiler::typeck::refusals::{ BodyRefusals };
+import compiler::typeck::results::{ TypeckResults, WaitingExpression };
+import compiler::types::{ TypeKind };
+import compiler::types::checker::{ TypeChecker };
+import compiler::types::hir_resolver;
+import compiler::types::resolver::{ ResolutionContext };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::collections::string::{ String };
+
+type struct BodyChecker {
+    ctx:      mut CompilationContext*;
+    program:  &HirProgram;
+    owner:    &HirOwner;
+    /// What the types written in the body are read in.
+    scope:    ResolutionContext;
+    /// The type a `return` gives; invalid where it is not known.
+    returned: TypeRef;
+    checker:  &TypeChecker;
+    literals: LiteralRules;
+    refusals: BodyRefusals;
+    results:  TypeckResults;
+    /// Whether control reaches what is being checked.
+    reached:  boolean;
+    /// Whether each loop of the body is left by a `break`.
+    left:     [boolean];
+
+    /// Check every body of `program`; what was decided about each, in the
+    /// order of the modules and of their items.
+    static run(ctx: mut CompilationContext*, program: &HirProgram) -> [TypeckResults] {
+        mut checked: [TypeckResults] = [];
+        const checker: TypeChecker = TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver);
+        const order: &[u32] = &ctx.module_graph.topo_order;
+        for (mut i: i64 = 0; i < order.length(); i++) {
+            match (program.module_at(order[i])) {
+                Option::Some(module_) => {
+                    // A message writes a type as the module it is read in does.
+                    ctx.switch_to_module(order[i] as i64);
+                    BodyChecker::module_bodies(ctx, program, &checker, module_, &checked);
+                }
+                Option::None => { }
+            }
+        }
+        return checked;
+    }
+
+    private static module_bodies(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, module_: &HirModule,
+                                 checked: mut &[TypeckResults]) -> void {
+        for (mut i: i64 = 0; i < module_.items.length(); i++) {
+            const id: OwnerId = module_.items[i];
+            const owner: &HirOwner = program.owner(id);
+            const scope: ResolutionContext = match (&owner.item.kind) {
+                HirItemKind::Struct(declared) => {
+                    ctx.type_resolver.written_owner_scope(&declared.generics, ctx.decl_index.type_of_def(owner.item.definition))
+                }
+                HirItemKind::Union(declared) => {
+                    ctx.type_resolver.written_owner_scope(&declared.generics, ctx.decl_index.type_of_def(owner.item.definition))
+                }
+                HirItemKind::Trait(declared)          => { ctx.type_resolver.written_trait_scope(&declared.generics) }
+                HirItemKind::Implementation(declared) => { ImplementationHead::read(ctx, program, owner, &declared).scope }
+                _                                     => { ResolutionContext::new("") }
+            };
+            BodyChecker::check(ctx, program, checker, id, &scope, checked);
+            const members: &Slice<OwnerId> = owner.item.members();
+            for (mut k: i64 = 0; k < members.length(); k++) {
+                BodyChecker::check(ctx, program, checker, members[k], &scope, checked);
+            }
+        }
+    }
+
+    /// Check the body of `id`, if it is a function with one, its signature
+    /// read in `scope`.
+    private static check(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, id: OwnerId,
+                         scope: &ResolutionContext, checked: mut &[TypeckResults]) -> void {
+        const owner: &HirOwner = program.owner(id);
+        const body: HirExpressionId = match (owner.body) {
+            Option::Some(written) => { written }
+            Option::None          => { return; }
+        };
+        match (&owner.item.kind) {
+            HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => {
+                mut left: [boolean] = [];
+                for (mut i: u32 = 0; i < owner.loop_count; i++) { left.push(false); }
+                mut check: BodyChecker = BodyChecker {
+                    ctx: ctx, program: program, owner: owner, scope: scope.clone(), returned: TypeRef::invalid(),
+                    checker: checker, literals: LiteralRules { ctx: ctx }, refusals: BodyRefusals { ctx: ctx, checker: checker },
+                    results: TypeckResults::new(id, owner), reached: true, left: left,
+                };
+                check.function(&signature, body);
+                checked.push(check.results);
+            }
+            _ => { }
+        }
+    }
+
+    private function(mut &this, signature: &HirSignature, body: HirExpressionId) -> void {
+        this.ctx.type_resolver.bind_written_generics(&signature.generics, &this.scope);
+        this.returned = match (signature.result) {
+            Option::Some(written) => { this.written_type(written) }
+            Option::None          => { this.ctx.type_arena.get_void() }
+        };
+        for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
+            const parameter: &HirParameter = &signature.parameters[i];
+            this.results.locals[parameter.local.index as i64] =
+                this.parameter_type(parameter, signature.is_variadic && i == signature.parameters.length() - 1);
+        }
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        // A type over a parameter is made by the body's copies, so none is
+        // asked for here.
+        const is_open: boolean = !this.scope.generic_bindings.is_empty()
+            || this.ctx.type_arena.generic_param_or_null(this.scope.this_type) != null;
+        const was_open: boolean = this.ctx.type_arena.symbolic_no_demand_active;
+        this.scope.symbolic_no_demand = is_open;
+        this.ctx.type_arena.set_symbolic_no_demand(is_open);
+        const completes: boolean = !this.is_never(this.expression(body, TypeRef::invalid()));
+        this.ctx.type_arena.set_symbolic_no_demand(was_open);
+        // A construct that waits may be what ends the body, and so may one
+        // that was refused.
+        if (!completes || !this.results.waiting.is_empty() || this.ctx.diagnostics.errors_since(before) > 0) { return; }
+        if (!this.refusals.requires_return(this.returned)) { return; }
+        const whole: &HirExpression = this.owner.expression(body);
+        mut last: SourceSpan = SourceSpan::none();
+        match (&whole.kind) {
+            HirExpressionKind::Block(block) => {
+                const count: i64 = block.statements.length();
+                if (count > 0) { last = this.owner.statement(block.statements[count - 1]).span; }
+            }
+            _ => { }
+        }
+        this.refusals.missing_return(f"function `{this.ctx.resolve_str(this.owner.item.name)}`", this.owner.item.span,
+            this.returned, last, whole.span);
+    }
+
+    /// The type the body sees a parameter as.  A receiver borrowed is seen
+    /// as the value it refers to; the pointer an unwritten tail of C
+    /// arguments arrives as has no type of its own.
+    private parameter_type(&this, parameter: &HirParameter, is_tail: boolean) -> TypeRef {
+        const is_receiver: boolean = this.owner.local(parameter.local).kind == HirLocalKind::Receiver;
+        match (parameter.parameter_type) {
+            Option::Some(written) => {
+                const given: TypeRef = this.written_type(written);
+                const t: Type* = this.ctx.type_arena.lookup(given);
+                if (!is_receiver || t == null || t.kind != TypeKind::Reference) { return given; }
+                return this.ctx.type_arena.follow_alias(t.as_reference().referent);
+            }
+            Option::None => {
+                if (is_receiver) { return this.scope.this_type; }
+                if (is_tail) { return this.ctx.type_arena.get_pointer_to(this.ctx.type_arena.get_void()); }
+                return TypeRef::invalid();
+            }
+        }
+    }
+
+    /// The type written at `id`; invalid for one that waits or was refused.
+    written_type(&this, id: HirTypeId) -> TypeRef {
+        return this.ctx.type_resolver.resolve_written(this.program, this.owner, id, &this.scope);
+    }
+
+    is_never(&this, ty: TypeRef) -> boolean { return ty == this.ctx.type_arena.get_never(); }
+
+    /// Leave `expression` with no type: it is a `construct`, which the check
+    /// does not type yet.
+    wait(mut &this, expression: HirExpressionId, construct: string) -> TypeRef {
+        this.results.waiting.push(WaitingExpression { expression: expression, construct: construct });
+        return TypeRef::invalid();
+    }
+
+    // ---- Statements ----
+
+    /// Check the statements of `block`; `never` when control does not come
+    /// out of one of them.
+    block(mut &this, block: &HirBlock) -> TypeRef {
+        const entered: boolean = this.reached;
+        mut completes: boolean = true;
+        for (mut i: i64 = 0; i < block.statements.length(); i++) {
+            if (!this.is_never(this.statement(block.statements[i]))) { continue; }
+            completes = false;
+            this.reached = false;
+        }
+        this.reached = entered;
+        return this.completed(completes);
+    }
+
+    /// The type of something that gives no value: `void` where control comes
+    /// out of it, `never` where it does not.
+    completed(&this, completes: boolean) -> TypeRef {
+        return if (completes) { this.ctx.type_arena.get_void() } else { this.ctx.type_arena.get_never() };
+    }
+
+    /// Check one statement; the type of its expression, or of the value it
+    /// binds.
+    private statement(mut &this, id: HirStatementId) -> TypeRef {
+        const written: &HirStatement = this.owner.statement(id);
+        match (&written.kind) {
+            HirStatementKind::Expression(expression) => {
+                return match (&this.owner.expression(expression).kind) {
+                    HirExpressionKind::Match(subject, arms) => { this.match_statement(expression, subject, &arms) }
+                    _                                       => { this.expression(expression, TypeRef::invalid()) }
+                };
+            }
+            HirStatementKind::Let(pattern, annotation, initializer) => {
+                const declared: TypeRef = match (annotation) {
+                    Option::Some(type_) => { this.written_type(type_) }
+                    Option::None        => { TypeRef::invalid() }
+                };
+                const given: TypeRef = match (initializer) {
+                    Option::Some(value) => { this.value_for(value, declared) }
+                    Option::None        => { TypeRef::invalid() }
+                };
+                match (&this.owner.pattern(pattern).kind) {
+                    HirPatternKind::Binding(local) => {
+                        if (annotation.is_none() && initializer.is_none()) {
+                            this.refusals.untyped_local(this.owner.local(local).name, written.span);
+                        }
+                        this.results.locals[local.index as i64] = if (annotation.is_some()) { declared } else { given };
+                    }
+                    // The locals another pattern binds keep no type, and a
+                    // use of one waits.
+                    _ => { }
+                }
+                return given;
+            }
+        }
+    }
+
+    /// The type of `value`, given where a value of type `wanted` is taken.
+    /// One of another type waits for the conversion between them.
+    value_for(mut &this, value: HirExpressionId, wanted: TypeRef) -> TypeRef {
+        const given: TypeRef = this.expression(value, wanted);
+        if (given.is_valid() && wanted.is_valid() && !this.is_never(given) && given != wanted) { this.wait(value, "conversion"); }
+        return given;
+    }
+}

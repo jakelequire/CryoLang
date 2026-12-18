@@ -14,12 +14,13 @@
 
 namespace compiler::hir::lower_bodies;
 
+import compiler::ast::{ LiteralKind };
 import compiler::ast::declaration::{ DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, VarDecl };
 import compiler::ast::statement::{ AsmBlockStmt, AsmOperand, BlockStmt, ForInStmt, Stmt, StmtKind };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::hir::expression::{
     HirArm, HirAssembly, HirAssemblyOperand, HirBlock, HirExpression, HirExpressionKind, HirFieldPattern, HirLocalKind,
-    HirLoop, HirMethodCall, HirPattern, HirPatternKind, HirStatement, HirStatementKind, UnaryOperator
+    HirLiteral, HirLoop, HirMethodCall, HirPattern, HirPatternKind, HirStatement, HirStatementKind, UnaryOperator
 };
 import compiler::hir::ids::{ HirExpressionId, HirLocalId, HirLoopId, HirPatternId, HirStatementId, HirTypeId };
 import compiler::hir::lowering::{ HirLowering, LoopTargets };
@@ -136,27 +137,20 @@ implement struct HirLowering {
             }
             StmtKind::Break => {
                 const count: i64 = this.loops.length();
-                if (count == 0) {
-                    // Refused by the type check, which reads the loops itself.
-                    into.push(this.statement_of(this.error_of([], s.span, origin), s.span, origin));
-                    return;
-                }
-                const leave: HirLoopId = this.loops[count - 1].leave;
+                const leave: Option<HirLoopId> = if (count == 0) { Option::None } else { Option::Some(this.loops[count - 1].leave) };
                 into.push(this.statement_of(this.add_expression(HirExpressionKind::Break(leave), s.span, origin), s.span, origin));
             }
             StmtKind::Continue => {
                 const count: i64 = this.loops.length();
-                if (count == 0) {
-                    // Refused by the type check, which reads the loops itself.
-                    into.push(this.statement_of(this.error_of([], s.span, origin), s.span, origin));
-                    return;
+                mut kind: HirExpressionKind = HirExpressionKind::Continue(Option::None);
+                if (count > 0) {
+                    const target: LoopTargets = this.loops[count - 1];
+                    kind = if (target.continue_leaves) {
+                        HirExpressionKind::Break(Option::Some(target.again))
+                    } else {
+                        HirExpressionKind::Continue(Option::Some(target.again))
+                    };
                 }
-                const target: LoopTargets = this.loops[count - 1];
-                const kind: HirExpressionKind = if (target.continue_leaves) {
-                    HirExpressionKind::Break(target.again)
-                } else {
-                    HirExpressionKind::Continue(target.again)
-                };
                 into.push(this.statement_of(this.add_expression(kind, s.span, origin), s.span, origin));
             }
             StmtKind::Loop(l) => {
@@ -187,9 +181,16 @@ implement struct HirLowering {
             StmtKind::For(f) => {
                 const id: HirLoopId = this.nodes.add_loop();
                 mut repeated: [HirStatementId] = [];
-                if (f.condition != null) {
-                    repeated.push(this.leave_unless(this.lower_expression(f.condition), id, f.condition.span));
-                }
+                // With no test written, the test is `true`: what follows the
+                // loop is reached as it is after any other `for`.
+                const test: HirExpressionId = if (f.condition != null) {
+                    this.lower_expression(f.condition)
+                } else {
+                    this.add_expression(HirExpressionKind::Literal(HirLiteral {
+                        kind: LiteralKind::Boolean, text: "true", suffix: "", byte_length: 0,
+                    }), s.span, HirOrigin::While)
+                };
+                repeated.push(this.leave_unless(test, id, if (f.condition != null) { f.condition.span } else { s.span }));
                 repeated.push(this.body_once(id, f.body));
                 if (f.update != null) { this.lower_statement(f.update, &repeated); }
                 into.push(this.loop_statement(id, repeated, s.span));
@@ -202,7 +203,7 @@ implement struct HirLowering {
     leave_unless(mut &this, condition: HirExpressionId, id: HirLoopId, span: SourceSpan) -> HirStatementId {
         const negated: HirExpressionId = this.add_expression(HirExpressionKind::Unary(UnaryOperator::Not, condition),
             span, HirOrigin::While);
-        const leave: HirExpressionId = this.add_expression(HirExpressionKind::Break(id), span, HirOrigin::While);
+        const leave: HirExpressionId = this.add_expression(HirExpressionKind::Break(Option::Some(id)), span, HirOrigin::While);
         const branch: HirExpressionId = this.block_of([this.statement_of(leave, span, HirOrigin::While)], span, HirOrigin::While);
         return this.statement_of(this.add_expression(HirExpressionKind::If(negated, branch, Option::None), span,
             HirOrigin::While), span, HirOrigin::While);
@@ -222,7 +223,7 @@ implement struct HirLowering {
         this.loops.push(LoopTargets { leave: outer, again: inner, continue_leaves: true });
         const written: HirExpressionId = this.lower_block_statement(body, HirOrigin::Written);
         this.loops.pop();
-        const leave: HirExpressionId = this.add_expression(HirExpressionKind::Break(inner), body.span, HirOrigin::While);
+        const leave: HirExpressionId = this.add_expression(HirExpressionKind::Break(Option::Some(inner)), body.span, HirOrigin::While);
         const once: HirExpressionId = this.block_of([
             this.statement_of(written, body.span, HirOrigin::Written), this.statement_of(leave, body.span, HirOrigin::While)
         ], body.span, HirOrigin::While);
@@ -295,7 +296,7 @@ implement struct HirLowering {
             }
             Option::None => { }
         }
-        const leave: HirExpressionId = this.add_expression(HirExpressionKind::Break(id), span, origin);
+        const leave: HirExpressionId = this.add_expression(HirExpressionKind::Break(Option::Some(id)), span, origin);
         const none: HirPatternId = this.option_variant(option, LangItem::OptionNone, [], span, origin);
         const arms: [HirArm] = [
             HirArm { patterns: [some], guard: Option::None, body: body, span: span },

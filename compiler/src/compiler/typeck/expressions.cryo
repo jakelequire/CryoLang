@@ -1,0 +1,170 @@
+/// The type of each expression, given the type expected where it is
+/// written; invalid where nothing is expected.  An expression the check
+/// does not type yet is left waiting, and what is written inside it is
+/// checked only where its place in it says what is expected there.
+
+namespace compiler::typeck::expressions;
+
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::expression::{ HirArm, HirExpression, HirExpressionKind, HirLiteral, HirLoop, UnaryOperator };
+import compiler::hir::ids::{ HirExpressionId, HirLoopId };
+import compiler::hir::origin::{ HirOrigin };
+import compiler::typeck::bodies::{ BodyChecker };
+import compiler::typeck::refusals::{ WrittenValue };
+import compiler::types::{ TypeKind };
+import compiler::types::type_ref::{ TypeRef };
+
+implement struct BodyChecker {
+    /// Check `id` where a value of type `expected` is expected, and record
+    /// its type.
+    expression(mut &this, id: HirExpressionId, expected: TypeRef) -> TypeRef {
+        const decided: TypeRef = this.type_of(id, expected);
+        this.results.expressions[id.index as i64] = decided;
+        return decided;
+    }
+
+    private type_of(mut &this, id: HirExpressionId, expected: TypeRef) -> TypeRef {
+        const written: &HirExpression = this.owner.expression(id);
+        const nothing: TypeRef = TypeRef::invalid();
+        return match (&written.kind) {
+            HirExpressionKind::Literal(literal) => {
+                this.literals.type_of(&literal, written.span, expected, written.origin == HirOrigin::Written)
+            }
+            HirExpressionKind::Local(local) => {
+                const held: TypeRef = this.results.local_type(local);
+                if (held.is_valid()) { return held; }
+                this.wait(id, "local")
+            }
+            HirExpressionKind::Block(block) => { this.block(&block) }
+            HirExpressionKind::If(condition, then_branch, else_branch) => {
+                this.condition(condition);
+                if (!this.is_block(then_branch)) { return this.wait(id, "if value"); }
+                const then_completes: boolean = !this.is_never(this.expression(then_branch, nothing));
+                const else_completes: boolean = match (else_branch) {
+                    Option::Some(other) => { !this.is_never(this.expression(other, nothing)) }
+                    Option::None        => { true }
+                };
+                this.completed(then_completes || else_completes)
+            }
+            HirExpressionKind::Loop(repeated)   => { this.loop_type(&repeated) }
+            HirExpressionKind::Break(target)    => { this.break_type(target, written) }
+            HirExpressionKind::Continue(target) => {
+                if (target.is_none()) { this.refusals.continue_outside_loop(written.span); }
+                this.completed(false)
+            }
+            HirExpressionKind::Return(value) => {
+                match (value) {
+                    Option::Some(returned) => { this.value_for(returned, this.returned); }
+                    Option::None           => { }
+                }
+                this.completed(false)
+            }
+            // What a member is taken of is expected to be of no type.
+            HirExpressionKind::Member(object, _) => { this.expression(object, nothing); this.wait(id, "member") }
+            HirExpressionKind::MethodCall(call)  => { this.expression(call.receiver, nothing); this.wait(id, "method call") }
+            HirExpressionKind::Path(_)           => { this.wait(id, "path") }
+            HirExpressionKind::QualifiedPath(_, _) => { this.wait(id, "qualified path") }
+            HirExpressionKind::Call(_, _)        => { this.wait(id, "call") }
+            HirExpressionKind::Unary(_, _)       => { this.wait(id, "unary operator") }
+            HirExpressionKind::Binary(_, _, _)   => { this.wait(id, "binary operator") }
+            HirExpressionKind::Assign(_, _) | HirExpressionKind::AssignWith(_, _, _) => { this.wait(id, "assignment") }
+            HirExpressionKind::Index(_, _)       => { this.wait(id, "index") }
+            HirExpressionKind::Borrow(_)         => { this.wait(id, "borrow") }
+            HirExpressionKind::Dereference(_)    => { this.wait(id, "dereference") }
+            HirExpressionKind::Cast(_, _)        => { this.wait(id, "cast") }
+            HirExpressionKind::Try(_)            => { this.wait(id, "try") }
+            HirExpressionKind::Struct(_, _)      => { this.wait(id, "struct literal") }
+            HirExpressionKind::Tuple(_)          => { this.wait(id, "tuple") }
+            HirExpressionKind::Array(_)          => { this.wait(id, "array") }
+            HirExpressionKind::New(_)            => { this.wait(id, "new") }
+            HirExpressionKind::Delete(_)         => { this.wait(id, "delete") }
+            HirExpressionKind::Lambda(_)         => { this.wait(id, "lambda") }
+            HirExpressionKind::Match(_, _)       => { this.wait(id, "match value") }
+            HirExpressionKind::StaticMatch(_)    => { this.wait(id, "static match") }
+            HirExpressionKind::Await(_)          => { this.wait(id, "await") }
+            HirExpressionKind::Yield(_)          => { this.wait(id, "yield") }
+            HirExpressionKind::SizeOf(_) | HirExpressionKind::AlignOf(_) => { this.wait(id, "size") }
+            HirExpressionKind::TypeOf(_)         => { this.wait(id, "typeof") }
+            HirExpressionKind::Assembly(_)       => { this.wait(id, "asm") }
+            // Reported where it was refused.
+            HirExpressionKind::Error(_)          => { nothing }
+        };
+    }
+
+    private is_block(&this, id: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Block(_) => { true }
+            _                           => { false }
+        };
+    }
+
+    /// Check `id` as a condition: a `boolean`, and nothing converts to one.
+    /// The test of a loop is written `c` and lowered to `!c`, so it is `c`
+    /// that is held to the rule.
+    private condition(mut &this, id: HirExpressionId) -> void {
+        const written: &HirExpression = this.owner.expression(id);
+        match (&written.kind) {
+            HirExpressionKind::Unary(operator, operand) => {
+                if (written.origin == HirOrigin::While && operator == UnaryOperator::Not) {
+                    this.condition(operand);
+                    this.results.expressions[id.index as i64] = this.ctx.type_arena.get_bool();
+                    return;
+                }
+            }
+            _ => { }
+        }
+        const given: TypeRef = this.expression(id, TypeRef::invalid());
+        if (!given.is_valid() || this.ctx.type_arena.kind_of(given) == TypeKind::Void) { return; }
+        if (this.checker.can_assign(given, this.ctx.type_arena.get_bool())) { return; }
+        this.refusals.condition(given, this.written_value(id));
+    }
+
+    /// What `id` is written as, for a refusal of its value.
+    private written_value(&this, id: HirExpressionId) -> WrittenValue {
+        const written: &HirExpression = this.owner.expression(id);
+        return WrittenValue {
+            span:     written.span,
+            literal:  match (&written.kind) {
+                HirExpressionKind::Literal(literal) => { Option::Some(literal) }
+                _                                   => { Option::None }
+            },
+            borrowed: match (&written.kind) {
+                HirExpressionKind::Borrow(place) => { Option::Some(this.owner.expression(place).span) }
+                _                                => { Option::None }
+            },
+            owned:    TypeRef::invalid(),
+        };
+    }
+
+    /// Check a loop.  Control comes out of it only by a `break`.
+    private loop_type(mut &this, repeated: &HirLoop) -> TypeRef {
+        this.expression(repeated.body, TypeRef::invalid());
+        return this.completed(this.left[repeated.id.index as i64]);
+    }
+
+    /// Check a `break`.  One the program writes leaves its loop wherever it
+    /// stands; one a loop's lowering made - the test that ends it, the end
+    /// of a body run once - leaves it only where control reaches it.
+    private break_type(mut &this, target: Option<HirLoopId>, written: &HirExpression) -> TypeRef {
+        match (target) {
+            Option::Some(id) => { if (this.reached || written.origin == HirOrigin::Written) { this.left[id.index as i64] = true; } }
+            Option::None     => { this.refusals.break_outside_loop(written.span); }
+        }
+        return this.completed(false);
+    }
+
+    /// Check a `match` whose value nothing reads.  Its patterns wait, and
+    /// with them the types of the locals they bind and whether it covers
+    /// every value.
+    match_statement(mut &this, id: HirExpressionId, subject: HirExpressionId, arms: &[HirArm]) -> TypeRef {
+        this.expression(subject, TypeRef::invalid());
+        for (mut i: i64 = 0; i < arms.length(); i++) {
+            match (arms[i].guard) {
+                Option::Some(guard) => { this.condition(guard); }
+                Option::None        => { }
+            }
+            this.expression(arms[i].body, TypeRef::invalid());
+        }
+        return this.wait(id, "match");
+    }
+}
