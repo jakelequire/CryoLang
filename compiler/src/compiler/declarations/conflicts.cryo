@@ -1,0 +1,173 @@
+/// The refusals about what a program's implementations give a type
+/// together, each worded here from names and places alone, so every reading
+/// of the implementations refuses the same thing with the same words.
+///
+/// Refused here: a trait implemented twice for one type, or by two heads
+/// some type could be for both of, and two methods of one name an instance
+/// would have both of (E0308); an implementation of a trait without its
+/// supertraits, and one of a primitive trait (E0312); and an associated type
+/// bound to one without what the trait writes on it (E0306).
+
+namespace compiler::declarations::conflicts;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Applicability, Suggestion };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::modules::module_graph::{ ModuleGraph, ModulePath };
+import compiler::resolver::res::{ DefId };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::type_ref::{ TypeRef };
+import std::fmt;
+
+/// The `with [...]` entry an implementation was generated for.
+type struct DerivedEntry {
+    /// The trait the entry lists, as written, and where.
+    listed:  string;
+    written: SourceSpan;
+    /// What deleting the entry removes.
+    removal: SourceSpan;
+}
+
+/// A method where it is declared.
+type struct MethodPlace {
+    definition: DefId;
+    name_span:  SourceSpan;
+}
+
+type struct ConflictRefusals {
+    ctx: mut CompilationContext*;
+
+    /// E0308 at `at`, an implementation of `trait_name` for `type_name`
+    /// beside one with the same head.  `derived` is the entry that asked for
+    /// one of the two, when one did: deleting it keeps the written one.
+    implemented_twice(&this, trait_name: string, type_name: string, at: SourceSpan, derived: &Option<DerivedEntry>) -> void {
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0308_CONFLICTING_TRAIT_IMPL,
+            fmt::format("conflicting implementations of trait `%s` for type `%s`: a trait may be implemented at most once per type, including across modules",
+                trait_name, type_name));
+        d = d.at(at);
+        match (derived) {
+            Option::Some(entry) => {
+                d = d.also_at(entry.written, "derived here");
+                d = d.suggest(Suggestion::single(entry.removal, "",
+                    f"remove `{entry.listed}` from the `with` clause, keeping the implementation written by hand",
+                    Applicability::MachineApplicable));
+            }
+            Option::None => { }
+        }
+        this.ctx.emit_diagnostic(d);
+    }
+
+    /// E0308 at `at`, an implementation of `trait_name` whose head,
+    /// `this_head`, meets `that_head`, the one at `other`.
+    implementations_overlap(&this, trait_name: string, this_head: string, that_head: string, at: SourceSpan, other: SourceSpan) -> void {
+        // Two heads spelled alike differ only in their where-clauses, and
+        // that is the sentence.
+        const message: string = if (this_head == that_head) {
+            fmt::format("conflicting implementations of trait `%s`: two `%s` heads differ only in their where-clauses, which do not separate them - a type satisfying both bounds would select both",
+                trait_name, this_head).into_raw()
+        } else {
+            fmt::format("conflicting implementations of trait `%s`: `%s` overlaps `%s`, so a type both heads accept would select both",
+                trait_name, this_head, that_head).into_raw()
+        };
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0308_CONFLICTING_TRAIT_IMPL, message);
+        d = d.at_with_label(at, "this implementation");
+        d = d.also_at(other, "overlaps this one");
+        d = d.with_note(
+            "two implementations of one trait must not both accept any type; a where-clause keeps two heads apart only where they meet at one named type that does not meet it, so make the targets disjoint or keep one implementation");
+        this.ctx.emit_diagnostic(d);
+    }
+
+    /// E0308 at `again`, the name of a method of a block for some instances
+    /// of `type_name`, whose body declares one of the same name at `first`.
+    method_in_body(&this, name: string, type_name: string, again: SourceSpan, first: SourceSpan) -> void {
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0308_CONFLICTING_TRAIT_IMPL,
+            fmt::format("conflicting definitions of method `%s`: `%s` declares it in its own body, which every instance has",
+                name, type_name));
+        d = d.at_with_label(again, "defined again here");
+        d = d.also_at(first, "first defined here");
+        d = d.with_note("a block for some instances declares no method of a name its instances already have; rename one, or keep one definition");
+        this.ctx.emit_diagnostic(d);
+    }
+
+    /// E0308 at `again`, the name of a method of the block `this_head`,
+    /// which meets the block `that_head` declaring one of the same name at
+    /// `first`.
+    method_in_overlapping_block(&this, name: string, this_head: string, that_head: string, again: SourceSpan, first: SourceSpan) -> void {
+        const message: string = if (this_head == that_head) {
+            fmt::format("conflicting definitions of method `%s`: two `%s` blocks declare it", name, this_head).into_raw()
+        } else {
+            fmt::format("conflicting definitions of method `%s`: `%s` overlaps `%s`, so an instance both heads accept would have two",
+                name, this_head, that_head).into_raw()
+        };
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0308_CONFLICTING_TRAIT_IMPL, message);
+        d = d.at_with_label(again, "defined again here");
+        d = d.also_at(first, "first defined here");
+        d = d.with_note("a block for some instances may declare a method of a name another inherent block declares only when their heads accept no instance in common; rename one, or keep one definition");
+        this.ctx.emit_diagnostic(d);
+    }
+
+    /// E0308 for `checked` and `first`, two methods named `name` that every
+    /// instance has and that take the same parameters, `first` read before
+    /// the other.
+    identical_methods(&this, name: string, checked: MethodPlace, first: MethodPlace) -> void {
+        // Blocks in two modules were written in no order between them: the
+        // declaration whose module depends on the other's is reported, and
+        // the other is only "also declared".  Every program depends on the
+        // standard library, which depends on no program, though a standard
+        // library module outside the prelude is reached only by the modules
+        // that import it.
+        const checked_module: ModulePath = this.ctx.declaring_module(checked.definition);
+        const first_module: ModulePath = this.ctx.declaring_module(first.definition);
+        const graph: ModuleGraph* = this.ctx.module_graph;
+        mut again: SourceSpan = checked.name_span;
+        mut also: SourceSpan = first.name_span;
+        mut also_label: string = "first defined here";
+        if (graph != null && checked_module != first_module) {
+            also_label = "also declared here";
+            const first_imports_checked: boolean =
+                graph.depends_on(graph.find_module_index(first_module), graph.find_module_index(checked_module))
+                || (graph.in_standard_library(checked_module) && !graph.in_standard_library(first_module));
+            if (first_imports_checked) {
+                again = first.name_span;
+                also = checked.name_span;
+            }
+        }
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0308_CONFLICTING_TRAIT_IMPL,
+            fmt::format("conflicting definitions of method `%s`: both take the same parameters", name));
+        d = d.at_with_label(again, "defined again here");
+        d = d.also_at(also, also_label);
+        d = d.with_note("a call is selected among the methods of its name by its arguments, so only one of these could ever be called; rename one, or keep one definition");
+        this.ctx.emit_diagnostic(d);
+    }
+
+    /// E0312 at `at`, an implementation for `type_name` of `implemented`,
+    /// which requires `required`, a trait the type does not implement.
+    supertrait_missing(&this, type_name: string, required: string, implemented: string, at: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0312_TRAIT_IMPL_MISMATCH,
+            fmt::format("`%s` does not implement `%s`, which `%s` requires, so `%s` cannot implement `%s`",
+                type_name, required, implemented, type_name, implemented), at);
+    }
+
+    /// E0306 at `at`, an implementation of `trait_def` that binds its
+    /// associated type `name` to `given`, which does not implement
+    /// `required`, the trait's bound on it.
+    associated_type_bound(&this, name: SymbolStr, trait_def: DefId, given: TypeRef, required: DefId, at: SourceSpan) -> void {
+        const shown: string = this.ctx.resolve_str(name);
+        this.ctx.emit_error_at(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
+            fmt::format("associated type `%s` of trait `%s` is bound to `%s`, which does not satisfy the declared bound `%s: %s`",
+                shown, this.ctx.type_resolver.message_display(this.ctx.decl_index.type_of_def(trait_def)),
+                this.ctx.type_resolver.message_display(given), shown, this.ctx.intern_table.shown(this.ctx.defs.leaf_of(required))), at);
+    }
+
+    /// E0312 at `at`, an implementation of the primitive trait `trait_def`.
+    primitive_trait_implemented(&this, trait_def: DefId, at: SourceSpan) -> void {
+        const shown: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(trait_def));
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0312_TRAIT_IMPL_MISMATCH,
+            fmt::format("`%s` cannot be implemented: it is a primitive trait, which only the built-in types have", shown));
+        d = d.at(at);
+        d = d.with_note(fmt::format("the compiler decides `%s` from the type; `implement` cannot give it to another type or restate it for a built-in one", shown));
+        this.ctx.emit_diagnostic(d);
+    }
+}

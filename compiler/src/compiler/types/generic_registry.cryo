@@ -37,11 +37,12 @@ import std::core::{ pair };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::const_table::{ ConstantTable };
 import compiler::ast::declaration::{
-    DeclarationNode, FunctionDecl, GenericParamDecl,
+    DeclarationNode, FieldDecl, FunctionDecl, GenericParamDecl,
     ImplBlock, MethodDecl, StructDecl, TraitDecl, UnionDecl, VarDecl
 };
 import compiler::types::arena::{ TypeArena };
 import compiler::resolver::decl_index::{ DeclarationIndex };
+import compiler::types::head_unifier::{ HeadUnifier };
 import compiler::types::type_ref::{ TypeRef, TypeKey };
 import std::collections::hashmap::{ HashMap };
 import std::core::pair::{ Pair };
@@ -92,6 +93,9 @@ type struct TemplateEntry {
     kind:           TemplateKind;
     base_type:      TypeRef;            // The uninstantiated generic type in arena
     impl_blocks:    [DeclarationNode*]; // Associated impl blocks' declarations
+    /// The types of a struct's or a union's fields, in the template's own
+    /// parameters, recorded by the front end that reads HIR.
+    fields:         [TypeRef];
 
     /// Create a new template entry.
     static new(name: SymbolStr, qualified_name: SymbolStr, def: DefId, declared_in: ModulePath,
@@ -112,7 +116,30 @@ type struct TemplateEntry {
             kind:           kind,
             base_type:      base_type,
             impl_blocks:    [],
+            fields:         [],
         };
+    }
+
+    /// The types of a struct's or a union's fields, in the template's own
+    /// parameters; none for a template of another kind, and when one is not
+    /// resolved yet.
+    field_types(&this) -> Option<[TypeRef]> {
+        mut types: [TypeRef] = [];
+        if (this.ast_node == null) {
+            types.append(&this.fields);
+            return if (this.kind == TemplateKind::Struct || this.kind == TemplateKind::Union) { Option::Some(types) } else { Option::None };
+        }
+        const declared: [DeclarationNode*]* = match (this.kind) {
+            TemplateKind::Struct => { &(DeclarationNode::struct_of(this.ast_node)).fields }
+            TemplateKind::Union  => { &(DeclarationNode::union_of(this.ast_node)).fields }
+            _                    => { return Option::None; }
+        };
+        for (mut i: i64 = 0; i < (*declared).length(); i++) {
+            const field: FieldDecl* = DeclarationNode::field_of((*declared)[i]);
+            if (field == null || !field.resolved_type.is_valid()) { return Option::None; }
+            types.push(field.resolved_type);
+        }
+        return Option::Some(types);
     }
 
     /// The template's unqualified name as text, for a message.  Never a key:
@@ -203,6 +230,8 @@ type struct HeadBound {
     trait_arguments: [TypeRef];
     /// The associated types written as arguments after them.
     associated:      [TypeRef];
+    /// The whole bound, as written.
+    span:            SourceSpan;
 }
 
 /// Which implementation of a trait is for a type: a question being
@@ -828,6 +857,52 @@ type struct GenericRegistry {
             out.push(blanket[i]);
         }
         return out;
+    }
+
+    /// The head at `position` among those for every type, or among the
+    /// others.
+    recorded_head(&this, for_every_type: boolean, position: i64) -> const TraitImplHead* {
+        return if (for_every_type) { &this.blanket_heads[position] } else { &this.trait_heads[position] };
+    }
+
+    /// The heads read from HIR that could be for `subject`: those filed
+    /// under its declaration, in the order they were recorded, then the
+    /// trait's heads for every type.
+    recorded_candidates(&this, trait_id: DefId, subject: TypeRef) -> [const TraitImplHead*] {
+        mut candidates: [const TraitImplHead*] = [];
+        const filed: [i64] = this.head_positions(trait_id, this.impl_target_of(subject));
+        for (mut i: i64 = 0; i < filed.length(); i++) { candidates.push(&this.trait_heads[filed[i]]); }
+        for (mut i: i64 = 0; i < this.blanket_heads.length(); i++) {
+            if (this.blanket_heads[i].trait_id == trait_id) { candidates.push(&this.blanket_heads[i]); }
+        }
+        return candidates;
+    }
+
+    /// Whether the head of some implementation of `trait_id` is for
+    /// `subject`, its where-clause not asked; a parameter `subject` names
+    /// may stand for any type.
+    has_head_for(&this, trait_id: DefId, subject: TypeRef, intern: mut InternTable*) -> boolean {
+        if (!this.heads_from_hir) { return this.heads_for(trait_id, subject, intern).length() > 0; }
+        mut open: [TypeRef] = [];
+        this.arena.generic_params_in(subject, &open);
+        const candidates: [const TraitImplHead*] = this.recorded_candidates(trait_id, subject);
+        for (mut i: i64 = 0; i < candidates.length(); i++) {
+            match (&candidates[i].terms) {
+                Option::Some(terms) => {
+                    mut unifier: HeadUnifier = HeadUnifier::meeting(this.arena, &terms.parameters, &open);
+                    if (unifier.unify(terms.subject, subject)) { return true; }
+                }
+                Option::None => { }
+            }
+        }
+        return false;
+    }
+
+    /// Record the types of the fields of the struct or union template
+    /// `definition`, in its own parameters.
+    record_template_fields(mut &this, definition: DefId, fields: [TypeRef]) -> void {
+        const at: i64 = this.entry_index_of(definition);
+        if (at >= 0) { this.entries[at].fields = fields; }
     }
 
     /// The type a trait impl for `ty` is registered under: the template of
@@ -1589,26 +1664,39 @@ type struct GenericRegistry {
     /// with the reason, so the two cannot disagree.
     method_object_unavailable(&this, method: DeclarationNode*) -> string {
         const func: FunctionDecl* = DeclarationNode::fn_of(method);
-        if (func == null || func.is_static || func.parameters.length() == 0) {
-            return "it is static, so it has no receiver to call through";
+        const receiver: VarDecl* = if (func == null || func.parameters.length() == 0) { null } else {
+            DeclarationNode::var_of(func.parameters[0])
+        };
+        const has_receiver: boolean = receiver != null && !func.is_static && receiver.is_receiver();
+        mut parameters: [TypeRef] = [];
+        if (has_receiver) {
+            for (mut i: i64 = 1; i < func.parameters.length(); i++) {
+                const p: VarDecl* = DeclarationNode::var_of(func.parameters[i]);
+                parameters.push(if (p == null) { TypeRef::invalid() } else { p.resolved_type });
+            }
         }
-        const receiver: VarDecl* = DeclarationNode::var_of(func.parameters[0]);
-        if (receiver == null || !receiver.is_receiver()) {
-            return "it is static, so it has no receiver to call through";
-        }
-        if (receiver.is_value_receiver()) {
+        return GenericRegistry::kept_from_objects(this.arena, has_receiver, has_receiver && receiver.is_value_receiver(),
+            has_receiver && func.generic_params.length() > 0, &parameters,
+            if (has_receiver) { func.resolved_return_type } else { TypeRef::invalid() });
+    }
+
+    /// `method_object_unavailable` for a method by what it declares: whether
+    /// it has a receiver and takes it by value, whether it has type
+    /// parameters of its own, and the types of its other parameters and of
+    /// its result.
+    static kept_from_objects(arena: TypeArena*, has_receiver: boolean, by_value: boolean, generic: boolean,
+                             parameters: &[TypeRef], result: TypeRef) -> string {
+        if (!has_receiver) { return "it is static, so it has no receiver to call through"; }
+        if (by_value) {
             return "it takes `this` by value, and the size of the value behind an object is not known where the object is used";
         }
-        if (func.generic_params.length() > 0) {
-            return "it has type parameters of its own, and a table holds one copy of each method";
-        }
-        for (mut i: i64 = 1; i < func.parameters.length(); i++) {
-            const p: VarDecl* = DeclarationNode::var_of(func.parameters[i]);
-            if (p == null || this.arena.mentions_this_outside_projection(p.resolved_type)) {
+        if (generic) { return "it has type parameters of its own, and a table holds one copy of each method"; }
+        for (mut i: i64 = 0; i < parameters.length(); i++) {
+            if (arena.mentions_this_outside_projection(parameters[i])) {
                 return "a parameter's type names `This`, the implementing type, which is not known where the object is used";
             }
         }
-        if (this.arena.mentions_this_outside_projection(func.resolved_return_type)) {
+        if (arena.mentions_this_outside_projection(result)) {
             return "its return type names `This`, the implementing type, which is not known where the object is used";
         }
         return "";

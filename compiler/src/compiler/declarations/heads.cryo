@@ -13,13 +13,13 @@ namespace compiler::declarations::heads;
 
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::hir::ids::{ HirTypeId };
+import compiler::hir::ids::{ HirTypeId, OwnerId };
 import compiler::hir::item::{ HirImplementation, HirItemKind, HirTraitReference };
 import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
 import compiler::hir::types::{ HirTypeKind };
 import compiler::resolver::res::{ DefId };
 import compiler::resolver::symbol_str::{ SymbolStr };
-import compiler::types::generic_registry::{ HeadBound, HeadTerms, TemplateEntry, TraitImplHead };
+import compiler::types::generic_registry::{ GenericRegistry, HeadBound, HeadTerms, TemplateEntry, TraitImplHead };
 import compiler::types::hir_resolver;
 import compiler::types::resolver::{ ResolutionContext };
 import compiler::types::type_ref::{ TypeRef };
@@ -145,17 +145,27 @@ type struct ImplementationHead {
     }
 }
 
+/// An implementation of a trait, and where the registry holds its head: at
+/// `position` among the heads for every type, or among the others.
+type struct RecordedHead {
+    implementation: OwnerId;
+    for_every_type: boolean;
+    position:       i64;
+}
+
 type struct HeadDeclarations {
     ctx:     mut CompilationContext*;
     program: &HirProgram;
     /// The arguments and bindings left for a later stage.
     waiting: i64;
+    recorded: [RecordedHead];
 
     /// Record the head of every trait implementation of `program`; whether
-    /// none was refused.  `waiting` counts what is left for a later stage.
-    static run(ctx: mut CompilationContext*, program: &HirProgram, waiting: mut i64*) -> boolean {
+    /// none was refused.  `waiting` counts what is left for a later stage,
+    /// and `recorded` takes each head in the order it is recorded.
+    static run(ctx: mut CompilationContext*, program: &HirProgram, waiting: mut i64*, recorded: mut &[RecordedHead]) -> boolean {
         const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-        mut stage: HeadDeclarations = HeadDeclarations { ctx: ctx, program: program, waiting: 0 };
+        mut stage: HeadDeclarations = HeadDeclarations { ctx: ctx, program: program, waiting: 0, recorded: [] };
         const order: &[u32] = &ctx.module_graph.topo_order;
         for (mut i: i64 = 0; i < order.length(); i++) {
             match (program.module_at(order[i])) {
@@ -165,6 +175,7 @@ type struct HeadDeclarations {
         }
         ctx.generic_registry.heads_from_hir = true;
         *waiting = *waiting + stage.waiting;
+        recorded.append(&stage.recorded);
         return ctx.diagnostics.errors_since(snapshot) == 0;
     }
 
@@ -174,7 +185,7 @@ type struct HeadDeclarations {
             match (&owner.item.kind) {
                 HirItemKind::Implementation(declared) => {
                     match (&declared.implemented) {
-                        Option::Some(reference) => { this.head(owner, &declared, &reference); }
+                        Option::Some(reference) => { this.head(module_.items[i], owner, &declared, &reference); }
                         Option::None            => { }
                     }
                 }
@@ -183,7 +194,7 @@ type struct HeadDeclarations {
         }
     }
 
-    private head(mut &this, owner: &HirOwner, declared: &HirImplementation, reference: &HirTraitReference) -> void {
+    private head(mut &this, implementation: OwnerId, owner: &HirOwner, declared: &HirImplementation, reference: &HirTraitReference) -> void {
         const read: ImplementationHead = ImplementationHead::read(this.ctx, this.program, owner, declared);
         if (!read.scope.this_type.is_valid()) { return; }
         if (this.ctx.generic_registry.template_of(read.implemented) != null) {
@@ -202,7 +213,14 @@ type struct HeadDeclarations {
         for (mut i: i64 = 0; i < declared.generics.length(); i++) {
             parameters.push(read.scope.lookup_binding(declared.generics[i].symbol));
         }
-        this.ctx.generic_registry.register_head(TraitImplHead {
+        const registry: mut GenericRegistry* = this.ctx.generic_registry;
+        const for_every_type: boolean = !read.owner_type.is_valid();
+        this.recorded.push(RecordedHead {
+            implementation: implementation,
+            for_every_type: for_every_type,
+            position:       if (for_every_type) { registry.blanket_heads.length() } else { registry.trait_heads.length() },
+        });
+        registry.register_head(TraitImplHead {
             trait_id: read.implemented,
             target:   read.owner_type,
             block:    null,
@@ -238,6 +256,7 @@ type struct HeadDeclarations {
                     definition:      named.definition,
                     trait_arguments: this.ctx.type_resolver.written_trait_arguments(this.program, named.definition, given, subject),
                     associated:      associated,
+                    span:            declared.bounds[i].span,
                 });
             }
         }

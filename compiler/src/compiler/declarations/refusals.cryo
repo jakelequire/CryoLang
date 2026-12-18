@@ -10,7 +10,9 @@
 /// naming a parameter of its implementation that nothing binds (E0322), an
 /// associated type an implementation leaves unbound (E0309) or binds by
 /// position where its trait takes arguments (E0310), and an `Allocate`
-/// implementation for a type that is no struct (E0312).
+/// implementation for a type that is no struct (E0312), a constant of a type
+/// with the name of another of its members (E0205), and a `main` the process
+/// cannot call (E0365).
 
 namespace compiler::declarations::refusals;
 
@@ -21,7 +23,7 @@ import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::diag::suggestion::{ Suggestion };
 import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::resolver::res::{ DefId };
+import compiler::resolver::res::{ DefId, FamilyOwner };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::types::{ TypeKind };
 import compiler::types::type_base::{ Type };
@@ -67,8 +69,91 @@ type struct ParameterSpelling {
     default_type: Option<string>;
 }
 
+/// What a program's `main` is declared as.
+type struct EntryPoint {
+    is_async:        boolean;
+    is_generic:      boolean;
+    is_variadic:     boolean;
+    parameters:      [TypeRef];
+    /// The first parameter; the declaration when there is none.
+    parameters_span: SourceSpan;
+    /// Invalid when it did not resolve, which is refused where it is written.
+    result:          TypeRef;
+    span:            SourceSpan;
+}
+
 type struct DeclarationRefusals {
     ctx: mut CompilationContext*;
+
+    /// E0205 at `at`, the constant `name` of the type `owner`, when `owner`
+    /// has another member of that name: a field, a method, static or not and
+    /// in any `implement` block, or an enum's variant.  `T::NAME` and a
+    /// member reached any other way never name two things.  Asked once
+    /// every block's methods are registered.
+    constant_member_clash(&this, name: SymbolStr, owner: TypeRef, at: SourceSpan) -> void {
+        const t: Type* = this.ctx.type_arena.lookup(owner);
+        if (t == null) { return; }
+        mut clash: string = "";
+        if (t.kind == TypeKind::Struct && t.as_struct().field_position(name) >= 0) {
+            clash = "a field";
+        } else if (t.kind == TypeKind::Enum && t.as_enum().variant_index(name) >= 0) {
+            clash = "a variant";
+        } else if (this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(owner), name).length() > 0) {
+            clash = "a method";
+        }
+        if (clash == "") { return; }
+        this.ctx.emit_error_at(ErrorCode::E0205_REDEFINED_SYMBOL,
+            fmt::format("the constant `%s` has the name of %s of `%s`; a type's constants and other members need distinct names",
+                this.ctx.resolve_str(name), clash, this.ctx.type_resolver.message_display(owner)), at);
+    }
+
+    /// E0365 when the process cannot call `main`, declared as `entry`;
+    /// whether it can.  It is called with no type arguments, and with no
+    /// parameters - the command line and the environment are read through
+    /// `std::env` - or the C entry point's `(argc, argv)`; its value is the
+    /// exit code, so it returns `i32` or nothing (a `void` one exits with
+    /// 0).  An `async function main` follows the same rules, without the
+    /// `(argc, argv)` form.
+    entry_point(&this, entry: &EntryPoint) -> boolean {
+        mut accepted: boolean = true;
+        const written: string = if (entry.is_async) { "async function main" } else { "main" };
+        const accepted_form: string = if (entry.is_async) { "`async function main() -> i32`" } else { "`function main() -> i32`" };
+        if (entry.is_generic) {
+            this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0365_INVALID_MAIN,
+                    fmt::format("`%s` cannot be generic: the entry point is called with no type arguments", written))
+                .at(entry.span)
+                .help(fmt::format("declare it %s", accepted_form)));
+            accepted = false;
+        }
+        mut takes_command_line: boolean = false;
+        if (!entry.is_async && !entry.is_variadic && entry.parameters.length() == 2) {
+            const values: Type* = this.ctx.type_arena.lookup(entry.parameters[1]);
+            takes_command_line = entry.parameters[0] == this.ctx.type_arena.get_i32()
+                && values != null && values.kind == TypeKind::Pointer
+                && values.as_pointer().pointee == this.ctx.type_arena.get_string();
+        }
+        if (!takes_command_line && (entry.parameters.length() > 0 || entry.is_variadic)) {
+            const message: string = if (entry.is_async) {
+                "`async function main` takes no parameters"
+            } else {
+                "`main` takes no parameters, or exactly `(argc: i32, argv: string*)`"
+            };
+            this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0365_INVALID_MAIN, message)
+                .at(entry.parameters_span)
+                .help(fmt::format("declare it %s, and read the command line with `std::env::args()` and the environment with `std::env::vars()`", accepted_form)));
+            accepted = false;
+        }
+        const result: Type* = this.ctx.type_arena.lookup(entry.result);
+        if (result != null && result.kind != TypeKind::Void && entry.result != this.ctx.type_arena.get_i32()) {
+            this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0365_INVALID_MAIN,
+                    fmt::format("`%s` must return `i32` or `void`; found `%s`", written,
+                        this.ctx.type_resolver.message_display(entry.result)))
+                .at(entry.span)
+                .help(fmt::format("declare it %s: the value it returns is the exit code; a `void` one exits with 0", accepted_form)));
+            accepted = false;
+        }
+        return accepted;
+    }
 
     /// E0252 at `at`, a written type that is the slice item `slice` and
     /// stands under no `&`.

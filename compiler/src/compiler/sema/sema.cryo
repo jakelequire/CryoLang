@@ -31,6 +31,8 @@ import compiler::ast::{
     statement, TraitBound, TraitRef, TypeAnnotation, Visibility
 };
 import compiler::passes::pass_id::{ PassResult, Provision };
+import compiler::declarations::conflicts::{ ConflictRefusals, MethodPlace };
+import compiler::declarations::refusals::{ DeclarationRefusals, EntryPoint };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::lex::{ Token, TokenType };
 import compiler::types::{
@@ -88,7 +90,7 @@ import compiler::diag::suggestion::{ Applicability, Suggestion, SuggestionPart }
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::resolver::{ Resolver };
 import compiler::resolver::symbol_str::{ SymbolStr };
-import compiler::modules::module_graph::{ ModuleGraph, ModulePath };
+import compiler::modules::module_graph::{ ModulePath };
 import compiler::resolver::symbol_id::{ SymbolID, SymbolKey };
 import compiler::sema::async_lower::{ AsyncLower, AsyncOwner };
 import compiler::sema::call_resolver::{ CallResolver };
@@ -511,13 +513,9 @@ type struct SemaVisitor {
         };
     }
 
-    /// Refuse a program's `main` the process cannot call (E0365).  It is called
-    /// with no type arguments, and with no parameters - the command line and
-    /// the environment are read through `std::env` - or the C entry point's
-    /// `(argc, argv)`; its value is the exit code, so it returns `i32` or
-    /// nothing (a `void` one exits with 0).  An `async function main` follows
-    /// the same rules, without the `(argc, argv)` form.  False when this
-    /// module's `main` was refused.
+    /// Refuse a program's `main` the process cannot call
+    /// (`DeclarationRefusals::entry_point`).  False when this module's `main`
+    /// was refused.
     check_main_signature(mut &this, node: ProgramNode*) -> boolean {
         mut accepted: boolean = true;
         for (mut i: i64 = 0; i < node.statements.length(); i++) {
@@ -525,51 +523,21 @@ type struct SemaVisitor {
             if (statement == null) { continue; }
             const entry: FunctionDecl* = DeclarationNode::fn_of(statement);
             if (entry == null || !entry.def.is_valid() || entry.def != this.ctx.entry_fn) { continue; }
-            const written: string = if (entry.is_async) { "async function main" } else { "main" };
-            const accepted_form: string = if (entry.is_async) {
-                "`async function main() -> i32`"
-            } else {
-                "`function main() -> i32`"
-            };
-            if (entry.generic_params.length() > 0) {
-                this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0365_INVALID_MAIN,
-                        fmt::format("`%s` cannot be generic: the entry point is called with no type arguments", written))
-                    .at(statement.span)
-                    .help(fmt::format("declare it %s", accepted_form)));
-                accepted = false;
+            mut parameters: [TypeRef] = [];
+            for (mut k: i64 = 0; k < entry.parameters.length(); k++) {
+                const parameter: VarDecl* = DeclarationNode::var_of(entry.parameters[k]);
+                parameters.push(if (parameter != null) { parameter.resolved_type } else { TypeRef::invalid() });
             }
-            // A synchronous `main` may instead take the C entry point's
-            // `(argc: i32, argv: string*)`.
-            mut takes_command_line: boolean = false;
-            if (!entry.is_async && !entry.is_variadic && entry.parameters.length() == 2) {
-                const count: VarDecl* = DeclarationNode::var_of(entry.parameters[0]);
-                const values: VarDecl* = DeclarationNode::var_of(entry.parameters[1]);
-                const values_type: Type* = if (values != null) { this.arena.lookup(values.resolved_type) } else { null };
-                takes_command_line = count != null && count.resolved_type == this.arena.get_i32()
-                    && values_type != null && values_type.kind == TypeKind::Pointer
-                    && values_type.as_pointer().pointee == this.arena.get_string();
-            }
-            if (!takes_command_line && (entry.parameters.length() > 0 || entry.is_variadic)) {
-                const span: SourceSpan = if (entry.parameters.length() > 0) { entry.parameters[0].span } else { statement.span };
-                const message: string = if (entry.is_async) {
-                    "`async function main` takes no parameters"
-                } else {
-                    "`main` takes no parameters, or exactly `(argc: i32, argv: string*)`"
-                };
-                this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0365_INVALID_MAIN, message)
-                    .at(span)
-                    .help(fmt::format("declare it %s, and read the command line with `std::env::args()` and the environment with `std::env::vars()`", accepted_form)));
-                accepted = false;
-            }
-            const declared: TypeRef = entry.resolved_return_type;
-            if (declared.is_valid() && !this.async_lower.is_void_type(declared) && declared != this.arena.get_i32()) {
-                this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0365_INVALID_MAIN,
-                        fmt::format("`%s` must return `i32` or `void`; found `%s`", written,
-                            this.ctx.type_resolver.message_display(declared)))
-                    .at(statement.span)
-                    .help(fmt::format("declare it %s: the value it returns is the exit code; a `void` one exits with 0", accepted_form)));
-                accepted = false;
-            }
+            const refusals: DeclarationRefusals = DeclarationRefusals { ctx: this.ctx };
+            accepted = refusals.entry_point(&EntryPoint {
+                is_async:        entry.is_async,
+                is_generic:      entry.generic_params.length() > 0,
+                is_variadic:     entry.is_variadic,
+                parameters:      parameters,
+                parameters_span: if (entry.parameters.length() > 0) { entry.parameters[0].span } else { statement.span },
+                result:          entry.resolved_return_type,
+                span:            statement.span,
+            }) && accepted;
         }
         return accepted;
     }
@@ -1042,8 +1010,7 @@ type struct SemaVisitor {
         const tdecl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(trait_leaf);
         if (tdecl == null) { return; }
         const span: SourceSpan = if (node.target_type_span.has_location()) { node.target_type_span } else { decl.span };
-        const trait_str: string = this.ctx.type_resolver.message_display(
-            this.ctx.decl_index.type_of_def(trait_leaf));
+        const refusals: ConflictRefusals = ConflictRefusals { ctx: this.ctx };
         for (mut i: i64 = 0; i < tdecl.assoc_types.length(); i++) {
             const adecl: AssocTypeDeclNode* = tdecl.assoc_types[i];
             if (adecl == null || adecl.bounds.length() == 0) { continue; }
@@ -1052,19 +1019,11 @@ type struct SemaVisitor {
                 impl_this, i, tdecl, &node.trait_arg_types, &rc);
             if (!item_ty.is_valid()) { continue; }
             if (this.arena.contains_generic_param(item_ty)) { continue; }
-            const item_name: string = this.intern.resolve(adecl.name);
-            const item_disp: string = this.ctx.type_resolver.message_display(item_ty);
             for (mut b: i64 = 0; b < adecl.bounds.length(); b++) {
                 const tref: TraitRef* = &adecl.bounds[b];
                 if (tref.path.length() == 0) { continue; }
-                const bound_trait: SymbolStr = tref.path[tref.path.length() - 1];
                 if (this.trait_checker().type_implements_trait(item_ty, tref.definition(), 0)) { continue; }
-                const bound_str: string = this.intern.resolve(bound_trait);
-                this.ctx.emit_error_at(
-                    ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
-                    fmt::format("associated type `%s` of trait `%s` is bound to `%s`, which does not satisfy the declared bound `%s: %s`",
-                        item_name, trait_str, item_disp, item_name, bound_str),
-                    span);
+                refusals.associated_type_bound(adecl.name, trait_leaf, item_ty, tref.definition(), span);
             }
         }
     }
@@ -1630,7 +1589,10 @@ type struct SemaVisitor {
     /// a local; the statement form and the for-loop form own those.
     visit_var(mut &this, decl: DeclarationNode*, node: mut VarDecl*) -> void {
         if (node == null || !node.is_global) { return; }
-        if (node.owner != null) { this.refuse_constant_member_clash(decl, node); }
+        if (node.owner != null) {
+            const refusals: DeclarationRefusals = DeclarationRefusals { ctx: this.ctx };
+            refusals.constant_member_clash(node.name, this.ctx.decl_index.type_of_def(this.ctx.defs.parent_of(node.def)), decl.name_span);
+        }
         if (this.typed_before_bodies(node)) { return; }
         this.check_var_decl(decl, node);
     }
@@ -1695,6 +1657,7 @@ type struct SemaVisitor {
             this.refuse_identical_methods(&declared, &blocks_of, first_checked);
         }
         const target: string = this.intern.resolve(node.target_type);
+        const refusals: ConflictRefusals = ConflictRefusals { ctx: this.ctx };
         for (mut mi: i64 = 0; mi < node.methods.length(); mi++) {
             const m: MethodDecl* = DeclarationNode::method_of(node.methods[mi]);
             if (m == null || m.func == null) { continue; }
@@ -1702,13 +1665,7 @@ type struct SemaVisitor {
             const spelt: string = this.intern.resolve(name);
             const in_body: DeclarationNode* = if (node_for_every) { null } else { MethodDecl::method_named(body, name) };
             if (in_body != null) {
-                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0308_CONFLICTING_TRAIT_IMPL,
-                    fmt::format("conflicting definitions of method `%s`: `%s` declares it in its own body, which every instance has",
-                        spelt, target));
-                d = d.at_with_label(m.func.name_span, "defined again here");
-                d = d.also_at(DeclarationNode::method_of(in_body).func.name_span, "first defined here");
-                d = d.with_note("a block for some instances declares no method of a name its instances already have; rename one, or keep one definition");
-                this.ctx.emit_diagnostic(d);
+                refusals.method_in_body(spelt, target, m.func.name_span, DeclarationNode::method_of(in_body).func.name_span);
                 continue;
             }
             for (mut ei: i64 = 0; ei < earlier.length(); ei++) {
@@ -1718,20 +1675,8 @@ type struct SemaVisitor {
                         || !GenericRegistry::heads_overlap(other, node)) {
                     continue;
                 }
-                const this_head: string = node.spell_head(this.intern);
-                const that_head: string = other.spell_head(this.intern);
-                const msg: string = if (this_head == that_head) {
-                    fmt::format("conflicting definitions of method `%s`: two `%s` blocks declare it",
-                        spelt, this_head).into_raw()
-                } else {
-                    fmt::format("conflicting definitions of method `%s`: `%s` overlaps `%s`, so an instance both heads accept would have two",
-                        spelt, this_head, that_head).into_raw()
-                };
-                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0308_CONFLICTING_TRAIT_IMPL, msg);
-                d = d.at_with_label(m.func.name_span, "defined again here");
-                d = d.also_at(DeclarationNode::method_of(other_method).func.name_span, "first defined here");
-                d = d.with_note("a block for some instances may declare a method of a name another inherent block declares only when their heads accept no instance in common; rename one, or keep one definition");
-                this.ctx.emit_diagnostic(d);
+                refusals.method_in_overlapping_block(spelt, node.spell_head(this.intern), other.spell_head(this.intern), m.func.name_span,
+                    DeclarationNode::method_of(other_method).func.name_span);
                 break;
             }
         }
@@ -1772,35 +1717,10 @@ type struct SemaVisitor {
                 if (same) { first = candidate; }
             }
             if (first == null) { continue; }
-            // Blocks in two modules were written in no order between them:
-            // the declaration whose module depends on the other's is
-            // reported, and the other is only "also declared".  Every program
-            // depends on the standard library, which depends on no program,
-            // though a standard library module outside the prelude is
-            // reached only by the modules that import it.
-            const checked_module: ModulePath = this.ctx.declaring_module(DeclarationNode::fn_of(m.func).def);
-            const first_module: ModulePath = this.ctx.declaring_module(DeclarationNode::fn_of(first.func).def);
-            const graph: ModuleGraph* = this.ctx.module_graph;
-            mut again: MethodDecl* = m;
-            mut also: MethodDecl* = first;
-            mut also_label: string = "first defined here";
-            if (graph != null && checked_module != first_module) {
-                also_label = "also declared here";
-                const first_imports_checked: boolean =
-                    graph.depends_on(graph.find_module_index(first_module), graph.find_module_index(checked_module))
-                    || (graph.in_standard_library(checked_module) && !graph.in_standard_library(first_module));
-                if (first_imports_checked) {
-                    again = first;
-                    also = m;
-                }
-            }
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0308_CONFLICTING_TRAIT_IMPL,
-                fmt::format("conflicting definitions of method `%s`: both take the same parameters",
-                    this.intern.resolve(name)));
-            d = d.at_with_label(again.func.name_span, "defined again here");
-            d = d.also_at(also.func.name_span, also_label);
-            d = d.with_note("a call is selected among the methods of its name by its arguments, so only one of these could ever be called; rename one, or keep one definition");
-            this.ctx.emit_diagnostic(d);
+            const refusals: ConflictRefusals = ConflictRefusals { ctx: this.ctx };
+            refusals.identical_methods(this.intern.resolve(name),
+                MethodPlace { definition: DeclarationNode::fn_of(m.func).def, name_span: m.func.name_span },
+                MethodPlace { definition: DeclarationNode::fn_of(first.func).def, name_span: first.func.name_span });
         }
     }
 
@@ -1817,30 +1737,6 @@ type struct SemaVisitor {
             in_owner.push(if (types[i].is_valid()) { head.apply(types[i], this.arena) } else { types[i] });
         }
         return in_owner;
-    }
-
-    /// A type's constant shares its name with no other member of the type -
-    /// a field, a method (static or not, in any `implement` block) or an
-    /// enum variant - so `T::NAME` and a member reached any other way never
-    /// name two things (E0205).  Run once every `implement` block's methods
-    /// are registered, which the name layer's walk of the constant precedes.
-    refuse_constant_member_clash(mut &this, decl: DeclarationNode*, node: VarDecl*) -> void {
-        const owner: TypeRef = this.ctx.decl_index.type_of_def(this.ctx.defs.parent_of(node.def));
-        const t: Type* = this.arena.lookup(owner);
-        if (t == null) { return; }
-        mut clash: string = "";
-        if (t.kind == TypeKind::Struct && t.as_struct().field_position(node.name) >= 0) {
-            clash = "a field";
-        } else if (t.kind == TypeKind::Enum && t.as_enum().variant_index(node.name) >= 0) {
-            clash = "a variant";
-        } else if (this.calls.owner_declares_member(owner, node.name)) {
-            clash = "a method";
-        }
-        if (clash == "") { return; }
-        this.ctx.emit_error_at(ErrorCode::E0205_REDEFINED_SYMBOL,
-            fmt::format("the constant `%s` has the name of %s of `%s`; a type's constants and other members need distinct names",
-                this.intern.resolve(node.name), clash, this.ctx.type_resolver.message_display(owner)),
-            decl.name_span);
     }
 
     /// Whether `node` is a module-level variable with no written type and an
@@ -5315,6 +5211,7 @@ type struct SemaVisitor {
         const this_subject: TypeRef = if (generic) {
             this.arena.this_placeholder(this.intern.intern("This")) } else { owner };
         const checker: TraitChecker = this.trait_checker();
+        const refusals: ConflictRefusals = ConflictRefusals { ctx: this.ctx };
         const shown_owner: string = this.ctx.type_resolver.message_display(owner);
         const shown_trait: string = this.ctx.type_resolver.trait_message_display(
             this.ctx.decl_index.type_of_def(node.trait_def), &node.trait_arg_types);
@@ -5339,9 +5236,7 @@ type struct SemaVisitor {
             const shown_base: string = this.ctx.type_resolver.trait_message_display(
                 this.ctx.decl_index.type_of_def(base), &base_args);
             const span: SourceSpan = if (node.target_type_span.has_location()) { node.target_type_span } else { decl.span };
-            this.ctx.emit_error_at(ErrorCode::E0312_TRAIT_IMPL_MISMATCH,
-                fmt::format("`%s` does not implement `%s`, which `%s` requires, so `%s` cannot implement `%s`",
-                    shown_owner, shown_base, shown_trait, shown_owner, shown_trait), span);
+            refusals.supertrait_missing(shown_owner, shown_base, shown_trait, span);
         }
     }
 
@@ -5353,14 +5248,9 @@ type struct SemaVisitor {
     refuse_primitive_trait_implementation(mut &this, decl: DeclarationNode*, node: ImplBlock*) -> boolean {
         if (!node.is_trait_impl() || node.spec_owner.is_valid()) { return false; }
         if (!this.trait_checker().is_primitive_trait(node.trait_def)) { return false; }
-        const shown: string = this.intern.resolve(this.ctx.generic_registry.get_trait_decl(node.trait_def).name);
         const written: SourceSpan = annotation_span(node.trait_annotation);
-        const span: SourceSpan = if (written.has_location()) { written } else { decl.span };
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0312_TRAIT_IMPL_MISMATCH,
-            fmt::format("`%s` cannot be implemented: it is a primitive trait, which only the built-in types have", shown));
-        d = d.at(span);
-        d = d.with_note(fmt::format("the compiler decides `%s` from the type; `implement` cannot give it to another type or restate it for a built-in one", shown));
-        this.ctx.emit_diagnostic(d);
+        const refusals: ConflictRefusals = ConflictRefusals { ctx: this.ctx };
+        refusals.primitive_trait_implemented(node.trait_def, if (written.has_location()) { written } else { decl.span });
         return true;
     }
 
@@ -5474,7 +5364,7 @@ type struct SemaVisitor {
         const t: Type* = this.arena.lookup(part);
         if (t == null || t.kind == TypeKind::GenericParam) { return true; }
         const holds: boolean = if (this.arena.contains_generic_param(part)) {
-            this.ctx.generic_registry.heads_for(trait_def, part, this.intern).length() > 0
+            this.ctx.generic_registry.has_head_for(trait_def, part, this.intern)
         } else {
             this.trait_checker().type_implements_trait(part, trait_def, 0)
         };
@@ -5515,7 +5405,7 @@ type struct SemaVisitor {
             false
         } else {
             if (this.arena.contains_generic_param(part)) {
-                this.ctx.generic_registry.heads_for(default_trait, part, this.intern).length() > 0
+                this.ctx.generic_registry.has_head_for(default_trait, part, this.intern)
             } else {
                 this.trait_checker().type_implements_trait(part, default_trait, 0)
             }

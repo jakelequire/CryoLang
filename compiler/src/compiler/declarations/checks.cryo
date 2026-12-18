@@ -8,13 +8,13 @@ namespace compiler::declarations::checks;
 
 import compiler::ast::{ Visibility };
 import compiler::declarations::implementations::{ ImplementationChecks };
-import compiler::declarations::refusals::{ DeclarationRefusals, HeadSpelling, ParameterSpelling, SignatureOwner };
+import compiler::declarations::refusals::{ DeclarationRefusals, EntryPoint, HeadSpelling, ParameterSpelling, SignatureOwner };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::expression::{ HirExpressionKind, HirLocalKind, HirParameter, HirStatementKind };
 import compiler::hir::ids::{ HirTypeId, OwnerId };
 import compiler::hir::item::{
-    HirBound, HirGenericParameter, HirImplementation, HirItemKind, HirSignature, HirStruct, HirTraitReference
+    HirBound, HirGenericParameter, HirImplementation, HirItem, HirItemKind, HirSignature, HirStruct, HirTraitReference
 };
 import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
 import compiler::hir::types::{ HirTypeKind };
@@ -24,6 +24,7 @@ import compiler::resolver::res::{ DefId, ResBase };
 import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::types::generic_registry::{ TemplateEntry };
 import compiler::types::hir_resolver;
+import compiler::types::resolver::{ ResolutionContext };
 import compiler::types::type_ref::{ TypeRef };
 
 type struct DeclarationChecks {
@@ -63,7 +64,55 @@ type struct DeclarationChecks {
             this.signatures(owner, within);
             this.written_values(owner);
             const members: &Slice<OwnerId> = owner.item.members();
-            for (mut k: i64 = 0; k < members.length(); k++) { this.written_values(this.program.owner(members[k])); }
+            for (mut k: i64 = 0; k < members.length(); k++) {
+                this.written_values(this.program.owner(members[k]));
+                this.type_constant(&this.program.owner(members[k]).item);
+            }
+            if (owner.item.definition.is_valid() && owner.item.definition == this.ctx.entry_fn) { this.entry_point(owner); }
+        }
+    }
+
+    /// Refuse `member`, when it is a constant, for another member of its
+    /// type with its name.
+    private type_constant(&this, member: &HirItem) -> void {
+        match (&member.kind) {
+            HirItemKind::Global(_) => {
+                this.refusals.constant_member_clash(member.name,
+                    this.ctx.decl_index.type_of_def(this.ctx.defs.parent_of(member.definition)), member.name_span);
+            }
+            _ => { }
+        }
+    }
+
+    /// Refuse the program's `main`, `owner`, where the process cannot call it.
+    private entry_point(&this, owner: &HirOwner) -> void {
+        match (&owner.item.kind) {
+            HirItemKind::Function(signature) => {
+                mut scope: ResolutionContext = ResolutionContext::new("");
+                this.ctx.type_resolver.bind_written_generics(&signature.generics, &scope);
+                mut parameters: [TypeRef] = [];
+                for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
+                    parameters.push(match (signature.parameters[i].parameter_type) {
+                        Option::Some(written) => { this.ctx.type_resolver.resolve_written(this.program, owner, written, &scope) }
+                        Option::None          => { TypeRef::invalid() }
+                    });
+                }
+                this.refusals.entry_point(&EntryPoint {
+                    is_async:        signature.is_async,
+                    is_generic:      !signature.generics.is_empty(),
+                    is_variadic:     signature.is_variadic,
+                    parameters:      parameters,
+                    parameters_span: if (signature.parameters.is_empty()) { owner.item.span } else {
+                        owner.local(signature.parameters[0].local).span
+                    },
+                    result:          match (signature.result) {
+                        Option::Some(written) => { this.ctx.type_resolver.resolve_written(this.program, owner, written, &scope) }
+                        Option::None          => { this.ctx.type_arena.get_void() }
+                    },
+                    span:            owner.item.span,
+                });
+            }
+            _ => { }
         }
     }
 

@@ -1,20 +1,23 @@
-/// The associated types of a type, read off what the declaration stages
-/// recorded: each implementation's head (`HeadTerms`) and each trait's
-/// supertraits (`TraitType.supertraits`).  Nothing here reads a declaration.
+/// What a type has by its implementations, read off what the declaration
+/// stages recorded: each implementation's head (`HeadTerms`) and each
+/// trait's supertraits (`TraitType.supertraits`).  Here a type's associated
+/// types are found, and whether it implements a trait.  Nothing here reads
+/// a declaration.
 
 namespace compiler::types::recorded_heads;
 
 import compiler::resolver::res::{ DefId };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::types::{ TypeKind };
-import compiler::types::generic_registry::{ HeadBound, HeadTerms, TemplateEntry };
+import compiler::types::compound::{ ObjectType };
+import compiler::types::generic_registry::{ HeadBound, HeadTerms, TemplateEntry, TraitImplHead };
 import compiler::types::head_unifier::{ HeadUnifier };
 import compiler::types::resolver::{ TypeResolver };
 import compiler::types::substitution::{ TypeSubstitution };
-import compiler::types::trait_checker::{ BOUND_STEP_BUDGET };
+import compiler::types::trait_checker::{ BOUND_STEP_BUDGET, TraitChecker };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
-import compiler::types::user_defined::{ TraitType };
+import compiler::types::user_defined::{ Supertrait, TraitType };
 
 /// An associated type of a trait: its trait and its position there.
 type struct AssociatedType {
@@ -88,6 +91,18 @@ implement struct TypeResolver {
         const declared: TraitType* = this.recorded_trait(trait_def);
         if (declared == null || open.contains(&trait_def)) { return false; }
         open.push(trait_def);
+        for (mut i: i64 = 0; i < declared.supertraits.length(); i++) {
+            const carried: [TypeRef] = this.recorded_supertrait_arguments(trait_def, arguments, subject, &declared.supertraits[i]);
+            if (this.recorded_arguments_along(declared.supertraits[i].definition, &carried, subject, declaring, open, along)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The arguments the trait `trait_def`, given `arguments` for its own
+    /// parameters on `subject`, gives the trait it inherits as `inherited`.
+    recorded_supertrait_arguments(&this, trait_def: DefId, arguments: &[TypeRef], subject: TypeRef, inherited: &Supertrait) -> [TypeRef] {
         mut given: TypeSubstitution = TypeSubstitution::empty();
         given.add(this.arena.this_placeholder(this.intern_table.intern("This")), subject);
         const template: const TemplateEntry* = this.generic_registry.template_of(trait_def);
@@ -95,17 +110,11 @@ implement struct TypeResolver {
         for (mut i: i64 = 0; i < count && i < arguments.length(); i++) {
             if (arguments[i].is_valid()) { given.add(template.param_types[i], arguments[i]); }
         }
-        for (mut i: i64 = 0; i < declared.supertraits.length(); i++) {
-            mut carried: [TypeRef] = [];
-            for (mut k: i64 = 0; k < declared.supertraits[i].arguments.length(); k++) {
-                carried.push(this.reduce_projections(
-                    given.apply_without_demand(declared.supertraits[i].arguments[k], this.arena), false));
-            }
-            if (this.recorded_arguments_along(declared.supertraits[i].definition, &carried, subject, declaring, open, along)) {
-                return true;
-            }
+        mut carried: [TypeRef] = [];
+        for (mut i: i64 = 0; i < inherited.arguments.length(); i++) {
+            carried.push(this.reduce_projections(given.apply_without_demand(inherited.arguments[i], this.arena), false));
         }
-        return false;
+        return carried;
     }
 
     /// How many parameters the trait `trait_def` declares.
@@ -186,6 +195,22 @@ implement struct TypeResolver {
     /// `terms` for `base` at `trait_arguments`; none when the head is not
     /// for them.
     private head_selected_for(&this, terms: &HeadTerms, base: TypeRef, trait_arguments: &[TypeRef]) -> Option<SelectedHead> {
+        match (this.head_bound_to(terms, base, trait_arguments)) {
+            Option::Some(unifier) => {
+                return Option::Some(SelectedHead {
+                    trait_arguments: this.settled(&terms.trait_arguments, &unifier),
+                    associated:      this.settled(&terms.associated, &unifier),
+                });
+            }
+            Option::None => { return Option::None; }
+        }
+    }
+
+    /// What the parameters of the head `terms` stand for where it is for
+    /// `base` at `trait_arguments`, those only its where-clause fixes
+    /// included; none when it is not for them.  Whether the where-clause
+    /// holds is not asked.
+    head_bound_to(&this, terms: &HeadTerms, base: TypeRef, trait_arguments: &[TypeRef]) -> Option<HeadUnifier> {
         mut unifier: HeadUnifier = HeadUnifier::selecting(this.arena, &terms.parameters);
         if (!unifier.unify(terms.subject, base)) { return Option::None; }
         for (mut i: i64 = 0; i < trait_arguments.length() && i < terms.trait_arguments.length(); i++) {
@@ -194,10 +219,7 @@ implement struct TypeResolver {
             if (!unifier.unify(given, trait_arguments[i])) { return Option::None; }
         }
         for (mut i: i64 = 0; i < terms.bounds.length(); i++) { this.bind_by_bound(&terms.bounds[i], &unifier); }
-        return Option::Some(SelectedHead {
-            trait_arguments: this.settled(&terms.trait_arguments, &unifier),
-            associated:      this.settled(&terms.associated, &unifier),
-        });
+        return Option::Some(unifier);
     }
 
     /// Bind the parameters the bound `bound` names in its trait's arguments
@@ -222,7 +244,7 @@ implement struct TypeResolver {
 
     /// Each of `types` with the head's parameters put in, reduced; invalid
     /// where one is still open.
-    private settled(&this, types: &[TypeRef], unifier: &HeadUnifier) -> [TypeRef] {
+    settled(&this, types: &[TypeRef], unifier: &HeadUnifier) -> [TypeRef] {
         mut known: [TypeRef] = [];
         for (mut i: i64 = 0; i < types.length(); i++) {
             known.push(if (!types[i].is_valid() || unifier.is_open(types[i])) { TypeRef::invalid() } else {
@@ -230,5 +252,86 @@ implement struct TypeResolver {
             });
         }
         return known;
+    }
+}
+
+implement struct TraitChecker {
+    /// Whether a recorded implementation of `trait_def` at
+    /// `trait_arguments`, binding its associated types to `associated` (an
+    /// invalid type among either fixes nothing), is for `subject`, its
+    /// where-clause holding.  `depth` is `type_implements_trait`'s.
+    recorded_implementation(&this, trait_def: DefId, trait_arguments: &[TypeRef], associated: &[TypeRef], subject: TypeRef,
+                            depth: i32) -> boolean {
+        const candidates: [const TraitImplHead*] = this.generic_registry.recorded_candidates(trait_def, subject);
+        for (mut i: i64 = 0; i < candidates.length(); i++) {
+            match (&candidates[i].terms) {
+                Option::Some(terms) => {
+                    if (this.recorded_head_applies(&terms, trait_arguments, associated, subject, depth)) { return true; }
+                }
+                Option::None => { }
+            }
+        }
+        return false;
+    }
+
+    /// Whether the head `terms` is for `subject` at `trait_arguments` and
+    /// `associated`, its where-clause holding.  A bound on a type that still
+    /// names a parameter nothing fixes is decided where that is fixed.
+    recorded_head_applies(&this, terms: &HeadTerms, trait_arguments: &[TypeRef], associated: &[TypeRef], subject: TypeRef,
+                          depth: i32) -> boolean {
+        match (this.type_resolver.head_bound_to(terms, subject, trait_arguments)) {
+            Option::Some(unifier) => {
+                const given: [TypeRef] = this.type_resolver.settled(&terms.associated, &unifier);
+                for (mut i: i64 = 0; i < associated.length() && i < given.length(); i++) {
+                    if (associated[i].is_valid() && given[i].is_valid() && associated[i] != given[i]) { return false; }
+                }
+                for (mut i: i64 = 0; i < terms.bounds.length(); i++) {
+                    if (!this.recorded_bound_holds(&terms.bounds[i], &unifier, subject, depth)) { return false; }
+                }
+                return true;
+            }
+            Option::None => { return false; }
+        }
+    }
+
+    /// Whether `bound`, of a head whose parameters stand for what `unifier`
+    /// binds them to, holds; `asking` is the type the head is for.
+    private recorded_bound_holds(&this, bound: &HeadBound, unifier: &HeadUnifier, asking: TypeRef, depth: i32) -> boolean {
+        if (unifier.is_open(bound.subject)) { return true; }
+        const subject: TypeRef = this.type_resolver.reduce_projections(unifier.resolved(bound.subject), false);
+        if (this.arena.contains_generic_param(subject)) { return true; }
+        const step: i32 = this.step_depth(asking, subject, depth);
+        if (this.bound_step_spent(bound.span, step)) { return false; }
+        const trait_arguments: [TypeRef] = this.type_resolver.settled(&bound.trait_arguments, unifier);
+        const associated: [TypeRef] = this.type_resolver.settled(&bound.associated, unifier);
+        if (associated.is_empty() && this.judged_by_type(subject, bound.definition, &trait_arguments, null)) {
+            return this.type_implements_trait(subject, bound.definition, step);
+        }
+        return this.recorded_implementation(bound.definition, &trait_arguments, &associated, subject, step);
+    }
+
+    /// `object_implements_trait`, asked of what the declaration stages
+    /// recorded of each trait.
+    object_has_recorded(&this, object: ObjectType*, trait_def: DefId) -> boolean {
+        if (!this.recorded_traits_from(object.trait_def).contains(&trait_def)) { return false; }
+        const required: [DefId] = this.recorded_traits_from(trait_def);
+        for (mut i: i64 = 0; i < required.length(); i++) {
+            const declared: TraitType* = this.type_resolver.recorded_trait(required[i]);
+            if (declared != null && declared.object_blocker.is_some()) { return false; }
+        }
+        return true;
+    }
+
+    /// `trait_def` and every trait it inherits, each once.
+    private recorded_traits_from(&this, trait_def: DefId) -> [DefId] {
+        mut reached: [DefId] = [trait_def];
+        for (mut i: i64 = 0; i < reached.length(); i++) {
+            const declared: TraitType* = this.type_resolver.recorded_trait(reached[i]);
+            if (declared == null) { continue; }
+            for (mut k: i64 = 0; k < declared.supertraits.length(); k++) {
+                if (!reached.contains(&declared.supertraits[k].definition)) { reached.push(declared.supertraits[k].definition); }
+            }
+        }
+        return reached;
     }
 }

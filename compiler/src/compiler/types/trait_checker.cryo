@@ -30,6 +30,7 @@ import std::fmt;
 import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, GenericParamDecl, ImplBlock, MethodDecl, TraitDecl, VarDecl };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::sink::{ DiagnosticSink };
+import compiler::diag::source_span::{ SourceSpan };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::decl_name::{ DeclName };
@@ -76,17 +77,17 @@ type struct TraitChecker {
         };
     }
 
-    /// Whether the question the where-clause `bound` asks at `step` (see
+    /// Whether the question the where-clause at `bound` asks at `step` (see
     /// `step_depth`) is past `BOUND_STEP_BUDGET`, reported at
     /// the bound when it is.  Only such a step makes a question deeper, so a
     /// chain of implementations and where-clauses that repeats a question or
     /// grows its type is stopped here, at the clause that grows it, and has
     /// no answer.
-    bound_step_spent(&this, bound: const TraitBound*, step: i32) -> boolean {
+    bound_step_spent(&this, bound: SourceSpan, step: i32) -> boolean {
         if (step < BOUND_STEP_BUDGET) { return false; }
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0324_BOUND_CHAIN_WITHOUT_END,
             "this where-clause asks for its bound at a type no smaller than the one it was asked for, without end");
-        d = d.at_with_label(bound.span, "checking this bound asks it again at a type that does not shrink");
+        d = d.at_with_label(bound, "checking this bound asks it again at a type that does not shrink");
         d = d.with_note(fmt::format("checking stopped after %d such steps, each about a type at least as large as the one before",
             BOUND_STEP_BUDGET));
         d = d.help("a where-clause can ask about a part of the implementing type, or about another type; asking about a type that contains the implementing type repeats the question forever");
@@ -204,6 +205,10 @@ type struct TraitChecker {
         const subject_t: Type* = this.arena.lookup(subject);
         const is_reference: boolean = subject_t != null && subject_t.kind == TypeKind::Reference;
         if (!is_reference && !this.arena.carries_impl_key(subject, this.intern_table)) { return false; }
+        if (this.generic_registry.heads_from_hir) {
+            const none: [TypeRef] = [];
+            return this.recorded_implementation(trait_name, &none, &none, subject, depth);
+        }
         // The candidates by identity, the first whose bounds hold.
         const impl_block: ImplBlock* = this.select_impl(trait_name, subject, depth);
         // A method merely named `drop` does not satisfy `Drop`: a type
@@ -223,24 +228,25 @@ type struct TraitChecker {
         return false;
     }
 
-    /// Whether the bound `tr` on `subject`, a fixed array, asks a trait its
-    /// slice answers at the array's own type - every argument, `subst`
-    /// applied, the array itself (`[u8; 4]: Eq<[u8; 4]>`, what `Eq`'s
+    /// Whether a bound of `trait_def` at `arguments` on `subject`, a fixed
+    /// array, asks a trait its slice answers at the array's own type - every
+    /// argument, `subst` applied, the array itself (`[u8; 4]: Eq<[u8; 4]>`, what `Eq`'s
     /// `Rhs = This` gives it): the slice stands in for `&This`, so that is
     /// the question `type_implements_trait` answers for the array.  At any
     /// other argument no implementation can name the array's length.
-    slice_answers_at(&this, subject: TypeRef, tr: const TraitRef*, subst: TypeSubstitution*) -> boolean {
+    slice_answers_at(&this, subject: TypeRef, trait_def: DefId, arguments: &[TypeRef], subst: TypeSubstitution*) -> boolean {
         const array_t: Type* = this.arena.lookup(subject);
         if (array_t == null || array_t.kind != TypeKind::Array) { return false; }
-        if (!this.answered_through_slice(tr.definition())) { return false; }
-        for (mut ai: i64 = 0; ai < tr.argument_types.length(); ai++) {
-            const arg: TypeRef = if (subst != null) { subst.apply(tr.argument_types[ai], this.arena) } else { tr.argument_types[ai] };
+        if (!this.answered_through_slice(trait_def)) { return false; }
+        for (mut ai: i64 = 0; ai < arguments.length(); ai++) {
+            const arg: TypeRef = if (subst != null) { subst.apply(arguments[ai], this.arena) } else { arguments[ai] };
             if (arg != subject) { return false; }
         }
         return true;
     }
 
-    /// Whether the bound `tr` on `subject` is `type_implements_trait`'s to
+    /// Whether a bound of `trait_def` at `arguments`, `subst` applied, on
+    /// `subject` is `type_implements_trait`'s to
     /// judge, not an implementation's that binds the trait at its arguments:
     /// a trait written without arguments, whose structural markers (`Copy`,
     /// `Send`, `Sync`, the primitive traits) a type has by its shape; any
@@ -248,10 +254,10 @@ type struct TraitChecker {
     /// trait a slice answers for an array (`slice_answers_at`).  Asked alike
     /// whether the bound is written on a parameter, on a type or on a
     /// projection.
-    judged_by_type(&this, subject: TypeRef, tr: const TraitRef*, subst: TypeSubstitution*) -> boolean {
+    judged_by_type(&this, subject: TypeRef, trait_def: DefId, arguments: &[TypeRef], subst: TypeSubstitution*) -> boolean {
         const subject_t: Type* = this.arena.lookup(subject);
         if (subject_t != null && subject_t.kind == TypeKind::Object) { return true; }
-        return tr.argument_types.length() == 0 || this.slice_answers_at(subject, tr, subst);
+        return arguments.length() == 0 || this.slice_answers_at(subject, trait_def, arguments, subst);
     }
 
     /// The traits `answered_through_slice` accepts, those this program's
@@ -394,6 +400,7 @@ type struct TraitChecker {
     /// (`MonoCallSpecializer::object_default_method`).
     object_implements_trait(&this, object: ObjectType*, trait_def: DefId) -> boolean {
         if (this.generic_registry == null) { return false; }
+        if (this.generic_registry.heads_from_hir) { return this.object_has_recorded(object, trait_def); }
         if (!this.object_reaches_trait(object, trait_def)) { return false; }
         mut declaring: DefId = DefId::invalid();
         return this.object_bound_blocker(trait_def, &declaring) == null;
@@ -534,7 +541,7 @@ type struct TraitChecker {
             const tr: const TraitRef* = &bound.trait_refs[ri];
             // A bound refused where it is written is reported there.
             if (tr.path.length() == 0 || tr.refused) { continue; }
-            if (this.judged_by_type(subject, tr, subst)) {
+            if (this.judged_by_type(subject, tr.definition(), &tr.argument_types, subst)) {
                 if (!this.type_implements_trait(subject, tr.definition(), depth)) {
                     *out_subject = subject;
                     return tr;
@@ -575,7 +582,7 @@ type struct TraitChecker {
                 if (!this.thread_safe_structurally(subject)) { return tr; }
                 continue;
             }
-            if (this.judged_by_type(subject, tr, subst)) {
+            if (this.judged_by_type(subject, tr.definition(), &tr.argument_types, subst)) {
                 if (!this.type_implements_trait(subject, tr.definition(), depth)) { return tr; }
                 continue;
             }
@@ -584,7 +591,7 @@ type struct TraitChecker {
                 const arg: TypeRef = subst.apply(tr.argument_types[ai], this.arena);
                 if (!arg.is_valid() || this.arena.contains_generic_param(arg)) {
                     if (this.arena.contains_generic_param(subject) || this.generic_registry == null
-                            || this.generic_registry.heads_for(tr.definition(), subject, this.intern_table).length() > 0) {
+                            || this.generic_registry.has_head_for(tr.definition(), subject, this.intern_table)) {
                         return null;
                     }
                     return tr;
@@ -1098,7 +1105,7 @@ type struct TraitChecker {
     type_satisfies_opaque_bound(&this, ty: TypeRef, trait_name: DefId) -> boolean {
         if (this.type_implements_trait(ty, trait_name, 0)) { return true; }
         if (this.generic_registry == null) { return false; }
-        return this.generic_registry.heads_for(trait_name, ty, this.intern_table).length() > 0;
+        return this.generic_registry.has_head_for(trait_name, ty, this.intern_table);
     }
 
     /// When sema's call-site method lookup misses on a spec'd type, we want
@@ -1207,7 +1214,7 @@ type struct TraitChecker {
             const written: TypeRef = this.written_bound_subject(&bounds[bi], subst);
             const step: i32 = this.step_depth(asking, written, depth);
             if (written.is_valid() && !this.arena.contains_generic_param(written)
-                    && this.bound_step_spent(&bounds[bi], step)) {
+                    && this.bound_step_spent(bounds[bi].span, step)) {
                 return false;
             }
             if (this.unmet_written_trait(&bounds[bi], subst, step, &unmet_subject) != null) { return false; }
@@ -1226,7 +1233,7 @@ type struct TraitChecker {
             const concrete: TypeRef = this.lookup_subst_for_param(bound.subject_param(), subst);
             if (!concrete.is_valid()) { continue; }
             const step: i32 = this.step_depth(asking, concrete, depth);
-            if (this.bound_step_spent(bound, step)) { return false; }
+            if (this.bound_step_spent(bound.span, step)) { return false; }
             if (this.unmet_parameter_trait(bound, concrete, subst, step) != null) { return false; }
         }
         return true;
@@ -1307,7 +1314,7 @@ type struct TraitChecker {
             const trait_def: DefId = trait_ref.definition();
             const has: boolean = if (names_parameter) {
                 this.is_structural_marker(trait_def)
-                    || this.generic_registry.heads_for(trait_def, member, this.intern_table).length() > 0
+                    || this.generic_registry.has_head_for(trait_def, member, this.intern_table)
             } else {
                 this.type_implements_trait(member, trait_def, 0)
             };

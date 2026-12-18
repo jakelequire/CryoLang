@@ -60,10 +60,10 @@ import compiler::ast::statement::{ Stmt, StmtKind };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::diag::suggestion::{ Applicability, Suggestion };
 import compiler::ast::node_locator::{ annotation_span };
 import compiler::resolver::const_table::{ ConstEval, FoldedInteger };
 import compiler::declarations::conformance::{ DeclaredMethod, ImplementationConformance };
+import compiler::declarations::conflicts::{ ConflictRefusals, DerivedEntry };
 import compiler::declarations::refusals::{ DeclarationRefusals, HeadSpelling, ParameterSpelling, SignatureOwner };
 import compiler::declarations::variant_tags::{ VariantTags };
 import compiler::resolver::intern_table::{ InternTable };
@@ -1749,39 +1749,23 @@ type struct TypeResolutionPasses {
                 ctx.generic_registry.register_coherence_head(&coh_key, decl)
             } else { null };
             if (prior != null) {
-                const c_leaf: SymbolStr =
-                    TypeResolutionPasses::extract_trait_leaf(node.trait_annotation);
-                const tname: string = ctx.intern_table.resolve(c_leaf);
-                const gname: string = ctx.intern_table.resolve(canonical_target);
-                mut cd: Diagnostic = Diagnostic::error(ErrorCode::E0308_CONFLICTING_TRAIT_IMPL,
-                    fmt::format("conflicting implementations of trait `%s` for type `%s`: a trait may be implemented at most once per type, including across modules",
-                           tname, gname));
-                cd = cd.at(decl.span);
                 // One of the two a `with [...]` entry generated: the entry
                 // is the other implementation, and deleting it keeps the
-                // written one.
+                // written one.  A format's trait listed in the clause
+                // derives the trait it is derived through; the entry is what
+                // the clause wrote, and where.
                 const prior_block: ImplBlock* = DeclarationNode::impl_of(prior);
-                const derived: ImplBlock* = if (node.derived_removal.has_location()) {
-                    node
-                } else {
-                    if (prior_block != null && prior_block.derived_removal.has_location()) { prior_block } else { null }
-                };
-                if (derived != null) {
-                    // A format's trait listed in the clause derives the
-                    // trait it is derived through; the entry is what the
-                    // clause wrote, and where.
-                    const entry: TypeAnnotation* = if (derived.derived_entry != null) {
-                        derived.derived_entry
-                    } else { derived.trait_annotation };
-                    const listed: string = if (derived.derived_entry != null) {
-                        TypeAnnotation::spell(derived.derived_entry, ctx.intern_table)
-                    } else { tname };
-                    cd = cd.also_at(annotation_span(entry), "derived here");
-                    cd = cd.suggest(Suggestion::single(derived.derived_removal, "",
-                        f"remove `{listed}` from the `with` clause, keeping the implementation written by hand",
-                        Applicability::MachineApplicable));
+                const derived: ImplBlock* = if (node.derived_removal.has_location() || prior_block == null) { node } else { prior_block };
+                mut asked: Option<DerivedEntry> = Option::None;
+                if (derived.derived_removal.has_location()) {
+                    const entry: TypeAnnotation* = if (derived.derived_entry != null) { derived.derived_entry } else { derived.trait_annotation };
+                    asked = Option::Some(DerivedEntry {
+                        listed: TypeAnnotation::spell(entry, ctx.intern_table), written: annotation_span(entry), removal: derived.derived_removal,
+                    });
                 }
-                ctx.emit_diagnostic(cd);
+                const refusals: ConflictRefusals = ConflictRefusals { ctx: ctx };
+                refusals.implemented_twice(ctx.intern_table.resolve(TypeResolutionPasses::extract_trait_leaf(node.trait_annotation)),
+                    ctx.intern_table.resolve(canonical_target), decl.span, &asked);
             } else {
                 // Not a second copy of one head, so ask whether an earlier
                 // head under the same (trait, target) key OVERLAPS it: some
@@ -1801,7 +1785,9 @@ type struct TypeResolutionPasses {
                     }
                 }
                 if (over != null) {
-                    TypeResolutionPasses::report_overlap(decl, node, over, ctx);
+                    const refusals: ConflictRefusals = ConflictRefusals { ctx: ctx };
+                    refusals.implementations_overlap(TypeAnnotation::spell(node.trait_annotation, ctx.intern_table),
+                        node.spell_head(ctx.intern_table), DeclarationNode::impl_of(over).spell_head(ctx.intern_table), decl.span, over.span);
                 }
             }
             ctx.generic_registry.mark_overlap_checked(node.trait_def, decl);
@@ -1818,30 +1804,6 @@ type struct TypeResolutionPasses {
             ctx.decl_index.impl_owner(node, ctx.type_arena, "type_resolution/register impl methods"),
             node.methods, &head, &node.trait_arg_types, ctx.intern_table, arena,
             "type_resolution/register impl methods");
-    }
-
-    /// E0308 at `decl`, the head `node`, for overlapping `over`, a head of
-    /// the same trait checked before it.
-    static report_overlap(decl: DeclarationNode*, node: ImplBlock*, over: DeclarationNode*,
-                          ctx: mut CompilationContext*) -> void {
-        const this_head: string = node.spell_head(ctx.intern_table);
-        const that_head: string = DeclarationNode::impl_of(over).spell_head(ctx.intern_table);
-        const trait_spelt: string = TypeAnnotation::spell(node.trait_annotation, ctx.intern_table);
-        // Two heads spelled alike differ only in their where-clauses, and
-        // that is the sentence.
-        const msg: string = if (this_head == that_head) {
-            fmt::format("conflicting implementations of trait `%s`: two `%s` heads differ only in their where-clauses, which do not separate them - a type satisfying both bounds would select both",
-                trait_spelt, this_head).into_raw()
-        } else {
-            fmt::format("conflicting implementations of trait `%s`: `%s` overlaps `%s`, so a type both heads accept would select both",
-                trait_spelt, this_head, that_head).into_raw()
-        };
-        mut od: Diagnostic = Diagnostic::error(ErrorCode::E0308_CONFLICTING_TRAIT_IMPL, msg);
-        od = od.at_with_label(decl.span, "this implementation");
-        od = od.also_at(over.span, "overlaps this one");
-        od = od.with_note(
-            "two implementations of one trait must not both accept any type; a where-clause keeps two heads apart only where they meet at one named type that does not meet it, so make the targets disjoint or keep one implementation");
-        ctx.emit_diagnostic(od);
     }
 
     /// Whether two heads of one trait that unify, `block` and `other`, are
@@ -3514,7 +3476,7 @@ type struct TypeResolutionPasses {
                         // error, and the intrinsic is reached as
                         // `intrinsics::ptr_diff` like every declaration.
                         ctx.decl_index.mark_intrinsic(i_entry,
-                            TypeResolutionPasses::claim_intrinsic(node.name, decl.span, ctx));
+                            TypeResolutionPasses::claim_intrinsic(node.name, decl.name_span, ctx));
                         // Intrinsics are always public (an intrinsic
                         // carries no visibility); record it explicitly so
                         // the verdict is stated rather than inherited from

@@ -1,0 +1,593 @@
+/// The checks of the program's implementations against each other, on HIR:
+/// no trait is implemented twice for a type, whatever implements a trait
+/// implements what the trait requires, of the type and of its associated types, and no type has two methods a call
+/// could not tell apart.  They read the heads the head stage recorded, in
+/// the order it recorded them, and record nothing.
+
+namespace compiler::declarations::coherence;
+
+import compiler::declarations::conflicts::{ ConflictRefusals, DerivedEntry, MethodPlace };
+import compiler::declarations::heads::{ ImplementationHead, RecordedHead };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::expression::{ HirLocalKind, HirParameter };
+import compiler::hir::ids::{ OwnerId };
+import compiler::hir::item::{ HirImplementation, HirItemKind, HirSignature, HirTraitReference };
+import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
+import compiler::hir::types::{ HirTypeKind, Mutability };
+import compiler::hir::written_types;
+import compiler::resolver::res::{ DefId };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::generic_registry::{ HeadBound, HeadTerms, TemplateEntry, TraitImplHead };
+import compiler::types::head_unifier::{ HeadUnifier };
+import compiler::types::hir_resolver;
+import compiler::types::resolver::{ ResolutionContext };
+import compiler::types::substitution::{ TypeSubstitution };
+import compiler::types::trait_checker::{ TraitChecker };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::types::user_defined::{ TraitType };
+
+/// An implementation of no trait, read.
+type struct InherentBlock {
+    owner:                  OwnerId;
+    head:                   ImplementationHead;
+    parameters:             [TypeRef];
+    /// Whether the head is for every instance of its type: the arguments it
+    /// writes are parameters of its own, each once.
+    accepts_every_instance: boolean;
+}
+
+/// A method every instance of a type has, and the block that declares it;
+/// none for one the type's body declares.
+type struct SharedMethod {
+    method: OwnerId;
+    block:  Option<i64>;
+}
+
+type struct CoherenceChecks {
+    ctx:      mut CompilationContext*;
+    program:  &HirProgram;
+    refusals: ConflictRefusals;
+    checker:  TraitChecker;
+    heads:    &[RecordedHead];
+
+    /// Check the implementations of `program`, those of a trait at `heads`;
+    /// whether none was refused.
+    static run(ctx: mut CompilationContext*, program: &HirProgram, heads: &[RecordedHead]) -> boolean {
+        const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        const checks: CoherenceChecks = CoherenceChecks {
+            ctx: ctx, program: program, refusals: ConflictRefusals { ctx: ctx },
+            checker: TraitChecker::new(ctx.type_arena, ctx.generic_registry, ctx.intern_table, ctx.diagnostics, ctx.type_resolver),
+            heads: heads,
+        };
+        for (mut i: i64 = 0; i < heads.length(); i++) {
+            match (&program.owner(heads[i].implementation).item.kind) {
+                HirItemKind::Implementation(declared) => {
+                    match (&checks.head_at(i).terms) {
+                        Option::Some(terms) => { checks.implementation(i, &declared, &terms); }
+                        Option::None        => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+        checks.inherent_blocks();
+        return ctx.diagnostics.errors_since(snapshot) == 0;
+    }
+
+    private head_at(&this, at: i64) -> const TraitImplHead* {
+        return this.ctx.generic_registry.recorded_head(this.heads[at].for_every_type, this.heads[at].position);
+    }
+
+    private implementation(&this, at: i64, declared: &HirImplementation, terms: &HeadTerms) -> void {
+        const head: const TraitImplHead* = this.head_at(at);
+        const owner: &HirOwner = this.program.owner(this.heads[at].implementation);
+        if (this.checker.is_primitive_trait(head.trait_id)) {
+            this.refusals.primitive_trait_implemented(head.trait_id, match (&declared.implemented) {
+                Option::Some(reference) => { reference.span }
+                Option::None            => { owner.item.span }
+            });
+            return;
+        }
+        this.conflicts(at, head, terms);
+        const target_span: SourceSpan = owner.type_at(declared.target).span;
+        this.supertraits(head, terms, target_span);
+        this.associated_bounds(head, terms, target_span);
+    }
+
+    // ---- Two implementations of one trait ----
+
+    /// Refuse the head at `at` beside one recorded before it that is the
+    /// same head, else beside the first recorded before it that it meets at
+    /// a type the where-clauses of both accept.
+    private conflicts(&this, at: i64, head: const TraitImplHead*, terms: &HeadTerms) -> void {
+        mut met: i64 = -1;
+        for (mut i: i64 = 0; i < at; i++) {
+            const earlier: const TraitImplHead* = this.head_at(i);
+            if (earlier.trait_id != head.trait_id) { continue; }
+            // Heads filed under two declarations are for no type in common.
+            if (earlier.target.is_valid() && head.target.is_valid() && earlier.target != head.target) { continue; }
+            match (&earlier.terms) {
+                Option::Some(other) => {
+                    if (head.target.is_valid() && this.same_head(terms, &other)) {
+                        this.refuse_second(at, i);
+                        return;
+                    }
+                    if (met < 0 && this.overlap(terms, &other)) { met = i; }
+                }
+                Option::None => { }
+            }
+        }
+        if (met < 0) { return; }
+        const owner: &HirOwner = this.program.owner(this.heads[at].implementation);
+        const other: &HirOwner = this.program.owner(this.heads[met].implementation);
+        this.refusals.implementations_overlap(this.spelled_trait(owner), this.spelled_head(owner), this.spelled_head(other),
+            owner.item.span, other.item.span);
+    }
+
+    private refuse_second(&this, at: i64, first: i64) -> void {
+        const owner: &HirOwner = this.program.owner(this.heads[at].implementation);
+        const head: const TraitImplHead* = this.head_at(at);
+        mut derived: Option<DerivedEntry> = this.derived_entry(owner);
+        if (derived.is_none()) { derived = this.derived_entry(this.program.owner(this.heads[first].implementation)); }
+        this.refusals.implemented_twice(this.ctx.intern_table.shown(this.ctx.defs.leaf_of(head.trait_id)),
+            this.ctx.type_arena.resolve_display_name(head.target), owner.item.span, &derived);
+    }
+
+    /// The `with [...]` entry that asked for the implementation `owner`;
+    /// none for one written.
+    private derived_entry(&this, owner: &HirOwner) -> Option<DerivedEntry> {
+        match (&owner.item.kind) {
+            HirItemKind::Implementation(declared) => {
+                match (&declared.derived) {
+                    Option::Some(derivation) => {
+                        return match (&derivation.through) {
+                            Option::Some(entry) => { Option::Some(DerivedEntry {
+                                listed: owner.spelled_trait(&entry, this.ctx), written: entry.span, removal: derivation.removal,
+                            }) }
+                            Option::None => {
+                                match (&declared.implemented) {
+                                    Option::Some(entry) => { Option::Some(DerivedEntry {
+                                        listed: owner.spelled_trait(&entry, this.ctx), written: entry.span, removal: derivation.removal,
+                                    }) }
+                                    Option::None => { Option::None }
+                                }
+                            }
+                        };
+                    }
+                    Option::None => { return Option::None; }
+                }
+            }
+            _ => { return Option::None; }
+        }
+    }
+
+    /// Whether two heads of one trait differ in nothing but the names of
+    /// their own parameters, their where-clauses included.
+    private same_head(&this, first: &HeadTerms, second: &HeadTerms) -> boolean {
+        if (first.parameters.length() != second.parameters.length() || first.bounds.length() != second.bounds.length()) { return false; }
+        const renamed: TypeSubstitution = TypeSubstitution::from_params(&first.parameters, &second.parameters);
+        if (!this.same_type(&renamed, first.subject, second.subject)
+                || !this.same_types(&renamed, &first.trait_arguments, &second.trait_arguments)) {
+            return false;
+        }
+        for (mut i: i64 = 0; i < first.bounds.length(); i++) {
+            const a: &HeadBound = &first.bounds[i];
+            const b: &HeadBound = &second.bounds[i];
+            if (a.definition != b.definition || !this.same_type(&renamed, a.subject, b.subject)
+                    || !this.same_types(&renamed, &a.trait_arguments, &b.trait_arguments)
+                    || !this.same_types(&renamed, &a.associated, &b.associated)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private same_type(&this, renamed: &TypeSubstitution, first: TypeRef, second: TypeRef) -> boolean {
+        return first.is_valid() && renamed.apply_without_demand(first, this.ctx.type_arena) == second;
+    }
+
+    private same_types(&this, renamed: &TypeSubstitution, first: &[TypeRef], second: &[TypeRef]) -> boolean {
+        if (first.length() != second.length()) { return false; }
+        for (mut i: i64 = 0; i < first.length(); i++) {
+            if (!this.same_type(renamed, first[i], second[i])) { return false; }
+        }
+        return true;
+    }
+
+    /// Whether some type could select both heads of one trait.  Each head's
+    /// parameters stand for any type, so `Show for Wrap<T>` and `Show for
+    /// Wrap<i32>` overlap, and the trait's arguments are unified with the
+    /// type, so `From<i8> for u64` and `From<u8> for u64` do not.
+    ///
+    /// A where-clause keeps two heads apart only where they meet at one
+    /// type alone, every parameter of both fixed, and that type fails the
+    /// clause of one: `From<E> for Report where E: Error` beside `From<T>
+    /// for T` meet only at `From<Report> for Report`, which needs `Report:
+    /// Error`.  A parameter left free stands for any type, and bounds on it
+    /// are never told apart.
+    private overlap(&this, first: &HeadTerms, second: &HeadTerms) -> boolean {
+        mut unifier: HeadUnifier = HeadUnifier::meeting(this.ctx.type_arena, &first.parameters, &second.parameters);
+        if (!unifier.unify_each(&first.trait_arguments, &second.trait_arguments)
+                || !unifier.unify(first.subject, second.subject)) {
+            return false;
+        }
+        if (!this.fixed(&unifier, &first.parameters) || !this.fixed(&unifier, &second.parameters)) { return true; }
+        const subject: TypeRef = unifier.resolved(first.subject);
+        // Where one head writes a projection, the type they meet at is not
+        // what the other alone says it is.
+        if (subject != unifier.resolved(second.subject) || this.ctx.type_resolver.reduce_projections(subject, false) != subject) {
+            return true;
+        }
+        const trait_arguments: [TypeRef] = this.ctx.type_resolver.settled(&first.trait_arguments, &unifier);
+        const none: [TypeRef] = [];
+        return this.checker.recorded_head_applies(first, &trait_arguments, &none, subject, 0)
+            && this.checker.recorded_head_applies(second, &trait_arguments, &none, subject, 0);
+    }
+
+    /// Whether each of `parameters` stands for one type.
+    private fixed(&this, unifier: &HeadUnifier, parameters: &[TypeRef]) -> boolean {
+        for (mut i: i64 = 0; i < parameters.length(); i++) {
+            if (unifier.is_open(parameters[i])) { return false; }
+        }
+        return true;
+    }
+
+    // ---- What a trait requires ----
+
+    /// Refuse the head `head` where its type does not implement each trait
+    /// its trait inherits, at the arguments the trait writes on it.  What
+    /// those inherit in turn is their implementations' to check.  Where the
+    /// type's arguments are the implementation's own parameters, some
+    /// implementation for such a type is enough: whether its where-clause
+    /// holds is known once they are.
+    private supertraits(&this, head: const TraitImplHead*, terms: &HeadTerms, at: SourceSpan) -> void {
+        // The type a head for every type is for is known where one asks.
+        if (!head.target.is_valid()) { return; }
+        const declared: TraitType* = this.ctx.type_resolver.recorded_trait(head.trait_id);
+        if (declared == null) { return; }
+        const open: boolean = this.ctx.type_arena.contains_generic_param(terms.subject);
+        for (mut i: i64 = 0; i < declared.supertraits.length(); i++) {
+            const required: TraitType* = this.ctx.type_resolver.recorded_trait(declared.supertraits[i].definition);
+            if (required == null) { continue; }
+            const written: [TypeRef] = this.ctx.type_resolver.recorded_supertrait_arguments(
+                head.trait_id, &terms.trait_arguments, terms.subject, &declared.supertraits[i]);
+            // What is written past the trait's parameters is its associated type.
+            const count: i64 = this.ctx.type_resolver.trait_parameter_count(declared.supertraits[i].definition);
+            mut arguments: [TypeRef] = [];
+            mut associated: [TypeRef] = [];
+            for (mut k: i64 = 0; k < written.length(); k++) {
+                if (k < count) { arguments.push(written[k]); } else { associated.push(written[k]); }
+            }
+            if (this.implements(terms, declared.supertraits[i].definition, &arguments, &associated, open)) { continue; }
+            this.refusals.supertrait_missing(this.ctx.type_resolver.message_display(head.target),
+                this.shown_trait(declared.supertraits[i].definition, &written),
+                this.shown_trait(head.trait_id, &terms.trait_arguments), at);
+        }
+    }
+
+    private shown_trait(&this, trait_def: DefId, arguments: &[TypeRef]) -> string {
+        return this.ctx.type_resolver.trait_message_display(this.ctx.decl_index.type_of_def(trait_def), arguments);
+    }
+
+    /// Whether the type `terms` is for implements `trait_def` at
+    /// `arguments`, its associated types `associated`; `open` when the type
+    /// names the implementation's parameters.
+    private implements(&this, terms: &HeadTerms, trait_def: DefId, arguments: &[TypeRef], associated: &[TypeRef], open: boolean) -> boolean {
+        // A structural marker has no implementation to find: the type's
+        // shape answers it, once its arguments are known.
+        if (this.checker.is_structural_marker(trait_def)) {
+            return open || this.checker.type_implements_trait(terms.subject, trait_def, 0);
+        }
+        if (!open) {
+            return this.checker.recorded_implementation(trait_def, arguments, associated, terms.subject, 0);
+        }
+        const candidates: [const TraitImplHead*] = this.ctx.generic_registry.recorded_candidates(trait_def, terms.subject);
+        for (mut i: i64 = 0; i < candidates.length(); i++) {
+            match (&candidates[i].terms) {
+                Option::Some(other) => {
+                    mut unifier: HeadUnifier = HeadUnifier::meeting(this.ctx.type_arena, &terms.parameters, &other.parameters);
+                    if (unifier.unify(terms.subject, other.subject) && unifier.unify_each(arguments, &other.trait_arguments)
+                            && (associated.is_empty() || unifier.unify_each(associated, &other.associated))) {
+                        return true;
+                    }
+                }
+                Option::None => { }
+            }
+        }
+        return false;
+    }
+
+    /// Refuse the head `head` where a type it binds an associated type of
+    /// its trait to does not implement what the trait writes on it.  One
+    /// that names the implementation's parameters is known once they are.
+    private associated_bounds(&this, head: const TraitImplHead*, terms: &HeadTerms, at: SourceSpan) -> void {
+        match (this.program.owner_of(this.ctx.defs.table_key(head.trait_id))) {
+            Option::Some(id) => {
+                match (&this.program.owner(id).item.kind) {
+                    HirItemKind::Trait(declared) => {
+                        for (mut i: i64 = 0; i < declared.associated_types.length() && i < terms.associated.length(); i++) {
+                            const given: TypeRef = terms.associated[i];
+                            if (!given.is_valid() || this.ctx.type_arena.contains_generic_param(given)) { continue; }
+                            const required: &[HirTraitReference] = &declared.associated_types[i].bounds;
+                            for (mut k: i64 = 0; k < required.length(); k++) {
+                                if (this.checker.type_implements_trait(given, required[k].definition, 0)) { continue; }
+                                this.refusals.associated_type_bound(declared.associated_types[i].name, head.trait_id, given,
+                                    required[k].definition, at);
+                            }
+                        }
+                    }
+                    _ => { }
+                }
+            }
+            Option::None => { }
+        }
+    }
+
+    // ---- Two methods of one name ----
+
+    /// Refuse a method of an implementation of no trait beside another some
+    /// instance of its type would have too.
+    private inherent_blocks(&this) -> void {
+        mut blocks: [InherentBlock] = [];
+        const order: &[u32] = &this.ctx.module_graph.topo_order;
+        for (mut i: i64 = 0; i < order.length(); i++) {
+            match (this.program.module_at(order[i])) {
+                Option::Some(module_) => { this.read_blocks(module_, &blocks); }
+                Option::None          => { }
+            }
+        }
+        for (mut i: i64 = 0; i < blocks.length(); i++) {
+            if (blocks[i].accepts_every_instance) { this.identical_methods(&blocks, i); }
+            this.overlapping_methods(&blocks, i);
+        }
+    }
+
+    /// Read each inherent block of `module_` into `blocks`, and check the
+    /// methods each type's body declares against each other.
+    private read_blocks(&this, module_: &HirModule, blocks: mut &[InherentBlock]) -> void {
+        for (mut i: i64 = 0; i < module_.items.length(); i++) {
+            const owner: &HirOwner = this.program.owner(module_.items[i]);
+            match (&owner.item.kind) {
+                HirItemKind::Implementation(declared) => {
+                    if (declared.implemented.is_some()) { continue; }
+                    const head: ImplementationHead = ImplementationHead::read(this.ctx, this.program, owner, &declared);
+                    if (!head.owner_type.is_valid()) { continue; }
+                    mut parameters: [TypeRef] = [];
+                    for (mut k: i64 = 0; k < declared.generics.length(); k++) {
+                        parameters.push(head.scope.lookup_binding(declared.generics[k].symbol));
+                    }
+                    mut every: boolean = true;
+                    for (mut k: i64 = 0; k < head.arguments.length(); k++) {
+                        if (!parameters.contains(&head.arguments[k])) { every = false; }
+                        for (mut j: i64 = 0; j < k; j++) {
+                            if (head.arguments[j] == head.arguments[k]) { every = false; }
+                        }
+                    }
+                    blocks.push(InherentBlock {
+                        owner: module_.items[i], head: head, parameters: parameters, accepts_every_instance: every,
+                    });
+                }
+                HirItemKind::Struct(_) | HirItemKind::Union(_) => {
+                    mut shared: [SharedMethod] = [];
+                    this.collect(&this.methods_in(module_.items[i]), Option::None, &shared);
+                    this.refuse_identical(blocks, &shared, 0);
+                }
+                _ => { }
+            }
+        }
+    }
+
+    /// Refuse a method of the block at `at`, which is for every instance,
+    /// that takes the same parameters as one of its name every instance
+    /// already has: from the type's body, an earlier block, or the block
+    /// itself.
+    private identical_methods(&this, blocks: &[InherentBlock], at: i64) -> void {
+        mut shared: [SharedMethod] = [];
+        this.collect(&this.body_methods(blocks[at].head.owner_type), Option::None, &shared);
+        for (mut i: i64 = 0; i < at; i++) {
+            if (blocks[i].accepts_every_instance && blocks[i].head.owner_type == blocks[at].head.owner_type) {
+                this.collect(&this.methods_in(blocks[i].owner), Option::Some(i), &shared);
+            }
+        }
+        const first_checked: i64 = shared.length();
+        this.collect(&this.methods_in(blocks[at].owner), Option::Some(at), &shared);
+        this.refuse_identical(blocks, &shared, first_checked);
+    }
+
+    /// Refuse each method of `shared` from `first_checked` on that is
+    /// identical to one before it.
+    private refuse_identical(&this, blocks: &[InherentBlock], shared: &[SharedMethod], first_checked: i64) -> void {
+        for (mut i: i64 = first_checked; i < shared.length(); i++) {
+            for (mut k: i64 = 0; k < i; k++) {
+                if (!this.identical(blocks, &shared[k], &shared[i])) { continue; }
+                this.refusals.identical_methods(this.ctx.resolve_str(this.program.owner(shared[i].method).item.name),
+                    this.place(shared[i].method), this.place(shared[k].method));
+                break;
+            }
+        }
+    }
+
+    private collect(&this, methods: &[OwnerId], block: Option<i64>, shared: mut &[SharedMethod]) -> void {
+        for (mut i: i64 = 0; i < methods.length(); i++) { shared.push(SharedMethod { method: methods[i], block: block }); }
+    }
+
+    /// Whether two methods share their name, the number of type parameters
+    /// of their own, and whether they are static, and take the same types.
+    private identical(&this, blocks: &[InherentBlock], first: &SharedMethod, second: &SharedMethod) -> boolean {
+        const a: &HirOwner = this.program.owner(first.method);
+        const b: &HirOwner = this.program.owner(second.method);
+        if (a.item.name != b.item.name) { return false; }
+        match (&a.item.kind) {
+            HirItemKind::Function(f) => {
+                match (&b.item.kind) {
+                    HirItemKind::Function(g) => {
+                        return f.is_static == g.is_static && f.generics.length() == g.generics.length()
+                            && this.take_alike(&this.parameter_types(blocks, a, &f, first.block), &this.parameter_types(blocks, b, &g, second.block));
+                    }
+                    _ => { return false; }
+                }
+            }
+            _ => { return false; }
+        }
+    }
+
+    /// Whether two lists of parameter types are the same, each type known.
+    private take_alike(&this, first: &[TypeRef], second: &[TypeRef]) -> boolean {
+        if (first.length() != second.length()) { return false; }
+        for (mut i: i64 = 0; i < first.length(); i++) {
+            if (!first[i].is_valid() || first[i] != second[i]) { return false; }
+        }
+        return true;
+    }
+
+    /// The types the parameters of `signature` but its receiver take, in
+    /// its type's own parameters: those of the block that declares it, at
+    /// `block`, stand for them through its head.
+    private parameter_types(&this, blocks: &[InherentBlock], owner: &HirOwner, signature: &HirSignature, block: Option<i64>) -> [TypeRef] {
+        mut scope: ResolutionContext = ResolutionContext::new("");
+        mut in_type: TypeSubstitution = TypeSubstitution::empty();
+        match (block) {
+            Option::Some(at) => {
+                scope = blocks[at].head.scope.clone();
+                const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(blocks[at].head.owner_type);
+                if (template != null) { in_type = TypeSubstitution::from_params(&blocks[at].head.arguments, &template.param_types); }
+            }
+            Option::None => { this.bind_body_scope(owner, &scope); }
+        }
+        this.ctx.type_resolver.bind_written_generics(&signature.generics, &scope);
+        mut types: [TypeRef] = [];
+        for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
+            const parameter: &HirParameter = &signature.parameters[i];
+            if (owner.local(parameter.local).kind == HirLocalKind::Receiver) { continue; }
+            types.push(match (parameter.parameter_type) {
+                Option::Some(written) => {
+                    in_type.apply_without_demand(this.ctx.type_resolver.resolve_written(this.program, owner, written, &scope), this.ctx.type_arena)
+                }
+                Option::None => { TypeRef::invalid() }
+            });
+        }
+        return types;
+    }
+
+    /// The parameters of the type whose body declares `method`, and `This`,
+    /// in `scope`.
+    private bind_body_scope(&this, method: &HirOwner, scope: mut &ResolutionContext) -> void {
+        const parent: DefId = this.ctx.defs.parent_of(method.item.definition);
+        match (this.program.owner_of(this.ctx.defs.table_key(parent))) {
+            Option::Some(id) => {
+                const arguments: [TypeRef] = this.ctx.type_resolver.bind_written_generics(this.program.owner(id).item.generics(), scope);
+                scope.set_this_type(this.ctx.type_resolver.owner_this_type(this.ctx.decl_index.type_of_def(parent), &arguments, scope));
+            }
+            Option::None => { }
+        }
+    }
+
+    /// Refuse a method of the block at `at` beside one of its name that the
+    /// type's body declares, when the block is for some instances, or that
+    /// an earlier block whose head meets its own declares, when either is.
+    private overlapping_methods(&this, blocks: &[InherentBlock], at: i64) -> void {
+        const block: &InherentBlock = &blocks[at];
+        const owner: &HirOwner = this.program.owner(block.owner);
+        const methods: [OwnerId] = this.methods_in(block.owner);
+        mut body: [OwnerId] = [];
+        if (!block.accepts_every_instance) { body = this.body_methods(block.head.owner_type); }
+        mut meeting: [i64] = [];
+        for (mut i: i64 = 0; i < at; i++) {
+            if (blocks[i].head.owner_type != block.head.owner_type
+                    || (block.accepts_every_instance && blocks[i].accepts_every_instance)) {
+                continue;
+            }
+            mut unifier: HeadUnifier = HeadUnifier::meeting(this.ctx.type_arena, &blocks[i].parameters, &block.parameters);
+            if (unifier.unify_each(&blocks[i].head.arguments, &block.head.arguments)) { meeting.push(i); }
+        }
+        for (mut m: i64 = 0; m < methods.length(); m++) {
+            const name: SymbolStr = this.program.owner(methods[m]).item.name;
+            const again: SourceSpan = this.place(methods[m]).name_span;
+            match (this.named(&body, name)) {
+                Option::Some(first) => {
+                    this.refusals.method_in_body(this.ctx.resolve_str(name), this.ctx.resolve_str(owner.item.name), again,
+                        this.place(first).name_span);
+                    continue;
+                }
+                Option::None => { }
+            }
+            for (mut i: i64 = 0; i < meeting.length(); i++) {
+                match (this.named(&this.methods_in(blocks[meeting[i]].owner), name)) {
+                    Option::Some(first) => {
+                        this.refusals.method_in_overlapping_block(this.ctx.resolve_str(name), this.spelled_head(owner),
+                            this.spelled_head(this.program.owner(blocks[meeting[i]].owner)), again, this.place(first).name_span);
+                        break;
+                    }
+                    Option::None => { }
+                }
+            }
+        }
+    }
+
+    /// The methods the body of the type `owner_type` declares.
+    private body_methods(&this, owner_type: TypeRef) -> [OwnerId] {
+        const declared: DefId = this.ctx.decl_index.def_of(owner_type, this.ctx.type_arena);
+        if (!declared.is_valid()) { return []; }
+        return match (this.program.owner_of(this.ctx.defs.table_key(declared))) {
+            Option::Some(id) => { this.methods_in(id) }
+            Option::None     => { [] }
+        };
+    }
+
+    /// The methods among the members of the item `owner`.
+    private methods_in(&this, owner: OwnerId) -> [OwnerId] {
+        mut methods: [OwnerId] = [];
+        const members: &Slice<OwnerId> = this.program.owner(owner).item.members();
+        for (mut i: i64 = 0; i < members.length(); i++) {
+            match (&this.program.owner(members[i]).item.kind) {
+                HirItemKind::Function(_) => { methods.push(members[i]); }
+                _                        => { }
+            }
+        }
+        return methods;
+    }
+
+    private named(&this, methods: &[OwnerId], name: SymbolStr) -> Option<OwnerId> {
+        for (mut i: i64 = 0; i < methods.length(); i++) {
+            if (this.program.owner(methods[i]).item.name == name) { return Option::Some(methods[i]); }
+        }
+        return Option::None;
+    }
+
+    private place(&this, method: OwnerId) -> MethodPlace {
+        const owner: &HirOwner = this.program.owner(method);
+        return MethodPlace { definition: owner.item.definition, name_span: owner.item.name_span };
+    }
+
+    // ---- Heads as written ----
+
+    private spelled_trait(&this, owner: &HirOwner) -> string {
+        return match (&owner.item.kind) {
+            HirItemKind::Implementation(declared) => {
+                match (&declared.implemented) {
+                    Option::Some(implemented) => { owner.spelled_trait(&implemented, this.ctx) }
+                    Option::None              => { "" }
+                }
+            }
+            _ => { "" }
+        };
+    }
+
+    /// The head of the implementation `owner` as its writer spells it: its
+    /// trait, when it has one, and its target.
+    private spelled_head(&this, owner: &HirOwner) -> string {
+        const implemented: string = this.spelled_trait(owner);
+        const before: string = if (implemented.length() == 0) { "" } else { implemented + " for " };
+        return match (&owner.item.kind) {
+            HirItemKind::Implementation(declared) => {
+                match (&owner.type_at(declared.target).kind) {
+                    HirTypeKind::Reference(referent, Mutability::Mutable) => { before + "mut &" + owner.spelled_type(referent, this.ctx) }
+                    _ => { before + owner.spelled_type(declared.target, this.ctx) }
+                }
+            }
+            _ => { before }
+        };
+    }
+}
