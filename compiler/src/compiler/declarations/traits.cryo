@@ -1,0 +1,84 @@
+/// What each trait declares that a written type can name, on HIR: the names
+/// of its associated types and the traits it inherits with the arguments it
+/// gives them, recorded on the trait's arena type.  It runs before any head
+/// or signature is read, so `I::Item` and `This::Item` have their answer
+/// there, whichever module declares the trait.
+
+namespace compiler::declarations::traits;
+
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::item::{ HirItemKind, HirTrait };
+import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
+import compiler::resolver::res::{ DefId };
+import compiler::types::{ TypeKind };
+import compiler::types::hir_resolver;
+import compiler::types::resolver::{ ResolutionContext };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::types::user_defined::{ Supertrait, TraitType };
+
+type struct TraitDeclarations {
+    /// Record every trait of `program`; whether none was refused.  Every
+    /// trait's associated types are recorded before any supertrait's
+    /// arguments are read, which may name them.
+    static run(ctx: mut CompilationContext*, program: &HirProgram) -> boolean {
+        const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        TraitDeclarations::each_trait(ctx, program, false);
+        TraitDeclarations::each_trait(ctx, program, true);
+        return ctx.diagnostics.errors_since(snapshot) == 0;
+    }
+
+    private static each_trait(ctx: mut CompilationContext*, program: &HirProgram, supertraits: boolean) -> void {
+        const order: &[u32] = &ctx.module_graph.topo_order;
+        for (mut i: i64 = 0; i < order.length(); i++) {
+            match (program.module_at(order[i])) {
+                Option::Some(module_) => { TraitDeclarations::module_traits(ctx, program, module_, supertraits); }
+                Option::None          => { }
+            }
+        }
+    }
+
+    private static module_traits(ctx: mut CompilationContext*, program: &HirProgram, module_: &HirModule, supertraits: boolean) -> void {
+        for (mut i: i64 = 0; i < module_.items.length(); i++) {
+            const owner: &HirOwner = program.owner(module_.items[i]);
+            match (&owner.item.kind) {
+                HirItemKind::Trait(declared) => {
+                    const recorded: Type* = ctx.type_arena.lookup(ctx.decl_index.type_of_def(owner.item.definition));
+                    if (recorded == null || recorded.kind != TypeKind::Trait) { continue; }
+                    if (supertraits) {
+                        TraitDeclarations::supertraits(ctx, program, owner, &declared, recorded.as_trait());
+                    } else {
+                        for (mut k: i64 = 0; k < declared.associated_types.length(); k++) {
+                            recorded.as_trait().add_assoc_type(declared.associated_types[k].name);
+                        }
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+
+    /// The arguments a trait gives each trait it inherits, in its own
+    /// parameters and `This`: those it writes, then the defaults of those it
+    /// leaves out.
+    private static supertraits(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner, declared: &HirTrait,
+                               recorded: mut TraitType*) -> void {
+        const this_type: TypeRef = ctx.type_arena.this_placeholder(ctx.intern_table.intern("This"));
+        mut scope: ResolutionContext = ResolutionContext::new("");
+        ctx.type_resolver.bind_written_generics(&declared.generics, &scope);
+        scope.set_this_type(this_type);
+        for (mut i: i64 = 0; i < declared.bases.length(); i++) {
+            const definition: DefId = declared.bases[i].definition;
+            if (!definition.is_valid()) { continue; }
+            mut written: [TypeRef] = [];
+            for (mut k: i64 = 0; k < declared.bases[i].arguments.length(); k++) {
+                written.push(ctx.type_resolver.resolve_written(program, owner, declared.bases[i].arguments[k], &scope));
+            }
+            recorded.add_supertrait(Supertrait {
+                definition: definition,
+                arguments:  ctx.type_resolver.written_trait_arguments(program, definition, written, this_type),
+            });
+        }
+    }
+}

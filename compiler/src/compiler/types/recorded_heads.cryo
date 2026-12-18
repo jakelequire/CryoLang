@@ -1,0 +1,234 @@
+/// The associated types of a type, read off what the declaration stages
+/// recorded: each implementation's head (`HeadTerms`) and each trait's
+/// supertraits (`TraitType.supertraits`).  Nothing here reads a declaration.
+
+namespace compiler::types::recorded_heads;
+
+import compiler::resolver::res::{ DefId };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::{ TypeKind };
+import compiler::types::generic_registry::{ HeadBound, HeadTerms, TemplateEntry };
+import compiler::types::head_unifier::{ HeadUnifier };
+import compiler::types::resolver::{ TypeResolver };
+import compiler::types::substitution::{ TypeSubstitution };
+import compiler::types::trait_checker::{ BOUND_STEP_BUDGET };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::types::user_defined::{ TraitType };
+
+/// An associated type of a trait: its trait and its position there.
+type struct AssociatedType {
+    declared_in: DefId;
+    slot:        i64;
+}
+
+/// What an implementation gives its trait for one type: its head's terms
+/// with the head's parameters bound.  One that still names a parameter
+/// nothing binds is invalid.
+type struct SelectedHead {
+    trait_arguments: [TypeRef];
+    associated:      [TypeRef];
+}
+
+implement struct TypeResolver {
+    /// The trait type of `trait_def`; null when it names no trait.
+    recorded_trait(&this, trait_def: DefId) -> TraitType* {
+        const t: Type* = this.arena.lookup(this.decl_index.type_of_def(trait_def));
+        if (t == null || t.kind != TypeKind::Trait) { return null; }
+        return t.as_trait();
+    }
+
+    /// The associated type `member` of `trait_def` or of a trait it
+    /// inherits; none when none of them declares one.  The name layer
+    /// refuses a member two of them declare.
+    recorded_associated_type(&this, trait_def: DefId, member: SymbolStr) -> Option<AssociatedType> {
+        mut open: [DefId] = [];
+        return this.associated_type_along(trait_def, member, &open);
+    }
+
+    private associated_type_along(&this, trait_def: DefId, member: SymbolStr, open: mut &[DefId]) -> Option<AssociatedType> {
+        const declared: TraitType* = this.recorded_trait(trait_def);
+        if (declared == null || open.contains(&trait_def)) { return Option::None; }
+        for (mut i: i64 = 0; i < declared.assoc_type_names.length(); i++) {
+            if (declared.assoc_type_names[i] == member) {
+                return Option::Some(AssociatedType { declared_in: trait_def, slot: i });
+            }
+        }
+        open.push(trait_def);
+        for (mut i: i64 = 0; i < declared.supertraits.length(); i++) {
+            const found: Option<AssociatedType> = this.associated_type_along(declared.supertraits[i].definition, member, open);
+            if (found.is_some()) { return found; }
+        }
+        return Option::None;
+    }
+
+    /// The arguments the trait `trait_def`, given `arguments` for its own
+    /// parameters on `subject`, gives the trait `declaring` it is or
+    /// inherits, one for each of that trait's parameters; each invalid
+    /// where nothing fixes it.
+    recorded_trait_arguments(&this, trait_def: DefId, arguments: &[TypeRef], subject: TypeRef, declaring: DefId) -> [TypeRef] {
+        mut open: [DefId] = [];
+        mut along: [TypeRef] = [];
+        this.recorded_arguments_along(trait_def, arguments, subject, declaring, &open, &along);
+        mut given: [TypeRef] = [];
+        const count: i64 = this.trait_parameter_count(declaring);
+        for (mut i: i64 = 0; i < count; i++) { given.push(if (i < along.length()) { along[i] } else { TypeRef::invalid() }); }
+        return given;
+    }
+
+    /// `trait_def`'s arguments for its parameters and then its associated
+    /// types, `arguments`, carried to `declaring` along the supertraits
+    /// between them; whether a path reaches it.
+    private recorded_arguments_along(&this, trait_def: DefId, arguments: &[TypeRef], subject: TypeRef, declaring: DefId,
+                                     open: mut &[DefId], along: mut &[TypeRef]) -> boolean {
+        if (trait_def == declaring) {
+            along.append(arguments);
+            return true;
+        }
+        const declared: TraitType* = this.recorded_trait(trait_def);
+        if (declared == null || open.contains(&trait_def)) { return false; }
+        open.push(trait_def);
+        mut given: TypeSubstitution = TypeSubstitution::empty();
+        given.add(this.arena.this_placeholder(this.intern_table.intern("This")), subject);
+        const template: const TemplateEntry* = this.generic_registry.template_of(trait_def);
+        const count: i64 = this.trait_parameter_count(trait_def);
+        for (mut i: i64 = 0; i < count && i < arguments.length(); i++) {
+            if (arguments[i].is_valid()) { given.add(template.param_types[i], arguments[i]); }
+        }
+        for (mut i: i64 = 0; i < declared.supertraits.length(); i++) {
+            mut carried: [TypeRef] = [];
+            for (mut k: i64 = 0; k < declared.supertraits[i].arguments.length(); k++) {
+                carried.push(this.reduce_projections(
+                    given.apply_without_demand(declared.supertraits[i].arguments[k], this.arena), false));
+            }
+            if (this.recorded_arguments_along(declared.supertraits[i].definition, &carried, subject, declaring, open, along)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// How many parameters the trait `trait_def` declares.
+    trait_parameter_count(&this, trait_def: DefId) -> i64 {
+        const template: const TemplateEntry* = this.generic_registry.template_of(trait_def);
+        return if (template == null) { 0 } else { template.param_count };
+    }
+
+    /// The associated type `named` of `base`, taken at `trait_arguments`:
+    /// the type `base`'s implementation binds it to, or, where `base` is a
+    /// parameter or no recorded implementation answers, the projection that
+    /// stands for it.
+    project_recorded(&this, base: TypeRef, named: AssociatedType, trait_arguments: &[TypeRef]) -> TypeRef {
+        const base_type: Type* = this.arena.lookup(base);
+        const declared: TraitType* = this.recorded_trait(named.declared_in);
+        if (base_type == null || declared == null) { return TypeRef::invalid(); }
+        if (base_type.kind != TypeKind::GenericParam && base_type.kind != TypeKind::AssocProjection) {
+            const bound: TypeRef = this.recorded_member(base, named, trait_arguments);
+            if (bound.is_valid()) { return bound; }
+        }
+        return this.arena.create_assoc_projection(base, declared.assoc_type_names[named.slot],
+            this.decl_index.type_of_def(named.declared_in), trait_arguments, named.slot);
+    }
+
+    /// The type `base`'s recorded implementation of the trait at
+    /// `trait_arguments` (an invalid one fixes nothing) binds `named` to;
+    /// invalid when none does.  An object binds its trait's associated types
+    /// in its own arguments.
+    recorded_member(&this, base: TypeRef, named: AssociatedType, trait_arguments: &[TypeRef]) -> TypeRef {
+        const base_type: Type* = this.arena.lookup(base);
+        if (base_type == null) { return TypeRef::invalid(); }
+        if (base_type.kind == TypeKind::Object) {
+            mut open: [DefId] = [];
+            mut along: [TypeRef] = [];
+            this.recorded_arguments_along(base_type.as_object().trait_def, &base_type.as_object().args,
+                this.arena.this_placeholder(this.intern_table.intern("This")), named.declared_in, &open, &along);
+            const at: i64 = this.trait_parameter_count(named.declared_in) + named.slot;
+            return if (at < along.length()) { along[at] } else { TypeRef::invalid() };
+        }
+        match (this.selected_head(base, named.declared_in, trait_arguments)) {
+            Option::Some(selected) => {
+                return if (named.slot < selected.associated.length()) { selected.associated[named.slot] } else { TypeRef::invalid() };
+            }
+            Option::None => { return TypeRef::invalid(); }
+        }
+    }
+
+    /// What the recorded implementation of `trait_def` for `base` at
+    /// `trait_arguments` gives the trait, the first whose head is for them;
+    /// none when no head filed under `base`'s declaration is, and when the
+    /// question may not be asked (`GenericRegistry::open_question`).  A type
+    /// parameter has no implementation: its associated types are its
+    /// projections and its trait's arguments are not known.
+    private selected_head(&this, base: TypeRef, trait_def: DefId, trait_arguments: &[TypeRef]) -> Option<SelectedHead> {
+        if (this.arena.kind_of(base) == TypeKind::GenericParam || this.arena.kind_of(base) == TypeKind::AssocProjection) {
+            const declared: TraitType* = this.recorded_trait(trait_def);
+            if (declared == null) { return Option::None; }
+            mut symbolic: SelectedHead = SelectedHead { trait_arguments: [], associated: [] };
+            symbolic.trait_arguments.append(trait_arguments);
+            for (mut i: i64 = 0; i < declared.assoc_type_names.length(); i++) {
+                symbolic.associated.push(this.project_recorded(base, AssociatedType { declared_in: trait_def, slot: i }, trait_arguments));
+            }
+            return Option::Some(symbolic);
+        }
+        if (!this.generic_registry.open_question(base, trait_def, trait_arguments, BOUND_STEP_BUDGET)) { return Option::None; }
+        mut selected: Option<SelectedHead> = Option::None;
+        const heads: [i64] = this.generic_registry.head_positions(trait_def, this.generic_registry.impl_target_of(base));
+        for (mut i: i64 = 0; i < heads.length() && selected.is_none(); i++) {
+            match (&this.generic_registry.trait_heads[heads[i]].terms) {
+                Option::Some(terms) => { selected = this.head_selected_for(&terms, base, trait_arguments); }
+                Option::None        => { }
+            }
+        }
+        this.generic_registry.close_question();
+        return selected;
+    }
+
+    /// `terms` for `base` at `trait_arguments`; none when the head is not
+    /// for them.
+    private head_selected_for(&this, terms: &HeadTerms, base: TypeRef, trait_arguments: &[TypeRef]) -> Option<SelectedHead> {
+        mut unifier: HeadUnifier = HeadUnifier::selecting(this.arena, &terms.parameters);
+        if (!unifier.unify(terms.subject, base)) { return Option::None; }
+        for (mut i: i64 = 0; i < trait_arguments.length() && i < terms.trait_arguments.length(); i++) {
+            if (!trait_arguments[i].is_valid()) { continue; }
+            const given: TypeRef = this.reduce_projections(unifier.resolved(terms.trait_arguments[i]), false);
+            if (!unifier.unify(given, trait_arguments[i])) { return Option::None; }
+        }
+        for (mut i: i64 = 0; i < terms.bounds.length(); i++) { this.bind_by_bound(&terms.bounds[i], &unifier); }
+        return Option::Some(SelectedHead {
+            trait_arguments: this.settled(&terms.trait_arguments, &unifier),
+            associated:      this.settled(&terms.associated, &unifier),
+        });
+    }
+
+    /// Bind the parameters the bound `bound` names in its trait's arguments
+    /// to what its subject's own implementation gives there: `A` in `where
+    /// I: Iterator<A>` is `I`'s item once `I` is known.
+    private bind_by_bound(&this, bound: &HeadBound, unifier: mut &HeadUnifier) -> void {
+        if (unifier.is_open(bound.subject)) { return; }
+        const subject: TypeRef = this.reduce_projections(unifier.resolved(bound.subject), false);
+        const asked: [TypeRef] = this.settled(&bound.trait_arguments, unifier);
+        match (this.selected_head(subject, bound.definition, &asked)) {
+            Option::Some(selected) => {
+                for (mut i: i64 = 0; i < bound.trait_arguments.length() && i < selected.trait_arguments.length(); i++) {
+                    unifier.unify(bound.trait_arguments[i], selected.trait_arguments[i]);
+                }
+                for (mut i: i64 = 0; i < bound.associated.length() && i < selected.associated.length(); i++) {
+                    unifier.unify(bound.associated[i], selected.associated[i]);
+                }
+            }
+            Option::None => { }
+        }
+    }
+
+    /// Each of `types` with the head's parameters put in, reduced; invalid
+    /// where one is still open.
+    private settled(&this, types: &[TypeRef], unifier: &HeadUnifier) -> [TypeRef] {
+        mut known: [TypeRef] = [];
+        for (mut i: i64 = 0; i < types.length(); i++) {
+            known.push(if (!types[i].is_valid() || unifier.is_open(types[i])) { TypeRef::invalid() } else {
+                this.reduce_projections(unifier.resolved(types[i]), false)
+            });
+        }
+        return known;
+    }
+}

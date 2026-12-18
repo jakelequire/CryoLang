@@ -1,16 +1,18 @@
-/// The signature stage, on HIR: each module's alias targets, then the
-/// signature of each function the module declares, then of each method its
-/// structs, unions and implementations declare, each an entry in the
-/// declaration index under its definition, and what each trait requires,
-/// recorded on the trait's arena type.  It runs once every type
-/// and template is declared, module by module in the order the declaration
-/// stages walk them, a module's aliases before its signatures, so a
-/// signature reads any alias its module or an earlier one declares.
+/// The signature stage, on HIR: the signature of each function a module
+/// declares, then of each method its structs, unions and implementations
+/// declare, each an entry in the declaration index under its definition, and
+/// what each trait requires, recorded on the trait's arena type.  It runs
+/// once every implementation's head is recorded, module by module in the
+/// order the declaration stages walk them.
+///
+/// Every module's alias targets are resolved before any head is read
+/// (`SignatureDeclarations::aliases`), so a head or a signature reads any
+/// alias the program declares.
 ///
 /// A written type is read by `TypeResolver::resolve_written`; a signature
-/// that holds a part a later stage answers (a projection, an opaque result)
-/// is left without an entry and counted, not refused.  A function's link name is a directive's, recorded by the
-/// directive stage.
+/// that holds a part a later stage answers (an opaque result) is left
+/// without an entry and counted, not refused.  A function's link name is a
+/// directive's, recorded by the directive stage.
 
 namespace compiler::declarations::signatures;
 
@@ -71,17 +73,31 @@ type struct MethodOwner {
 }
 
 type struct SignatureDeclarations {
-    /// Resolve the alias targets and the function and method signatures of
-    /// every module of `program`; whether none was refused.  `waiting`
-    /// counts the signatures and alias targets left for a later stage.
-    static run(ctx: mut CompilationContext*, program: &HirProgram, waiting: mut i64*) -> boolean {
+    /// Resolve the target of every alias of `program`, in the order the
+    /// declaration stages walk its modules; whether none was refused.
+    /// `waiting` counts those left for a later stage.
+    static aliases(ctx: mut CompilationContext*, program: &HirProgram, waiting: mut i64*) -> boolean {
         const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
         ctx.type_resolver.note_written_dynamic_array_shape(program);
         const order: &[u32] = &ctx.module_graph.topo_order;
         for (mut i: i64 = 0; i < order.length(); i++) {
             match (program.module_at(order[i])) {
+                Option::Some(module_) => { SignatureDeclarations::alias_targets(ctx, program, module_, waiting); }
+                Option::None          => { }
+            }
+        }
+        return ctx.diagnostics.errors_since(snapshot) == 0;
+    }
+
+    /// Resolve the function and method signatures of every module of
+    /// `program`; whether none was refused.  `waiting` counts the
+    /// signatures left for a later stage.
+    static run(ctx: mut CompilationContext*, program: &HirProgram, waiting: mut i64*) -> boolean {
+        const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        const order: &[u32] = &ctx.module_graph.topo_order;
+        for (mut i: i64 = 0; i < order.length(); i++) {
+            match (program.module_at(order[i])) {
                 Option::Some(module_) => {
-                    SignatureDeclarations::alias_targets(ctx, program, module_, waiting);
                     SignatureDeclarations::functions(ctx, program, module_, waiting);
                     SignatureDeclarations::methods(ctx, program, module_, waiting);
                 }
@@ -226,19 +242,16 @@ type struct SignatureDeclarations {
         }
     }
 
-    /// What a trait declares, on its arena type: its associated types' names
-    /// and each method it requires, read with `This` the placeholder every
-    /// trait shares and the trait's parameters standing for themselves.  An
-    /// `async` method's result is the future a later stage names.
+    /// Each method a trait requires, on its arena type, read with `This` the
+    /// placeholder every trait shares and the trait's parameters standing
+    /// for themselves.  An `async` method's result is the future a later
+    /// stage names.
     private static trait_records(ctx: mut CompilationContext*, program: &HirProgram, item: &HirItem,
                                  declared: &HirTrait, waiting: mut i64*) -> void {
         const trait_type: TypeRef = ctx.decl_index.type_of_def(item.definition);
         if (!trait_type.is_valid()) { return; }
         const recorded: Type* = ctx.type_arena.lookup(trait_type);
         if (recorded.kind != TypeKind::Trait) { return; }
-        for (mut i: i64 = 0; i < declared.associated_types.length(); i++) {
-            recorded.as_trait().add_assoc_type(declared.associated_types[i].name);
-        }
         mut scope: ResolutionContext = ResolutionContext::new("");
         ctx.type_resolver.bind_written_generics(&declared.generics, &scope);
         scope.set_this_type(ctx.type_arena.this_placeholder(ctx.intern_table.intern("This")));

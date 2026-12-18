@@ -193,9 +193,34 @@ private:
     target:    TypeKey;
 }
 
+/// One trait of an implementation's where-clause, in the implementation's
+/// own parameters: `where subject: definition<trait_arguments, associated>`.
+type struct HeadBound {
+    subject:         TypeRef;
+    definition:      DefId;
+    /// The trait's parameters by position, the defaults of those left out
+    /// included.
+    trait_arguments: [TypeRef];
+    /// The associated types written as arguments after them.
+    associated:      [TypeRef];
+}
+
+/// Which implementation of a trait is for a type: a question being
+/// answered (`GenericRegistry::open_questions`).
+type struct HeadQuestion {
+    subject:         TypeRef;
+    trait_def:       DefId;
+    trait_arguments: [TypeRef];
+    /// How many of the questions it was asked for were each about a type no
+    /// smaller than the one before.
+    steps:           i32;
+}
+
 /// What an implementation's head says of its trait, in the
 /// implementation's own parameters.
 type struct HeadTerms {
+    /// The implementation's own parameters.
+    parameters:      [TypeRef];
     /// The type the head is for, over the arguments it writes: `Wrap<T>` in
     /// `implement<T> trait Clone for Wrap<T>`, the parameter itself for a
     /// head for every type.
@@ -207,6 +232,8 @@ type struct HeadTerms {
     /// position in the trait; invalid for one the implementation does not
     /// bind.
     associated:      [TypeRef];
+    /// The where-clause, recorded by the front end that reads HIR.
+    bounds:          [HeadBound];
 }
 
 /// One `implement trait Tr for Target<...>` head, under the key it was
@@ -290,6 +317,12 @@ type struct GenericRegistry {
     /// subject gets is decided by `select_trait_impl`, never by which
     /// registered last.
     trait_heads:      [TraitImplHead];
+    /// Whether the heads were read from HIR: each says what it gives its
+    /// trait in its `terms`, and none has a block to read.
+    heads_from_hir:   boolean;
+    /// The questions being answered from the heads, each asked for the one
+    /// before it.
+    open_questions:   [HeadQuestion];
     /// `(trait_id, target)` -> indices into `trait_heads`, in
     /// registration order.
     trait_head_index: HashMap<TraitImplKey, [i64], GlobalAllocator, FnvHasher>;
@@ -399,6 +432,8 @@ type struct GenericRegistry {
             cache_index:       HashMap::<TypeKey, i64, GlobalAllocator, FnvHasher>::new(),
             mono_set:          HashMap::<TypeKey, boolean, GlobalAllocator, FnvHasher>::new(),
             trait_heads:       [],
+            heads_from_hir:    false,
+            open_questions:    [],
             trait_head_index:  HashMap::<TraitImplKey, [i64], GlobalAllocator, FnvHasher>::new(),
             target_head_index: HashMap::<TypeKey, [i64], GlobalAllocator, FnvHasher>::new(),
             blanket_heads:     [],
@@ -591,17 +626,51 @@ type struct GenericRegistry {
         this.trait_heads.push(head);
     }
 
+    /// Open the question of which implementation of `trait_def` at
+    /// `trait_arguments` is for `subject`; whether it may be asked.  One
+    /// asked for its own answer has none, and neither has one at the end of
+    /// more than `limit` steps to a type no smaller than the last, which
+    /// would go on without end.  A question opened is closed by
+    /// `close_question`.
+    open_question(mut &this, subject: TypeRef, trait_def: DefId, trait_arguments: &[TypeRef], limit: i32) -> boolean {
+        for (mut i: i64 = 0; i < this.open_questions.length(); i++) {
+            const asked: &HeadQuestion = &this.open_questions[i];
+            if (asked.subject == subject && asked.trait_def == trait_def && asked.trait_arguments == *trait_arguments) { return false; }
+        }
+        mut steps: i32 = 0;
+        if (!this.open_questions.is_empty()) {
+            const last: &HeadQuestion = &this.open_questions[this.open_questions.length() - 1];
+            const smaller: boolean = this.arena.term_size(subject) < this.arena.term_size(last.subject);
+            steps = if (smaller) { last.steps } else { last.steps + 1 };
+        }
+        if (steps > limit) { return false; }
+        mut held: [TypeRef] = [];
+        held.append(trait_arguments);
+        this.open_questions.push(HeadQuestion { subject: subject, trait_def: trait_def, trait_arguments: held, steps: steps });
+        return true;
+    }
+
+    close_question(mut &this) -> void { this.open_questions.pop(); }
+
+    /// The positions in `trait_heads` of the heads under `(trait_id,
+    /// target)`, in registration order.
+    head_positions(&this, trait_id: DefId, target: TypeRef) -> [i64] {
+        mut positions: [i64] = [];
+        if (!trait_id.is_valid() || !target.is_valid()) { return positions; }
+        const key: TraitImplKey = GenericRegistry::trait_impl_key(this.arena.defs, trait_id, target);
+        match (this.trait_head_index.get_reference(&key)) {
+            Option::Some(slot) => { positions.append(slot); }
+            Option::None       => { }
+        }
+        return positions;
+    }
+
     /// The position of `block`'s head in `trait_heads`, among those under
     /// `(trait_id, target)`; -1 when it is not registered there.
     private head_position(&this, trait_id: DefId, target: TypeRef, block: DeclarationNode*) -> i64 {
-        const key: TraitImplKey = GenericRegistry::trait_impl_key(this.arena.defs, trait_id, target);
-        match (this.trait_head_index.get_reference(&key)) {
-            Option::Some(slot) => {
-                for (mut i: i64 = 0; i < (*slot).length(); i++) {
-                    if (this.trait_heads[(*slot)[i]].block == block) { return (*slot)[i]; }
-                }
-            }
-            Option::None => { }
+        const positions: [i64] = this.head_positions(trait_id, target);
+        for (mut i: i64 = 0; i < positions.length(); i++) {
+            if (this.trait_heads[positions[i]].block == block) { return positions[i]; }
         }
         return -1;
     }
@@ -702,16 +771,8 @@ type struct GenericRegistry {
     /// The heads under `(trait_id, target)`, in registration order.
     heads_under(&this, trait_id: DefId, target: TypeRef) -> [DeclarationNode*] {
         mut out: [DeclarationNode*] = [];
-        if (!trait_id.is_valid() || !target.is_valid()) { return out; }
-        const key: TraitImplKey = GenericRegistry::trait_impl_key(this.arena.defs, trait_id, target);
-        match (this.trait_head_index.get_reference(&key)) {
-            Option::Some(slot) => {
-                for (mut i: i64 = 0; i < (*slot).length(); i++) {
-                    out.push(this.trait_heads[(*slot)[i]].block);
-                }
-            }
-            _ => { }
-        }
+        const positions: [i64] = this.head_positions(trait_id, target);
+        for (mut i: i64 = 0; i < positions.length(); i++) { out.push(this.trait_heads[positions[i]].block); }
         return out;
     }
 

@@ -10,10 +10,11 @@ import compiler::hir::expression::{ HirExpression, HirLocal, HirPattern, HirStat
 import compiler::hir::ids::{
     HirExpressionId, HirLocalId, HirLoopId, HirPatternId, HirStatementId, HirTypeId, OwnerId
 };
-import compiler::hir::item::{ HirItem };
+import compiler::hir::item::{ HirBound, HirItem, HirTraitReference };
 import compiler::hir::origin::{ HirOrigin };
 import compiler::hir::types::{ HirType, HirTypeKind };
 import compiler::resolver::res::{ DefId, DefKey, ResBase };
+import compiler::resolver::symbol_id::{ SymbolID, SymbolKey };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::core::hash::{ FnvHasher };
@@ -113,6 +114,14 @@ type struct HirNodes {
     }
 }
 
+/// A trait some item's where-clause bounds a type parameter by.
+type struct HirParameterBound {
+    /// The item whose where-clause it is.
+    owner:    OwnerId;
+    bound:    i64;
+    position: i64;
+}
+
 type struct HirModule {
     /// The module's position in the module graph.
     index:      u32;
@@ -128,11 +137,14 @@ private:
     modules:       [HirModule];
     /// The owner each definition is, by the definition.
     by_definition: HashMap<DefKey, OwnerId, GlobalAllocator, FnvHasher>;
+    /// The traits each type parameter is bounded by, by the parameter.
+    by_parameter:  HashMap<SymbolKey, [HirParameterBound], GlobalAllocator, FnvHasher>;
 
 public:
     static new() -> HirProgram {
         return HirProgram {
             owners: [], modules: [], by_definition: HashMap::<DefKey, OwnerId, GlobalAllocator, FnvHasher>::new(),
+            by_parameter: HashMap::<SymbolKey, [HirParameterBound], GlobalAllocator, FnvHasher>::new(),
         };
     }
 
@@ -146,6 +158,22 @@ public:
     /// that is no item.
     owner_of(&this, key: DefKey) -> Option<OwnerId> {
         return this.by_definition.get(&key);
+    }
+
+    /// The traits the where-clauses in its scope bound `parameter` by, in
+    /// the order they are written.
+    bounds_of(&this, parameter: SymbolID) -> [HirParameterBound] {
+        mut bounds: [HirParameterBound] = [];
+        match (this.by_parameter.get_reference(&parameter.table_key())) {
+            Option::Some(held) => { bounds.append(held); }
+            Option::None       => { }
+        }
+        return bounds;
+    }
+
+    /// The trait `bound` names, written in its owner.
+    bounding_trait(&this, bound: HirParameterBound) -> &HirTraitReference {
+        return &this.owner(bound.owner).item.bounds()[bound.bound].traits[bound.position];
     }
 
     /// The module at `index` in the module graph; none for a module with no
@@ -171,8 +199,30 @@ public:
             }
             Option::None => { }
         }
+        this.index_bounds(&owner, id);
         this.owners.push(owner);
         return id;
+    }
+
+    private index_bounds(mut &this, owner: &HirOwner, id: OwnerId) -> void {
+        const bounds: &Slice<HirBound> = owner.item.bounds();
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            match (&owner.type_at(bounds[i].subject).kind) {
+                HirTypeKind::Path(path) => {
+                    if (!path.relative.is_empty()) { continue; }
+                    match (path.base) {
+                        ResBase::GenericParam(parameter) => {
+                            const held: mut [HirParameterBound]* = this.by_parameter.get_or_insert(parameter.table_key(), []);
+                            for (mut k: i64 = 0; k < bounds[i].traits.length(); k++) {
+                                (*held).push(HirParameterBound { owner: id, bound: i, position: k });
+                            }
+                        }
+                        _ => { }
+                    }
+                }
+                _ => { }
+            }
+        }
     }
 
     add_module(mut &this, module_: HirModule) -> void { this.modules.push(module_); }

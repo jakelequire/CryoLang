@@ -1,0 +1,139 @@
+/// Unification of types that name an implementation's parameters: what each
+/// parameter stands for where two types meet.
+
+namespace compiler::types::head_unifier;
+
+import compiler::types::{ TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::substitution::{ TypeSubstitution };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+
+/// Types unified one pair after another under one set of bindings.  Two
+/// types unify when they are the same, or have the same shape over parts
+/// that unify; a variable unifies with any type that does not contain it,
+/// and stands for that type from then on.
+type struct HeadUnifier {
+    arena:     mut TypeArena*;
+    /// The parameters that stand for a type yet to be found.  Any other
+    /// parameter is a type of its own.
+    variables: [TypeRef];
+    bindings:  TypeSubstitution;
+    /// Whether a projection, which names its type only once its base is
+    /// known, unifies with every type.  It does where two heads are asked
+    /// whether some type could select both, and does not where a head is
+    /// asked whether it is for a given type.
+    projections_unify: boolean;
+
+    /// For asking whether a head, whose parameters are `variables`, is for
+    /// a given type.
+    static selecting(arena: mut TypeArena*, variables: &[TypeRef]) -> HeadUnifier {
+        mut held: [TypeRef] = [];
+        held.append(variables);
+        return HeadUnifier { arena: arena, variables: held, bindings: TypeSubstitution::empty(), projections_unify: false };
+    }
+
+    unify(mut &this, first: TypeRef, second: TypeRef) -> boolean {
+        const a: TypeRef = this.term(first);
+        const b: TypeRef = this.term(second);
+        if (a == b) { return true; }
+        // A type that did not resolve was refused where it is written.
+        if (!a.is_valid() || !b.is_valid()) { return true; }
+        if (this.is_variable(a)) { return this.bind(a, b); }
+        if (this.is_variable(b)) { return this.bind(b, a); }
+        const at: Type* = this.arena.lookup(a);
+        const bt: Type* = this.arena.lookup(b);
+        if (at.kind == TypeKind::AssocProjection || bt.kind == TypeKind::AssocProjection) { return this.projections_unify; }
+        if (at.kind != bt.kind) { return false; }
+        return match (at.kind) {
+            TypeKind::Pointer => {
+                at.as_pointer().const_pointee == bt.as_pointer().const_pointee
+                    && this.unify(at.as_pointer().pointee, bt.as_pointer().pointee)
+            }
+            TypeKind::Reference => {
+                at.as_reference().mutability == bt.as_reference().mutability
+                    && this.unify(at.as_reference().referent, bt.as_reference().referent)
+            }
+            TypeKind::Array => {
+                at.as_array().size == bt.as_array().size && this.unify(at.as_array().element, bt.as_array().element)
+            }
+            TypeKind::Optional => { this.unify(at.as_optional().wrapped, bt.as_optional().wrapped) }
+            TypeKind::Tuple    => { this.unify_each(&at.as_tuple().elements, &bt.as_tuple().elements) }
+            TypeKind::Function => {
+                at.as_function().is_variadic == bt.as_function().is_variadic
+                    && this.unify_each(&at.as_function().param_types, &bt.as_function().param_types)
+                    && this.unify(at.as_function().return_type, bt.as_function().return_type)
+            }
+            TypeKind::Object => {
+                at.as_object().trait_def == bt.as_object().trait_def && at.as_object().form == bt.as_object().form
+                    && this.unify_each(&at.as_object().args, &bt.as_object().args)
+            }
+            TypeKind::InstantiatedType => {
+                at.as_instantiated().generic_base == bt.as_instantiated().generic_base
+                    && this.unify_each(&at.as_instantiated().type_args, &bt.as_instantiated().type_args)
+            }
+            _ => { false }
+        };
+    }
+
+    /// Each of `first` with the one of `second` in its place.
+    unify_each(mut &this, first: &[TypeRef], second: &[TypeRef]) -> boolean {
+        if (first.length() != second.length()) { return false; }
+        for (mut i: i64 = 0; i < first.length(); i++) {
+            if (!this.unify(first[i], second[i])) { return false; }
+        }
+        return true;
+    }
+
+    /// `ty` with each variable in it replaced by what it stands for, the
+    /// variables in that replaced in turn.
+    resolved(&this, ty: TypeRef) -> TypeRef {
+        mut last: TypeRef = ty;
+        while (last.is_valid()) {
+            const next: TypeRef = this.bindings.apply_without_demand(last, this.arena);
+            if (next == last) { return last; }
+            last = next;
+        }
+        return last;
+    }
+
+    /// Whether `ty` names a variable that stands for nothing yet.
+    is_open(&this, ty: TypeRef) -> boolean {
+        mut named: [TypeRef] = [];
+        this.arena.generic_params_in(this.resolved(ty), &named);
+        for (mut i: i64 = 0; i < named.length(); i++) {
+            if (this.is_variable(named[i])) { return true; }
+        }
+        return false;
+    }
+
+    private bind(mut &this, variable: TypeRef, to: TypeRef) -> boolean {
+        // No finite type contains itself.
+        const whole: TypeRef = this.resolved(to);
+        mut named: [TypeRef] = [];
+        this.arena.generic_params_in(whole, &named);
+        for (mut i: i64 = 0; i < named.length(); i++) {
+            if (named[i] == variable) { return false; }
+        }
+        this.bindings.add(variable, whole);
+        return true;
+    }
+
+    /// `ty`, or what it stands for when it is a variable already bound.
+    private term(&this, ty: TypeRef) -> TypeRef {
+        mut term: TypeRef = ty;
+        while (term.is_valid() && this.is_variable(term)) {
+            const bound: TypeRef = this.bindings.get(term);
+            if (!bound.is_valid()) { return term; }
+            term = bound;
+        }
+        return term;
+    }
+
+    private is_variable(&this, ty: TypeRef) -> boolean {
+        for (mut i: i64 = 0; i < this.variables.length(); i++) {
+            if (this.variables[i] == ty) { return true; }
+        }
+        return false;
+    }
+}

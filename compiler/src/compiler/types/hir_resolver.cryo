@@ -5,12 +5,14 @@
 /// written type leaves out are given their defaults, which are written
 /// types of the template's own item.
 ///
-/// Not read here: a projection (`I::Item`, and a path with segments left
-/// after a type), an opaque result (`implement Trait`) and `typeof`.  Each
-/// needs what a later stage records - a trait's associated types, a body's
-/// type - and `TypeResolver::written_by_later_stage` says whether a written
-/// type holds one, so the stage reading it can leave it unanswered rather
-/// than refuse it.
+/// A projection (`I::Item`, `This::Item`) is read off the traits and the
+/// implementations' heads the declaration stages recorded
+/// (`compiler::types::recorded_heads`).
+///
+/// Not read here: an opaque result (`implement Trait`) and `typeof`, which
+/// need a body's type.  `TypeResolver::written_by_later_stage` says whether
+/// a written type holds one, so the stage reading it can leave it
+/// unanswered rather than refuse it.
 
 namespace compiler::types::hir_resolver;
 
@@ -18,14 +20,17 @@ import compiler::ast::{ ObjectForm };
 import compiler::diag::{ ErrorCode };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::hir::ids::{ HirTypeId };
-import compiler::hir::item::{ HirGenericParameter };
-import compiler::hir::program::{ HirOwner, HirProgram };
-import compiler::hir::types::{ HirArrayLength, HirPath, HirType, HirTypeKind };
+import compiler::hir::item::{ HirGenericParameter, HirTraitReference };
+import compiler::hir::program::{ HirOwner, HirParameterBound, HirProgram };
+import compiler::hir::types::{ HirArrayLength, HirPath, HirProjection, HirType, HirTypeKind };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId, ResBase };
+import compiler::resolver::symbol_id::{ SymbolID };
+import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::types::{ RefMutability, TypeKind };
 import compiler::types::generic_registry::{ TemplateEntry, TemplateKind };
 import compiler::types::hir_constants::{ HirConstants };
+import compiler::types::recorded_heads::{ AssociatedType };
 import compiler::types::resolver::{ ResolutionContext, TypeResolver };
 import compiler::types::substitution::{ TypeSubstitution };
 import compiler::types::type_base::{ Type };
@@ -85,9 +90,10 @@ implement struct TypeResolver {
                     .at_with_label(written.span, "`This` names the enclosing type, and there is none here"));
                 return TypeRef::invalid();
             }
+            HirTypeKind::Projection(projection) => { return this.resolve_written_projection(program, owner, &projection, ctx); }
             // `_` names no type: the call writing it infers the argument.
             // The others are answered by a later stage, or were refused.
-            HirTypeKind::Projection(_) | HirTypeKind::ImplementationOf(_) | HirTypeKind::TypeOf(_)
+            HirTypeKind::ImplementationOf(_) | HirTypeKind::TypeOf(_)
             | HirTypeKind::Inferred | HirTypeKind::Error(_) => { return TypeRef::invalid(); }
         }
     }
@@ -97,7 +103,6 @@ implement struct TypeResolver {
     written_by_later_stage(&this, owner: &HirOwner, id: HirTypeId) -> boolean {
         match (&owner.type_at(id).kind) {
             HirTypeKind::Path(path) => {
-                if (!path.relative.is_empty()) { return true; }
                 return this.any_written_by_later_stage(owner, &path.arguments);
             }
             HirTypeKind::Pointer(inner, _)   => { return this.written_by_later_stage(owner, inner); }
@@ -108,7 +113,8 @@ implement struct TypeResolver {
                 return this.written_by_later_stage(owner, result) || this.any_written_by_later_stage(owner, &parameters);
             }
             HirTypeKind::Object(implemented, _) => { return this.written_by_later_stage(owner, implemented); }
-            HirTypeKind::Projection(_) | HirTypeKind::ImplementationOf(_) | HirTypeKind::TypeOf(_) => { return true; }
+            HirTypeKind::Projection(projection) => { return this.written_by_later_stage(owner, projection.base); }
+            HirTypeKind::ImplementationOf(_) | HirTypeKind::TypeOf(_) => { return true; }
             HirTypeKind::ThisType | HirTypeKind::Inferred | HirTypeKind::Error(_) => { return false; }
         }
     }
@@ -140,8 +146,8 @@ implement struct TypeResolver {
                 return this.written_refused(owner, result);
             }
             HirTypeKind::Object(implemented, _) => { return this.written_refused(owner, implemented); }
-            HirTypeKind::Projection(_) | HirTypeKind::ImplementationOf(_) | HirTypeKind::TypeOf(_)
-            | HirTypeKind::ThisType | HirTypeKind::Inferred => { return false; }
+            HirTypeKind::Projection(projection) => { return this.written_refused(owner, projection.base); }
+            HirTypeKind::ImplementationOf(_) | HirTypeKind::TypeOf(_) | HirTypeKind::ThisType | HirTypeKind::Inferred => { return false; }
         }
     }
 
@@ -260,7 +266,16 @@ implement struct TypeResolver {
 
     private resolve_written_path(&this, program: &HirProgram, owner: &HirOwner, path: &HirPath,
                                  ctx: ResolutionContext*) -> TypeRef {
-        if (!path.relative.is_empty()) { return TypeRef::invalid(); }
+        if (!path.relative.is_empty()) {
+            // A parameter's associated type; a type has none by its name.
+            match (path.base) {
+                ResBase::GenericParam(parameter) => {
+                    if (path.relative.length() > 1) { return TypeRef::invalid(); }
+                    return this.resolve_written_member(program, parameter, path.relative[0].name, ctx);
+                }
+                _ => { return TypeRef::invalid(); }
+            }
+        }
         match (path.base) {
             ResBase::GenericParam(symbol) => { return ctx.lookup_binding(symbol); }
             ResBase::PrimTy(spelling)     => { return this.resolve_primitive(spelling); }
@@ -271,6 +286,61 @@ implement struct TypeResolver {
                 }
                 return this.resolve_written_instance(program, owner, definition, &path.arguments, ctx);
             }
+        }
+    }
+
+    /// `I::member`, the associated type of the trait among `parameter`'s
+    /// bounds that declares it, at the arguments the bound writes.
+    private resolve_written_member(&this, program: &HirProgram, parameter: SymbolID, member: SymbolStr,
+                                   ctx: ResolutionContext*) -> TypeRef {
+        const base: TypeRef = ctx.lookup_binding(parameter);
+        if (!base.is_valid()) { return base; }
+        const bounds: [HirParameterBound] = program.bounds_of(parameter);
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            const bound: &HirTraitReference = program.bounding_trait(bounds[i]);
+            match (this.recorded_associated_type(bound.definition, member)) {
+                Option::Some(named) => {
+                    const written: [TypeRef] = this.resolve_written_types(program, program.owner(bounds[i].owner), &bound.arguments, ctx);
+                    const given: [TypeRef] = this.recorded_trait_arguments(bound.definition, &written, base, named.declared_in);
+                    return this.project_recorded(base, named, &given);
+                }
+                Option::None => { }
+            }
+        }
+        return TypeRef::invalid();
+    }
+
+    /// `This::member`, the associated type of the trait `This` stands for,
+    /// or of one it inherits: what the implementation in `ctx` binds it to,
+    /// else the associated type of the type `This` names there.  On any
+    /// other base it is as `I::member` is.
+    private resolve_written_projection(&this, program: &HirProgram, owner: &HirOwner, projection: &HirProjection,
+                                       ctx: ResolutionContext*) -> TypeRef {
+        match (&owner.type_at(projection.base).kind) {
+            HirTypeKind::Path(path) => {
+                match (path.base) {
+                    ResBase::GenericParam(parameter) => { return this.resolve_written_member(program, parameter, projection.member.name, ctx); }
+                    _                                => { return TypeRef::invalid(); }
+                }
+            }
+            HirTypeKind::ThisType => { }
+            _                     => { return TypeRef::invalid(); }
+        }
+        match (this.recorded_associated_type(projection.declared_in, projection.member.name)) {
+            Option::Some(named) => {
+                const bound: TypeRef = ctx.lookup_assoc_binding(named.declared_in, named.slot);
+                if (bound.is_valid()) { return bound; }
+                if (!ctx.this_type.is_valid()) { return ctx.this_type; }
+                mut own: [TypeRef] = [];
+                const template: const TemplateEntry* = this.generic_registry.template_of(projection.declared_in);
+                for (mut i: i64 = 0; i < this.trait_parameter_count(projection.declared_in); i++) {
+                    const given: TypeRef = ctx.lookup_binding(template.param_syms[i]);
+                    own.push(if (given.is_valid()) { given } else { template.param_types[i] });
+                }
+                const given: [TypeRef] = this.recorded_trait_arguments(projection.declared_in, &own, ctx.this_type, named.declared_in);
+                return this.project_recorded(ctx.this_type, named, &given);
+            }
+            Option::None => { return TypeRef::invalid(); }
         }
     }
 
