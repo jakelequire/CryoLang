@@ -58,11 +58,9 @@ import compiler::resolver::res::{ DefId, DefTable, Res, ResBase, ResSlot };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::types::type_ref::{ TypeRef };
 import compiler::ast::node_id::{ NodeNumbering };
-import compiler::resolver::resolutions::{ ImportedDefinitions, Reading, Resolutions };
+import compiler::resolver::resolutions::{ AnswersRead, Reading, Resolutions };
 import compiler::resolver::symbol_id::{ SymbolID };
-import std::core::intrinsics;
 import std::core::option::{ Option };
-import std::fmt;
 
 /// A reading applied once the walk is done: the path it rewrites, and how.
 type struct LaterReading {
@@ -72,7 +70,9 @@ type struct LaterReading {
 
 type struct LegacyTree {
 private:
-    table:   Resolutions*;
+    /// The name layer's answers, each counted as it is written onto its
+    /// node.
+    answers: AnswersRead;
     /// The definitions, for the spelling of a language item written for
     /// syntax that names it.
     defs:    DefTable*;
@@ -80,17 +80,6 @@ private:
     /// `for` loop calls in the trait that declares it.
     registry: GenericRegistry*;
     intern:  mut InternTable*;
-    /// Answers written onto nodes so far.
-    written: u64;
-    /// The nodes whose definition, binding, name, member, refusal, reading
-    /// and import entries have been written.
-    defined: [boolean];
-    bound:   [boolean];
-    named:   [boolean];
-    membered: [boolean];
-    refused: [boolean];
-    read:    [boolean];
-    imported: [boolean];
     later:   [LaterReading];
 
 public:
@@ -99,11 +88,7 @@ public:
     static stamp(table: Resolutions*, defs: DefTable*, registry: GenericRegistry*, intern: mut InternTable*,
                  programs: &[ProgramNode*]) -> void {
         mut tree: LegacyTree = LegacyTree {
-            table: table, defs: defs, registry: registry, intern: intern, written: 0,
-            defined: LegacyTree::unmarked(table.node_count()), bound: LegacyTree::unmarked(table.node_count()),
-            named: LegacyTree::unmarked(table.node_count()), membered: LegacyTree::unmarked(table.node_count()),
-            refused: LegacyTree::unmarked(table.node_count()), read: LegacyTree::unmarked(table.node_count()),
-            imported: LegacyTree::unmarked(table.node_count()), later: [],
+            answers: AnswersRead::over(table), defs: defs, registry: registry, intern: intern, later: [],
         };
         for (mut i: i64 = 0; i < programs.length(); i++) {
             if (programs[i] != null) { tree.walk_program(programs[i]); }
@@ -111,10 +96,7 @@ public:
         for (mut i: i64 = 0; i < tree.later.length(); i++) {
             LegacyTree::apply_later(tree.later[i]);
         }
-        if (tree.written != table.answers_recorded()) {
-            panic(fmt::format("the name layer recorded %llu answers and %llu were written onto the tree",
-                table.answers_recorded(), tree.written).into_raw(), intrinsics::location());
-        }
+        tree.answers.require_all_read("the legacy tree");
     }
 
     /// Whether `answer`, the name layer's for syntax built on a language
@@ -148,86 +130,20 @@ public:
         const declaration: TraitDecl* = this.registry.get_trait_decl(t);
         if (declaration == null || !claimed.is_valid()) { return -1; }
         for (mut i: i64 = 0; i < declaration.methods.length(); i++) {
-            if (declaration.methods[i] != null && this.table.definition(declaration.methods[i].id) == claimed) {
+            if (declaration.methods[i] != null && this.answers.table().definition(declaration.methods[i].id) == claimed) {
                 return i;
             }
         }
         return -1;
     }
 
-    static unmarked(count: u64) -> [boolean] {
-        mut marks: [boolean] = [];
-        for (mut n: u64 = 0; n < count; n++) { marks.push(false); }
-        return marks;
-    }
-
-    /// Count the answer of kind `marks` for the node `id` the first time it
-    /// is written.
-    static count(marks: mut [boolean]*, id: NodeId, written: mut u64*) -> void {
-        const at: i64 = id.position() as i64;
-        if ((*marks)[at]) { return; }
-        (*marks)[at] = true;
-        *written = *written + 1;
-    }
-
-    /// The definition recorded for `d`.
-    definition_of(mut &this, d: DeclarationNode*) -> DefId {
-        const def: DefId = this.table.definition(d.id);
-        if (def.is_valid()) { LegacyTree::count(&this.defined, d.id, &this.written); }
-        return def;
-    }
-
-    /// The binding recorded for the node `id` names.
-    binding_of(mut &this, id: NodeId) -> SymbolID {
-        const s: SymbolID = this.table.binding(id);
-        if (s.is_valid()) { LegacyTree::count(&this.bound, id, &this.written); }
-        return s;
-    }
-
-    /// What the name-bearing node `id` was recorded as referring to;
-    /// `Pending` when nothing was.
-    name_of(mut &this, id: NodeId) -> ResSlot {
-        const slot: ResSlot = this.table.name(id);
-        match (slot) {
-            ResSlot::Pending => { }
-            _                => { LegacyTree::count(&this.named, id, &this.written); }
-        }
-        return slot;
-    }
-
     /// Write what the node `id` refers to into its slot, `slot`.
     stamp_name(mut &this, id: NodeId, slot: mut ResSlot*) -> void {
-        const recorded: ResSlot = this.name_of(id);
+        const recorded: ResSlot = this.answers.name(id);
         match (recorded) {
             ResSlot::Pending => { }
             _                => { *slot = recorded; }
         }
-    }
-
-    /// The definition the last segment of the path `id` was recorded as
-    /// naming.
-    member_of(mut &this, id: NodeId) -> DefId {
-        const d: DefId = this.table.member(id);
-        if (d.is_valid()) { LegacyTree::count(&this.membered, id, &this.written); }
-        return d;
-    }
-
-    /// Whether the node `id` was refused where it is written.
-    refusal_of(mut &this, id: NodeId) -> boolean {
-        if (!this.table.refused(id)) { return false; }
-        LegacyTree::count(&this.refused, id, &this.written);
-        return true;
-    }
-
-    /// How the node `id` is read, counted the first time it is reached.
-    reading_of(mut &this, id: NodeId) -> Option<Reading> {
-        return match (this.table.reading(id)) {
-            Option::Some(r) => {
-                LegacyTree::count(&this.read, id, &this.written);
-                Option::Some(*r)
-            }
-            Option::None => { Option::None }
-        };
     }
 
     /// Each generic parameter header of `params`, which the walk does not
@@ -235,7 +151,7 @@ public:
     stamp_generic_params(mut &this, params: &[DeclarationNode*]) -> void {
         for (mut i: i64 = 0; i < params.length(); i++) {
             mut gp: mut GenericParamDecl* = DeclarationNode::generic_param_of(params[i]);
-            if (gp != null) { gp.sym_id = this.binding_of(params[i].id); }
+            if (gp != null) { gp.sym_id = this.answers.binding(params[i].id); }
         }
     }
 
@@ -245,7 +161,7 @@ public:
         for (mut i: i64 = 0; i < p.element_count(); i++) {
             mut pb: mut PatternBinding* = p.binding_element(i);
             if (pb == null) { continue; }
-            match (this.reading_of(pb.id)) {
+            match (this.answers.reading(pb.id)) {
                 Option::Some(Reading::ConstantElement(r)) => {
                     mut c: mut ConstantPattern* = ConstantPattern::new(pb.name);
                     c.res.answer(r);
@@ -254,7 +170,7 @@ public:
                         span:    pb.span,
                     }));
                 }
-                _ => { pb.sym_id = this.binding_of(pb.id); }
+                _ => { pb.sym_id = this.answers.binding(pb.id); }
             }
         }
     }
@@ -269,7 +185,7 @@ public:
             r.path = path;
             r.trait_path = WrittenPath::empty();
         }
-        match (this.name_of(r.id)) {
+        match (this.answers.name(r.id)) {
             ResSlot::Answered(Res::Def(q)) => {
                 r.resolved = q;
                 if (r.language_item.is_some()) { r.path.push(this.defs.leaf_of(q).spelling()); }
@@ -277,7 +193,7 @@ public:
             ResSlot::Answered(Res::Err)    => { r.refused = true; }
             _                              => { }
         }
-        if (this.refusal_of(r.id)) { r.refused = true; }
+        if (this.answers.refused(r.id)) { r.refused = true; }
         this.walk_annotations(&r.type_args);
     }
 
@@ -339,7 +255,7 @@ public:
     /// A call of the language's builder function `item` at `span`, its
     /// callee answered as the name layer answered the node `id`.
     builder_call(mut &this, id: NodeId, item: LangItem, span: SourceSpan) -> mut ExpressionNode* {
-        const answer: ResSlot = this.name_of(id);
+        const answer: ResSlot = this.answers.name(id);
         mut spelling: SymbolStr = this.intern.intern(item.name());
         match (answer) {
             ResSlot::Answered(Res::Def(d)) => { spelling = this.defs.leaf_of(d).spelling(); }
@@ -360,7 +276,7 @@ public:
     write_optional(mut &this, ann: TypeAnnotation*, o: OptionalAnnotation*) -> void {
         this.walk_annotation(o.inner);
         mut spelling: SymbolStr = SymbolStr::empty();
-        match (this.name_of(o.id)) {
+        match (this.answers.name(o.id)) {
             ResSlot::Answered(Res::Def(d)) => { spelling = this.defs.leaf_of(d).spelling(); }
             _                              => { }
         }
@@ -408,8 +324,8 @@ implement trait Walk for struct LegacyTree {
             Option::Some(spelling) => { n.scope_name = spelling; }
             Option::None           => { }
         }
-        n.set_member_def(this.member_of(e.id));
-        match (this.reading_of(e.id)) {
+        n.set_member_def(this.answers.member(e.id));
+        match (this.answers.reading(e.id)) {
             Option::Some(r) => { this.later.push(LaterReading { path: e, reading: r }); }
             Option::None    => { }
         }
@@ -420,7 +336,7 @@ implement trait Walk for struct LegacyTree {
     /// and its method's position, which select the implementation's method
     /// without its name.
     walk_member_access(mut &this, e: mut ExpressionNode*, n: mut MemberAccessExpr*) -> void {
-        match (this.name_of(e.id)) {
+        match (this.answers.name(e.id)) {
             ResSlot::Answered(Res::Def(t)) => {
                 n.set_resolved_trait_item(t, this.registry.trait_item_slot(t, n.member));
             }
@@ -443,7 +359,7 @@ implement trait Walk for struct LegacyTree {
     walk_new(mut &this, e: mut ExpressionNode*, n: mut NewExpr*) -> void {
         const count: i64 = n.type_path.length();
         if (count > 0) {
-            match (this.reading_of(e.id)) {
+            match (this.answers.reading(e.id)) {
                 Option::Some(Reading::NewOfVariant) => {
                     n.set_variant_name(n.type_path.leaf());
                     n.type_name = n.type_path.spelling_of(count - 1, this.intern);
@@ -460,7 +376,7 @@ implement trait Walk for struct LegacyTree {
     /// would have put them - on the call of a bare name, on the path or
     /// member otherwise - and the expression becomes the call.
     walk_binary(mut &this, e: mut ExpressionNode*, n: BinaryExpr*) -> void {
-        match (this.reading_of(e.id)) {
+        match (this.answers.reading(e.id)) {
             Option::Some(Reading::CallWithTypeArguments) => {
                 mut call: mut CallExpr* = ExpressionNode::call_of(n.call_reading);
                 const scope: mut ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(call.callee);
@@ -510,7 +426,7 @@ implement trait Walk for struct LegacyTree {
     /// declared, written at the operator.  The match is built
     /// from the operands as written, then walked.
     walk_coalesce(mut &this, e: mut ExpressionNode*, n: CoalesceExpr*) -> void {
-        const option: ResSlot = this.name_of(e.id);
+        const option: ResSlot = this.answers.name(e.id);
         mut spelling: SymbolStr = SymbolStr::empty();
         match (option) {
             ResSlot::Answered(Res::Def(d)) => { spelling = this.defs.leaf_of(d).spelling(); }
@@ -535,7 +451,7 @@ implement trait Walk for struct LegacyTree {
         mut some_arm: mut MatchArmNode* = MatchArmNode::new(n.operator);
         some_arm.add_pattern(some_pattern);
         const held: mut ExpressionNode* = ExpressionNode::identifier_expr(n.binding_name, n.operator);
-        ExpressionNode::identifier_of(held).res = ResSlot::Answered(Res::Local(this.table.binding(n.binding)));
+        ExpressionNode::identifier_of(held).res = ResSlot::Answered(Res::Local(this.answers.table().binding(n.binding)));
         const some_block: Stmt* = Stmt::block(n.operator);
         some_block.as_block().add_statement(Stmt::expr_stmt(held, n.operator));
         some_arm.set_body(some_block);
@@ -562,7 +478,7 @@ implement trait Walk for struct LegacyTree {
     /// its constructor, each spelled as its declaration spells it.  The call
     /// is built from the operands as written, then walked.
     walk_range(mut &this, e: mut ExpressionNode*, n: RangeExpr*) -> void {
-        const item: ResSlot = this.name_of(e.id);
+        const item: ResSlot = this.answers.name(e.id);
         if (LegacyTree::refuses(item)) {
             RangeExpr::walk_children(n, this);
             e.kind = LegacyTree::refused_value(e.span).kind;
@@ -595,7 +511,7 @@ implement trait Walk for struct LegacyTree {
     /// exempt from the refusal of the address of a literal.  The call is
     /// built from the operands as written, then walked.
     walk_three_way_comparison(mut &this, e: mut ExpressionNode*, n: ThreeWayComparisonExpr*) -> void {
-        if (LegacyTree::refuses(this.name_of(e.id))) {
+        if (LegacyTree::refuses(this.answers.name(e.id))) {
             this.walk_expr(n.left);
             this.walk_expr(n.right);
             e.kind = LegacyTree::refused_value(e.span).kind;
@@ -608,7 +524,7 @@ implement trait Walk for struct LegacyTree {
         const member: mut ExpressionNode* = ExpressionNode::member_access_expr(n.left, compare, n.operator, e.span);
         mut access: mut MemberAccessExpr* = ExpressionNode::member_access_of(member);
         access.trait_required = true;
-        match (this.name_of(e.id)) {
+        match (this.answers.name(e.id)) {
             ResSlot::Answered(Res::Def(t)) => {
                 access.set_resolved_trait_item(t,
                     this.method_position(t, LangItem::OrdCompare));
@@ -681,7 +597,7 @@ implement trait Walk for struct LegacyTree {
     /// walked.
     walk_for_in(mut &this, s: Stmt*, n: ForInStmt*) -> void {
         const span: SourceSpan = s.span;
-        const option: ResSlot = this.name_of(s.id);
+        const option: ResSlot = this.answers.name(s.id);
         mut option_spelling: SymbolStr = SymbolStr::empty();
         match (option) {
             ResSlot::Answered(Res::Def(d)) => { option_spelling = this.defs.leaf_of(d).spelling(); }
@@ -702,11 +618,11 @@ implement trait Walk for struct LegacyTree {
 
         mut held: mut ExpressionNode* = ExpressionNode::identifier_expr(n.iterator_name, span);
         held.generated = true;
-        ExpressionNode::identifier_of(held).res = ResSlot::Answered(Res::Local(this.table.binding(n.iterator)));
+        ExpressionNode::identifier_of(held).res = ResSlot::Answered(Res::Local(this.answers.table().binding(n.iterator)));
         const next_name: SymbolStr = this.registry.lang_item_leaf(LangItem::IteratorNext);
         mut next_member: mut ExpressionNode* = ExpressionNode::member_access_expr(held, next_name, span, span);
         next_member.generated = true;
-        match (this.name_of(n.next)) {
+        match (this.answers.name(n.next)) {
             ResSlot::Answered(Res::Def(t)) => {
                 ExpressionNode::member_access_of(next_member).set_resolved_trait_item(t,
                     this.method_position(t, LangItem::IteratorNext));
@@ -732,7 +648,7 @@ implement trait Walk for struct LegacyTree {
         } else {
             mut item: mut ExpressionNode* = ExpressionNode::identifier_expr(n.binding_name, n.binding_span);
             item.generated = true;
-            ExpressionNode::identifier_of(item).res = ResSlot::Answered(Res::Local(this.table.binding(n.binding)));
+            ExpressionNode::identifier_of(item).res = ResSlot::Answered(Res::Local(this.answers.table().binding(n.binding)));
             DeclarationNode::destructure_of(n.pattern).initializer = item;
             const taken_apart: Stmt* = Stmt::block(SourceSpan::covering(n.binding_span, n.body.span));
             taken_apart.as_block().add_statement(Stmt::decl_stmt(n.pattern, n.binding_span));
@@ -764,36 +680,35 @@ implement trait Walk for struct LegacyTree {
     }
 
     walk_var(mut &this, d: DeclarationNode*, n: mut VarDecl*) -> void {
-        n.def = this.definition_of(d);
-        n.set_sym_id(this.binding_of(d.id));
+        n.def = this.answers.definition(d.id);
+        n.set_sym_id(this.answers.binding(d.id));
         VarDecl::walk_children(n, this);
     }
 
     walk_destructure(mut &this, d: DeclarationNode*, n: mut DestructureDecl*) -> void {
         for (mut i: i64 = 0; i < n.bindings.length(); i++) {
-            n.bindings[i].sym_id = this.binding_of(n.bindings[i].id);
+            n.bindings[i].sym_id = this.answers.binding(n.bindings[i].id);
         }
         DestructureDecl::walk_children(n, this);
     }
 
     walk_function(mut &this, d: DeclarationNode*, n: mut FunctionDecl*) -> void {
-        n.def = this.definition_of(d);
+        n.def = this.answers.definition(d.id);
         this.stamp_generic_params(&n.generic_params);
         FunctionDecl::walk_children(n, this);
     }
 
     walk_intrinsic(mut &this, d: DeclarationNode*, n: IntrinsicDecl*) -> void {
         match (d.kind) {
-            DeclKind::Intrinsic(written) => { written.def = this.definition_of(d); }
+            DeclKind::Intrinsic(written) => { written.def = this.answers.definition(d.id); }
             _ => { }
         }
         IntrinsicDecl::walk_children(n, this);
     }
 
     walk_import(mut &this, d: DeclarationNode*, n: mut ImportDecl*) -> void {
-        match (this.table.imported(d.id)) {
+        match (this.answers.imported(d.id)) {
             Option::Some(entries) => {
-                LegacyTree::count(&this.imported, d.id, &this.written);
                 n.specific_defs = entries.definitions.clone();
                 n.specific_def_entries = entries.entries.clone();
             }
@@ -802,32 +717,32 @@ implement trait Walk for struct LegacyTree {
     }
 
     walk_struct(mut &this, d: DeclarationNode*, n: mut StructDecl*) -> void {
-        n.def = this.definition_of(d);
+        n.def = this.answers.definition(d.id);
         this.stamp_generic_params(&n.generic_params);
         StructDecl::walk_children(n, this);
     }
 
     walk_union(mut &this, d: DeclarationNode*, n: mut UnionDecl*) -> void {
-        n.def = this.definition_of(d);
+        n.def = this.answers.definition(d.id);
         this.stamp_generic_params(&n.generic_params);
         UnionDecl::walk_children(n, this);
     }
 
     walk_trait(mut &this, d: DeclarationNode*, n: mut TraitDecl*) -> void {
-        n.def = this.definition_of(d);
-        n.sym_id = this.binding_of(d.id);
+        n.def = this.answers.definition(d.id);
+        n.sym_id = this.answers.binding(d.id);
         this.stamp_generic_params(&n.generic_params);
         TraitDecl::walk_children(n, this);
     }
 
     walk_type_alias(mut &this, d: DeclarationNode*, n: mut TypeAliasDecl*) -> void {
-        n.def = this.definition_of(d);
+        n.def = this.answers.definition(d.id);
         this.stamp_generic_params(&n.generic_params);
         TypeAliasDecl::walk_children(n, this);
     }
 
     walk_enum(mut &this, d: DeclarationNode*, n: mut EnumDecl*) -> void {
-        n.def = this.definition_of(d);
+        n.def = this.answers.definition(d.id);
         this.stamp_generic_params(&n.generic_params);
         EnumDecl::walk_children(n, this);
     }
@@ -835,7 +750,7 @@ implement trait Walk for struct LegacyTree {
     /// A variant's payload, and its discriminant: a constant expression
     /// the name layer answers where the enum is declared.
     walk_enum_variant(mut &this, d: DeclarationNode*, n: mut EnumVariant*) -> void {
-        n.def = this.definition_of(d);
+        n.def = this.answers.definition(d.id);
         EnumVariant::walk_children(n, this);
         if (n.discriminant != null) { this.walk_expr(n.discriminant); }
     }
@@ -847,13 +762,13 @@ implement trait Walk for struct LegacyTree {
     }
 
     walk_binding_pattern(mut &this, p: mut Pattern*, n: mut BindingPattern*) -> void {
-        match (this.reading_of(p.id)) {
+        match (this.answers.reading(p.id)) {
             Option::Some(Reading::ConstantPattern(r)) => {
                 mut c: mut ConstantPattern* = ConstantPattern::new(n.name);
                 c.res.answer(r);
                 p.kind = PatternKind::Constant(c);
             }
-            _ => { n.binding_sym = this.binding_of(p.id); }
+            _ => { n.binding_sym = this.answers.binding(p.id); }
         }
     }
 
@@ -868,7 +783,7 @@ implement trait Walk for struct LegacyTree {
             Option::Some(spelling) => { n.enum_name = spelling; }
             Option::None           => { }
         }
-        match (this.reading_of(p.id)) {
+        match (this.answers.reading(p.id)) {
             Option::Some(Reading::ConstantPath(r)) => {
                 this.walk_expr(n.written_path);
                 mut c: mut ConstantPattern* = ConstantPattern::new(n.variant_name);
@@ -915,7 +830,7 @@ implement trait Walk for struct LegacyTree {
             TypeAnnotation::Reference(r) => { if (r != null) { this.walk_annotation(r.inner); } }
             TypeAnnotation::Object(o) => {
                 if (o != null) {
-                    if (this.refusal_of(o.id)) { o.refused = true; }
+                    if (this.answers.refused(o.id)) { o.refused = true; }
                     this.walk_annotation(o.trait_annotation);
                 }
             }
@@ -934,7 +849,7 @@ implement trait Walk for struct LegacyTree {
             TypeAnnotation::Tuple(t) => { if (t != null) { this.walk_annotations(&t.elements); } }
             TypeAnnotation::Generic(g) => {
                 if (g != null) {
-                    if (this.refusal_of(g.id)) { g.refused = true; }
+                    if (this.answers.refused(g.id)) { g.refused = true; }
                     this.walk_annotation(g.base);
                     this.walk_annotations(&g.args);
                 }
@@ -944,11 +859,11 @@ implement trait Walk for struct LegacyTree {
             TypeAnnotation::ImplTrait(it) => { if (it != null) { this.walk_annotations(&it.bounds); } }
             TypeAnnotation::Projection(pj) => {
                 if (pj != null) {
-                    match (this.name_of(pj.id)) {
+                    match (this.answers.name(pj.id)) {
                         ResSlot::Answered(Res::Def(t)) => { pj.owner_trait = t; }
                         _                              => { }
                     }
-                    if (this.refusal_of(pj.id)) { pj.refused = true; }
+                    if (this.answers.refused(pj.id)) { pj.refused = true; }
                     this.walk_annotation(pj.base);
                 }
             }

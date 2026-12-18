@@ -1,0 +1,621 @@
+/// Lowering expressions to HIR.
+///
+/// Every operator that needs no type is written out here: a pipe is the
+/// call it means, `??` the match on the language's `Option`, a range the
+/// call of its type's constructor, `<=>` the call of `Ord::compare`, an
+/// f-string the chain of builder calls, and `a ? b : c` an `if`.  Every name
+/// is the identity the name layer answered it with: a local, or a path.
+
+namespace compiler::hir::lower_expressions;
+
+import compiler::ast::{ LiteralKind, TypeAnnotation, WrittenPath };
+import compiler::ast::declaration::{ DeclarationNode, VarDecl };
+import compiler::ast::expression::{
+    CallExpr, ExprKind, ExpressionNode, FieldInit, FormatPiece, IdentifierExpr, MemberAccessExpr, NewExpr,
+    ScopeResolutionExpr, StructExpr
+};
+import compiler::ast::node_id::{ NodeId };
+import compiler::ast::pattern::{ MatchArmNode, StaticMatchArmNode };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::expression::{
+    BinaryOperator, HirArm, HirArray, HirExpressionKind, HirFieldValue, HirLambda, HirLiteral, HirLocalKind,
+    HirMethodCall, HirNew, HirNewContent, HirParameter, HirPatternKind, HirStaticArm, HirStaticMatch, UnaryOperator
+};
+import compiler::hir::ids::{ HirExpressionId, HirLocalId, HirPatternId, HirTypeId };
+import compiler::hir::lowering::{ HirLowering };
+import compiler::hir::origin::{ HirOrigin };
+import compiler::hir::types::{ HirPath, HirSegment, HirTypeKind };
+import compiler::lex::{ TokenType };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::name_resolution::{ NameResolver };
+import compiler::resolver::res::{ DefId, DefKind, Res, ResBase, ResSlot };
+import compiler::resolver::resolutions::{ Reading };
+import compiler::resolver::symbol_str::{ SymbolStr };
+
+implement struct HirLowering {
+    static origin_of_expression(e: ExpressionNode*) -> HirOrigin {
+        if (e.generated) { return HirOrigin::Generated; }
+        return HirOrigin::Written;
+    }
+
+    lower_expressions(mut &this, written: &[mut ExpressionNode*]) -> [HirExpressionId] {
+        mut lowered: [HirExpressionId] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) { lowered.push(this.lower_expression(written[i])); }
+        return lowered;
+    }
+
+    /// An expression the name layer refused, or syntax built on a language
+    /// item nothing claims: its parts, kept so their own names are read.
+    error_of(mut &this, parts: [HirExpressionId], span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
+        return this.add_expression(HirExpressionKind::Error(parts), span, origin);
+    }
+
+    lower_expression(mut &this, e: ExpressionNode*) -> HirExpressionId {
+        if (e == null) {
+            this.fail("an expression that is missing", SourceSpan::none());
+            return this.error_of([], SourceSpan::none(), HirOrigin::Written);
+        }
+        const span: SourceSpan = e.span;
+        const origin: HirOrigin = HirLowering::origin_of_expression(e);
+        return match (e.kind) {
+            ExprKind::Literal(n) => {
+                this.add_expression(HirExpressionKind::Literal(HirLiteral {
+                    kind: n.literal_kind, text: n.value, suffix: n.suffix, byte_length: n.byte_length,
+                }), span, origin)
+            }
+            ExprKind::Identifier(n)      => { this.lower_identifier(e, n, [], origin) }
+            ExprKind::ScopeResolution(n) => { this.lower_scope_resolution(e, n, [], origin) }
+            ExprKind::MemberAccess(n) => {
+                const object: HirExpressionId = this.lower_expression(n.object);
+                this.answers.name(e.id);
+                const member: HirSegment = HirSegment {
+                    name: n.member, arguments: this.lower_types(&n.generic_args), span: n.member_span,
+                };
+                this.add_expression(HirExpressionKind::Member(object, member), span, origin)
+            }
+            ExprKind::Call(n) => { this.lower_call(e, n, [], [], origin) }
+            ExprKind::Binary(n) => {
+                match (this.answers.reading(e.id)) {
+                    Option::Some(Reading::CallWithTypeArguments) => { return this.lower_expression(n.call_reading); }
+                    _ => { }
+                }
+                const left: HirExpressionId = this.lower_expression(n.left);
+                const right: HirExpressionId = this.lower_expression(n.right);
+                if (n.op.kind == TokenType::Equal) {
+                    return this.add_expression(HirExpressionKind::Assign(left, right), span, origin);
+                }
+                const compound: boolean = n.op.kind.is_assignment_op();
+                const operator_token: TokenType = if (compound) { n.op.kind.compound_base() } else { n.op.kind };
+                match (BinaryOperator::of(operator_token)) {
+                    Option::Some(operator) => {
+                        if (compound) {
+                            return this.add_expression(HirExpressionKind::AssignWith(operator, left, right), span, origin);
+                        }
+                        this.add_expression(HirExpressionKind::Binary(operator, left, right), span, origin)
+                    }
+                    Option::None => {
+                        this.fail(f"the binary operator `{n.op.lexeme}`".into_raw(), span);
+                        this.error_of([left, right], span, origin)
+                    }
+                }
+            }
+            ExprKind::Unary(n) => {
+                const operand: HirExpressionId = this.lower_expression(n.operand);
+                if (n.op.kind == TokenType::Amp) { return this.add_expression(HirExpressionKind::Borrow(operand), span, origin); }
+                if (n.op.kind == TokenType::Star) { return this.add_expression(HirExpressionKind::Dereference(operand), span, origin); }
+                match (UnaryOperator::of(n.op.kind, n.is_postfix)) {
+                    Option::Some(operator) => { this.add_expression(HirExpressionKind::Unary(operator, operand), span, origin) }
+                    Option::None => {
+                        this.fail(f"the unary operator `{n.op.lexeme}`".into_raw(), span);
+                        this.error_of([operand], span, origin)
+                    }
+                }
+            }
+            ExprKind::ArrayAccess(n) => {
+                const array: HirExpressionId = this.lower_expression(n.array);
+                const index: HirExpressionId = this.lower_expression(n.index);
+                this.add_expression(HirExpressionKind::Index(array, index), span, origin)
+            }
+            ExprKind::Cast(n) => {
+                const value: HirExpressionId = this.lower_expression(n.expression);
+                const target: HirTypeId = this.lower_type(n.target_annotation);
+                this.add_expression(HirExpressionKind::Cast(value, target), span, origin)
+            }
+            ExprKind::Try(n) => {
+                const value: HirExpressionId = this.lower_expression(n.operand);
+                this.add_expression(HirExpressionKind::Try(value), span, origin)
+            }
+            ExprKind::Await(n) => {
+                const value: HirExpressionId = this.lower_expression(n.operand);
+                this.add_expression(HirExpressionKind::Await(value), span, origin)
+            }
+            ExprKind::Yield(n) => {
+                const value: HirExpressionId = this.lower_expression(n.operand);
+                this.add_expression(HirExpressionKind::Yield(value), span, origin)
+            }
+            ExprKind::Delete(n) => {
+                const value: HirExpressionId = this.lower_expression(n.operand);
+                this.add_expression(HirExpressionKind::Delete(value), span, origin)
+            }
+            ExprKind::Typeof(n) => {
+                const value: HirExpressionId = this.lower_expression(n.operand);
+                this.add_expression(HirExpressionKind::TypeOf(value), span, origin)
+            }
+            ExprKind::Sizeof(n) => {
+                const measured: HirTypeId = this.lower_type(n.type_ann);
+                this.add_expression(HirExpressionKind::SizeOf(measured), span, origin)
+            }
+            ExprKind::Alignof(n) => {
+                const measured: HirTypeId = this.lower_type(n.type_ann);
+                this.add_expression(HirExpressionKind::AlignOf(measured), span, origin)
+            }
+            ExprKind::Tuple(n) => {
+                const elements: [HirExpressionId] = this.lower_expressions(&n.elements);
+                this.add_expression(HirExpressionKind::Tuple(elements), span, origin)
+            }
+            ExprKind::Array(n) => {
+                if (n.repeat_count_expr != null) {
+                    if (n.elements.length() != 1) {
+                        this.fail("an array repeating other than one value", span);
+                    }
+                    const parts: [HirExpressionId] = this.lower_expressions(&n.elements);
+                    const count: HirExpressionId = this.lower_expression(n.repeat_count_expr);
+                    if (parts.length() != 1) { return this.error_of([count], span, origin); }
+                    return this.add_expression(HirExpressionKind::Array(HirArray::Repeat(parts[0], count)), span, origin);
+                }
+                const elements: [HirExpressionId] = this.lower_expressions(&n.elements);
+                this.add_expression(HirExpressionKind::Array(HirArray::Elements(elements)), span, origin)
+            }
+            ExprKind::Struct(n) => { this.lower_struct_literal(e, n, origin) }
+            ExprKind::New(n)    => { this.lower_new(e, n, origin) }
+            ExprKind::Lambda(n) => {
+                mut parameters: [HirParameter] = [];
+                for (mut i: i64 = 0; i < n.parameters.length(); i++) {
+                    const p: VarDecl* = DeclarationNode::var_of(n.parameters[i]);
+                    if (p == null) {
+                        this.fail("a lambda's parameter that is no variable", n.parameters[i].span);
+                        continue;
+                    }
+                    parameters.push(this.lower_parameter(n.parameters[i], p));
+                }
+                mut result: Option<HirTypeId> = Option::None;
+                if (n.return_type_ann != null) { result = Option::Some(this.lower_type(n.return_type_ann)); }
+                const body: HirExpressionId = this.lower_block_statement(n.body, HirOrigin::Written);
+                this.add_expression(HirExpressionKind::Lambda(HirLambda {
+                    parameters: parameters, result: result, body: body, moves: n.is_move,
+                }), span, origin)
+            }
+            ExprKind::If(n) => {
+                const condition: HirExpressionId = this.lower_expression(n.condition);
+                const then_branch: HirExpressionId = this.lower_expression(n.then_expr);
+                mut else_branch: Option<HirExpressionId> = Option::None;
+                if (n.else_expr != null) { else_branch = Option::Some(this.lower_expression(n.else_expr)); }
+                this.add_expression(HirExpressionKind::If(condition, then_branch, else_branch), span, origin)
+            }
+            ExprKind::Ternary(n) => {
+                const condition: HirExpressionId = this.lower_expression(n.condition);
+                const then_branch: HirExpressionId = this.lower_expression(n.true_expr);
+                const else_branch: HirExpressionId = this.lower_expression(n.false_expr);
+                this.add_expression(HirExpressionKind::If(condition, then_branch, Option::Some(else_branch)), span, origin)
+            }
+            ExprKind::Match(n) => {
+                const matched: HirExpressionId = this.lower_expression(n.subject);
+                const arms: [HirArm] = this.lower_arms(&n.arms);
+                this.add_expression(HirExpressionKind::Match(matched, arms), span, origin)
+            }
+            ExprKind::StaticMatch(n) => {
+                const lowered: HirExpressionKind = this.lower_static_match(n.scrutinee, &n.arms);
+                this.add_expression(lowered, span, origin)
+            }
+            ExprKind::Pipe(n) => {
+                const value: HirExpressionId = this.lower_expression(n.value);
+                const call: CallExpr* = ExpressionNode::call_of(n.callable);
+                const before: [HirExpressionId] = if (n.forward) { [value] } else { [] };
+                const after: [HirExpressionId] = if (n.forward) { [] } else { [value] };
+                if (call != null) { return this.lower_call(n.callable, call, before, after, HirOrigin::Pipe); }
+                const callee: HirExpressionId = this.lower_expression(n.callable);
+                this.add_expression(HirExpressionKind::Call(callee, [value]), span, HirOrigin::Pipe)
+            }
+            ExprKind::Coalesce(n) => {
+                const option: ResSlot = this.answers.name(e.id);
+                const value: HirExpressionId = this.lower_expression(n.value);
+                const fallback: HirExpressionId = this.lower_expression(n.fallback);
+                const held: HirLocalId = this.declare(this.answers.binding(n.binding), n.binding_name,
+                    HirLocalKind::Generated, false, DefId::invalid(), n.operator);
+                const bound: HirPatternId = this.add_pattern(HirPatternKind::Binding(held), n.operator, HirOrigin::NullCoalescing);
+                const some: HirPatternId = this.option_variant(option, LangItem::OptionSome, [bound], n.operator,
+                    HirOrigin::NullCoalescing);
+                const none: HirPatternId = this.option_variant(option, LangItem::OptionNone, [], n.operator,
+                    HirOrigin::NullCoalescing);
+                const taken: HirExpressionId = this.add_expression(HirExpressionKind::Local(held), n.operator,
+                    HirOrigin::NullCoalescing);
+                const arms: [HirArm] = [
+                    HirArm { patterns: [some], guard: Option::None, body: taken, span: n.operator },
+                    HirArm { patterns: [none], guard: Option::None, body: fallback, span: n.fallback.span },
+                ];
+                this.add_expression(HirExpressionKind::Match(value, arms), span, HirOrigin::NullCoalescing)
+            }
+            ExprKind::Range(n) => {
+                const answer: ResSlot = this.answers.name(e.id);
+                mut arguments: [HirExpressionId] = [];
+                if (n.start != null) { arguments.push(this.lower_expression(n.start)); }
+                if (n.end != null) { arguments.push(this.lower_expression(n.end)); }
+                const constructor: DefId = this.registry.wellknown(n.constructor());
+                match (answer) {
+                    ResSlot::Answered(Res::Def(_)) => {
+                        if (!constructor.is_valid()) {
+                            this.fail("a range whose type claims no constructor", span);
+                            return this.error_of(arguments, span, HirOrigin::Range);
+                        }
+                        const callee: HirExpressionId = this.add_expression(HirExpressionKind::Path(HirPath {
+                            base: ResBase::Def(constructor), arguments: [], relative: [], span: n.operator,
+                        }), n.operator, HirOrigin::Range);
+                        this.add_expression(HirExpressionKind::Call(callee, arguments), span, HirOrigin::Range)
+                    }
+                    _ => { this.error_of(arguments, span, HirOrigin::Range) }
+                }
+            }
+            ExprKind::ThreeWayComparison(n) => {
+                const answer: ResSlot = this.answers.name(e.id);
+                const left: HirExpressionId = this.lower_expression(n.left);
+                const right: HirExpressionId = this.lower_expression(n.right);
+                match (answer) {
+                    ResSlot::Answered(Res::Def(ord)) => {
+                        const compared: HirExpressionId = this.add_expression(HirExpressionKind::Borrow(right), n.right.span,
+                            HirOrigin::ThreeWayComparison);
+                        this.add_expression(HirExpressionKind::MethodCall(HirMethodCall {
+                            receiver: left,
+                            method: HirSegment {
+                                name: this.registry.lang_item_leaf(LangItem::OrdCompare), arguments: [], span: n.operator,
+                            },
+                            arguments: [compared], required_trait: ord,
+                        }), span, HirOrigin::ThreeWayComparison)
+                    }
+                    _ => { this.error_of([left, right], span, HirOrigin::ThreeWayComparison) }
+                }
+            }
+            ExprKind::FormatString(n) => {
+                mut chain: HirExpressionId = this.builder_call(e.id, [], span);
+                for (mut i: i64 = 0; i < n.pieces.length(); i++) {
+                    const piece: FormatPiece* = n.pieces[i];
+                    mut arguments: [HirExpressionId] = [chain];
+                    if (piece.value == null) {
+                        arguments.push(this.add_expression(HirExpressionKind::Literal(HirLiteral {
+                            kind: LiteralKind::String, text: piece.text, suffix: "", byte_length: piece.byte_length,
+                        }), span, HirOrigin::FormattedString));
+                    } else {
+                        const hole: HirExpressionId = this.lower_expression(piece.value);
+                        arguments.push(this.add_expression(HirExpressionKind::Borrow(hole), piece.value.span,
+                            HirOrigin::FormattedString));
+                        if (piece.builder == LangItem::FormatAppendSpec) {
+                            arguments.push(this.add_expression(HirExpressionKind::Literal(HirLiteral {
+                                kind: LiteralKind::String, text: piece.text, suffix: "", byte_length: piece.text.length() as i64,
+                            }), span, HirOrigin::FormattedString));
+                        }
+                    }
+                    chain = this.builder_call(piece.callee, arguments, span);
+                }
+                chain
+            }
+            ExprKind::ObjectConversion(n) => {
+                this.fail("a conversion to a trait object, which the type check writes", span);
+                const operand: HirExpressionId = this.lower_expression(n.operand);
+                this.error_of([operand], span, origin)
+            }
+        };
+    }
+
+    /// A call of the f-string builder the name layer answered the node `id`
+    /// with, on `arguments`.
+    builder_call(mut &this, id: NodeId, arguments: [HirExpressionId], span: SourceSpan) -> HirExpressionId {
+        return match (this.answers.name(id)) {
+            ResSlot::Answered(Res::Def(builder)) => {
+                const callee: HirExpressionId = this.add_expression(HirExpressionKind::Path(HirPath {
+                    base: ResBase::Def(builder), arguments: [], relative: [], span: span,
+                }), span, HirOrigin::FormattedString);
+                this.add_expression(HirExpressionKind::Call(callee, arguments), span, HirOrigin::FormattedString)
+            }
+            _ => { this.error_of(arguments, span, HirOrigin::FormattedString) }
+        };
+    }
+
+    /// A name: the local it binds, or the path to what it names, with
+    /// `extra` written after it (the type arguments of a call of it).
+    lower_identifier(mut &this, e: ExpressionNode*, n: IdentifierExpr*, extra: [HirTypeId], origin: HirOrigin) -> HirExpressionId {
+        mut arguments: [HirTypeId] = this.lower_types(&n.generic_args);
+        arguments.append(&extra);
+        match (this.answer_of(this.slot_of(e.id, n.res), e.span)) {
+            Option::Some(Res::Local(symbol)) => {
+                if (arguments.length() > 0) { this.fail("type arguments written on a local", e.span); }
+                match (this.locals.get(&symbol.table_key())) {
+                    Option::Some(local) => { return this.add_expression(HirExpressionKind::Local(local), e.span, origin); }
+                    Option::None => {
+                        this.fail("a local that its owner does not declare", e.span);
+                        return this.error_of([], e.span, origin);
+                    }
+                }
+            }
+            Option::Some(answer) => {
+                const segment: HirSegment = HirSegment { name: n.name, arguments: arguments, span: e.span };
+                match (this.path_of(answer, [segment], e.span)) {
+                    Option::Some(path) => { return this.add_expression(HirExpressionKind::Path(path), e.span, origin); }
+                    Option::None => { }
+                }
+            }
+            Option::None => { }
+        }
+        return this.error_of([], e.span, origin);
+    }
+
+    /// The path `scope::member` names; none where the name layer refused it.
+    /// `extra` is written after the member.
+    scope_path_of(mut &this, e: ExpressionNode*, n: ScopeResolutionExpr*, extra: [HirTypeId]) -> Option<HirPath> {
+        mut segments: [HirSegment] = this.segments_of(&n.scope);
+        mut member_arguments: [HirTypeId] = this.lower_types(&n.generic_args);
+        member_arguments.append(&extra);
+        const member: HirSegment = HirSegment { name: n.member_name, arguments: member_arguments, span: n.member_span };
+        segments.push(member);
+        const reading: Option<Reading> = this.answers.reading(e.id);
+        const module_member: DefId = this.answers.member(e.id);
+        const answer: Option<Res> = this.answer_of(this.slot_of(e.id, n.scope_res), e.span);
+        mut made: HirPath = HirPath { base: ResBase::PrimTy(n.member_name), arguments: [], relative: [], span: e.span };
+        match (answer) {
+            Option::Some(Res::Def(d)) => {
+                if (this.defs.kind_of(d) == DefKind::Module) {
+                    // A member the module does not offer is left by name
+                    // for the type check, which refuses it.
+                    if (!module_member.is_valid()) {
+                        const last: i64 = segments.length() - 1;
+                        return Option::Some(HirPath {
+                            base: ResBase::Def(d), arguments: segments[last - 1].arguments.clone(), relative: [segments[last].clone()],
+                            span: e.span,
+                        });
+                    }
+                    return Option::Some(HirPath {
+                        base: ResBase::Def(module_member), arguments: segments[segments.length() - 1].arguments.clone(), relative: [],
+                        span: e.span,
+                    });
+                }
+            }
+            _ => { }
+        }
+        match (answer) {
+            Option::Some(r) => {
+                match (this.path_of(r, segments, e.span)) {
+                    Option::Some(path) => { made = path; }
+                    Option::None       => { return Option::None; }
+                }
+            }
+            Option::None => { return Option::None; }
+        }
+        match (reading) {
+            Option::Some(Reading::ThisType(_, declaration)) => {
+                const parameters: [DeclarationNode*] = NameResolver::this_owner_params_of(declaration);
+                mut arguments: [HirTypeId] = [];
+                for (mut i: i64 = 0; i < parameters.length(); i++) {
+                    arguments.push(this.add_type(HirTypeKind::Path(HirPath {
+                        base: ResBase::GenericParam(this.answers.table().binding(parameters[i].id)), arguments: [],
+                        relative: [], span: e.span,
+                    }), e.span, HirOrigin::Written));
+                }
+                made.arguments = arguments;
+            }
+            Option::Some(Reading::AliasArguments(target)) => {
+                made.arguments = this.alias_arguments(target);
+            }
+            Option::Some(_) => { this.fail("a path read in a way no path is", e.span); }
+            Option::None    => { }
+        }
+        return Option::Some(made);
+    }
+
+    /// The arguments a type alias's target `target` is written with, which
+    /// a path through the alias takes.
+    alias_arguments(mut &this, target: TypeAnnotation*) -> [HirTypeId] {
+        return match (*target) {
+            TypeAnnotation::Generic(g)  => { this.lower_types(&g.args) }
+            TypeAnnotation::Optional(o) => { [this.lower_type(o.inner)] }
+            _ => {
+                this.fail("a type alias's target with no arguments read as having some", SourceSpan::none());
+                []
+            }
+        };
+    }
+
+    lower_scope_resolution(mut &this, e: ExpressionNode*, n: ScopeResolutionExpr*, extra: [HirTypeId], origin: HirOrigin) -> HirExpressionId {
+        mut through: Option<HirTypeId> = Option::None;
+        if (n.impl_trait != null) { through = Option::Some(this.lower_type(n.impl_trait)); }
+        return match (this.scope_path_of(e, n, extra)) {
+            Option::Some(path) => {
+                match (through) {
+                    Option::Some(implemented) => {
+                        this.add_expression(HirExpressionKind::QualifiedPath(path, implemented), e.span, origin)
+                    }
+                    Option::None => { this.add_expression(HirExpressionKind::Path(path), e.span, origin) }
+                }
+            }
+            Option::None => { this.error_of([], e.span, origin) }
+        };
+    }
+
+    /// A call, with `before` and `after` passed around the arguments it
+    /// writes (a pipe's value).  A call of a member is the call of a method.
+    lower_call(mut &this, e: ExpressionNode*, n: CallExpr*, before: [HirExpressionId], after: [HirExpressionId], origin: HirOrigin) -> HirExpressionId {
+        const type_arguments: [HirTypeId] = this.lower_types(&n.generic_args);
+        const member: MemberAccessExpr* = ExpressionNode::member_access_of(n.callee);
+        if (member != null && !member.parenthesized) {
+            const receiver: HirExpressionId = this.lower_expression(member.object);
+            mut required: DefId = DefId::invalid();
+            match (this.answers.name(n.callee.id)) {
+                ResSlot::Answered(Res::Def(t)) => { required = t; }
+                _                              => { }
+            }
+            mut method_arguments: [HirTypeId] = this.lower_types(&member.generic_args);
+            method_arguments.append(&type_arguments);
+            mut arguments: [HirExpressionId] = before;
+            arguments.append(&this.lower_expressions(&n.arguments));
+            arguments.append(&after);
+            return this.add_expression(HirExpressionKind::MethodCall(HirMethodCall {
+                receiver: receiver,
+                method: HirSegment { name: member.member, arguments: method_arguments, span: member.member_span },
+                arguments: arguments, required_trait: required,
+            }), e.span, origin);
+        }
+        const callee: HirExpressionId = match (n.callee.kind) {
+            ExprKind::Identifier(c) => {
+                this.lower_identifier(n.callee, c, type_arguments, HirLowering::origin_of_expression(n.callee))
+            }
+            ExprKind::ScopeResolution(c) => {
+                this.lower_scope_resolution(n.callee, c, type_arguments, HirLowering::origin_of_expression(n.callee))
+            }
+            _ => {
+                if (type_arguments.length() > 0) { this.fail("type arguments written on a callee that is no name", e.span); }
+                this.lower_expression(n.callee)
+            }
+        };
+        mut arguments: [HirExpressionId] = before;
+        arguments.append(&this.lower_expressions(&n.arguments));
+        arguments.append(&after);
+        return this.add_expression(HirExpressionKind::Call(callee, arguments), e.span, origin);
+    }
+
+    /// The segments of the type a struct literal or a `new` names: those
+    /// written, or the spelling a compiler pass gave it.
+    type_segments_of(mut &this, written: &WrittenPath, spelling: SymbolStr, span: SourceSpan) -> [HirSegment] {
+        if (written.is_empty()) { return [HirSegment { name: spelling, arguments: [], span: span }]; }
+        return this.segments_of(written);
+    }
+
+    /// The path `segments` make, answered `slot`, with `arguments` on its
+    /// last segment.
+    type_path_of(mut &this, segments: [HirSegment], arguments: [HirTypeId], slot: ResSlot, span: SourceSpan) -> Option<HirPath> {
+        return match (this.answer_of(slot, span)) {
+            Option::Some(answer) => {
+                match (this.path_of(answer, segments, span)) {
+                    Option::Some(path) => {
+                        if (arguments.length() == 0) { return Option::Some(path); }
+                        Option::Some(HirLowering::with_arguments(path, arguments))
+                    }
+                    Option::None => { Option::None }
+                }
+            }
+            Option::None => { Option::None }
+        };
+    }
+
+    lower_field_values(mut &this, fields: &[FieldInit]) -> [HirFieldValue] {
+        mut lowered: [HirFieldValue] = [];
+        for (mut i: i64 = 0; i < fields.length(); i++) {
+            lowered.push(HirFieldValue {
+                name: fields[i].field_name, value: this.lower_expression(fields[i].value), span: fields[i].span,
+            });
+        }
+        return lowered;
+    }
+
+    lower_struct_literal(mut &this, e: ExpressionNode*, n: StructExpr*, origin: HirOrigin) -> HirExpressionId {
+        const arguments: [HirTypeId] = this.lower_types(&n.generic_args);
+        const fields: [HirFieldValue] = this.lower_field_values(&n.field_inits);
+        const segments: [HirSegment] = this.type_segments_of(&n.type_path, n.struct_type, e.span);
+        return match (this.type_path_of(segments, arguments, this.slot_of(e.id, n.res), e.span)) {
+            Option::Some(path) => { this.add_expression(HirExpressionKind::Struct(path, fields), e.span, origin) }
+            Option::None => {
+                mut parts: [HirExpressionId] = [];
+                for (mut i: i64 = 0; i < fields.length(); i++) { parts.push(fields[i].value); }
+                this.error_of(parts, e.span, origin)
+            }
+        };
+    }
+
+    /// `new`: of a call's value, of a struct literal's, of a type's
+    /// default, of a variant with no payload (the type path, and the variant
+    /// after it), or of an array.
+    lower_new(mut &this, e: ExpressionNode*, n: NewExpr*, origin: HirOrigin) -> HirExpressionId {
+        if (n.has_value()) {
+            const value: HirExpressionId = this.lower_expression(n.value);
+            return this.add_expression(HirExpressionKind::New(HirNew { path: Option::None, content: HirNewContent::Value(value) }),
+                e.span, origin);
+        }
+        if (n.has_struct_init()) {
+            // The `new` is written with the literal's type, and the name
+            // layer answers both spellings.
+            const literal: StructExpr* = ExpressionNode::struct_of(n.struct_init);
+            if (literal == null) {
+                this.fail("a `new` whose fields are no struct literal", n.struct_init.span);
+            } else {
+                const allocated: DefId = HirLowering::definition_answered(this.slot_of(e.id, n.res));
+                if (allocated != HirLowering::definition_answered(this.slot_of(n.struct_init.id, literal.res))) {
+                    this.fail("a `new` whose struct literal names another type than it does", n.struct_init.span);
+                }
+            }
+            const value: HirExpressionId = this.lower_expression(n.struct_init);
+            return this.add_expression(HirExpressionKind::New(HirNew { path: Option::None, content: HirNewContent::Value(value) }),
+                e.span, origin);
+        }
+        const arguments: [HirTypeId] = this.lower_types(&n.generic_args);
+        const of_variant: boolean = match (this.answers.reading(e.id)) {
+            Option::Some(Reading::NewOfVariant) => { true }
+            _                                   => { false }
+        };
+        mut segments: [HirSegment] = this.type_segments_of(&n.type_path, n.type_name, e.span);
+        mut variant: Option<HirSegment> = Option::None;
+        if (of_variant) { variant = segments.pop(); }
+        mut content: HirNewContent = HirNewContent::Default;
+        if (n.has_array_size()) { content = HirNewContent::Elements(this.lower_expression(n.array_size)); }
+        const answered: ResSlot = this.slot_of(e.id, n.res);
+        match (this.type_path_of(segments, arguments, answered, e.span)) {
+            Option::Some(path) => {
+                mut made: HirPath = path;
+                match (variant) {
+                    Option::Some(segment) => { made.relative.push(segment); }
+                    Option::None          => { }
+                }
+                return this.add_expression(HirExpressionKind::New(HirNew { path: Option::Some(made), content: content }),
+                    e.span, origin);
+            }
+            Option::None => { }
+        }
+        return match (content) {
+            HirNewContent::Value(v)    => { this.error_of([v], e.span, origin) }
+            HirNewContent::Elements(v) => { this.error_of([v], e.span, origin) }
+            HirNewContent::Default => { this.error_of([], e.span, origin) }
+        };
+    }
+
+    /// The definition the answer `slot` names, or an invalid one.
+    static definition_answered(slot: ResSlot) -> DefId {
+        return match (slot) {
+            ResSlot::Answered(r) => { r.def_id() }
+            _                    => { DefId::invalid() }
+        };
+    }
+
+    lower_arms(mut &this, written: &[mut MatchArmNode*]) -> [HirArm] {
+        mut arms: [HirArm] = [];
+        for (mut a: i64 = 0; a < written.length(); a++) {
+            const arm: MatchArmNode* = written[a];
+            mut patterns: [HirPatternId] = [];
+            for (mut p: i64 = 0; p < arm.patterns.length(); p++) { patterns.push(this.lower_pattern(arm.patterns[p])); }
+            mut guard: Option<HirExpressionId> = Option::None;
+            if (arm.guard != null) { guard = Option::Some(this.lower_expression(arm.guard)); }
+            const origin: HirOrigin = if (arm.generated) { HirOrigin::Generated } else { HirOrigin::Written };
+            arms.push(HirArm {
+                patterns: patterns, guard: guard, body: this.lower_block_statement(arm.body, origin), span: arm.span,
+            });
+        }
+        return arms;
+    }
+
+    lower_static_match(mut &this, scrutinee: TypeAnnotation*, written: &[mut StaticMatchArmNode*]) -> HirExpressionKind {
+        const subject: HirTypeId = this.lower_type(scrutinee);
+        mut arms: [HirStaticArm] = [];
+        for (mut a: i64 = 0; a < written.length(); a++) {
+            const arm: StaticMatchArmNode* = written[a];
+            arms.push(HirStaticArm {
+                types: this.lower_types(&arm.type_patterns),
+                body: this.lower_block_statement(arm.body, HirOrigin::Written), span: arm.span,
+            });
+        }
+        return HirExpressionKind::StaticMatch(HirStaticMatch { subject: subject, arms: arms });
+    }
+}

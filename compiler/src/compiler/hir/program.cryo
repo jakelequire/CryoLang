@@ -1,0 +1,149 @@
+/// The whole program in HIR: one owner for each declaration with a
+/// signature or a body of its own, holding every node written in it, and
+/// each module's items in the order they are written.  No node points at
+/// another, at the syntax tree, or into another owner; HIR is never written
+/// to once it is lowered.
+
+namespace compiler::hir::program;
+
+import compiler::hir::expression::{ HirExpression, HirLocal, HirPattern, HirStatement };
+import compiler::hir::ids::{
+    HirExpressionId, HirLocalId, HirLoopId, HirPatternId, HirStatementId, HirTypeId, OwnerId
+};
+import compiler::hir::item::{ HirItem };
+import compiler::hir::origin::{ HirOrigin };
+import compiler::hir::types::{ HirType };
+import compiler::resolver::res::{ DefId, DefKey };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashmap::{ HashMap };
+import std::core::hash::{ FnvHasher };
+import std::core::intrinsics;
+
+type struct HirOwner {
+    item:        HirItem;
+    origin:      HirOrigin;
+    types:       [HirType];
+    expressions: [HirExpression];
+    patterns:    [HirPattern];
+    statements:  [HirStatement];
+    locals:      [HirLocal];
+    loop_count:  u32;
+    /// A function's body: a block whose `return`s give the result.  None
+    /// for a function with no body, and for every other item, whose values
+    /// are named in the item itself.
+    body:        Option<HirExpressionId>;
+
+    type_at(&this, id: HirTypeId) -> &HirType { return &this.types[id.index as i64]; }
+
+    expression(&this, id: HirExpressionId) -> &HirExpression { return &this.expressions[id.index as i64]; }
+
+    pattern(&this, id: HirPatternId) -> &HirPattern { return &this.patterns[id.index as i64]; }
+
+    statement(&this, id: HirStatementId) -> &HirStatement { return &this.statements[id.index as i64]; }
+
+    local(&this, id: HirLocalId) -> &HirLocal { return &this.locals[id.index as i64]; }
+}
+
+/// The nodes of the owner being lowered, numbered as they are added.
+type struct HirNodes {
+    types:       [HirType];
+    expressions: [HirExpression];
+    patterns:    [HirPattern];
+    statements:  [HirStatement];
+    locals:      [HirLocal];
+    loop_count:  u32;
+
+    static new() -> HirNodes {
+        return HirNodes { types: [], expressions: [], patterns: [], statements: [], locals: [], loop_count: 0 };
+    }
+
+    add_type(mut &this, node: HirType) -> HirTypeId {
+        this.types.push(node);
+        return HirTypeId { index: (this.types.length() - 1) as u32 };
+    }
+
+    add_expression(mut &this, node: HirExpression) -> HirExpressionId {
+        this.expressions.push(node);
+        return HirExpressionId { index: (this.expressions.length() - 1) as u32 };
+    }
+
+    add_pattern(mut &this, node: HirPattern) -> HirPatternId {
+        this.patterns.push(node);
+        return HirPatternId { index: (this.patterns.length() - 1) as u32 };
+    }
+
+    add_statement(mut &this, node: HirStatement) -> HirStatementId {
+        this.statements.push(node);
+        return HirStatementId { index: (this.statements.length() - 1) as u32 };
+    }
+
+    add_local(mut &this, node: HirLocal) -> HirLocalId {
+        this.locals.push(node);
+        return HirLocalId { index: (this.locals.length() - 1) as u32 };
+    }
+
+    add_loop(mut &this) -> HirLoopId {
+        const id: HirLoopId = HirLoopId { index: this.loop_count };
+        this.loop_count += 1;
+        return id;
+    }
+
+    /// The owner these nodes belong to, once its item is lowered.
+    into_owner(this, item: HirItem, origin: HirOrigin, body: Option<HirExpressionId>) -> HirOwner {
+        return HirOwner {
+            item: item, origin: origin, types: this.types, expressions: this.expressions,
+            patterns: this.patterns, statements: this.statements, locals: this.locals,
+            loop_count: this.loop_count, body: body,
+        };
+    }
+}
+
+type struct HirModule {
+    /// The module's position in the module graph.
+    index:      u32;
+    definition: DefId;
+    /// Its items in the order they are written; a type's methods are listed
+    /// by the type.
+    items:      [OwnerId];
+}
+
+type struct HirProgram {
+private:
+    owners:        [HirOwner];
+    modules:       [HirModule];
+    /// The owner each definition is, by the definition.
+    by_definition: HashMap<DefKey, OwnerId, GlobalAllocator, FnvHasher>;
+
+public:
+    static new() -> HirProgram {
+        return HirProgram {
+            owners: [], modules: [], by_definition: HashMap::<DefKey, OwnerId, GlobalAllocator, FnvHasher>::new(),
+        };
+    }
+
+    owner(&this, id: OwnerId) -> &HirOwner { return &this.owners[id.index as i64]; }
+
+    owner_count(&this) -> i64 { return this.owners.length(); }
+
+    modules(&this) -> &[HirModule] { return &this.modules; }
+
+    /// Add `owner`, the definition `key` names where it names one.  A
+    /// second owner for one definition is lowering's defect: one
+    /// declaration lowered twice.
+    add(mut &this, owner: HirOwner, key: Option<DefKey>) -> OwnerId {
+        const id: OwnerId = OwnerId { index: this.owners.length() as u32 };
+        match (key) {
+            Option::Some(k) => {
+                if (this.by_definition.contains_key(&k)) {
+                    panic("a definition was lowered to HIR twice", intrinsics::location());
+                }
+                this.by_definition.insert(k, id);
+            }
+            Option::None => { }
+        }
+        this.owners.push(owner);
+        return id;
+    }
+
+    add_module(mut &this, module_: HirModule) -> void { this.modules.push(module_); }
+}

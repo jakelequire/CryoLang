@@ -1,0 +1,387 @@
+/// Expressions, statements and patterns in HIR.  Every name resolution
+/// answered is an identity; every piece of sugar that needs no type is
+/// written out; nothing that needs a type is decided.  An operator is the
+/// operator written, a member is the name written and a method call names
+/// its method, because which addition, field or `push` they are depends on
+/// a type.
+
+namespace compiler::hir::expression;
+
+import compiler::ast::{ LiteralKind };
+import compiler::ast::statement::{ AsmConstraintKind, AsmDialect, AsmOpDir, AsmPiece };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::ids::{ HirExpressionId, HirLocalId, HirLoopId, HirPatternId, HirStatementId, HirTypeId };
+import compiler::hir::origin::{ HirOrigin };
+import compiler::hir::types::{ HirPath, HirSegment };
+import compiler::lex::{ TokenType };
+import compiler::resolver::res::{ DefId };
+import compiler::resolver::symbol_id::{ SymbolID };
+import compiler::resolver::symbol_str::{ SymbolStr };
+
+/// A literal as written.
+type struct HirLiteral {
+    kind:        LiteralKind;
+    text:        string;
+    suffix:      string;
+    /// A string's length in bytes once its escapes are read.
+    byte_length: i64;
+}
+
+/// A prefix or postfix operator, as written.  `&` and `*` are not among
+/// them: they are `Borrow` and `Dereference`.
+type enum UnaryOperator {
+    Negate;
+    Not;
+    Complement;
+    PreIncrement;
+    PreDecrement;
+    PostIncrement;
+    PostDecrement;
+}
+
+implement enum UnaryOperator {
+    /// The operator the token `kind` writes, before or after its operand.
+    static of(kind: TokenType, postfix: boolean) -> Option<UnaryOperator> {
+        return match (kind) {
+            TokenType::Minus      => { Option::Some(UnaryOperator::Negate) }
+            TokenType::Exclaim    => { Option::Some(UnaryOperator::Not) }
+            TokenType::Tilde      => { Option::Some(UnaryOperator::Complement) }
+            TokenType::PlusPlus   => {
+                Option::Some(if (postfix) { UnaryOperator::PostIncrement } else { UnaryOperator::PreIncrement })
+            }
+            TokenType::MinusMinus => {
+                Option::Some(if (postfix) { UnaryOperator::PostDecrement } else { UnaryOperator::PreDecrement })
+            }
+            _                     => { Option::None }
+        };
+    }
+
+    spelling(&this) -> string {
+        return match (this) {
+            UnaryOperator::Negate                                   => { "-" }
+            UnaryOperator::Not                                      => { "!" }
+            UnaryOperator::Complement                               => { "~" }
+            UnaryOperator::PreIncrement | UnaryOperator::PostIncrement => { "++" }
+            UnaryOperator::PreDecrement | UnaryOperator::PostDecrement => { "--" }
+        };
+    }
+
+    is_postfix(&this) -> boolean {
+        return match (this) {
+            UnaryOperator::PostIncrement | UnaryOperator::PostDecrement => { true }
+            _                                                           => { false }
+        };
+    }
+}
+
+/// A binary operator, as written.
+type enum BinaryOperator {
+    Add;
+    Subtract;
+    Multiply;
+    Divide;
+    Remainder;
+    BitAnd;
+    BitOr;
+    BitXor;
+    ShiftLeft;
+    ShiftRight;
+    Equal;
+    NotEqual;
+    Less;
+    LessEqual;
+    Greater;
+    GreaterEqual;
+    And;
+    Or;
+}
+
+implement enum BinaryOperator {
+    /// The operator the token `kind` writes; none for an assignment or a
+    /// token that is no binary operator.
+    static of(kind: TokenType) -> Option<BinaryOperator> {
+        return match (kind) {
+            TokenType::Plus           => { Option::Some(BinaryOperator::Add) }
+            TokenType::Minus          => { Option::Some(BinaryOperator::Subtract) }
+            TokenType::Star           => { Option::Some(BinaryOperator::Multiply) }
+            TokenType::Slash          => { Option::Some(BinaryOperator::Divide) }
+            TokenType::Percent        => { Option::Some(BinaryOperator::Remainder) }
+            TokenType::Amp            => { Option::Some(BinaryOperator::BitAnd) }
+            TokenType::Pipe           => { Option::Some(BinaryOperator::BitOr) }
+            TokenType::Caret          => { Option::Some(BinaryOperator::BitXor) }
+            TokenType::LessLess       => { Option::Some(BinaryOperator::ShiftLeft) }
+            TokenType::GreaterGreater => { Option::Some(BinaryOperator::ShiftRight) }
+            TokenType::EqualEqual     => { Option::Some(BinaryOperator::Equal) }
+            TokenType::ExclaimEqual   => { Option::Some(BinaryOperator::NotEqual) }
+            TokenType::LAngle         => { Option::Some(BinaryOperator::Less) }
+            TokenType::LessEqual      => { Option::Some(BinaryOperator::LessEqual) }
+            TokenType::RAngle         => { Option::Some(BinaryOperator::Greater) }
+            TokenType::GreaterEqual   => { Option::Some(BinaryOperator::GreaterEqual) }
+            TokenType::AmpAmp         => { Option::Some(BinaryOperator::And) }
+            TokenType::PipePipe       => { Option::Some(BinaryOperator::Or) }
+            _                         => { Option::None }
+        };
+    }
+
+    spelling(&this) -> string {
+        return match (this) {
+            BinaryOperator::Add          => { "+" }
+            BinaryOperator::Subtract     => { "-" }
+            BinaryOperator::Multiply     => { "*" }
+            BinaryOperator::Divide       => { "/" }
+            BinaryOperator::Remainder    => { "%" }
+            BinaryOperator::BitAnd       => { "&" }
+            BinaryOperator::BitOr        => { "|" }
+            BinaryOperator::BitXor       => { "^" }
+            BinaryOperator::ShiftLeft    => { "<<" }
+            BinaryOperator::ShiftRight   => { ">>" }
+            BinaryOperator::Equal        => { "==" }
+            BinaryOperator::NotEqual     => { "!=" }
+            BinaryOperator::Less         => { "<" }
+            BinaryOperator::LessEqual    => { "<=" }
+            BinaryOperator::Greater      => { ">" }
+            BinaryOperator::GreaterEqual => { ">=" }
+            BinaryOperator::And          => { "&&" }
+            BinaryOperator::Or           => { "||" }
+        };
+    }
+}
+
+/// `name: value` in a struct literal or a `new` of a struct.
+type struct HirFieldValue {
+    name:  SymbolStr;
+    value: HirExpressionId;
+    span:  SourceSpan;
+}
+
+/// `receiver.name(arguments)`.
+type struct HirMethodCall {
+    receiver:  HirExpressionId;
+    /// The method's name, with the type arguments written on it.
+    method:    HirSegment;
+    arguments: [HirExpressionId];
+    /// The trait the method must be found in, where the syntax that made the
+    /// call names one: `<=>` calls the ordering trait's `compare`, a `for`
+    /// loop the iterator trait's `next`.  Invalid for a call as written,
+    /// whose method is whichever the receiver's type has.
+    required_trait: DefId;
+}
+
+/// What an array literal holds.
+type enum HirArray {
+    /// `[a, b, c]`.
+    Elements([HirExpressionId]);
+    /// `[value; count]`.
+    Repeat(HirExpressionId, HirExpressionId);
+}
+
+/// What a `new` places in the memory it allocates.
+type enum HirNewContent {
+    /// `new T`: the type's default value; `new Enum::Variant` a variant with
+    /// no payload, its name the path's last segment.
+    Default;
+    /// `new Path(arguments)`: the call's value; `new T { fields }`: the
+    /// struct literal's.
+    Value(HirExpressionId);
+    /// `new T[count]`.
+    Elements(HirExpressionId);
+}
+
+type struct HirNew {
+    /// The type, or the enum and its variant; none on `new Path(args)` and
+    /// `new T { fields }`, whose value names what it places.
+    path:    Option<HirPath>;
+    content: HirNewContent;
+}
+
+/// A parameter of a function or a lambda: the local it is, and the type
+/// written for it.
+type struct HirParameter {
+    local:          HirLocalId;
+    parameter_type: Option<HirTypeId>;
+    /// The value it takes when a call leaves it out.
+    default_value:  Option<HirExpressionId>;
+}
+
+type struct HirLambda {
+    parameters: [HirParameter];
+    result:     Option<HirTypeId>;
+    body:       HirExpressionId;
+    /// `move`: each capture is taken by value.
+    moves:      boolean;
+}
+
+type struct HirBlock {
+    statements: [HirStatementId];
+    /// `unsafe { ... }`.
+    is_unsafe:  boolean;
+}
+
+type struct HirArm {
+    /// One or more patterns, any of which selects the arm.
+    patterns: [HirPatternId];
+    guard:    Option<HirExpressionId>;
+    body:     HirExpressionId;
+    span:     SourceSpan;
+}
+
+/// One arm of `static match`: the types it is chosen for.
+type struct HirStaticArm {
+    types: [HirTypeId];
+    body:  HirExpressionId;
+    span:  SourceSpan;
+}
+
+type struct HirStaticMatch {
+    subject: HirTypeId;
+    arms:    [HirStaticArm];
+}
+
+type struct HirLoop {
+    id:   HirLoopId;
+    body: HirExpressionId;
+}
+
+type struct HirAssemblyOperand {
+    direction:  AsmOpDir;
+    constraint: AsmConstraintKind;
+    register:   string;
+    expression: HirExpressionId;
+}
+
+type struct HirAssembly {
+    architecture: string;
+    dialect:      AsmDialect;
+    pieces:       [AsmPiece];
+    operands:     [HirAssemblyOperand];
+    clobbers:     [string];
+}
+
+type enum HirExpressionKind {
+    Literal(HirLiteral);
+    Local(HirLocalId);
+    /// A function, global, constant, variant or type named by a path.
+    Path(HirPath);
+    /// `(Trait for Type)::member`: the member the trait's implementation for
+    /// the path's type gives, the path's last segment, and the trait.
+    QualifiedPath(HirPath, HirTypeId);
+    /// `value.name`: a field, or a method named as a value.
+    Member(HirExpressionId, HirSegment);
+    Call(HirExpressionId, [HirExpressionId]);
+    MethodCall(HirMethodCall);
+    Unary(UnaryOperator, HirExpressionId);
+    Binary(BinaryOperator, HirExpressionId, HirExpressionId);
+    /// `place op= value`.
+    AssignWith(BinaryOperator, HirExpressionId, HirExpressionId);
+    Assign(HirExpressionId, HirExpressionId);
+    Index(HirExpressionId, HirExpressionId);
+    /// `&value`: whether the borrow is writable is the type check's to say,
+    /// from where it is used.
+    Borrow(HirExpressionId);
+    Dereference(HirExpressionId);
+    Cast(HirExpressionId, HirTypeId);
+    /// `value?`.
+    Try(HirExpressionId);
+    Struct(HirPath, [HirFieldValue]);
+    Tuple([HirExpressionId]);
+    Array(HirArray);
+    New(HirNew);
+    Delete(HirExpressionId);
+    Lambda(HirLambda);
+    Block(HirBlock);
+    If(HirExpressionId, HirExpressionId, Option<HirExpressionId>);
+    Match(HirExpressionId, [HirArm]);
+    StaticMatch(HirStaticMatch);
+    Loop(HirLoop);
+    Break(HirLoopId);
+    Continue(HirLoopId);
+    Return(Option<HirExpressionId>);
+    Await(HirExpressionId);
+    Yield(HirExpressionId);
+    SizeOf(HirTypeId);
+    AlignOf(HirTypeId);
+    /// `typeof(value)` where a value is written.
+    TypeOf(HirExpressionId);
+    Assembly(HirAssembly);
+    /// Syntax the parser recovered from, or a name resolution refused, with
+    /// the expressions written inside it: the refusal is reported, and
+    /// nothing more is said about it.
+    Error([HirExpressionId]);
+}
+
+type struct HirExpression {
+    kind:   HirExpressionKind;
+    span:   SourceSpan;
+    origin: HirOrigin;
+}
+
+type enum HirStatementKind {
+    /// New locals, bound by the pattern from the value, which a declaration
+    /// with no initializer leaves out.
+    Let(HirPatternId, Option<HirTypeId>, Option<HirExpressionId>);
+    /// An expression whose value is dropped.
+    Expression(HirExpressionId);
+}
+
+type struct HirStatement {
+    kind:   HirStatementKind;
+    span:   SourceSpan;
+    origin: HirOrigin;
+}
+
+type enum HirPatternKind {
+    Wildcard;
+    Binding(HirLocalId);
+    Literal(HirLiteral);
+    /// Both ends included.
+    Range(HirLiteral, HirLiteral);
+    /// Equal to the constant the path names.
+    Constant(HirPath);
+    /// A variant: the enum, the variant as its relative segment, and the
+    /// payload's patterns.
+    Variant(HirPath, [HirPatternId]);
+    Tuple([HirPatternId]);
+    /// The fields named, each bound by its own pattern.
+    Fields([HirFieldPattern]);
+    /// A pattern whose path the name layer refused, with the patterns
+    /// written inside it.
+    Error([HirPatternId]);
+}
+
+/// `field: pattern` of a declaration that takes a struct apart.
+type struct HirFieldPattern {
+    field:   SymbolStr;
+    pattern: HirPatternId;
+}
+
+type struct HirPattern {
+    kind:   HirPatternKind;
+    span:   SourceSpan;
+    origin: HirOrigin;
+}
+
+/// What a local is.
+type enum HirLocalKind {
+    Parameter;
+    /// `this`.
+    Receiver;
+    Variable;
+    /// A name a pattern binds.
+    Pattern;
+    /// A name the compiler gave a value it holds: the iterator of a `for`
+    /// loop, the value `??` takes apart.
+    Generated;
+}
+
+type struct HirLocal {
+    name:    SymbolStr;
+    /// The binding name resolution declared, which every use was answered
+    /// with.
+    symbol:  SymbolID;
+    kind:    HirLocalKind;
+    mutable: boolean;
+    /// The definition a local constant is also declared as, whose value a
+    /// written length or discriminant folds; invalid for every other local.
+    constant: DefId;
+    span:    SourceSpan;
+}

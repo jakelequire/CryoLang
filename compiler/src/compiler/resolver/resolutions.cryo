@@ -310,6 +310,156 @@ public:
     }
 }
 
+/// A reader of every answer in a `Resolutions` table that counts each
+/// answer the first time it is read, so a reader that walks the program can
+/// show it reached every node the name layer answered (`require_all_read`).
+/// An answer it never read is a node its walk missed, which would otherwise
+/// reach whatever comes after as a node the name layer never answered, and
+/// be blamed on the program.
+type struct AnswersRead {
+private:
+    table:    Resolutions*;
+    read:     u64;
+    defined:  [boolean];
+    bound:    [boolean];
+    named:    [boolean];
+    membered: [boolean];
+    refused:  [boolean];
+    readings: [boolean];
+    imported: [boolean];
+
+    /// Count the answer of kind `marks` for the node `id` the first time it
+    /// is read.
+    static count(marks: mut [boolean]*, id: NodeId, read: mut u64*) -> void {
+        const at: i64 = id.position() as i64;
+        if ((*marks)[at]) { return; }
+        (*marks)[at] = true;
+        *read = *read + 1;
+    }
+
+    static unmarked(count: u64) -> [boolean] {
+        mut marks: [boolean] = [];
+        for (mut n: u64 = 0; n < count; n++) { marks.push(false); }
+        return marks;
+    }
+
+public:
+    static over(table: Resolutions*) -> AnswersRead {
+        const count: u64 = table.node_count();
+        return AnswersRead {
+            table: table, read: 0,
+            defined: AnswersRead::unmarked(count), bound: AnswersRead::unmarked(count),
+            named: AnswersRead::unmarked(count), membered: AnswersRead::unmarked(count),
+            refused: AnswersRead::unmarked(count), readings: AnswersRead::unmarked(count),
+            imported: AnswersRead::unmarked(count),
+        };
+    }
+
+    /// The table the answers are read from, for a question that counts as no
+    /// reading: an answer read a second time, a binding named again.
+    table(&this) -> Resolutions* { return this.table; }
+
+    /// The definition recorded for the declaration `id`.
+    definition(mut &this, id: NodeId) -> DefId {
+        const d: DefId = this.table.definition(id);
+        if (d.is_valid()) { AnswersRead::count(&this.defined, id, &this.read); }
+        return d;
+    }
+
+    /// The binding recorded for the node `id`.
+    binding(mut &this, id: NodeId) -> SymbolID {
+        const s: SymbolID = this.table.binding(id);
+        if (s.is_valid()) { AnswersRead::count(&this.bound, id, &this.read); }
+        return s;
+    }
+
+    /// What the name-bearing node `id` was recorded as referring to;
+    /// `Pending` when nothing was.
+    name(mut &this, id: NodeId) -> ResSlot {
+        const slot: ResSlot = this.table.name(id);
+        match (slot) {
+            ResSlot::Pending => { }
+            _                => { AnswersRead::count(&this.named, id, &this.read); }
+        }
+        return slot;
+    }
+
+    /// The definition the last segment of the path `id` was recorded as
+    /// naming.
+    member(mut &this, id: NodeId) -> DefId {
+        const d: DefId = this.table.member(id);
+        if (d.is_valid()) { AnswersRead::count(&this.membered, id, &this.read); }
+        return d;
+    }
+
+    /// Whether the node `id` was refused where it is written.
+    refused(mut &this, id: NodeId) -> boolean {
+        if (!this.table.refused(id)) { return false; }
+        AnswersRead::count(&this.refused, id, &this.read);
+        return true;
+    }
+
+    /// How the node `id` is read.
+    reading(mut &this, id: NodeId) -> Option<Reading> {
+        return match (this.table.reading(id)) {
+            Option::Some(r) => {
+                AnswersRead::count(&this.readings, id, &this.read);
+                Option::Some(*r)
+            }
+            Option::None => { Option::None }
+        };
+    }
+
+    /// What the brace entries of the import `id` name.
+    imported(mut &this, id: NodeId) -> Option<&ImportedDefinitions> {
+        const entries: Option<&ImportedDefinitions> = this.table.imported(id);
+        match (entries) {
+            Option::Some(_) => { AnswersRead::count(&this.imported, id, &this.read); }
+            Option::None    => { }
+        }
+        return entries;
+    }
+
+    /// Stop the compiler where `reader` read fewer answers than the table
+    /// holds: its walk missed a node.
+    require_all_read(&this, reader: string) -> void {
+        if (this.read != this.table.answers_recorded()) {
+            panic(fmt::format("the name layer recorded %llu answers and %s read %llu; the first unread is %s",
+                this.table.answers_recorded(), reader, this.read, this.first_unread()).into_raw(), intrinsics::location());
+        }
+    }
+
+    /// The first answer the table holds and no one read, by kind and node.
+    first_unread(&this) -> string {
+        const table: Resolutions* = this.table;
+        for (mut at: i64 = 0; at < this.defined.length(); at++) {
+            const n: u64 = at as u64;
+            if (!this.defined[at] && at < table.definitions.length() && table.definitions[at].is_valid()) {
+                return fmt::format("the definition of node %llu", n).into_raw();
+            }
+            if (!this.bound[at] && at < table.bindings.length() && table.bindings[at].is_valid()) {
+                return fmt::format("the binding of node %llu", n).into_raw();
+            }
+            if (!this.named[at] && at < table.names.length() && !table.names[at].is_pending()) {
+                return fmt::format("the name of node %llu", n).into_raw();
+            }
+            if (!this.membered[at] && at < table.members.length() && table.members[at].is_valid()) {
+                return fmt::format("the member of node %llu", n).into_raw();
+            }
+            if (!this.refused[at] && at < table.refusals.length() && table.refusals[at]) {
+                return fmt::format("the refusal of node %llu", n).into_raw();
+            }
+            if (!this.readings[at] && table.readings.get_reference(&n).is_some()) {
+                return fmt::format("the reading of node %llu", n).into_raw();
+            }
+            if (!this.imported[at] && table.imports.get_reference(&n).is_some()) {
+                return fmt::format("the imports of node %llu", n).into_raw();
+            }
+        }
+        return "none";
+    }
+}
+
 implement trait WrittenTypeAnswers for struct Resolutions {
     name_of(&this, n: NamedAnnotation*) -> ResSlot { return this.name(n.id); }
     refused_at(&this, id: NodeId, flag: boolean) -> boolean { return flag || this.refused(id); }

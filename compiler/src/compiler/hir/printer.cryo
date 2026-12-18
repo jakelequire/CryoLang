@@ -1,0 +1,948 @@
+/// HIR as text, in the form of Cryo source with every desugaring written
+/// out and every resolved name written by its whole path.  A local is its
+/// name and its number in its owner, `total#2`; a loop is its number,
+/// `'L0`.  A node a desugaring wrote starts with what it was written as,
+/// `[for-in]`, where the node around it was not written by the same one.
+
+namespace compiler::hir::printer;
+
+import compiler::ast::{ LiteralKind, Visibility };
+import compiler::ast::statement::{ AsmConstraintKind, AsmOpDir };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::expression::{
+    HirArm, HirArray, HirAssembly, HirBlock, HirExpression, HirExpressionKind, HirFieldValue, HirLiteral, HirLocal, HirLocalKind,
+    HirNewContent, HirParameter, HirPattern, HirPatternKind, HirStatement, HirStatementKind
+};
+import compiler::hir::ids::{ HirExpressionId, HirLocalId, HirLoopId, HirPatternId, HirStatementId, HirTypeId, OwnerId };
+import compiler::hir::item::{
+    HirBound, HirGenericParameter, HirItemKind, HirSignature, HirStruct, HirTraitReference
+};
+import compiler::hir::origin::{ HirOrigin };
+import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
+import compiler::hir::types::{ HirArrayLength, HirPath, HirSegment, HirType, HirTypeKind };
+import compiler::lex::lexer::{ Lexer };
+import compiler::resolver::intern_table::{ InternTable };
+import compiler::resolver::res::{ DefId, ResBase };
+import compiler::resolver::resolver::{ Resolver };
+import compiler::thir::names::{ ProgramNames };
+import std::collections::string::{ String };
+
+type struct HirPrinter {
+    names:    ProgramNames;
+    intern:   InternTable*;
+    resolver: Resolver*;
+    program:  HirProgram*;
+    owner:    HirOwner*;
+    out:      String;
+    /// How many blocks the line being written stands in.
+    depth:    i64;
+    /// What wrote the node around the one being written.
+    origin:   HirOrigin;
+
+    /// The text of every item of `module_`, each ending in an empty line.
+    static print_module(ctx: CompilationContext*, program: HirProgram*, module_: &HirModule) -> String {
+        mut printer: HirPrinter = HirPrinter {
+            names: ProgramNames { ctx: ctx }, intern: ctx.intern_table, resolver: ctx.resolver, program: program,
+            owner: null, out: String::new(), depth: 0, origin: HirOrigin::Written,
+        };
+        for (mut i: i64 = 0; i < module_.items.length(); i++) {
+            printer.item(module_.items[i]);
+            printer.out.append("\n\n");
+        }
+        return printer.out;
+    }
+
+    // ---- Lines ----
+
+    private line(mut &this) -> void {
+        this.out.append("\n");
+        this.out.push_repeated(' ', this.depth * 4);
+    }
+
+    private open(mut &this) -> void {
+        this.out.append("{");
+        this.depth += 1;
+    }
+
+    private close(mut &this) -> void {
+        this.depth -= 1;
+        this.line();
+        this.out.append("}");
+    }
+
+    /// The label of a node written by `origin`, where the node around it
+    /// was not; what wrote the node around the next one.
+    private enter(mut &this, origin: HirOrigin) -> HirOrigin {
+        const outer: HirOrigin = this.origin;
+        if (origin != HirOrigin::Written && origin != outer) { this.out.append(f"[{origin.label()}] "); }
+        this.origin = origin;
+        return outer;
+    }
+
+    // ---- Items ----
+
+    private item(mut &this, id: OwnerId) -> void {
+        const outer: HirOwner* = this.owner;
+        this.owner = this.program.owner(id);
+        const owner: HirOwner* = this.owner;
+        const before: HirOrigin = this.enter(owner.origin);
+        const named: string = this.defined(owner.item.definition);
+        match (&owner.item.kind) {
+            HirItemKind::Function(signature)  => { this.function(named, &signature, "function"); }
+            HirItemKind::Intrinsic(signature) => { this.function(named, &signature, "intrinsic"); }
+            HirItemKind::Struct(declared)     => { this.structure("struct", named, &declared); }
+            HirItemKind::Union(declared)      => { this.structure("union", named, &declared); }
+            HirItemKind::Enum(declared) => {
+                this.visibility(declared.visibility);
+                this.out.append(f"enum {named}");
+                this.generics(&declared.generics);
+                match (declared.discriminant_type) {
+                    Option::Some(discriminant) => {
+                        this.out.append(": ");
+                        this.written_type(discriminant);
+                    }
+                    Option::None => { }
+                }
+                this.bounds(&declared.bounds);
+                this.out.append(" ");
+                this.open();
+                for (mut i: i64 = 0; i < declared.variants.length(); i++) {
+                    this.line();
+                    this.out.append(this.intern.resolve(declared.variants[i].name));
+                    if (declared.variants[i].payload.length() > 0) {
+                        this.out.append("(");
+                        this.types(&declared.variants[i].payload);
+                        this.out.append(")");
+                    }
+                    match (declared.variants[i].discriminant) {
+                        Option::Some(value) => {
+                            this.out.append(" = ");
+                            this.expression(value);
+                        }
+                        Option::None => { }
+                    }
+                    this.out.append(";");
+                }
+                this.close();
+            }
+            HirItemKind::Trait(declared) => {
+                this.visibility(declared.visibility);
+                this.out.append(f"trait {named}");
+                this.generics(&declared.generics);
+                if (declared.bases.length() > 0) {
+                    this.out.append(": ");
+                    this.trait_references(&declared.bases);
+                }
+                this.out.append(" ");
+                this.open();
+                for (mut i: i64 = 0; i < declared.associated_types.length(); i++) {
+                    this.line();
+                    this.out.append(f"type {this.intern.resolve(declared.associated_types[i].name)}");
+                    if (declared.associated_types[i].bounds.length() > 0) {
+                        this.out.append(": ");
+                        this.trait_references(&declared.associated_types[i].bounds);
+                    }
+                    this.out.append(";");
+                }
+                this.members(&declared.methods);
+                this.close();
+            }
+            HirItemKind::Implementation(declared) => {
+                this.out.append("implement");
+                this.generics(&declared.generics);
+                this.out.append(" ");
+                match (&declared.implemented) {
+                    Option::Some(implemented) => {
+                        this.trait_reference(&implemented);
+                        this.out.append(" for ");
+                    }
+                    Option::None => { }
+                }
+                this.written_type(declared.target);
+                match (&declared.derived_through) {
+                    Option::Some(entry) => {
+                        this.out.append(" derived through ");
+                        this.trait_reference(&entry);
+                    }
+                    Option::None => { }
+                }
+                this.bounds(&declared.bounds);
+                this.out.append(" ");
+                this.open();
+                for (mut i: i64 = 0; i < declared.associated_types.length(); i++) {
+                    this.line();
+                    this.out.append(f"type {this.intern.resolve(declared.associated_types[i].name)} = ");
+                    this.written_type(declared.associated_types[i].bound_type);
+                    this.out.append(";");
+                }
+                this.members(&declared.methods);
+                this.close();
+            }
+            HirItemKind::TypeAlias(declared) => {
+                this.visibility(declared.visibility);
+                this.out.append(f"type {named}");
+                this.generics(&declared.generics);
+                this.out.append(" = ");
+                this.written_type(declared.target);
+                this.out.append(";");
+            }
+            HirItemKind::Global(declared) => {
+                this.visibility(declared.visibility);
+                if (declared.is_extern) { this.out.append("extern "); }
+                this.out.append(if (declared.mutable) { "mut " } else { "const " });
+                this.out.append(named);
+                match (declared.global_type) {
+                    Option::Some(written) => {
+                        this.out.append(": ");
+                        this.written_type(written);
+                    }
+                    Option::None => { }
+                }
+                match (declared.initializer) {
+                    Option::Some(value) => {
+                        this.out.append(" = ");
+                        this.expression(value);
+                    }
+                    Option::None => { }
+                }
+                this.out.append(";");
+            }
+            HirItemKind::Import(declared) => {
+                this.out.append(f"import {this.intern.resolve(declared.module_path)}");
+                if (declared.definitions.length() > 0) {
+                    this.out.append(" {");
+                    for (mut i: i64 = 0; i < declared.definitions.length(); i++) {
+                        this.out.append(if (i > 0) { ", " } else { " " });
+                        this.out.append(this.defined(declared.definitions[i]));
+                    }
+                    this.out.append(" }");
+                }
+                this.out.append(";");
+            }
+            HirItemKind::StaticAssertion(condition, message) => {
+                this.out.append("static_assert(");
+                this.expression(condition);
+                this.out.append(f", {ProgramNames::text(message, message.length())});");
+            }
+            HirItemKind::Assembly(assembly) => {
+                this.assembly(&assembly);
+                this.out.append(";");
+            }
+        }
+        this.origin = before;
+        this.owner = outer;
+    }
+
+    /// Each owner a declaration's body holds, on a line of its own.
+    private members(mut &this, owners: &[OwnerId]) -> void {
+        for (mut i: i64 = 0; i < owners.length(); i++) {
+            this.line();
+            this.item(owners[i]);
+        }
+    }
+
+    private structure(mut &this, word: string, named: string, declared: &HirStruct) -> void {
+        this.visibility(declared.visibility);
+        this.out.append(f"{word} {named}");
+        this.generics(&declared.generics);
+        this.bounds(&declared.bounds);
+        this.out.append(" ");
+        this.open();
+        for (mut i: i64 = 0; i < declared.fields.length(); i++) {
+            this.line();
+            this.visibility(declared.fields[i].visibility);
+            this.out.append(f"{this.intern.resolve(declared.fields[i].name)}: ");
+            this.written_type(declared.fields[i].field_type);
+            match (declared.fields[i].default_value) {
+                Option::Some(value) => {
+                    this.out.append(" = ");
+                    this.expression(value);
+                }
+                Option::None => { }
+            }
+            this.out.append(";");
+        }
+        this.members(&declared.members);
+        this.close();
+    }
+
+    private function(mut &this, named: string, signature: &HirSignature, word: string) -> void {
+        this.visibility(signature.visibility);
+        if (signature.is_extern) { this.out.append("extern "); }
+        if (signature.is_static)  { this.out.append("static "); }
+        if (signature.is_async)   { this.out.append("async "); }
+        this.out.append(f"{word} {named}");
+        this.generics(&signature.generics);
+        this.out.append("(");
+        for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
+            if (i > 0) { this.out.append(", "); }
+            this.parameter(&signature.parameters[i]);
+        }
+        if (signature.is_variadic) { this.out.append(if (signature.parameters.length() > 0) { ", ..." } else { "..." }); }
+        this.out.append(")");
+        match (signature.result) {
+            Option::Some(result) => {
+                this.out.append(" -> ");
+                this.written_type(result);
+            }
+            Option::None => { }
+        }
+        this.bounds(&signature.bounds);
+        match (this.owner.body) {
+            Option::Some(body) => {
+                this.out.append(" ");
+                this.expression(body);
+            }
+            Option::None => { this.out.append(";"); }
+        }
+    }
+
+    private parameter(mut &this, parameter: &HirParameter) -> void {
+        this.declared(parameter.local);
+        match (parameter.parameter_type) {
+            Option::Some(written) => {
+                this.out.append(": ");
+                this.written_type(written);
+            }
+            Option::None => { }
+        }
+        match (parameter.default_value) {
+            Option::Some(value) => {
+                this.out.append(" = ");
+                this.expression(value);
+            }
+            Option::None => { }
+        }
+    }
+
+    private visibility(mut &this, visibility: Visibility) -> void {
+        this.out.append(match (visibility) {
+            Visibility::Public   => { "" }
+            Visibility::Internal => { "internal " }
+            Visibility::Private  => { "private " }
+        });
+    }
+
+    private generics(mut &this, parameters: &[HirGenericParameter]) -> void {
+        if (parameters.length() == 0) { return; }
+        this.out.append("<");
+        for (mut i: i64 = 0; i < parameters.length(); i++) {
+            if (i > 0) { this.out.append(", "); }
+            this.out.append(this.intern.resolve(parameters[i].name));
+            match (parameters[i].default_type) {
+                Option::Some(written) => {
+                    this.out.append(" = ");
+                    this.written_type(written);
+                }
+                Option::None => { }
+            }
+        }
+        this.out.append(">");
+    }
+
+    private bounds(mut &this, bounds: &[HirBound]) -> void {
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            this.out.append(if (i > 0) { ", " } else { " where " });
+            this.written_type(bounds[i].subject);
+            this.out.append(": ");
+            this.trait_references(&bounds[i].traits);
+            match (bounds[i].signature) {
+                Option::Some(signature) => {
+                    if (bounds[i].traits.length() > 0) { this.out.append(" + "); }
+                    this.written_type(signature);
+                }
+                Option::None => { }
+            }
+        }
+    }
+
+    private trait_references(mut &this, references: &[HirTraitReference]) -> void {
+        for (mut i: i64 = 0; i < references.length(); i++) {
+            if (i > 0) { this.out.append(" + "); }
+            this.trait_reference(&references[i]);
+        }
+    }
+
+    private trait_reference(mut &this, reference: &HirTraitReference) -> void {
+        this.out.append(this.defined(reference.definition));
+        this.arguments(&reference.arguments);
+    }
+
+    // ---- Names ----
+
+    /// A definition by its whole path; `?` where the name layer refused it.
+    private defined(&this, d: DefId) -> string {
+        if (!d.is_valid()) { return "?"; }
+        return this.names.definition(d);
+    }
+
+    /// A local by its name and number: a receiver by `this`, whatever
+    /// borrow it is written with, and one lowering made by `_`, since the
+    /// name the parser gave it numbers it among the whole program.
+    private local(mut &this, id: HirLocalId) -> void {
+        const named: &HirLocal = this.owner.local(id);
+        const shown: string = match (named.kind) {
+            HirLocalKind::Receiver  => { "this" }
+            HirLocalKind::Generated => { "_" }
+            _                       => { this.intern.resolve(named.name) }
+        };
+        this.out.append(f"{shown}#{id.index}");
+    }
+
+    /// A local where it is declared.
+    private declared(mut &this, id: HirLocalId) -> void {
+        if (this.owner.local(id).mutable) { this.out.append("mut "); }
+        this.local(id);
+    }
+
+    private loop_label(mut &this, id: HirLoopId) -> void { this.out.append(f"'L{id.index}"); }
+
+    private path(mut &this, path: &HirPath) -> void {
+        this.path_base(path);
+        this.path_relative(path);
+    }
+
+    private path_base(mut &this, path: &HirPath) -> void {
+        match (path.base) {
+            ResBase::Def(d)            => { this.out.append(this.defined(d)); }
+            ResBase::GenericParam(s)   => { this.out.append(this.intern.resolve(this.resolver.get_symbol(s).name)); }
+            ResBase::PrimTy(p)         => { this.out.append(this.intern.resolve(p)); }
+            ResBase::TraitThis(t)      => { this.out.append(f"This of {this.defined(t)}"); }
+        }
+        this.arguments(&path.arguments);
+    }
+
+    private path_relative(mut &this, path: &HirPath) -> void {
+        for (mut i: i64 = 0; i < path.relative.length(); i++) {
+            this.out.append("::");
+            this.segment(&path.relative[i]);
+        }
+    }
+
+    private segment(mut &this, segment: &HirSegment) -> void {
+        this.out.append(this.intern.resolve(segment.name));
+        this.arguments(&segment.arguments);
+    }
+
+    private arguments(mut &this, arguments: &[HirTypeId]) -> void {
+        if (arguments.length() == 0) { return; }
+        this.out.append("<");
+        this.types(arguments);
+        this.out.append(">");
+    }
+
+    // ---- Types ----
+
+    private types(mut &this, types: &[HirTypeId]) -> void {
+        for (mut i: i64 = 0; i < types.length(); i++) {
+            if (i > 0) { this.out.append(", "); }
+            this.written_type(types[i]);
+        }
+    }
+
+    private written_type(mut &this, id: HirTypeId) -> void {
+        const node: &HirType = this.owner.type_at(id);
+        const before: HirOrigin = this.enter(node.origin);
+        match (&node.kind) {
+            HirTypeKind::Path(path) => { this.path(&path); }
+            HirTypeKind::Projection(projection) => {
+                this.written_type(projection.base);
+                this.out.append(f"::{this.intern.resolve(projection.member.name)}");
+                if (projection.declared_in.is_valid()) { this.out.append(f" of {this.defined(projection.declared_in)}"); }
+            }
+            HirTypeKind::Pointer(pointee, mutability) => {
+                if (mutability.is_mutable()) { this.out.append("mut "); }
+                this.written_type(pointee);
+                this.out.append("*");
+            }
+            HirTypeKind::Reference(referent, mutability) => {
+                if (mutability.is_mutable()) { this.out.append("mut "); }
+                this.out.append("&");
+                this.written_type(referent);
+            }
+            HirTypeKind::Array(element, length) => {
+                this.out.append("[");
+                this.written_type(element);
+                match (length) {
+                    HirArrayLength::Growable     => { }
+                    HirArrayLength::Fixed(count) => { this.out.append(f"; {count}"); }
+                    HirArrayLength::Computed(count) => {
+                        this.out.append("; ");
+                        this.expression(count);
+                    }
+                }
+                this.out.append("]");
+            }
+            HirTypeKind::Tuple(elements) => {
+                this.out.append("(");
+                this.types(&elements);
+                this.out.append(")");
+            }
+            HirTypeKind::Function(parameters, result) => {
+                this.out.append("fn(");
+                this.types(&parameters);
+                this.out.append(") -> ");
+                this.written_type(result);
+            }
+            HirTypeKind::Object(implemented, form) => {
+                mut inner: HirPrinter = this.nested();
+                inner.written_type(implemented);
+                this.out.append(form.spell(inner.out.into_raw()));
+            }
+            HirTypeKind::ImplementationOf(traits) => {
+                this.out.append("implement ");
+                for (mut i: i64 = 0; i < traits.length(); i++) {
+                    if (i > 0) { this.out.append(" + "); }
+                    this.written_type(traits[i]);
+                }
+            }
+            HirTypeKind::TypeOf(value) => {
+                this.out.append("typeof(");
+                this.expression(value);
+                this.out.append(")");
+            }
+            HirTypeKind::ThisType => { this.out.append("This"); }
+            HirTypeKind::Inferred => { this.out.append("_"); }
+            HirTypeKind::Error(parts) => {
+                this.out.append("error(");
+                this.types(&parts);
+                this.out.append(")");
+            }
+        }
+        this.origin = before;
+    }
+
+    /// A printer for the same owner, writing text of its own.
+    private nested(&this) -> HirPrinter {
+        return HirPrinter {
+            names: this.names, intern: this.intern, resolver: this.resolver, program: this.program, owner: this.owner,
+            out: String::new(), depth: this.depth, origin: this.origin,
+        };
+    }
+
+    // ---- Statements ----
+
+    private block(mut &this, block: &HirBlock) -> void {
+        if (block.is_unsafe) { this.out.append("unsafe "); }
+        if (block.statements.length() == 0) {
+            this.out.append("{ }");
+            return;
+        }
+        this.open();
+        const last: i64 = block.statements.length() - 1;
+        for (mut i: i64 = 0; i < block.statements.length(); i++) {
+            this.line();
+            this.statement(block.statements[i], i == last);
+        }
+        this.close();
+    }
+
+    /// A statement, ended by `;` unless it is a block, a choice or a loop,
+    /// or the expression that ends its block, which the type check may take
+    /// as the block's value.
+    private statement(mut &this, id: HirStatementId, ends_block: boolean) -> void {
+        const node: &HirStatement = this.owner.statement(id);
+        const before: HirOrigin = this.enter(node.origin);
+        match (&node.kind) {
+            HirStatementKind::Let(pattern, written, value) => {
+                this.out.append("let ");
+                this.pattern(pattern);
+                match (written) {
+                    Option::Some(declared) => {
+                        this.out.append(": ");
+                        this.written_type(declared);
+                    }
+                    Option::None => { }
+                }
+                match (value) {
+                    Option::Some(initial) => {
+                        this.out.append(" = ");
+                        this.expression(initial);
+                    }
+                    Option::None => { }
+                }
+            }
+            HirStatementKind::Expression(expression) => {
+                this.expression(expression);
+                if (ends_block || this.is_block_like(expression)) {
+                    this.origin = before;
+                    return;
+                }
+            }
+        }
+        this.out.append(";");
+        this.origin = before;
+    }
+
+    private is_block_like(&this, id: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Block(_) | HirExpressionKind::If(_, _, _) | HirExpressionKind::Match(_, _)
+                | HirExpressionKind::StaticMatch(_) | HirExpressionKind::Loop(_) => { true }
+            _ => { false }
+        };
+    }
+
+    // ---- Expressions ----
+
+    private list(mut &this, values: &[HirExpressionId]) -> void {
+        for (mut i: i64 = 0; i < values.length(); i++) {
+            if (i > 0) { this.out.append(", "); }
+            this.expression(values[i]);
+        }
+    }
+
+    private field_values(mut &this, values: &[HirFieldValue]) -> void {
+        this.out.append(" {");
+        for (mut i: i64 = 0; i < values.length(); i++) {
+            this.out.append(if (i > 0) { ", " } else { " " });
+            this.out.append(f"{this.intern.resolve(values[i].name)}: ");
+            this.expression(values[i].value);
+        }
+        this.out.append(" }");
+    }
+
+    /// `word` and an operand, in parentheses: `(await x#1)`.
+    private prefixed(mut &this, word: string, operand: HirExpressionId) -> void {
+        this.out.append(f"({word}");
+        this.expression(operand);
+        this.out.append(")");
+    }
+
+    private expression(mut &this, id: HirExpressionId) -> void {
+        const node: &HirExpression = this.owner.expression(id);
+        const before: HirOrigin = this.enter(node.origin);
+        match (&node.kind) {
+            HirExpressionKind::Literal(literal) => { this.literal(&literal); }
+            HirExpressionKind::Local(named)     => { this.local(named); }
+            HirExpressionKind::Path(path)       => { this.path(&path); }
+            HirExpressionKind::QualifiedPath(path, implemented) => {
+                this.out.append("(");
+                this.written_type(implemented);
+                this.out.append(" for ");
+                this.path_base(&path);
+                this.out.append(")");
+                this.path_relative(&path);
+            }
+            HirExpressionKind::Member(value, member) => {
+                this.expression(value);
+                this.out.append(".");
+                this.segment(&member);
+            }
+            HirExpressionKind::Call(callee, arguments) => {
+                this.expression(callee);
+                this.out.append("(");
+                this.list(&arguments);
+                this.out.append(")");
+            }
+            HirExpressionKind::MethodCall(call) => {
+                this.expression(call.receiver);
+                this.out.append(".");
+                this.segment(&call.method);
+                if (call.required_trait.is_valid()) { this.out.append(f" of {this.defined(call.required_trait)}"); }
+                this.out.append("(");
+                this.list(&call.arguments);
+                this.out.append(")");
+            }
+            HirExpressionKind::Unary(operator, operand) => {
+                this.out.append("(");
+                if (!operator.is_postfix()) { this.out.append(operator.spelling()); }
+                this.expression(operand);
+                if (operator.is_postfix()) { this.out.append(operator.spelling()); }
+                this.out.append(")");
+            }
+            HirExpressionKind::Binary(operator, left, right) => {
+                this.out.append("(");
+                this.expression(left);
+                this.out.append(f" {operator.spelling()} ");
+                this.expression(right);
+                this.out.append(")");
+            }
+            HirExpressionKind::AssignWith(operator, place, value) => {
+                this.expression(place);
+                this.out.append(f" {operator.spelling()}= ");
+                this.expression(value);
+            }
+            HirExpressionKind::Assign(place, value) => {
+                this.expression(place);
+                this.out.append(" = ");
+                this.expression(value);
+            }
+            HirExpressionKind::Index(array, index) => {
+                this.expression(array);
+                this.out.append("[");
+                this.expression(index);
+                this.out.append("]");
+            }
+            HirExpressionKind::Borrow(place)       => { this.prefixed("&", place); }
+            HirExpressionKind::Dereference(address) => { this.prefixed("*", address); }
+            HirExpressionKind::Cast(value, target) => {
+                this.out.append("(");
+                this.expression(value);
+                this.out.append(" as ");
+                this.written_type(target);
+                this.out.append(")");
+            }
+            HirExpressionKind::Try(value) => {
+                this.expression(value);
+                this.out.append("?");
+            }
+            HirExpressionKind::Struct(path, values) => {
+                this.path(&path);
+                this.field_values(&values);
+            }
+            HirExpressionKind::Tuple(values) => {
+                this.out.append("(");
+                this.list(&values);
+                this.out.append(")");
+            }
+            HirExpressionKind::Array(array) => {
+                this.out.append("[");
+                match (&array) {
+                    HirArray::Elements(values) => { this.list(&values); }
+                    HirArray::Repeat(value, count) => {
+                        this.expression(value);
+                        this.out.append("; ");
+                        this.expression(count);
+                    }
+                }
+                this.out.append("]");
+            }
+            HirExpressionKind::New(allocation) => {
+                this.out.append("new ");
+                match (&allocation.path) {
+                    Option::Some(path) => { this.path(&path); }
+                    Option::None       => { }
+                }
+                match (allocation.content) {
+                    HirNewContent::Default => { }
+                    HirNewContent::Value(value) => { this.expression(value); }
+                    HirNewContent::Elements(count) => {
+                        this.out.append("[");
+                        this.expression(count);
+                        this.out.append("]");
+                    }
+                }
+            }
+            HirExpressionKind::Delete(address) => { this.prefixed("delete ", address); }
+            HirExpressionKind::Lambda(lambda) => {
+                if (lambda.moves) { this.out.append("move "); }
+                this.out.append("(");
+                for (mut i: i64 = 0; i < lambda.parameters.length(); i++) {
+                    if (i > 0) { this.out.append(", "); }
+                    this.parameter(&lambda.parameters[i]);
+                }
+                this.out.append(")");
+                match (lambda.result) {
+                    Option::Some(result) => {
+                        this.out.append(" -> ");
+                        this.written_type(result);
+                    }
+                    Option::None => { }
+                }
+                this.out.append(" => ");
+                this.expression(lambda.body);
+            }
+            HirExpressionKind::Block(block) => { this.block(&block); }
+            HirExpressionKind::If(condition, then, otherwise) => {
+                this.out.append("if (");
+                this.expression(condition);
+                this.out.append(") ");
+                this.expression(then);
+                match (otherwise) {
+                    Option::Some(other) => {
+                        this.out.append(" else ");
+                        this.expression(other);
+                    }
+                    Option::None => { }
+                }
+            }
+            HirExpressionKind::Match(subject, arms) => {
+                this.out.append("match (");
+                this.expression(subject);
+                this.out.append(") ");
+                this.arms(&arms);
+            }
+            HirExpressionKind::StaticMatch(choice) => {
+                this.out.append("static match (");
+                this.written_type(choice.subject);
+                this.out.append(") ");
+                this.open();
+                for (mut a: i64 = 0; a < choice.arms.length(); a++) {
+                    this.line();
+                    if (choice.arms[a].types.length() == 0) { this.out.append("default"); }
+                    for (mut t: i64 = 0; t < choice.arms[a].types.length(); t++) {
+                        if (t > 0) { this.out.append(" | "); }
+                        this.written_type(choice.arms[a].types[t]);
+                    }
+                    this.out.append(" => ");
+                    this.expression(choice.arms[a].body);
+                }
+                this.close();
+            }
+            HirExpressionKind::Loop(repeated) => {
+                this.out.append("loop ");
+                this.loop_label(repeated.id);
+                this.out.append(" ");
+                this.expression(repeated.body);
+            }
+            HirExpressionKind::Break(target) => {
+                this.out.append("break ");
+                this.loop_label(target);
+            }
+            HirExpressionKind::Continue(target) => {
+                this.out.append("continue ");
+                this.loop_label(target);
+            }
+            HirExpressionKind::Return(value) => {
+                this.out.append("return");
+                match (value) {
+                    Option::Some(returned) => {
+                        this.out.append(" ");
+                        this.expression(returned);
+                    }
+                    Option::None => { }
+                }
+            }
+            HirExpressionKind::Await(value) => { this.prefixed("await ", value); }
+            HirExpressionKind::Yield(value) => { this.prefixed("yield ", value); }
+            HirExpressionKind::SizeOf(measured) => {
+                this.out.append("sizeof(");
+                this.written_type(measured);
+                this.out.append(")");
+            }
+            HirExpressionKind::AlignOf(measured) => {
+                this.out.append("alignof(");
+                this.written_type(measured);
+                this.out.append(")");
+            }
+            HirExpressionKind::TypeOf(value) => { this.prefixed("typeof ", value); }
+            HirExpressionKind::Assembly(assembly) => { this.assembly(&assembly); }
+            HirExpressionKind::Error(parts) => {
+                this.out.append("error(");
+                this.list(&parts);
+                this.out.append(")");
+            }
+        }
+        this.origin = before;
+    }
+
+    private literal(mut &this, literal: &HirLiteral) -> void {
+        match (literal.kind) {
+            LiteralKind::String => {
+                const length: i64 = if (literal.byte_length > 0) { literal.byte_length } else { literal.text.length() };
+                this.out.append(ProgramNames::text(literal.text, length));
+            }
+            LiteralKind::Char => { this.out.append(ProgramNames::character(Lexer::char_literal_value(literal.text) as u32)); }
+            _ => {
+                this.out.append(literal.text);
+                this.out.append(literal.suffix);
+            }
+        }
+    }
+
+    private assembly(mut &this, assembly: &HirAssembly) -> void {
+        this.out.append(f"asm {assembly.architecture} (\"");
+        for (mut i: i64 = 0; i < assembly.pieces.length(); i++) {
+            if (assembly.pieces[i].is_operand) {
+                this.out.append(f"{{{assembly.pieces[i].operand_index}}}");
+            } else {
+                this.out.append(Lexer::escaped(assembly.pieces[i].text, assembly.pieces[i].text.length()));
+            }
+        }
+        this.out.append("\"");
+        for (mut i: i64 = 0; i < assembly.operands.length(); i++) {
+            this.out.append(match (assembly.operands[i].direction) {
+                AsmOpDir::In    => { ", in" }
+                AsmOpDir::Out   => { ", out" }
+                AsmOpDir::InOut => { ", inout" }
+            });
+            this.out.append(match (assembly.operands[i].constraint) {
+                AsmConstraintKind::Reg    => { "(reg) " }
+                AsmConstraintKind::Pinned => { "(register) " }
+                AsmConstraintKind::Memory => { "(mem) " }
+                AsmConstraintKind::Imm    => { "(imm) " }
+            });
+            if (assembly.operands[i].register.length() > 0) { this.out.append(f"{assembly.operands[i].register} "); }
+            this.expression(assembly.operands[i].expression);
+        }
+        for (mut i: i64 = 0; i < assembly.clobbers.length(); i++) { this.out.append(f", clobber {assembly.clobbers[i]}"); }
+        this.out.append(")");
+    }
+
+    // ---- Matching ----
+
+    private arms(mut &this, arms: &[HirArm]) -> void {
+        this.open();
+        for (mut a: i64 = 0; a < arms.length(); a++) {
+            this.line();
+            for (mut p: i64 = 0; p < arms[a].patterns.length(); p++) {
+                if (p > 0) { this.out.append(" | "); }
+                this.pattern(arms[a].patterns[p]);
+            }
+            match (arms[a].guard) {
+                Option::Some(guard) => {
+                    this.out.append(" if ");
+                    this.expression(guard);
+                }
+                Option::None => { }
+            }
+            this.out.append(" => ");
+            this.expression(arms[a].body);
+        }
+        this.close();
+    }
+
+    private patterns(mut &this, patterns: &[HirPatternId]) -> void {
+        for (mut i: i64 = 0; i < patterns.length(); i++) {
+            if (i > 0) { this.out.append(", "); }
+            this.pattern(patterns[i]);
+        }
+    }
+
+    private pattern(mut &this, id: HirPatternId) -> void {
+        const node: &HirPattern = this.owner.pattern(id);
+        const before: HirOrigin = this.enter(node.origin);
+        match (&node.kind) {
+            HirPatternKind::Wildcard          => { this.out.append("_"); }
+            HirPatternKind::Binding(bound)    => { this.declared(bound); }
+            HirPatternKind::Literal(literal)  => { this.literal(&literal); }
+            HirPatternKind::Range(low, high) => {
+                this.literal(&low);
+                this.out.append("..=");
+                this.literal(&high);
+            }
+            HirPatternKind::Constant(path) => {
+                this.out.append("const ");
+                this.path(&path);
+            }
+            HirPatternKind::Variant(path, payload) => {
+                this.path(&path);
+                if (payload.length() > 0) {
+                    this.out.append("(");
+                    this.patterns(&payload);
+                    this.out.append(")");
+                }
+            }
+            HirPatternKind::Tuple(elements) => {
+                this.out.append("(");
+                this.patterns(&elements);
+                this.out.append(")");
+            }
+            HirPatternKind::Fields(fields) => {
+                this.out.append("{");
+                for (mut i: i64 = 0; i < fields.length(); i++) {
+                    this.out.append(if (i > 0) { ", " } else { " " });
+                    this.out.append(f"{this.intern.resolve(fields[i].field)}: ");
+                    this.pattern(fields[i].pattern);
+                }
+                this.out.append(" }");
+            }
+            HirPatternKind::Error(parts) => {
+                this.out.append("error(");
+                this.patterns(&parts);
+                this.out.append(")");
+            }
+        }
+        this.origin = before;
+    }
+}

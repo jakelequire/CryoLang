@@ -1,0 +1,305 @@
+/// Lowering written types and paths to HIR.
+///
+/// A path is answered as a whole by the name layer: what its resolved part
+/// refers to, and how many of its trailing segments are left for the type
+/// checker (`Res::TypeRelative`).  `path_of` is the one place that answer
+/// becomes a `HirPath`, for every path of every kind.
+
+namespace compiler::hir::lower_types;
+
+import compiler::ast::{ ArrayAnnotation, NamedAnnotation, TypeAnnotation, WrittenPath };
+import compiler::ast::declaration::{ DeclarationNode, ImplBlock };
+import compiler::ast::node_id::{ NodeId };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::ids::{ HirTypeId };
+import compiler::hir::item::{ HirTraitReference };
+import compiler::hir::lowering::{ HirLowering };
+import compiler::hir::origin::{ HirOrigin };
+import compiler::hir::types::{
+    HirArrayLength, HirPath, HirProjection, HirSegment, HirType, HirTypeKind, Mutability
+};
+import compiler::resolver::res::{ DefId, Res, ResBase, ResSlot };
+import compiler::resolver::symbol_str::{ SymbolStr };
+
+implement struct HirLowering {
+    add_type(mut &this, kind: HirTypeKind, span: SourceSpan, origin: HirOrigin) -> HirTypeId {
+        return this.nodes.add_type(HirType { kind: kind, span: span, origin: origin });
+    }
+
+    lower_types(mut &this, written: &[mut TypeAnnotation*]) -> [HirTypeId] {
+        mut lowered: [HirTypeId] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) { lowered.push(this.lower_type(written[i])); }
+        return lowered;
+    }
+
+    /// The answer of the name-bearing node `id`, whose own slot holds
+    /// `written`: the name layer's, or where it recorded none, the one the
+    /// node was built with - a name a compiler pass writes carries its own.
+    slot_of(mut &this, id: NodeId, written: ResSlot) -> ResSlot {
+        const recorded: ResSlot = this.answers.name(id);
+        return match (recorded) {
+            ResSlot::Pending => { written }
+            _                => { recorded }
+        };
+    }
+
+    /// What the name-bearing node's answer `slot` says it refers to; none
+    /// where the name layer refused it, or answered syntax built on a
+    /// language item nothing claims, which it refused at the syntax.
+    answer_of(mut &this, slot: ResSlot, span: SourceSpan) -> Option<Res> {
+        return match (slot) {
+            ResSlot::Answered(Res::Err) => { Option::None }
+            ResSlot::Answered(r)        => { Option::Some(r) }
+            ResSlot::Lang(_)            => { Option::None }
+            ResSlot::Pending | ResSlot::Alias(_) => {
+                this.fail("a name the name layer did not answer", span);
+                Option::None
+            }
+        };
+    }
+
+    /// The segments of `path`, each with its own type arguments lowered.
+    segments_of(mut &this, path: &WrittenPath) -> [HirSegment] {
+        mut segments: [HirSegment] = [];
+        for (mut i: i64 = 0; i < path.segments.length(); i++) {
+            segments.push(HirSegment {
+                name: path.segments[i].name, arguments: this.lower_types(&path.segments[i].type_args),
+                span: path.segments[i].span,
+            });
+        }
+        return segments;
+    }
+
+    /// The path `segments` make, answered `answer`: the resolved part's
+    /// base and the type arguments written on its last segment, and the
+    /// segments after it.  None for an answer no path has: a local, which
+    /// is no path, and a refusal.
+    path_of(mut &this, answer: Res, segments: [HirSegment], span: SourceSpan) -> Option<HirPath> {
+        const count: i64 = segments.length();
+        mut base: ResBase = ResBase::PrimTy(SymbolStr::empty());
+        mut left: i64 = 0;
+        match (answer) {
+            Res::Def(d)               => { base = ResBase::Def(d); }
+            Res::GenericParam(s)      => { base = ResBase::GenericParam(s); }
+            Res::PrimTy(p)            => { base = ResBase::PrimTy(p); }
+            Res::TypeRelative(b, n)   => {
+                base = b;
+                left = n as i64;
+            }
+            Res::Local(_) | Res::Err  => { return Option::None; }
+        }
+        const resolved: i64 = count - left;
+        if (resolved < 1) {
+            this.fail("a path whose answer leaves more segments than it has", span);
+            return Option::None;
+        }
+        mut relative: [HirSegment] = [];
+        for (mut i: i64 = resolved; i < count; i++) { relative.push(segments[i].clone()); }
+        return Option::Some(HirPath {
+            base: base, arguments: segments[resolved - 1].arguments.clone(), relative: relative, span: span,
+        });
+    }
+
+    /// `path` with `arguments` written after it: on its last relative
+    /// segment where it has one, on its base otherwise.
+    static with_arguments(path: HirPath, arguments: [HirTypeId]) -> HirPath {
+        mut made: HirPath = path;
+        const last: i64 = made.relative.length() - 1;
+        if (last >= 0) {
+            made.relative[last].arguments = arguments;
+        } else {
+            made.arguments = arguments;
+        }
+        return made;
+    }
+
+    lower_type(mut &this, written: TypeAnnotation*) -> HirTypeId {
+        if (written == null) {
+            this.fail("a written type that is missing", SourceSpan::none());
+            return this.add_type(HirTypeKind::Error([]), SourceSpan::none(), HirOrigin::Written);
+        }
+        return match (*written) {
+            TypeAnnotation::Primitive(p) => {
+                this.add_type(HirTypeKind::Path(HirPath {
+                    base: ResBase::PrimTy(p.name), arguments: [], relative: [], span: p.span,
+                }), p.span, HirOrigin::Written)
+            }
+            TypeAnnotation::Named(n)   => { this.lower_named(n, [], n.span, HirOrigin::Written) }
+            TypeAnnotation::Generic(g) => {
+                const arguments: [HirTypeId] = this.lower_types(&g.args);
+                const refused: boolean = this.answers.refused(g.id);
+                match (*g.base) {
+                    TypeAnnotation::Named(n) => {
+                        if (refused) {
+                            const base: HirTypeId = this.lower_named(n, [], n.span, HirOrigin::Written);
+                            mut parts: [HirTypeId] = [base];
+                            parts.append(&arguments);
+                            return this.add_type(HirTypeKind::Error(parts), g.span, HirOrigin::Written);
+                        }
+                        this.lower_named(n, arguments, g.span, HirOrigin::Written)
+                    }
+                    _ => {
+                        this.fail("type arguments written on a type that is no name", g.span);
+                        this.add_type(HirTypeKind::Error(arguments), g.span, HirOrigin::Written)
+                    }
+                }
+            }
+            TypeAnnotation::Optional(o) => {
+                const inner: HirTypeId = this.lower_type(o.inner);
+                match (this.answer_of(this.answers.name(o.id), o.question)) {
+                    Option::Some(Res::Def(option)) => {
+                        this.add_type(HirTypeKind::Path(HirPath {
+                            base: ResBase::Def(option), arguments: [inner], relative: [], span: o.question,
+                        }), o.span, HirOrigin::OptionalType)
+                    }
+                    _ => { this.add_type(HirTypeKind::Error([inner]), o.span, HirOrigin::OptionalType) }
+                }
+            }
+            TypeAnnotation::Pointer(p) => {
+                const inner: HirTypeId = this.lower_type(p.inner);
+                this.add_type(HirTypeKind::Pointer(inner, Mutability::of(!p.is_const)), p.span, HirOrigin::Written)
+            }
+            TypeAnnotation::Reference(r) => {
+                const inner: HirTypeId = this.lower_type(r.inner);
+                this.add_type(HirTypeKind::Reference(inner, Mutability::of(r.is_mutable)), r.span, HirOrigin::Written)
+            }
+            TypeAnnotation::Array(a) => {
+                const element: HirTypeId = this.lower_type(a.element);
+                mut length: HirArrayLength = HirArrayLength::Fixed(a.size);
+                if (a.size_expr != null) {
+                    length = HirArrayLength::Computed(this.lower_expression(a.size_expr));
+                } else {
+                    if (a.size == ArrayAnnotation::heap_dynamic_size()) { length = HirArrayLength::Growable; }
+                }
+                this.add_type(HirTypeKind::Array(element, length), a.span, HirOrigin::Written)
+            }
+            TypeAnnotation::Function(f) => {
+                const parameters: [HirTypeId] = this.lower_types(&f.parameters);
+                const result: HirTypeId = this.lower_type(f.return_type);
+                this.add_type(HirTypeKind::Function(parameters, result), f.span, HirOrigin::Written)
+            }
+            TypeAnnotation::Tuple(t) => {
+                const elements: [HirTypeId] = this.lower_types(&t.elements);
+                this.add_type(HirTypeKind::Tuple(elements), t.span, HirOrigin::Written)
+            }
+            TypeAnnotation::Typeof(t) => {
+                const operand = this.lower_expression(t.operand);
+                this.add_type(HirTypeKind::TypeOf(operand), t.span, HirOrigin::Written)
+            }
+            TypeAnnotation::ThisType(t)  => { this.add_type(HirTypeKind::ThisType, t.span, HirOrigin::Written) }
+            TypeAnnotation::Inferred(i)  => { this.add_type(HirTypeKind::Inferred, i.span, HirOrigin::Written) }
+            TypeAnnotation::ImplTrait(i) => {
+                const bounds: [HirTypeId] = this.lower_types(&i.bounds);
+                this.add_type(HirTypeKind::ImplementationOf(bounds), i.span, HirOrigin::Written)
+            }
+            TypeAnnotation::Projection(pj) => {
+                const base: HirTypeId = this.lower_type(pj.base);
+                mut declared_in: DefId = DefId::invalid();
+                match (this.answers.name(pj.id)) {
+                    ResSlot::Answered(Res::Def(t)) => { declared_in = t; }
+                    _                              => { }
+                }
+                if (this.answers.refused(pj.id)) {
+                    return this.add_type(HirTypeKind::Error([base]), pj.span, HirOrigin::Written);
+                }
+                const projection: HirProjection = HirProjection {
+                    base: base, member: HirSegment { name: pj.member, arguments: [], span: pj.span },
+                    declared_in: declared_in,
+                };
+                this.add_type(HirTypeKind::Projection(projection), pj.span, HirOrigin::Written)
+            }
+            TypeAnnotation::Object(o) => {
+                const trait_type: HirTypeId = this.lower_type(o.trait_annotation);
+                if (this.answers.refused(o.id)) {
+                    return this.add_type(HirTypeKind::Error([trait_type]), o.span, HirOrigin::Written);
+                }
+                this.add_type(HirTypeKind::Object(trait_type, o.form), o.span, HirOrigin::Written)
+            }
+        };
+    }
+
+    /// The written name `n`, with `arguments` written after it.
+    lower_named(mut &this, n: NamedAnnotation*, arguments: [HirTypeId], span: SourceSpan, origin: HirOrigin) -> HirTypeId {
+        if (n.pre_resolved.is_valid()) {
+            this.fail("a written type its writer resolved itself", n.span);
+            return this.add_type(HirTypeKind::Error(arguments), span, origin);
+        }
+        mut segments: [HirSegment] = [];
+        if (n.path.is_empty()) {
+            segments.push(HirSegment { name: n.name, arguments: [], span: n.span });
+        } else {
+            segments = this.segments_of(&n.path);
+        }
+        match (this.answer_of(this.slot_of(n.id, n.res), n.span)) {
+            Option::Some(answer) => {
+                match (this.path_of(answer, segments, n.span)) {
+                    Option::Some(path) => {
+                        if (arguments.length() == 0) { return this.add_type(HirTypeKind::Path(path), span, origin); }
+                        return this.add_type(HirTypeKind::Path(HirLowering::with_arguments(path, arguments)), span, origin);
+                    }
+                    Option::None => { }
+                }
+            }
+            Option::None => { }
+        }
+        return this.add_type(HirTypeKind::Error(arguments), span, origin);
+    }
+
+    /// The trait a written type in a trait's place names: an
+    /// implementation's head.
+    lower_trait_annotation(mut &this, written: TypeAnnotation*) -> HirTraitReference {
+        mut arguments: [HirTypeId] = [];
+        mut named: NamedAnnotation* = null;
+        mut refused: boolean = false;
+        match (*written) {
+            TypeAnnotation::Named(n)   => { named = n; }
+            TypeAnnotation::Generic(g) => {
+                arguments = this.lower_types(&g.args);
+                refused = this.answers.refused(g.id);
+                match (*g.base) {
+                    TypeAnnotation::Named(n) => { named = n; }
+                    _                        => { }
+                }
+            }
+            _ => { }
+        }
+        if (named == null) {
+            this.fail("a trait written as a type that is no name", SourceSpan::none());
+            return HirTraitReference { definition: DefId::invalid(), arguments: arguments, span: SourceSpan::none() };
+        }
+        mut definition: DefId = DefId::invalid();
+        match (this.answers.name(named.id)) {
+            ResSlot::Answered(Res::Def(t)) => { if (!refused) { definition = t; } }
+            _                              => { }
+        }
+        return HirTraitReference { definition: definition, arguments: arguments, span: named.span };
+    }
+
+    /// What an implementation is for: the type its head names, with the
+    /// arguments written on it, and a reference to it where the head writes
+    /// `&`.
+    lower_implementation_target(mut &this, d: DeclarationNode*, b: ImplBlock*) -> HirTypeId {
+        const arguments: [HirTypeId] = this.lower_types(&b.target_args);
+        const segments: [HirSegment] = [HirSegment { name: b.target_type, arguments: arguments.clone(), span: b.target_type_span }];
+        mut target: HirTypeId = HirTypeId { index: 0 };
+        mut lowered: boolean = false;
+        match (this.answer_of(this.answers.name(d.id), b.target_type_span)) {
+            Option::Some(answer) => {
+                match (this.path_of(answer, segments, b.target_type_span)) {
+                    Option::Some(path) => {
+                        target = this.add_type(HirTypeKind::Path(path), b.target_type_span, HirOrigin::Written);
+                        lowered = true;
+                    }
+                    Option::None => { }
+                }
+            }
+            Option::None => { }
+        }
+        if (!lowered) { target = this.add_type(HirTypeKind::Error(arguments), b.target_type_span, HirOrigin::Written); }
+        if (b.target_reference) {
+            return this.add_type(HirTypeKind::Reference(target, Mutability::of(b.target_reference_mutable)),
+                b.target_type_span, HirOrigin::Written);
+        }
+        return target;
+    }
+}

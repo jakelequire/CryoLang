@@ -1,0 +1,159 @@
+/// Lowering patterns to HIR.  A name in a pattern binds a local, unless the
+/// name layer read it as a constant's; a path names a variant, or a
+/// constant the pattern is compared against.
+
+namespace compiler::hir::lower_patterns;
+
+import compiler::ast::{ LiteralKind, PatternBinding, PatternElement };
+import compiler::ast::expression::{ ExpressionNode, ScopeResolutionExpr };
+import compiler::ast::pattern::{ EnumPattern, Pattern, PatternKind };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::expression::{ HirLiteral, HirLocalKind, HirPatternKind };
+import compiler::hir::ids::{ HirLocalId, HirPatternId };
+import compiler::hir::lowering::{ HirLowering };
+import compiler::hir::origin::{ HirOrigin };
+import compiler::hir::types::{ HirPath, HirSegment };
+import compiler::resolver::res::{ DefId, Res };
+import compiler::resolver::resolutions::{ Reading };
+import compiler::resolver::symbol_str::{ SymbolStr };
+
+implement struct HirLowering {
+    lower_pattern(mut &this, p: Pattern*) -> HirPatternId {
+        const origin: HirOrigin = if (p.generated) { HirOrigin::Generated } else { HirOrigin::Written };
+        const kind: HirPatternKind = match (p.kind) {
+            PatternKind::Wildcard => { HirPatternKind::Wildcard }
+            PatternKind::Literal(l) => {
+                HirPatternKind::Literal(HirLiteral {
+                    kind: l.literal_kind, text: this.intern.resolve(l.value), suffix: l.suffix, byte_length: 0,
+                })
+            }
+            PatternKind::Range(r) => {
+                HirPatternKind::Range(
+                    HirLiteral { kind: r.literal_kind, text: this.intern.resolve(r.low), suffix: r.low_suffix, byte_length: 0 },
+                    HirLiteral { kind: r.literal_kind, text: this.intern.resolve(r.high), suffix: r.high_suffix, byte_length: 0 })
+            }
+            PatternKind::Binding(b) => {
+                match (this.answers.reading(p.id)) {
+                    Option::Some(Reading::ConstantPattern(r)) => { this.constant_named(r, b.name, p.span) }
+                    _ => {
+                        const local: HirLocalId = this.declare(this.answers.binding(p.id), b.name, HirLocalKind::Pattern,
+                            false, DefId::invalid(), p.span);
+                        HirPatternKind::Binding(local)
+                    }
+                }
+            }
+            PatternKind::Constant(c) => {
+                if (c.path != null) { return this.add_pattern(this.constant_at(c.path), p.span, origin); }
+                match (this.answer_of(c.res, p.span)) {
+                    Option::Some(r) => { this.constant_named(r, c.name, p.span) }
+                    Option::None    => { HirPatternKind::Error([]) }
+                }
+            }
+            PatternKind::Enum(e) => { this.lower_enum_pattern(p, e) }
+            PatternKind::Tuple(t) => { HirPatternKind::Tuple(this.lower_elements(&t.elements)) }
+        };
+        return this.add_pattern(kind, p.span, origin);
+    }
+
+    /// The constant the name `name` refers to, answered `answer`.
+    constant_named(mut &this, answer: Res, name: SymbolStr, span: SourceSpan) -> HirPatternKind {
+        return match (this.path_of(answer, [HirSegment { name: name, arguments: [], span: span }], span)) {
+            Option::Some(path) => { HirPatternKind::Constant(path) }
+            Option::None       => { HirPatternKind::Error([]) }
+        };
+    }
+
+    /// The constant the written path `path` names, as the expression it is
+    /// written as.
+    constant_at(mut &this, path: ExpressionNode*) -> HirPatternKind {
+        const scope: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(path);
+        if (scope == null || scope.impl_trait != null) {
+            this.fail("a constant pattern whose path is no type's or module's", path.span);
+            return HirPatternKind::Error([]);
+        }
+        return match (this.scope_path_of(path, scope, [])) {
+            Option::Some(made) => { HirPatternKind::Constant(made) }
+            Option::None       => { HirPatternKind::Error([]) }
+        };
+    }
+
+    /// A variant with its elements; or, with none written, a constant the
+    /// path names: through a module, or declared by a type, for the type
+    /// check to find by its leaf.
+    lower_enum_pattern(mut &this, p: Pattern*, e: EnumPattern*) -> HirPatternKind {
+        match (this.answers.reading(p.id)) {
+            Option::Some(Reading::ConstantPath(Res::Err)) => { return HirPatternKind::Error([]); }
+            Option::Some(Reading::ConstantPath(_)) => { return this.constant_at(e.written_path); }
+            Option::Some(Reading::TypePath) => {
+                this.answers.name(p.id);
+                return this.constant_at(e.written_path);
+            }
+            Option::Some(_) => {
+                this.fail("a pattern read in a way no pattern is", p.span);
+                return HirPatternKind::Error([]);
+            }
+            Option::None => { }
+        }
+        const elements: [HirPatternId] = this.lower_elements(&e.elements);
+        mut segments: [HirSegment] = [];
+        if (e.enum_path.is_empty()) {
+            segments.push(HirSegment { name: e.enum_name, arguments: [], span: e.enum_span });
+        } else {
+            segments = this.segments_of(&e.enum_path);
+        }
+        match (this.answer_of(this.slot_of(p.id, e.res), e.enum_span)) {
+            Option::Some(answer) => {
+                match (this.path_of(answer, segments, e.enum_span)) {
+                    Option::Some(path) => {
+                        mut made: HirPath = path;
+                        made.relative.push(HirSegment { name: e.variant_name, arguments: [], span: e.variant_span });
+                        return HirPatternKind::Variant(made, elements);
+                    }
+                    Option::None => { }
+                }
+            }
+            Option::None => { }
+        }
+        return HirPatternKind::Error(elements);
+    }
+
+    /// The elements of a variant's or a tuple's pattern.
+    lower_elements(mut &this, elements: &[PatternElement]) -> [HirPatternId] {
+        mut lowered: [HirPatternId] = [];
+        for (mut i: i64 = 0; i < elements.length(); i++) {
+            match (elements[i]) {
+                PatternElement::Binding(b) => { lowered.push(this.lower_element_binding(b)); }
+                PatternElement::Wildcard(w) => {
+                    lowered.push(this.add_pattern(HirPatternKind::Wildcard, w.span, HirOrigin::Written));
+                }
+                PatternElement::LiteralInt(l) => {
+                    lowered.push(this.add_pattern(HirPatternKind::Literal(HirLiteral {
+                        kind: LiteralKind::Integer, text: f"{l.value}".into_raw(), suffix: "", byte_length: 0,
+                    }), l.span, HirOrigin::Written));
+                }
+                PatternElement::LiteralFloat(l) => {
+                    lowered.push(this.add_pattern(HirPatternKind::Literal(HirLiteral {
+                        kind: LiteralKind::Float, text: f"{l.value}".into_raw(), suffix: "", byte_length: 0,
+                    }), l.span, HirOrigin::Written));
+                }
+                PatternElement::Sub(s) => { lowered.push(this.lower_pattern(s.pattern)); }
+            }
+        }
+        return lowered;
+    }
+
+    /// A bare name among a pattern's elements: a binding, or the constant
+    /// the element is compared against.
+    lower_element_binding(mut &this, b: PatternBinding*) -> HirPatternId {
+        const origin: HirOrigin = if (b.generated) { HirOrigin::Generated } else { HirOrigin::Written };
+        match (this.answers.reading(b.id)) {
+            Option::Some(Reading::ConstantElement(r)) => {
+                return this.add_pattern(this.constant_named(r, b.name, b.span), b.span, origin);
+            }
+            _ => { }
+        }
+        const local: HirLocalId = this.declare(this.answers.binding(b.id), b.name, HirLocalKind::Pattern, b.written_mut,
+            DefId::invalid(), b.span);
+        return this.add_pattern(HirPatternKind::Binding(local), b.span, origin);
+    }
+}
