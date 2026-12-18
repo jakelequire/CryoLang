@@ -63,6 +63,7 @@ import compiler::diag::source_span::{ SourceSpan };
 import compiler::diag::suggestion::{ Applicability, Suggestion };
 import compiler::ast::node_locator::{ annotation_span };
 import compiler::resolver::const_table::{ ConstEval, FoldedInteger };
+import compiler::declarations::conformance::{ DeclaredMethod, ImplementationConformance };
 import compiler::declarations::refusals::{ DeclarationRefusals, HeadSpelling, ParameterSpelling, SignatureOwner };
 import compiler::declarations::variant_tags::{ VariantTags };
 import compiler::resolver::intern_table::{ InternTable };
@@ -108,20 +109,6 @@ const COH_TUPLE: u64      = 14;
 const COH_THIS: u64       = 15;
 const COH_OTHER: u64      = 16;
 
-
-/// A trait's terms as one implementation of it reads them: `This` is
-/// `owner`, written either bare or over the head's own arguments
-/// (`self_args`); `subst` maps the trait's parameters (and a method's own)
-/// to the implementation's; `assoc[i]` is what the implementation binds the
-/// `i`-th associated type of `trait_ty` to, invalid where it binds none.
-type struct ImplTerms {
-    trait_ty:  TypeRef;
-    this_ph:   TypeRef;
-    owner:     TypeRef;
-    self_args: [TypeRef];
-    subst:     TypeSubstitution;
-    assoc:     [TypeRef];
-}
 
 /// The walk over one implementation's copy of a trait's default body that
 /// answers each `This::member` the trait stamped as its implementor with
@@ -502,11 +489,10 @@ type struct TypeResolutionRunner {
         // Only traits with associated types are subject to these checks.
         if (trait_decl.assoc_types.length() == 0) { return; }
 
-        const intern: InternTable* = this.ctx.get_intern_table();
         // The diagnostic names the trait the way the author spelled it; the
         // identity above is for the lookup, not for the message.
-        const trait_name: string = intern.resolve(
-            TypeResolutionPasses::extract_trait_leaf(trait_ann));
+        const trait_name: string = this.ctx.resolve_str(TypeResolutionPasses::extract_trait_leaf(trait_ann));
+        const refusals: DeclarationRefusals = DeclarationRefusals { ctx: this.ctx };
         const span: SourceSpan = if (impl_node.target_type_span.has_location()) {
             impl_node.target_type_span
         } else {
@@ -521,18 +507,7 @@ type struct TypeResolutionRunner {
         // generic params.  The extra positional args (beyond `ngp`) can only be
         // an attempt to bind an associated type positionally, which is rejected.
         if (ngp > 0 && nargs > ngp) {
-            const adecl0: AssocTypeDeclNode* = trait_decl.assoc_types[0];
-            const aname: string = if (adecl0 == null) {
-                "the associated type"
-            } else {
-                intern.resolve(adecl0.name)
-            };
-            this.ctx.emit_error_at(
-                ErrorCode::E0310_POSITIONAL_ASSOC_WITH_GENERICS,
-                fmt::format(
-                    "trait `%s` has generic parameters; its positional args bind only the generic params, so bind associated type `%s` in the impl body (`type %s = ...;`)",
-                    trait_name, aname, aname),
-                span);
+            refusals.associated_type_by_position(trait_name, trait_decl.assoc_types[0].name, span);
             return;
         }
 
@@ -545,18 +520,11 @@ type struct TypeResolutionRunner {
             if (adecl == null) { continue; }
             if (impl_node.assoc_binding_at(trait_decl, i) != null) { continue; }
             // The implicit `<Method>Fut` of an `async` trait method is bound by
-            // the impl's own `async` method, not written by the user — and that
-            // binding is added by the sema-time lowering, which has not run yet.
-            // Requiring it here would make every async trait impl an error.
-            if (TypeResolutionPasses::impl_binds_assoc_via_async(
-                    impl_node, trait_decl, i, this.ctx)) { continue; }
-            const aname: string = intern.resolve(adecl.name);
-            this.ctx.emit_error_at(
-                ErrorCode::E0309_ASSOC_TYPE_NOT_BOUND,
-                fmt::format(
-                    "associated type `%s` not bound in this impl of trait `%s`",
-                    aname, trait_name),
-                span);
+            // the implementation's own `async` method, not written by its
+            // author: a method left out or written without `async` is refused
+            // as that (E0312).
+            if (TypeResolutionPasses::is_async_future(trait_decl, i)) { continue; }
+            refusals.associated_type_unbound(trait_name, adecl.name, span);
         }
     }
 
@@ -575,12 +543,9 @@ type struct TypeResolutionRunner {
             associated.push(if (bound != null) { this.resolver.resolve(bound, impl_ctx) } else { TypeRef::invalid() });
         }
         mut terms: HeadTerms = HeadTerms {
-            parameters: [], subject: this.impl_this_type(impl_node, impl_ctx), trait_arguments: [], associated: [], bounds: [],
+            parameters: this.parameters_declared(&impl_node.generic_params, impl_node.generic_params.length()),
+            subject: this.impl_this_type(impl_node, impl_ctx), trait_arguments: [], associated: [], bounds: [],
         };
-        for (mut i: i64 = 0; i < impl_node.generic_params.length(); i++) {
-            const parameter: GenericParamDecl* = DeclarationNode::generic_param_of(impl_node.generic_params[i]);
-            terms.parameters.push(this.arena.create_generic_param(parameter.sym_id, parameter.name, i as u64));
-        }
         terms.trait_arguments.append(&impl_node.trait_arg_types);
         terms.associated.append(&associated);
         this.ctx.generic_registry.record_head_terms(trait_id,
@@ -588,19 +553,14 @@ type struct TypeResolutionRunner {
         return associated;
     }
 
-    /// An implementation's methods against its trait's (E0312): each method
-    /// the trait declares without a body is written, each method written is
-    /// one the trait declares, and each agrees with the trait's declaration -
-    /// static or with a receiver, the receiver's form, the number of its own
-    /// type parameters, each parameter's type and the return.  The trait's
-    /// signature is read in the implementation's terms: `This` is the type
-    /// implemented for, the trait's parameters are the head's arguments, its
-    /// associated types are the implementation's bindings, and the method's
-    /// own type parameters are the written method's, by position.  Run where
-    /// every signature is final, on the blocks the source wrote; the copies
-    /// of a trait's defaults agree by construction and are not compared.
-    /// `associated` is what the implementation binds the trait's associated
-    /// types to (`record_head_terms`).
+    /// An implementation's methods against its trait's
+    /// (`ImplementationConformance`): each method the trait declares without
+    /// a body is written, each method written is one the trait declares, and
+    /// each agrees with the trait's declaration.  Run where every signature
+    /// is final, on the blocks the source wrote; the copies of a trait's
+    /// defaults agree by construction and are not compared.  `associated` is
+    /// what the implementation binds the trait's associated types to
+    /// (`record_head_terms`).
     check_impl_conformance(&this, impl_decl: DeclarationNode*, impl_node: mut ImplBlock*,
                            impl_ctx: ResolutionContext*, associated: &[TypeRef]) -> void {
         if (impl_node == null || !impl_node.is_trait_impl()) { return; }
@@ -614,343 +574,84 @@ type struct TypeResolutionRunner {
         // nothing); its methods have no signature of the trait to agree with.
         if (decl.generic_params.length() > 0
                 && impl_node.trait_arg_types.length() != decl.generic_params.length()) { return; }
-        const owner: TypeRef = this.ctx.decl_index.impl_owner(impl_node, this.ctx.type_arena, "type_resolution/impl conformance");
+        // A head for one of its own parameters is for every type, and has no
+        // declaration for an owner.
+        const for_parameter: TypeRef = impl_node.parameter_target_type(this.resolver.arena);
+        const owner: TypeRef = if (for_parameter.is_valid()) { for_parameter } else {
+            this.ctx.decl_index.impl_owner(impl_node, this.ctx.type_arena, "type_resolution/impl conformance") };
         if (!owner.is_valid()) { return; }
         const intern: InternTable* = this.ctx.get_intern_table();
-        const trait_name: string = intern.resolve(
-            TypeResolutionPasses::extract_trait_leaf(impl_node.trait_annotation));
-        const head_span: SourceSpan = if (impl_node.target_type_span.has_location()) {
-            impl_node.target_type_span
-        } else {
-            impl_decl.span
+        mut conformance: ImplementationConformance = ImplementationConformance {
+            ctx:             this.ctx,
+            trait_name:      intern.resolve(TypeResolutionPasses::extract_trait_leaf(impl_node.trait_annotation)),
+            trait_type:      this.ctx.decl_index.type_of_decl(trait_id, "type_resolution/impl conformance"),
+            owner:           owner,
+            owner_arguments: this.impl_owner_args(impl_node, impl_ctx),
+            given:           TypeSubstitution::empty(),
+            associated:      [],
+            target_span:     if (impl_node.target_type_span.has_location()) { impl_node.target_type_span } else { impl_decl.span },
         };
+        conformance.associated.append(associated);
         if (trait_id == this.ctx.generic_registry.wellknown(LangItem::Allocate)) {
-            this.check_allocate_owner(owner, head_span);
+            const refusals: DeclarationRefusals = DeclarationRefusals { ctx: this.ctx };
+            refusals.allocate_owner(owner, conformance.target_span);
         }
-
-        mut terms: ImplTerms = ImplTerms {
-            trait_ty:  this.ctx.decl_index.type_of_decl(trait_id, "type_resolution/impl conformance"),
-            this_ph:  this.arena.this_placeholder(this.ctx.intern("This")),
-            owner:     owner,
-            self_args: [],
-            subst:     TypeSubstitution::empty(),
-            assoc:     [],
-        };
-        for (mut ai: i64 = 0; ai < impl_node.target_args.length(); ai++) {
-            terms.self_args.push(this.resolver.resolve(impl_node.target_args[ai], impl_ctx));
-        }
-        if (impl_node.trait_arg_types.length() == decl.generic_params.length()) {
-            for (mut gi: i64 = 0; gi < decl.generic_params.length(); gi++) {
-                const gp_decl: DeclarationNode* = decl.generic_params[gi];
-                const gp: GenericParamDecl* = DeclarationNode::generic_param_of(gp_decl);
-                if (gp == null) { continue; }
-                terms.subst.add(this.arena.create_generic_param(gp.sym_id, gp.name, gi as u64),
-                                impl_node.trait_arg_types[gi]);
-            }
-        }
-        terms.assoc.append(associated);
+        const parameters: [TypeRef] = this.parameters_declared(&decl.generic_params, decl.generic_params.length());
+        for (mut i: i64 = 0; i < parameters.length(); i++) { conformance.given.add(parameters[i], impl_node.trait_arg_types[i]); }
 
         for (mut ti: i64 = 0; ti < decl.methods.length(); ti++) {
-            const tm_decl: DeclarationNode* = decl.methods[ti];
-            const tm: FunctionDecl* = DeclarationNode::fn_of(tm_decl);
-            if (tm == null || tm.has_body()) { continue; }
+            const required: FunctionDecl* = DeclarationNode::fn_of(decl.methods[ti]);
+            if (required == null || required.has_body()) { continue; }
             if (this.ctx.generic_registry.writes_trait_item(impl_node, trait_id, ti)) { continue; }
-            this.report_conformance(head_span,
-                fmt::format("this implementation of trait `%s` is missing `%s`",
-                    trait_name, intern.resolve(tm.name)));
+            conformance.missing_method(intern.resolve(required.name));
         }
-
         for (mut mi: i64 = 0; mi < impl_node.methods.length(); mi++) {
-            const m_decl: DeclarationNode* = impl_node.methods[mi];
-            const m: MethodDecl* = DeclarationNode::method_of(m_decl);
+            const m: MethodDecl* = DeclarationNode::method_of(impl_node.methods[mi]);
             if (m == null || m.func == null || DeclarationNode::fn_of(m.func).is_synth_default || m.spec_of != null) { continue; }
-            const name: string = intern.resolve(DeclarationNode::fn_of(m.func).name);
-            const slot: i64 = this.ctx.generic_registry.trait_item_slot(trait_id, DeclarationNode::fn_of(m.func).name);
+            const name: SymbolStr = DeclarationNode::fn_of(m.func).name;
+            const slot: i64 = this.ctx.generic_registry.trait_item_slot(trait_id, name);
             if (slot < 0) {
-                this.report_conformance(m.func.span,
-                    fmt::format("`%s` is not a method of trait `%s`", name, trait_name));
+                conformance.unknown_method(intern.resolve(name), m.func.span);
                 continue;
             }
-            // A method's own parameters are mapped by position; each
-            // declaration's are distinct types, so one map serves every method.
-            const tm_decl: DeclarationNode* = decl.methods[slot];
-            const tm: FunctionDecl* = DeclarationNode::fn_of(tm_decl);
-            if (tm.generic_params.length() == DeclarationNode::fn_of(m.func).written_params()) {
-                for (mut gi: i64 = 0; gi < tm.generic_params.length(); gi++) {
-                    const tg_decl: DeclarationNode* = tm.generic_params[gi];
-                    const tg: GenericParamDecl* = DeclarationNode::generic_param_of(tg_decl);
-                    const fg_decl: DeclarationNode* = DeclarationNode::fn_of(m.func).generic_params[gi];
-                    const fg: GenericParamDecl* = DeclarationNode::generic_param_of(fg_decl);
-                    if (tg == null || fg == null) { continue; }
-                    terms.subst.add(this.arena.create_generic_param(tg.sym_id, tg.name, gi as u64),
-                                    this.arena.create_generic_param(fg.sym_id, fg.name, gi as u64));
-                }
-            }
-            this.check_method_conformance(tm_decl, m_decl, &terms, name, trait_name);
+            conformance.method(&this.declared_method(decl.methods[slot], DeclarationNode::fn_of(decl.methods[slot]).is_static),
+                &this.declared_method(m.func, m.is_static));
         }
     }
 
-    /// One written method `m` against the trait's declaration `tm` of it,
-    /// read in `terms` (above).
-    check_method_conformance(&this, tm_decl: DeclarationNode*, m_decl: DeclarationNode*, terms: &ImplTerms,
-                             name: string, trait_name: string) -> void {
-        const m: MethodDecl* = DeclarationNode::method_of(m_decl);
-        const tm: FunctionDecl* = DeclarationNode::fn_of(tm_decl);
-        const f_decl: DeclarationNode* = m.func;
-        const f: FunctionDecl* = DeclarationNode::fn_of(f_decl);
-        if (tm.is_static != m.is_static) {
-            const want: string = if (tm.is_static) { "is static" } else { "takes a receiver" };
-            const have: string = if (m.is_static) { "is static" } else { "takes a receiver" };
-            this.report_conformance(f_decl.span,
-                fmt::format("`%s` %s in trait `%s`, but %s here", name, want, trait_name, have));
-            return;
-        }
-        if (tm.generic_params.length() != f.written_params()) {
-            this.report_conformance(f_decl.span,
-                fmt::format("`%s` has %lld type parameter(s) in trait `%s`, but %lld here",
-                    name, tm.generic_params.length(), trait_name, f.written_params()));
-            return;
-        }
-
-        const trecv: DeclarationNode* = TypeResolutionRunner::receiver_of(tm_decl);
-        const frecv: DeclarationNode* = TypeResolutionRunner::receiver_of(f_decl);
-        if (trecv != null && frecv != null) {
-            const tform: string = TypeResolutionRunner::receiver_spelling(DeclarationNode::var_of(trecv));
-            const fform: string = TypeResolutionRunner::receiver_spelling(DeclarationNode::var_of(frecv));
-            if (tform != fform) {
-                this.report_conformance(frecv.span,
-                    fmt::format("`%s` takes `%s` in trait `%s`, but `%s` here", name, tform, trait_name, fform));
-                return;
-            }
-        }
-
-        const tcount: i64 = TypeResolutionRunner::value_param_count(tm_decl);
-        const fcount: i64 = TypeResolutionRunner::value_param_count(f_decl);
-        if (tcount != fcount) {
-            this.report_conformance(f_decl.span,
-                fmt::format("`%s` takes %lld parameter(s) in trait `%s`, but %lld here",
-                    name, tcount, trait_name, fcount));
-            return;
-        }
-        for (mut pi: i64 = 0; pi < tcount; pi++) {
-            const tp: VarDecl* = DeclarationNode::var_of(TypeResolutionRunner::value_param_at(tm_decl, pi));
-            const fp_decl: DeclarationNode* = TypeResolutionRunner::value_param_at(f_decl, pi);
-            const fp: VarDecl* = DeclarationNode::var_of(fp_decl);
-            if (this.same_type(tp.resolved_type, fp.resolved_type, terms, true)) { continue; }
-            this.report_conformance(fp_decl.span,
-                fmt::format("parameter %lld of `%s` is `%s` in trait `%s`, but `%s` here",
-                    pi + 1, name, this.resolver.message_display(tp.resolved_type), trait_name,
-                    this.resolver.message_display(fp.resolved_type)));
-        }
-        // An `async` method's return is its future, which the trait spells as
-        // a projection and the implementation's lowering builds later.
-        if (tm.is_async || f.is_async) {
-            if (tm.is_async != f.is_async) {
-                this.report_conformance(f_decl.span,
-                        fmt::format("`%s` is %s in trait `%s`, but %s here", name,
-                        if (tm.is_async) { "async" } else { "not async" }, trait_name,
-                        if (f.is_async) { "async" } else { "not async" }));
-            }
-            return;
-        }
-        if (!this.same_type(tm.resolved_return_type, f.resolved_return_type, terms, true)) {
-            this.report_conformance(f_decl.span,
-                fmt::format("`%s` returns `%s` in trait `%s`, but `%s` here",
-                    name, this.resolver.message_display(tm.resolved_return_type), trait_name,
-                    this.resolver.message_display(f.resolved_return_type)));
-        }
-    }
-
-    /// Whether the trait's type `t` is the implementation's `f` once the
-    /// trait's terms are read in the implementation's (`terms`), `t` taken
-    /// in the trait's terms while `trait_side` holds and in the
-    /// implementation's once a term has been replaced.  Walks the two side
-    /// by side, building no type but what reducing a projection needs.  An
-    /// unresolved side is not a disagreement: its own diagnostic is already
-    /// reported.
-    same_type(&this, t: TypeRef, f: TypeRef, terms: &ImplTerms, trait_side: boolean) -> boolean {
-        if (!t.is_valid() || !f.is_valid()) { return true; }
-        if (t == f) { return true; }
-        const tt: Type* = this.arena.lookup(t);
-        const ft: Type* = this.arena.lookup(f);
-        if (tt == null || ft == null) { return true; }
-        if (trait_side && t == terms.this_ph) { return this.is_self(f, terms); }
-        if (trait_side && tt.kind == TypeKind::GenericParam) {
-            const r: TypeRef = terms.subst.get(t);
-            return r.is_valid() && this.same_type(r, f, terms, false);
-        }
-        if (tt.kind == TypeKind::AssocProjection) {
-            const p: AssocProjectionType* = tt.as_assoc_projection();
-            const bound: TypeRef = this.bound_projection(p, terms, trait_side);
-            if (bound.is_valid()) { return this.same_type(bound, f, terms, false); }
-            // A supertrait's associated type of the type implemented for,
-            // which no implementation of the supertrait binds: that missing
-            // implementation is refused on its own
-            // (`check_supertraits_implemented`).
-            if (trait_side && p.owning_trait != terms.trait_ty
-                && (p.base == terms.this_ph || this.is_self(p.base, terms))) { return true; }
-        }
-        if (ft.kind == TypeKind::AssocProjection) {
-            const bound: TypeRef = this.bound_projection(ft.as_assoc_projection(), terms, false);
-            if (bound.is_valid()) { return this.same_type(t, bound, terms, trait_side); }
-        }
-        if (tt.kind != ft.kind) { return false; }
-        return match (tt.kind) {
-            TypeKind::Pointer => {
-                const a: PointerType* = tt.as_pointer();
-                const b: PointerType* = ft.as_pointer();
-                a.const_pointee == b.const_pointee && this.same_type(a.pointee, b.pointee, terms, trait_side)
-            }
-            TypeKind::Reference => {
-                const a: ReferenceType* = tt.as_reference();
-                const b: ReferenceType* = ft.as_reference();
-                a.mutability == b.mutability && this.same_type(a.referent, b.referent, terms, trait_side)
-            }
-            TypeKind::Array => {
-                const a: ArrayType* = tt.as_array();
-                const b: ArrayType* = ft.as_array();
-                a.size == b.size && this.same_type(a.element, b.element, terms, trait_side)
-            }
-            TypeKind::Optional => {
-                const a: OptionalType* = tt.as_optional();
-                const b: OptionalType* = ft.as_optional();
-                this.same_type(a.wrapped, b.wrapped, terms, trait_side)
-            }
-            TypeKind::Function => {
-                const a: FunctionType* = tt.as_function();
-                const b: FunctionType* = ft.as_function();
-                this.same_types(&a.param_types, &b.param_types, terms, trait_side)
-                    && this.same_type(a.return_type, b.return_type, terms, trait_side)
-            }
-            TypeKind::Tuple => {
-                const a: TupleType* = tt.as_tuple();
-                const b: TupleType* = ft.as_tuple();
-                this.same_types(&a.elements, &b.elements, terms, trait_side)
-            }
-            TypeKind::InstantiatedType => {
-                const a: InstantiatedType* = tt.as_instantiated();
-                const b: InstantiatedType* = ft.as_instantiated();
-                (a.generic_base == b.generic_base)
-                    && this.same_types(&a.type_args, &b.type_args, terms, trait_side)
-            }
-            _ => { false }
+    /// The method the function `declaration` declares, its signature
+    /// resolved.
+    declared_method(&this, declaration: DeclarationNode*, is_static: boolean) -> DeclaredMethod {
+        const f: FunctionDecl* = DeclarationNode::fn_of(declaration);
+        mut method: DeclaredMethod = DeclaredMethod {
+            name: this.ctx.resolve_str(f.name), is_static: is_static, is_async: f.is_async,
+            generics: this.parameters_declared(&f.generic_params, f.written_params()),
+            receiver: "", receiver_span: declaration.span, parameters: [], parameter_spans: [],
+            result: f.resolved_return_type, span: declaration.span,
         };
-    }
-
-    same_types(&this, a: &[TypeRef], b: &[TypeRef], terms: &ImplTerms, trait_side: boolean) -> boolean {
-        if (a.length() != b.length()) { return false; }
-        for (mut i: i64 = 0; i < a.length(); i++) {
-            if (!this.same_type(a[i], b[i], terms, trait_side)) { return false; }
-        }
-        return true;
-    }
-
-    /// Whether `f` is the type implemented for: the owner as the head names
-    /// it, or the owner over the head's own arguments (`Wrap<T>` in
-    /// `implement<T> trait Tr for Wrap<T>`).
-    is_self(&this, f: TypeRef, terms: &ImplTerms) -> boolean {
-        if (f == terms.owner) { return true; }
-        const ft: Type* = this.arena.lookup(f);
-        if (ft == null || ft.kind != TypeKind::InstantiatedType) { return false; }
-        const inst: InstantiatedType* = ft.as_instantiated();
-        if (inst.generic_base != terms.owner) { return false; }
-        if (inst.type_args.length() != terms.self_args.length()) { return false; }
-        for (mut i: i64 = 0; i < inst.type_args.length(); i++) {
-            if (inst.type_args[i] != terms.self_args[i]) { return false; }
-        }
-        return true;
-    }
-
-    /// The type projection `p` names: the implementation's binding when its
-    /// base is the type implemented for, else the binding the base's own
-    /// implementation of `p`'s trait at `p`'s arguments gives - for the type
-    /// implemented for, over the head's own arguments (`Pair<T>`), so a
-    /// supertrait's binding in terms of them reads in this implementation's
-    /// terms; invalid when neither answers.
-    bound_projection(&this, p: AssocProjectionType*, terms: &ImplTerms, trait_side: boolean) -> TypeRef {
-        mut base: TypeRef = p.base;
-        mut trait_args: [TypeRef] = [];
-        for (mut i: i64 = 0; i < p.trait_args.length(); i++) { trait_args.push(p.trait_args[i]); }
-        if (trait_side) {
-            if (base == terms.this_ph) { base = terms.owner; }
-            const mapped: TypeRef = terms.subst.get(base);
-            if (mapped.is_valid()) { base = mapped; }
-            for (mut i: i64 = 0; i < trait_args.length(); i++) {
-                trait_args[i] = terms.subst.apply(trait_args[i], this.arena);
+        for (mut i: i64 = 0; i < f.parameters.length(); i++) {
+            const parameter: VarDecl* = DeclarationNode::var_of(f.parameters[i]);
+            if (parameter == null) { continue; }
+            if (!parameter.is_receiver()) {
+                method.parameters.push(parameter.resolved_type);
+                method.parameter_spans.push(f.parameters[i].span);
+            } else if (method.receiver.length() == 0) {
+                method.receiver = DeclaredMethod::receiver_spelling(parameter.is_value_receiver(), parameter.is_mutable);
+                method.receiver_span = f.parameters[i].span;
             }
         }
-        if (p.owning_trait == terms.trait_ty && this.is_self(base, terms)) {
-            if (p.slot >= 0 && p.slot < terms.assoc.length()) { return terms.assoc[p.slot]; }
-            return TypeRef::invalid();
+        return method;
+    }
+
+    /// The first `count` of `generics`, each standing for itself.
+    parameters_declared(&this, generics: &[DeclarationNode*], count: i64) -> [TypeRef] {
+        mut parameters: [TypeRef] = [];
+        for (mut i: i64 = 0; i < count; i++) {
+            const parameter: GenericParamDecl* = DeclarationNode::generic_param_of(generics[i]);
+            parameters.push(this.arena.create_generic_param(parameter.sym_id, parameter.name, i as u64));
         }
-        if (this.is_self(base, terms)) {
-            base = if (terms.self_args.length() == 0) { terms.owner } else {
-                this.arena.create_instantiation(terms.owner, &terms.self_args) };
-        }
-        return this.resolver.concrete_projection(base, p.slot, p.owning_trait, &trait_args);
+        return parameters;
     }
-
-    static receiver_of(f_decl: DeclarationNode*) -> DeclarationNode* {
-        const f: FunctionDecl* = DeclarationNode::fn_of(f_decl);
-        for (mut i: i64 = 0; i < f.parameters.length(); i++) {
-            const p_decl: DeclarationNode* = f.parameters[i];
-            const p: VarDecl* = DeclarationNode::var_of(p_decl);
-            if (p != null && p.is_receiver()) { return p_decl; }
-        }
-        return null;
-    }
-
-    static value_param_count(f_decl: DeclarationNode*) -> i64 {
-        const f: FunctionDecl* = DeclarationNode::fn_of(f_decl);
-        mut n: i64 = 0;
-        for (mut i: i64 = 0; i < f.parameters.length(); i++) {
-            const p_decl: DeclarationNode* = f.parameters[i];
-            const p: VarDecl* = DeclarationNode::var_of(p_decl);
-            if (p != null && !p.is_receiver()) { n += 1; }
-        }
-        return n;
-    }
-
-    /// The `k`-th parameter after the receiver.
-    static value_param_at(f_decl: DeclarationNode*, k: i64) -> DeclarationNode* {
-        const f: FunctionDecl* = DeclarationNode::fn_of(f_decl);
-        mut n: i64 = 0;
-        for (mut i: i64 = 0; i < f.parameters.length(); i++) {
-            const p_decl: DeclarationNode* = f.parameters[i];
-            const p: VarDecl* = DeclarationNode::var_of(p_decl);
-            if (p == null || p.is_receiver()) { continue; }
-            if (n == k) { return p_decl; }
-            n += 1;
-        }
-        return null;
-    }
-
-    /// The receiver as written: `this`, `&this` or `mut &this`.
-    static receiver_spelling(p: VarDecl*) -> string {
-        if (p.is_value_receiver()) { return "this"; }
-        return if (p.is_mutable) { "mut &this" } else { "&this" };
-    }
-
-    /// The type an `Allocate` implementation is for.  Only a struct's `new`
-    /// takes memory from an implementation, so one for any other type would
-    /// never run (E0312).
-    check_allocate_owner(&this, owner: TypeRef, head_span: SourceSpan) -> void {
-        const t: Type* = this.arena.lookup(owner);
-        if (t == null) { return; }
-        const shown: string = this.resolver.message_display(owner);
-        if (t.kind != TypeKind::Struct) {
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0312_TRAIT_IMPL_MISMATCH,
-                fmt::format("trait `Allocate` can be implemented only for a struct, and `%s` is not one",
-                    shown));
-            d = d.at_with_label(head_span, "`new` of this type never calls an `Allocate` implementation");
-            this.ctx.emit_diagnostic(d);
-        }
-    }
-
-    report_conformance<T>(&this, span: SourceSpan, message: T) -> void where T: Display {
-        this.ctx.emit_error_at(ErrorCode::E0312_TRAIT_IMPL_MISMATCH, message, span);
-    }
-
 
     /// Register the module-level variable `var_node`, whose type is known,
     /// under its definition.  The module recorded with it is the one it is
@@ -2675,34 +2376,11 @@ type struct TypeResolutionPasses {
     }
 
     /// Whether the trait's `slot`-th associated type is the implicit future
-    /// type of an `async` trait method that `impl_node` supplies — either with
-    /// its own `async` method, or with a default body inherited from the trait.
-    ///
-    /// Such a binding is added by the sema-time async lowering (which mints the
-    /// future struct), long after E0309 runs, so the check has to recognise it
-    /// as satisfied here rather than demanding the user write it.
-    static impl_binds_assoc_via_async(impl_node: ImplBlock*, trait_decl: TraitDecl*,
-                                      slot: i64, ctx: CompilationContext*) -> boolean {
-        if (impl_node == null || trait_decl == null || ctx == null) { return false; }
-        for (mut ti: i64 = 0; ti < trait_decl.methods.length(); ti++) {
-            const tfunc_decl: DeclarationNode* = trait_decl.methods[ti];
-            const tfunc: FunctionDecl* = DeclarationNode::fn_of(tfunc_decl);
-            if (tfunc == null || !tfunc.is_async) { continue; }
-            // The associated type the desugar recorded on the method; not
-            // minted again from the leaf.
-            if (tfunc.async_fut_slot != slot) { continue; }
-            // The impl overrides it with its own `async` method...
-            // (its position among the trait's methods, by the trait-method door)
-            const item: i64 = ctx.generic_registry.trait_item_slot(trait_decl.def, tfunc.name);
-            for (mut mi: i64 = 0; mi < impl_node.methods.length(); mi++) {
-                const m_decl: DeclarationNode* = impl_node.methods[mi];
-                const m: MethodDecl* = DeclarationNode::method_of(m_decl);
-                if (m == null || m.func == null) { continue; }
-                if (item >= 0 && ctx.generic_registry.trait_item_slot(trait_decl.def, DeclarationNode::fn_of(m.func).name) == item && DeclarationNode::fn_of(m.func).is_async) { return true; }
-            }
-            // ...or inherits the trait's default body, which
-            // `synthesize_default_trait_methods` clones in as an `async` method.
-            if (tfunc.has_body()) { return true; }
+    /// type of one of its `async` methods.
+    static is_async_future(trait_decl: TraitDecl*, slot: i64) -> boolean {
+        for (mut i: i64 = 0; i < trait_decl.methods.length(); i++) {
+            const method: FunctionDecl* = DeclarationNode::fn_of(trait_decl.methods[i]);
+            if (method != null && method.is_async && method.async_fut_slot == slot) { return true; }
         }
         return false;
     }

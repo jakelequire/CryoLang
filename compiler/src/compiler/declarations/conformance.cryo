@@ -1,0 +1,258 @@
+/// An implementation's methods against its trait's (E0312), judged and
+/// worded from resolved signatures alone, so every reading of the
+/// declarations refuses the same thing with the same words.
+
+namespace compiler::declarations::conformance;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::types::{ TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::compound::{ ArrayType, FunctionType, ObjectType, PointerType, ReferenceType };
+import compiler::types::generic::{ AssocProjectionType, InstantiatedType };
+import compiler::types::substitution::{ TypeSubstitution };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::fmt;
+import std::fmt::display::{ Display };
+
+/// A method as a trait or an implementation declares it, in that
+/// declaration's own terms.  A type that did not resolve is invalid, and
+/// was reported where it is written.
+type struct DeclaredMethod {
+    name:            string;
+    is_static:       boolean;
+    is_async:        boolean;
+    /// The type parameters it writes, standing for themselves.
+    generics:        [TypeRef];
+    /// The receiver as written: `this`, `&this` or `mut &this`; empty for a
+    /// method that takes none.
+    receiver:        string;
+    receiver_span:   SourceSpan;
+    /// Each parameter's type but the receiver's, and where it is written.
+    parameters:      [TypeRef];
+    parameter_spans: [SourceSpan];
+    result:          TypeRef;
+    span:            SourceSpan;
+
+    /// A receiver as its writer spells it.
+    static receiver_spelling(by_value: boolean, mutable: boolean) -> string {
+        if (by_value) { return "this"; }
+        return if (mutable) { "mut &this" } else { "&this" };
+    }
+}
+
+/// One implementation of a trait, and how it reads the trait's terms:
+/// `This` is `owner`, written either bare or over the head's own arguments
+/// (`owner_arguments`); `given` maps the trait's parameters (and a method's
+/// own) to the implementation's; `associated[i]` is what the implementation
+/// binds the trait's `i`-th associated type to, invalid where it binds none.
+type struct ImplementationConformance {
+    ctx:             mut CompilationContext*;
+    trait_name:      string;
+    trait_type:      TypeRef;
+    owner:           TypeRef;
+    owner_arguments: [TypeRef];
+    given:           TypeSubstitution;
+    associated:      [TypeRef];
+    /// The type the head is for, as written.
+    target_span:     SourceSpan;
+
+    /// A method the trait declares without a body and the implementation
+    /// does not write.
+    missing_method(&this, name: string) -> void {
+        this.report(this.target_span,
+            fmt::format("this implementation of trait `%s` is missing `%s`", this.trait_name, name));
+    }
+
+    unknown_method(&this, name: string, at: SourceSpan) -> void {
+        this.report(at, fmt::format("`%s` is not a method of trait `%s`", name, this.trait_name));
+    }
+
+    /// The written method `written` against the trait's declaration of it,
+    /// `required`: each static or with a receiver, the receiver's form, the
+    /// number of its own type parameters, which are taken to be the same by
+    /// position, each parameter's type and the result.
+    method(mut &this, required: &DeclaredMethod, written: &DeclaredMethod) -> void {
+        const name: string = required.name;
+        if (required.is_static != written.is_static) {
+            const want: string = if (required.is_static) { "is static" } else { "takes a receiver" };
+            const have: string = if (written.is_static) { "is static" } else { "takes a receiver" };
+            this.report(written.span,
+                fmt::format("`%s` %s in trait `%s`, but %s here", name, want, this.trait_name, have));
+            return;
+        }
+        if (required.generics.length() != written.generics.length()) {
+            this.report(written.span,
+                fmt::format("`%s` has %lld type parameter(s) in trait `%s`, but %lld here",
+                    name, required.generics.length(), this.trait_name, written.generics.length()));
+            return;
+        }
+        // Each declaration's parameters are types of their own, so one map
+        // serves every method.
+        for (mut i: i64 = 0; i < required.generics.length(); i++) { this.given.add(required.generics[i], written.generics[i]); }
+        if (required.receiver.length() > 0 && written.receiver.length() > 0 && required.receiver != written.receiver) {
+            this.report(written.receiver_span,
+                fmt::format("`%s` takes `%s` in trait `%s`, but `%s` here", name, required.receiver, this.trait_name, written.receiver));
+            return;
+        }
+        if (required.parameters.length() != written.parameters.length()) {
+            this.report(written.span,
+                fmt::format("`%s` takes %lld parameter(s) in trait `%s`, but %lld here",
+                    name, required.parameters.length(), this.trait_name, written.parameters.length()));
+            return;
+        }
+        for (mut i: i64 = 0; i < required.parameters.length(); i++) {
+            if (this.same_type(required.parameters[i], written.parameters[i], true)) { continue; }
+            this.report(written.parameter_spans[i],
+                fmt::format("parameter %lld of `%s` is `%s` in trait `%s`, but `%s` here",
+                    i + 1, name, this.shown(required.parameters[i]), this.trait_name, this.shown(written.parameters[i])));
+        }
+        // An `async` method's result is its future, which the trait spells
+        // as a projection and the implementation's lowering builds later.
+        if (required.is_async || written.is_async) {
+            if (required.is_async != written.is_async) {
+                this.report(written.span,
+                    fmt::format("`%s` is %s in trait `%s`, but %s here", name,
+                        if (required.is_async) { "async" } else { "not async" }, this.trait_name,
+                        if (written.is_async) { "async" } else { "not async" }));
+            }
+            return;
+        }
+        if (!this.same_type(required.result, written.result, true)) {
+            this.report(written.span,
+                fmt::format("`%s` returns `%s` in trait `%s`, but `%s` here",
+                    name, this.shown(required.result), this.trait_name, this.shown(written.result)));
+        }
+    }
+
+    private shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
+
+    private report<T>(&this, at: SourceSpan, message: T) -> void where T: Display {
+        this.ctx.emit_error_at(ErrorCode::E0312_TRAIT_IMPL_MISMATCH, message, at);
+    }
+
+    /// Whether the trait's type `required` is the implementation's `written`
+    /// once the trait's terms are read in the implementation's, `required`
+    /// taken in the trait's terms while `trait_side` holds and in the
+    /// implementation's once a term has been replaced.  Walks the two side
+    /// by side, building no type but what reducing a projection needs.  An
+    /// unresolved side is not a disagreement: its own diagnostic is already
+    /// reported.
+    private same_type(&this, required: TypeRef, written: TypeRef, trait_side: boolean) -> boolean {
+        if (!required.is_valid() || !written.is_valid()) { return true; }
+        if (required == written) { return true; }
+        const arena: TypeArena* = this.ctx.type_arena;
+        const rt: Type* = arena.lookup(required);
+        const wt: Type* = arena.lookup(written);
+        if (rt == null || wt == null) { return true; }
+        if (trait_side && required == this.placeholder()) { return this.is_owner(written); }
+        if (trait_side && rt.kind == TypeKind::GenericParam) {
+            const given: TypeRef = this.given.get(required);
+            return given.is_valid() && this.same_type(given, written, false);
+        }
+        if (rt.kind == TypeKind::AssocProjection) {
+            const projection: AssocProjectionType* = rt.as_assoc_projection();
+            const bound: TypeRef = this.bound_projection(projection, trait_side);
+            if (bound.is_valid()) { return this.same_type(bound, written, false); }
+            // An associated type of the type implemented for that nothing
+            // binds: the implementation that leaves it unbound, or the
+            // missing one of a supertrait, is refused on its own.
+            if (trait_side && (projection.base == this.placeholder() || this.is_owner(projection.base))) { return true; }
+        }
+        if (wt.kind == TypeKind::AssocProjection) {
+            const bound: TypeRef = this.bound_projection(wt.as_assoc_projection(), false);
+            if (bound.is_valid()) { return this.same_type(required, bound, trait_side); }
+        }
+        if (rt.kind != wt.kind) { return false; }
+        return match (rt.kind) {
+            TypeKind::Pointer => {
+                const a: PointerType* = rt.as_pointer();
+                const b: PointerType* = wt.as_pointer();
+                a.const_pointee == b.const_pointee && this.same_type(a.pointee, b.pointee, trait_side)
+            }
+            TypeKind::Reference => {
+                const a: ReferenceType* = rt.as_reference();
+                const b: ReferenceType* = wt.as_reference();
+                a.mutability == b.mutability && this.same_type(a.referent, b.referent, trait_side)
+            }
+            TypeKind::Array => {
+                const a: ArrayType* = rt.as_array();
+                const b: ArrayType* = wt.as_array();
+                a.size == b.size && this.same_type(a.element, b.element, trait_side)
+            }
+            TypeKind::Optional => { this.same_type(rt.as_optional().wrapped, wt.as_optional().wrapped, trait_side) }
+            TypeKind::Function => {
+                const a: FunctionType* = rt.as_function();
+                const b: FunctionType* = wt.as_function();
+                this.same_types(&a.param_types, &b.param_types, trait_side)
+                    && this.same_type(a.return_type, b.return_type, trait_side)
+            }
+            TypeKind::Tuple => { this.same_types(&rt.as_tuple().elements, &wt.as_tuple().elements, trait_side) }
+            TypeKind::Object => {
+                const a: ObjectType* = rt.as_object();
+                const b: ObjectType* = wt.as_object();
+                a.trait_def == b.trait_def && a.form == b.form && this.same_types(&a.args, &b.args, trait_side)
+            }
+            TypeKind::InstantiatedType => {
+                const a: InstantiatedType* = rt.as_instantiated();
+                const b: InstantiatedType* = wt.as_instantiated();
+                a.generic_base == b.generic_base && this.same_types(&a.type_args, &b.type_args, trait_side)
+            }
+            _ => { false }
+        };
+    }
+
+    private same_types(&this, required: &[TypeRef], written: &[TypeRef], trait_side: boolean) -> boolean {
+        if (required.length() != written.length()) { return false; }
+        for (mut i: i64 = 0; i < required.length(); i++) {
+            if (!this.same_type(required[i], written[i], trait_side)) { return false; }
+        }
+        return true;
+    }
+
+    private placeholder(&this) -> TypeRef {
+        return this.ctx.type_arena.this_placeholder(this.ctx.intern_table.intern("This"));
+    }
+
+    /// Whether `ty` is the type implemented for: the owner as the head names
+    /// it, or the owner over the head's own arguments (`Wrap<T>` in
+    /// `implement<T> trait Tr for Wrap<T>`).
+    private is_owner(&this, ty: TypeRef) -> boolean {
+        if (ty == this.owner) { return true; }
+        const t: Type* = this.ctx.type_arena.lookup(ty);
+        if (t == null || t.kind != TypeKind::InstantiatedType) { return false; }
+        return t.as_instantiated().generic_base == this.owner && t.as_instantiated().type_args == this.owner_arguments;
+    }
+
+    /// The type `projection` names: the implementation's binding when its
+    /// base is the type implemented for, else the binding the base's own
+    /// implementation of its trait at its arguments gives - for the type
+    /// implemented for, over the head's own arguments (`Pair<T>`), so a
+    /// supertrait's binding in terms of them reads in this implementation's
+    /// terms; invalid when neither answers.
+    private bound_projection(&this, projection: AssocProjectionType*, trait_side: boolean) -> TypeRef {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        mut base: TypeRef = projection.base;
+        mut trait_arguments: [TypeRef] = [];
+        trait_arguments.append(&projection.trait_args);
+        if (trait_side) {
+            if (base == this.placeholder()) { base = this.owner; }
+            const mapped: TypeRef = this.given.get(base);
+            if (mapped.is_valid()) { base = mapped; }
+            for (mut i: i64 = 0; i < trait_arguments.length(); i++) {
+                trait_arguments[i] = this.given.apply(trait_arguments[i], arena);
+            }
+        }
+        if (this.is_owner(base)) {
+            if (projection.owning_trait == this.trait_type) {
+                return if (projection.slot >= 0 && projection.slot < this.associated.length()) { this.associated[projection.slot] }
+                    else { TypeRef::invalid() };
+            }
+            base = if (this.owner_arguments.is_empty()) { this.owner } else {
+                arena.create_instantiation(this.owner, &this.owner_arguments) };
+        }
+        return this.ctx.type_resolver.concrete_projection(base, projection.slot, projection.owning_trait, &trait_arguments);
+    }
+}

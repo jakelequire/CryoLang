@@ -1,0 +1,164 @@
+/// The checks of an implementation against the trait it implements, on HIR:
+/// what it binds the trait's associated types to, and each method it writes
+/// against the trait's declaration of it.  They read the signatures afresh,
+/// in the terms each is written in, and record nothing.
+
+namespace compiler::declarations::implementations;
+
+import compiler::ast::declaration::{ ReceiverForm };
+import compiler::declarations::conformance::{ DeclaredMethod, ImplementationConformance };
+import compiler::declarations::heads::{ ImplementationHead };
+import compiler::declarations::refusals::{ DeclarationRefusals };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::expression::{ HirLocal, HirLocalKind, HirParameter };
+import compiler::hir::ids::{ HirTypeId, OwnerId };
+import compiler::hir::item::{ HirImplementation, HirItemKind, HirSignature, HirTrait, HirTraitReference };
+import compiler::hir::program::{ HirOwner, HirProgram };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::generic_registry::{ TemplateEntry };
+import compiler::types::hir_resolver;
+import compiler::types::resolver::{ ResolutionContext };
+import compiler::types::substitution::{ TypeSubstitution };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::types::user_defined::{ TraitType };
+
+type struct ImplementationChecks {
+    ctx:      mut CompilationContext*;
+    program:  &HirProgram;
+    refusals: DeclarationRefusals;
+
+    /// Check the implementation `declared`, written in `owner`, of the
+    /// trait `implemented`.
+    implementation(&this, owner: &HirOwner, declared: &HirImplementation, implemented: &HirTraitReference) -> void {
+        const recorded: TraitType* = this.ctx.type_resolver.recorded_trait(implemented.definition);
+        if (recorded == null) { return; }
+        this.associated_types(owner, declared, implemented, recorded);
+        match (this.program.owner_of(this.ctx.defs.table_key(implemented.definition))) {
+            Option::Some(id) => {
+                match (&this.program.owner(id).item.kind) {
+                    HirItemKind::Trait(declaring) => { this.methods(owner, declared, implemented, &declaring); }
+                    _                             => { }
+                }
+            }
+            Option::None => { }
+        }
+    }
+
+    /// Refuse an associated type of the trait the implementation binds by
+    /// position where the trait takes arguments, or leaves unbound.
+    private associated_types(&this, owner: &HirOwner, declared: &HirImplementation, implemented: &HirTraitReference,
+                             recorded: TraitType*) -> void {
+        if (recorded.assoc_type_names.is_empty()) { return; }
+        const trait_name: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(implemented.definition));
+        const at: SourceSpan = owner.type_at(declared.target).span;
+        const parameters: i64 = this.ctx.type_resolver.trait_parameter_count(implemented.definition);
+        if (parameters > 0 && implemented.arguments.length() > parameters) {
+            this.refusals.associated_type_by_position(trait_name, recorded.assoc_type_names[0], at);
+            return;
+        }
+        const bindings: [Option<HirTypeId>] = ImplementationHead::bindings(this.ctx, declared, implemented);
+        for (mut i: i64 = 0; i < bindings.length(); i++) {
+            if (bindings[i].is_none()) { this.refusals.associated_type_unbound(trait_name, recorded.assoc_type_names[i], at); }
+        }
+    }
+
+    private methods(&this, owner: &HirOwner, declared: &HirImplementation, implemented: &HirTraitReference,
+                    declaring: &HirTrait) -> void {
+        const read: ImplementationHead = ImplementationHead::read(this.ctx, this.program, owner, declared);
+        if (!read.scope.this_type.is_valid()) { return; }
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of(implemented.definition);
+        // A head whose arguments do not give every parameter of its trait
+        // was refused where it is written; its methods have no signature of
+        // the trait to agree with.
+        if (template != null && read.trait_arguments.length() != template.param_count) { return; }
+        mut conformance: ImplementationConformance = ImplementationConformance {
+            ctx:             this.ctx,
+            trait_name:      this.ctx.intern_table.shown(this.ctx.defs.leaf_of(implemented.definition)),
+            trait_type:      this.ctx.decl_index.type_of_def(implemented.definition),
+            owner:           if (read.owner_type.is_valid()) { read.owner_type } else { read.scope.this_type },
+            owner_arguments: read.arguments,
+            given:           TypeSubstitution::empty(),
+            associated:      read.associated,
+            target_span:     owner.type_at(declared.target).span,
+        };
+        for (mut i: i64 = 0; i < read.trait_arguments.length(); i++) {
+            conformance.given.add(template.param_types[i], read.trait_arguments[i]);
+        }
+        if (implemented.definition == this.ctx.generic_registry.wellknown(LangItem::Allocate)) {
+            this.refusals.allocate_owner(conformance.owner, conformance.target_span);
+        }
+        mut trait_scope: ResolutionContext = ResolutionContext::new("");
+        this.ctx.type_resolver.bind_written_generics(&declaring.generics, &trait_scope);
+        trait_scope.set_this_type(this.ctx.type_arena.this_placeholder(this.ctx.intern_table.intern("This")));
+        for (mut i: i64 = 0; i < declaring.methods.length(); i++) {
+            const required: &HirOwner = this.program.owner(declaring.methods[i]);
+            if (required.body.is_none() && this.named(&declared.methods, required.item.name).is_none()) {
+                conformance.missing_method(this.ctx.resolve_str(required.item.name));
+            }
+        }
+        for (mut i: i64 = 0; i < declared.methods.length(); i++) {
+            const written: &HirOwner = this.program.owner(declared.methods[i]);
+            match (this.named(&declaring.methods, written.item.name)) {
+                Option::Some(required) => {
+                    conformance.method(&this.declared_method(this.program.owner(required), &trait_scope),
+                        &this.declared_method(written, &read.scope));
+                }
+                Option::None => { conformance.unknown_method(this.ctx.resolve_str(written.item.name), written.item.span); }
+            }
+        }
+    }
+
+    /// The method named `name` among `methods`.
+    private named(&this, methods: &[OwnerId], name: SymbolStr) -> Option<OwnerId> {
+        for (mut i: i64 = 0; i < methods.length(); i++) {
+            if (this.program.owner(methods[i]).item.name == name) { return Option::Some(methods[i]); }
+        }
+        return Option::None;
+    }
+
+    /// The method `owner` declares, read in `scope`.
+    private declared_method(&this, owner: &HirOwner, scope: &ResolutionContext) -> DeclaredMethod {
+        mut method: DeclaredMethod = DeclaredMethod {
+            name: this.ctx.resolve_str(owner.item.name), is_static: false, is_async: false, generics: [],
+            receiver: "", receiver_span: owner.item.span, parameters: [], parameter_spans: [],
+            result: this.ctx.type_arena.get_void(), span: owner.item.span,
+        };
+        match (&owner.item.kind) {
+            HirItemKind::Function(signature) => { this.read_signature(owner, &signature, scope, &method); }
+            _                                => { }
+        }
+        return method;
+    }
+
+    private read_signature(&this, owner: &HirOwner, signature: &HirSignature, scope: &ResolutionContext,
+                           method: mut &DeclaredMethod) -> void {
+        mut within: ResolutionContext = scope.clone();
+        method.is_static = signature.is_static;
+        method.is_async = signature.is_async;
+        method.generics = this.ctx.type_resolver.bind_written_generics(&signature.generics, &within);
+        match (signature.result) {
+            Option::Some(written) => { method.result = this.ctx.type_resolver.resolve_written(this.program, owner, written, &within); }
+            Option::None          => { }
+        }
+        for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
+            const parameter: &HirParameter = &signature.parameters[i];
+            const local: &HirLocal = owner.local(parameter.local);
+            if (local.kind == HirLocalKind::Receiver) {
+                const by_value: boolean = match (signature.receiver) {
+                    ReceiverForm::ByValue => { true }
+                    _                     => { false }
+                };
+                method.receiver = DeclaredMethod::receiver_spelling(by_value, local.mutable);
+                method.receiver_span = local.span;
+                continue;
+            }
+            method.parameters.push(match (parameter.parameter_type) {
+                Option::Some(written) => { this.ctx.type_resolver.resolve_written(this.program, owner, written, &within) }
+                Option::None          => { TypeRef::invalid() }
+            });
+            method.parameter_spans.push(local.span);
+        }
+    }
+}
