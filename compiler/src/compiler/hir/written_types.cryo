@@ -1,0 +1,139 @@
+/// What an owner's written types are made of: the types written inside one,
+/// the type parameters one names, and one as its writer spells it.
+
+namespace compiler::hir::written_types;
+
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::ids::{ HirTypeId };
+import compiler::hir::item::{ HirTraitReference };
+import compiler::hir::origin::{ HirOrigin };
+import compiler::hir::program::{ HirOwner };
+import compiler::hir::types::{ HirPath, HirType, HirTypeKind };
+import compiler::resolver::res::{ ResBase };
+import compiler::resolver::symbol_id::{ SymbolID };
+
+implement struct HirOwner {
+    /// The types written directly inside the type `id`, in the order they
+    /// are written.
+    parts_of(&this, id: HirTypeId) -> [HirTypeId] {
+        mut parts: [HirTypeId] = [];
+        match (&this.type_at(id).kind) {
+            HirTypeKind::Path(path) => {
+                parts.append(&path.arguments);
+                for (mut i: i64 = 0; i < path.relative.length(); i++) { parts.append(&path.relative[i].arguments); }
+            }
+            HirTypeKind::Projection(projection) => {
+                parts.push(projection.base);
+                parts.append(&projection.member.arguments);
+            }
+            HirTypeKind::Pointer(inner, _)   => { parts.push(inner); }
+            HirTypeKind::Reference(inner, _) => { parts.push(inner); }
+            HirTypeKind::Array(element, _)   => { parts.push(element); }
+            HirTypeKind::Object(implemented, _) => { parts.push(implemented); }
+            HirTypeKind::Tuple(elements)           => { parts.append(&elements); }
+            HirTypeKind::ImplementationOf(bounds)  => { parts.append(&bounds); }
+            HirTypeKind::Error(inside)             => { parts.append(&inside); }
+            HirTypeKind::Function(parameters, result) => {
+                parts.append(&parameters);
+                parts.push(result);
+            }
+            HirTypeKind::TypeOf(_) | HirTypeKind::ThisType | HirTypeKind::Inferred => { }
+        }
+        return parts;
+    }
+
+    /// The owner's written types that stand inside no other, in the order
+    /// they were lowered.
+    whole_types(&this) -> [HirTypeId] {
+        mut inside: [boolean] = [];
+        for (mut i: i64 = 0; i < this.types.length(); i++) { inside.push(false); }
+        for (mut i: i64 = 0; i < this.types.length(); i++) {
+            const parts: [HirTypeId] = this.parts_of(HirTypeId { index: i as u32 });
+            for (mut k: i64 = 0; k < parts.length(); k++) { inside[parts[k].index as i64] = true; }
+        }
+        mut whole: [HirTypeId] = [];
+        for (mut i: i64 = 0; i < inside.length(); i++) {
+            if (!inside[i]) { whole.push(HirTypeId { index: i as u32 }); }
+        }
+        return whole;
+    }
+
+    /// Whether the type `id` names the type parameter `parameter` where an
+    /// argument of that type would say what it is.  A projection of the
+    /// parameter (`I::Item`), a trait object's trait and the traits of an
+    /// opaque result say nothing of it.
+    names_parameter(&this, id: HirTypeId, parameter: SymbolID) -> boolean {
+        match (&this.type_at(id).kind) {
+            HirTypeKind::Path(path) => {
+                if (!path.relative.is_empty()) { return false; }
+                match (path.base) {
+                    ResBase::GenericParam(symbol) => { return symbol == parameter; }
+                    _                             => { return this.any_names_parameter(&path.arguments, parameter); }
+                }
+            }
+            HirTypeKind::Projection(_) | HirTypeKind::Object(_, _) | HirTypeKind::ImplementationOf(_) => { return false; }
+            _ => { return this.any_names_parameter(&this.parts_of(id), parameter); }
+        }
+    }
+
+    /// Whether any of `written` names the type parameter `parameter`.
+    any_names_parameter(&this, written: &[HirTypeId], parameter: SymbolID) -> boolean {
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            if (this.names_parameter(written[i], parameter)) { return true; }
+        }
+        return false;
+    }
+
+    /// The type `id` as its writer spells it, a name by its last part;
+    /// `..` for a form that is not a name, a pointer or a reference.
+    spelled_type(&this, id: HirTypeId, ctx: CompilationContext*) -> string {
+        const written: &HirType = this.type_at(id);
+        match (&written.kind) {
+            HirTypeKind::Path(path) => {
+                if (written.origin == HirOrigin::OptionalType) {
+                    return f"{this.spelled_type(path.arguments[0], ctx)}?".into_raw();
+                }
+                return this.spelled_path(&path, ctx);
+            }
+            HirTypeKind::Pointer(pointee, _)    => { return f"{this.spelled_type(pointee, ctx)}*".into_raw(); }
+            HirTypeKind::Reference(referent, _) => { return f"&{this.spelled_type(referent, ctx)}".into_raw(); }
+            HirTypeKind::Object(implemented, form) => {
+                return form.spell(this.spelled_type(implemented, ctx));
+            }
+            HirTypeKind::Inferred => { return "_"; }
+            _                     => { return ".."; }
+        }
+    }
+
+    /// The trait `reference` names, with its arguments, as its writer
+    /// spells it.
+    spelled_trait(&this, reference: &HirTraitReference, ctx: CompilationContext*) -> string {
+        return ctx.intern_table.shown(ctx.defs.leaf_of(reference.definition))
+            + this.spelled_arguments(&reference.arguments, ctx);
+    }
+
+    private spelled_path(&this, path: &HirPath, ctx: CompilationContext*) -> string {
+        const base: string = match (path.base) {
+            ResBase::Def(definition)      => { ctx.intern_table.shown(ctx.defs.leaf_of(definition)) }
+            ResBase::PrimTy(spelling)     => { ctx.resolve_str(spelling) }
+            ResBase::GenericParam(symbol) => { ctx.resolve_str(ctx.resolver.get_symbol(symbol).name) }
+            ResBase::TraitThis(_)         => { "This" }
+        };
+        mut spelled: string = base + this.spelled_arguments(&path.arguments, ctx);
+        for (mut i: i64 = 0; i < path.relative.length(); i++) {
+            spelled = spelled + "::" + ctx.resolve_str(path.relative[i].name)
+                + this.spelled_arguments(&path.relative[i].arguments, ctx);
+        }
+        return spelled;
+    }
+
+    private spelled_arguments(&this, arguments: &[HirTypeId], ctx: CompilationContext*) -> string {
+        if (arguments.is_empty()) { return ""; }
+        mut spelled: string = "<";
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            if (i > 0) { spelled = spelled + ", "; }
+            spelled = spelled + this.spelled_type(arguments[i], ctx);
+        }
+        return spelled + ">";
+    }
+}

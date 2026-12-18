@@ -1,0 +1,299 @@
+/// The refusals about how a declaration is written: each judged and worded
+/// here from types, definitions and places alone, so every reading of a
+/// declaration refuses the same thing with the same words.
+///
+/// Refused here: a slice held as a value (E0252), `void` as the type of a
+/// value (E0104), a type named where a module that cannot name it would see
+/// it (E0506), an `implement` head that writes the wrong kind keyword
+/// (E0319), names its target through an alias a head cannot (E0320) or
+/// leaves out a parameter of its target's template (E0302), and a method
+/// naming a parameter of its implementation that nothing binds (E0322).
+
+namespace compiler::declarations::refusals;
+
+import compiler::ast::{ Visibility };
+import compiler::ast::declaration::{ KindKeyword };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Suggestion };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::resolver::res::{ DefId };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::{ TypeKind };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::fmt;
+
+/// What a signature refused by E0506 belongs to: a named item, or a trait
+/// implementation, which has no name of its own and is shown by its trait
+/// and its type.
+type struct SignatureOwner {
+    /// The item's name, or the name of the type implemented for.
+    name:        SymbolStr;
+    /// The trait implemented; invalid for a named item.
+    implemented: DefId;
+    /// The modules that see the signature: the item's own visibility,
+    /// narrowed by its type's for a member, and by its trait's and type's
+    /// for an implementation.
+    reach:       Visibility;
+
+    static of_item(name: SymbolStr, reach: Visibility) -> SignatureOwner {
+        return SignatureOwner { name: name, implemented: DefId::invalid(), reach: reach };
+    }
+
+    static of_implementation(target: SymbolStr, implemented: DefId, reach: Visibility) -> SignatureOwner {
+        return SignatureOwner { name: target, implemented: implemented, reach: reach };
+    }
+}
+
+/// An `implement` head as its writer spells it.
+type struct HeadSpelling {
+    /// The implementation's own parameters.
+    parameters:  [string];
+    /// The trait with its arguments; none for an implementation of no trait.
+    implemented: Option<string>;
+    target:      string;
+    /// The arguments written after the target.
+    arguments:   [string];
+}
+
+/// A template's parameter as its writer spells it.
+type struct ParameterSpelling {
+    name:         string;
+    default_type: Option<string>;
+}
+
+type struct DeclarationRefusals {
+    ctx: mut CompilationContext*;
+
+    /// E0252 at `at`, a written type that is the slice item `slice` and
+    /// stands under no `&`.
+    slice_as_value(&this, slice: DefId, at: SourceSpan) -> void {
+        const shown: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(slice));
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0252_SLICE_HELD_AS_VALUE,
+            fmt::format("a `%s` is only borrowed, never held as a value", shown));
+        diag = diag.at_with_label(at, "a slice held by value");
+        diag = diag.help(fmt::format("borrow it: `&%s<T>` reads its elements, `mut &%s<T>` writes them",
+            shown, shown));
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// E0104 at `at`, the written type of `what`, when the type it names is
+    /// `void`.
+    void_as_value(&this, named: TypeRef, what: string, at: SourceSpan) -> void {
+        const t: Type* = this.ctx.type_arena.lookup(named);
+        if (t == null || t.kind != TypeKind::Void) { return; }
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE,
+            fmt::format("`void` is not the type of a value, so %s cannot have it", what));
+        d = d.at_with_label(at, "no value has this type");
+        d = d.help("`void` is what a function that produces no value returns; the type of a value that carries nothing is `()`");
+        this.ctx.emit_diagnostic(d);
+    }
+
+    /// E0506 when `named` is a type or trait reaching fewer modules than
+    /// the signature naming it at `at`.  The writer can name it, since one
+    /// it cannot is refused where it is named (E0503).
+    private_in_signature(&this, named: DefId, at: SourceSpan, owner: &SignatureOwner) -> void {
+        if (!named.is_valid()) { return; }
+        const reaches: Visibility = this.ctx.declared_visibility(named);
+        if (reaches.reaches_as_far_as(owner.reach)) { return; }
+        const type_str: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(named));
+        const reach_str: string = owner.reach.label();
+        const named_str: string = reaches.label();
+        const seen_by: string = if (reaches == Visibility::Private) { "other modules" } else { "other packages" };
+        const name_str: string = this.ctx.resolve_str(owner.name);
+        if (owner.implemented.is_valid()) {
+            const trait_str: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(owner.implemented));
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0506_PRIVATE_TYPE_IN_PUBLIC_SIGNATURE,
+                fmt::format("the implementation of `%s` for `%s` is %s, but it names the %s type `%s`",
+                    trait_str, name_str, reach_str, named_str, type_str));
+            diag = diag.at_with_label(at, fmt::format("%s type in an implementation %s can see", named_str, seen_by));
+            diag = diag.help(fmt::format("make `%s` %s, or make `%s` or `%s` %s",
+                type_str, reach_str, trait_str, name_str, named_str));
+            this.ctx.emit_diagnostic(diag);
+            return;
+        }
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0506_PRIVATE_TYPE_IN_PUBLIC_SIGNATURE,
+            fmt::format("`%s` is %s, but its signature names the %s type `%s`", name_str, reach_str, named_str, type_str));
+        diag = diag.at_with_label(at, fmt::format("%s type in a signature %s can see", named_str, seen_by));
+        diag = diag.help(fmt::format("make `%s` %s, make `%s` %s, or hide the concrete type behind `-> implement Trait`",
+            type_str, reach_str, name_str, named_str));
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// The kind keyword an `implement` head writes before its target, at
+    /// `keyword_span`, against the kind of the type the head names, `owner`
+    /// (E0319): `struct` names a struct, `enum` an enum, `union` a union,
+    /// and a type of any other kind takes no keyword.  An alias is the type
+    /// it names.  The fix is certain either way: the keyword is the kind's
+    /// own, or none.
+    implement_keyword(&this, written: KindKeyword, keyword_span: SourceSpan, target_span: SourceSpan, owner: TypeRef) -> void {
+        // A generic alias is still an alias after `follow_alias`, which
+        // leaves it to be expanded where it is instantiated: its kind is not
+        // known here, so it gets no verdict.
+        const t: Type* = this.ctx.type_arena.lookup(owner);
+        if (t == null || t.kind == TypeKind::Error || t.kind == TypeKind::TypeAlias) { return; }
+        mut actual: Option<KindKeyword> = Option::None;
+        if (t.kind == TypeKind::Enum) { actual = Option::Some(KindKeyword::Enum); }
+        if (t.kind == TypeKind::Struct) {
+            actual = Option::Some(if (t.as_struct().is_union) { KindKeyword::Union } else { KindKeyword::Struct });
+        }
+        const shown: string = this.ctx.type_resolver.message_display(owner);
+        const d: Diagnostic = match (actual) {
+            Option::Some(kind) => {
+                if (kind == written) { return; }
+                Diagnostic::error(ErrorCode::E0319_IMPLEMENT_KIND_MISMATCH,
+                    fmt::format("`%s` is %s, not %s", shown, kind.described(), written.described()))
+                    .at_with_label(keyword_span, fmt::format("`%s` names %s", written.spelling(), written.described()))
+                    .help(fmt::format("the keyword before the type names its kind, so %s is written after `%s`",
+                        kind.described(), kind.spelling()))
+                    .suggest(Suggestion::machine_applicable(keyword_span, kind.spelling(),
+                        fmt::format("write `%s`", kind.spelling())))
+            }
+            Option::None => {
+                Diagnostic::error(ErrorCode::E0319_IMPLEMENT_KIND_MISMATCH,
+                    fmt::format("`%s` is not a struct, an enum or a union, so no kind keyword names it", shown))
+                    .at_with_label(keyword_span, fmt::format("`%s` names %s", written.spelling(), written.described()))
+                    .help("only a struct, an enum or a union is written after a kind keyword; any other type is written alone")
+                    .suggest(Suggestion::machine_applicable(
+                        SourceSpan::covering(keyword_span, target_span.start_point()), "",
+                        fmt::format("remove `%s`", written.spelling())))
+            }
+        };
+        this.ctx.emit_diagnostic(d);
+    }
+
+    /// An implement head naming an alias, `named` at `target_span`, is for
+    /// the type the alias names, which must be a type a head names by its
+    /// declaration - a struct, an enum, a union or a primitive - so that the
+    /// alias reaches nothing a head written without it could not (E0320).  A
+    /// generic instance is written out in the head instead; a pointer, an
+    /// array or a function type is implemented for by no head.  A generic
+    /// alias, still an alias after `follow_alias`, is expanded where it is
+    /// instantiated and is not judged here.
+    implement_alias_target(&this, named: DefId, target_span: SourceSpan) -> void {
+        if (!named.is_valid()) { return; }
+        const written: TypeRef = this.ctx.decl_index.type_of_def(named);
+        const alias: Type* = this.ctx.type_arena.lookup(written);
+        if (alias == null || alias.kind != TypeKind::TypeAlias) { return; }
+        const owner: TypeRef = this.ctx.type_arena.follow_alias(written);
+        const target: Type* = this.ctx.type_arena.lookup(owner);
+        if (target == null || target.kind == TypeKind::Error || target.kind == TypeKind::TypeAlias) { return; }
+        if (this.ctx.decl_index.registered_def(owner).is_valid()) { return; }
+        const alias_shown: string = this.ctx.type_resolver.message_display(written);
+        const target_shown: string = this.ctx.type_resolver.message_display(owner);
+        const help: string = if (target.kind == TypeKind::InstantiatedType) {
+            fmt::format("write the instance itself after `for`, `%s`, in place of its alias", target_shown).into_raw()
+        } else {
+            "an alias in an implement head names a struct, an enum, a union or a primitive type"
+        };
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0320_IMPLEMENT_ALIAS_TARGET,
+                fmt::format("`%s` is an alias of `%s`, which an implement head cannot name through an alias",
+                    alias_shown, target_shown))
+            .at_with_label(target_span, fmt::format("names `%s`", target_shown))
+            .help(help));
+    }
+
+    /// An impl head on a template writes every parameter of the template it
+    /// names - as parameters of its own (`implement<A> trait Display for
+    /// String<A>`) or as a concrete instantiation (`implement trait Display
+    /// for String<GlobalAllocator>`) - whether every parameter defaults or only the
+    /// trailing ones do.  A head that writes fewer is not given the default
+    /// meaning: `implement trait Display for String` would be an impl for
+    /// `String<GlobalAllocator>` alone while reading as one for every `String`,
+    /// and `implement<T> trait Foo for Array<T>` the same for `Array<T,
+    /// GlobalAllocator>`.  E0302 at `at` for `head`, when it writes another
+    /// number of arguments than the template has `parameters`.
+    elided_parameters(&this, head: &HeadSpelling, parameters: &[ParameterSpelling], at: SourceSpan) -> void {
+        const written_count: i64 = head.arguments.length();
+        if (parameters.is_empty() || written_count == parameters.length()) { return; }
+        // The head as the writer would spell it with every parameter named:
+        // its own parameters first, then the template's missing ones under the
+        // template's own names.
+        mut own_params: string = "";
+        for (mut i: i64 = 0; i < head.parameters.length(); i++) {
+            if (i > 0) { own_params = own_params + ", "; }
+            own_params = own_params + head.parameters[i];
+        }
+        mut head_params: string = own_params;
+        mut target_args: string = "";
+        for (mut i: i64 = 0; i < written_count; i++) {
+            if (i > 0) { target_args = target_args + ", "; }
+            target_args = target_args + head.arguments[i];
+        }
+        mut concrete_args: string = target_args;
+        mut all_defaulted: boolean = true;
+        for (mut i: i64 = written_count; i < parameters.length(); i++) {
+            const pname: string = parameters[i].name;
+            if (head_params.length() > 0) { head_params = head_params + ", "; }
+            head_params = head_params + pname;
+            if (target_args.length() > 0) { target_args = target_args + ", "; }
+            target_args = target_args + pname;
+            if (concrete_args.length() > 0) { concrete_args = concrete_args + ", "; }
+            match (parameters[i].default_type) {
+                Option::Some(default_type) => { concrete_args = concrete_args + default_type; }
+                Option::None => {
+                    concrete_args = concrete_args + "..";
+                    all_defaulted = false;
+                }
+            }
+        }
+        // An implementation of no trait lists its names after the target, so
+        // its parameters are the template's and it has one spelling; a trait's
+        // has the parameter form and the concrete one.
+        const inherent: boolean = head.implemented.is_none();
+        const trait_part: string = match (head.implemented) {
+            Option::Some(spelled) => { fmt::format("trait %s ", spelled).into_raw() }
+            Option::None          => { "" }
+        };
+        const param_form: string = if (inherent) {
+            fmt::format("implement %s<%s>", head.target, target_args).into_raw()
+        } else {
+            fmt::format("implement<%s> %sfor %s<%s>", head_params, trait_part, head.target, target_args).into_raw()
+        };
+        const concrete_form: string = if (head.parameters.length() > 0) {
+            fmt::format("implement<%s> %sfor %s<%s>", own_params, trait_part, head.target, concrete_args).into_raw()
+        } else {
+            fmt::format("implement %sfor %s<%s>", trait_part, head.target, concrete_args).into_raw()
+        };
+
+        mut diag: Diagnostic = Diagnostic::error(
+            ErrorCode::E0302_GENERIC_PARAM_MISMATCH,
+            fmt::format("`%s` is a template with %lld parameter%s, and this impl head names %lld of them",
+                   head.target, parameters.length(), if (parameters.length() == 1) { "" } else { "s" }, written_count));
+        diag = diag.at_with_label(at, "every parameter is written in an impl head");
+        diag = diag.with_note(fmt::format("write the parameters: `%s`", param_form));
+        if (!inherent && all_defaulted) {
+            diag = diag.with_note(fmt::format("or a concrete instantiation: `%s`", concrete_form));
+        }
+        if (!inherent && !all_defaulted) {
+            diag = diag.with_note(fmt::format("or a concrete instantiation, one type per parameter: `%s`", concrete_form));
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// E0322 at `at`, a written type of the method `method` that names
+    /// `parameter`, a parameter of its implementation that nothing binds
+    /// for it.  `in_trait_arguments` when the head writes the parameter
+    /// among its trait's arguments.
+    unbound_parameter(&this, method: SymbolStr, parameter: SymbolStr, in_trait_arguments: boolean, at: SourceSpan) -> void {
+        const param_shown: string = this.ctx.intern_table.resolve(parameter);
+        const method_shown: string = this.ctx.intern_table.resolve(method);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0322_IMPLEMENTATION_PARAMETER_UNBOUND,
+            fmt::format("`%s` names `%s`, a parameter of its implementation that nothing binds for it",
+                method_shown, param_shown));
+        diag = diag.at_with_label(at, fmt::format("`%s` is not a parameter of `%s`", param_shown, method_shown));
+        diag = diag.with_note(fmt::format(
+            "a parameter of an implementation that its target does not carry is a method's only when the method takes it, so no call of `%s` says which `%s` it means",
+            method_shown, param_shown));
+        diag = diag.help(if (in_trait_arguments) {
+            fmt::format("take a value whose type names `%s` in `%s`'s parameters, so each call binds it, or write a type in its place",
+                param_shown, method_shown).into_raw()
+        } else {
+            fmt::format("`%s` is named by neither the implementation's target nor its trait's arguments, so nothing can bind it; write it in one of them, or write a type in its place",
+                param_shown).into_raw()
+        });
+        this.ctx.emit_diagnostic(diag);
+    }
+}

@@ -1,0 +1,461 @@
+/// The checks on what the program declares, on HIR: each declaration as it
+/// is written, against the rules `DeclarationRefusals` words.  They run
+/// once every head is recorded, module by module in the order the
+/// declaration stages walk them, and record nothing.
+
+namespace compiler::declarations::checks;
+
+import compiler::ast::{ Visibility };
+import compiler::declarations::refusals::{ DeclarationRefusals, HeadSpelling, ParameterSpelling, SignatureOwner };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::expression::{ HirExpressionKind, HirLocalKind, HirParameter, HirStatementKind };
+import compiler::hir::ids::{ HirTypeId, OwnerId };
+import compiler::hir::item::{
+    HirBound, HirGenericParameter, HirImplementation, HirItemKind, HirSignature, HirStruct, HirTraitReference
+};
+import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
+import compiler::hir::types::{ HirTypeKind };
+import compiler::hir::written_types;
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId, ResBase };
+import compiler::resolver::symbol_id::{ SymbolID };
+import compiler::types::generic_registry::{ TemplateEntry };
+import compiler::types::hir_resolver;
+import compiler::types::type_ref::{ TypeRef };
+
+type struct DeclarationChecks {
+    ctx:      mut CompilationContext*;
+    program:  &HirProgram;
+    refusals: DeclarationRefusals;
+    /// The slice item; invalid in a program that declares none.
+    slice:    DefId;
+
+    /// Check every declaration of `program`; whether none was refused.
+    static run(ctx: mut CompilationContext*, program: &HirProgram) -> boolean {
+        const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        const checks: DeclarationChecks = DeclarationChecks {
+            ctx: ctx, program: program, refusals: DeclarationRefusals { ctx: ctx },
+            slice: ctx.generic_registry.wellknown(LangItem::Slice),
+        };
+        const order: &[u32] = &ctx.module_graph.topo_order;
+        for (mut i: i64 = 0; i < order.length(); i++) {
+            match (program.module_at(order[i])) {
+                Option::Some(module_) => { checks.module_items(module_); }
+                Option::None          => { }
+            }
+        }
+        return ctx.diagnostics.errors_since(snapshot) == 0;
+    }
+
+    private module_items(&this, module_: &HirModule) -> void {
+        // What an `internal module` declares reaches no further than the
+        // module, so every written visibility is narrowed to its module's.
+        const within: Visibility = this.ctx.declared_visibility(module_.definition);
+        for (mut i: i64 = 0; i < module_.items.length(); i++) {
+            const owner: &HirOwner = this.program.owner(module_.items[i]);
+            match (&owner.item.kind) {
+                HirItemKind::Implementation(declared) => { this.implementation_head(owner, &declared); }
+                _ => { }
+            }
+            this.signatures(owner, within);
+            this.written_values(owner);
+            const members: &Slice<OwnerId> = owner.item.members();
+            for (mut k: i64 = 0; k < members.length(); k++) { this.written_values(this.program.owner(members[k])); }
+        }
+    }
+
+    // ---- The head of an implementation ----
+
+    private implementation_head(&this, owner: &HirOwner, declared: &HirImplementation) -> void {
+        const target: HirTypeId = declared.target;
+        match (declared.kind_keyword) {
+            Option::Some(written) => {
+                this.refusals.implement_keyword(written.keyword, written.span, owner.type_at(target).span,
+                    this.ctx.type_resolver.written_head_owner(owner, target));
+            }
+            Option::None => { }
+        }
+        this.refusals.implement_alias_target(owner.named_definition(target), owner.type_at(target).span);
+        this.elided_parameters(owner, declared);
+        match (&declared.implemented) {
+            Option::Some(implemented) => { this.unbound_parameters(owner, declared, &implemented); }
+            Option::None              => { }
+        }
+    }
+
+    /// Refuse a head that leaves out a parameter of the template it names.
+    private elided_parameters(&this, owner: &HirOwner, declared: &HirImplementation) -> void {
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of(owner.named_definition(declared.target));
+        if (template == null) { return; }
+        const arguments: [HirTypeId] = owner.parts_of(declared.target);
+        if (arguments.length() == template.param_count) { return; }
+        mut head: HeadSpelling = HeadSpelling {
+            parameters:  [],
+            implemented: match (&declared.implemented) {
+                Option::Some(implemented) => { Option::Some(owner.spelled_trait(&implemented, this.ctx)) }
+                Option::None              => { Option::None }
+            },
+            target:      this.ctx.resolve_str(owner.item.name),
+            arguments:   [],
+        };
+        for (mut i: i64 = 0; i < declared.generics.length(); i++) {
+            head.parameters.push(this.ctx.resolve_str(declared.generics[i].name));
+        }
+        for (mut i: i64 = 0; i < arguments.length(); i++) { head.arguments.push(owner.spelled_type(arguments[i], this.ctx)); }
+        mut parameters: [ParameterSpelling] = [];
+        match (this.program.owner_of(this.ctx.defs.table_key(template.def))) {
+            Option::Some(id) => {
+                const written_in: &HirOwner = this.program.owner(id);
+                const generics: &Slice<HirGenericParameter> = written_in.item.generics();
+                for (mut i: i64 = 0; i < generics.length(); i++) {
+                    parameters.push(ParameterSpelling {
+                        name:         this.ctx.resolve_str(generics[i].name),
+                        default_type: match (generics[i].default_type) {
+                            Option::Some(written) => { Option::Some(written_in.spelled_type(written, this.ctx)) }
+                            Option::None          => { Option::None }
+                        },
+                    });
+                }
+            }
+            Option::None => { }
+        }
+        this.refusals.elided_parameters(&head, &parameters, owner.type_at(declared.target).span);
+    }
+
+    /// Refuse each method that names a parameter of its implementation
+    /// nothing binds for it.  A parameter the target does not carry is a
+    /// method's only when the method takes it, in its parameters or (unless
+    /// the where-clause derives it) its result, the trait's arguments
+    /// naming it - it is lent to the method then - or when the where-clause
+    /// derives it.  A method it is not lent to is a plain method of the
+    /// target, and no call of it says which type it means.  A method's first
+    /// use of one is reported.
+    private unbound_parameters(&this, owner: &HirOwner, declared: &HirImplementation, implemented: &HirTraitReference) -> void {
+        mut unbound: [i64] = [];
+        for (mut i: i64 = 0; i < declared.generics.length(); i++) {
+            const parameter: SymbolID = declared.generics[i].symbol;
+            if (owner.names_parameter(declared.target, parameter)
+                || DeclarationChecks::derived_by_bounds(owner, &declared.bounds, parameter)) { continue; }
+            unbound.push(i);
+        }
+        if (unbound.is_empty()) { return; }
+        for (mut m: i64 = 0; m < declared.methods.length(); m++) {
+            const method: &HirOwner = this.program.owner(declared.methods[m]);
+            match (&method.item.kind) {
+                HirItemKind::Function(signature) => {
+                    const taken: [HirTypeId] = DeclarationChecks::types_taken(method, &signature);
+                    const whole: [HirTypeId] = method.whole_types();
+                    mut reported: boolean = false;
+                    for (mut w: i64 = 0; w < whole.length() && !reported; w++) {
+                        for (mut p: i64 = 0; p < unbound.length() && !reported; p++) {
+                            const parameter: SymbolID = declared.generics[unbound[p]].symbol;
+                            if (!method.names_parameter(whole[w], parameter)) { continue; }
+                            const in_trait_arguments: boolean = owner.any_names_parameter(&implemented.arguments, parameter);
+                            if (in_trait_arguments && method.any_names_parameter(&taken, parameter)) { continue; }
+                            this.refusals.unbound_parameter(method.item.name, declared.generics[unbound[p]].name, in_trait_arguments,
+                                method.type_at(whole[w]).span);
+                            reported = true;
+                        }
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+
+    /// Whether one of `bounds` writes `parameter` among a trait's
+    /// arguments, which the implementation the bound selects binds.
+    private static derived_by_bounds(owner: &HirOwner, bounds: &[HirBound], parameter: SymbolID) -> boolean {
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            for (mut k: i64 = 0; k < bounds[i].traits.length(); k++) {
+                if (owner.any_names_parameter(&bounds[i].traits[k].arguments, parameter)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    /// The written types of `signature` a call says: each parameter's but
+    /// the receiver's, then the result's.
+    private static types_taken(method: &HirOwner, signature: &HirSignature) -> [HirTypeId] {
+        mut taken: [HirTypeId] = [];
+        for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
+            const parameter: &HirParameter = &signature.parameters[i];
+            if (method.local(parameter.local).kind == HirLocalKind::Receiver) { continue; }
+            match (parameter.parameter_type) {
+                Option::Some(written) => { taken.push(written); }
+                Option::None          => { }
+            }
+        }
+        match (signature.result) {
+            Option::Some(written) => { taken.push(written); }
+            Option::None          => { }
+        }
+        return taken;
+    }
+
+    // ---- A narrower type in a wider signature ----
+
+    /// Refuse a type named where a module that cannot name it would see it:
+    /// a private type in a signature another module sees, an internal one
+    /// in a signature another package sees.  The signatures are an item's,
+    /// a member's of a type (seen as far as both reach), and the head and
+    /// associated types of a trait's implementation for a type (seen as far
+    /// as both reach), whose methods take the trait's signature and are
+    /// judged at the trait.
+    private signatures(&this, owner: &HirOwner, within: Visibility) -> void {
+        match (&owner.item.kind) {
+            HirItemKind::Function(signature) => {
+                // What a C library defines is named by the program, not
+                // declared by it.
+                if (!signature.is_extern) {
+                    this.signature(owner, &signature, Visibility::narrower(within, signature.visibility));
+                }
+            }
+            HirItemKind::Intrinsic(signature) => {
+                this.signature(owner, &signature, Visibility::narrower(within, signature.visibility));
+            }
+            HirItemKind::Struct(declared)     => { this.body(owner, &declared, Visibility::narrower(within, declared.visibility)); }
+            HirItemKind::Union(declared)      => { this.body(owner, &declared, Visibility::narrower(within, declared.visibility)); }
+            HirItemKind::Enum(declared) => {
+                const named: SignatureOwner = SignatureOwner::of_item(owner.item.name, Visibility::narrower(within, declared.visibility));
+                for (mut i: i64 = 0; i < declared.variants.length(); i++) {
+                    this.named_types(owner, &declared.variants[i].payload, &named);
+                }
+            }
+            HirItemKind::TypeAlias(declared) => {
+                const named: SignatureOwner = SignatureOwner::of_item(owner.item.name, Visibility::narrower(within, declared.visibility));
+                this.named_type(owner, declared.target, &named);
+            }
+            HirItemKind::Global(_)      => { this.global(owner, within); }
+            HirItemKind::Trait(declared) => {
+                // A trait's method is seen wherever the trait is.
+                const reach: Visibility = Visibility::narrower(within, declared.visibility);
+                for (mut i: i64 = 0; i < declared.methods.length(); i++) {
+                    const method: &HirOwner = this.program.owner(declared.methods[i]);
+                    match (&method.item.kind) {
+                        HirItemKind::Function(signature) => { this.signature(method, &signature, reach); }
+                        _                                => { }
+                    }
+                }
+            }
+            HirItemKind::Implementation(declared) => {
+                const target: Visibility = this.ctx.declared_visibility(owner.named_definition(declared.target));
+                match (&declared.implemented) {
+                    Option::Some(implemented) => {
+                        const head: SignatureOwner = SignatureOwner::of_implementation(owner.item.name, implemented.definition,
+                            Visibility::narrower(target, this.ctx.declared_visibility(implemented.definition)));
+                        this.named_types(owner, &implemented.arguments, &head);
+                        for (mut i: i64 = 0; i < declared.associated_types.length(); i++) {
+                            this.named_type(owner, declared.associated_types[i].bound_type, &head);
+                        }
+                    }
+                    Option::None => { this.members(&declared.methods, target); }
+                }
+            }
+            HirItemKind::Import(_) | HirItemKind::StaticAssertion(_, _) | HirItemKind::Assembly(_) => { }
+        }
+    }
+
+    private body(&this, owner: &HirOwner, declared: &HirStruct, reach: Visibility) -> void {
+        for (mut i: i64 = 0; i < declared.fields.length(); i++) {
+            const field: SignatureOwner = SignatureOwner::of_item(declared.fields[i].name,
+                Visibility::narrower(reach, declared.fields[i].visibility));
+            this.named_type(owner, declared.fields[i].field_type, &field);
+        }
+        this.members(&declared.members, reach);
+    }
+
+    private members(&this, members: &[OwnerId], reach: Visibility) -> void {
+        for (mut i: i64 = 0; i < members.length(); i++) {
+            const owner: &HirOwner = this.program.owner(members[i]);
+            match (&owner.item.kind) {
+                HirItemKind::Function(signature) => {
+                    this.signature(owner, &signature, Visibility::narrower(reach, signature.visibility));
+                }
+                _ => { this.global(owner, reach); }
+            }
+        }
+    }
+
+    private global(&this, owner: &HirOwner, reach: Visibility) -> void {
+        match (&owner.item.kind) {
+            HirItemKind::Global(declared) => {
+                const named: SignatureOwner = SignatureOwner::of_item(owner.item.name, Visibility::narrower(reach, declared.visibility));
+                match (declared.global_type) {
+                    Option::Some(written) => { this.named_type(owner, written, &named); }
+                    Option::None          => { }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    /// A function's parameters, its result and the traits its bounds name,
+    /// seen as far as `reach`.
+    private signature(&this, owner: &HirOwner, signature: &HirSignature, reach: Visibility) -> void {
+        const named: SignatureOwner = SignatureOwner::of_item(owner.item.name, reach);
+        this.named_types(owner, &signature.written_types(), &named);
+        for (mut i: i64 = 0; i < signature.bounds.length(); i++) {
+            for (mut k: i64 = 0; k < signature.bounds[i].traits.length(); k++) {
+                const bound: &HirTraitReference = &signature.bounds[i].traits[k];
+                this.bound_trait(owner, bound, &named);
+            }
+        }
+    }
+
+    private bound_trait(&this, owner: &HirOwner, bound: &HirTraitReference, named: &SignatureOwner) -> void {
+        // A private signature is seen only where everything it names is.
+        if (named.reach == Visibility::Private) { return; }
+        this.refusals.private_in_signature(bound.definition, bound.span, named);
+        this.named_types(owner, &bound.arguments, named);
+    }
+
+    private named_types(&this, owner: &HirOwner, written: &[HirTypeId], named: &SignatureOwner) -> void {
+        for (mut i: i64 = 0; i < written.length(); i++) { this.named_type(owner, written[i], named); }
+    }
+
+    /// Each type the type `id` names, through every type it is built from.
+    /// An `implement Trait` names only its traits: the concrete type it
+    /// stands for is the one a signature may hide.
+    private named_type(&this, owner: &HirOwner, id: HirTypeId, named: &SignatureOwner) -> void {
+        if (named.reach == Visibility::Private) { return; }
+        match (&owner.type_at(id).kind) {
+            HirTypeKind::Path(path) => {
+                match (path.base) {
+                    ResBase::Def(definition) => { this.refusals.private_in_signature(definition, path.span, named); }
+                    _                        => { }
+                }
+            }
+            _ => { }
+        }
+        this.named_types(owner, &owner.parts_of(id), named);
+    }
+
+    // ---- The types of values ----
+
+    /// Refuse the slice item and `void` written as the type of a value
+    /// anywhere in `owner`, its body included.
+    ///
+    /// A slice is only borrowed: in a written type it stands directly under
+    /// a `&` or `mut &` and nowhere else.  The type an implementation is for
+    /// and the types a bound names hold no value.  `void` says that a
+    /// function produces no value, so no value has it: not a variable, a
+    /// parameter, a field or a variant's payload, and not an element of an
+    /// array or a tuple.
+    private written_values(&this, owner: &HirOwner) -> void {
+        if (this.slice.is_valid()) { this.slices_held(owner); }
+        match (&owner.item.kind) {
+            HirItemKind::Function(signature)  => { this.parameters_taken(owner, &signature.parameters); }
+            HirItemKind::Intrinsic(signature) => { this.parameters_taken(owner, &signature.parameters); }
+            HirItemKind::Global(declared)     => { this.value_type(owner, declared.global_type, "a variable or a parameter"); }
+            HirItemKind::Struct(declared)     => { this.fields_held(owner, &declared); }
+            HirItemKind::Union(declared)      => { this.fields_held(owner, &declared); }
+            HirItemKind::Enum(declared) => {
+                for (mut i: i64 = 0; i < declared.variants.length(); i++) {
+                    for (mut k: i64 = 0; k < declared.variants[i].payload.length(); k++) {
+                        this.value_type(owner, Option::Some(declared.variants[i].payload[k]), "a variant's payload");
+                    }
+                }
+            }
+            _ => { }
+        }
+        for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
+            match (&owner.expressions[i].kind) {
+                HirExpressionKind::Lambda(lambda) => { this.parameters_taken(owner, &lambda.parameters); }
+                _                                 => { }
+            }
+        }
+        for (mut i: i64 = 0; i < owner.statements.length(); i++) {
+            match (&owner.statements[i].kind) {
+                HirStatementKind::Let(_, written, _) => { this.value_type(owner, written, "a variable or a parameter"); }
+                _                                    => { }
+            }
+        }
+        for (mut i: i64 = 0; i < owner.types.length(); i++) {
+            match (&owner.types[i].kind) {
+                HirTypeKind::Array(element, _) => { this.value_type(owner, Option::Some(element), "an array element"); }
+                HirTypeKind::Tuple(elements) => {
+                    for (mut k: i64 = 0; k < elements.length(); k++) {
+                        this.value_type(owner, Option::Some(elements[k]), "a tuple element");
+                    }
+                }
+                HirTypeKind::Function(parameters, _) => {
+                    for (mut k: i64 = 0; k < parameters.length(); k++) {
+                        this.value_type(owner, Option::Some(parameters[k]), "a parameter");
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+
+    private parameters_taken(&this, owner: &HirOwner, parameters: &[HirParameter]) -> void {
+        for (mut i: i64 = 0; i < parameters.length(); i++) {
+            this.value_type(owner, parameters[i].parameter_type, "a variable or a parameter");
+        }
+    }
+
+    private fields_held(&this, owner: &HirOwner, declared: &HirStruct) -> void {
+        for (mut i: i64 = 0; i < declared.fields.length(); i++) {
+            this.value_type(owner, Option::Some(declared.fields[i].field_type), "a field");
+        }
+    }
+
+    /// Refuse `void`, or an alias of it, as the written type of `what`.
+    private value_type(&this, owner: &HirOwner, written: Option<HirTypeId>, what: string) -> void {
+        match (written) {
+            Option::Some(id) => {
+                match (&owner.type_at(id).kind) {
+                    HirTypeKind::Path(path) => {
+                        if (!path.arguments.is_empty() || !path.relative.is_empty()) { return; }
+                        const named: TypeRef = match (path.base) {
+                            ResBase::PrimTy(spelling) => { this.ctx.type_resolver.resolve_primitive(spelling) }
+                            ResBase::Def(definition)  => { this.ctx.type_arena.follow_alias(this.ctx.decl_index.type_of_def(definition)) }
+                            _                         => { return; }
+                        };
+                        this.refusals.void_as_value(named, what, owner.type_at(id).span);
+                    }
+                    _ => { }
+                }
+            }
+            Option::None => { }
+        }
+    }
+
+    private slices_held(&this, owner: &HirOwner) -> void {
+        mut borrowed: [boolean] = [];
+        for (mut i: i64 = 0; i < owner.types.length(); i++) { borrowed.push(false); }
+        for (mut i: i64 = 0; i < owner.types.length(); i++) {
+            match (&owner.types[i].kind) {
+                HirTypeKind::Reference(referent, _) => { borrowed[referent.index as i64] = true; }
+                _                                   => { }
+            }
+        }
+        match (&owner.item.kind) {
+            HirItemKind::Implementation(declared) => { borrowed[declared.target.index as i64] = true; }
+            _                                     => { }
+        }
+        const bounds: &Slice<HirBound> = owner.item.bounds();
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            this.mark_named(owner, bounds[i].subject, &borrowed);
+            for (mut k: i64 = 0; k < bounds[i].traits.length(); k++) {
+                for (mut a: i64 = 0; a < bounds[i].traits[k].arguments.length(); a++) {
+                    this.mark_named(owner, bounds[i].traits[k].arguments[a], &borrowed);
+                }
+            }
+        }
+        for (mut i: i64 = 0; i < owner.types.length(); i++) {
+            const id: HirTypeId = HirTypeId { index: i as u32 };
+            if (borrowed[i] || owner.named_definition(id) != this.slice) { continue; }
+            this.refusals.slice_as_value(this.slice, owner.types[i].span);
+        }
+    }
+
+    /// Mark the type `id` and every type inside it.
+    private mark_named(&this, owner: &HirOwner, id: HirTypeId, marks: mut &[boolean]) -> void {
+        marks[id.index as i64] = true;
+        const parts: [HirTypeId] = owner.parts_of(id);
+        for (mut i: i64 = 0; i < parts.length(); i++) { this.mark_named(owner, parts[i], marks); }
+    }
+}
