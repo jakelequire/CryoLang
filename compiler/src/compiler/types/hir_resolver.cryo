@@ -27,6 +27,7 @@ import compiler::resolver::res::{ DefId, ResBase };
 import compiler::types::{ RefMutability, TypeKind };
 import compiler::types::generic_registry::{ TemplateEntry, TemplateKind };
 import compiler::types::resolver::{ ResolutionContext, TypeResolver };
+import compiler::types::substitution::{ TypeSubstitution };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
 
@@ -159,6 +160,64 @@ implement struct TypeResolver {
         const filled: [TypeRef] = this.written_default_arguments(program, entry, element, &ctx);
         if (filled.length() != 2) { return; }
         this.arena.set_dynamic_array_shape(entry.base_type, filled[1]);
+    }
+
+    /// The type an implementation's head `id`, written in `owner`, is for,
+    /// the methods' owner: the declared type it names, an alias's target,
+    /// or a primitive; invalid for any other head.
+    written_head_owner(&this, owner: &HirOwner, id: HirTypeId) -> TypeRef {
+        match (&owner.type_at(id).kind) {
+            HirTypeKind::Path(path) => {
+                match (path.base) {
+                    ResBase::Def(definition) => { return this.arena.follow_alias(this.decl_index.type_of_def(definition)); }
+                    ResBase::PrimTy(spelling) => { return this.resolve_primitive(spelling); }
+                    ResBase::GenericParam(_) | ResBase::TraitThis(_) => { return TypeRef::invalid(); }
+                }
+            }
+            _ => { return TypeRef::invalid(); }
+        }
+    }
+
+    /// Bind each parameter of `generics` that the type `written`, written in
+    /// `owner`, names to the part of `given` in its place: `U` in `.. for
+    /// Wrap<U>`, given `Wrap`'s own parameter, to that parameter, and `T` in
+    /// `Option<Option<T>>` to the inner argument.  A parameter already bound
+    /// keeps its binding.
+    bind_written_head(&this, owner: &HirOwner, written: HirTypeId, given: TypeRef, generics: &[HirGenericParameter],
+                      head: mut TypeSubstitution*) -> void {
+        const given_type: Type* = this.arena.lookup(given);
+        if (given_type == null) { return; }
+        match (&owner.type_at(written).kind) {
+            HirTypeKind::Path(path) => {
+                match (path.base) {
+                    ResBase::GenericParam(symbol) => {
+                        for (mut i: i64 = 0; i < generics.length(); i++) {
+                            if (generics[i].symbol != symbol) { continue; }
+                            const parameter: TypeRef = this.arena.create_generic_param(symbol, generics[i].name, i as u64);
+                            if (!head.get(parameter).is_valid()) { head.add(parameter, given); }
+                            return;
+                        }
+                    }
+                    ResBase::Def(_) | ResBase::PrimTy(_) | ResBase::TraitThis(_) => {
+                        const count: i64 = this.arena.inst_type_arg_count(given);
+                        for (mut j: i64 = 0; j < path.arguments.length() && j < count; j++) {
+                            this.bind_written_head(owner, path.arguments[j], this.arena.inst_type_arg_at(given, j), generics, head);
+                        }
+                    }
+                }
+            }
+            HirTypeKind::Pointer(pointee, _) => {
+                if (given_type.kind == TypeKind::Pointer) {
+                    this.bind_written_head(owner, pointee, given_type.as_pointer().pointee, generics, head);
+                }
+            }
+            HirTypeKind::Reference(referent, _) => {
+                if (given_type.kind == TypeKind::Reference) {
+                    this.bind_written_head(owner, referent, given_type.as_reference().referent, generics, head);
+                }
+            }
+            _ => { }
+        }
     }
 
     private resolve_written_types(&this, program: &HirProgram, owner: &HirOwner, written: &[HirTypeId],

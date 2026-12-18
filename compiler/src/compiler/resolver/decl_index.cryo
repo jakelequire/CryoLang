@@ -222,6 +222,30 @@ type struct MethodSymbolInputs {
 }
 
 
+/// One method of a type as its registration reads it: its definition and
+/// name, its signature with the receiver among the parameters, its return
+/// as written and as its owner's parameters read it, and what its symbol is
+/// mangled from - the receiver, the parameters after it, the trait it
+/// implements, a generic method's instance arguments - unless a directive
+/// gives it a link symbol.  `declaration` is the node it was read from,
+/// null when it was read from HIR.
+type struct MethodRegistration {
+    definition:   DefId;
+    name:         SymbolStr;
+    signature:    TypeRef;
+    returned:     TypeRef;
+    owner_return: TypeRef;
+    receiver:     ReceiverKind;
+    parameters:   [TypeRef];
+    is_variadic:  boolean;
+    origin_trait: DefId;
+    link_symbol:  string;
+    spec_args:    [TypeRef];
+    span:         SourceSpan;
+    declaration:  DeclarationNode*;
+}
+
+
 type struct DeclarationIndex {
     /// The compilation's definitions, for a definition's path.  Borrowed;
     /// set by `CompilationContext`, which owns it.
@@ -1350,55 +1374,29 @@ public:
             // whole compiler.  A full build always has a valid type here (the
             // guard never fires), so this is a no-op for codegen paths.
             if (!func.resolved_return_type.is_valid()) { continue; }
-            const func_type_ref: TypeRef = arena.get_function(
-                func.resolved_return_type, param_types, func.is_variadic);
-
-            // Compute the mangled LLVM symbol name.  The
-            // receiver-kind / non-receiver-params split is shared with
-            // codegen (see method_receiver_kind).
-            const span: SourceSpan = if (func_decl.has_name_span()) { func_decl.name_span } else { func_decl.span };
-            // A method bound with `![symbol("sym")]` (the C++ binding generator)
-            // resolves to the foreign mangled symbol, and one marked
-            // `![no_mangle]` to its bare name, not the Cryo mangling - so
-            // register THAT as the DI symbol, making every consuming module emit
-            // it for the cross-module extern.  Read from the parsed directive on
-            // the MethodDecl (DirectiveProcessing runs later than this pass).
-            // Empty for an ordinary method -> Cryo mangling.
-            const link_str: string = method_decl.link_directive_symbol(intern.resolve(func.name));
+            mut spec_args: [TypeRef] = [];
+            spec_args.append(&func.spec_type_args);
+            const entry: OverloadId = this.register_method(owner, type_sym, MethodRegistration {
+                definition:   func.def,
+                name:         func.name,
+                signature:    arena.get_function(func.resolved_return_type, param_types, func.is_variadic),
+                returned:     func.resolved_return_type,
+                owner_return: ret,
+                receiver:     DeclarationIndex::method_receiver_kind(func_decl, method.is_static, intern),
+                parameters:   DeclarationIndex::method_non_receiver_params(func_decl, intern),
+                is_variadic:  func.is_variadic,
+                origin_trait: func.origin_trait,
+                // Read from the parsed directive on the method: the
+                // directive stage runs later than this registration.
+                link_symbol:  method_decl.link_directive_symbol(intern.resolve(func.name)),
+                spec_args:    spec_args,
+                span:         if (func_decl.has_name_span()) { func_decl.name_span } else { func_decl.span },
+                declaration:  method_decl,
+            }, trait_args, intern, arena);
             // The entry is the declaration's identity: stamped on the node
             // so every consumer holding the node - the definition emitter,
             // a call sema or mono binds to it - reads the symbol and
             // signature registration wrote, and mangles nothing.
-            mut registered: OverloadId = OverloadId::invalid();
-            if (!link_str.eq("")) {
-                registered = this.register_signature(FamilyOwner::Type(owner), func.name, func_type_ref,
-                    ret, intern.intern(link_str), func.origin_trait, span, method_decl);
-            } else {
-                mut trait_arg_copy: [TypeRef] = [];
-                trait_arg_copy.append(trait_args);
-                mut spec_arg_copy: [TypeRef] = [];
-                spec_arg_copy.append(&func.spec_type_args);
-                const inputs: MethodSymbolInputs = MethodSymbolInputs {
-                    position:     0,
-                    owner:        type_sym,
-                    origin_trait: this.defs.path_of(func.origin_trait).spelling(),
-                    trait_args:   trait_arg_copy,
-                    method:       func.name,
-                    receiver:     DeclarationIndex::method_receiver_kind(func_decl, method.is_static, intern),
-                    params:       DeclarationIndex::method_non_receiver_params(func_decl, intern),
-                    return_type:  func.resolved_return_type,
-                    is_variadic:  func.is_variadic,
-                    spec_args:    spec_arg_copy,
-                };
-                registered = this.register_method_signature(FamilyOwner::Type(owner), func.name,
-                    func_type_ref, ret, inputs, func.origin_trait, span, method_decl, intern, arena);
-            }
-            const entry: OverloadId = this.keep_def_entry(func.def, registered);
-            if (entry.is_valid() && func.origin_trait.is_valid() && !trait_args.is_empty()) {
-                mut kept: [TypeRef] = [];
-                kept.append(trait_args);
-                this.entry_trait_args.insert(this.slot_of(entry) as u32, kept);
-            }
             func.set_overload_entry(entry);
             // A copy is the owner's method for the definition it stands for.
             // A specialization of a generic method is that definition AND
@@ -1410,6 +1408,50 @@ public:
                 this.copy_entries.insert(this.copy_key(owner, func.copy_of), entry);
             }
         }
+    }
+
+    /// Register one method of `owner`, registered under the name
+    /// `type_sym`, in the family of its name; its entry, kept as its
+    /// definition's.  A method with a link symbol is linked by it; any other
+    /// has its symbol mangled from its owner, the trait it implements with
+    /// `trait_args`, its name, receiver, parameters and return.
+    register_method(mut &this, owner: TypeRef, type_sym: SymbolStr, method: MethodRegistration,
+                    trait_args: &[TypeRef], intern: mut InternTable*, arena: TypeArena*) -> OverloadId {
+        mut registered: OverloadId = OverloadId::invalid();
+        if (!method.link_symbol.eq("")) {
+            registered = this.register_signature(FamilyOwner::Type(owner), method.name, method.signature,
+                method.owner_return, intern.intern(method.link_symbol), method.origin_trait, method.span,
+                method.declaration);
+        } else {
+            mut trait_arg_copy: [TypeRef] = [];
+            trait_arg_copy.append(trait_args);
+            mut parameter_copy: [TypeRef] = [];
+            parameter_copy.append(&method.parameters);
+            mut spec_arg_copy: [TypeRef] = [];
+            spec_arg_copy.append(&method.spec_args);
+            const inputs: MethodSymbolInputs = MethodSymbolInputs {
+                position:     0,
+                owner:        type_sym,
+                origin_trait: this.defs.path_of(method.origin_trait).spelling(),
+                trait_args:   trait_arg_copy,
+                method:       method.name,
+                receiver:     method.receiver,
+                params:       parameter_copy,
+                return_type:  method.returned,
+                is_variadic:  method.is_variadic,
+                spec_args:    spec_arg_copy,
+            };
+            registered = this.register_method_signature(FamilyOwner::Type(owner), method.name,
+                method.signature, method.owner_return, inputs, method.origin_trait, method.span,
+                method.declaration, intern, arena);
+        }
+        const entry: OverloadId = this.keep_def_entry(method.definition, registered);
+        if (entry.is_valid() && method.origin_trait.is_valid() && !trait_args.is_empty()) {
+            mut kept: [TypeRef] = [];
+            kept.append(trait_args);
+            this.entry_trait_args.insert(this.slot_of(entry) as u32, kept);
+        }
+        return entry;
     }
 
     /// Register a generic type's own methods - written in its declaration or
@@ -1465,12 +1507,23 @@ public:
                 Option::None => { }
             }
             if (registered) { continue; }
-            const id: OverloadId = this.file_entry(FamilyOwner::Template(template), slot, func_type_ref, func.resolved_return_type,
-                SymbolStr::empty(), func.origin_trait,
+            this.register_template_method(template, func.name, func_type_ref, func.resolved_return_type, func.origin_trait,
                 if (func_decl.has_name_span()) { func_decl.name_span } else { func_decl.span }, method_decl);
-            const positions: mut [u32]* = this.overload_index.get_or_insert(slot, []);
-            (*positions).push(this.slot_of(id) as u32);
         }
+    }
+
+    /// File one method of the template `template` in its family under the
+    /// template: the declaration, with its signature in the template's
+    /// parameters and no linker symbol.  `declaration` is the node it was
+    /// read from, null when it was read from HIR.
+    register_template_method(mut &this, template: DefId, name: SymbolStr, signature: TypeRef, returned: TypeRef,
+                             origin_trait: DefId, span: SourceSpan, declaration: DeclarationNode*) -> void {
+        const slot: FamilySlot = this.family_slot(FamilyOwner::Template(template), name);
+        if (slot.is_none()) { return; }
+        const id: OverloadId = this.file_entry(FamilyOwner::Template(template), slot, signature, returned,
+            SymbolStr::empty(), origin_trait, span, declaration);
+        const positions: mut [u32]* = this.overload_index.get_or_insert(slot, []);
+        (*positions).push(this.slot_of(id) as u32);
     }
 
     /// Whether `m` is one of `set`, by identity.
