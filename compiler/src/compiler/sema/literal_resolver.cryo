@@ -13,15 +13,14 @@ import compiler::lex;
 import compiler::lex::{ Token, TokenType };
 import compiler::ast::{ LiteralKind };
 import compiler::ast::expression::{ BinaryExpr, ExpressionNode, LiteralExpr, UnaryExpr };
-import compiler::resolver::const_table::{ ConstEval };
+import compiler::resolver::const_table::{ ConstEval, FoldedInteger };
 import compiler::diag::{ ErrorCode };
 import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::hir::expression::{ HirLiteral };
-import compiler::typeck::literals::{ LiteralRules };
+import compiler::hir::expression::{ BinaryOperator, HirLiteral };
+import compiler::typeck::literals::{ ConstantForm, LiteralRules, WrittenConstant };
 import compiler::sema::state::{ SemaState };
 import compiler::sema::helpers::{
-    is_constant_numeric_expr, is_negative_numeric_literal_expr, is_numeric_literal_expr, sema_expr_has_numeric_suffix,
-    try_fold_const_integer
+    is_constant_numeric_expr, is_negative_numeric_literal_expr, is_numeric_literal_expr, sema_expr_has_numeric_suffix
 };
 import std::fmt;
 import compiler::types::{ IntegerKind, TypeKind };
@@ -52,7 +51,7 @@ type struct LiteralResolver {
     /// expected (invalid for no expectation).
     null_literal_type(&this, expected: TypeRef) -> TypeRef { return this.rules().null_type(expected); }
 
-    private rules(&this) -> LiteralRules { return LiteralRules { ctx: this.ctx }; }
+    rules(&this) -> LiteralRules { return LiteralRules { ctx: this.ctx }; }
 
     static written(lit: LiteralExpr*) -> HirLiteral {
         return HirLiteral { kind: lit.literal_kind, text: lit.value, suffix: lit.suffix, byte_length: lit.byte_length };
@@ -89,28 +88,15 @@ type struct LiteralResolver {
         return !LiteralResolver::written(lit).exceeds(max_mag);
     }
 
-    /// An expression made only of integer literals (`(200 + 100) / 2`,
-    /// `-(100 + 28)`) written as the literal of the value its arithmetic
-    /// gives (`150`, `-128`), computed exactly and at no width.  Stored in a
-    /// typed place - a call's argument, or an initializer or assigned value
-    /// whose type holds it - such an expression means that value, so the one
-    /// literal rule then types it: it adopts the type of the place when the
-    /// type holds it and is refused where it does not.  Computed at the
-    /// place's width instead, an intermediate the type does not hold would
-    /// change the result (`(200 + 100) / 2` in a `u8` was 22).  `expr` itself
-    /// when it is already a literal or a negated literal, when it is not made
-    /// only of integer literals, or when no integer type holds its value; and
-    /// when a literal in it carries a type suffix, since the suffix names the
-    /// expression's type (`1u64 << 40` is a `u64`) and the literal of its
-    /// value would name none, so a type parameter it binds would take the
-    /// default width instead.
+    /// `expr`, a number made only of literals, as it is read by its value
+    /// (`WrittenConstant::is_read_by_value`): the literal of that value,
+    /// `150` for `(200 + 100) / 2` and `-128` for `-(100 + 28)`, which the
+    /// one literal rule then types.  `expr` itself where it is not read so.
     literal_of_value(&this, expr: mut ExpressionNode*) -> mut ExpressionNode* {
-        if (expr == null) { return expr; }
-        if (ExpressionNode::binary_of(expr) == null && ExpressionNode::unary_of(expr) == null) { return expr; }
-        if (is_negative_numeric_literal_expr(expr) || !is_constant_numeric_expr(expr)) { return expr; }
-        if (sema_expr_has_numeric_suffix(expr)) { return expr; }
-        match (ConstEval::literals_only().fold(expr)) {
-            Option::Some(value) => {
+        match (LiteralResolver::constant_of(expr)) {
+            Option::Some(constant) => {
+                if (!constant.is_read_by_value()) { return expr; }
+                const value: FoldedInteger = constant.value.unwrap();
                 const magnitude: mut ExpressionNode* = ExpressionNode::literal(
                     value.magnitude().to_string().into_raw(), LiteralKind::Integer, expr.span);
                 if (!value.negative) { return magnitude; }
@@ -122,60 +108,48 @@ type struct LiteralResolver {
         }
     }
 
+    /// The number `expr` writes with literals alone; none for any other
+    /// expression.
+    static constant_of(expr: ExpressionNode*) -> Option<WrittenConstant> {
+        if (!is_constant_numeric_expr(expr)) { return Option::None; }
+        const operation: BinaryExpr* = ExpressionNode::binary_of(expr);
+        const prefixed: UnaryExpr* = ExpressionNode::unary_of(expr);
+        mut form: ConstantForm = ConstantForm::Computed;
+        if (is_numeric_literal_expr(expr)) { form = ConstantForm::Literal; }
+        if (is_negative_numeric_literal_expr(expr)) { form = ConstantForm::Negated; }
+        const operator: Option<BinaryOperator> = if (operation != null) { BinaryOperator::of(operation.op.kind) } else { Option::None };
+        return Option::Some(WrittenConstant {
+            span:     expr.span,
+            form:     form,
+            suffixed: sema_expr_has_numeric_suffix(expr),
+            value:    ConstEval::literals_only().fold(expr),
+            is_arithmetic: match (operator) {
+                Option::Some(binary) => { binary.is_arithmetic() }
+                Option::None         => { prefixed != null && prefixed.op.kind == TokenType::Minus }
+            },
+        });
+    }
+
     /// `literal_of_value(expr)` when `target` is an integer type that holds
     /// the value `expr` computes; `expr` itself otherwise, so a value the
     /// type does not hold is refused with the value it computes
     /// (`refuse_narrowing_constant`).
     held_literal_of_value(&this, expr: mut ExpressionNode*, target: TypeRef) -> mut ExpressionNode* {
-        if (expr == null || !target.is_valid()) { return expr; }
-        const t: Type* = this.arena.lookup(target);
-        if (t == null || t.kind != TypeKind::Int) { return expr; }
-        const it: IntegerKind = t.int_kind();
-        if (it.literal_bound() == 0) { return expr; }
-        const folded: Option<i128> = try_fold_const_integer(expr);
-        if (folded.is_none() || !LiteralResolver::holds_value(it, folded.unwrap())) { return expr; }
-        return this.literal_of_value(expr);
+        const held: boolean = match (LiteralResolver::constant_of(expr)) {
+            Option::Some(constant) => { this.rules().stored_by_value(&constant, target) }
+            Option::None           => { false }
+        };
+        return if (held) { this.literal_of_value(expr) } else { expr };
     }
 
-    /// Whether the integer type `it`, at most 64 bits wide, holds `v` as a
-    /// single literal is held: up to the width's unsigned maximum (a bit
-    /// pattern), or down to a signed type's minimum, and a pointer-sized
-    /// signed type no further than its signed range.
-    static holds_value(it: IntegerKind, v: i128) -> boolean {
-        const max_mag: u64 = it.literal_bound();
-        if (v >= 0) {
-            if (it.is_pointer_sized() && it.is_signed()) { return v <= (max_mag / 2) as i128; }
-            return v <= max_mag as i128;
-        }
-        return it.is_signed() && v >= -((max_mag / 2) as i128) - 1;
-    }
-
-    /// Refuse an expression made only of literals (`200 + 100`, `-200`)
-    /// stored where an integer of type `target` is - a declaration's
-    /// initializer, an assignment's value - when `target` does not hold its
-    /// value: computed at `target`'s width it would silently become another
-    /// number.  A value is held as a single literal is: up to the width's
-    /// unsigned maximum (a bit pattern), or down to a signed type's minimum.
-    /// A single literal is bounded where it is typed; true when refused.
+    /// Refuse `expr` stored where an integer of type `target` is, when it is
+    /// a number made only of literals that `target` does not hold
+    /// (`LiteralRules::refuse_narrowing`); true when refused.
     refuse_narrowing_constant(&this, expr: ExpressionNode*, target: TypeRef) -> boolean {
-        if (expr == null || !target.is_valid()) { return false; }
-        if (ExpressionNode::binary_of(expr) == null && ExpressionNode::unary_of(expr) == null) { return false; }
-        if (!is_constant_numeric_expr(expr)) { return false; }
-        const t: Type* = this.arena.lookup(target);
-        if (t == null || t.kind != TypeKind::Int) { return false; }
-        const it: IntegerKind = t.int_kind();
-        const max_mag: u64 = it.literal_bound();
-        if (max_mag == 0) { return false; }
-        const folded: Option<i128> = try_fold_const_integer(expr);
-        if (folded.is_none()) { return false; }
-        const v: i128 = folded.unwrap();
-        if (LiteralResolver::holds_value(it, v)) { return false; }
-        this.ctx.emit_error_at(
-            ErrorCode::E0010_NUMBER_TOO_LARGE,
-            fmt::format("this value is %s, which `%s` does not hold: it narrows the value and would silently truncate; add an explicit `as` cast",
-                v.to_string().into_raw(), it.to_string()),
-            expr.span);
-        return true;
+        return match (LiteralResolver::constant_of(expr)) {
+            Option::Some(constant) => { this.rules().refuse_narrowing(&constant, target) }
+            Option::None           => { false }
+        };
     }
 
     /// True when `ty` resolves to a signed integer type.  Decides whether a
@@ -199,56 +173,5 @@ type struct LiteralResolver {
         const it: IntegerKind = this.arena.lookup(ty).int_kind();
         if (it.literal_bound() == 0) { return true; }
         return this.int_literal_fits_target(arg, ty);
-    }
-
-    /// The type an operand made only of integer literals (`(200 / 2)`,
-    /// `-129`) is typed with beside an operand of the integer type `peer`,
-    /// once it is written as the literal of its exact value
-    /// (`literal_of_value`): `peer` where `peer` holds the value, so with
-    /// `x: i8`, `x + (200 / 2)` adds 100 where computing the operand at `i8`
-    /// added -28; no type where it does not, so the literal keeps its default
-    /// type and the operation widens `peer` or is refused, where adopting
-    /// `peer` would compute another number (`-129` beside an `i8` is 127).
-    /// None when `operand` is not made only of integer literals or `peer` is
-    /// not an integer type.  A bit pattern (`is_bit_pattern`) beside an
-    /// unsigned `peer` is `peer`'s bits, not a negative number, and takes
-    /// `peer` where its width holds the pattern: with `x: u32`, `x & ~0xFF`
-    /// clears the low eight bits of `x`.  A negative value made by arithmetic
-    /// (`-1`, `0 - 1`) is a number no unsigned type holds, so it keeps its
-    /// default type.  None as well when a literal in `operand` carries a type
-    /// suffix: the suffix types it.
-    operand_type_of_literal_value(&this, operand: ExpressionNode*, peer: TypeRef) -> Option<TypeRef> {
-        if (!is_constant_numeric_expr(operand) || sema_expr_has_numeric_suffix(operand)) { return Option::None; }
-        const folded: Option<i128> = try_fold_const_integer(operand);
-        if (folded.is_none() || !peer.is_valid()) { return Option::None; }
-        const t: Type* = this.arena.lookup(peer);
-        if (t == null || t.kind != TypeKind::Int) { return Option::None; }
-        const it: IntegerKind = t.int_kind();
-        const value: i128 = folded.unwrap();
-        const bound: u64 = it.literal_bound();
-        if (value < 0 && !it.is_signed()) {
-            if (!LiteralResolver::is_bit_pattern(operand)) { return Option::Some(TypeRef::invalid()); }
-            const pattern_held: boolean = bound == 0 || value >= -((bound / 2) as i128) - 1;
-            return Option::Some(if (pattern_held) { peer } else { TypeRef::invalid() });
-        }
-        const held: boolean = bound == 0 || LiteralResolver::holds_value(it, value);
-        return Option::Some(if (held) { peer } else { TypeRef::invalid() });
-    }
-
-    /// Whether `operand`, made only of integer literals, is a bit pattern
-    /// rather than a number: its value is negative and made by a complement
-    /// or a bitwise operation, not by a negation or arithmetic.  Beside an
-    /// operand of an integer type it is computed at that type's width, so it
-    /// is not written as the literal of its value (`literal_of_value`).
-    static is_bit_pattern(operand: ExpressionNode*) -> boolean {
-        const folded: Option<i128> = try_fold_const_integer(operand);
-        if (folded.is_none() || folded.unwrap() >= 0) { return false; }
-        const negation: UnaryExpr* = ExpressionNode::unary_of(operand);
-        const operation: BinaryExpr* = ExpressionNode::binary_of(operand);
-        const arithmetic: boolean = (negation != null && negation.op.kind == TokenType::Minus)
-            || (operation != null && (operation.op.kind == TokenType::Plus || operation.op.kind == TokenType::Minus
-                || operation.op.kind == TokenType::Star || operation.op.kind == TokenType::Slash
-                || operation.op.kind == TokenType::Percent));
-        return !arithmetic;
     }
 }

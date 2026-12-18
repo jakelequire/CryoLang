@@ -5,6 +5,9 @@
 /// the type expected where it is written, when that is a number type that
 /// can be written so, and its default otherwise: `f64` for a float, the
 /// first of `i32`, `i64` and `u64` that holds it for an integer.
+///
+/// Here too, how a number made only of literals (`WrittenConstant`) is
+/// typed beside another operand and where it is stored.
 
 namespace compiler::typeck::literals;
 
@@ -22,6 +25,68 @@ import compiler::types::arena::{ TypeArena };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
 import std::fmt;
+
+/// How a number made only of literals is written.
+type enum ConstantForm with [Eq] {
+    /// One literal.
+    Literal;
+    /// `-` on one literal.
+    Negated;
+    /// Any other operation.
+    Computed;
+}
+
+/// A number written with literals alone, `200`, `-1` or `(1 << 40) - 1`: a
+/// literal, `-` or `~` on such a number, or arithmetic, a shift or a
+/// bitwise operation on two.
+type struct WrittenConstant {
+    span:     SourceSpan;
+    form:     ConstantForm;
+    /// Whether a literal in it carries a type suffix, which then names its
+    /// type.
+    suffixed: boolean;
+    /// Its value, computed exactly and at no width; none for a real number
+    /// and for one past the range of every integer type.
+    value:    Option<FoldedInteger>;
+    /// Whether its last operation is a negation or arithmetic, which gives
+    /// a number, where a complement or a bitwise operation gives the bits
+    /// of one.
+    is_arithmetic: boolean;
+
+    /// Its value where an `i128` holds it.  No width chosen from a value is
+    /// wider.
+    exact(&this) -> Option<i128> {
+        return match (this.value) {
+            Option::Some(value) => { value.to_i128() }
+            Option::None        => { Option::None }
+        };
+    }
+
+    /// Whether it is a pattern of bits rather than a number: negative, and
+    /// made by a complement or a bitwise operation.  Beside an operand of
+    /// an integer type it is computed at that type's width.
+    is_bit_pattern(&this) -> boolean {
+        return match (this.exact()) {
+            Option::Some(value) => { value < 0 && !this.is_arithmetic }
+            Option::None        => { false }
+        };
+    }
+
+    /// Whether it is read as the literal of its value where its value is
+    /// what matters: `(200 + 100) / 2` is 150 in a `u8`, where computing it
+    /// at that width would give 22.  A suffix names the type the expression
+    /// is computed in, and the literal of its value would name none.
+    is_read_by_value(&this) -> boolean {
+        return this.form == ConstantForm::Computed && !this.suffixed && this.value.is_some();
+    }
+}
+
+/// How a number made only of literals is typed where it stands: the type
+/// expected of it, and whether it is read as the literal of its value.
+type struct ConstantReading {
+    expected: TypeRef;
+    by_value: boolean;
+}
 
 type struct LiteralRules {
     ctx: mut CompilationContext*;
@@ -114,6 +179,166 @@ type struct LiteralRules {
             if (!literal.exceeds(exact_bound)) { return expected; }
         }
         return this.default_integer(literal);
+    }
+
+    // ---- Numbers made only of literals ----
+
+    /// The type of `constant` read as the literal of its value, where
+    /// `expected` is expected.
+    type_of_value(&this, constant: &WrittenConstant, expected: TypeRef) -> TypeRef {
+        const literal: HirLiteral = HirLiteral {
+            kind: LiteralKind::Integer, text: constant.value.unwrap().magnitude().to_string().into_raw(), suffix: "", byte_length: 0,
+        };
+        return this.type_of(&literal, constant.span, expected, true);
+    }
+
+    /// The integer type `ty` is; none for any other.
+    private integer_kind(&this, ty: TypeRef) -> Option<IntegerKind> {
+        const t: Type* = this.ctx.type_arena.lookup(ty);
+        if (t == null || t.kind != TypeKind::Int) { return Option::None; }
+        return Option::Some(t.int_kind());
+    }
+
+    /// Whether the integer type `kind`, at most 64 bits wide, holds `value`
+    /// as a single literal is held: up to the width's unsigned maximum (a
+    /// bit pattern), or down to a signed type's minimum, and a pointer-sized
+    /// signed type no further than its signed range.
+    private static holds_value(kind: IntegerKind, value: i128) -> boolean {
+        const bound: u64 = kind.literal_bound();
+        if (value >= 0) {
+            if (kind.is_pointer_sized() && kind.is_signed()) { return value <= (bound / 2) as i128; }
+            return value <= bound as i128;
+        }
+        return kind.is_signed() && value >= -((bound / 2) as i128) - 1;
+    }
+
+    /// Whether `target` is an integer type of at most 64 bits that holds
+    /// the value of `constant`; none where either is no such thing.
+    private stored_in(&this, constant: &WrittenConstant, target: TypeRef) -> Option<boolean> {
+        const kind: IntegerKind = match (this.integer_kind(target)) {
+            Option::Some(kind) => { kind }
+            Option::None       => { return Option::None; }
+        };
+        if (kind.literal_bound() == 0) { return Option::None; }
+        return match (constant.exact()) {
+            Option::Some(value) => { Option::Some(LiteralRules::holds_value(kind, value)) }
+            Option::None        => { Option::None }
+        };
+    }
+
+    /// Whether `constant`, stored in a place of type `target`, is read as
+    /// the literal of its value: an integer type that holds it.  One the
+    /// type does not hold is typed as written, for `refuse_narrowing`.
+    stored_by_value(&this, constant: &WrittenConstant, target: TypeRef) -> boolean {
+        return constant.is_read_by_value() && this.stored_in(constant, target).unwrap_or(false);
+    }
+
+    /// Refuse (E0010) `constant`, written with an operator, stored in a
+    /// place of the integer type `target`, which does not hold its value:
+    /// computed at that width it would silently become another number.  A
+    /// single literal is bounded where it is typed.  Whether it was refused.
+    refuse_narrowing(&this, constant: &WrittenConstant, target: TypeRef) -> boolean {
+        if (constant.form == ConstantForm::Literal || this.stored_in(constant, target).unwrap_or(true)) { return false; }
+        this.ctx.emit_error_at(
+            ErrorCode::E0010_NUMBER_TOO_LARGE,
+            fmt::format("this value is %s, which `%s` does not hold: it narrows the value and would silently truncate; add an explicit `as` cast",
+                constant.exact().unwrap().to_string().into_raw(), this.integer_kind(target).unwrap().to_string()),
+            constant.span);
+        return true;
+    }
+
+    /// The type expected of `operand` beside an operand of the integer type
+    /// `peer`, read by its value: `peer` where `peer` holds it, so with
+    /// `x: i8`, `x + (200 / 2)` adds 100 where computing the operand at `i8`
+    /// added -28; invalid where it does not, so the literal keeps its
+    /// default type and the operation widens `peer` or is refused, where
+    /// adopting `peer` would compute another number (`-129` beside an `i8`
+    /// is 127).  A bit pattern beside an unsigned `peer` is `peer`'s bits,
+    /// not a negative number, and takes `peer` where its width holds the
+    /// pattern: with `x: u32`, `x & ~0xFF` clears the low eight bits of `x`.
+    /// A negative number is held by no unsigned type.  None where `peer` is
+    /// no integer type, where `operand` has no integer value, and where a
+    /// suffix in it names its type.
+    operand_type(&this, operand: &WrittenConstant, peer: TypeRef) -> Option<TypeRef> {
+        if (operand.suffixed) { return Option::None; }
+        const kind: IntegerKind = match (this.integer_kind(peer)) {
+            Option::Some(kind) => { kind }
+            Option::None       => { return Option::None; }
+        };
+        const value: i128 = match (operand.exact()) {
+            Option::Some(value) => { value }
+            Option::None        => { return Option::None; }
+        };
+        const bound: u64 = kind.literal_bound();
+        if (value < 0 && !kind.is_signed()) {
+            if (!operand.is_bit_pattern()) { return Option::Some(TypeRef::invalid()); }
+            const pattern_held: boolean = bound == 0 || value >= -((bound / 2) as i128) - 1;
+            return Option::Some(if (pattern_held) { peer } else { TypeRef::invalid() });
+        }
+        const held: boolean = bound == 0 || LiteralRules::holds_value(kind, value);
+        return Option::Some(if (held) { peer } else { TypeRef::invalid() });
+    }
+
+    /// How `constant` is typed beside a peer of type `peer` that is no such
+    /// number - the other operand of an operation, or a sibling of a branch
+    /// that gives a value - where `expected` is expected.  A bare literal
+    /// takes `peer`.  Any other is, when `by_value`, read by its value
+    /// (`operand_type`).  Failing that it takes `peer` only where `peer` is
+    /// a narrow float (the constant would otherwise settle on `f64`, which
+    /// no operation converts to `peer`), a wide integer (it would otherwise
+    /// be computed at `i32` and then widen, a conversion nothing asked for),
+    /// or a signed integer beside a negated literal; any other peer is left
+    /// out, so that `-1` cannot take an unsigned type and turn huge.
+    beside(&this, constant: &WrittenConstant, peer: TypeRef, by_value: boolean, expected: TypeRef) -> ConstantReading {
+        if (constant.form == ConstantForm::Literal) {
+            return ConstantReading { expected: if (peer.is_valid()) { peer } else { expected }, by_value: false };
+        }
+        if (by_value) {
+            match (this.operand_type(constant, peer)) {
+                Option::Some(operand) => {
+                    return ConstantReading { expected: operand, by_value: constant.is_read_by_value() && !constant.is_bit_pattern() };
+                }
+                Option::None => { }
+            }
+        }
+        const t: Type* = this.ctx.type_arena.lookup(peer);
+        const takes_peer: boolean = t != null && match (t.kind) {
+            TypeKind::Float => { t.float_kind().bit_width() < 64 }
+            TypeKind::Int   => {
+                t.int_kind().bit_width() >= 64 || (constant.form == ConstantForm::Negated && t.int_kind().is_signed())
+            }
+            _               => { false }
+        };
+        return ConstantReading { expected: if (takes_peer) { peer } else { expected }, by_value: false };
+    }
+
+    /// How `constant` is typed as the right side of a compound assignment to
+    /// a place of type `stored`: as the operand of the operator it is
+    /// (`operand_type`), the place's type expected of it where its value
+    /// settles nothing.
+    stored_back(&this, constant: &WrittenConstant, stored: TypeRef) -> ConstantReading {
+        const whole: ConstantReading = ConstantReading { expected: stored, by_value: false };
+        if (constant.form == ConstantForm::Literal) { return whole; }
+        return match (this.operand_type(constant, stored)) {
+            Option::Some(operand) => {
+                ConstantReading { expected: operand, by_value: constant.is_read_by_value() && !constant.is_bit_pattern() }
+            }
+            Option::None => { whole }
+        };
+    }
+
+    /// The type an operation on literals alone whose value is `value` is
+    /// computed in where `expected` is expected, as a single literal's is
+    /// chosen: the narrower of `i64` and `u64` that holds it.  Invalid where
+    /// an integer type is expected, and where the literals' own types do: a
+    /// value `i32` holds, and one neither holds.
+    wide_type(&this, value: i128, expected: TypeRef) -> TypeRef {
+        if (this.integer_kind(expected).is_some()) { return TypeRef::invalid(); }
+        if (value >= i64::MIN as i128 && value <= i64::MAX as i128) {
+            const magnitude: i128 = if (value < 0) { 0 - value } else { value };
+            return if (magnitude > i32::MAX as i128) { this.ctx.type_arena.get_i64() } else { TypeRef::invalid() };
+        }
+        return if (value > 0 && value <= u64::MAX as i128) { this.ctx.type_arena.get_u64() } else { TypeRef::invalid() };
     }
 
     /// Refuse (E0010) the integer `literal` where `kind` does not hold it,

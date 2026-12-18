@@ -24,7 +24,7 @@ namespace compiler::sema::sema;
 import compiler::diag::{
     diagnostic, edit_distance, ErrorCode, snapshot, source_span, suggestion
 };
-import compiler::resolver::const_table::{ ConstantOverflow, ConstantValue, ConstEval, FoldedInteger, SyntaxOperation };
+import compiler::resolver::const_table::{ ConstantValue, ConstEval, FoldedInteger, SyntaxOperation };
 import compiler::ast::{
     cloner, declaration, expression, GenericAnnotation, ImplTraitAnnotation, LiteralKind,
     MemberPin, NamedAnnotation, WrittenPath, node, node_locator, ObjectForm, pattern, PatternBinding, PatternElement, PointerAnnotation,
@@ -99,8 +99,8 @@ import compiler::sema::async_lower::{ AsyncLower, AsyncOwner };
 import compiler::sema::call_resolver::{ CallResolver };
 import compiler::sema::diagnostics::{ Diagnostics };
 import compiler::sema::helpers::{
-    is_constant_numeric_expr, is_narrow_float_type, is_negative_numeric_literal_expr,
-    is_numeric_literal_expr, is_wide_int_type, is_zero_int_literal, try_fold_const_integer
+    is_constant_numeric_expr, is_negative_numeric_literal_expr, is_numeric_literal_expr, is_zero_int_literal,
+    try_fold_const_integer
 };
 import compiler::sema::lambda_synth::{ LambdaSynth };
 import compiler::sema::literal_resolver::{ LiteralResolver };
@@ -116,6 +116,9 @@ import compiler::types::checker::{ TypeChecker, TypeCheckResult, TypeCompatibili
 import compiler::types::compound::{ ArrayType, ObjectType, PointerType, ReferenceType, TupleType };
 import compiler::types::generic::{ AssocProjectionType, GenericParamType, InstantiatedType };
 import compiler::types::generic_registry::{ GenericRegistry, TemplateEntry, TemplateKind };
+import compiler::typeck::literals::{ ConstantReading, WrittenConstant };
+import compiler::typeck::operators::{ OperatorRefusals, OperatorTraitMap, WrittenOperand };
+import compiler::typeck::places::{ DecidingBinding, DecidingExpression, PlaceAccess, PlaceRefusals, ReadOnlyCause };
 import compiler::typeck::refusals::{ BodyRefusals };
 import compiler::types::ownership::{ OwnershipQuery };
 import compiler::resolver::lang_item::{ LangItem };
@@ -144,115 +147,6 @@ type enum TraitConversionOutcome {
     Refused;
     /// The value, converted.
     Converted(mut ExpressionNode*);
-}
-
-
-/// What stops a place being written (`SemaVisitor::place_access`), with
-/// the expression that decides it: the indirection the place is reached
-/// through last, or the binding holding it.  A report names that
-/// expression, not the place's immediate holder: `this.items.push(x)` in a
-/// `&this` method is refused for the receiver, not for `this.items`.
-type enum PlaceAccess {
-    Writable;
-    /// Reached last through a read-only borrow: a `&T`, a `virtual &Trait`,
-    /// or the receiver of a `&this` method.
-    Borrow(ExpressionNode*);
-    /// Reached last through a read-only pointer, `const T*`.
-    ReadOnlyPointer(ExpressionNode*);
-    /// Held by a `const` binding, through no indirection.
-    ConstBinding(ExpressionNode*);
-}
-
-implement enum PlaceAccess {
-    is_writable(&this) -> boolean {
-        return match (this) {
-            PlaceAccess::Writable => { true }
-            _                     => { false }
-        };
-    }
-
-    /// The expression that makes the place read-only; null when it is
-    /// writable.
-    decided_by(&this) -> ExpressionNode* {
-        return match (this) {
-            PlaceAccess::Writable           => { null }
-            PlaceAccess::Borrow(e)          => { e }
-            PlaceAccess::ReadOnlyPointer(e) => { e }
-            PlaceAccess::ConstBinding(e)    => { e }
-        };
-    }
-}
-
-
-/// Operator -> (language trait, method) overloading map. `valid == false` means
-/// the operator is not overloadable; `negate` flags `!=`, which lowers to
-/// `!a.equals(&b)`. `ord_pred` (non-empty only for the relational operators
-/// `< > <= >=`) names an `Ordering` predicate: those lower to
-/// `a.compare(&b).<ord_pred>()` (e.g. `a < b` -> `a.compare(&b).is_less()`).
-/// `deref_wrap` flags the unary `*` -> `Deref`: the built `b.deref()` call
-/// returns `&Target`, so the desugar wraps it in an outer `*` (`*(b.deref())`),
-/// a place that serves read / write / compound uniformly.
-/// Kept in one place so the plain-binary, compound-assignment, and unary sema
-/// paths agree on the mapping.
-type struct OperatorTraitMap {
-    lang:       LangItem;
-    method:     string;
-    ord_pred:   string;
-    negate:     boolean;
-    deref_wrap: boolean;
-    valid:      boolean;
-
-    static none() -> OperatorTraitMap {
-        return OperatorTraitMap { lang: LangItem::Add, method: "", ord_pred: "", negate: false, deref_wrap: false, valid: false };
-    }
-
-    static mk(t: LangItem, m: string, neg: boolean) -> OperatorTraitMap {
-        return OperatorTraitMap { lang: t, method: m, ord_pred: "", negate: neg, deref_wrap: false, valid: true };
-    }
-
-    /// A relational operator: `a OP b` -> `a.compare(&b).<pred>()` via `Ord`.
-    static mk_ord(pred: string) -> OperatorTraitMap {
-        return OperatorTraitMap { lang: LangItem::Ord, method: "compare", ord_pred: pred, negate: false, deref_wrap: false, valid: true };
-    }
-
-    /// Unary `*` -> `Deref::deref`: `*b` desugars to `*(b.deref())`.
-    static mk_deref() -> OperatorTraitMap {
-        return OperatorTraitMap { lang: LangItem::Deref, method: "deref", ord_pred: "", negate: false, deref_wrap: true, valid: true };
-    }
-
-    /// Binary `+ - * / %` (arithmetic), `== !=` (equality via `Eq`), and
-    /// `< > <= >=` (relational via `Ord::compare`). Bitwise, shift, and logical
-    /// operators are intentionally absent: they are not overloadable in v1.
-    static for_binary(op: TokenType) -> OperatorTraitMap {
-        if (op == TokenType::Plus)  { return OperatorTraitMap::mk(LangItem::Add, "add", false); }
-        if (op == TokenType::Minus)  { return OperatorTraitMap::mk(LangItem::Sub, "sub", false); }
-        if (op == TokenType::Star)  { return OperatorTraitMap::mk(LangItem::Mul, "mul", false); }
-        if (op == TokenType::Slash)  { return OperatorTraitMap::mk(LangItem::Div, "div", false); }
-        if (op == TokenType::Percent)  { return OperatorTraitMap::mk(LangItem::Rem, "rem", false); }
-        if (op == TokenType::EqualEqual) { return OperatorTraitMap::mk(LangItem::Eq, "equals", false); }
-        if (op == TokenType::ExclaimEqual) { return OperatorTraitMap::mk(LangItem::Eq, "equals", true); }
-        if (op == TokenType::LAngle)  { return OperatorTraitMap::mk_ord("is_less"); }
-        if (op == TokenType::RAngle)  { return OperatorTraitMap::mk_ord("is_greater"); }
-        if (op == TokenType::LessEqual) { return OperatorTraitMap::mk_ord("is_less_or_equal"); }
-        if (op == TokenType::GreaterEqual) { return OperatorTraitMap::mk_ord("is_greater_or_equal"); }
-        if (op == TokenType::Amp)  { return OperatorTraitMap::mk(LangItem::BitAnd, "bitand", false); }
-        if (op == TokenType::Pipe)  { return OperatorTraitMap::mk(LangItem::BitOr,  "bitor",  false); }
-        if (op == TokenType::Caret)  { return OperatorTraitMap::mk(LangItem::BitXor, "bitxor", false); }
-        if (op == TokenType::LessLess) { return OperatorTraitMap::mk(LangItem::Shl,    "shl",    false); }
-        if (op == TokenType::GreaterGreater) { return OperatorTraitMap::mk(LangItem::Shr,    "shr",    false); }
-        return OperatorTraitMap::none();
-    }
-
-    /// Unary `-` (negation) -> `Neg`, `!` -> `Not`, `~` -> `BitNot`, and `*`
-    /// (dereference) -> `Deref`. All are type-directed and only fire when the
-    /// primitive `check_unary_op` rule rejects the operand.
-    static for_unary(op: TokenType) -> OperatorTraitMap {
-        if (op == TokenType::Minus) { return OperatorTraitMap::mk(LangItem::Neg, "neg", false); }
-        if (op == TokenType::Exclaim) { return OperatorTraitMap::mk(LangItem::Not, "not", false); }
-        if (op == TokenType::Tilde) { return OperatorTraitMap::mk(LangItem::BitNot, "bitnot", false); }
-        if (op == TokenType::Star) { return OperatorTraitMap::mk_deref(); }
-        return OperatorTraitMap::none();
-    }
 }
 
 
@@ -2915,6 +2809,11 @@ type struct SemaVisitor {
         // Relational operators: wrap the `compare` call in an `Ordering`
         // predicate - `a < b` -> `a.compare(&b).is_less()`.
         if (map.ord_pred != "") {
+            // The operator's value is the predicate's, not the `Ordering`
+            // it is asked of, which nothing spells; the operands are
+            // written, the left one under the callee.
+            desugared.generated = true;
+            ExpressionNode::call_of(desugared).callee.generated = true;
             const pred_sym: SymbolStr = this.intern.intern(map.ord_pred);
             const pred_member: mut ExpressionNode* =
                 ExpressionNode::member_access_expr(desugared, pred_sym, span, span);
@@ -2965,163 +2864,6 @@ type struct SemaVisitor {
         return this.operator_desugar(receiver, rhs, map, trait_id, op_tok, span);
     }
 
-    /// A comparison of a reference with a pointer or a function, refused
-    /// (E0229); true when it reported.  Two references compare the values
-    /// they refer to and a pointer compares addresses, so the program
-    /// writes which it means, and the help writes both: the values, both
-    /// operands dereferenced, and the addresses, the reference converted to
-    /// the pointer's type (a `void*` has no value to compare).  Beside a
-    /// function the help compares the function the reference refers to, and
-    /// a reference to anything else is shown what it compares with.  The
-    /// `null` literal is no address of anything, so a reference compares
-    /// with it whatever pointer type it was given.
-    reference_beside_address_refused(mut &this, bin: BinaryExpr*, lhs: TypeRef, rhs: TypeRef,
-                                     span: SourceSpan) -> boolean {
-        const map: OperatorTraitMap = OperatorTraitMap::for_binary(bin.op.kind);
-        if (map.lang != LangItem::Eq && map.lang != LangItem::Ord) { return false; }
-        const left_t: Type* = this.arena.lookup(lhs);
-        const right_t: Type* = this.arena.lookup(rhs);
-        if (left_t == null || right_t == null) { return false; }
-        const reference_left: boolean = left_t.kind == TypeKind::Reference;
-        if (reference_left == (right_t.kind == TypeKind::Reference)) { return false; }
-        const other_t: Type* = if (reference_left) { right_t } else { left_t };
-        const other: ExpressionNode* = if (reference_left) { bin.right } else { bin.left };
-        if (other_t.kind != TypeKind::Pointer && other_t.kind != TypeKind::Function) { return false; }
-        if (ExpressionNode::is_null_literal(other)) { return false; }
-        const op_shown: string = bin.op.kind.to_string();
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0229_INVALID_BINARY_OP,
-            fmt::format("cannot compare `%s` with `%s`: a reference compares only with a reference or `null`",
-                this.ctx.type_resolver.message_display(lhs), this.ctx.type_resolver.message_display(rhs)).into_raw());
-        diag = diag.at(span);
-        const reference_expr: ExpressionNode* = if (reference_left) { bin.left } else { bin.right };
-        const r: string = this.reference_operand_text(reference_expr, "r", false);
-        const r_value: string = this.reference_operand_text(reference_expr, "r", true);
-        const other_written: string = this.calls.place_text(other);
-        if (other_t.kind == TypeKind::Function) {
-            const reference_t: Type* = if (reference_left) { left_t } else { right_t };
-            const referent_t: Type* = this.arena.lookup(reference_t.as_reference().referent);
-            const f: string = if (other_written.length() > 0) { other_written } else { "f" };
-            if (referent_t != null && referent_t.kind == TypeKind::Function) {
-                diag = diag.help(if (reference_left) {
-                    fmt::format("compare the function the reference refers to: `%s %s %s`", r_value, op_shown, f).into_raw()
-                } else {
-                    fmt::format("compare the function the reference refers to: `%s %s %s`", f, op_shown, r_value).into_raw()
-                });
-            } else {
-                const reference_shown: string = this.ctx.type_resolver.message_display(
-                    if (reference_left) { lhs } else { rhs });
-                diag = diag.help(fmt::format("`%s` refers to no function; compare `%s` with another `%s`, or with `null`",
-                    reference_shown, r, reference_shown).into_raw());
-            }
-            this.ctx.emit_diagnostic(diag);
-            return true;
-        }
-        const p: string = if (other_written.length() > 0) { other_written } else { "p" };
-        const pointer_shown: string = this.ctx.type_resolver.message_display(if (reference_left) { rhs } else { lhs });
-        const addresses: string = if (reference_left) {
-            fmt::format("`(%s as %s) %s %s`", r, pointer_shown, op_shown, p).into_raw()
-        } else {
-            fmt::format("`%s %s (%s as %s)`", p, op_shown, r, pointer_shown).into_raw()
-        };
-        const pointee: Type* = this.arena.lookup(other_t.as_pointer().pointee);
-        if (pointee != null && pointee.kind == TypeKind::Void) {
-            diag = diag.help(fmt::format("compare the addresses, the reference converted to a pointer: %s",
-                addresses).into_raw());
-        } else {
-            const values: string = if (reference_left) {
-                fmt::format("`%s %s *%s`", r_value, op_shown, p).into_raw()
-            } else {
-                fmt::format("`*%s %s %s`", p, op_shown, r_value).into_raw()
-            };
-            diag = diag.help(fmt::format("compare the values with %s, or the addresses, the reference converted to a pointer, with %s",
-                values, addresses).into_raw());
-        }
-        this.ctx.emit_diagnostic(diag);
-        return true;
-    }
-
-    /// The help of the checker's refusal of a value compared with a pointer
-    /// or a function (E0229), written with the operands' own spellings.  A
-    /// value is never `null`, so beside the `null` literal the comparison
-    /// answers the same every time and is removed.  A function compares
-    /// only with a function or `null`.  Beside a pointer to its own type
-    /// the value is shown compared with the one the pointer points to,
-    /// `v == *p`, where that type compares, and its address compared,
-    /// `(&v as T*) == p`, where it is a place; beside a `void*` only its
-    /// address; beside a pointer to another type, what that pointer's
-    /// target compares with.
-    value_beside_address_help(&this, bin: BinaryExpr*, lhs: TypeRef, rhs: TypeRef,
-                              map: OperatorTraitMap) -> string {
-        const left_t: Type* = this.arena.lookup(lhs);
-        const address_left: boolean = left_t.kind == TypeKind::Pointer || left_t.kind == TypeKind::Function;
-        const address_t: Type* = if (address_left) { left_t } else { this.arena.lookup(rhs) };
-        const value: TypeRef = if (address_left) { rhs } else { lhs };
-        const value_shown: string = this.ctx.type_resolver.message_display(value);
-        const address_expr: ExpressionNode* = if (address_left) { bin.left } else { bin.right };
-        const value_expr: ExpressionNode* = if (address_left) { bin.right } else { bin.left };
-        const op_shown: string = bin.op.kind.to_string();
-        const value_spelled: string = this.calls.source_text(value_expr.span);
-        const v: string = if (value_spelled.length() > 0) { value_spelled } else { "x" };
-        const address_spelled: string = this.calls.source_text(address_expr.span);
-        const p: string = if (address_spelled.length() > 0) { address_spelled } else { "p" };
-        if (ExpressionNode::is_null_literal(address_expr)) {
-            const written: string = if (address_left) {
-                fmt::format("%s %s %s", p, op_shown, v).into_raw()
-            } else {
-                fmt::format("%s %s %s", v, op_shown, p).into_raw()
-            };
-            if (bin.op.kind == TokenType::EqualEqual || bin.op.kind == TokenType::ExclaimEqual) {
-                return fmt::format("a `%s` value is never `null`, so `%s` is always `%s`; remove the comparison",
-                    value_shown, written, if (bin.op.kind == TokenType::EqualEqual) { "false" } else { "true" }).into_raw();
-            }
-            return fmt::format("a `%s` value is never `null`; remove the comparison `%s`", value_shown, written).into_raw();
-        }
-        const address_shown: string = this.ctx.type_resolver.message_display(if (address_left) { lhs } else { rhs });
-        if (address_t.kind == TypeKind::Function) {
-            return fmt::format("a `%s` value is no function; compare `%s` with another `%s`, or with `null`",
-                value_shown, p, address_shown).into_raw();
-        }
-        const place: string = this.calls.place_text(value_expr);
-        const named: string = if (place.length() > 0) { place } else { "x" };
-        const addresses: string = if (address_left) {
-            fmt::format("`%s %s (&%s as %s)`", p, op_shown, named, address_shown).into_raw()
-        } else {
-            fmt::format("`(&%s as %s) %s %s`", named, address_shown, op_shown, p).into_raw()
-        };
-        const pointee: TypeRef = address_t.as_pointer().pointee;
-        const pointee_t: Type* = this.arena.lookup(pointee);
-        if (pointee_t.kind == TypeKind::Void) {
-            if (place.length() > 0) {
-                return fmt::format("compare the addresses, the value's address converted to a pointer: %s", addresses).into_raw();
-            }
-            return fmt::format("bind the value to a name `x` and compare the addresses: %s", addresses).into_raw();
-        }
-        if (pointee != value) {
-            return fmt::format("`%s` points to a `%s`, not a `%s`; compare `*%s` with a `%s`",
-                p, this.ctx.type_resolver.message_display(pointee), value_shown, p,
-                this.ctx.type_resolver.message_display(pointee)).into_raw();
-        }
-        const trait_id: DefId = this.ctx.generic_registry.wellknown(map.lang);
-        const values_compare: boolean = this.checker.check_binary_op(bin.op.kind, value, value).success
-            || (trait_id.is_valid() && this.trait_checker().select_impl(trait_id, value, 0) != null);
-        const values: string = if (address_left) {
-            fmt::format("`*%s %s %s`", p, op_shown, v).into_raw()
-        } else {
-            fmt::format("`%s %s *%s`", v, op_shown, p).into_raw()
-        };
-        if (values_compare && place.length() > 0) {
-            return fmt::format("compare the values with %s, or the addresses, the value's address converted to a pointer, with %s",
-                values, addresses).into_raw();
-        }
-        if (values_compare) {
-            return fmt::format("compare the value with the one the pointer points to: %s", values).into_raw();
-        }
-        if (place.length() > 0) {
-            return fmt::format("compare the addresses, the value's address converted to a pointer: %s", addresses).into_raw();
-        }
-        return fmt::format("bind the value to a name `x` and compare the addresses: %s", addresses).into_raw();
-    }
-
     /// `a OP b` on two references to a type that does not implement the
     /// comparison's trait, refused (E0229): `==` and `!=` on them would
     /// compare two addresses where the program reads two values, and an
@@ -3142,10 +2884,12 @@ type struct SemaVisitor {
         const referent_t: Type* = this.arena.lookup(referent);
         const shown: string = this.ctx.type_resolver.message_display(referent);
         const op_shown: string = op.to_string();
-        const a: string = this.reference_operand_text(left, "a", false);
-        const b: string = this.reference_operand_text(right, "b", false);
-        const a_value: string = this.reference_operand_text(left, "a", true);
-        const b_value: string = this.reference_operand_text(right, "b", true);
+        const first: WrittenOperand = this.written_operand(left, reference);
+        const second: WrittenOperand = this.written_operand(right, reference);
+        const a: string = first.as_reference("a", false);
+        const b: string = second.as_reference("b", false);
+        const a_value: string = first.as_reference("a", true);
+        const b_value: string = second.as_reference("b", true);
         const addresses: string = fmt::format("`(%s as %s*) %s (%s as %s*)`", a, shown, op_shown, b, shown).into_raw();
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0229_INVALID_BINARY_OP, if (equality) {
             fmt::format("`%s` does not implement `Eq`, so `%s` does not compare two references to it",
@@ -3174,22 +2918,19 @@ type struct SemaVisitor {
         this.ctx.emit_diagnostic(diag);
     }
 
-    /// A reference operand as a help writes it: as the reference, or
-    /// `dereferenced`, as the value it refers to.  A borrowed place `&x` is
-    /// `&x` or `x`, a name or field path `r` is `r` or `*r`, and any other
-    /// operand is `placeholder` or `*placeholder`.
-    reference_operand_text(&this, e: ExpressionNode*, placeholder: string, dereferenced: boolean) -> string {
+    /// `e`, an operand of type `ty`, as a refusal of its operator writes it.
+    private written_operand(&this, e: ExpressionNode*, ty: TypeRef) -> WrittenOperand {
         const borrow: UnaryExpr* = ExpressionNode::unary_of(e);
-        if (borrow != null && borrow.op.kind == TokenType::Amp) {
-            const place: string = this.calls.place_text(borrow.operand);
-            if (place.length() > 0) {
-                return if (dereferenced) { place } else { fmt::format("&%s", place).into_raw() };
-            }
-        }
-        const written: string = this.calls.place_text(e);
-        const shown: string = if (written.length() > 0) { written } else { placeholder };
-        return if (dereferenced) { fmt::format("*%s", shown).into_raw() } else { shown };
+        const borrows: boolean = borrow != null && borrow.op.kind == TokenType::Amp;
+        return WrittenOperand {
+            operand_type: ty, span: e.span, is_null: ExpressionNode::is_null_literal(e), place: this.calls.place_text(e),
+            borrowed: if (borrows) { this.calls.place_text(borrow.operand) } else { "" },
+        };
     }
+
+    private operator_refusals(&this) -> OperatorRefusals { return OperatorRefusals { ctx: this.ctx, checker: &this.checker }; }
+
+    private place_refusals(&this) -> PlaceRefusals { return PlaceRefusals { ctx: this.ctx }; }
 
     /// Reflected operator overloading for a PRIMITIVE left operand: `2 * vec`,
     /// where the user type is the RIGHT operand and the operator trait is
@@ -3268,15 +3009,6 @@ type struct SemaVisitor {
                 this.ctx.generic_registry.lang_item_shown(map.lang, this.ctx.intern_table),
                 name, op.to_string()), span);
         return true;
-    }
-
-    /// E0229 for a binary operation the checker refused, with its help line
-    /// when it gave one.
-    refuse_binary_operation(mut &this, refused: TypeCheckResult, span: SourceSpan) -> void {
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0229_INVALID_BINARY_OP, refused.error_message);
-        diag = diag.at(span);
-        if (refused.help.length() > 0) { diag = diag.help(refused.help); }
-        this.ctx.emit_diagnostic(diag);
     }
 
     /// An operator applied in a generic body to an operand that is still one
@@ -3370,43 +3102,17 @@ type struct SemaVisitor {
         return true;
     }
 
-    /// `operand`, a numeric constant (`is_constant_numeric_expr`) beside a
-    /// peer of type `peer` that is not one - the other operand of an
-    /// operation, or a sibling of a branch that produces a value - typed,
-    /// and returned as the expression it is typed as.  A bare literal takes
-    /// `peer`.  Any other constant is, when `by_value`, the literal of its
-    /// exact value typed as `operand_type_of_literal_value` says: `peer`
-    /// where `peer` holds the value, its default type otherwise.  Failing
-    /// that it takes `peer` only where `peer` is a narrow float (the
-    /// constant would otherwise settle on `f64`, and a mixed pair fails
-    /// module verification), a wide integer (it would otherwise compute at
-    /// `i32` and then widen, a conversion the source never asked for), or a
-    /// signed integer beside a negated literal; any other peer is left out,
-    /// so that `-1` cannot take an unsigned type and turn huge.
+    /// `operand`, a number made only of literals beside a peer of type
+    /// `peer` that is not one - the other operand of an operation, or a
+    /// sibling of a branch that produces a value - typed as
+    /// `LiteralRules::beside` says, and returned as the expression it is
+    /// typed as.
     resolve_constant_beside(mut &this, operand: mut ExpressionNode*, peer: TypeRef, by_value: boolean) -> mut ExpressionNode* {
         const saved_expected: TypeRef = this.state.expected_type;
-        mut typed: mut ExpressionNode* = operand;
-        if (is_numeric_literal_expr(operand)) {
-            if (peer.is_valid()) { this.state.expected_type = peer; }
-        } else {
-            const literal_type: Option<TypeRef> = if (by_value) {
-                this.literals.operand_type_of_literal_value(operand, peer)
-            } else { Option::None };
-            match (literal_type) {
-                Option::Some(operand_type) => {
-                    if (!LiteralResolver::is_bit_pattern(operand)) {
-                        typed = this.literals.literal_of_value(operand);
-                    }
-                    this.state.expected_type = operand_type;
-                }
-                Option::None => {
-                    if (is_narrow_float_type(this.arena, peer) || is_wide_int_type(this.arena, peer)
-                        || (is_negative_numeric_literal_expr(operand) && this.literals.is_signed_int_type(peer))) {
-                        this.state.expected_type = peer;
-                    }
-                }
-            }
-        }
+        const constant: WrittenConstant = LiteralResolver::constant_of(operand).unwrap();
+        const reading: ConstantReading = this.literals.rules().beside(&constant, peer, by_value, saved_expected);
+        const typed: mut ExpressionNode* = if (reading.by_value) { this.literals.literal_of_value(operand) } else { operand };
+        this.state.expected_type = reading.expected;
         this.resolve_expr(typed);
         this.state.expected_type = saved_expected;
         return typed;
@@ -3451,13 +3157,12 @@ type struct SemaVisitor {
                 // typed as an operand made only of literals is (below).
                 const saved_exp: TypeRef = this.state.expected_type;
                 this.state.expected_type = lhs;
-                if (bin.op.kind != TokenType::Equal && !right_is_lit) {
-                    match (this.literals.operand_type_of_literal_value(bin.right, lhs)) {
-                        Option::Some(operand_type) => {
-                            if (!LiteralResolver::is_bit_pattern(bin.right)) {
-                                bin.right = this.literals.literal_of_value(bin.right);
-                            }
-                            this.state.expected_type = operand_type;
+                if (bin.op.kind != TokenType::Equal) {
+                    match (LiteralResolver::constant_of(bin.right)) {
+                        Option::Some(constant) => {
+                            const reading: ConstantReading = this.literals.rules().stored_back(&constant, lhs);
+                            if (reading.by_value) { bin.right = this.literals.literal_of_value(bin.right); }
+                            this.state.expected_type = reading.expected;
                         }
                         Option::None => { }
                     }
@@ -3468,7 +3173,7 @@ type struct SemaVisitor {
                     this.literals.refuse_narrowing_constant(bin.right, lhs);
                 }
                 if (bin.op.kind != TokenType::Equal
-                    && this.refuse_negative_operand_of_unsigned(bin.op.kind, bin.left, lhs, bin.right, false, e.span)) {
+                    && this.refuse_negative_operand_of_unsigned(bin.op.kind.compound_base(), true, bin.left, lhs, bin.right, false, e.span)) {
                     return this.assignment_type(lhs);
                 }
             } else {
@@ -3526,14 +3231,7 @@ type struct SemaVisitor {
                 if (cres.success && !this.checker.can_assign(cres.result_type, lhs)) {
                     // `a += b` stores `a + b` back into `a`, so the sum's
                     // type, widened from `b`'s, must fit `a`.
-                    const stored: string = this.ctx.type_resolver.message_display(lhs);
-                    mut narrowing: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
-                        fmt::format("`%s` computes `%s`, which the `%s` it is stored into cannot hold for every value",
-                            bin.op.kind.to_string(), this.ctx.type_resolver.message_display(cres.result_type), stored));
-                    narrowing = narrowing.at(e.span);
-                    narrowing = narrowing.help(fmt::format("convert the right side with `as %s`, if a value that may change in the conversion is what is meant",
-                        stored).into_raw());
-                    this.ctx.emit_diagnostic(narrowing);
+                    this.operator_refusals().stored_narrower(base_op, cres.result_type, lhs, e.span);
                     return this.assignment_type(lhs);
                 }
                 if (cres.success) {
@@ -3555,7 +3253,7 @@ type struct SemaVisitor {
                     }
                     if (!overloaded
                         && !this.emit_operator_missing_impl(lhs, map, base_op, e.span)) {
-                        this.refuse_binary_operation(cres, e.span);
+                        this.operator_refusals().binary(&cres, e.span);
                     }
                 }
             }
@@ -3563,26 +3261,13 @@ type struct SemaVisitor {
         }
 
         if ((bin.op.kind == TokenType::Slash || bin.op.kind == TokenType::Percent) && is_zero_int_literal(bin.right)) {
-            this.ctx.emit_error_at(ErrorCode::E0226_DIVISION_BY_ZERO,
-                if (bin.op.kind == TokenType::Slash) { "division by zero" } else { "remainder with a zero divisor" }, e.span);
+            this.operator_refusals().division_by_zero(bin.op.kind, e.span);
         }
 
-        mut force_wide: TypeRef = TypeRef::invalid();
-        if (!this.literals.expected_type_is_int_type()) {
-            // The narrowest of i64 and u64 that holds the value, as for a
-            // single literal; a value neither holds keeps its literals' widths.
-            match (try_fold_const_integer(e)) {
-                Option::Some(folded) => {
-                    if (folded >= i64::MIN as i128 && folded <= i64::MAX as i128) {
-                        const mag: i128 = if (folded < 0) { 0 - folded } else { folded };
-                        if (mag > i32::MAX as i128) { force_wide = this.arena.get_i64(); }
-                    } else if (folded > 0 && folded <= u64::MAX as i128) {
-                        force_wide = this.arena.get_u64();
-                    }
-                }
-                Option::None => { }
-            }
-        }
+        const force_wide: TypeRef = match (try_fold_const_integer(e)) {
+            Option::Some(value) => { this.literals.rules().wide_type(value, this.state.expected_type) }
+            Option::None        => { TypeRef::invalid() }
+        };
         // A shift's result has its left operand's width, and the amount says
         // nothing about that width, so a constant shifted there takes the
         // integer type the result is expected to have instead of adopting the
@@ -3656,18 +3341,19 @@ type struct SemaVisitor {
             }
             return TypeRef::invalid();
         }
-        if (lhs.is_valid() && rhs.is_valid() && this.object_operand_checked(e, bin, lhs, rhs)) {
+        const refusals: OperatorRefusals = this.operator_refusals();
+        if (lhs.is_valid() && rhs.is_valid() && refusals.has_object(lhs, rhs)) {
+            refusals.beside_object(bin.op.kind, &this.written_operand(bin.left, lhs), &this.written_operand(bin.right, rhs), e.span);
             return if (bin.op.kind.yields_boolean()) { this.arena.get_bool() } else { TypeRef::invalid() };
         }
         if (lhs.is_valid() && rhs.is_valid()) {
             if (bin.op.kind.yields_boolean() && this.checker.comparison_of_unrelated(lhs, rhs)) {
-                this.ctx.emit_error_at(ErrorCode::E0200_TYPE_MISMATCH,
-                    fmt::format("cannot compare `%s` with `%s`: they are unrelated types",
-                        this.ctx.type_resolver.message_display(lhs),
-                        this.ctx.type_resolver.message_display(rhs)), e.span);
+                refusals.unrelated(lhs, rhs, e.span);
                 return this.arena.get_bool();
             }
-            if (this.reference_beside_address_refused(bin, lhs, rhs, e.span)) {
+            if (refusals.compares_reference_with_address(bin.op.kind, lhs, rhs)
+                    && !ExpressionNode::is_null_literal(bin.left) && !ExpressionNode::is_null_literal(bin.right)) {
+                refusals.reference_beside_address(bin.op.kind, &this.written_operand(bin.left, lhs), &this.written_operand(bin.right, rhs), e.span);
                 return this.arena.get_bool();
             }
             const result: TypeCheckResult = this.checker.check_binary_op(bin.op.kind, lhs, rhs);
@@ -3679,13 +3365,13 @@ type struct SemaVisitor {
                 if (map.valid && bin.desugared_call == null) {
                     // `check_binary_op` passes a comparison of two references,
                     // or of a reference with `null` (any other pointer was
-                    // refused, `reference_beside_address_refused`), as a
+                    // refused, `reference_beside_address`), as a
                     // `boolean` of their identity.  Two references compare the
                     // values they refer to instead, by the referent's
                     // implementation of the comparison's trait, and are refused
                     // where it has none (`referent_comparison_expr`); a `null`
                     // operand keeps the pointer null-check.
-                    const comparison: boolean = map.lang == LangItem::Eq || map.lang == LangItem::Ord;
+                    const comparison: boolean = map.compares();
                     const left_t: Type* = this.arena.lookup(lhs);
                     const right_t: Type* = this.arena.lookup(rhs);
                     const two_references: boolean = left_t != null && right_t != null
@@ -3705,14 +3391,7 @@ type struct SemaVisitor {
             }
             // Phase 1: `check_binary_op` rejected - a concrete user type with a
             // registered impl overloads; otherwise it is a genuine type error.
-            // `Eq` and `Ord` take their operand as `&This`, so a comparison
-            // with a pointer or a function on either side is answered by no
-            // implementation, and the checker's refusal is the error.
-            const left_kind: TypeKind = this.arena.lookup(lhs).kind;
-            const right_kind: TypeKind = this.arena.lookup(rhs).kind;
-            const beside_address: boolean = (map.lang == LangItem::Eq || map.lang == LangItem::Ord)
-                && (left_kind == TypeKind::Pointer || right_kind == TypeKind::Pointer
-                    || left_kind == TypeKind::Function || right_kind == TypeKind::Function);
+            const beside_address: boolean = refusals.compares_with_address(bin.op.kind, lhs, rhs);
             if (map.valid && bin.desugared_call == null && !beside_address) {
                 const de: mut ExpressionNode* = this.operator_overload_expr(
                     bin.left, lhs, bin.right, map, bin.op, e.span, true);
@@ -3730,13 +3409,14 @@ type struct SemaVisitor {
             }
             if (beside_address) {
                 mut refused: TypeCheckResult = result;
-                refused.help = this.value_beside_address_help(bin, lhs, rhs, map);
-                this.refuse_binary_operation(refused, e.span);
+                refused.help = refusals.value_beside_address_help(bin.op.kind, &this.written_operand(bin.left, lhs),
+                    &this.written_operand(bin.right, rhs));
+                refusals.binary(&refused, e.span);
             } else {
                 const negative_refused: boolean = !is_shift && !bin.op.kind.yields_boolean()
-                    && (this.refuse_negative_operand_of_unsigned(bin.op.kind, bin.left, lhs, bin.right, false, e.span)
-                        || this.refuse_negative_operand_of_unsigned(bin.op.kind, bin.right, rhs, bin.left, true, e.span));
-                if (!negative_refused) { this.refuse_binary_operation(result, e.span); }
+                    && (this.refuse_negative_operand_of_unsigned(bin.op.kind, false, bin.left, lhs, bin.right, false, e.span)
+                        || this.refuse_negative_operand_of_unsigned(bin.op.kind, false, bin.right, rhs, bin.left, true, e.span));
+                if (!negative_refused) { refusals.binary(&result, e.span); }
             }
             // A refused operation computes no value, so what holds it
             // reports nothing more; a comparison is still a `boolean`.
@@ -3750,208 +3430,62 @@ type struct SemaVisitor {
         return TypeRef::invalid();
     }
 
-    /// Refuse (E0464) a shift of an integer of type `shifted` whose amount
-    /// folds to a constant at or above that type's width, or below zero:
-    /// the run-time check before the shift fails whenever it runs, so the
-    /// program is refused where it is written.  An amount the constant
-    /// environment cannot fold is left to that check.
+    /// Refuse a shift of an integer of type `shifted` whose amount folds to
+    /// a constant the shift does not take (`OperatorRefusals::shift_amount`).
+    /// An amount the constant environment cannot fold is left to the
+    /// run-time check before the shift.
     refuse_constant_shift_out_of_range(&this, op: TokenType, shifted: TypeRef, amount: ExpressionNode*) -> void {
         if (op != TokenType::LessLess && op != TokenType::GreaterGreater) { return; }
-        const t: Type* = this.arena.lookup(shifted);
-        if (t == null || t.kind != TypeKind::Int || amount == null) { return; }
-        const folded: Option<FoldedInteger> =
-            ConstEval::new(this.ctx.const_table, this.ctx.intern_table, null).fold(amount);
-        if (folded.is_none()) { return; }
-        const value: FoldedInteger = folded.unwrap();
-        const width: u64 = t.int_kind().bit_width();
-        if (!value.negative && value.bits < width as u128) { return; }
-        const shown: string = value.to_decimal_string();
-        const type_name: string = this.ctx.type_resolver.message_display(shifted);
-        if (value.negative) {
-            this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0464_SHIFT_OUT_OF_RANGE,
-                fmt::format("shift amount %s is negative", shown))
-                .at_with_label(amount.span, "this shift always panics")
-                .help_with_example(
-                    "a negative amount does not shift the other way; shift the other way by its distance",
-                    fmt::format("%s %s", if (op == TokenType::LessLess) { ">>" } else { "<<" },
-                        value.magnitude().to_string().into_raw())));
-            return;
+        match (ConstEval::new(this.ctx.const_table, this.ctx.intern_table, null).fold(amount)) {
+            Option::Some(value) => { this.operator_refusals().shift_amount(op, shifted, value, amount.span); }
+            Option::None        => { }
         }
-        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0464_SHIFT_OUT_OF_RANGE,
-            fmt::format("shift amount %s is not less than the width of `%s` (%s)",
-                shown, type_name, width.to_string().into_raw()))
-            .at_with_label(amount.span, "this shift always panics")
-            .help(fmt::format("a `%s` shifts by 0 to %s", type_name, (width - 1).to_string().into_raw()));
-        // Every bit shifted out leaves 0, except a signed value shifted right,
-        // which leaves its sign.
-        if (op == TokenType::LessLess || !t.int_kind().is_signed()) {
-            this.ctx.emit_diagnostic(refusal.help_with_example(
-                "where every bit is meant to be shifted out, write the result directly", "0"));
-            return;
-        }
-        this.ctx.emit_diagnostic(refusal);
     }
 
-    /// Refuse an operation `op` - a compound assignment (E0200) or a binary
-    /// operator (E0229) - between `unsigned_operand`, of the unsigned type
-    /// `unsigned_type`, and `negative`, a negative number made by arithmetic
-    /// on literals (`b += -1`, `x + (0 - 1)`): the number keeps its default
-    /// type, since no unsigned type holds it, and adopting the unsigned type
-    /// would make it a huge value that overflows where the written arithmetic
-    /// does not.  `negative_first` when `negative` is the left operand.  The
-    /// help writes the operation the program can mean.  True when it reported.
-    refuse_negative_operand_of_unsigned(mut &this, op: TokenType, unsigned_operand: ExpressionNode*, unsigned_type: TypeRef,
+    /// Refuse an operation `op` between `unsigned_operand`, of type
+    /// `unsigned_type`, and `negative` where that is a negative number made
+    /// only of literals and the type is unsigned
+    /// (`OperatorRefusals::negative_beside_unsigned`); true when it reported.
+    refuse_negative_operand_of_unsigned(&this, op: TokenType, compound: boolean, unsigned_operand: ExpressionNode*, unsigned_type: TypeRef,
                                         negative: ExpressionNode*, negative_first: boolean, span: SourceSpan) -> boolean {
-        const target: Type* = this.arena.lookup(unsigned_type);
-        if (target == null || target.kind != TypeKind::Int || target.int_kind().is_signed()) { return false; }
-        match (this.literals.operand_type_of_literal_value(negative, unsigned_type)) {
-            Option::Some(operand_type) => { if (operand_type.is_valid()) { return false; } }
+        match (LiteralResolver::constant_of(negative)) {
+            Option::Some(constant) => {
+                const refusals: OperatorRefusals = this.operator_refusals();
+                if (!refusals.is_negative_beside_unsigned(&constant, unsigned_type)) { return false; }
+                refusals.negative_beside_unsigned(op, compound, this.calls.place_text(unsigned_operand), unsigned_type, &constant,
+                    negative_first, span);
+                return true;
+            }
             Option::None => { return false; }
         }
-        const folded: Option<i128> = try_fold_const_integer(negative);
-        if (folded.is_none() || folded.unwrap() >= 0) { return false; }
-        const compound: boolean = op.is_assignment_op();
-        const base: TokenType = if (compound) { op.compound_base() } else { op };
-        const value: string = folded.unwrap().to_string().into_raw();
-        const magnitude: i128 = 0 - folded.unwrap();
-        const shown_magnitude: string = magnitude.to_string().into_raw();
-        const type_name: string = this.ctx.type_resolver.message_display(unsigned_type);
-        const written: string = this.calls.place_text(unsigned_operand);
-        const place: string = if (written.length() > 0) { written } else { "value" };
-        mut refusal: Diagnostic = Diagnostic::error(
-            if (compound) { ErrorCode::E0200_TYPE_MISMATCH } else { ErrorCode::E0229_INVALID_BINARY_OP },
-            fmt::format("`%s` on a `%s` takes `%s`, a negative value no `%s` holds",
-                op.to_string(), type_name, value, type_name));
-        refusal = refusal.at_with_label(span, "a negative value beside an unsigned operand");
-        // The operation written with the magnitude: `b -= 1` for `b += -1`,
-        // `x - 1` for `x + -1`.  A negative value a number is subtracted
-        // from has no such form.
-        mut opposite: TokenType = match (base) {
-            TokenType::Plus           => { TokenType::Minus }
-            TokenType::Minus          => { TokenType::Plus }
-            TokenType::LessLess       => { TokenType::GreaterGreater }
-            TokenType::GreaterGreater => { TokenType::LessLess }
-            _                         => { TokenType::Unknown }
-        };
-        if (negative_first && base == TokenType::Minus) { opposite = TokenType::Unknown; }
-        if (opposite != TokenType::Unknown) {
-            const verb: string = match (opposite) {
-                TokenType::Minus    => { "subtract" }
-                TokenType::Plus     => { "add" }
-                TokenType::LessLess => { "shift left by" }
-                _                   => { "shift right by" }
-            };
-            refusal = refusal.help_with_example(fmt::format("to %s %s, write", verb, shown_magnitude),
-                if (compound) { fmt::format("%s %s= %s", place, opposite.to_string(), shown_magnitude) }
-                else { fmt::format("%s %s %s", place, opposite.to_string(), shown_magnitude) });
-        } else if (base == TokenType::Amp || base == TokenType::Pipe || base == TokenType::Caret) {
-            // A complement beside the unsigned operand is its bit pattern.
-            const complement: string = (magnitude - 1).to_string().into_raw();
-            refusal = refusal.help_with_example(
-                fmt::format("for the bits of %s at `%s`'s width, write its complement", value, type_name),
-                fmt::format("%s %s ~%s", place, op.to_string(), complement));
-        } else if (base == TokenType::Star) {
-            refusal = refusal.help_with_example(
-                fmt::format("where the wrapped product is meant, say so: `wrapping_multiply` by the bit pattern of %s wraps in every profile", value),
-                if (compound) { fmt::format("%s = %s.wrapping_multiply(%s as %s)", place, place, value, type_name) }
-                else { fmt::format("%s.wrapping_multiply(%s as %s)", place, value, type_name) });
-        } else {
-            // The narrowest signed type holding every value of the target;
-            // a 128-bit target has none, so its sign is computed in `i128`.
-            const bits: u64 = target.int_kind().bit_width();
-            const signed_width: string = (if (bits >= 64) { 128 as u64 } else { bits * 2 }).to_string().into_raw();
-            const signed_operand: string = fmt::format("(%s as i%s)", place, signed_width).into_raw();
-            const operation: string = if (negative_first) { fmt::format("%s %s %s", value, base.to_string(), signed_operand).into_raw() }
-                else { fmt::format("%s %s %s", signed_operand, base.to_string(), value).into_raw() };
-            refusal = refusal.help_with_example(
-                fmt::format("to compute with the sign, convert to `i%s`", signed_width),
-                if (compound) { fmt::format("%s = (%s) as %s", place, operation, type_name) } else { fmt::format("%s", operation) });
-        }
-        this.ctx.emit_diagnostic(refusal);
-        return true;
     }
 
-    /// Refuse (E0465) an integer `+`, `-`, `*` or `/`, or a negation (`left`
-    /// null), of type `result` whose operands fold to constants and whose
-    /// true result `result` does not hold: it overflows whenever it runs, a
-    /// panic where the build checks for overflow and a wrapped value where it
-    /// does not, so it is refused in every profile.  A `%` is refused where
-    /// the division it is the remainder of overflows (`i32::MIN % -1`): its
-    /// true value 0 fits, but computing it panics in every profile.  An
-    /// operand its own type does not hold was refused where it was
-    /// computed, so it reports nothing more here; a division by a constant
-    /// zero is no overflow.
+    /// Refuse an integer operation `e`, `op` on `left` and `right` or the
+    /// negation of `right` (`left` null), of type `result`, whose operands
+    /// fold to constants and whose true result `result` does not hold
+    /// (`OperatorRefusals::overflow`).
     refuse_constant_overflow(&this, e: ExpressionNode*, op: TokenType, left: ExpressionNode*, right: ExpressionNode*,
                              result: TypeRef) -> void {
-        if (op != TokenType::Plus && op != TokenType::Minus && op != TokenType::Star && op != TokenType::Slash
-            && op != TokenType::Percent) { return; }
-        const t: Type* = this.arena.lookup(result);
-        if (t == null || t.kind != TypeKind::Int) { return; }
+        const refusals: OperatorRefusals = this.operator_refusals();
+        if (!refusals.can_overflow(op, result)) { return; }
         // An expression made only of literals, stored where an integer is
         // expected, is its exact value, which the literal rule judges whole
         // against the place's type (E0010).
-        const expected: Type* = if (this.state.expected_type.is_valid()) { this.arena.lookup(this.state.expected_type) } else { null };
-        if (is_constant_numeric_expr(e) && expected != null && expected.kind == TypeKind::Int) { return; }
+        if (is_constant_numeric_expr(e) && this.literals.expected_type_is_int_type()) { return; }
         const evaluator: ConstEval = ConstEval::new(this.ctx.const_table, this.ctx.intern_table, null);
         const operands: [ExpressionNode*] = if (left == null) { [right] } else { [left, right] };
-        mut values: [FoldedInteger] = [];
+        mut values: [ConstantValue] = [];
+        mut types: [TypeRef] = [];
         for (mut i: i64 = 0; i < operands.length(); i++) {
-            const operand_type: Type* = this.arena.lookup(operands[i].resolved_type);
-            if (operand_type == null || operand_type.kind != TypeKind::Int) { return; }
-            // An operand that overflowed was refused where it was computed.
             match (evaluator.fold_value(operands[i])) {
-                Option::Some(folded) => {
-                    const operand: ConstantValue = folded.in_type(operand_type.int_kind().to_string());
-                    if (operand.overflow.is_some() || !operand.held()) { return; }
-                    values.push(operand.value);
-                }
-                Option::None => { return; }
+                Option::Some(folded) => { values.push(folded); }
+                Option::None         => { return; }
             }
+            types.push(operands[i].resolved_type);
         }
-        const width: u64 = t.int_kind().bit_width();
-        const signed: boolean = t.int_kind().is_signed();
-        // A remainder is computed by the division it is the remainder of,
-        // so that division's quotient is what must be held.
-        const remainder: boolean = op == TokenType::Percent;
-        const computed: Option<FoldedInteger> = if (left == null) { values[0].negate() }
-            else { values[0].apply(if (remainder) { TokenType::Slash } else { op }, values[1]) };
-        if ((op == TokenType::Slash || remainder) && computed.is_none()) { return; }
-        if (computed.is_some() && computed.unwrap().held_in(width, signed)) { return; }
-
-        const intern: InternTable* = this.ctx.intern_table;
-        const type_name: string = this.ctx.type_resolver.message_display(result);
-        const overflowed: ConstantOverflow = ConstantOverflow::of(&SyntaxOperation { node: e, intern: intern }, op,
-            if (left == null) { Option::None } else { Option::Some(values[0]) }, values[values.length() - 1], type_name, t.int_kind());
-        mut refusal: Diagnostic = overflowed.refusal("whenever it runs, so it is refused in every profile");
-        if (remainder) {
-            this.ctx.emit_diagnostic(refusal);
-            return;
-        }
-        // A wrapped value is said so with the method that wraps in every
-        // profile, on a receiver of the expression's own type.
-        if (op != TokenType::Slash) {
-            const receiver_expression: ExpressionNode* = if (left == null) { right } else { left };
-            const named: boolean = ExpressionNode::identifier_of(receiver_expression) != null
-                || ExpressionNode::scope_resolution_of(receiver_expression) != null
-                || ExpressionNode::cast_of(receiver_expression) != null;
-            const receiver: string = if (named && receiver_expression.resolved_type == result) {
-                ExpressionNode::spell(receiver_expression, intern)
-            } else {
-                fmt::format("(%s as %s)", ExpressionNode::spell_operand(receiver_expression, intern), type_name).into_raw()
-            };
-            const method: string = if (left == null) { "wrapping_negate" } else {
-                match (op) {
-                    TokenType::Plus => { "wrapping_add" }
-                    TokenType::Star => { "wrapping_multiply" }
-                    _               => { "wrapping_subtract" }
-                }
-            };
-            refusal = refusal.help_with_example(
-                fmt::format("where the wrapped value is meant, say so: `%s` wraps in every profile", method),
-                if (left == null) { fmt::format("%s.%s()", receiver, method) }
-                else { fmt::format("%s.%s(%s)", receiver, method, ExpressionNode::spell(right, intern)) });
-        }
-        this.ctx.emit_diagnostic(refusal);
+        const named: boolean = ExpressionNode::identifier_of(operands[0]) != null
+            || ExpressionNode::scope_resolution_of(operands[0]) != null || ExpressionNode::cast_of(operands[0]) != null;
+        refusals.overflow(&SyntaxOperation { node: e, intern: this.ctx.intern_table }, op, &values, &types, named, result);
     }
 
     /// Whether a binary operation is decided by the pointer rules alone,
@@ -3972,28 +3506,10 @@ type struct SemaVisitor {
         return !this.symbolic.symbolic_type_unresolved(ty);
     }
 
-    /// `d`, a change to the binding `sym` (spelled `name`) that was declared
-    /// without `mut`, with its declaration labelled and the fix that declares
-    /// it `mut`; `d` unchanged when the binding has no declaration to edit.
-    /// Every change to one binding is the problem of how it is declared, so
-    /// the diagnostics the fix settles are one report.
-    with_mut_binding_fix(&this, d: Diagnostic, sym: SymbolID, name: string) -> Diagnostic {
-        const kw: SourceSpan = this.scopes.kw_span_of(sym);
-        if (!kw.has_location()) { return d.clone(); }
-        // The anchor is the `const` that `mut` replaces, or the zero-width
-        // point before a parameter where `mut ` is inserted.
-        const replaces: boolean = kw.end_col > kw.start_col;
-        mut r: Diagnostic = d.also_at(kw, if (replaces) { "declared `const` here" } else { "declared here without `mut`" });
-        r = r.suggest(Suggestion::machine_applicable(kw, if (replaces) { "mut" } else { "mut " },
-            fmt::format("make `%s` mutable", name)));
-        return r.caused_by(fmt::format("binding:%s:%u:%u", kw.file, kw.start_line, kw.start_col),
-            fmt::format("`%s` is changed, but it is declared without `mut`", name));
-    }
-
     /// The operand `written` that `op`, an assignment, `++` or `--`,
-    /// stores into: refused (E0232) where it is a value and not a place,
-    /// since a value has nowhere to store, and where it is a place its
-    /// binding or the indirection it is reached through does not let write.
+    /// stores into: refused where it is a value and not a place
+    /// (`PlaceRefusals::not_a_place`), and where it is a place its binding
+    /// or the indirection it is reached through does not let write.
     check_written_place(mut &this, written: ExpressionNode*, op: TokenType) -> void {
         if (written == null) { return; }
         if (this.is_place(written)) {
@@ -4018,14 +3534,7 @@ type struct SemaVisitor {
             ExprKind::ArrayAccess(_)  => { "an element of a value no variable holds" }
             _                    => { "a computed value" }
         };
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0232_INVALID_ASSIGNMENT_TARGET,
-            if (op.is_assignment_op()) {
-                fmt::format("cannot assign to %s; the left-hand side of an assignment must be a place (variable, field, or index)", what)
-            } else {
-                fmt::format("cannot apply `%s` to %s; its operand must be a place (variable, field, or index)", op.to_string(), what)
-            });
-        d = d.at_with_label(written.span, "a value, with nowhere to store");
-        this.ctx.emit_diagnostic(d);
+        this.place_refusals().not_a_place(what, if (op.is_assignment_op()) { "" } else { op.to_string() }, written.span);
     }
 
     /// Whether `e` names storage the program can store into: a variable, a
@@ -4064,20 +3573,13 @@ type struct SemaVisitor {
             if (this.names_receiver(id)) { return; }
             const sym: SymbolID = id.res.local_sym();
             if (this.scopes.is_mutable(sym)) { return; }
-            const name_str: string = this.intern.resolve(id.name);
-            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0218_IMMUTABLE_ASSIGNMENT,
-                fmt::format("cannot assign to immutable variable `%s`", name_str));
-            diag = diag.at_with_label(lhs.span, "this binding is immutable");
-            if (!this.scopes.kw_span_of(sym).has_location()) {
-                diag = diag.with_note("declare the binding with `mut` instead of `const` to allow reassignment");
-            }
-            this.ctx.diagnostics.emit(this.with_mut_binding_fix(diag, sym, name_str));
+            this.place_refusals().immutable_binding(this.intern.resolve(id.name), this.scopes.kw_span_of(sym), lhs.span);
             return;
         }
         const ma: MemberAccessExpr* = ExpressionNode::member_access_of(lhs);
         if (ma != null) {
             if (ma.object == null) { return; }
-            const through: Option<PlaceAccess> = this.indirection_access(ma.object);
+            const through: Option<PlaceAccess<ExpressionNode*>> = this.indirection_access(ma.object);
             if (through.is_some()) {
                 this.refuse_read_only_write(through.unwrap(), lhs.span);
                 return;
@@ -4090,7 +3592,7 @@ type struct SemaVisitor {
         const aa: ArrayAccessExpr* = ExpressionNode::array_access_of(lhs);
         if (aa != null) {
             if (aa.array == null) { return; }
-            const through: Option<PlaceAccess> = this.index_access(aa.array);
+            const through: Option<PlaceAccess<ExpressionNode*>> = this.index_access(aa.array);
             if (through.is_some()) {
                 this.refuse_read_only_write(through.unwrap(), lhs.span);
                 return;
@@ -4106,7 +3608,7 @@ type struct SemaVisitor {
         // so that value is the place written.
         const read: ExpressionNode* = this.trait_read_receiver(lhs);
         if (read != null) {
-            const through: Option<PlaceAccess> = this.indirection_access(read);
+            const through: Option<PlaceAccess<ExpressionNode*>> = this.indirection_access(read);
             if (through.is_some()) {
                 this.refuse_read_only_write(through.unwrap(), lhs.span);
                 return;
@@ -4117,7 +3619,7 @@ type struct SemaVisitor {
             return;
         }
         if (un.desugared_call == null) {
-            const through: Option<PlaceAccess> = this.dereference_access(un.operand);
+            const through: Option<PlaceAccess<ExpressionNode*>> = this.dereference_access(un.operand);
             if (through.is_some()) {
                 this.refuse_read_only_write(through.unwrap(), lhs.span);
             }
@@ -4345,12 +3847,14 @@ type struct SemaVisitor {
     /// makes it read-only: a `&this` receiver, or a read-only pointer
     /// dereferenced.  A `const` binding is left to E0218, asked of the
     /// binding itself.
-    refuses_held_write(mut &this, holder: ExpressionNode*, span: SourceSpan) -> boolean {
-        const held: PlaceAccess = this.place_access(holder);
+    refuses_held_write(&this, holder: ExpressionNode*, span: SourceSpan) -> boolean {
+        const held: PlaceAccess<ExpressionNode*> = this.place_access(holder);
         return match (held) {
-            PlaceAccess::Borrow(_)          => { this.refuse_read_only_write(held, span); true }
-            PlaceAccess::ReadOnlyPointer(_) => { this.refuse_read_only_write(held, span); true }
-            _                               => { false }
+            PlaceAccess::ReadOnly(cause, _) => {
+                if (cause != ReadOnlyCause::ConstBinding) { this.refuse_read_only_write(held, span); }
+                cause != ReadOnlyCause::ConstBinding
+            }
+            PlaceAccess::Writable => { false }
         };
     }
 
@@ -4360,24 +3864,24 @@ type struct SemaVisitor {
     /// pointer and `p.x` with `p: const Foo*` is read-only; a place reached
     /// through none is as writable as the binding holding it.  A value no
     /// binding holds - a call's result, a literal - is the program's own.
-    place_access(&this, place: ExpressionNode*) -> PlaceAccess {
+    place_access(&this, place: ExpressionNode*) -> PlaceAccess<ExpressionNode*> {
         if (place == null) { return PlaceAccess::Writable; }
         const id: IdentifierExpr* = ExpressionNode::identifier_of(place);
         if (id != null) {
             if (this.names_receiver(id)) {
-                if (this.state.this_is_by_ref && !this.state.this_is_mut) { return PlaceAccess::Borrow(place); }
+                if (this.state.this_is_by_ref && !this.state.this_is_mut) { return PlaceAccess::ReadOnly(ReadOnlyCause::Borrow, place); }
                 return PlaceAccess::Writable;
             }
             const sym: SymbolID = id.res.local_sym();
             if (!sym.is_valid() || this.scopes.is_mutable(sym)) { return PlaceAccess::Writable; }
-            return PlaceAccess::ConstBinding(place);
+            return PlaceAccess::ReadOnly(ReadOnlyCause::ConstBinding, place);
         }
         const ma: MemberAccessExpr* = ExpressionNode::member_access_of(place);
         if (ma != null) { return this.access_within(ma.object); }
         const aa: ArrayAccessExpr* = ExpressionNode::array_access_of(place);
         if (aa != null) {
             if (aa.array == null) { return PlaceAccess::Writable; }
-            const through: Option<PlaceAccess> = this.index_access(aa.array);
+            const through: Option<PlaceAccess<ExpressionNode*>> = this.index_access(aa.array);
             if (through.is_some()) { return through.unwrap(); }
             return this.place_access(aa.array);
         }
@@ -4385,7 +3889,7 @@ type struct SemaVisitor {
         if (read != null) { return this.access_within(read); }
         const un: UnaryExpr* = ExpressionNode::unary_of(place);
         if (un != null && un.op.kind == TokenType::Star && un.desugared_call == null && un.operand != null) {
-            const through: Option<PlaceAccess> = this.dereference_access(un.operand);
+            const through: Option<PlaceAccess<ExpressionNode*>> = this.dereference_access(un.operand);
             if (through.is_some()) { return through.unwrap(); }
         }
         return PlaceAccess::Writable;
@@ -4393,202 +3897,88 @@ type struct SemaVisitor {
 
     /// What stops a place inside `holder` being written: the last
     /// indirection of `holder`'s type, or `holder` itself where it is none.
-    access_within(&this, holder: ExpressionNode*) -> PlaceAccess {
+    access_within(&this, holder: ExpressionNode*) -> PlaceAccess<ExpressionNode*> {
         if (holder == null) { return PlaceAccess::Writable; }
-        const through: Option<PlaceAccess> = this.indirection_access(holder);
+        const through: Option<PlaceAccess<ExpressionNode*>> = this.indirection_access(holder);
         if (through.is_some()) { return through.unwrap(); }
         return this.place_access(holder);
     }
 
-    /// How writable a place reached through the value `through` is, decided
-    /// by `through`, or none when its type is no indirection.  The last
-    /// indirection before the value decides: `&T`, `const T*` and
-    /// `virtual &Trait` read, `mut &T`, `T*`, `virtual mut &Trait` and
-    /// `virtual Trait*` write.
-    indirection_access(&this, through: ExpressionNode*) -> Option<PlaceAccess> {
+    /// How writable a place reached through the value `through` is, or none
+    /// when its type is no indirection (`PlaceAccess::through`).
+    indirection_access(&this, through: ExpressionNode*) -> Option<PlaceAccess<ExpressionNode*>> {
         return this.access_through_indirections(through, false);
     }
 
     /// How writable the place `*pointer` is, or none when `pointer`'s type
-    /// is no indirection.  A `*` strips one level, so only the outermost
-    /// indirection decides: `*p = q` with `p: (&Node)*` writes the borrow
-    /// the pointer points at, and with `p: &(Node*)` writes through the
-    /// read-only borrow.
-    dereference_access(&this, pointer: ExpressionNode*) -> Option<PlaceAccess> {
+    /// is no indirection.
+    dereference_access(&this, pointer: ExpressionNode*) -> Option<PlaceAccess<ExpressionNode*>> {
         return this.access_through_indirections(pointer, true);
     }
 
     /// How writable an element of `array` is, or none when its type is no
-    /// indirection.  Indexing a pointer reads through that pointer alone -
-    /// `p[i]` is `*(p + i)` - so its own level decides, whatever the
-    /// element points at and whatever borrow holds the pointer: `p[0] = q`
-    /// with `p: (const u8*)*` writes the writable outer level.  A `string`
-    /// is a read-only pointer to its bytes, so `s[i]` is never written.  Any
-    /// other indexed value is reached through its indirections as a member is.
-    index_access(&this, array: ExpressionNode*) -> Option<PlaceAccess> {
-        mut walk: Type* = this.arena.lookup(array.resolved_type);
-        while (walk != null && walk.kind == TypeKind::Reference) {
-            walk = this.arena.lookup(walk.as_reference().referent);
-        }
-        if (walk != null && walk.kind == TypeKind::Pointer) {
-            return Option::Some(if (walk.as_pointer().const_pointee) { PlaceAccess::ReadOnlyPointer(array) } else { PlaceAccess::Writable });
-        }
-        if (walk != null && walk.kind == TypeKind::String) {
-            return Option::Some(PlaceAccess::ReadOnlyPointer(array));
-        }
-        return this.indirection_access(array);
+    /// indirection (`PlaceAccess::element_of`).  One of a view `a[r]` is
+    /// reached through the view, as a member of it is.
+    index_access(&this, array: ExpressionNode*) -> Option<PlaceAccess<ExpressionNode*>> {
+        if (this.view_receiver(array) != null) { return this.indirection_access(array); }
+        return PlaceAccess::<ExpressionNode*>::element_of(this.arena, array.resolved_type, array);
     }
 
-    /// The walk `indirection_access` and `dereference_access` share: the
-    /// access the last indirection of `through`'s type gives, or the first
-    /// one's when `outermost_only`.
-    access_through_indirections(&this, through: ExpressionNode*, outermost_only: boolean) -> Option<PlaceAccess> {
-        // A view `a[r]` is written as `a.view_mutable(r)`, so a place
-        // reached through it is exactly as writable as `a`, whatever its
-        // read view's type says.
+    /// What `indirection_access` and `dereference_access` share.  A view
+    /// `a[r]` is written as `a.view_mutable(r)`, so a place reached through
+    /// it is exactly as writable as `a`, whatever its read view's type says.
+    access_through_indirections(&this, through: ExpressionNode*, outermost_only: boolean) -> Option<PlaceAccess<ExpressionNode*>> {
         const viewed: ExpressionNode* = this.view_receiver(through);
         if (viewed != null) { return Option::Some(this.access_within(viewed)); }
-        mut last: Option<PlaceAccess> = Option::None;
-        mut walk: Type* = this.arena.lookup(through.resolved_type);
-        while (walk != null) {
-            match (walk.kind) {
-                TypeKind::Pointer => {
-                    const pt: PointerType* = walk.as_pointer();
-                    last = Option::Some(if (pt.const_pointee) { PlaceAccess::ReadOnlyPointer(through) } else { PlaceAccess::Writable });
-                    if (outermost_only) { return last; }
-                    walk = this.arena.lookup(pt.pointee);
-                }
-                TypeKind::Reference => {
-                    const rt: ReferenceType* = walk.as_reference();
-                    last = Option::Some(if (rt.is_mutable()) { PlaceAccess::Writable } else { PlaceAccess::Borrow(through) });
-                    if (outermost_only) { return last; }
-                    walk = this.arena.lookup(rt.referent);
-                }
-                TypeKind::Object => {
-                    if (walk.as_object().form == ObjectForm::Borrowed) { return Option::Some(PlaceAccess::Borrow(through)); }
-                    return Option::Some(PlaceAccess::Writable);
-                }
-                TypeKind::InstantiatedType => {
-                    const inst: InstantiatedType* = walk.as_instantiated();
-                    if (!inst.has_resolved_type()) { return last; }
-                    walk = this.arena.lookup(inst.resolved_type);
-                }
-                TypeKind::String => {
-                    // A `string` is a read-only pointer to bytes, which only
-                    // a `*` reaches; it has no member to reach through it.
-                    if (outermost_only) { return Option::Some(PlaceAccess::ReadOnlyPointer(through)); }
-                    return last;
-                }
-                _ => { return last; }
-            }
-        }
-        return last;
+        return PlaceAccess::<ExpressionNode*>::through(this.arena, through.resolved_type, through, outermost_only);
     }
 
     /// E0250 where a place is assigned while `access` says it is read-only;
     /// nothing when it is writable.
-    refuse_read_only_write(mut &this, access: PlaceAccess, span: SourceSpan) -> void {
-        if (access.is_writable()) { return; }
-        this.ctx.emit_diagnostic(this.read_only_report(ErrorCode::E0250_WRITE_THROUGH_READ_ONLY,
-            access, span, "assign to", "written through", "written to"));
+    refuse_read_only_write(&this, access: PlaceAccess<ExpressionNode*>, span: SourceSpan) -> void {
+        match (access) {
+            PlaceAccess::ReadOnly(cause, by) => { this.place_refusals().write(cause, &this.deciding_expression(by), span); }
+            PlaceAccess::Writable            => { }
+        }
     }
 
     /// E0250 where a `mut &this` method is called on a place `access` says
     /// is read-only; nothing when it is writable.
-    refuse_read_only_call(mut &this, access: PlaceAccess, span: SourceSpan) -> void {
-        if (access.is_writable()) { return; }
-        this.ctx.emit_diagnostic(this.read_only_report(ErrorCode::E0250_WRITE_THROUGH_READ_ONLY,
-            access, span, "call a `mut &this` method on",
-            "`mut &this` method called through", "`mut &this` method called on"));
+    refuse_read_only_call(&this, access: PlaceAccess<ExpressionNode*>, span: SourceSpan) -> void {
+        match (access) {
+            PlaceAccess::ReadOnly(cause, by) => { this.place_refusals().call(cause, &this.deciding_expression(by), span); }
+            PlaceAccess::Writable            => { }
+        }
     }
 
     /// E0251 where a writable borrow or pointer is taken of a place while
     /// `access` says it is read-only; nothing when it is writable.
-    refuse_read_only_borrow(mut &this, access: PlaceAccess, span: SourceSpan) -> void {
-        if (access.is_writable()) { return; }
-        this.ctx.emit_diagnostic(this.read_only_report(ErrorCode::E0251_READ_ONLY_FOR_WRITABLE,
-            access, span, "take a writable borrow of",
-            "borrowed for writing through", "borrowed for writing from"));
+    refuse_read_only_borrow(&this, access: PlaceAccess<ExpressionNode*>, span: SourceSpan) -> void {
+        match (access) {
+            PlaceAccess::ReadOnly(cause, by) => { this.place_refusals().borrow(cause, &this.deciding_expression(by), span); }
+            PlaceAccess::Writable            => { }
+        }
     }
 
-    /// The report of a write (`what`) to a place that `access` makes
-    /// read-only, naming the expression that decides it.  The place's label
-    /// says what made it read-only: `done_through` and the read-only borrow
-    /// or pointer it is reached through, or `done_to` and the `const`
-    /// binding holding it.
-    read_only_report(&this, code: ErrorCode, access: PlaceAccess, span: SourceSpan,
-                     what: string, done_through: string, done_to: string) -> Diagnostic {
-        const holder: ExpressionNode* = access.decided_by();
-        const id: IdentifierExpr* = ExpressionNode::identifier_of(holder);
-        mut through: string = "";
-        mut read_only: string = "";
-        if (this.names_receiver(id)) {
-            through = "the `&this` receiver";
-            read_only = "the read-only `&this`";
-        } else {
-            // A dereference names the pointer it reads through.
-            const un: UnaryExpr* = ExpressionNode::unary_of(holder);
-            const shown: TypeRef = if (un != null && un.operand != null) { un.operand.resolved_type } else { holder.resolved_type };
-            through = fmt::format("`%s`", this.ctx.type_resolver.message_display(shown)).into_raw();
-            read_only = fmt::format("the read-only %s", through).into_raw();
-        }
-        const message: string = match (access) {
-            PlaceAccess::ConstBinding(_) => { fmt::format("cannot %s a place held by a `const` binding", what).into_raw() }
-            _ => { fmt::format("cannot %s a place reached through %s, which is read-only", what, through).into_raw() }
+    /// `by`, which makes a place read-only, as the report of it writes it.
+    private deciding_expression(&this, by: ExpressionNode*) -> DecidingExpression {
+        const id: IdentifierExpr* = ExpressionNode::identifier_of(by);
+        const prefixed: UnaryExpr* = ExpressionNode::unary_of(by);
+        const dereferences: boolean = prefixed != null && prefixed.op.kind == TokenType::Star && prefixed.operand != null;
+        const receiver: boolean = this.names_receiver(id);
+        const method: FunctionDecl* = DeclarationNode::fn_of(this.state.current_func);
+        return DecidingExpression {
+            expression_type: by.resolved_type,
+            shown_type: if (dereferences) { prefixed.operand.resolved_type } else { by.resolved_type },
+            binding: if (id == null) { Option::None } else {
+                Option::Some(DecidingBinding {
+                    name:     this.intern.resolve(id.name),
+                    keyword:  this.scopes.kw_span_of(if (receiver) { this.state.receiver_sym } else { id.res.local_sym() }),
+                    receiver: receiver,
+                    method:   if (receiver && method != null) { this.intern.resolve(method.name) } else { "" },
+                })
+            },
         };
-        const label: string = match (access) {
-            PlaceAccess::ConstBinding(_) => { fmt::format("%s a `const` binding", done_to).into_raw() }
-            _ => { fmt::format("%s %s", done_through, read_only).into_raw() }
-        };
-        mut diag: Diagnostic = Diagnostic::error(code, message);
-        diag = diag.at_with_label(span, label);
-        match (access) {
-            PlaceAccess::ReadOnlyPointer(_) => {
-                mut pointer_t: Type* = this.arena.lookup(holder.resolved_type);
-                while (pointer_t != null && pointer_t.kind == TypeKind::Reference) {
-                    pointer_t = this.arena.lookup(pointer_t.as_reference().referent);
-                }
-                if (pointer_t != null && pointer_t.kind == TypeKind::String) {
-                    diag = diag.help("nothing is written through a `string`; write the bytes through a `mut u8*` to storage the program owns");
-                } else {
-                    diag = diag.help("nothing is written through a `T*`; take a `mut T*` where the place is written");
-                }
-            }
-            PlaceAccess::ConstBinding(_) => {
-                diag = diag.help("declare the binding with `mut` to write it");
-                if (id != null) {
-                    diag = this.with_mut_binding_fix(diag, id.res.local_sym(), this.intern.resolve(id.name));
-                }
-            }
-            _ => {
-                const holder_t: Type* = this.arena.lookup(holder.resolved_type);
-                if (this.names_receiver(id)) {
-                    diag = diag.help("the method takes `&this`; declare it `mut &this` to write its receiver");
-                    // The receiver's anchor is where `mut ` goes before `&this`,
-                    // or the `const` of a `const &this` that `mut` replaces.
-                    const kw: SourceSpan = this.scopes.kw_span_of(this.state.receiver_sym);
-                    if (kw.has_location() && kw.start_line == kw.end_line) {
-                        const written: string = if (kw.start_col == kw.end_col) { "mut " } else { "mut" };
-                        diag = diag.suggest(Suggestion::machine_applicable(kw, written,
-                            "declare the receiver `mut &this`"));
-                    }
-                    // Every change made through one `&this` is the one problem
-                    // of how the receiver is declared.
-                    const method: FunctionDecl* = DeclarationNode::fn_of(this.state.current_func);
-                    if (method != null && kw.has_location()) {
-                        diag = diag.caused_by(
-                            fmt::format("receiver:%s:%u:%u", kw.file, kw.start_line, kw.start_col),
-                            fmt::format("method `%s` changes its receiver, which it takes as a read-only `&this`",
-                                this.intern.resolve(method.name)));
-                    }
-                } else if (holder_t != null && holder_t.kind == TypeKind::Object) {
-                    diag = diag.help("a `virtual &Trait` only reads; take a `virtual mut &Trait` where the value is written");
-                } else {
-                    diag = diag.help("a `&T` only reads; take a `mut &T` where the place is written");
-                }
-            }
-        }
-        return diag;
     }
 
     resolve_unary(mut &this, e: ExpressionNode*, unary: mut UnaryExpr*) -> TypeRef {
@@ -4651,13 +4041,9 @@ type struct SemaVisitor {
         if (!operand_type.is_valid()) { return TypeRef::invalid(); }
         if (unary.op.kind == TokenType::Amp && !unary.is_synthetic && unary.operand != null
             && ExpressionNode::literal_of(unary.operand) != null) {
-            this.ctx.emit_error_at(ErrorCode::E0223_INVALID_ADDRESS_OF,
-                "cannot take the address of a literal; `&` requires a place (variable, field, or index)", e.span);
+            this.place_refusals().address_of_literal(e.span);
             return TypeRef::invalid();
         }
-        // `s[i]` and `*s` on a `string` are a `char` read from one byte: there
-        // is no `char` in memory for a `char*` to point at, and reading
-        // through the byte's address as one takes the three bytes after it.
         if (unary.op.kind == TokenType::Amp && !unary.is_synthetic && unary.operand != null) {
             const indexed: ArrayAccessExpr* = ExpressionNode::array_access_of(unary.operand);
             const dereferenced: UnaryExpr* = ExpressionNode::unary_of(unary.operand);
@@ -4666,13 +4052,7 @@ type struct SemaVisitor {
             if (dereferenced != null && dereferenced.op.kind == TokenType::Star) { text = dereferenced.operand; }
             const text_type: Type* = if (text != null) { this.arena.lookup(text.resolved_type) } else { null };
             if (text_type != null && text_type.kind == TypeKind::String) {
-                mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0223_INVALID_ADDRESS_OF,
-                    "cannot take the address of a byte of a `string`");
-                diag = diag.at_with_label(e.span, "a `string`'s byte is read as a `char`, which has no address");
-                diag = diag.help(if (indexed != null) {
-                    "write `s + i` for a pointer to the byte at index `i`"
-                } else { "the `string` itself is a pointer to its first byte" });
-                this.ctx.emit_diagnostic(diag);
+                this.place_refusals().address_of_string_byte(indexed != null, e.span);
                 return TypeRef::invalid();
             }
         }
@@ -4708,25 +4088,18 @@ type struct SemaVisitor {
                     return operand_type;
                 }
             }
-            this.ctx.emit_error_at(ErrorCode::E0230_INVALID_UNARY_OP, result.error_message, e.span);
+            this.operator_refusals().unary(&result, e.span);
             return operand_type;
         }
-        // `*r` of a slice reference would make a slice value, which is never
-        // held (E0252): the slice's elements are reached through `r` itself.
         if (unary.op.kind == TokenType::Star && !unary.is_synthetic) {
             const pointed: Type* = this.arena.lookup(operand_type);
             if (pointed != null && pointed.is_wide_reference()) {
-                mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0252_SLICE_HELD_AS_VALUE,
-                    fmt::format("`*` of `%s` would hold the slice as a value, and a slice is only borrowed",
-                        this.ctx.type_resolver.message_display(operand_type)));
-                diag = diag.at_with_label(e.span, "a slice read out of its reference");
-                diag = diag.help("use the reference itself: its methods, `[i]` and `length()` reach the elements");
-                this.ctx.emit_diagnostic(diag);
+                this.place_refusals().slice_held(operand_type, e.span);
                 return TypeRef::invalid();
             }
         }
         // `&x` taken where write access is wanted is a writable borrow.
-        if (unary.op.kind == TokenType::Amp && this.types.gives_write_access(this.state.expected_type)) {
+        if (unary.op.kind == TokenType::Amp && this.checker.gives_write_access(this.state.expected_type)) {
             unary.operand = this.borrow_for_writing(unary.operand, e.span);
             return this.arena.get_reference_to(operand_type, RefMutability::Mutable);
         }
@@ -4745,7 +4118,7 @@ type struct SemaVisitor {
     /// `&a[i]` borrows through `index_mutable`.  Returns the place to
     /// borrow.
     borrow_for_writing(mut &this, place: mut ExpressionNode*, span: SourceSpan) -> mut ExpressionNode* {
-        const access: PlaceAccess = this.place_access(place);
+        const access: PlaceAccess<ExpressionNode*> = this.place_access(place);
         if (!access.is_writable()) {
             this.refuse_read_only_borrow(access, span);
             return place;
@@ -4897,7 +4270,7 @@ type struct SemaVisitor {
         const referent: Type* = this.arena.lookup(source.as_reference().referent);
         if (referent != null && referent.kind == TypeKind::Array) {
             if (writable && !source.as_reference().is_mutable()) {
-                this.refuse_read_only_borrow(PlaceAccess::Borrow(expr), expr.span);
+                this.refuse_read_only_borrow(PlaceAccess::ReadOnly(ReadOnlyCause::Borrow, expr), expr.span);
                 return TraitConversionOutcome::Refused;
             }
             const slice: mut ExpressionNode* = this.fixed_array_slice(expr, referent.as_array(), writable, expr.span);
@@ -4910,7 +4283,7 @@ type struct SemaVisitor {
         if (!trait_id.is_valid()) { return TraitConversionOutcome::Mismatch; }
         if (!this.receiver_implements(from, trait_id)) { return TraitConversionOutcome::Mismatch; }
         if (writable && !source.as_reference().is_mutable()) {
-            this.refuse_read_only_borrow(PlaceAccess::Borrow(expr), expr.span);
+            this.refuse_read_only_borrow(PlaceAccess::ReadOnly(ReadOnlyCause::Borrow, expr), expr.span);
             return TraitConversionOutcome::Refused;
         }
         const method: LangItem = if (writable) { LangItem::AsMutableSliceAsMutableSlice } else { LangItem::AsSliceAsSlice };
@@ -4998,7 +4371,8 @@ type struct SemaVisitor {
         });
         mut first: mut ExpressionNode* = ExpressionNode::cast_expr(reference, element_pointer, span);
         first.generated = true;
-        const length: mut ExpressionNode* = ExpressionNode::literal(fmt::format("%ld", array.size).into_raw(), LiteralKind::Integer, span);
+        mut length: mut ExpressionNode* = ExpressionNode::literal(fmt::format("%ld", array.size).into_raw(), LiteralKind::Integer, span);
+        length.generated = true;
         const constructor: string = if (writable) { "from_raw_mutable" } else { "from_raw" };
         const path: mut ExpressionNode* = ExpressionNode::scope_resolution_expr(
             this.intern.intern("Slice"), this.intern.intern(constructor), span);
@@ -5144,35 +4518,6 @@ type struct SemaVisitor {
             fmt::format("`%s` does not implement `%s`, which `%s` requires, so `%s` cannot become `%s`",
                 shown_value, shown_super, shown_trait, shown_from, shown_to), expr.span);
         return false;
-    }
-
-    /// A binary operator with a trait object on either side, checked here
-    /// and nowhere else; true when one is.  A raw object `virtual T*`
-    /// compares with the `null` literal by `==` and `!=`, by its data word;
-    /// a borrowed object never compares, and no other operator takes an
-    /// object (E0229).
-    object_operand_checked(mut &this, e: ExpressionNode*, bin: BinaryExpr*, lhs: TypeRef, rhs: TypeRef) -> boolean {
-        const lt: Type* = this.arena.lookup(lhs);
-        const rt: Type* = this.arena.lookup(rhs);
-        const left_object: boolean = lt != null && lt.kind == TypeKind::Object;
-        const right_object: boolean = rt != null && rt.kind == TypeKind::Object;
-        if (!left_object && !right_object) { return false; }
-        const object_t: Type* = if (left_object) { lt } else { rt };
-        const other: ExpressionNode* = if (left_object) { bin.right } else { bin.left };
-        const shown: string = this.ctx.type_resolver.message_display(if (left_object) { lhs } else { rhs });
-        match (object_t.as_object().form) {
-            ObjectForm::Raw => {
-                const equality: boolean = bin.op.kind == TokenType::EqualEqual || bin.op.kind == TokenType::ExclaimEqual;
-                if (equality && ExpressionNode::is_null_literal(other)) { return true; }
-                this.ctx.emit_error_at(ErrorCode::E0229_INVALID_BINARY_OP,
-                    fmt::format("`%s` compares only with `null`, by `==` or `!=`", shown), e.span);
-            }
-            _ => {
-                this.ctx.emit_error_at(ErrorCode::E0229_INVALID_BINARY_OP,
-                    fmt::format("`%s` is a borrowed trait object, which does not compare", shown), e.span);
-            }
-        }
-        return true;
     }
 
     /// E0312 at an implementation of a trait for a type that does not
@@ -5507,72 +4852,47 @@ type struct SemaVisitor {
         return this.arena.lookup(if (inst.has_resolved_type()) { inst.resolved_type } else { inst.generic_base });
     }
 
-    /// Arms of a value-producing branch have to agree on a type: they are the
-    /// same type, or one converts to the other implicitly, and the expression
-    /// is then the wider.  Neither arm is the "expected" one, so the
-    /// conversion is tested in both directions.  A pair that converts only by
-    /// an explicit cast (`i32` and `u32`) does not agree: whichever arm typed
-    /// the expression, the other's value would be reinterpreted.  A diverging
-    /// arm carries `Never`, which converts to anything and never fires here.
+    /// Refuse the branch `second_expr` of a value-producing branch, of type
+    /// `second`, where it and one before it, of type `first`, agree on no
+    /// type (`TypeChecker::branches_agree`).
     check_branch_agreement(mut &this, first: TypeRef, first_span: SourceSpan,
                            second: TypeRef, second_expr: ExpressionNode*,
                            context_msg: string) -> void {
         if (!first.is_valid() || !second.is_valid()) { return; }
-        const one: TypeRef = this.binding.type_in_body(first);
-        const other: TypeRef = this.binding.type_in_body(second);
-        if (one == other) { return; }
-        if (this.checker.check_compatibility(one, other).is_assignable()) { return; }
-        if (this.checker.check_compatibility(other, one).is_assignable()) { return; }
+        if (this.checker.branches_agree(this.binding.type_in_body(first), this.binding.type_in_body(second))) { return; }
         this.diag.emit_type_mismatch_with_value(ErrorCode::E0238_BRANCH_TYPE_MISMATCH,
             second_expr.span, first, second, context_msg, first_span, second_expr);
     }
 
     resolve_if_expr(mut &this, if_expr: mut IfExpr*) -> TypeRef {
         this.resolve_condition(if_expr.condition);
-        // A numeric constant branch beside one that is not is typed after
-        // it, by the operand rule, as `1` in `a + 1` is.
-        const then_waits: boolean = is_constant_numeric_expr(if_expr.then_expr)
-            && if_expr.else_expr != null && !is_constant_numeric_expr(if_expr.else_expr);
-        const else_waits: boolean = is_constant_numeric_expr(if_expr.else_expr)
-            && if_expr.then_expr != null && !is_constant_numeric_expr(if_expr.then_expr);
-        mut then_resolved: TypeRef = TypeRef::invalid();
-        mut else_resolved: TypeRef = TypeRef::invalid();
-        if (!then_waits) { then_resolved = this.resolve_expr(if_expr.then_expr); }
-        if (else_waits) {
-            if_expr.else_expr = this.resolve_constant_beside(if_expr.else_expr, then_resolved, true);
-            else_resolved = if_expr.else_expr.resolved_type;
-        } else { else_resolved = this.resolve_expr(if_expr.else_expr); }
-        if (then_waits) {
-            if_expr.then_expr = this.resolve_constant_beside(if_expr.then_expr, else_resolved, true);
-            then_resolved = if_expr.then_expr.resolved_type;
-        }
-        const then_type: TypeRef = this.settle_variant_by_sibling(if_expr.then_expr, then_resolved, else_resolved);
-        const else_type: TypeRef = this.settle_variant_by_sibling(if_expr.else_expr, else_resolved, then_type);
-        this.check_branch_agreement(then_type, if_expr.then_expr.span,
-            else_type, if_expr.else_expr,
-            "both branches of an `if` expression must produce the same type");
-        return this.branch_result_type(if_expr.then_expr, then_type, else_type);
+        return this.resolve_branches(&if_expr.then_expr, &if_expr.else_expr);
     }
 
-    /// The type a two-branch expression produces: the wider of its branches'
-    /// - the second's when the first converts to it implicitly and it does
-    /// not convert back - and otherwise the first's.  A numeric constant
-    /// branch beside one that is not was typed as its sibling, so the
-    /// sibling types the expression, which then converts where it stands as
-    /// any value does.  A first branch that is `null` converts to every
-    /// pointer and so says nothing about the value; the other branch's type
-    /// then does.  Typed as the `null`, the value read as `void*` and
-    /// assigned to a pointer of any type, whatever the other branch held.  A
-    /// branch typed `never` gives no value, so the other types the expression.
-    branch_result_type(&this, first_expr: ExpressionNode*, first: TypeRef, second: TypeRef) -> TypeRef {
-        if (!second.is_valid()) { return first; }
-        if (!first.is_valid() || ExpressionNode::is_null_literal(first_expr)) { return second; }
-        if (this.arena.kind_of(first) == TypeKind::Never) { return second; }
-        if (this.checker.check_compatibility(first, second) == TypeCompatibility::ImplicitConvert
-                && this.checker.check_compatibility(second, first) == TypeCompatibility::ExplicitCast) {
-            return second;
+    /// The type of an `if` expression or a conditional form whose branches
+    /// are `first` and `second`.
+    private resolve_branches(mut &this, first: mut &(mut ExpressionNode*), second: mut &(mut ExpressionNode*)) -> TypeRef {
+        // A numeric constant branch beside one that is not is typed after
+        // it, by the operand rule, as `1` in `a + 1` is.
+        const first_constant: boolean = is_constant_numeric_expr(*first);
+        const second_constant: boolean = is_constant_numeric_expr(*second);
+        mut first_own: TypeRef = TypeRef::invalid();
+        mut second_own: TypeRef = TypeRef::invalid();
+        if (first_constant && !second_constant) {
+            second_own = this.resolve_expr(*second);
+            *first = this.resolve_constant_beside(*first, second_own, true);
+            first_own = (*first).resolved_type;
+        } else {
+            first_own = this.resolve_expr(*first);
+            if (second_constant && !first_constant) {
+                *second = this.resolve_constant_beside(*second, first_own, true);
+                second_own = (*second).resolved_type;
+            } else { second_own = this.resolve_expr(*second); }
         }
-        return first;
+        const first_type: TypeRef = this.settle_variant_by_sibling(*first, first_own, second_own);
+        const second_type: TypeRef = this.settle_variant_by_sibling(*second, second_own, first_type);
+        this.check_branch_agreement(first_type, (*first).span, second_type, *second, BodyRefusals::branches_must_agree());
+        return this.checker.branch_type(first_type, ExpressionNode::is_null_literal(*first), second_type);
     }
 
     /// The type of a branch's value `value`, typed `own`, beside a sibling
@@ -5591,28 +4911,7 @@ type struct SemaVisitor {
 
     resolve_ternary(mut &this, ternary: mut TernaryExpr*) -> TypeRef {
         this.resolve_condition(ternary.condition);
-        // Typed as an `if` expression's branches are.
-        const true_waits: boolean = is_constant_numeric_expr(ternary.true_expr)
-            && ternary.false_expr != null && !is_constant_numeric_expr(ternary.false_expr);
-        const false_waits: boolean = is_constant_numeric_expr(ternary.false_expr)
-            && ternary.true_expr != null && !is_constant_numeric_expr(ternary.true_expr);
-        mut true_resolved: TypeRef = TypeRef::invalid();
-        mut false_resolved: TypeRef = TypeRef::invalid();
-        if (!true_waits) { true_resolved = this.resolve_expr(ternary.true_expr); }
-        if (false_waits) {
-            ternary.false_expr = this.resolve_constant_beside(ternary.false_expr, true_resolved, true);
-            false_resolved = ternary.false_expr.resolved_type;
-        } else { false_resolved = this.resolve_expr(ternary.false_expr); }
-        if (true_waits) {
-            ternary.true_expr = this.resolve_constant_beside(ternary.true_expr, false_resolved, true);
-            true_resolved = ternary.true_expr.resolved_type;
-        }
-        const true_type: TypeRef = this.settle_variant_by_sibling(ternary.true_expr, true_resolved, false_resolved);
-        const false_type: TypeRef = this.settle_variant_by_sibling(ternary.false_expr, false_resolved, true_type);
-        this.check_branch_agreement(true_type, ternary.true_expr.span,
-            false_type, ternary.false_expr,
-            "both arms of a conditional expression must produce the same type");
-        return this.branch_result_type(ternary.true_expr, true_type, false_type);
+        return this.resolve_branches(&ternary.true_expr, &ternary.false_expr);
     }
 
     /// Type the path each qualified constant pattern in `arm` was written as,
@@ -5775,7 +5074,8 @@ type struct SemaVisitor {
                                 this.check_branch_agreement(result_type, result_span,
                                     arm_type, value,
                                     "every arm of a `match` expression must produce the same type");
-                                const unified: TypeRef = this.branch_result_type(result_value, result_type, arm_type);
+                                const unified: TypeRef = this.checker.branch_type(result_type,
+                                    ExpressionNode::is_null_literal(result_value), arm_type);
                                 if (unified != result_type) {
                                     result_type = unified;
                                     result_value = value;

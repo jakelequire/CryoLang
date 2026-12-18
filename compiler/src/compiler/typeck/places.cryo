@@ -1,0 +1,312 @@
+/// Which places can be written and what stops the others, and the refusals
+/// of a write, a writable borrow or an address taken where there is none.
+///
+/// A place reached through an indirection is as writable as the last
+/// indirection on the way to it; one reached through none is as writable as
+/// the binding holding it.
+///
+/// Refused here: a write to a value (E0232), to a binding declared without
+/// `mut` (E0218) and through something read-only (E0250), a writable borrow
+/// of what is read-only (E0251), the address of a literal or of a byte of a
+/// `string` (E0223), and a slice read out of its reference (E0252).
+
+namespace compiler::typeck::places;
+
+import compiler::ast::{ ObjectForm };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Suggestion };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::types::{ TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::compound::{ PointerType, ReferenceType };
+import compiler::types::generic::{ InstantiatedType };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::fmt;
+
+/// What makes a place read-only.
+type enum ReadOnlyCause with [Eq] {
+    /// Reached last through a read-only borrow: a `&T`, a `virtual &Trait`,
+    /// or the receiver of a `&this` method.
+    Borrow;
+    /// Reached last through a read-only pointer, `const T*`, or a `string`.
+    Pointer;
+    /// Held by a `const` binding, through no indirection.
+    ConstBinding;
+}
+
+/// What stops a place being written, with the expression that decides it, of
+/// the kind `E` a tree names its expressions by: the indirection the place
+/// is reached through last, or the binding holding it.  A report names that
+/// expression, not the place's immediate holder: `this.items.push(x)` in a
+/// `&this` method is refused for the receiver, not for `this.items`.
+type enum PlaceAccess<E> {
+    Writable;
+    ReadOnly(ReadOnlyCause, E);
+}
+
+implement enum PlaceAccess<E> {
+    is_writable(&this) -> boolean {
+        return match (this) {
+            PlaceAccess::Writable => { true }
+            _                     => { false }
+        };
+    }
+
+    /// How writable a place reached through `through`, an expression of type
+    /// `ty`, is, or none when that type is no indirection.  The last
+    /// indirection before the value decides, or, when `outermost_only`, the
+    /// first one: a `*` strips one level, so `*p = q` with `p: (&Node)*`
+    /// writes the borrow the pointer points at, and with `p: &(Node*)`
+    /// writes through the read-only borrow.  `&T`, `const T*` and `virtual
+    /// &Trait` read; `mut &T`, `T*`, `virtual mut &Trait` and `virtual
+    /// Trait*` write.
+    static through(arena: TypeArena*, ty: TypeRef, through: E, outermost_only: boolean) -> Option<PlaceAccess<E>> where E: Copy {
+        mut last: Option<PlaceAccess<E>> = Option::None;
+        mut walk: Type* = arena.lookup(ty);
+        while (walk != null) {
+            match (walk.kind) {
+                TypeKind::Pointer => {
+                    const pointer: PointerType* = walk.as_pointer();
+                    last = Option::Some(if (pointer.const_pointee) { PlaceAccess::ReadOnly(ReadOnlyCause::Pointer, through) } else { PlaceAccess::Writable });
+                    if (outermost_only) { return last; }
+                    walk = arena.lookup(pointer.pointee);
+                }
+                TypeKind::Reference => {
+                    const reference: ReferenceType* = walk.as_reference();
+                    last = Option::Some(if (reference.is_mutable()) { PlaceAccess::Writable } else { PlaceAccess::ReadOnly(ReadOnlyCause::Borrow, through) });
+                    if (outermost_only) { return last; }
+                    walk = arena.lookup(reference.referent);
+                }
+                TypeKind::Object => {
+                    if (walk.as_object().form == ObjectForm::Borrowed) { return Option::Some(PlaceAccess::ReadOnly(ReadOnlyCause::Borrow, through)); }
+                    return Option::Some(PlaceAccess::Writable);
+                }
+                TypeKind::InstantiatedType => {
+                    const instance: InstantiatedType* = walk.as_instantiated();
+                    if (!instance.has_resolved_type()) { return last; }
+                    walk = arena.lookup(instance.resolved_type);
+                }
+                TypeKind::String => {
+                    // A `string` is a read-only pointer to bytes, which only
+                    // a `*` reaches; it has no member to reach through it.
+                    if (outermost_only) { return Option::Some(PlaceAccess::ReadOnly(ReadOnlyCause::Pointer, through)); }
+                    return last;
+                }
+                _ => { return last; }
+            }
+        }
+        return last;
+    }
+
+    /// How writable an element of `array`, an expression of type `ty`, is, or
+    /// none when that type is no indirection.  Indexing a pointer reads
+    /// through that pointer alone - `p[i]` is `*(p + i)` - so its own level
+    /// decides, whatever the element points at and whatever borrow holds the
+    /// pointer: `p[0] = q` with `p: (const u8*)*` writes the writable outer
+    /// level.  A `string` is a read-only pointer to its bytes, so `s[i]` is
+    /// never written.  Any other indexed value is reached through its
+    /// indirections as a member is.
+    static element_of(arena: TypeArena*, ty: TypeRef, array: E) -> Option<PlaceAccess<E>> where E: Copy {
+        mut walk: Type* = arena.lookup(ty);
+        while (walk != null && walk.kind == TypeKind::Reference) { walk = arena.lookup(walk.as_reference().referent); }
+        if (walk != null && walk.kind == TypeKind::Pointer && !walk.as_pointer().const_pointee) { return Option::Some(PlaceAccess::Writable); }
+        if (walk != null && (walk.kind == TypeKind::Pointer || walk.kind == TypeKind::String)) {
+            return Option::Some(PlaceAccess::ReadOnly(ReadOnlyCause::Pointer, array));
+        }
+        return PlaceAccess::<E>::through(arena, ty, array, false);
+    }
+}
+
+/// The expression that makes a place read-only, as a report writes it.
+type struct DecidingExpression {
+    expression_type: TypeRef;
+    /// The type of the pointer a dereference reads through, and its own for
+    /// any other expression.
+    shown_type:      TypeRef;
+    /// The variable it is, if it is one.
+    binding:         Option<DecidingBinding>;
+}
+
+type struct DecidingBinding {
+    name:     string;
+    /// Where the binding is declared: the `const` that `mut` replaces, or
+    /// the empty place `mut ` is inserted at.  No location for a binding
+    /// with no declaration to edit.
+    keyword:  SourceSpan;
+    receiver: boolean;
+    /// The method a receiver is of; empty where none is named.
+    method:   string;
+}
+
+type struct PlaceRefusals {
+    ctx: mut CompilationContext*;
+
+    /// Refuse (E0232) to store into `what`, a value and no place, written at
+    /// `span`: a value has nowhere to store.  `op` is `++` or `--`, and
+    /// empty for an assignment.
+    not_a_place(&this, what: string, op: string, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0232_INVALID_ASSIGNMENT_TARGET,
+            if (op.length() == 0) {
+                fmt::format("cannot assign to %s; the left-hand side of an assignment must be a place (variable, field, or index)", what)
+            } else {
+                fmt::format("cannot apply `%s` to %s; its operand must be a place (variable, field, or index)", op, what)
+            });
+        diag = diag.at_with_label(span, "a value, with nowhere to store");
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0218) to assign, at `span`, to the variable `name`, declared
+    /// without `mut` at `keyword`.
+    immutable_binding(&this, name: string, keyword: SourceSpan, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0218_IMMUTABLE_ASSIGNMENT,
+            fmt::format("cannot assign to immutable variable `%s`", name));
+        diag = diag.at_with_label(span, "this binding is immutable");
+        if (!keyword.has_location()) {
+            diag = diag.with_note("declare the binding with `mut` instead of `const` to allow reassignment");
+        }
+        this.ctx.emit_diagnostic(this.with_mut_binding_fix(diag, keyword, name));
+    }
+
+    /// `diag`, a change to the variable `name` that was declared without
+    /// `mut`, with its declaration labelled and the fix that declares it
+    /// `mut`; `diag` unchanged where `keyword` is no place.  Every change to
+    /// one binding is the problem of how it is declared, so the diagnostics
+    /// the fix settles are one report.
+    private with_mut_binding_fix(&this, diag: Diagnostic, keyword: SourceSpan, name: string) -> Diagnostic {
+        if (!keyword.has_location()) { return diag; }
+        const replaces: boolean = keyword.end_col > keyword.start_col;
+        mut fixed: Diagnostic = diag.also_at(keyword, if (replaces) { "declared `const` here" } else { "declared here without `mut`" });
+        fixed = fixed.suggest(Suggestion::machine_applicable(keyword, if (replaces) { "mut" } else { "mut " },
+            fmt::format("make `%s` mutable", name)));
+        return fixed.caused_by(fmt::format("binding:%s:%u:%u", keyword.file, keyword.start_line, keyword.start_col),
+            fmt::format("`%s` is changed, but it is declared without `mut`", name));
+    }
+
+    /// Refuse (E0250) to assign at `span` to a place `by` makes read-only.
+    write(&this, cause: ReadOnlyCause, by: &DecidingExpression, span: SourceSpan) -> void {
+        this.ctx.emit_diagnostic(this.read_only(ErrorCode::E0250_WRITE_THROUGH_READ_ONLY,
+            cause, by, span, "assign to", "written through", "written to"));
+    }
+
+    /// Refuse (E0250) to call a `mut &this` method at `span` on a place `by`
+    /// makes read-only.
+    call(&this, cause: ReadOnlyCause, by: &DecidingExpression, span: SourceSpan) -> void {
+        this.ctx.emit_diagnostic(this.read_only(ErrorCode::E0250_WRITE_THROUGH_READ_ONLY,
+            cause, by, span, "call a `mut &this` method on",
+            "`mut &this` method called through", "`mut &this` method called on"));
+    }
+
+    /// Refuse (E0251) to take at `span` a writable borrow or pointer of a
+    /// place `by` makes read-only.
+    borrow(&this, cause: ReadOnlyCause, by: &DecidingExpression, span: SourceSpan) -> void {
+        this.ctx.emit_diagnostic(this.read_only(ErrorCode::E0251_READ_ONLY_FOR_WRITABLE,
+            cause, by, span, "take a writable borrow of",
+            "borrowed for writing through", "borrowed for writing from"));
+    }
+
+    /// The report of a write (`what`) to a place that `by` makes read-only,
+    /// naming it.  The place's label says what made it read-only:
+    /// `done_through` and the read-only borrow or pointer it is reached
+    /// through, or `done_to` and the `const` binding holding it.
+    private read_only(&this, code: ErrorCode, cause: ReadOnlyCause, by: &DecidingExpression, span: SourceSpan,
+                      what: string, done_through: string, done_to: string) -> Diagnostic {
+        const is_receiver: boolean = match (&by.binding) {
+            Option::Some(binding) => { binding.receiver }
+            Option::None          => { false }
+        };
+        const held: boolean = cause == ReadOnlyCause::ConstBinding;
+        const through: string = if (is_receiver) { "the `&this` receiver" }
+            else { fmt::format("`%s`", this.ctx.type_resolver.message_display(by.shown_type)).into_raw() };
+        const read_only: string = if (is_receiver) { "the read-only `&this`" }
+            else { fmt::format("the read-only %s", through).into_raw() };
+        mut diag: Diagnostic = Diagnostic::error(code, if (held) {
+            fmt::format("cannot %s a place held by a `const` binding", what).into_raw()
+        } else {
+            fmt::format("cannot %s a place reached through %s, which is read-only", what, through).into_raw()
+        });
+        diag = diag.at_with_label(span, if (held) {
+            fmt::format("%s a `const` binding", done_to).into_raw()
+        } else {
+            fmt::format("%s %s", done_through, read_only).into_raw()
+        });
+        const arena: TypeArena* = this.ctx.type_arena;
+        match (cause) {
+            ReadOnlyCause::Pointer => {
+                mut pointer: Type* = arena.lookup(by.expression_type);
+                while (pointer != null && pointer.kind == TypeKind::Reference) { pointer = arena.lookup(pointer.as_reference().referent); }
+                return diag.help(if (pointer != null && pointer.kind == TypeKind::String) {
+                    "nothing is written through a `string`; write the bytes through a `mut u8*` to storage the program owns"
+                } else {
+                    "nothing is written through a `T*`; take a `mut T*` where the place is written"
+                });
+            }
+            ReadOnlyCause::ConstBinding => {
+                diag = diag.help("declare the binding with `mut` to write it");
+                return match (&by.binding) {
+                    Option::Some(binding) => { this.with_mut_binding_fix(diag, binding.keyword, binding.name) }
+                    Option::None          => { diag }
+                };
+            }
+            ReadOnlyCause::Borrow => {
+                if (is_receiver) { return this.with_mut_receiver_fix(diag, by.binding.unwrap()); }
+                return diag.help(if (arena.kind_of(by.expression_type) == TypeKind::Object) {
+                    "a `virtual &Trait` only reads; take a `virtual mut &Trait` where the value is written"
+                } else {
+                    "a `&T` only reads; take a `mut &T` where the place is written"
+                });
+            }
+        }
+    }
+
+    /// `diag`, a change made through the read-only receiver `receiver`, with
+    /// the fix that declares it `mut &this`.  Every change made through one
+    /// `&this` is the one problem of how the receiver is declared.
+    private with_mut_receiver_fix(&this, diag: Diagnostic, receiver: DecidingBinding) -> Diagnostic {
+        const keyword: SourceSpan = receiver.keyword;
+        mut fixed: Diagnostic = diag.help("the method takes `&this`; declare it `mut &this` to write its receiver");
+        if (!keyword.has_location()) { return fixed; }
+        if (keyword.start_line == keyword.end_line) {
+            const written: string = if (keyword.start_col == keyword.end_col) { "mut " } else { "mut" };
+            fixed = fixed.suggest(Suggestion::machine_applicable(keyword, written, "declare the receiver `mut &this`"));
+        }
+        if (receiver.method.length() == 0) { return fixed; }
+        return fixed.caused_by(
+            fmt::format("receiver:%s:%u:%u", keyword.file, keyword.start_line, keyword.start_col),
+            fmt::format("method `%s` changes its receiver, which it takes as a read-only `&this`", receiver.method));
+    }
+
+    /// Refuse (E0223) the address of a literal, `&` written at `span`.
+    address_of_literal(&this, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0223_INVALID_ADDRESS_OF,
+            "cannot take the address of a literal; `&` requires a place (variable, field, or index)", span);
+    }
+
+    /// Refuse (E0223) the address of a byte of a `string`, read by an index
+    /// (`indexed`) or by `*`.  Each is a `char` read from one byte: there is
+    /// no `char` in memory for a `char*` to point at, and reading through
+    /// the byte's address as one takes the three bytes after it.
+    address_of_string_byte(&this, indexed: boolean, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0223_INVALID_ADDRESS_OF,
+            "cannot take the address of a byte of a `string`");
+        diag = diag.at_with_label(span, "a `string`'s byte is read as a `char`, which has no address");
+        diag = diag.help(if (indexed) {
+            "write `s + i` for a pointer to the byte at index `i`"
+        } else { "the `string` itself is a pointer to its first byte" });
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0252) the `*` at `span` of the slice reference `reference`:
+    /// it would make a slice value, which is never held, and the slice's
+    /// elements are reached through the reference itself.
+    slice_held(&this, reference: TypeRef, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0252_SLICE_HELD_AS_VALUE,
+            fmt::format("`*` of `%s` would hold the slice as a value, and a slice is only borrowed",
+                this.ctx.type_resolver.message_display(reference)));
+        diag = diag.at_with_label(span, "a slice read out of its reference");
+        diag = diag.help("use the reference itself: its methods, `[i]` and `length()` reach the elements");
+        this.ctx.emit_diagnostic(diag);
+    }
+}

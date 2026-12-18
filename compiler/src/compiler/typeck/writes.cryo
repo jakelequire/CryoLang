@@ -1,0 +1,204 @@
+/// The check of what reads, borrows and writes a place: `&`, `*` and
+/// assignment, and which places each may write.
+///
+/// A place whose type is not known yet is left as it is: nothing says what
+/// is expected of the value stored there, so the value is not checked.
+
+namespace compiler::typeck::writes;
+
+import compiler::ast::declaration::{ ReceiverForm };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::expression::{ BinaryOperator, HirExpression, HirExpressionKind, HirLocal, HirLocalKind };
+import compiler::hir::ids::{ HirExpressionId };
+import compiler::hir::origin::{ HirOrigin };
+import compiler::lex::{ TokenType };
+import compiler::typeck::bodies::{ BodyChecker };
+import compiler::typeck::literals::{ ConstantReading };
+import compiler::typeck::places::{ DecidingBinding, DecidingExpression, PlaceAccess, PlaceRefusals, ReadOnlyCause };
+import compiler::types::{ RefMutability, TypeKind };
+import compiler::types::checker::{ TypeCheckResult };
+import compiler::types::ownership::{ OwnershipQuery };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+
+implement struct BodyChecker {
+    private places(&this) -> PlaceRefusals { return PlaceRefusals { ctx: this.ctx }; }
+
+    /// Check `&place`.  Wanted as a `T*` or a `&T` it wants the place as a
+    /// `T`, and as nothing otherwise; where write access is wanted it is a
+    /// writable borrow.
+    borrow(mut &this, id: HirExpressionId, place: HirExpressionId, expected: TypeRef) -> TypeRef {
+        const written: &HirExpression = this.owner.expression(id);
+        const wanted: Type* = this.ctx.type_arena.lookup(expected);
+        mut inner: TypeRef = TypeRef::invalid();
+        if (wanted != null && wanted.kind == TypeKind::Pointer) { inner = wanted.as_pointer().pointee; }
+        if (wanted != null && wanted.kind == TypeKind::Reference) { inner = wanted.as_reference().referent; }
+        const given: TypeRef = this.expression(place, inner);
+        if (!given.is_valid()) { return given; }
+        if (written.origin == HirOrigin::Written) {
+            match (&this.owner.expression(place).kind) {
+                HirExpressionKind::Literal(_) => {
+                    this.places().address_of_literal(written.span);
+                    return TypeRef::invalid();
+                }
+                HirExpressionKind::Dereference(pointer) => {
+                    if (this.ctx.type_arena.kind_of(this.results.type_of(pointer)) == TypeKind::String) {
+                        this.places().address_of_string_byte(false, written.span);
+                        return TypeRef::invalid();
+                    }
+                }
+                _ => { }
+            }
+        }
+        if (!this.checker.gives_write_access(expected)) { return this.ctx.type_arena.get_reference_to(given, RefMutability::Immutable); }
+        match (this.place_access(place)) {
+            PlaceAccess::ReadOnly(cause, by) => { this.places().borrow(cause, &this.deciding_expression(by), written.span); }
+            PlaceAccess::Writable            => { }
+        }
+        return this.ctx.type_arena.get_reference_to(given, RefMutability::Mutable);
+    }
+
+    /// Check `*pointer`.  The receiver is seen as the value it refers to, so
+    /// `*this` is that value.
+    dereference(mut &this, id: HirExpressionId, pointer: HirExpressionId, expected: TypeRef) -> TypeRef {
+        const given: TypeRef = this.expression(pointer, expected);
+        if (!given.is_valid() || this.is_receiver(pointer)) { return given; }
+        const result: TypeCheckResult = this.checker.check_unary_op(TokenType::Star, given);
+        if (!result.success) { return this.unary_by_method(id, TokenType::Star, given, &result); }
+        const written: &HirExpression = this.owner.expression(id);
+        if (written.origin == HirOrigin::Written && this.ctx.type_arena.lookup(given).is_wide_reference()) {
+            this.places().slice_held(given, written.span);
+            return TypeRef::invalid();
+        }
+        return result.result_type;
+    }
+
+    private is_receiver(&this, id: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Local(local) => { this.owner.local(local).kind == HirLocalKind::Receiver }
+            _                               => { false }
+        };
+    }
+
+    // ---- Assignment ----
+
+    /// Check `place = value`.
+    assignment(mut &this, id: HirExpressionId, place: HirExpressionId, value: HirExpressionId, expected: TypeRef) -> TypeRef {
+        const held: TypeRef = this.expression(place, expected);
+        if (!held.is_valid()) { return held; }
+        this.value_for(value, held);
+        this.check_written_place(place, "");
+        return this.assignment_type(id, held);
+    }
+
+    /// Check `place op= value`, which stores `place op value` back into the
+    /// place, so the place holds every value that gives.
+    compound_assignment(mut &this, id: HirExpressionId, operator: BinaryOperator, place: HirExpressionId, value: HirExpressionId,
+                        expected: TypeRef) -> TypeRef {
+        const held: TypeRef = this.expression(place, expected);
+        if (!held.is_valid()) { return held; }
+        const span: SourceSpan = this.owner.expression(id).span;
+        const op: TokenType = operator.token();
+        const given: TypeRef = match (this.constant_of(value)) {
+            Option::Some(constant) => {
+                const reading: ConstantReading = this.literals.stored_back(&constant, held);
+                this.constant_as(value, &constant, &reading)
+            }
+            Option::None => { this.expression(value, held) }
+        };
+        if (this.refuse_negative(op, true, place, held, value, false, span)) { return this.assignment_type(id, held); }
+        this.check_written_place(place, "");
+        if (!given.is_valid()) { return this.assignment_type(id, held); }
+        if (this.is_unsettled(held) || this.is_unsettled(given)) { return this.wait(id, "operator method"); }
+        const result: TypeCheckResult = this.checker.check_binary_op(op, held, given);
+        if (!result.success) {
+            if (this.is_declared_type(held)) { return this.wait(id, "operator method"); }
+            this.operators().binary(&result, span);
+        } else if (!this.checker.can_assign(result.result_type, held)) {
+            this.operators().stored_narrower(op, result.result_type, held, span);
+        } else {
+            this.refuse_shift(operator, held, value);
+        }
+        return this.assignment_type(id, held);
+    }
+
+    /// The type of `id`, an assignment to a place of type `held`: `held`
+    /// where it is `Copy`, the value being a copy of the one stored, and
+    /// `void` otherwise, since the place owns what was stored.  Which of the
+    /// two a type over a parameter is, its bounds say.
+    private assignment_type(mut &this, id: HirExpressionId, held: TypeRef) -> TypeRef {
+        if (OwnershipQuery::is_copy(this.ctx.type_arena, this.ctx.generic_registry, this.ctx.intern_table, held)) { return held; }
+        if (this.is_unsettled(held)) { return this.wait(id, "assignment"); }
+        return this.ctx.type_arena.get_void();
+    }
+
+    // ---- Places ----
+
+    /// Check that `id`, which an assignment, `++` or `--` (`op`, empty for
+    /// an assignment) stores into, is a place, and one that may be written.
+    check_written_place(&this, id: HirExpressionId, op: string) -> void {
+        const written: &HirExpression = this.owner.expression(id);
+        match (&written.kind) {
+            HirExpressionKind::Local(local) => {
+                const binding: &HirLocal = this.owner.local(local);
+                if (binding.mutable || binding.kind == HirLocalKind::Receiver) { return; }
+                this.places().immutable_binding(this.ctx.resolve_str(binding.name), binding.keyword, written.span);
+            }
+            HirExpressionKind::Dereference(_) => {
+                match (this.place_access(id)) {
+                    PlaceAccess::ReadOnly(cause, by) => { this.places().write(cause, &this.deciding_expression(by), written.span); }
+                    PlaceAccess::Writable            => { }
+                }
+            }
+            HirExpressionKind::Literal(_) => { this.places().not_a_place("a literal", op, written.span); }
+            _                             => { this.places().not_a_place("a computed value", op, written.span); }
+        }
+    }
+
+    /// What stops `id` being written: for a local how it is declared, and
+    /// for a place behind a pointer or a reference what that gives.  A value
+    /// nothing holds is the program's own.
+    private place_access(&this, id: HirExpressionId) -> PlaceAccess<HirExpressionId> {
+        match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Local(local) => {
+                const binding: &HirLocal = this.owner.local(local);
+                if (binding.mutable) { return PlaceAccess::Writable; }
+                if (binding.kind != HirLocalKind::Receiver) { return PlaceAccess::ReadOnly(ReadOnlyCause::ConstBinding, id); }
+                return match (this.receiver) {
+                    ReceiverForm::ByReference => { PlaceAccess::ReadOnly(ReadOnlyCause::Borrow, id) }
+                    _                         => { PlaceAccess::Writable }
+                };
+            }
+            HirExpressionKind::Dereference(pointer) => {
+                const through: Option<PlaceAccess<HirExpressionId>> =
+                    PlaceAccess::<HirExpressionId>::through(this.ctx.type_arena, this.results.type_of(pointer), pointer, true);
+                return through.unwrap_or(PlaceAccess::Writable);
+            }
+            _ => { return PlaceAccess::Writable; }
+        }
+    }
+
+    /// `id`, which makes a place read-only, as the report of it writes it.
+    private deciding_expression(&this, id: HirExpressionId) -> DecidingExpression {
+        const own: TypeRef = this.results.type_of(id);
+        const kind: &HirExpressionKind = &this.owner.expression(id).kind;
+        return DecidingExpression {
+            expression_type: own,
+            shown_type: match (kind) {
+                HirExpressionKind::Dereference(pointer) => { this.results.type_of(pointer) }
+                _                                       => { own }
+            },
+            binding: match (kind) {
+                HirExpressionKind::Local(local) => {
+                    const binding: &HirLocal = this.owner.local(local);
+                    const receiver: boolean = binding.kind == HirLocalKind::Receiver;
+                    Option::Some(DecidingBinding {
+                        name: this.ctx.resolve_str(binding.name), keyword: binding.keyword, receiver: receiver,
+                        method: if (receiver) { this.ctx.resolve_str(this.owner.item.name) } else { "" },
+                    })
+                }
+                _ => { Option::None }
+            },
+        };
+    }
+}

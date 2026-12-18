@@ -1,0 +1,562 @@
+/// Which trait an operator calls on a type that implements it, and the
+/// refusals of an operator on operands it does not take: each worded here
+/// from types, names and values alone.
+///
+/// Refused here: a comparison of unrelated types (E0200), one of an address
+/// with a value or a reference, one of a trait object, and any other pair an
+/// operator does not take (E0229), an operand a unary operator does not take
+/// (E0230), a negative number beside an unsigned operand (E0200, E0229), a
+/// compound assignment whose result its place does not hold (E0200), a
+/// division by zero (E0226), a constant shift amount past the width shifted
+/// (E0464) and a constant operation its type does not hold (E0465).
+
+namespace compiler::typeck::operators;
+
+import compiler::ast::{ ObjectForm };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::lex::{ TokenType };
+import compiler::resolver::const_table::{ ConstantOverflow, ConstantValue, FoldedInteger, FoldedOperation };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId };
+import compiler::typeck::literals::{ LiteralRules, WrittenConstant };
+import compiler::types::{ IntegerKind, TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::checker::{ TypeChecker, TypeCheckResult };
+import compiler::types::trait_checker::{ TraitChecker };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::fmt;
+
+/// Operator -> (language trait, method) overloading map. `valid == false` means
+/// the operator is not overloadable; `negate` flags `!=`, which lowers to
+/// `!a.equals(&b)`. `ord_pred` (non-empty only for the relational operators
+/// `< > <= >=`) names an `Ordering` predicate: those lower to
+/// `a.compare(&b).<ord_pred>()` (e.g. `a < b` -> `a.compare(&b).is_less()`).
+/// `deref_wrap` flags the unary `*` -> `Deref`: the built `b.deref()` call
+/// returns `&Target`, so the desugar wraps it in an outer `*` (`*(b.deref())`),
+/// a place that serves read / write / compound uniformly.
+/// Kept in one place so plain binary, compound assignment and unary agree on
+/// the mapping.
+type struct OperatorTraitMap {
+    lang:       LangItem;
+    method:     string;
+    ord_pred:   string;
+    negate:     boolean;
+    deref_wrap: boolean;
+    valid:      boolean;
+
+    static none() -> OperatorTraitMap {
+        return OperatorTraitMap { lang: LangItem::Add, method: "", ord_pred: "", negate: false, deref_wrap: false, valid: false };
+    }
+
+    static mk(t: LangItem, m: string, neg: boolean) -> OperatorTraitMap {
+        return OperatorTraitMap { lang: t, method: m, ord_pred: "", negate: neg, deref_wrap: false, valid: true };
+    }
+
+    /// A relational operator: `a OP b` -> `a.compare(&b).<pred>()` via `Ord`.
+    static mk_ord(pred: string) -> OperatorTraitMap {
+        return OperatorTraitMap { lang: LangItem::Ord, method: "compare", ord_pred: pred, negate: false, deref_wrap: false, valid: true };
+    }
+
+    /// Unary `*` -> `Deref::deref`: `*b` desugars to `*(b.deref())`.
+    static mk_deref() -> OperatorTraitMap {
+        return OperatorTraitMap { lang: LangItem::Deref, method: "deref", ord_pred: "", negate: false, deref_wrap: true, valid: true };
+    }
+
+    /// Binary `+ - * / %` (arithmetic), `== !=` (equality via `Eq`),
+    /// `< > <= >=` (relational via `Ord::compare`), and the bitwise and shift
+    /// operators.  The logical operators are not overloadable.
+    static for_binary(op: TokenType) -> OperatorTraitMap {
+        if (op == TokenType::Plus)  { return OperatorTraitMap::mk(LangItem::Add, "add", false); }
+        if (op == TokenType::Minus)  { return OperatorTraitMap::mk(LangItem::Sub, "sub", false); }
+        if (op == TokenType::Star)  { return OperatorTraitMap::mk(LangItem::Mul, "mul", false); }
+        if (op == TokenType::Slash)  { return OperatorTraitMap::mk(LangItem::Div, "div", false); }
+        if (op == TokenType::Percent)  { return OperatorTraitMap::mk(LangItem::Rem, "rem", false); }
+        if (op == TokenType::EqualEqual) { return OperatorTraitMap::mk(LangItem::Eq, "equals", false); }
+        if (op == TokenType::ExclaimEqual) { return OperatorTraitMap::mk(LangItem::Eq, "equals", true); }
+        if (op == TokenType::LAngle)  { return OperatorTraitMap::mk_ord("is_less"); }
+        if (op == TokenType::RAngle)  { return OperatorTraitMap::mk_ord("is_greater"); }
+        if (op == TokenType::LessEqual) { return OperatorTraitMap::mk_ord("is_less_or_equal"); }
+        if (op == TokenType::GreaterEqual) { return OperatorTraitMap::mk_ord("is_greater_or_equal"); }
+        if (op == TokenType::Amp)  { return OperatorTraitMap::mk(LangItem::BitAnd, "bitand", false); }
+        if (op == TokenType::Pipe)  { return OperatorTraitMap::mk(LangItem::BitOr,  "bitor",  false); }
+        if (op == TokenType::Caret)  { return OperatorTraitMap::mk(LangItem::BitXor, "bitxor", false); }
+        if (op == TokenType::LessLess) { return OperatorTraitMap::mk(LangItem::Shl,    "shl",    false); }
+        if (op == TokenType::GreaterGreater) { return OperatorTraitMap::mk(LangItem::Shr,    "shr",    false); }
+        return OperatorTraitMap::none();
+    }
+
+    /// Unary `-` (negation) -> `Neg`, `!` -> `Not`, `~` -> `BitNot`, and `*`
+    /// (dereference) -> `Deref`. All are type-directed and only fire when the
+    /// primitive `check_unary_op` rule rejects the operand.
+    static for_unary(op: TokenType) -> OperatorTraitMap {
+        if (op == TokenType::Minus) { return OperatorTraitMap::mk(LangItem::Neg, "neg", false); }
+        if (op == TokenType::Exclaim) { return OperatorTraitMap::mk(LangItem::Not, "not", false); }
+        if (op == TokenType::Tilde) { return OperatorTraitMap::mk(LangItem::BitNot, "bitnot", false); }
+        if (op == TokenType::Star) { return OperatorTraitMap::mk_deref(); }
+        return OperatorTraitMap::none();
+    }
+
+    /// Whether the operator compares, through `Eq` or `Ord`.
+    compares(&this) -> boolean { return this.valid && (this.lang == LangItem::Eq || this.lang == LangItem::Ord); }
+}
+
+/// An operand as a refusal writes it.
+type struct WrittenOperand {
+    operand_type: TypeRef;
+    span:         SourceSpan;
+    /// Whether it is the `null` literal.
+    is_null:      boolean;
+    /// The name or field path it is (`q`, `this.slot`); empty for any other
+    /// expression.
+    place:        string;
+    /// For `&place`, the name or field path borrowed; empty for any other
+    /// expression.
+    borrowed:     string;
+
+    /// A reference operand as a help writes it: as the reference, or
+    /// `dereferenced`, as the value it refers to.  A borrowed place `&x` is
+    /// `&x` or `x`, a name or field path `r` is `r` or `*r`, and any other
+    /// operand is `placeholder` or `*placeholder`.
+    as_reference(&this, placeholder: string, dereferenced: boolean) -> string {
+        if (this.borrowed.length() > 0) {
+            return if (dereferenced) { this.borrowed } else { fmt::format("&%s", this.borrowed).into_raw() };
+        }
+        const shown: string = this.place_or(placeholder);
+        return if (dereferenced) { fmt::format("*%s", shown).into_raw() } else { shown };
+    }
+
+    /// The name or field path it is, or `placeholder`.
+    place_or(&this, placeholder: string) -> string { return if (this.place.length() > 0) { this.place } else { placeholder }; }
+}
+
+type struct OperatorRefusals {
+    ctx:     mut CompilationContext*;
+    checker: TypeChecker*;
+
+    private shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
+
+    /// Refuse (E0226) a division by the literal 0.
+    division_by_zero(&this, op: TokenType, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0226_DIVISION_BY_ZERO,
+            if (op == TokenType::Slash) { "division by zero" } else { "remainder with a zero divisor" }, span);
+    }
+
+    /// E0229 for a binary operation the checker refused, with its help line
+    /// when it gave one.
+    binary(&this, refused: &TypeCheckResult, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0229_INVALID_BINARY_OP, refused.error_message);
+        diag = diag.at(span);
+        if (refused.help.length() > 0) { diag = diag.help(refused.help); }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// E0230 for a unary operation the checker refused.
+    unary(&this, refused: &TypeCheckResult, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0230_INVALID_UNARY_OP, refused.error_message, span);
+    }
+
+    /// Refuse (E0200) the comparison of two unrelated types.
+    unrelated(&this, left: TypeRef, right: TypeRef, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0200_TYPE_MISMATCH,
+            fmt::format("cannot compare `%s` with `%s`: they are unrelated types", this.shown(left), this.shown(right)), span);
+    }
+
+    /// Whether either operand of a binary operator is a trait object, which
+    /// `beside_object` judges.
+    has_object(&this, left: TypeRef, right: TypeRef) -> boolean {
+        return this.ctx.type_arena.kind_of(left) == TypeKind::Object || this.ctx.type_arena.kind_of(right) == TypeKind::Object;
+    }
+
+    /// Judge a binary operator with a trait object on either side.  A raw
+    /// object `virtual T*` compares with the `null` literal by `==` and
+    /// `!=`, by its data word; a borrowed object never compares, and no
+    /// other operator takes an object (E0229).
+    beside_object(&this, op: TokenType, left: &WrittenOperand, right: &WrittenOperand, span: SourceSpan) -> void {
+        const left_object: boolean = this.ctx.type_arena.kind_of(left.operand_type) == TypeKind::Object;
+        const object: &WrittenOperand = if (left_object) { left } else { right };
+        const other: &WrittenOperand = if (left_object) { right } else { left };
+        const shown: string = this.shown(object.operand_type);
+        match (this.ctx.type_arena.lookup(object.operand_type).as_object().form) {
+            ObjectForm::Raw => {
+                if ((op == TokenType::EqualEqual || op == TokenType::ExclaimEqual) && other.is_null) { return; }
+                this.ctx.emit_error_at(ErrorCode::E0229_INVALID_BINARY_OP,
+                    fmt::format("`%s` compares only with `null`, by `==` or `!=`", shown), span);
+            }
+            _ => {
+                this.ctx.emit_error_at(ErrorCode::E0229_INVALID_BINARY_OP,
+                    fmt::format("`%s` is a borrowed trait object, which does not compare", shown), span);
+            }
+        }
+    }
+
+    /// Whether `op` compares a reference with a pointer or a function, which
+    /// `reference_beside_address` refuses unless that operand is the `null`
+    /// literal: `null` is no address of anything, so a reference compares
+    /// with it whatever pointer type it was given.
+    compares_reference_with_address(&this, op: TokenType, left: TypeRef, right: TypeRef) -> boolean {
+        if (!OperatorTraitMap::for_binary(op).compares()) { return false; }
+        const first: TypeKind = this.ctx.type_arena.kind_of(left);
+        const second: TypeKind = this.ctx.type_arena.kind_of(right);
+        if ((first == TypeKind::Reference) == (second == TypeKind::Reference)) { return false; }
+        const other: TypeKind = if (first == TypeKind::Reference) { second } else { first };
+        return other == TypeKind::Pointer || other == TypeKind::Function;
+    }
+
+    /// Refuse (E0229) a comparison of a reference with a pointer or a
+    /// function.  Two references compare the values they refer to and a
+    /// pointer compares addresses, so the program writes which it means, and
+    /// the help writes both: the values, both operands dereferenced, and the
+    /// addresses, the reference converted to the pointer's type (a `void*`
+    /// has no value to compare).  Beside a function the help compares the
+    /// function the reference refers to, and a reference to anything else is
+    /// shown what it compares with.
+    reference_beside_address(&this, op: TokenType, left: &WrittenOperand, right: &WrittenOperand, span: SourceSpan) -> void {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const reference_left: boolean = arena.kind_of(left.operand_type) == TypeKind::Reference;
+        const reference: &WrittenOperand = if (reference_left) { left } else { right };
+        const other: &WrittenOperand = if (reference_left) { right } else { left };
+        const other_t: Type* = arena.lookup(other.operand_type);
+        const op_shown: string = op.to_string();
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0229_INVALID_BINARY_OP,
+            fmt::format("cannot compare `%s` with `%s`: a reference compares only with a reference or `null`",
+                this.shown(left.operand_type), this.shown(right.operand_type)).into_raw());
+        diag = diag.at(span);
+        const r: string = reference.as_reference("r", false);
+        const r_value: string = reference.as_reference("r", true);
+        if (other_t.kind == TypeKind::Function) {
+            const referent: TypeRef = arena.lookup(reference.operand_type).as_reference().referent;
+            const f: string = other.place_or("f");
+            if (arena.kind_of(referent) == TypeKind::Function) {
+                diag = diag.help(if (reference_left) {
+                    fmt::format("compare the function the reference refers to: `%s %s %s`", r_value, op_shown, f).into_raw()
+                } else {
+                    fmt::format("compare the function the reference refers to: `%s %s %s`", f, op_shown, r_value).into_raw()
+                });
+            } else {
+                const reference_shown: string = this.shown(reference.operand_type);
+                diag = diag.help(fmt::format("`%s` refers to no function; compare `%s` with another `%s`, or with `null`",
+                    reference_shown, r, reference_shown).into_raw());
+            }
+            this.ctx.emit_diagnostic(diag);
+            return;
+        }
+        const p: string = other.place_or("p");
+        const pointer_shown: string = this.shown(other.operand_type);
+        const addresses: string = if (reference_left) {
+            fmt::format("`(%s as %s) %s %s`", r, pointer_shown, op_shown, p).into_raw()
+        } else {
+            fmt::format("`%s %s (%s as %s)`", p, op_shown, r, pointer_shown).into_raw()
+        };
+        if (arena.kind_of(other_t.as_pointer().pointee) == TypeKind::Void) {
+            diag = diag.help(fmt::format("compare the addresses, the reference converted to a pointer: %s",
+                addresses).into_raw());
+        } else {
+            const values: string = if (reference_left) {
+                fmt::format("`%s %s *%s`", r_value, op_shown, p).into_raw()
+            } else {
+                fmt::format("`*%s %s %s`", p, op_shown, r_value).into_raw()
+            };
+            diag = diag.help(fmt::format("compare the values with %s, or the addresses, the reference converted to a pointer, with %s",
+                values, addresses).into_raw());
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Whether `op` compares with a pointer or a function on either side.
+    /// `Eq` and `Ord` take their operand as `&This`, so no implementation
+    /// answers such a comparison, and the checker's refusal of it stands.
+    compares_with_address(&this, op: TokenType, left: TypeRef, right: TypeRef) -> boolean {
+        if (!OperatorTraitMap::for_binary(op).compares()) { return false; }
+        const first: TypeKind = this.ctx.type_arena.kind_of(left);
+        const second: TypeKind = this.ctx.type_arena.kind_of(right);
+        return first == TypeKind::Pointer || second == TypeKind::Pointer
+            || first == TypeKind::Function || second == TypeKind::Function;
+    }
+
+    /// The help of the checker's refusal of a value compared with a pointer
+    /// or a function (E0229), written with the operands' own spellings.  A
+    /// value is never `null`, so beside the `null` literal the comparison
+    /// answers the same every time and is removed.  A function compares
+    /// only with a function or `null`.  Beside a pointer to its own type
+    /// the value is shown compared with the one the pointer points to,
+    /// `v == *p`, where that type compares, and its address compared,
+    /// `(&v as T*) == p`, where it is a place; beside a `void*` only its
+    /// address; beside a pointer to another type, what that pointer's
+    /// target compares with.
+    value_beside_address_help(&this, op: TokenType, left: &WrittenOperand, right: &WrittenOperand) -> string {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const left_kind: TypeKind = arena.kind_of(left.operand_type);
+        const address_left: boolean = left_kind == TypeKind::Pointer || left_kind == TypeKind::Function;
+        const address: &WrittenOperand = if (address_left) { left } else { right };
+        const value: &WrittenOperand = if (address_left) { right } else { left };
+        const address_t: Type* = arena.lookup(address.operand_type);
+        const value_type: TypeRef = value.operand_type;
+        const value_shown: string = this.shown(value_type);
+        const op_shown: string = op.to_string();
+        const value_spelled: string = this.ctx.source_text(value.span);
+        const v: string = if (value_spelled.length() > 0) { value_spelled } else { "x" };
+        const address_spelled: string = this.ctx.source_text(address.span);
+        const p: string = if (address_spelled.length() > 0) { address_spelled } else { "p" };
+        if (address.is_null) {
+            const written: string = if (address_left) {
+                fmt::format("%s %s %s", p, op_shown, v).into_raw()
+            } else {
+                fmt::format("%s %s %s", v, op_shown, p).into_raw()
+            };
+            if (op == TokenType::EqualEqual || op == TokenType::ExclaimEqual) {
+                return fmt::format("a `%s` value is never `null`, so `%s` is always `%s`; remove the comparison",
+                    value_shown, written, if (op == TokenType::EqualEqual) { "false" } else { "true" }).into_raw();
+            }
+            return fmt::format("a `%s` value is never `null`; remove the comparison `%s`", value_shown, written).into_raw();
+        }
+        const address_shown: string = this.shown(address.operand_type);
+        if (address_t.kind == TypeKind::Function) {
+            return fmt::format("a `%s` value is no function; compare `%s` with another `%s`, or with `null`",
+                value_shown, p, address_shown).into_raw();
+        }
+        const is_place: boolean = value.place.length() > 0;
+        const named: string = value.place_or("x");
+        const addresses: string = if (address_left) {
+            fmt::format("`%s %s (&%s as %s)`", p, op_shown, named, address_shown).into_raw()
+        } else {
+            fmt::format("`(&%s as %s) %s %s`", named, address_shown, op_shown, p).into_raw()
+        };
+        const pointee: TypeRef = address_t.as_pointer().pointee;
+        if (arena.kind_of(pointee) == TypeKind::Void) {
+            if (is_place) {
+                return fmt::format("compare the addresses, the value's address converted to a pointer: %s", addresses).into_raw();
+            }
+            return fmt::format("bind the value to a name `x` and compare the addresses: %s", addresses).into_raw();
+        }
+        if (pointee != value_type) {
+            return fmt::format("`%s` points to a `%s`, not a `%s`; compare `*%s` with a `%s`",
+                p, this.shown(pointee), value_shown, p, this.shown(pointee)).into_raw();
+        }
+        const trait_id: DefId = this.ctx.generic_registry.wellknown(OperatorTraitMap::for_binary(op).lang);
+        const traits: TraitChecker = TraitChecker::new(this.ctx.type_arena, this.ctx.generic_registry, this.ctx.intern_table,
+            this.ctx.diagnostics, this.ctx.type_resolver);
+        const values_compare: boolean = this.checker.check_binary_op(op, value_type, value_type).success
+            || (trait_id.is_valid() && traits.type_implements_trait(value_type, trait_id, 0));
+        const values: string = if (address_left) {
+            fmt::format("`*%s %s %s`", p, op_shown, v).into_raw()
+        } else {
+            fmt::format("`%s %s *%s`", v, op_shown, p).into_raw()
+        };
+        if (values_compare && is_place) {
+            return fmt::format("compare the values with %s, or the addresses, the value's address converted to a pointer, with %s",
+                values, addresses).into_raw();
+        }
+        if (values_compare) {
+            return fmt::format("compare the value with the one the pointer points to: %s", values).into_raw();
+        }
+        if (is_place) {
+            return fmt::format("compare the addresses, the value's address converted to a pointer: %s", addresses).into_raw();
+        }
+        return fmt::format("bind the value to a name `x` and compare the addresses: %s", addresses).into_raw();
+    }
+
+    /// Refuse (E0200) `a op= b` whose `a op b` is of type `computed`, widened
+    /// from `b`'s, and stored back into `a`, of type `stored`, which does
+    /// not hold every value of it.
+    stored_narrower(&this, op: TokenType, computed: TypeRef, stored: TypeRef, span: SourceSpan) -> void {
+        const place: string = this.shown(stored);
+        mut narrowing: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
+            fmt::format("`%s=` computes `%s`, which the `%s` it is stored into cannot hold for every value",
+                op.to_string(), this.shown(computed), place));
+        narrowing = narrowing.at(span);
+        narrowing = narrowing.help(fmt::format("convert the right side with `as %s`, if a value that may change in the conversion is what is meant",
+            place).into_raw());
+        this.ctx.emit_diagnostic(narrowing);
+    }
+
+    /// Whether `constant`, beside an operand of type `peer`, is a negative
+    /// number no value of the unsigned type `peer` is.
+    is_negative_beside_unsigned(&this, constant: &WrittenConstant, peer: TypeRef) -> boolean {
+        const t: Type* = this.ctx.type_arena.lookup(peer);
+        if (t == null || t.kind != TypeKind::Int || t.int_kind().is_signed()) { return false; }
+        const literals: LiteralRules = LiteralRules { ctx: this.ctx };
+        return match (literals.operand_type(constant, peer)) {
+            Option::Some(operand) => { !operand.is_valid() && constant.exact().unwrap_or(0) < 0 }
+            Option::None          => { false }
+        };
+    }
+
+    /// Refuse an operation `op` - a `compound` assignment (E0200) or a
+    /// binary operator (E0229) - between an operand of the unsigned type
+    /// `unsigned_type`, written `place` (empty for no name or field path),
+    /// and `negative`, a negative number (`b += -1`, `x + (0 - 1)`): the
+    /// number keeps its default type, since no unsigned type holds it, and
+    /// adopting the unsigned type would make it a huge value that overflows
+    /// where the written arithmetic does not.  `negative_first` when
+    /// `negative` is the left operand.  The help writes the operation the
+    /// program can mean.
+    negative_beside_unsigned(&this, op: TokenType, compound: boolean, written_place: string, unsigned_type: TypeRef,
+                             negative: &WrittenConstant, negative_first: boolean, span: SourceSpan) -> void {
+        const number: i128 = negative.exact().unwrap();
+        const value: string = number.to_string().into_raw();
+        const magnitude: i128 = 0 - number;
+        const shown_magnitude: string = magnitude.to_string().into_raw();
+        const type_name: string = this.shown(unsigned_type);
+        const place: string = if (written_place.length() > 0) { written_place } else { "value" };
+        const op_shown: string = if (compound) { fmt::format("%s=", op.to_string()).into_raw() } else { op.to_string() };
+        mut refusal: Diagnostic = Diagnostic::error(
+            if (compound) { ErrorCode::E0200_TYPE_MISMATCH } else { ErrorCode::E0229_INVALID_BINARY_OP },
+            fmt::format("`%s` on a `%s` takes `%s`, a negative value no `%s` holds",
+                op_shown, type_name, value, type_name));
+        refusal = refusal.at_with_label(span, "a negative value beside an unsigned operand");
+        // The operation written with the magnitude: `b -= 1` for `b += -1`,
+        // `x - 1` for `x + -1`.  A negative value a number is subtracted
+        // from has no such form.
+        mut opposite: TokenType = match (op) {
+            TokenType::Plus           => { TokenType::Minus }
+            TokenType::Minus          => { TokenType::Plus }
+            TokenType::LessLess       => { TokenType::GreaterGreater }
+            TokenType::GreaterGreater => { TokenType::LessLess }
+            _                         => { TokenType::Unknown }
+        };
+        if (negative_first && op == TokenType::Minus) { opposite = TokenType::Unknown; }
+        if (opposite != TokenType::Unknown) {
+            const verb: string = match (opposite) {
+                TokenType::Minus    => { "subtract" }
+                TokenType::Plus     => { "add" }
+                TokenType::LessLess => { "shift left by" }
+                _                   => { "shift right by" }
+            };
+            refusal = refusal.help_with_example(fmt::format("to %s %s, write", verb, shown_magnitude),
+                if (compound) { fmt::format("%s %s= %s", place, opposite.to_string(), shown_magnitude) }
+                else { fmt::format("%s %s %s", place, opposite.to_string(), shown_magnitude) });
+        } else if (op == TokenType::Amp || op == TokenType::Pipe || op == TokenType::Caret) {
+            // A complement beside the unsigned operand is its bit pattern.
+            const complement: string = (magnitude - 1).to_string().into_raw();
+            refusal = refusal.help_with_example(
+                fmt::format("for the bits of %s at `%s`'s width, write its complement", value, type_name),
+                fmt::format("%s %s ~%s", place, op_shown, complement));
+        } else if (op == TokenType::Star) {
+            refusal = refusal.help_with_example(
+                fmt::format("where the wrapped product is meant, say so: `wrapping_multiply` by the bit pattern of %s wraps in every profile", value),
+                if (compound) { fmt::format("%s = %s.wrapping_multiply(%s as %s)", place, place, value, type_name) }
+                else { fmt::format("%s.wrapping_multiply(%s as %s)", place, value, type_name) });
+        } else {
+            // The narrowest signed type holding every value of the target;
+            // a 128-bit target has none, so its sign is computed in `i128`.
+            const bits: u64 = this.ctx.type_arena.lookup(unsigned_type).int_kind().bit_width();
+            const signed_width: string = (if (bits >= 64) { 128 as u64 } else { bits * 2 }).to_string().into_raw();
+            const signed_operand: string = fmt::format("(%s as i%s)", place, signed_width).into_raw();
+            const operation: string = if (negative_first) { fmt::format("%s %s %s", value, op.to_string(), signed_operand).into_raw() }
+                else { fmt::format("%s %s %s", signed_operand, op.to_string(), value).into_raw() };
+            refusal = refusal.help_with_example(
+                fmt::format("to compute with the sign, convert to `i%s`", signed_width),
+                if (compound) { fmt::format("%s = (%s) as %s", place, operation, type_name) } else { fmt::format("%s", operation) });
+        }
+        this.ctx.emit_diagnostic(refusal);
+    }
+
+    /// Refuse (E0464) the shift `op` of an integer of type `shifted` by
+    /// `amount`, written at `span`, where it is at or above that type's
+    /// width, or below zero: the run-time check before the shift fails
+    /// whenever it runs, so the program is refused where it is written.
+    shift_amount(&this, op: TokenType, shifted: TypeRef, amount: FoldedInteger, span: SourceSpan) -> void {
+        const t: Type* = this.ctx.type_arena.lookup(shifted);
+        if (t == null || t.kind != TypeKind::Int) { return; }
+        const width: u64 = t.int_kind().bit_width();
+        if (!amount.negative && amount.bits < width as u128) { return; }
+        const shown: string = amount.to_decimal_string();
+        const type_name: string = this.shown(shifted);
+        if (amount.negative) {
+            this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0464_SHIFT_OUT_OF_RANGE,
+                fmt::format("shift amount %s is negative", shown))
+                .at_with_label(span, "this shift always panics")
+                .help_with_example(
+                    "a negative amount does not shift the other way; shift the other way by its distance",
+                    fmt::format("%s %s", if (op == TokenType::LessLess) { ">>" } else { "<<" },
+                        amount.magnitude().to_string().into_raw())));
+            return;
+        }
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0464_SHIFT_OUT_OF_RANGE,
+            fmt::format("shift amount %s is not less than the width of `%s` (%s)",
+                shown, type_name, width.to_string().into_raw()))
+            .at_with_label(span, "this shift always panics")
+            .help(fmt::format("a `%s` shifts by 0 to %s", type_name, (width - 1).to_string().into_raw()));
+        // Every bit shifted out leaves 0, except a signed value shifted right,
+        // which leaves its sign.
+        if (op == TokenType::LessLess || !t.int_kind().is_signed()) {
+            this.ctx.emit_diagnostic(refusal.help_with_example(
+                "where every bit is meant to be shifted out, write the result directly", "0"));
+            return;
+        }
+        this.ctx.emit_diagnostic(refusal);
+    }
+
+    /// Whether `op`, computed in the type `result`, is an integer operation
+    /// that can overflow, which `overflow` judges.
+    can_overflow(&this, op: TokenType, result: TypeRef) -> boolean {
+        const operates: boolean = op == TokenType::Plus || op == TokenType::Minus || op == TokenType::Star
+            || op == TokenType::Slash || op == TokenType::Percent;
+        return operates && this.ctx.type_arena.kind_of(result) == TypeKind::Int;
+    }
+
+    /// Refuse (E0465) an integer `+`, `-`, `*` or `/`, or a negation, of type
+    /// `result` whose operands are the constants `operands` - two, or a
+    /// negation's one - of the types `operand_types`, and whose true result
+    /// `result` does not hold: it overflows whenever it runs, a panic where
+    /// the build checks for overflow and a wrapped value where it does not,
+    /// so it is refused in every profile.  A `%` is refused where the
+    /// division it is the remainder of overflows (`i32::MIN % -1`): its true
+    /// value 0 fits, but computing it panics in every profile.  An operand
+    /// its own type does not hold was refused where it was computed, so it
+    /// reports nothing more here; a division by a constant zero is no
+    /// overflow.  `receiver_is_named` where the first operand is a name or a
+    /// cast, which a method is called on as it is written.
+    overflow<O>(&this, at: &O, op: TokenType, operands: &[ConstantValue], operand_types: &[TypeRef], receiver_is_named: boolean,
+                result: TypeRef) -> void where O: FoldedOperation {
+        const kind: IntegerKind = this.ctx.type_arena.lookup(result).int_kind();
+        mut values: [FoldedInteger] = [];
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            const operand_type: Type* = this.ctx.type_arena.lookup(operand_types[i]);
+            if (operand_type == null || operand_type.kind != TypeKind::Int) { return; }
+            const operand: ConstantValue = operands[i].in_type(operand_type.int_kind().to_string());
+            if (operand.overflow.is_some() || !operand.held()) { return; }
+            values.push(operand.value);
+        }
+        const negation: boolean = values.length() == 1;
+        // A remainder is computed by the division it is the remainder of,
+        // so that division's quotient is what must be held.
+        const remainder: boolean = op == TokenType::Percent;
+        const computed: Option<FoldedInteger> = if (negation) { values[0].negate() }
+            else { values[0].apply(if (remainder) { TokenType::Slash } else { op }, values[1]) };
+        if ((op == TokenType::Slash || remainder) && computed.is_none()) { return; }
+        if (computed.is_some() && computed.unwrap().held_in(kind.bit_width(), kind.is_signed())) { return; }
+
+        const type_name: string = this.shown(result);
+        const overflowed: ConstantOverflow = ConstantOverflow::of(at, op,
+            if (negation) { Option::None } else { Option::Some(values[0]) }, values[values.length() - 1], type_name, kind);
+        mut refusal: Diagnostic = overflowed.refusal("whenever it runs, so it is refused in every profile");
+        if (remainder) {
+            this.ctx.emit_diagnostic(refusal);
+            return;
+        }
+        // A wrapped value is said so with the method that wraps in every
+        // profile, on a receiver of the expression's own type.
+        if (op != TokenType::Slash) {
+            const written: string = at.operand(!negation);
+            const receiver: string = if (receiver_is_named && operand_types[0] == result) { written }
+                else { fmt::format("(%s as %s)", written, type_name).into_raw() };
+            const method: string = if (negation) { "wrapping_negate" } else {
+                match (op) {
+                    TokenType::Plus => { "wrapping_add" }
+                    TokenType::Star => { "wrapping_multiply" }
+                    _               => { "wrapping_subtract" }
+                }
+            };
+            refusal = refusal.help_with_example(
+                fmt::format("where the wrapped value is meant, say so: `%s` wraps in every profile", method),
+                if (negation) { fmt::format("%s.%s()", receiver, method) }
+                else { fmt::format("%s.%s(%s)", receiver, method, at.argument()) });
+        }
+        this.ctx.emit_diagnostic(refusal);
+    }
+}

@@ -9,6 +9,7 @@
 
 namespace compiler::typeck::bodies;
 
+import compiler::ast::declaration::{ ReceiverForm };
 import compiler::declarations::heads::{ ImplementationHead };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::diag::source_span::{ SourceSpan };
@@ -17,7 +18,7 @@ import compiler::hir::expression::{ HirBlock, HirExpression, HirExpressionKind, 
 import compiler::hir::ids::{ HirExpressionId, HirStatementId, HirTypeId, OwnerId };
 import compiler::hir::item::{ HirItemKind, HirSignature };
 import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
-import compiler::typeck::literals::{ LiteralRules };
+import compiler::typeck::literals::{ ConstantReading, LiteralRules };
 import compiler::typeck::refusals::{ BodyRefusals };
 import compiler::typeck::results::{ TypeckResults, WaitingExpression };
 import compiler::types::{ TypeKind };
@@ -40,6 +41,11 @@ type struct BodyChecker {
     literals: LiteralRules;
     refusals: BodyRefusals;
     results:  TypeckResults;
+    /// Whether the types of the body may name a type parameter of its own or
+    /// of its owner, or `This` of a trait.
+    is_open:  boolean;
+    /// How the body takes its receiver.
+    receiver: ReceiverForm;
     /// Whether control reaches what is being checked.
     reached:  boolean;
     /// Whether each loop of the body is left by a `break`.
@@ -104,7 +110,8 @@ type struct BodyChecker {
                 mut check: BodyChecker = BodyChecker {
                     ctx: ctx, program: program, owner: owner, scope: scope.clone(), returned: TypeRef::invalid(),
                     checker: checker, literals: LiteralRules { ctx: ctx }, refusals: BodyRefusals { ctx: ctx, checker: checker },
-                    results: TypeckResults::new(id, owner), reached: true, left: left,
+                    results: TypeckResults::new(id, owner), is_open: false, receiver: signature.receiver,
+                    reached: true, left: left,
                 };
                 check.function(&signature, body);
                 checked.push(check.results);
@@ -127,11 +134,11 @@ type struct BodyChecker {
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         // A type over a parameter is made by the body's copies, so none is
         // asked for here.
-        const is_open: boolean = !this.scope.generic_bindings.is_empty()
+        this.is_open = !this.scope.generic_bindings.is_empty()
             || this.ctx.type_arena.generic_param_or_null(this.scope.this_type) != null;
         const was_open: boolean = this.ctx.type_arena.symbolic_no_demand_active;
-        this.scope.symbolic_no_demand = is_open;
-        this.ctx.type_arena.set_symbolic_no_demand(is_open);
+        this.scope.symbolic_no_demand = this.is_open;
+        this.ctx.type_arena.set_symbolic_no_demand(this.is_open);
         const completes: boolean = !this.is_never(this.expression(body, TypeRef::invalid()));
         this.ctx.type_arena.set_symbolic_no_demand(was_open);
         // A construct that waits may be what ends the body, and so may one
@@ -244,9 +251,19 @@ type struct BodyChecker {
     }
 
     /// The type of `value`, given where a value of type `wanted` is taken.
-    /// One of another type waits for the conversion between them.
+    /// One made only of literals is its exact value there, refused where an
+    /// integer type does not hold it.  One of another type waits for the
+    /// conversion between them.
     value_for(mut &this, value: HirExpressionId, wanted: TypeRef) -> TypeRef {
-        const given: TypeRef = this.expression(value, wanted);
+        const given: TypeRef = match (this.constant_of(value)) {
+            Option::Some(constant) => {
+                const by_value: boolean = this.literals.stored_by_value(&constant, wanted);
+                const typed: TypeRef = this.constant_as(value, &constant, &ConstantReading { expected: wanted, by_value: by_value });
+                this.literals.refuse_narrowing(&constant, wanted);
+                typed
+            }
+            Option::None => { this.expression(value, wanted) }
+        };
         if (given.is_valid() && wanted.is_valid() && !this.is_never(given) && given != wanted) { this.wait(value, "conversion"); }
         return given;
     }
