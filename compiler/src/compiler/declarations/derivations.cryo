@@ -1,0 +1,260 @@
+/// The implementations a type's `with [...]` clause generates: each entry
+/// names the standard trait its spelling was read as, and every field, or
+/// every variant's payload, has the trait the implementation is of (E0318).
+/// `DerivationRules` judges and words it from resolved types alone, so every
+/// reading of the declarations refuses the same thing with the same words;
+/// `DerivationChecks` asks it of each derived implementation in HIR.
+
+namespace compiler::declarations::derivations;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::directive::{ HirDirective, JsonFieldOptions };
+import compiler::hir::ids::{ HirTypeId };
+import compiler::hir::item::{ HirDerivation, HirGenericParameter, HirImplementation, HirItemKind, HirTraitReference };
+import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId };
+import compiler::types::{ TypeKind };
+import compiler::types::hir_resolver;
+import compiler::types::resolver::{ ResolutionContext };
+import compiler::types::trait_checker::{ TraitChecker };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::collections::string::{ String };
+import std::fmt;
+
+/// One derived implementation, and what its parts are judged with.
+type struct DerivationRules {
+    ctx:         mut CompilationContext*;
+    checker:     TraitChecker;
+    /// The trait the clause's entry lists.
+    asked:       LangItem;
+    /// The trait the implementation is of: `asked`, or the one a text
+    /// format's trait is derived as, which it reads or writes through.
+    implemented: LangItem;
+    /// The type the clause is on, as its declaration names it.
+    owner_name:  string;
+
+    static of(ctx: mut CompilationContext*, asked: LangItem, implemented: LangItem, owner_name: string) -> DerivationRules {
+        return DerivationRules {
+            ctx: ctx,
+            checker: TraitChecker::new(ctx.type_arena, ctx.generic_registry, ctx.intern_table, ctx.diagnostics, ctx.type_resolver),
+            asked: asked, implemented: implemented, owner_name: owner_name,
+        };
+    }
+
+    /// Whether the entry, which names `listed` at `span`, names the standard
+    /// trait its spelling was read as; `head` is the trait the generated
+    /// implementation is of.
+    names_standard(&this, listed: DefId, head: DefId, span: SourceSpan) -> boolean {
+        // An entry that names nothing was refused where it is written.
+        if (!listed.is_valid()) { return false; }
+        const standard_asked: DefId = this.ctx.generic_registry.wellknown(this.asked);
+        if (!standard_asked.is_valid() || listed != standard_asked) {
+            const written: string = this.ctx.resolve_str(this.ctx.defs.path_of(listed).spelling());
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0318_CANNOT_DERIVE,
+                fmt::format("`%s` names `%s`, not the standard `%s`, so it cannot be derived",
+                    this.asked.derived_spelling(), written, this.asked.derived_spelling()));
+            diag = diag.at(span);
+            this.ctx.emit_diagnostic(
+                diag.help(fmt::format("implement `%s` by hand, or derive the standard trait under its own name", written)));
+            return false;
+        }
+        // The head is the entry, or names the trait the entry is derived as
+        // by that trait's identity, answered before the name layer ran: a
+        // head that is anything else is the compiler's defect.
+        const standard: DefId = this.ctx.generic_registry.wellknown(this.implemented);
+        if (!standard.is_valid() || head != standard) {
+            this.ctx.emit_error_at(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
+                fmt::format("the implementation `%s` is derived as does not name the standard `%s`",
+                    this.asked.derived_spelling(), this.implemented.derived_spelling()), span);
+            return false;
+        }
+        return true;
+    }
+
+    /// Whether the field `name`, of type `part` written at `span`, has what
+    /// the implementation needs of it.
+    field(&this, name: string, part: TypeRef, directives: &[HirDirective], span: SourceSpan) -> boolean {
+        const options: JsonFieldOptions = JsonFieldOptions::of(directives, name);
+        const reads: boolean = this.implemented == LangItem::FromValue;
+        mut holds: boolean = true;
+        // A field read as its type's `default()` - always when skipped, when
+        // its member is absent with `default` - needs that type to have
+        // `Default`, which the implementation's bounds do not give a
+        // parameter.
+        if (reads && (options.skip || options.defaulted)) {
+            holds = this.has_default(name, part, if (options.skip) { "skip" } else { "default" }, span);
+        }
+        // A skipped field is neither written nor read.
+        if (options.skip && (reads || this.implemented == LangItem::ToValue)) { return holds; }
+        return this.part(part, &f"field `{name}`", span) && holds;
+    }
+
+    /// Whether a value of the variant `name`'s payload has the trait.
+    payload(&this, name: string, part: TypeRef, span: SourceSpan) -> boolean {
+        return this.part(part, &f"the payload of `{name}`", span);
+    }
+
+    /// Whether `part` has the trait the implementation is of; refused at
+    /// `span` when it has not.  A parameter of the type has it by the bound
+    /// the implementation places on each; a type naming one has it where
+    /// some implementation for its template does, and that implementation's
+    /// own clause is checked against those bounds where the generated body
+    /// uses the part.
+    private part(&this, part: TypeRef, part_shown: &String, span: SourceSpan) -> boolean {
+        const t: Type* = this.ctx.type_arena.lookup(part);
+        if (t == null || t.kind == TypeKind::GenericParam) { return true; }
+        if (this.has(part, this.ctx.generic_registry.wellknown(this.implemented))) { return true; }
+        const owner_name: string = this.owner_name;
+        const shown_part: string = this.ctx.type_resolver.message_display(part);
+        const trait_name: string = this.implemented.derived_spelling();
+        const listed: string = this.asked.derived_spelling();
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0318_CANNOT_DERIVE,
+            f"`{owner_name}` cannot derive `{listed}`: {part_shown.as_str()} has type `{shown_part}`, which does not implement `{trait_name}`");
+        diag = diag.at(span);
+        if (this.implemented == LangItem::Ord && t.kind == TypeKind::Float) {
+            // A float's `==` is IEEE equality, which no total order agrees
+            // with; its explicit total order is `total_compare`.
+            diag = diag.help(f"`{shown_part}` has no `Ord`: compare {part_shown.as_str()} with `{shown_part}::total_compare` in an `Ord` for `{owner_name}` written by hand, or remove `Ord` from the `with` clause");
+        } else if (t.kind == TypeKind::Struct || t.kind == TypeKind::Enum || t.kind == TypeKind::InstantiatedType) {
+            diag = diag.help(f"give `{shown_part}` `{trait_name}` - `with [{listed}]` on its declaration, or an implementation by hand - or remove `{listed}` from `{owner_name}`'s `with` clause");
+        } else if (this.asked == this.implemented) {
+            diag = diag.help(f"implement `{trait_name}` for `{owner_name}` by hand, or remove it from the `with` clause");
+        } else {
+            diag = diag.help(f"implement `{trait_name}` for `{owner_name}` by hand, or remove `{listed}` from the `with` clause");
+        }
+        this.ctx.emit_diagnostic(diag);
+        return false;
+    }
+
+    /// Whether the field `name`, which `![json(skip)]` or
+    /// `![json(default)]`, as `option` says, reads as its type's
+    /// `default()`, has a type with `Default`; refused at `span` when it has
+    /// not.  A parameter of the type has no `Default`: the implementation
+    /// bounds each by `FromValue` alone.
+    private has_default(&this, name: string, part: TypeRef, option: string, span: SourceSpan) -> boolean {
+        const t: Type* = this.ctx.type_arena.lookup(part);
+        const default_trait: DefId = this.ctx.generic_registry.wellknown(LangItem::Default);
+        if (t == null || !default_trait.is_valid()) { return true; }
+        const is_parameter: boolean = t.kind == TypeKind::GenericParam;
+        if (!is_parameter && this.has(part, default_trait)) { return true; }
+        const owner_name: string = this.owner_name;
+        const shown_part: string = this.ctx.type_resolver.message_display(part);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0318_CANNOT_DERIVE,
+            f"`{owner_name}` cannot derive `{this.asked.derived_spelling()}`: field `{name}` is `![json({option})]`, so it is read as its type's `default()`, and `{shown_part}` does not implement `Default`");
+        diag = diag.at(span);
+        if (is_parameter) {
+            diag = diag.help(f"a derived `FromValue` bounds `{shown_part}` by `FromValue` only: implement `FromValue` for `{owner_name}` by hand, or remove `{option}` from the field's `![json]`");
+        } else {
+            diag = diag.help(f"give `{shown_part}` `Default` - `with [Default]` on its declaration, or an implementation by hand - or remove `{option}` from the field's `![json]`");
+        }
+        this.ctx.emit_diagnostic(diag);
+        return false;
+    }
+
+    private has(&this, part: TypeRef, wanted: DefId) -> boolean {
+        if (this.ctx.type_arena.contains_generic_param(part)) {
+            return this.ctx.generic_registry.has_head_for(wanted, part, this.ctx.intern_table);
+        }
+        return this.checker.type_implements_trait(part, wanted, 0);
+    }
+}
+
+type struct DerivationChecks {
+    ctx:     mut CompilationContext*;
+    program: &HirProgram;
+
+    /// Check each derived implementation of `program`; whether none was
+    /// refused.
+    static run(ctx: mut CompilationContext*, program: &HirProgram) -> boolean {
+        const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        const checks: DerivationChecks = DerivationChecks { ctx: ctx, program: program };
+        const order: &[u32] = &ctx.module_graph.topo_order;
+        for (mut i: i64 = 0; i < order.length(); i++) {
+            match (program.module_at(order[i])) {
+                Option::Some(module_) => { checks.module(module_); }
+                Option::None          => { }
+            }
+        }
+        return ctx.diagnostics.errors_since(before) == 0;
+    }
+
+    private module(&this, module_: &HirModule) -> void {
+        for (mut i: i64 = 0; i < module_.items.length(); i++) {
+            const owner: &HirOwner = this.program.owner(module_.items[i]);
+            match (&owner.item.kind) {
+                HirItemKind::Implementation(declared) => {
+                    match (&declared.derived) {
+                        Option::Some(derivation) => { this.implementation(&declared, &derivation); }
+                        Option::None             => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+
+    private implementation(&this, declared: &HirImplementation, derivation: &HirDerivation) -> void {
+        match (&declared.implemented) {
+            Option::Some(implemented) => {
+                const entry: &HirTraitReference = match (&derivation.through) {
+                    Option::Some(listed) => { &listed }
+                    Option::None         => { &implemented }
+                };
+                match (this.program.owner_of(this.ctx.defs.table_key(derivation.derived_for))) {
+                    Option::Some(id) => {
+                        const owner: &HirOwner = this.program.owner(id);
+                        const rules: DerivationRules = DerivationRules::of(this.ctx, derivation.asked, derivation.implemented,
+                            this.ctx.resolve_str(owner.item.name));
+                        if (rules.names_standard(entry.definition, implemented.definition, entry.span)) { this.parts(owner, &rules); }
+                    }
+                    Option::None => { }
+                }
+            }
+            Option::None => { }
+        }
+    }
+
+    /// Judge each field, or each variant's payload, of the type `owner`
+    /// declares, its parameters standing for themselves.
+    private parts(&this, owner: &HirOwner, rules: &DerivationRules) -> void {
+        match (&owner.item.kind) {
+            HirItemKind::Struct(declared) => {
+                const scope: ResolutionContext = this.scope_of(owner, &declared.generics);
+                for (mut i: i64 = 0; i < declared.fields.length(); i++) {
+                    rules.field(this.ctx.resolve_str(declared.fields[i].name), this.resolved(owner, declared.fields[i].field_type, &scope),
+                        &declared.fields[i].directives, owner.type_at(declared.fields[i].field_type).span);
+                }
+            }
+            HirItemKind::Enum(declared) => {
+                const scope: ResolutionContext = this.scope_of(owner, &declared.generics);
+                for (mut v: i64 = 0; v < declared.variants.length(); v++) {
+                    const name: string = this.ctx.resolve_str(declared.variants[v].name);
+                    for (mut p: i64 = 0; p < declared.variants[v].payload.length(); p++) {
+                        const written: HirTypeId = declared.variants[v].payload[p];
+                        rules.payload(name, this.resolved(owner, written, &scope), owner.type_at(written).span);
+                    }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    private scope_of(&this, owner: &HirOwner, generics: &[HirGenericParameter]) -> ResolutionContext {
+        mut scope: ResolutionContext = ResolutionContext::new("");
+        const arguments: [TypeRef] = this.ctx.type_resolver.bind_written_generics(generics, &scope);
+        scope.set_this_type(this.ctx.type_resolver.owner_this_type(
+            this.ctx.decl_index.type_of_def(owner.item.definition), &arguments, &scope));
+        return scope;
+    }
+
+    private resolved(&this, owner: &HirOwner, written: HirTypeId, scope: &ResolutionContext) -> TypeRef {
+        mut read_in: ResolutionContext = scope.clone();
+        return this.ctx.type_resolver.resolve_written(this.program, owner, written, &read_in);
+    }
+}

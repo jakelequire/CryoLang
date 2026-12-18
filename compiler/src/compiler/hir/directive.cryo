@@ -1,0 +1,228 @@
+/// Directives in HIR: each `![name(arguments)]` as written, holding no
+/// syntax node.  What one asks of the item it is written on is decided by
+/// the stage that reads it.
+
+namespace compiler::hir::directive;
+
+import compiler::ast::pattern::{ DirectiveArg, DirectiveArgKind, DirectiveNode };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::utils::keyword::{ Keyword };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+
+type enum HirDirectiveValue {
+    Identifier(string);
+    /// The text a string literal stands for.
+    Text(string);
+    /// An integer, and its literal as written.
+    Integer(i64, string);
+    Boolean(boolean);
+}
+
+type enum HirDirectiveArgumentKind {
+    Value(HirDirectiveValue);
+    /// `key = value`.
+    Keyed(string, HirDirectiveValue);
+    /// A directive called inside another: `not(windows)`.
+    Nested(HirDirective);
+}
+
+type struct HirDirectiveArgument {
+    kind: HirDirectiveArgumentKind;
+    span: SourceSpan;
+
+    static of(written: &DirectiveArg) -> HirDirectiveArgument {
+        const kind: HirDirectiveArgumentKind = match (written.kind) {
+            DirectiveArgKind::Nested   => { HirDirectiveArgumentKind::Nested(HirDirective::of(written.nested)) }
+            DirectiveArgKind::KeyValue => {
+                HirDirectiveArgumentKind::Keyed(written.name,
+                    HirDirectiveArgument::value_of(written, written.value_kind, written.str_value))
+            }
+            _ => { HirDirectiveArgumentKind::Value(HirDirectiveArgument::value_of(written, written.kind, written.name)) }
+        };
+        return HirDirectiveArgument { kind: kind, span: written.span };
+    }
+
+    /// The value of `kind` that `written` holds, `identifier` when it is one.
+    private static value_of(written: &DirectiveArg, kind: DirectiveArgKind, identifier: string) -> HirDirectiveValue {
+        return match (kind) {
+            DirectiveArgKind::StringLit => { HirDirectiveValue::Text(written.str_value) }
+            DirectiveArgKind::IntLit    => { HirDirectiveValue::Integer(written.int_value, written.str_value) }
+            DirectiveArgKind::BoolLit   => { HirDirectiveValue::Boolean(written.bool_value) }
+            _                           => { HirDirectiveValue::Identifier(identifier) }
+        };
+    }
+
+    /// The identifier the argument is; none for any other argument.
+    identifier(&this) -> Option<string> {
+        match (&this.kind) {
+            HirDirectiveArgumentKind::Value(value) => {
+                match (&value) {
+                    HirDirectiveValue::Identifier(name) => { return Option::Some(name); }
+                    _                                   => { return Option::None; }
+                }
+            }
+            _ => { return Option::None; }
+        }
+    }
+
+    /// The text the argument is, a string literal's; none for any other.
+    text(&this) -> Option<string> {
+        match (&this.kind) {
+            HirDirectiveArgumentKind::Value(value) => {
+                match (&value) {
+                    HirDirectiveValue::Text(text) => { return Option::Some(text); }
+                    _                             => { return Option::None; }
+                }
+            }
+            _ => { return Option::None; }
+        }
+    }
+
+    /// The integer the argument is; none for any other.
+    integer(&this) -> Option<i64> {
+        match (&this.kind) {
+            HirDirectiveArgumentKind::Value(value) => {
+                match (&value) {
+                    HirDirectiveValue::Integer(number, _) => { return Option::Some(number); }
+                    _                                     => { return Option::None; }
+                }
+            }
+            _ => { return Option::None; }
+        }
+    }
+}
+
+type struct HirDirective {
+    /// Matched against the compiler's own tables, never used to find a
+    /// declaration.
+    name:      Keyword;
+    arguments: [HirDirectiveArgument];
+    span:      SourceSpan;
+
+    static of(written: DirectiveNode*) -> HirDirective {
+        mut arguments: [HirDirectiveArgument] = [];
+        for (mut i: i64 = 0; i < written.args.length(); i++) { arguments.push(HirDirectiveArgument::of(&written.args[i])); }
+        return HirDirective { name: written.directive_kind, arguments: arguments, span: written.span };
+    }
+
+    /// Each of `written`, in order.
+    static all_of(written: &[DirectiveNode*]) -> [HirDirective] {
+        mut directives: [HirDirective] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            if (written[i] != null) { directives.push(HirDirective::of(written[i])); }
+        }
+        return directives;
+    }
+
+    is(&this, name: string) -> boolean { return Str::new(this.name.as_string()) == Str::new(name); }
+
+    /// The text of the directive's one argument; none when it has none, or
+    /// more, or one that is no string literal.
+    sole_text(&this) -> Option<string> {
+        if (this.arguments.length() != 1) { return Option::None; }
+        return this.arguments[0].text();
+    }
+
+    /// The identifier that is the directive's one argument; none otherwise.
+    sole_identifier(&this) -> Option<string> {
+        if (this.arguments.length() != 1) { return Option::None; }
+        return this.arguments[0].identifier();
+    }
+
+    /// The linker symbol `directives` give the function `declared` names:
+    /// the string of `![symbol("...")]`, `declared` itself under
+    /// `![no_mangle]`, and "" when neither is there or the first `symbol`
+    /// is malformed.  Read where the function's signature is registered, so
+    /// every module calling it names the symbol its definition has.
+    static link_symbol(directives: &[HirDirective], declared: string) -> string {
+        for (mut i: i64 = 0; i < directives.length(); i++) {
+            if (!directives[i].is("symbol")) { continue; }
+            match (directives[i].sole_text()) {
+                Option::Some(symbol) => { return symbol; }
+                Option::None         => { return ""; }
+            }
+        }
+        for (mut i: i64 = 0; i < directives.length(); i++) {
+            if (directives[i].is("no_mangle")) { return declared; }
+        }
+        return "";
+    }
+
+    /// The directive as written between `![` and `]`.
+    spelled(&this) -> String {
+        mut out: String = String::from(this.name.as_string());
+        if (this.arguments.is_empty()) { return out; }
+        out.append("(");
+        for (mut i: i64 = 0; i < this.arguments.length(); i++) {
+            if (i > 0) { out.append(", "); }
+            match (&this.arguments[i].kind) {
+                HirDirectiveArgumentKind::Value(value)       => { out.append(HirDirective::spelled_value(&value).as_str()); }
+                HirDirectiveArgumentKind::Keyed(key, value)  => {
+                    out.append(f"{key} = {HirDirective::spelled_value(&value)}");
+                }
+                HirDirectiveArgumentKind::Nested(directive)  => { out.append(directive.spelled().as_str()); }
+            }
+        }
+        out.append(")");
+        return out;
+    }
+
+    private static spelled_value(value: &HirDirectiveValue) -> String {
+        return match (value) {
+            HirDirectiveValue::Identifier(name)    => { String::from(name) }
+            HirDirectiveValue::Text(text)          => { f"{Str::new(text):?}" }
+            HirDirectiveValue::Integer(_, written) => { String::from(written) }
+            HirDirectiveValue::Boolean(truth)      => { f"{truth}" }
+        };
+    }
+}
+
+/// What a field's `![json(...)]` directive asks of the `ToValue` and
+/// `FromValue` a `with` clause generates: the member's key, and whether the
+/// field is left out of both (`skip`), read as its type's `default()` when
+/// its member is absent (`default`), or left out of the written object when
+/// it writes `null` (`skip_none`).  A field with no such directive is the
+/// member named as the field, read and written always.
+type struct JsonFieldOptions {
+    /// The key: the text its string literal stands for, escapes read.
+    key:       string;
+    skip:      boolean;
+    defaulted: boolean;
+    skip_none: boolean;
+
+    /// The options a field's `directives` give it; `name` is the field's own
+    /// name, the key unless a `rename` replaces it.  An option this does not
+    /// know is left to the directive check, which refuses it.
+    static of(directives: &[HirDirective], name: string) -> JsonFieldOptions {
+        mut options: JsonFieldOptions = JsonFieldOptions {
+            key: name, skip: false, defaulted: false, skip_none: false,
+        };
+        for (mut d: i64 = 0; d < directives.length(); d++) {
+            if (!directives[d].is("json")) { continue; }
+            for (mut a: i64 = 0; a < directives[d].arguments.length(); a++) {
+                match (&directives[d].arguments[a].kind) {
+                    HirDirectiveArgumentKind::Value(_) => {
+                        match (directives[d].arguments[a].identifier()) {
+                            Option::Some(option) => {
+                                if (option == "skip")      { options.skip = true; }
+                                if (option == "default")   { options.defaulted = true; }
+                                if (option == "skip_none") { options.skip_none = true; }
+                            }
+                            Option::None => { }
+                        }
+                    }
+                    HirDirectiveArgumentKind::Keyed(key, value) => {
+                        if (key != "rename") { continue; }
+                        match (&value) {
+                            HirDirectiveValue::Text(text) => { options.key = text; }
+                            _                             => { }
+                        }
+                    }
+                    HirDirectiveArgumentKind::Nested(_) => { }
+                }
+            }
+        }
+        return options;
+    }
+}

@@ -1,0 +1,891 @@
+/// The built-in directives: what each takes, where it may be written, and
+/// what it asks of the declaration it is written on.  Judged and worded
+/// here from the directive and plain facts about the declaration, so every
+/// reading of the declarations refuses the same thing with the same words.
+///
+///   ![inline] / ![noinline]   : function, method: hint to the optimizer
+///   ![caller_location]        : function, method: takes its caller's location
+///   ![implicit]               : function, method: its result's type recovers
+///                                 the type arguments a call leaves out; one
+///                                 taking a single value converts to its result
+///   ![entry]                  : function: marker for "program entry"
+///   ![test]                   : function: a unit test
+///   ![test_child]             : function: not a test; one a test starts as a
+///                                 child process by name (`TestChild::command`)
+///   ![ignore]                 : a `![test]` function: skipped unless
+///                                 `--ignored` is passed
+///   ![should_panic]           : a `![test]` function: passes only if it
+///                                 panics or returns Err
+///   ![no_mangle]              : function, method: linked by its own name
+///   ![symbol("name")]         : function, method, imported global: the
+///                                 linker symbol it is linked by
+///   ![weak]                   : function, method: another definition of its
+///                                 link name replaces it
+///   ![naked]                  : function whose body is `asm { }` alone: no
+///                                 prologue and no epilogue
+///   ![section("name")]        : function, method: the section it is placed in
+///   ![must_use]               : function, method, type: a statement that
+///                                 discards the value warns
+///   ![thread_local]           : global: one instance for each thread
+///   ![align(N)]               : type: at least N bytes of alignment
+///   ![repr(C)] / ![repr(packed)] / ![repr(transparent)] : type: its layout
+///   ![json(...)]              : field: its options in a derived `ToValue`
+///                                 and `FromValue`
+///   ![link("name")]           : extern block: the library to link
+///   ![functions_only]         : extern module: binds a header's functions and
+///                                 none of its types
+///   ![language("name")]       : standard library: the language item it is
+///   ![deprecated] / ![deprecated("message")] : any declaration
+///   ![config(testing)]        : namespace: built only under `cryo test`
+///   ![config(negative, CODE)] : namespace: a compile-fail test
+///   ![config(<atom>)] / ![target(<atom>)] / ![<atom>] : any declaration: a
+///                                 platform gate, evaluated by ConfigGating;
+///                                 <atom> is windows / linux / macos / unix or
+///                                 `not(<atom>)`
+///   ![allow(name)] / ![warn(name)] / ![deny(name)] : lint level; each takes
+///                                 an optional `reason = "..."`
+///   ![arch(name, dialect)] / ![clobber(...)] : `asm` block
+///
+/// A directive of any other name warns (E0153) and has no effect.
+
+namespace compiler::declarations::directive_rules;
+
+import compiler::declarations::effects::{ FunctionEffects, GlobalEffects, Inlining, LayoutEffects };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::edit_distance::{ find_best_candidate };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Suggestion };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::driver::compile_mode::{ CompileMode };
+import compiler::hir::directive::{ HirDirective, HirDirectiveArgument, HirDirectiveArgumentKind, HirDirectiveValue };
+import compiler::modules::module_graph::{ ModulePath };
+import compiler::resolver::decl_index::{ DeclarationIndex, OverloadId };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId };
+import compiler::types::{ TypeKind };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::collections::str::{ Str };
+import std::fmt;
+import std::fmt::display::{ Display };
+import std::fs::path::{ Path };
+
+/// What a directive is written on.
+type enum DirectiveTarget {
+    /// A module: its namespace line, or the file itself for a directive
+    /// with no declaration after it.
+    Module;
+    Function;
+    /// A method of a struct, a union or an implementation.
+    Method;
+    TraitMethod;
+    /// A field of a struct or a union.
+    Field;
+    Variant;
+    Struct;
+    Union;
+    Enum;
+    Trait;
+    TypeAlias;
+    Variable;
+    Implementation;
+    /// An `extern` block, or a function declared in one.
+    Extern;
+    Import;
+}
+
+implement enum DirectiveTarget {
+    label(&this) -> string {
+        return match (this) {
+            DirectiveTarget::Module         => { "module" }
+            DirectiveTarget::Function       => { "function" }
+            DirectiveTarget::Method         => { "method" }
+            DirectiveTarget::TraitMethod    => { "trait method" }
+            DirectiveTarget::Field          => { "field" }
+            DirectiveTarget::Variant        => { "enum variant" }
+            DirectiveTarget::Struct         => { "struct" }
+            DirectiveTarget::Union          => { "union" }
+            DirectiveTarget::Enum           => { "enum" }
+            DirectiveTarget::Trait          => { "trait" }
+            DirectiveTarget::TypeAlias      => { "type alias" }
+            DirectiveTarget::Variable       => { "variable" }
+            DirectiveTarget::Implementation => { "impl block" }
+            DirectiveTarget::Extern         => { "extern block" }
+            DirectiveTarget::Import         => { "import" }
+        };
+    }
+
+    is_function_or_method(&this) -> boolean {
+        return match (this) {
+            DirectiveTarget::Function | DirectiveTarget::Method => { true }
+            _                                                   => { false }
+        };
+    }
+
+    /// Whether it is a type with a layout of its own.
+    has_layout(&this) -> boolean {
+        return match (this) {
+            DirectiveTarget::Struct | DirectiveTarget::Union | DirectiveTarget::Enum => { true }
+            _                                                                        => { false }
+        };
+    }
+}
+
+/// The facts about a function its directives are judged by.
+type struct DirectedFunction {
+    /// The name it is declared with.
+    name:          string;
+    is_variadic:   boolean;
+    is_async:      boolean;
+    /// Whether its body holds `asm { }` blocks and nothing else.
+    only_assembly: boolean;
+}
+
+/// What a module's directives say about tests, gathered while they are read.
+type struct TestMarks {
+    /// Whether the namespace line carries `![config(testing)]`.
+    testing_module: boolean;
+    /// The first directive that marks a function as a test or says how a
+    /// test is run; empty when there is none.
+    first_name:     string;
+    first_span:     SourceSpan;
+
+    static none() -> TestMarks {
+        return TestMarks { testing_module: false, first_name: "", first_span: SourceSpan::none() };
+    }
+
+    /// Note `directive`, written on a namespace line.
+    note_namespace(mut &this, directive: &HirDirective) -> void {
+        if (!directive.is("config")) { return; }
+        match (directive.sole_identifier()) {
+            Option::Some(flavor) => { if (flavor == "testing") { this.testing_module = true; } }
+            Option::None         => { }
+        }
+    }
+
+    /// Note `directive`, written on a free function.
+    note_function(mut &this, directive: &HirDirective) -> void {
+        if (this.first_name != "") { return; }
+        if (directive.is("test") || directive.is("ignore") || directive.is("should_panic") || directive.is("test_child")) {
+            this.first_name = directive.name.as_string();
+            this.first_span = directive.span;
+        }
+    }
+}
+
+/// The rules, as asked about the declarations of the module `module_`.
+type struct DirectiveRules {
+    ctx:     mut CompilationContext*;
+    module_: ModulePath;
+
+    // ---- Shape and placement ----
+
+    /// Whether `![name]`, written with no arguments on `target`, is a
+    /// well-formed directive that asks nothing more of the declaration: one
+    /// that takes no arguments, may be written there, and has no condition
+    /// checked elsewhere (a companion directive, a body shape, a signature).
+    /// The placement checks of these directives are this predicate, so a
+    /// name suggested through it is certain to be accepted where it stands.
+    static applies_unconditionally(name: string, target: DirectiveTarget) -> boolean {
+        return match (name) {
+            "inline" | "noinline" | "caller_location" | "no_mangle" | "weak" => { target.is_function_or_method() }
+            "must_use"                             => { target.is_function_or_method() || target.has_layout() }
+            "thread_local"                         => { target == DirectiveTarget::Variable }
+            "functions_only"                       => { target == DirectiveTarget::Extern }
+            "windows" | "linux" | "macos" | "unix" => { true }
+            _                                      => { false }
+        };
+    }
+
+    private static is_platform(name: string) -> boolean {
+        return match (name) {
+            "windows" | "linux" | "macos" | "unix" => { true }
+            _                                      => { false }
+        };
+    }
+
+    // ---- The directives of one declaration ----
+
+    /// Check each of `directives`, written on a `target` nothing is asked of.
+    check_all(&this, directives: &[HirDirective], target: DirectiveTarget) -> void {
+        for (mut i: i64 = 0; i < directives.length(); i++) { this.check(&directives[i], target); }
+    }
+
+    /// What `directives` ask of `function_`, a `target`.  A refused one asks
+    /// nothing.
+    of_function(&this, directives: &[HirDirective], target: DirectiveTarget, function_: &DirectedFunction) -> FunctionEffects {
+        mut effects: FunctionEffects = FunctionEffects::none();
+        for (mut i: i64 = 0; i < directives.length(); i++) {
+            if (this.accepts(&directives[i], target)) { this.function(&directives[i], function_, &effects); }
+        }
+        return effects;
+    }
+
+    /// What `directives` ask of a trait's method, whose body `has_body` when
+    /// the trait gives a default one.
+    of_trait_method(&this, directives: &[HirDirective], method: &DirectedFunction, has_body: boolean) -> FunctionEffects {
+        mut effects: FunctionEffects = FunctionEffects::none();
+        for (mut i: i64 = 0; i < directives.length(); i++) {
+            this.trait_method(&directives[i], method, has_body, &effects);
+        }
+        return effects;
+    }
+
+    of_variant(&this, directives: &[HirDirective]) -> void {
+        for (mut i: i64 = 0; i < directives.length(); i++) { this.variant(&directives[i]); }
+    }
+
+    /// The layout `directives` ask of the type `target`.
+    of_type(&this, directives: &[HirDirective], target: DirectiveTarget) -> LayoutEffects {
+        mut effects: LayoutEffects = LayoutEffects::none();
+        for (mut i: i64 = 0; i < directives.length(); i++) {
+            if (this.accepts(&directives[i], target)) { this.layout(&directives[i], target, &effects); }
+        }
+        return effects;
+    }
+
+    /// What `directives` ask of a global, `imported` when a C library
+    /// defines it.
+    of_global(&this, directives: &[HirDirective], imported: boolean) -> GlobalEffects {
+        mut effects: GlobalEffects = GlobalEffects::none();
+        for (mut i: i64 = 0; i < directives.length(); i++) {
+            if (this.accepts(&directives[i], DirectiveTarget::Variable)) { this.global(&directives[i], imported, &effects); }
+        }
+        return effects;
+    }
+
+    // ---- What is kept ----
+
+    /// Keep what `definition`'s directives ask of it.  `may_convert` says it
+    /// is a free function or a static method with no type parameters of its
+    /// own: one marked `![implicit]` that takes a single value is the
+    /// conversion to its result.
+    record_function(&this, definition: DefId, effects: FunctionEffects, may_convert: boolean) -> void {
+        const index: mut DeclarationIndex* = this.ctx.decl_index;
+        if (effects.implicit && may_convert) {
+            const entry: OverloadId = index.entry_of_def(definition);
+            const signature: Type* = this.ctx.type_arena.lookup(
+                if (entry.is_valid()) { index.entry_signature(entry) } else { TypeRef::invalid() });
+            if (signature != null && signature.kind == TypeKind::Function && signature.as_function().param_types.length() == 1) {
+                index.register_implicit_converter(signature.as_function().param_types[0],
+                    signature.as_function().return_type, definition);
+            }
+        }
+        index.record_function_effects(definition, effects);
+    }
+
+    /// Keep the layout asked of the type `definition`, and give it to its
+    /// type.  A template has no type of its own to give it to: each
+    /// instance takes it from what is kept.
+    record_layout(&this, definition: DefId, effects: LayoutEffects) -> void {
+        if (effects.is_none()) { return; }
+        if (this.ctx.generic_registry.template_of(definition) == null) {
+            const declared: Type* = this.ctx.type_arena.lookup(this.ctx.decl_index.type_of_decl(definition, "directive/layout"));
+            if (declared != null) { effects.apply(declared); }
+        }
+        this.ctx.decl_index.record_layout_effects(definition, effects);
+    }
+
+    private accepts(&this, directive: &HirDirective, target: DirectiveTarget) -> boolean {
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        this.check(directive, target);
+        return this.ctx.diagnostics.errors_since(before) == 0;
+    }
+
+    // ---- What each directive takes ----
+
+    /// Refuse `directive` where its arguments or its place, `target`, are
+    /// not what its name takes (E0150, E0151, E0152); warn where no
+    /// directive has its name (E0153).
+    private check(&this, directive: &HirDirective, target: DirectiveTarget) -> void {
+        const name: string = directive.name.as_string();
+        match (name) {
+            "inline" | "noinline" | "caller_location" | "no_mangle" | "weak" => {
+                this.takes_none(directive);
+                this.placed(directive, DirectiveRules::applies_unconditionally(name, target), "function or method", target);
+            }
+            "entry" | "test" | "ignore" | "should_panic" | "test_child" | "naked" => {
+                this.takes_none(directive);
+                this.placed(directive, target == DirectiveTarget::Function, "function", target);
+            }
+            // A trait method is not a target: a call reaches the implementing
+            // method, which does not carry the trait's directives.
+            "must_use" => {
+                this.takes_none(directive);
+                this.placed(directive, DirectiveRules::applies_unconditionally(name, target),
+                    "a function, a method, a struct, a union or an enum", target);
+            }
+            // Whether the type arguments can be recovered from the result is
+            // decided at each call (E0307).
+            "implicit" => {
+                this.takes_none(directive);
+                this.placed(directive, target.is_function_or_method(), "function or method", target);
+            }
+            "thread_local" => {
+                this.takes_none(directive);
+                this.placed(directive, DirectiveRules::applies_unconditionally(name, target), "global variable", target);
+            }
+            "functions_only" => {
+                this.takes_none(directive);
+                this.placed(directive, DirectiveRules::applies_unconditionally(name, target), "extern module", target);
+            }
+            "windows" | "linux" | "macos" | "unix" => { this.takes_none(directive); }
+            "config"     => { this.config(directive, target); }
+            "target"     => { this.platform_gate(directive); }
+            "not"        => { this.negation(directive); }
+            "deprecated" => {
+                if (directive.arguments.length() > 1) { this.takes(directive, 1); }
+                if (directive.arguments.length() == 1 && directive.arguments[0].text().is_none()) {
+                    this.argument_must_be(directive, 0, "a string literal");
+                }
+            }
+            "align"           => { this.alignment(directive, target); }
+            "repr"            => { this.representation(directive, target); }
+            "json"            => { this.json(directive, target); }
+            "link" | "symbol" => { this.takes_text(directive, "a string literal"); }
+            "section" => {
+                if (!this.takes_text(directive, "a string literal")) { return; }
+                this.placed(directive, target.is_function_or_method(), "function or method", target);
+            }
+            "allow" | "warn" | "deny" => { this.lint_level(directive); }
+            "arch"                    => { this.architecture(directive); }
+            "clobber" => {
+                if (directive.arguments.is_empty()) {
+                    this.takes(directive, 1);
+                    return;
+                }
+                for (mut i: i64 = 0; i < directive.arguments.length(); i++) {
+                    if (directive.arguments[i].identifier().is_none()) {
+                        this.argument_must_be(directive, i, "a register name, `flags`, or `memory`");
+                    }
+                }
+            }
+            "language" => { this.language_item(directive, target); }
+            _          => { this.unknown(directive, target); }
+        }
+    }
+
+    /// `![config(...)]`: a platform or a build flag that gates any
+    /// declaration, evaluated by ConfigGating, or on a namespace what the
+    /// whole file is: `testing`, built only under `cryo test`, or `negative`
+    /// with the error code the file must be refused with.
+    private config(&this, directive: &HirDirective, target: DirectiveTarget) -> void {
+        const count: i64 = directive.arguments.length();
+        if (count < 1) {
+            this.takes(directive, 1);
+            return;
+        }
+        match (&directive.arguments[0].kind) {
+            HirDirectiveArgumentKind::Nested(inner) => {
+                if (this.takes(directive, 1)) { this.nested_negation(directive, &inner); }
+                return;
+            }
+            _ => { }
+        }
+        const flavor: string = match (directive.arguments[0].identifier()) {
+            Option::Some(written) => { written }
+            Option::None => {
+                this.argument_must_be(directive, 0, "an identifier");
+                return;
+            }
+        };
+        if (flavor == "negative") {
+            if (count != 2) {
+                this.ctx.emit_error_at(ErrorCode::E0150_DIRECTIVE_BAD_ARITY,
+                    "directive `![config(negative, <code>)]` takes exactly one expected error code", directive.span);
+                return;
+            }
+            this.placed(directive, target == DirectiveTarget::Module, "namespace", target);
+            return;
+        }
+        if (!this.takes(directive, 1)) { return; }
+        if (flavor == "testing") {
+            this.placed(directive, target == DirectiveTarget::Module, "namespace", target);
+            return;
+        }
+        if (DirectiveRules::is_platform(flavor) || flavor == "native_alloc" || flavor == "no_runtime"
+            || flavor == "panic_unwind") { return; }
+        this.bad_argument(directive.span, fmt::format(
+            "directive `![config]`: unknown flavor `%s` (expected `testing`, `negative`, `native_alloc`, `no_runtime`, `panic_unwind`, `windows`, `linux`, `macos`, `unix`, or `not(<atom>)`)",
+            flavor));
+    }
+
+    /// `![target(...)]`: a platform, or `not(...)` one.
+    private platform_gate(&this, directive: &HirDirective) -> void {
+        if (!this.takes(directive, 1)) { return; }
+        match (&directive.arguments[0].kind) {
+            HirDirectiveArgumentKind::Nested(inner) => {
+                this.nested_negation(directive, &inner);
+                return;
+            }
+            _ => { }
+        }
+        match (directive.arguments[0].identifier()) {
+            Option::Some(atom) => {
+                if (DirectiveRules::is_platform(atom)) { return; }
+                this.bad_argument(directive.span, fmt::format(
+                    "directive `![target]`: unknown atom `%s` (expected `windows`, `linux`, `macos`, `unix`, or `not(<atom>)`)",
+                    atom));
+            }
+            Option::None => { this.argument_must_be(directive, 0, "an identifier"); }
+        }
+    }
+
+    private nested_negation(&this, directive: &HirDirective, inner: &HirDirective) -> void {
+        if (inner.is("not")) { return; }
+        this.bad_argument(directive.span, fmt::format("directive `![%s(...)]`: nested calls must be `not(<atom>)`",
+            directive.name.as_string()));
+    }
+
+    /// `![not(...)]`, the gate of every platform but one.
+    private negation(&this, directive: &HirDirective) -> void {
+        if (!this.takes(directive, 1)) { return; }
+        match (directive.arguments[0].identifier()) {
+            Option::Some(atom) => {
+                if (DirectiveRules::is_platform(atom)) { return; }
+                this.bad_argument(directive.span, fmt::format(
+                    "directive `![not]`: unknown atom `%s` (expected `windows`, `linux`, `macos`, or `unix`)", atom));
+            }
+            Option::None => { this.argument_must_be(directive, 0, "an identifier"); }
+        }
+    }
+
+    /// The upper bound is the largest alignment an object file's section
+    /// holds.
+    private alignment(&this, directive: &HirDirective, target: DirectiveTarget) -> void {
+        if (!this.takes(directive, 1)) { return; }
+        match (directive.arguments[0].integer()) {
+            Option::Some(bytes) => {
+                if (bytes <= 0 || bytes > 65536 || ((bytes & (bytes - 1)) != 0)) {
+                    this.bad_argument(directive.span, fmt::format(
+                        "directive `![align]`: alignment must be a power of two between 1 and 65536, got %lld", bytes));
+                    return;
+                }
+                this.placed(directive, target.has_layout() || target == DirectiveTarget::Variable,
+                    "struct/union/enum/variable", target);
+            }
+            Option::None => { this.argument_must_be(directive, 0, "an integer literal"); }
+        }
+    }
+
+    /// An enum's tag and payload have no packed and no transparent layout,
+    /// and its tag's type is written after its name, not here.
+    private representation(&this, directive: &HirDirective, target: DirectiveTarget) -> void {
+        if (!this.takes(directive, 1)) { return; }
+        match (directive.arguments[0].identifier()) {
+            Option::Some(layout) => {
+                if (layout != "C" && layout != "packed" && layout != "transparent") {
+                    this.bad_argument(directive.span, fmt::format(
+                        "directive `![repr]`: unknown layout `%s` (expected `C`, `packed`, or `transparent`)", layout));
+                    return;
+                }
+                if (!this.placed(directive, target.has_layout(), "struct/union/enum", target)) { return; }
+                if (layout != "C" && target == DirectiveTarget::Enum) {
+                    this.ctx.emit_error_at(ErrorCode::E0151_DIRECTIVE_MISPLACED,
+                        fmt::format("directive `![repr(%s)]` only applies to structs or unions", layout), directive.span);
+                }
+            }
+            Option::None => { this.argument_must_be(directive, 0, "an identifier"); }
+        }
+    }
+
+    /// An option not known here would be ignored where the implementations
+    /// are generated, so it is refused.
+    private json(&this, directive: &HirDirective, target: DirectiveTarget) -> void {
+        if (directive.arguments.is_empty()) {
+            this.takes(directive, 1);
+            return;
+        }
+        if (!this.placed(directive, target == DirectiveTarget::Field, "field", target)) { return; }
+        for (mut i: i64 = 0; i < directive.arguments.length(); i++) {
+            const argument: &HirDirectiveArgument = &directive.arguments[i];
+            const known: boolean = match (&argument.kind) {
+                HirDirectiveArgumentKind::Value(_) => {
+                    match (argument.identifier()) {
+                        Option::Some(option) => { option == "skip" || option == "default" || option == "skip_none" }
+                        Option::None         => { false }
+                    }
+                }
+                HirDirectiveArgumentKind::Keyed(key, value) => { key == "rename" && DirectiveRules::is_text(&value) }
+                HirDirectiveArgumentKind::Nested(_)         => { false }
+            };
+            if (known) { continue; }
+            this.bad_argument(argument.span,
+                "directive `![json]`: unknown option (expected `rename = \"key\"`, `skip`, `default` or `skip_none`)");
+        }
+    }
+
+    private static is_text(value: &HirDirectiveValue) -> boolean {
+        return match (value) {
+            HirDirectiveValue::Text(_) => { true }
+            _                          => { false }
+        };
+    }
+
+    /// `![allow(lint, ..., reason = "...")]`: lint names, and at most one
+    /// reason.  A lint name is checked against no list, so one the compiler
+    /// does not know is accepted and does nothing.
+    private lint_level(&this, directive: &HirDirective) -> void {
+        const name: string = directive.name.as_string();
+        if (directive.arguments.is_empty()) {
+            this.takes(directive, 1);
+            return;
+        }
+        mut lints: i64 = 0;
+        mut reasons: i64 = 0;
+        for (mut i: i64 = 0; i < directive.arguments.length(); i++) {
+            const argument: &HirDirectiveArgument = &directive.arguments[i];
+            match (&argument.kind) {
+                HirDirectiveArgumentKind::Keyed(key, value) => {
+                    if (key != "reason") {
+                        this.bad_argument(argument.span, fmt::format(
+                            "directive `![%s]`: unknown key `%s` (the only key is `reason`)", name, key));
+                        continue;
+                    }
+                    reasons += 1;
+                    match (&value) {
+                        HirDirectiveValue::Text(reason) => {
+                            if (Str::new(reason).trim().is_empty()) {
+                                this.bad_argument(argument.span, fmt::format(
+                                    "directive `![%s]`: `reason` is empty; say why the lint does not apply here", name));
+                            }
+                        }
+                        _ => {
+                            this.bad_argument(argument.span, fmt::format(
+                                "directive `![%s]`: `reason` must be a string literal", name));
+                        }
+                    }
+                }
+                _ => {
+                    if (argument.identifier().is_some()) {
+                        lints += 1;
+                    } else {
+                        this.argument_must_be(directive, i, "a lint name or `reason = \"...\"`");
+                    }
+                }
+            }
+        }
+        if (lints == 0) { this.bad_argument(directive.span, fmt::format("directive `![%s]` names no lint", name)); }
+        if (reasons > 1) {
+            this.bad_argument(directive.span, fmt::format("directive `![%s]` carries %lld reasons; write one", name, reasons));
+        }
+    }
+
+    /// The architecture's own name is the assembler's to refuse.
+    private architecture(&this, directive: &HirDirective) -> void {
+        if (!this.takes(directive, 2)) { return; }
+        if (directive.arguments[0].identifier().is_none()) {
+            this.argument_must_be(directive, 0, "an architecture identifier");
+            return;
+        }
+        match (directive.arguments[1].identifier()) {
+            Option::Some(dialect) => {
+                if (dialect == "intel" || dialect == "att") { return; }
+                this.bad_argument(directive.span, fmt::format(
+                    "directive `![arch]`: unknown dialect `%s` (expected `intel` or `att`)", dialect));
+            }
+            Option::None => { this.argument_must_be(directive, 1, "a dialect identifier (`intel` or `att`)"); }
+        }
+    }
+
+    /// A declaration outside the standard library claims nothing; its
+    /// directive's shape is still checked.
+    private language_item(&this, directive: &HirDirective, target: DirectiveTarget) -> void {
+        if (this.ctx.module_graph == null || !this.ctx.module_graph.in_standard_library(this.module_)) {
+            this.ctx.emit_error_at(ErrorCode::E0151_DIRECTIVE_MISPLACED,
+                "directive `![language]` belongs to the standard library; a declaration outside it cannot be a language item",
+                directive.span);
+        }
+        if (!this.takes_text(directive, "a string naming a language item")) { return; }
+        match (directive.sole_text()) {
+            Option::Some(item) => {
+                if (LangItem::named(item).is_none()) {
+                    this.bad_argument(directive.span, fmt::format(
+                        "directive `![language]`: there is no language item named `%s`", item));
+                }
+            }
+            Option::None => { }
+        }
+        const may_be_one: boolean = match (target) {
+            DirectiveTarget::Function | DirectiveTarget::Method | DirectiveTarget::TraitMethod | DirectiveTarget::Extern
+            | DirectiveTarget::Struct | DirectiveTarget::Enum | DirectiveTarget::Trait | DirectiveTarget::Variant => { true }
+            _ => { false }
+        };
+        this.placed(directive, may_be_one, "a function, a method, a struct, an enum, an enum variant or a trait", target);
+    }
+
+    /// A warning, so a directive another tool reads does not stop a build.
+    private unknown(&this, directive: &HirDirective, target: DirectiveTarget) -> void {
+        const name: string = directive.name.as_string();
+        mut diag: Diagnostic = Diagnostic::warning(ErrorCode::E0153_DIRECTIVE_UNKNOWN, fmt::format(
+            "unknown directive `![%s]`: no built-in with that name; the directive is recorded but has no effect", name));
+        diag = diag.at(directive.span);
+        const known: [string] = [
+            "inline", "noinline", "caller_location", "entry", "test", "ignore",
+            "should_panic", "test_child", "config", "deprecated", "align",
+            "repr", "link", "symbol", "no_mangle", "weak", "naked", "section",
+            "target", "allow", "warn", "deny",
+            "implicit", "functions_only",
+            "windows", "linux", "macos", "unix", "not", "language", "must_use"
+        ];
+        mut views: [Str] = [];
+        for (mut i: i64 = 0; i < known.length(); i++) { views.push(known[i]); }
+        match (find_best_candidate(name, &views)) {
+            Option::Some(best) => {
+                // The span covers `![name(...)]` whole, and nothing may stand
+                // between `![` and the name, so the name starts two bytes in.
+                const column: u32 = directive.span.start_col + 2;
+                const named: SourceSpan = SourceSpan::new(directive.span.file, directive.span.start_line, column,
+                    directive.span.start_line, column + name.length() as u32);
+                // The edit renames the directive and keeps its arguments, so it
+                // is offered only where the new name is certain to be accepted.
+                const applicable: boolean = directive.arguments.is_empty()
+                    && DirectiveRules::applies_unconditionally(known[best], target);
+                diag = diag.similar_name(known[best], "directive", named, applicable);
+            }
+            Option::None => { }
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    // ---- What a directive asks of its declaration ----
+
+    /// What `directive` asks of `function_`, added to `effects`; refused
+    /// where the function cannot be what it asks (E0151).
+    private function(&this, directive: &HirDirective, function_: &DirectedFunction, effects: mut &FunctionEffects) -> void {
+        match (directive.name.as_string()) {
+            "inline"          => { effects.inlining = Inlining::Always; }
+            "noinline"        => { effects.inlining = Inlining::Never; }
+            "implicit"        => { effects.implicit = true; }
+            "caller_location" => {
+                if (this.may_be_caller_located(directive, function_)) { effects.caller_located = true; }
+            }
+            "symbol" => {
+                const symbol: Option<string> = directive.sole_text();
+                if (symbol.is_some()) { effects.link_name = symbol; }
+            }
+            // A name `![symbol]` writes is the one it is linked by.
+            "no_mangle" => {
+                if (effects.link_name.is_none()) { effects.link_name = Option::Some(function_.name); }
+            }
+            "weak"      => { effects.weak = true; }
+            "section" => {
+                const section: Option<string> = directive.sole_text();
+                if (section.is_some()) { effects.section = section; }
+            }
+            "naked" => {
+                effects.naked = true;
+                // Any other statement would read an argument or a local
+                // through a frame nothing set up.
+                if (!function_.only_assembly) {
+                    this.ctx.emit_error_at(ErrorCode::E0151_DIRECTIVE_MISPLACED,
+                        "directive `![naked]` requires the function body to be a single `asm { }` block", directive.span);
+                }
+            }
+            "test"         => { effects.test = true; }
+            "test_child"   => { effects.test_child = true; }
+            "ignore"       => { effects.ignored = true; }
+            "should_panic" => { effects.should_panic = true; }
+            _ => { }
+        }
+    }
+
+    /// Whether `function_` can take its caller's location, refused when it
+    /// cannot: the location follows the written arguments, and a variadic
+    /// call's have no fixed end; an `async` body runs in its future's
+    /// `poll`, where no caller's location is passed.
+    private may_be_caller_located(&this, directive: &HirDirective, function_: &DirectedFunction) -> boolean {
+        if (!function_.is_variadic && !function_.is_async) { return true; }
+        this.misplaced(directive, if (function_.is_variadic) {
+            "`![caller_location]` cannot be applied to a variadic function: its caller's location would be passed among the variadic arguments"
+        } else {
+            "`![caller_location]` cannot be applied to an async function: its body runs when its future is polled, where no caller's location is passed"
+        }, "remove the `![caller_location]` directive");
+        return false;
+    }
+
+    /// What `directive` asks of a trait's method, whose body `has_body` when
+    /// the trait gives a default one.  The body takes `![caller_location]`,
+    /// which each implementation's copy of it carries; no other directive
+    /// but `![language]` has an effect there, so one is refused.
+    private trait_method(&this, directive: &HirDirective, method: &DirectedFunction, has_body: boolean,
+                         effects: mut &FunctionEffects) -> void {
+        if (directive.is("language")) {
+            this.check(directive, DirectiveTarget::TraitMethod);
+            return;
+        }
+        const name: string = directive.name.as_string();
+        if (directive.is("caller_location")) {
+            if (has_body) {
+                this.takes_none(directive);
+                this.function(directive, method, effects);
+                return;
+            }
+            this.misplaced(directive,
+                "`![caller_location]` on a trait method needs a default body: it marks that body, and an implementation's own method takes the directive itself",
+                f"remove the misplaced `![{name}]` directive");
+            return;
+        }
+        this.misplaced(directive, fmt::format(
+            "directive `![%s]` does not apply to a trait method; a trait's methods take only `![language]`, and a default body `![caller_location]`",
+            name), f"remove the misplaced `![{name}]` directive");
+    }
+
+    /// Refuse `directive` on an enum's variant unless it is `![language]`.
+    private variant(&this, directive: &HirDirective) -> void {
+        if (directive.is("language")) {
+            this.check(directive, DirectiveTarget::Variant);
+            return;
+        }
+        const name: string = directive.name.as_string();
+        this.misplaced(directive,
+            fmt::format("directive `![%s]` does not apply to an enum variant; a variant takes only `![language]`", name),
+            f"remove the misplaced `![{name}]` directive");
+    }
+
+    /// What `directive` asks of a global, `imported` when a C library
+    /// defines it.  A global Cryo defines is linked by its module's symbol,
+    /// which nothing overrides.
+    private global(&this, directive: &HirDirective, imported: boolean, effects: mut &GlobalEffects) -> void {
+        if (directive.is("thread_local")) { effects.thread_local = true; }
+        if (!directive.is("symbol")) { return; }
+        match (directive.sole_text()) {
+            Option::Some(symbol) => {
+                if (imported) {
+                    effects.link_name = Option::Some(this.ctx.intern(symbol));
+                    return;
+                }
+            }
+            Option::None => { return; }
+        }
+        this.ctx.emit_error_at(ErrorCode::E0151_DIRECTIVE_MISPLACED,
+            "directive `![symbol]` applies to an imported global (one declared in an `extern` block); a global Cryo defines is emitted under its own module's symbol",
+            directive.span);
+    }
+
+    /// The layout `directive` asks of the type `target`, added to `effects`;
+    /// refused where a directive before it asks for another (E0152).  A
+    /// packed layout has no alignment of its own.
+    private layout(&this, directive: &HirDirective, target: DirectiveTarget, effects: mut &LayoutEffects) -> void {
+        if (directive.arguments.length() != 1) { return; }
+        if (directive.is("repr")) {
+            if (effects.has_repr()) {
+                this.layout_conflict(directive, "repr", "repr");
+                return;
+            }
+            const layout: string = directive.arguments[0].identifier().unwrap_or("");
+            if (layout == "C") { effects.repr_c = true; }
+            if (target == DirectiveTarget::Enum) { return; }
+            if (layout == "transparent") { effects.repr_transparent = true; }
+            if (layout == "packed") {
+                if (effects.min_alignment != 0) {
+                    this.layout_conflict(directive, "repr(packed)", "align");
+                    return;
+                }
+                effects.repr_packed = true;
+            }
+            return;
+        }
+        if (!directive.is("align")) { return; }
+        if (effects.repr_packed) {
+            this.layout_conflict(directive, "align", "repr(packed)");
+            return;
+        }
+        if (effects.min_alignment != 0) {
+            this.layout_conflict(directive, "align", "align");
+            return;
+        }
+        effects.min_alignment = directive.arguments[0].integer().unwrap_or(0) as u64;
+    }
+
+    private layout_conflict(&this, directive: &HirDirective, asked: string, before: string) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0152_DIRECTIVE_BAD_ARG,
+            fmt::format("directive `![%s]` conflicts with `![%s]` on the same declaration", asked, before));
+        diag = diag.at(directive.span);
+        this.ctx.emit_diagnostic(diag.suggest(Suggestion::machine_applicable(directive.span, "",
+            fmt::format("remove `![%s]` or `![%s]`", asked, before))));
+    }
+
+    /// Refuse the module in `file`, whose directives say `marks`, where
+    /// tests are not laid out as `cryo test` finds them (E0151): the files
+    /// of a project's `tests/` are the ones marked `![config(testing)]`, and
+    /// a test stands in one of them.  Asked of a project's build alone: a
+    /// file checked by itself has no place in a project, and the standard
+    /// library's files are in none.
+    test_placement(&this, file: string, marks: &TestMarks) -> void {
+        if (this.ctx.project_config == null) { return; }
+        const checking: boolean = match (this.ctx.options.mode) {
+            CompileMode::Check => { true }
+            _                  => { false }
+        };
+        const written_in: Path = Path::from(file);
+        if (checking || written_in.starts_with(Path::from(this.ctx.options.stdlib_root))) { return; }
+        // Paths here are project-relative or absolute, never through `..`,
+        // so a component prefix is the whole question.
+        const root: string = this.ctx.project_config.project_root;
+        const in_tests: boolean = root.length() > 0
+            && written_in.starts_with(Path::from(root).join("tests").as_path());
+        if (marks.testing_module && !in_tests) {
+            this.ctx.emit_error(ErrorCode::E0151_DIRECTIVE_MISPLACED, fmt::format(
+                "directive `![config(testing)]` may only appear on a namespace inside `tests/`; this file is at `%s`", file));
+        }
+        if (in_tests && !marks.testing_module) {
+            this.ctx.emit_error(ErrorCode::E0151_DIRECTIVE_MISPLACED, fmt::format(
+                "file under `tests/` is missing the `![config(testing)]` namespace marker (`%s`)", file));
+        }
+        if (marks.first_name != "" && !marks.testing_module) {
+            this.ctx.emit_error_at(ErrorCode::E0151_DIRECTIVE_MISPLACED, fmt::format(
+                "directive `![%s]` is only allowed inside a namespace marked `![config(testing)]`", marks.first_name),
+                marks.first_span);
+        }
+    }
+
+    // ---- Refusals ----
+
+    private takes_none(&this, directive: &HirDirective) -> void { this.takes(directive, 0); }
+
+    /// Whether `directive` has `expected` arguments, refused (E0150) when it
+    /// has another number.
+    private takes(&this, directive: &HirDirective, expected: i64) -> boolean {
+        if (directive.arguments.length() == expected) { return true; }
+        this.ctx.emit_error_at(ErrorCode::E0150_DIRECTIVE_BAD_ARITY,
+            fmt::format("directive `![%s]` expects %lld argument(s) but got %lld",
+                directive.name.as_string(), expected, directive.arguments.length()), directive.span);
+        return false;
+    }
+
+    /// Whether `directive` has one argument, a string literal; refused when
+    /// it has not.
+    private takes_text(&this, directive: &HirDirective, expected: string) -> boolean {
+        if (!this.takes(directive, 1)) { return false; }
+        if (directive.sole_text().is_some()) { return true; }
+        this.argument_must_be(directive, 0, expected);
+        return false;
+    }
+
+    private argument_must_be(&this, directive: &HirDirective, at: i64, expected: string) -> void {
+        this.bad_argument(directive.span, fmt::format("directive `![%s]`: argument %lld must be %s",
+            directive.name.as_string(), at + 1, expected));
+    }
+
+    private bad_argument<M>(&this, span: SourceSpan, message: M) -> void where M: Display {
+        this.ctx.emit_error_at(ErrorCode::E0152_DIRECTIVE_BAD_ARG, message, span);
+    }
+
+    /// Whether `directive` is `allowed` on `target`, refused when it is not.
+    private placed(&this, directive: &HirDirective, allowed: boolean, expected: string, target: DirectiveTarget) -> boolean {
+        if (allowed) { return true; }
+        const name: string = directive.name.as_string();
+        this.misplaced(directive, fmt::format("directive `![%s]` only applies to %s, not %s", name, expected, target.label()),
+            fmt::format("remove the misplaced `![%s]` directive", name));
+        return false;
+    }
+
+    private misplaced<M, S>(&this, directive: &HirDirective, message: M, suggestion: S) -> void where M: Display, S: Display {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED, message);
+        diag = diag.at(directive.span);
+        this.ctx.emit_diagnostic(diag.suggest(Suggestion::machine_applicable(directive.span, "", suggestion)));
+    }
+}

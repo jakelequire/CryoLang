@@ -1,0 +1,178 @@
+/// The directive stage, on HIR: the directives on each module, each item,
+/// and each field, variant and method of one are checked, and what they ask
+/// is kept in the declaration index by the declaration's definition.  It
+/// runs once every signature and every type's contents are recorded, module
+/// by module in the order the declaration stages walk them.
+
+namespace compiler::declarations::directives;
+
+import compiler::declarations::directive_rules::{ DirectedFunction, DirectiveRules, DirectiveTarget, TestMarks };
+import compiler::declarations::effects::{ FunctionEffects };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::directive::{ HirDirective };
+import compiler::hir::expression::{ HirExpressionKind, HirStatementKind };
+import compiler::hir::ids::{ OwnerId };
+import compiler::hir::item::{ HirItem, HirItemKind, HirSignature, HirStruct };
+import compiler::hir::program::{ HirDirectivePlace, HirModule, HirOwner, HirProgram };
+import compiler::modules::module_graph::{ ModuleInfo };
+
+type struct DirectiveDeclarations {
+    ctx:     mut CompilationContext*;
+    program: &HirProgram;
+    rules:   DirectiveRules;
+    marks:   TestMarks;
+
+    /// Whether no directive of `program` was refused.
+    static run(ctx: mut CompilationContext*, program: &HirProgram) -> boolean {
+        const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        const order: &[u32] = &ctx.module_graph.topo_order;
+        for (mut i: i64 = 0; i < order.length(); i++) {
+            match (program.module_at(order[i])) {
+                Option::Some(module_) => {
+                    const info: &ModuleInfo = &ctx.module_graph.modules[order[i] as i64];
+                    mut stage: DirectiveDeclarations = DirectiveDeclarations {
+                        ctx: ctx, program: program, rules: DirectiveRules { ctx: ctx, module_: info.path() },
+                        marks: TestMarks::none(),
+                    };
+                    stage.module(module_);
+                    stage.rules.test_placement(info.file_path, &stage.marks);
+                }
+                Option::None => { }
+            }
+        }
+        return ctx.diagnostics.errors_since(before) == 0;
+    }
+
+    private module(mut &this, module_: &HirModule) -> void {
+        for (mut i: i64 = 0; i < module_.directives.length(); i++) {
+            const directives: &[HirDirective] = &module_.directives[i].directives;
+            match (module_.directives[i].place) {
+                HirDirectivePlace::File      => { this.rules.check_all(directives, DirectiveTarget::Module); }
+                HirDirectivePlace::Namespace => {
+                    for (mut k: i64 = 0; k < directives.length(); k++) { this.marks.note_namespace(&directives[k]); }
+                    this.rules.check_all(directives, DirectiveTarget::Module);
+                }
+                HirDirectivePlace::ExternBlock => { this.rules.check_all(directives, DirectiveTarget::Extern); }
+            }
+        }
+        for (mut i: i64 = 0; i < module_.items.length(); i++) { this.item(this.program.owner(module_.items[i])); }
+    }
+
+    private item(mut &this, owner: &HirOwner) -> void {
+        const item: &HirItem = &owner.item;
+        match (&item.kind) {
+            HirItemKind::Function(signature) => {
+                if (signature.is_extern) {
+                    this.function(owner, &signature, DirectiveTarget::Extern);
+                    return;
+                }
+                for (mut i: i64 = 0; i < item.directives.length(); i++) { this.marks.note_function(&item.directives[i]); }
+                this.function(owner, &signature, DirectiveTarget::Function);
+            }
+            HirItemKind::Struct(declared)     => { this.structure(item, &declared, DirectiveTarget::Struct); }
+            HirItemKind::Union(declared)      => { this.structure(item, &declared, DirectiveTarget::Union); }
+            HirItemKind::Enum(declared) => {
+                this.rules.record_layout(item.definition, this.rules.of_type(&item.directives, DirectiveTarget::Enum));
+                for (mut i: i64 = 0; i < declared.variants.length(); i++) {
+                    this.rules.of_variant(&declared.variants[i].directives);
+                }
+            }
+            HirItemKind::Trait(declared) => {
+                this.rules.check_all(&item.directives, DirectiveTarget::Trait);
+                for (mut i: i64 = 0; i < declared.methods.length(); i++) {
+                    this.trait_method(this.program.owner(declared.methods[i]));
+                }
+            }
+            HirItemKind::Implementation(declared) => {
+                this.rules.check_all(&item.directives, DirectiveTarget::Implementation);
+                this.members(&declared.methods);
+            }
+            HirItemKind::TypeAlias(_) => { this.rules.check_all(&item.directives, DirectiveTarget::TypeAlias); }
+            HirItemKind::Import(_)    => { this.rules.check_all(&item.directives, DirectiveTarget::Import); }
+            HirItemKind::Global(declared) => { this.global(item, declared.is_extern); }
+            // An intrinsic has no body and no symbol for a directive to act
+            // on, the directives of an `asm` block are read with it, and no
+            // directive is written on a static assertion.
+            HirItemKind::Intrinsic(_) | HirItemKind::StaticAssertion(_, _) | HirItemKind::Assembly(_) => { }
+        }
+    }
+
+    private structure(&this, item: &HirItem, declared: &HirStruct, target: DirectiveTarget) -> void {
+        this.rules.record_layout(item.definition, this.rules.of_type(&item.directives, target));
+        for (mut i: i64 = 0; i < declared.fields.length(); i++) {
+            this.rules.check_all(&declared.fields[i].directives, DirectiveTarget::Field);
+        }
+        this.members(&declared.members);
+    }
+
+    private members(&this, members: &[OwnerId]) -> void {
+        for (mut i: i64 = 0; i < members.length(); i++) {
+            const owner: &HirOwner = this.program.owner(members[i]);
+            match (&owner.item.kind) {
+                HirItemKind::Function(signature) => {
+                    this.function(owner, &signature, DirectiveTarget::Method);
+                }
+                HirItemKind::Global(declared) => { this.global(&owner.item, declared.is_extern); }
+                _ => { }
+            }
+        }
+    }
+
+    private function(&this, owner: &HirOwner, signature: &HirSignature, target: DirectiveTarget) -> void {
+        if (owner.item.directives.is_empty()) { return; }
+        const asked: FunctionEffects = this.rules.of_function(&owner.item.directives, target, &this.facts_of(owner, signature));
+        const takes_no_receiver: boolean = signature.is_static || target != DirectiveTarget::Method;
+        this.rules.record_function(owner.item.definition, asked, takes_no_receiver && signature.generics.is_empty());
+    }
+
+    private trait_method(&this, owner: &HirOwner) -> void {
+        if (owner.item.directives.is_empty()) { return; }
+        match (&owner.item.kind) {
+            HirItemKind::Function(signature) => {
+                this.rules.record_function(owner.item.definition,
+                    this.rules.of_trait_method(&owner.item.directives, &this.facts_of(owner, &signature), owner.body.is_some()),
+                    false);
+            }
+            _ => { }
+        }
+    }
+
+    private global(&this, item: &HirItem, imported: boolean) -> void {
+        if (item.directives.is_empty()) { return; }
+        this.ctx.decl_index.record_global_effects(item.definition, this.rules.of_global(&item.directives, imported));
+    }
+
+    private facts_of(&this, owner: &HirOwner, signature: &HirSignature) -> DirectedFunction {
+        return DirectedFunction {
+            name: this.ctx.resolve_str(owner.item.name), is_variadic: signature.is_variadic, is_async: signature.is_async,
+            only_assembly: DirectiveDeclarations::only_assembly(owner),
+        };
+    }
+
+    /// Whether the body of `owner` holds `asm` blocks and nothing else.
+    private static only_assembly(owner: &HirOwner) -> boolean {
+        match (owner.body) {
+            Option::Some(body) => {
+                match (&owner.expression(body).kind) {
+                    HirExpressionKind::Block(block) => {
+                        for (mut i: i64 = 0; i < block.statements.length(); i++) {
+                            match (&owner.statement(block.statements[i]).kind) {
+                                HirStatementKind::Expression(value) => {
+                                    match (&owner.expression(value).kind) {
+                                        HirExpressionKind::Assembly(_) => { }
+                                        _                              => { return false; }
+                                    }
+                                }
+                                _ => { return false; }
+                            }
+                        }
+                        return !block.statements.is_empty();
+                    }
+                    _ => { return false; }
+                }
+            }
+            Option::None => { return false; }
+        }
+    }
+}

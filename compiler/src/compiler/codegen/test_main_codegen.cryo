@@ -1,8 +1,9 @@
 /// Test-main synthesis pass.
 ///
 /// Runs once at the end of Phase 7 (per-module codegen) when the compile
-/// mode is `Test`. Walks `ctx.directive_registry` for `![test]` and
-/// `![test_child]` records, builds a fresh LLVM module containing:
+/// mode is `Test`. Reads the functions marked `![test]` and
+/// `![test_child]` from the declaration index and builds a fresh LLVM module
+/// containing:
 ///
 ///   * a private global string for each one's fully-qualified name,
 ///   * an extern declaration for each one's mangled symbol,
@@ -22,7 +23,7 @@
 /// up automatically.
 ///
 /// Every symbol comes from the declaration index: a test function's from
-/// the entry stamped on its declaration, a runtime entry point's from the
+/// the entry of its definition, a runtime entry point's from the
 /// one entry under its qualified name.  The synthesizer computes no
 /// mangled name itself.
 
@@ -41,17 +42,15 @@ import compiler::codegen::ops::declaration_emitter::{ DeclarationEmitter };
 import compiler::codegen::llvm_types::{
     LBasicBlock, LBuilder, LFileType, LLinkage, LModule, LTargetMachine, LType, LValue
 };
-import compiler::passes::{ pass_id, directive_processing };
+import compiler::passes::{ pass_id };
 import compiler::utils::log::{ Log, LogArea };
 import std::ffi::libc;
 import std::fmt;
 import std::fs::path::{ Path, PathBuf };
 import std::collections::str::{ Str };
-import compiler::ast::declaration::{ DeclarationNode, FunctionDecl };
-import compiler::ast::pattern::{ DirectiveNode };
-import compiler::passes::directive_processing::{ DirectiveRecord, DirectiveRegistry };
 import compiler::passes::pass_id::{ PassResult };
 import compiler::resolver::intern_table::{ InternTable };
+import compiler::resolver::res::{ DefId };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::types::generic_registry::{ GenericRegistry };
 import compiler::resolver::lang_item::{ LangItem };
@@ -94,9 +93,9 @@ type struct TestMainCodegen {
 
         // Tests first, test children after them: the runner reads the
         // children from `&descriptors[test_count]`.
-        mut tests: [TestEntry] = TestMainCodegen::collect_tests(ctx, "test");
+        mut tests: [TestEntry] = TestMainCodegen::collect_tests(ctx, false);
         const test_count: u64 = tests.length() as u64;
-        const children: [TestEntry] = TestMainCodegen::collect_tests(ctx, "test_child");
+        const children: [TestEntry] = TestMainCodegen::collect_tests(ctx, true);
         const child_count: u64 = children.length() as u64;
         mut child_index: i64 = 0;
         while (child_index < children.length()) {
@@ -195,66 +194,34 @@ type struct TestMainCodegen {
     }
 
 
-    // Test collection from the directive registry
+    // Test collection
 
-    /// Walk `ctx.directive_registry` for records of `kind` (`test` or
-    /// `test_child`) and build a `TestEntry` for each.  Sibling directives
-    /// (`![ignore]`, `![should_panic]`) on the same `FunctionDecl` are
-    /// folded into the entry's flags via `decl.attached_directives`.
-    static collect_tests(ctx: CompilationContext*, kind: string) -> [TestEntry] {
+    /// An entry for each function of `ctx.decl_index.tests` marked
+    /// `![test]`, or `![test_child]` when `children` is asked for, in that
+    /// order.
+    static collect_tests(ctx: CompilationContext*, children: boolean) -> [TestEntry] {
         mut out: [TestEntry] = [];
-        if (ctx.directive_registry == null) { return out; }
-        const reg: DirectiveRegistry* = ctx.directive_registry;
-        const intern: InternTable* = ctx.intern_table;
-        const di: mut DeclarationIndex* = ctx.decl_index;
-
-        mut i: i64 = 0;
-        while (i < reg.records.length()) {
-            const rec: DirectiveRecord = reg.records[i];
-            i += 1;
-            if (!rec.kind.as_string().eq(kind)) { continue; }
-            if (rec.decl == null) { continue; }
-            if (DeclarationNode::fn_of(rec.decl) == null) { continue; }
-            const fn_decl_decl: DeclarationNode* = rec.decl;
-            const fn_decl: FunctionDecl* = DeclarationNode::fn_of(fn_decl_decl);
-
-            // Resolve the function's qualified name.  The record captured it
-            // at directive-processing time when `ctx.namespace` was correct
-            // for the function's enclosing module; `ctx.qualify_symbol_sym`
-            // would not work here because Phase 7b runs after the per-module
-            // loop has moved `ctx` into a different module's state.
-            const qualified: SymbolStr = rec.qualified_name;
-            const mangled:   SymbolStr = di.entry_symbol(fn_decl.overload_entry).spelling();
-            if (!mangled.is_valid()) {
-                // Test function never reached codegen; skip silently.  The
-                // user-facing diagnostic for "test function couldn't compile"
-                // already came out of sema/codegen for the underlying issue.
-                continue;
+        const index: mut DeclarationIndex* = ctx.decl_index;
+        for (mut i: i64 = 0; i < index.tests.length(); i++) {
+            const test: DefId = index.tests[i];
+            match (index.function_effects(test)) {
+                Option::Some(asked) => {
+                    if (!(if (children) { asked.test_child } else { asked.test })) { continue; }
+                    // One that never reached code generation was refused
+                    // where it is written.
+                    const symbol: SymbolStr = index.entry_symbol(index.entry_of_def(test)).spelling();
+                    if (!symbol.is_valid()) { continue; }
+                    const display: string = ctx.resolve_str(ctx.defs.path_of(test).spelling());
+                    out.push(TestEntry {
+                        display_name: display,
+                        display_len:  display.length(),
+                        mangled_name: ctx.resolve_str(symbol),
+                        ignored:      asked.ignored,
+                        should_panic: asked.should_panic,
+                    });
+                }
+                Option::None => { }
             }
-
-            // Sibling directives: walk the function decl's own attached list
-            // rather than re-querying the registry.  Each decl is small
-            // (typically 1-3 directives) so the linear scan is cheap.
-            mut ignored:      boolean = false;
-            mut should_panic: boolean = false;
-            mut j: i64 = 0;
-            while (j < fn_decl_decl.attached_directives.length()) {
-                const d: DirectiveNode* = fn_decl_decl.attached_directives[j];
-                j += 1;
-                if (d == null) { continue; }
-                if (d.directive_kind.as_string().eq("ignore")) { ignored      = true; }
-                if (d.directive_kind.as_string().eq("should_panic")) { should_panic = true; }
-            }
-
-            const display: string = intern.resolve(qualified);
-            const mangled_str: string = intern.resolve(mangled);
-            out.push(TestEntry {
-                display_name: display,
-                display_len:  display.length(),
-                mangled_name: mangled_str,
-                ignored:      ignored,
-                should_panic: should_panic,
-            });
         }
         return out;
     }

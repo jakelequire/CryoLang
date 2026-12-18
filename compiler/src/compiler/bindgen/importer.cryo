@@ -61,6 +61,7 @@ import compiler::ast::declaration::{
     TypeAliasDecl, UnionDecl, VarDecl
 };
 import compiler::ast::node::{ Node, ProgramNode };
+import compiler::ast::pattern::{ DirectiveArg, DirectiveNode };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::diag::source_span::{ SourceSpan };
@@ -413,7 +414,7 @@ type struct Importer {
     /// cursor can populate the empty node left by an earlier forward-decl
     /// cursor (libclang visits `struct Foo;` then `struct Foo {...}`).
     struct_names:   [SymbolStr];
-    struct_nodes:   [mut StructDecl*];
+    struct_nodes:   [mut DeclarationNode*];
     /// Every type declaration this import emitted, by its C tag - the
     /// import's own namespace - for pinning the references it made to them.
     type_decl_tags:  [SymbolStr];
@@ -700,7 +701,7 @@ type struct Importer {
     }
 
     /// The StructDecl previously emitted for `name`, or null.
-    find_struct(&this, name: SymbolStr) -> mut StructDecl* {
+    find_struct(&this, name: SymbolStr) -> mut DeclarationNode* {
         for (mut i: i64 = 0; i < this.struct_names.length(); i++) {
             if (this.struct_names[i] == name) { return this.struct_nodes[i]; }
         }
@@ -1085,37 +1086,56 @@ type struct Importer {
             if (size <= 0) { return; }
             const unode: mut UnionDecl* = UnionDecl::new(name_sym);
             unode.binding_namespace = this.alias;
-            unode.repr_c = true;
+            const union_: mut DeclarationNode* = DeclarationNode::of(DeclKind::Union(unode), SourceSpan::none());
+            Importer::ask_layout(union_, "repr", DirectiveArg::ident("C", SourceSpan::none()));
             // Keep the C ABI alignment even when a member is approximated to a
             // blob (which would otherwise be alignment 1) - mirrors the struct path.
-            if (align > 0) { unode.min_alignment = align as u64; }
+            if (align > 0) { Importer::ask_alignment(union_, align); }
             this.seen_names.push(name_sym);
             this.type_names.push(name_sym);
-            this.emit_top_level(DeclarationNode::of(DeclKind::Union(unode), SourceSpan::none()));
+            this.emit_top_level(union_);
             this.field_cursors = [];
             clang::clang_visitChildren(cursor, Importer::visit_collect_member, this as void*);
             this.populate_union_fields(unode);
             return;
         }
 
-        mut node: mut StructDecl* = this.find_struct(name_sym);
-        if (node == null) {
-            node = StructDecl::new(name_sym);
-            node.binding_namespace = this.alias;
-            node.repr_c = true;
-            this.seen_names.push(name_sym);
-            this.type_names.push(name_sym);
-            this.struct_names.push(name_sym);
-            this.struct_nodes.push(node);
-            this.emit_top_level(DeclarationNode::of(DeclKind::Struct(node), SourceSpan::none()));
-        }
+        mut node: mut DeclarationNode* = this.find_struct(name_sym);
+        if (node == null) { node = this.emit_struct(name_sym); }
         // Populate fields from this cursor only if not already populated (an
         // earlier forward-decl cursor left it empty; the definition fills it).
-        if (node.fields.length() == 0) {
+        if (DeclarationNode::struct_of(node).fields.is_empty()) {
             this.field_cursors = [];
             clang::clang_visitChildren(cursor, Importer::visit_collect_member, this as void*);
             this.populate_record_fields(node, cursor);
         }
+    }
+
+    /// Emit the struct `name_sym`, laid out as C does, with no field yet.
+    emit_struct(mut &this, name_sym: SymbolStr) -> mut DeclarationNode* {
+        const declared: mut StructDecl* = StructDecl::new(name_sym);
+        declared.binding_namespace = this.alias;
+        const node: mut DeclarationNode* = DeclarationNode::of(DeclKind::Struct(declared), SourceSpan::none());
+        Importer::ask_layout(node, "repr", DirectiveArg::ident("C", SourceSpan::none()));
+        this.seen_names.push(name_sym);
+        this.type_names.push(name_sym);
+        this.struct_names.push(name_sym);
+        this.struct_nodes.push(node);
+        this.emit_top_level(node);
+        return node;
+    }
+
+    /// Ask for the layout of `node` as a program does: with the directive
+    /// `![name(argument)]`.
+    static ask_layout(node: mut DeclarationNode*, name: string, argument: DirectiveArg) -> void {
+        const directive: mut DirectiveNode* = DirectiveNode::new(Keyword::new(name), SourceSpan::none());
+        directive.add_arg(argument);
+        node.add_directive(directive);
+    }
+
+    static ask_alignment(node: mut DeclarationNode*, bytes: i64) -> void {
+        Importer::ask_layout(node, "align",
+            DirectiveArg::int_lit(bytes, fmt::format("%lld", bytes).into_raw(), SourceSpan::none()));
     }
 
     /// Emit an incomplete tag - one declared but never defined in this
@@ -1127,14 +1147,7 @@ type struct Importer {
     /// dedups, and reported so the reduced fidelity is visible.
     emit_opaque_tag(mut &this, name_sym: SymbolStr, is_union: boolean) -> void {
         if (this.name_seen(name_sym)) { return; }
-        const node: mut StructDecl* = StructDecl::new(name_sym);
-        node.binding_namespace = this.alias;
-        node.repr_c = true;
-        this.seen_names.push(name_sym);
-        this.type_names.push(name_sym);
-        this.struct_names.push(name_sym);
-        this.struct_nodes.push(node);
-        this.emit_top_level(DeclarationNode::of(DeclKind::Struct(node), SourceSpan::none()));
+        this.emit_struct(name_sym);
         const kindword: string = if (is_union) { "union" } else { "struct" };
         this.report.approx(fmt::format(
             "incomplete tag `%s %s` (declared, never defined in this translation unit) -> zero-field opaque record: usable only through a pointer",
@@ -1152,10 +1165,11 @@ type struct Importer {
     ///     aligned blob in declaration order;
     ///   - a **named field of anonymous type** (`struct {...} pt;`) - mapped to an
     ///     aligned blob by `CTypeMapper::map` rather than `void*`.
-    /// Any approximation raises the struct's `min_alignment` to libclang's
-    /// authoritative figure, so an opaque blob (alignment 1) can't lower the
+    /// Any approximation asks for libclang's authoritative alignment of the
+    /// struct, so an opaque blob (alignment 1) can't lower the
     /// record's overall alignment below the C ABI.  Each lossy member is reported.
-    populate_record_fields(mut &this, node: mut StructDecl*, record_cursor: CXCursor) -> void {
+    populate_record_fields(mut &this, declaration: mut DeclarationNode*, record_cursor: CXCursor) -> void {
+        const node: mut StructDecl* = DeclarationNode::struct_of(declaration);
         const rec_type: CXType = clang::clang_getCursorType(record_cursor);
         const struct_size: i64 = clang::clang_Type_getSizeOf(rec_type);
         const sname: string = this.ctx.intern_table.resolve(node.name);
@@ -1264,7 +1278,7 @@ type struct Importer {
 
         if (approximated && struct_size > 0) {
             const al: i64 = clang::clang_Type_getAlignOf(rec_type);
-            if (al > 0) { node.min_alignment = al as u64; }
+            if (al > 0) { Importer::ask_alignment(declaration, al); }
         }
     }
 
@@ -1430,7 +1444,6 @@ type struct Importer {
 
         const enode: mut EnumDecl* = EnumDecl::new(name_sym);
         enode.binding_namespace = this.alias;
-        enode.repr_c = true;
         enode.discriminant_annotation =
             this.types.map(clang::clang_getEnumDeclIntegerType(cursor));
 
@@ -1444,7 +1457,9 @@ type struct Importer {
 
         this.seen_names.push(name_sym);
         this.type_names.push(name_sym);
-        this.emit_top_level(DeclarationNode::of(DeclKind::Enum(enode), SourceSpan::none()));
+        const enumeration: mut DeclarationNode* = DeclarationNode::of(DeclKind::Enum(enode), SourceSpan::none());
+        Importer::ask_layout(enumeration, "repr", DirectiveArg::ident("C", SourceSpan::none()));
+        this.emit_top_level(enumeration);
 
         // Duplicate-valued constants (C enum aliases) can't be enum variants in
         // Cryo (unique discriminants required), so emit each as a namespaced
@@ -2171,8 +2186,8 @@ type struct Importer {
         for (mut i: i64 = 1; i < bo; i++) {
             if (clang::clang_getTokenKind(*(toks + i)) != clang::TOKEN_IDENTIFIER) { continue; }
             const sp: string = (*(toks + i)).spelling(this.tu, this.ctx);
-            const cand: StructDecl* = this.find_struct(this.ctx.intern_table.intern(sp));
-            if (cand != null) { struct_node = cand; }
+            const cand: DeclarationNode* = this.find_struct(this.ctx.intern_table.intern(sp));
+            if (cand != null) { struct_node = DeclarationNode::struct_of(cand); }
         }
         if (struct_node == null) { return false; }
 

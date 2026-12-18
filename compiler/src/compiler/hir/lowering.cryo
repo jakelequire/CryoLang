@@ -25,8 +25,10 @@ import compiler::ast::declaration::{
 };
 import compiler::ast::node::{ Node, ProgramNode, StaticAssertItem };
 import compiler::ast::statement::{ Stmt, StmtKind };
+import compiler::ast::pattern::{ DirectiveNode };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::directive::{ HirDirective };
 import compiler::hir::expression::{ HirAssembly, HirLocal, HirLocalKind, HirParameter };
 import compiler::hir::ids::{ HirExpressionId, HirLocalId, HirLoopId, HirTypeId, OwnerId };
 import compiler::hir::item::{
@@ -34,7 +36,7 @@ import compiler::hir::item::{
     HirDerivation, HirImplementation, HirImport, HirItem, HirItemKind, HirKindKeyword, HirSignature, HirStruct, HirTrait, HirTraitReference, HirVariant
 };
 import compiler::hir::origin::{ HirOrigin };
-import compiler::hir::program::{ HirModule, HirNodes, HirProgram };
+import compiler::hir::program::{ HirDirectivePlace, HirModule, HirNodes, HirPlacedDirectives, HirProgram };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::res::{ DefId, DefKey, DefTable, Res, ResSlot };
 import compiler::resolver::resolutions::{ AnswersRead };
@@ -123,6 +125,15 @@ type struct HirLowering {
         return HirOrigin::Written;
     }
 
+    /// The item `d` is, with the directives and the spans it is written
+    /// with.
+    private static item_of(d: DeclarationNode*, definition: DefId, name: SymbolStr, kind: HirItemKind) -> HirItem {
+        return HirItem {
+            definition: definition, name: name, kind: kind, directives: HirDirective::all_of(&d.attached_directives),
+            span: d.span, name_span: d.name_span,
+        };
+    }
+
     /// A new local of the owner being lowered for the binding `symbol`.
     declare(mut &this, symbol: SymbolID, name: SymbolStr, kind: HirLocalKind, mutable: boolean, constant: DefId,
             span: SourceSpan) -> HirLocalId {
@@ -137,17 +148,36 @@ type struct HirLowering {
 
     lower_module(mut &this, index: u32, definition: DefId, written: ProgramNode*) -> void {
         mut items: [OwnerId] = [];
+        mut directives: [HirPlacedDirectives] = [];
         for (mut i: i64 = 0; i < written.statements.length(); i++) {
             match (written.statements[i]) {
-                Node::Decl(d) => { this.lower_top_level(d, &items); }
-                Node::Stmt(s) => { this.lower_module_statement(s, &items); }
-                _             => { }
+                Node::Decl(d) => {
+                    HirLowering::lower_placed_directives(d, &directives);
+                    this.lower_top_level(d, &items);
+                }
+                Node::Stmt(s)      => { this.lower_module_statement(s, &items); }
+                Node::Directive(d) => {
+                    directives.push(HirPlacedDirectives { place: HirDirectivePlace::File, directives: [HirDirective::of(d)] });
+                }
+                _ => { }
             }
         }
         for (mut i: i64 = 0; i < written.static_asserts.length(); i++) {
             items.push(this.lower_static_assertion(written.static_asserts[i]));
         }
-        this.program.add_module(HirModule { index: index, definition: definition, items: items });
+        this.program.add_module(HirModule { index: index, definition: definition, items: items, directives: directives });
+    }
+
+    /// The directives on `d`, added to `into`, when it is a declaration no
+    /// item stands for.
+    private static lower_placed_directives(d: DeclarationNode*, into: mut &[HirPlacedDirectives]) -> void {
+        if (d.attached_directives.is_empty()) { return; }
+        const place: HirDirectivePlace = match (d.kind) {
+            DeclKind::Module(_) => { HirDirectivePlace::Namespace }
+            DeclKind::Extern(_) => { HirDirectivePlace::ExternBlock }
+            _                   => { return; }
+        };
+        into.push(HirPlacedDirectives { place: place, directives: HirDirective::all_of(&d.attached_directives) });
     }
 
     /// A declaration among a module's items.  The parser lists a type's
@@ -175,9 +205,10 @@ type struct HirLowering {
     /// holds (a module declaration).
     lower_item(mut &this, d: DeclarationNode*) -> Option<OwnerId> {
         return match (d.kind) {
-            DeclKind::Function(f)   => { Option::Some(this.lower_function(d, f, f.visibility, f.is_static, false)) }
+            DeclKind::Function(f)   => { Option::Some(this.lower_function(d, f, f.visibility, f.is_static, false, &d.attached_directives)) }
             DeclKind::Method(m)     => {
-                Option::Some(this.lower_function(m.func, DeclarationNode::fn_of(m.func), m.visibility, m.is_static, false))
+                Option::Some(this.lower_function(m.func, DeclarationNode::fn_of(m.func), m.visibility, m.is_static, false,
+                    &d.attached_directives))
             }
             DeclKind::Intrinsic(f)  => { Option::Some(this.lower_intrinsic(d, f)) }
             DeclKind::Struct(s)     => { Option::Some(this.lower_struct(d, s)) }
@@ -205,7 +236,7 @@ type struct HirLowering {
             const f: DeclarationNode* = block.functions[i];
             const declared: FunctionDecl* = DeclarationNode::fn_of(f);
             const visibility: Visibility = if (block.is_c_import()) { Visibility::Public } else { declared.visibility };
-            items.push(this.lower_function(f, declared, visibility, declared.is_static, true));
+            items.push(this.lower_function(f, declared, visibility, declared.is_static, true, &f.attached_directives));
         }
     }
 
@@ -225,19 +256,22 @@ type struct HirLowering {
         return members;
     }
 
-    /// A function, or a method's function with the visibility and `static`
-    /// the method is written with, which the method holds and not its
-    /// function.  A function written `intrinsic function` with type
+    /// A function, or a method's function with the visibility, the `static`
+    /// and the `directives` the method is written with, which the method
+    /// holds and not its function.  A function written `intrinsic function` with type
     /// parameters is an intrinsic: the operation its name lowers as.
     lower_function(mut &this, d: DeclarationNode*, f: FunctionDecl*, visibility: Visibility, is_static: boolean,
-                   is_extern: boolean) -> OwnerId {
+                   is_extern: boolean, directives: &[DirectiveNode*]) -> OwnerId {
         const definition: DefId = this.answers.definition(d.id);
         const signature: HirSignature = this.lower_signature(&f.generic_params, &f.parameters, f.return_type_annotation,
             &f.trait_bounds, visibility, is_static, f.is_async, f.is_variadic, is_extern);
         mut body: Option<HirExpressionId> = Option::None;
         if (f.body != null) { body = Option::Some(this.lower_block_statement(f.body, HirOrigin::Written)); }
         const kind: HirItemKind = if (f.is_intrinsic) { HirItemKind::Intrinsic(signature) } else { HirItemKind::Function(signature) };
-        return this.finish(HirItem { definition: definition, name: f.name, kind: kind, span: d.span, name_span: d.name_span },
+        return this.finish(HirItem {
+            definition: definition, name: f.name, kind: kind, directives: HirDirective::all_of(directives), span: d.span,
+            name_span: d.name_span,
+        },
             HirLowering::origin_of(d), body);
     }
 
@@ -250,9 +284,8 @@ type struct HirLowering {
             &no_bounds, Visibility::Public, true, false, f.is_variadic, false);
         mut body: Option<HirExpressionId> = Option::None;
         if (f.body != null) { body = Option::Some(this.lower_block_statement(f.body, HirOrigin::Written)); }
-        return this.finish(HirItem {
-            definition: definition, name: f.name, kind: HirItemKind::Intrinsic(signature), span: d.span, name_span: d.name_span,
-        }, HirLowering::origin_of(d), body);
+        return this.finish(HirLowering::item_of(d, definition, f.name, HirItemKind::Intrinsic(signature)),
+            HirLowering::origin_of(d), body);
     }
 
     /// A signature's generic parameters, parameters, result and bounds,
@@ -351,8 +384,7 @@ type struct HirLowering {
             generics: this.lower_generics(&s.generic_params), fields: this.lower_fields(&s.fields),
             bounds: this.lower_bounds(&s.where_bounds), members: members, visibility: s.visibility,
         };
-        return this.finish(HirItem { definition: definition, name: s.name, kind: HirItemKind::Struct(lowered), span: d.span, name_span: d.name_span },
-            HirLowering::origin_of(d), Option::None);
+        return this.finish(HirLowering::item_of(d, definition, s.name, HirItemKind::Struct(lowered)), HirLowering::origin_of(d), Option::None);
     }
 
     lower_union(mut &this, d: DeclarationNode*, u: UnionDecl*) -> OwnerId {
@@ -362,8 +394,7 @@ type struct HirLowering {
             generics: this.lower_generics(&u.generic_params), fields: this.lower_fields(&u.fields),
             bounds: this.lower_bounds(&u.where_bounds), members: members, visibility: u.visibility,
         };
-        return this.finish(HirItem { definition: definition, name: u.name, kind: HirItemKind::Union(lowered), span: d.span, name_span: d.name_span },
-            HirLowering::origin_of(d), Option::None);
+        return this.finish(HirLowering::item_of(d, definition, u.name, HirItemKind::Union(lowered)), HirLowering::origin_of(d), Option::None);
     }
 
     lower_fields(mut &this, fields: &[DeclarationNode*]) -> [HirField] {
@@ -375,7 +406,7 @@ type struct HirLowering {
             if (f.default_value != null) { default_value = Option::Some(this.lower_expression(f.default_value)); }
             lowered.push(HirField {
                 name: f.name, field_type: this.lower_type(f.type_annotation), default_value: default_value,
-                visibility: f.visibility, span: fields[i].span,
+                visibility: f.visibility, directives: HirDirective::all_of(&fields[i].attached_directives), span: fields[i].span,
             });
         }
         return lowered;
@@ -392,7 +423,8 @@ type struct HirLowering {
             if (v.discriminant != null) { discriminant = Option::Some(this.lower_expression(v.discriminant)); }
             variants.push(HirVariant {
                 name: v.name, definition: this.answers.definition(e.variants[i].id),
-                payload: this.lower_types(&v.associated_types), discriminant: discriminant, span: e.variants[i].span,
+                payload: this.lower_types(&v.associated_types), discriminant: discriminant,
+                directives: HirDirective::all_of(&e.variants[i].attached_directives), span: e.variants[i].span,
             });
         }
         mut discriminant_type: Option<HirTypeId> = Option::None;
@@ -401,8 +433,7 @@ type struct HirLowering {
             generics: generics, variants: variants, discriminant_type: discriminant_type,
             bounds: this.lower_bounds(&e.where_bounds), visibility: e.visibility,
         };
-        return this.finish(HirItem { definition: definition, name: e.name, kind: HirItemKind::Enum(lowered), span: d.span, name_span: d.name_span },
-            HirLowering::origin_of(d), Option::None);
+        return this.finish(HirLowering::item_of(d, definition, e.name, HirItemKind::Enum(lowered)), HirLowering::origin_of(d), Option::None);
     }
 
     lower_trait(mut &this, d: DeclarationNode*, t: TraitDecl*) -> OwnerId {
@@ -421,8 +452,7 @@ type struct HirLowering {
             bases: this.lower_trait_references(&t.base_traits), associated_types: associated, methods: methods,
             visibility: t.visibility,
         };
-        return this.finish(HirItem { definition: definition, name: t.name, kind: HirItemKind::Trait(lowered), span: d.span, name_span: d.name_span },
-            HirLowering::origin_of(d), Option::None);
+        return this.finish(HirLowering::item_of(d, definition, t.name, HirItemKind::Trait(lowered)), HirLowering::origin_of(d), Option::None);
     }
 
     lower_implementation(mut &this, d: DeclarationNode*, b: ImplBlock*) -> OwnerId {
@@ -439,10 +469,16 @@ type struct HirLowering {
             Option::None          => { Option::None }
         };
         mut derived: Option<HirDerivation> = Option::None;
-        if (b.derived_removal.has_location()) {
-            mut through: Option<HirTraitReference> = Option::None;
-            if (b.derived_entry != null) { through = Option::Some(this.lower_trait_annotation(b.derived_entry)); }
-            derived = Option::Some(HirDerivation { through: through, removal: b.derived_removal });
+        match (b.derived_trait) {
+            Option::Some(item) => {
+                mut through: Option<HirTraitReference> = Option::None;
+                if (b.derived_entry != null) { through = Option::Some(this.lower_trait_annotation(b.derived_entry)); }
+                derived = Option::Some(HirDerivation {
+                    through: through, asked: b.derived_entry_trait.unwrap_or(item), implemented: item,
+                    derived_for: this.answers.definition(b.derived_for.id), removal: b.derived_removal,
+                });
+            }
+            Option::None => { }
         }
         mut associated: [HirAssociatedBinding] = [];
         for (mut i: i64 = 0; i < b.assoc_binding_names.length(); i++) {
@@ -456,9 +492,8 @@ type struct HirLowering {
             bounds: this.lower_bounds(&b.where_bounds),
             associated_types: associated, methods: methods,
         };
-        return this.finish(HirItem {
-            definition: definition, name: b.target_type, kind: HirItemKind::Implementation(lowered), span: d.span, name_span: d.name_span,
-        }, HirLowering::origin_of(d), Option::None);
+        return this.finish(HirLowering::item_of(d, definition, b.target_type, HirItemKind::Implementation(lowered)),
+            HirLowering::origin_of(d), Option::None);
     }
 
     lower_alias(mut &this, d: DeclarationNode*, a: TypeAliasDecl*) -> OwnerId {
@@ -467,8 +502,7 @@ type struct HirLowering {
             generics: this.lower_generics(&a.generic_params), target: this.lower_type(a.target_annotation),
             visibility: a.visibility,
         };
-        return this.finish(HirItem { definition: definition, name: a.alias_name, kind: HirItemKind::TypeAlias(lowered), span: d.span, name_span: d.name_span },
-            HirLowering::origin_of(d), Option::None);
+        return this.finish(HirLowering::item_of(d, definition, a.alias_name, HirItemKind::TypeAlias(lowered)), HirLowering::origin_of(d), Option::None);
     }
 
     lower_global(mut &this, d: DeclarationNode*, v: VarDecl*, is_extern: boolean) -> OwnerId {
@@ -482,8 +516,7 @@ type struct HirLowering {
             global_type: global_type, initializer: initializer, mutable: v.is_mutable,
             is_extern: is_extern || v.is_extern_import, visibility: v.visibility,
         };
-        return this.finish(HirItem { definition: definition, name: v.name, kind: HirItemKind::Global(lowered), span: d.span, name_span: d.name_span },
-            HirLowering::origin_of(d), Option::None);
+        return this.finish(HirLowering::item_of(d, definition, v.name, HirItemKind::Global(lowered)), HirLowering::origin_of(d), Option::None);
     }
 
     lower_import(mut &this, d: DeclarationNode*, i: ImportDecl*) -> OwnerId {
@@ -494,10 +527,9 @@ type struct HirLowering {
             }
             Option::None => { }
         }
-        return this.finish(HirItem {
-            definition: DefId::invalid(), name: i.module_path,
-            kind: HirItemKind::Import(HirImport { module_path: i.module_path, definitions: definitions }), span: d.span, name_span: d.name_span,
-        }, HirLowering::origin_of(d), Option::None);
+        return this.finish(HirLowering::item_of(d, DefId::invalid(), i.module_path,
+            HirItemKind::Import(HirImport { module_path: i.module_path, definitions: definitions })),
+            HirLowering::origin_of(d), Option::None);
     }
 
     /// The parser accepts an `asm` block alone among a module's items.
@@ -506,7 +538,8 @@ type struct HirLowering {
             StmtKind::Asm(a) => {
                 const lowered: HirAssembly = this.lower_assembly(a);
                 items.push(this.finish(HirItem {
-                    definition: DefId::invalid(), name: SymbolStr::empty(), kind: HirItemKind::Assembly(lowered), span: s.span, name_span: SourceSpan::none(),
+                    definition: DefId::invalid(), name: SymbolStr::empty(), kind: HirItemKind::Assembly(lowered),
+                    directives: [], span: s.span, name_span: SourceSpan::none(),
                 }, HirOrigin::Written, Option::None));
             }
             _ => { this.fail("a statement among a module's items", s.span); }
@@ -517,7 +550,8 @@ type struct HirLowering {
         const condition: HirExpressionId = this.lower_expression(assertion.cond);
         return this.finish(HirItem {
             definition: DefId::invalid(), name: SymbolStr::empty(),
-            kind: HirItemKind::StaticAssertion(condition, assertion.message), span: assertion.span, name_span: SourceSpan::none(),
+            kind: HirItemKind::StaticAssertion(condition, assertion.message), directives: [],
+            span: assertion.span, name_span: SourceSpan::none(),
         }, HirOrigin::Written, Option::None);
     }
 }

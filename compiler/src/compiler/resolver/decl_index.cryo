@@ -19,8 +19,10 @@ import compiler::ast::{ TypeAnnotation, Visibility };
 import compiler::ast::declaration::{ FunctionDecl, ImplBlock, MethodDecl, DeclarationNode, VarDecl };
 import compiler::types::{ arena, compound, type_base, type_ref, TypeKind };
 import compiler::resolver::{ symbol_str, intern_table, mangled_name, qualified_name };
-import compiler::resolver::res::{ DeclVisibility, DefId, DefKind, FamilyOwner, Res, ResSlot, DefTable };
+import compiler::resolver::res::{ DeclVisibility, DefId, DefKey, DefKind, FamilyOwner, Res, ResSlot, DefTable };
+import compiler::declarations::effects::{ FunctionEffects, GlobalEffects, LayoutEffects };
 import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::directive::{ HirDirective };
 import std::core::option::{ Option };
 import std::collections::{ hashmap };
 import std::core::{ pair };
@@ -317,9 +319,20 @@ type struct DeclarationIndex {
                                       // symbol nobody emits (`errno`).
 
 
+    // What the directives on each definition ask of it, for one that carries
+    // a directive with an effect.
+    private function_effects: HashMap<DefKey, FunctionEffects, GlobalAllocator, FnvHasher>;
+    private layout_effects:   HashMap<DefKey, LayoutEffects, GlobalAllocator, FnvHasher>;
+    private global_effects:   HashMap<DefKey, GlobalEffects, GlobalAllocator, FnvHasher>;
+
+    // The functions marked `![test]` or `![test_child]`, in the order their
+    // modules are walked and then as written: the order a test program runs
+    // them in.
+    tests: [DefId];
+
     // Implicit-conversion registry: Packed(arg_type_id, return_type_id) ->
-    // the converter's definition.  Populated in DirectiveProcessing from
-    // `![implicit]` single-param non-generic converters: a static method
+    // the converter's definition.  Populated from `![implicit]`
+    // single-param non-generic converters: a static method
     // or a free function.  Sema reads it at a type-incompatible coercion
     // site (call argument or typed binding) and synthesizes a call bound to
     // that definition (e.g. `string` -> `Str` via `Str::new`) instead of
@@ -464,6 +477,10 @@ public:
             declarations:        [],
             copy_entries:        HashMap::<CopyKey, OverloadId, GlobalAllocator, FnvHasher>::new(),
             instance_entries:    HashMap::<TypeKey, OverloadId, GlobalAllocator, FnvHasher>::new(),
+            function_effects:    HashMap::<DefKey, FunctionEffects, GlobalAllocator, FnvHasher>::new(),
+            layout_effects:      HashMap::<DefKey, LayoutEffects, GlobalAllocator, FnvHasher>::new(),
+            global_effects:      HashMap::<DefKey, GlobalEffects, GlobalAllocator, FnvHasher>::new(),
+            tests:               [],
             implicit_converters: HashMap::<ConversionKey, DefId, GlobalAllocator, FnvHasher>::new(),
             def_globals:              [],
             module_global_leaves:     [],
@@ -511,6 +528,56 @@ public:
         panic(fmt::format(
             "internal compiler error: a signature id made by index %u (position %u) was read against index %u (the invalid id carries 0)",
             made_by, pos, read_by).into_raw(), intrinsics::location());
+    }
+
+
+    // What directives ask
+
+    /// Keep what the directives on the function or method `definition` ask
+    /// of it.  A copy has no definition of its own and keeps nothing.
+    record_function_effects(mut &this, definition: DefId, effects: FunctionEffects) -> void {
+        if (!definition.is_valid()) { return; }
+        const key: DefKey = this.defs.table_key(definition);
+        // The stages over one module may run more than once.
+        if ((effects.test || effects.test_child) && !this.function_effects.contains_key(&key)) { this.tests.push(definition); }
+        this.function_effects.insert(key, effects);
+    }
+
+    /// None for a definition whose directives ask nothing of it.
+    function_effects(&this, definition: DefId) -> Option<&FunctionEffects> {
+        if (!definition.is_valid()) { return Option::None; }
+        return this.function_effects.get_reference(&this.defs.table_key(definition));
+    }
+
+    /// Keep the layout the directives on the type `definition` ask for; a
+    /// template's is each of its instances'.
+    record_layout_effects(mut &this, definition: DefId, effects: LayoutEffects) -> void {
+        if (definition.is_valid()) { this.layout_effects.insert(this.defs.table_key(definition), effects); }
+    }
+
+    /// None for a type whose directives ask for no layout.
+    layout_effects(&this, definition: DefId) -> Option<&LayoutEffects> {
+        if (!definition.is_valid()) { return Option::None; }
+        return this.layout_effects.get_reference(&this.defs.table_key(definition));
+    }
+
+    /// Keep what the directives on the global `definition` ask of it, and
+    /// correct its registration, made before they were read.  One with no
+    /// written type is registered later, with what is kept here.
+    record_global_effects(mut &this, definition: DefId, effects: GlobalEffects) -> void {
+        if (!definition.is_valid()) { return; }
+        if (effects.thread_local) { this.mark_global_thread_local(definition); }
+        match (effects.link_name) {
+            Option::Some(symbol) => { this.record_global_extern_symbol(definition, symbol); }
+            Option::None         => { }
+        }
+        this.global_effects.insert(this.defs.table_key(definition), effects);
+    }
+
+    /// None for a global whose directives ask nothing of it.
+    global_effects(&this, definition: DefId) -> Option<&GlobalEffects> {
+        if (!definition.is_valid()) { return Option::None; }
+        return this.global_effects.get_reference(&this.defs.table_key(definition));
     }
 
 
@@ -1386,9 +1453,8 @@ public:
                 parameters:   DeclarationIndex::method_non_receiver_params(func_decl, intern),
                 is_variadic:  func.is_variadic,
                 origin_trait: func.origin_trait,
-                // Read from the parsed directive on the method: the
-                // directive stage runs later than this registration.
-                link_symbol:  method_decl.link_directive_symbol(intern.resolve(func.name)),
+                link_symbol:  HirDirective::link_symbol(&HirDirective::all_of(&method_decl.attached_directives),
+                    intern.resolve(func.name)),
                 spec_args:    spec_args,
                 span:         if (func_decl.has_name_span()) { func_decl.name_span } else { func_decl.span },
                 declaration:  method_decl,

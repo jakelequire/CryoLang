@@ -19,7 +19,12 @@ import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::resolver::decl_index::{ DeclarationIndex, OverloadId };
 import compiler::diag::{ ErrorCode };
 import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::ids::{ OwnerId };
+import compiler::hir::item::{ HirItemKind };
+import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
+import compiler::resolver::res::{ DefId };
 import std::collections::str::{ Str };
 import std::fmt;
 
@@ -77,18 +82,62 @@ type struct LinkNames {
     static settle(ctx: mut CompilationContext*) -> void {
         mut names: LinkNames = LinkNames { definitions: [] };
         names.collect(ctx);
-        for (mut later: i64 = 1; later < names.definitions.length(); later++) {
+        names.decide(ctx);
+    }
+
+    /// `settle`, of the definitions `program` writes, before any generic
+    /// type has an instance: a copy of a template's method is not compared.
+    /// Whether none was refused.
+    static settle_written(ctx: mut CompilationContext*, program: &HirProgram) -> boolean {
+        const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        mut names: LinkNames = LinkNames { definitions: [] };
+        for (mut i: u32 = 0; i < ctx.module_graph.module_count(); i++) {
+            match (program.module_at(i)) {
+                Option::Some(module_) => {
+                    for (mut k: i64 = 0; k < module_.items.length(); k++) {
+                        const owner: &HirOwner = program.owner(module_.items[k]);
+                        names.take_written(ctx, owner, i);
+                        if (LinkNames::is_template(ctx, owner)) { continue; }
+                        const members: &Slice<OwnerId> = owner.item.members();
+                        for (mut m: i64 = 0; m < members.length(); m++) {
+                            names.take_written(ctx, program.owner(members[m]), i);
+                        }
+                    }
+                }
+                Option::None => { }
+            }
+        }
+        names.decide(ctx);
+        return ctx.diagnostics.errors_since(before) == 0;
+    }
+
+    /// Whether the methods of `owner` are compiled for each instance of a
+    /// type, not as they are written.
+    private static is_template(ctx: CompilationContext*, owner: &HirOwner) -> boolean {
+        if (!owner.item.generics().is_empty()) { return true; }
+        match (&owner.item.kind) {
+            HirItemKind::Implementation(declared) => {
+                return ctx.generic_registry.template_of(owner.named_definition(declared.target)) != null;
+            }
+            _ => { return false; }
+        }
+    }
+
+    /// Refuse each definition under a name an earlier one has, and leave out
+    /// each weak one another module's replaces.
+    private decide(&this, ctx: mut CompilationContext*) -> void {
+        for (mut later: i64 = 1; later < this.definitions.length(); later++) {
             for (mut earlier: i64 = 0; earlier < later; earlier++) {
-                if (!names.definitions[later].clashes_with(&names.definitions[earlier])) { continue; }
-                LinkNames::report(ctx, &names.definitions[earlier], &names.definitions[later]);
+                if (!this.definitions[later].clashes_with(&this.definitions[earlier])) { continue; }
+                LinkNames::report(ctx, &this.definitions[earlier], &this.definitions[later]);
                 break;
             }
         }
         const index: mut DeclarationIndex* = ctx.decl_index;
-        for (mut i: i64 = 0; i < names.definitions.length(); i++) {
-            for (mut j: i64 = 0; j < names.definitions.length(); j++) {
-                if (!names.definitions[i].yields_to(&names.definitions[j])) { continue; }
-                index.yield_definition(names.definitions[i].entry);
+        for (mut i: i64 = 0; i < this.definitions.length(); i++) {
+            for (mut j: i64 = 0; j < this.definitions.length(); j++) {
+                if (!this.definitions[i].yields_to(&this.definitions[j])) { continue; }
+                index.yield_definition(this.definitions[i].entry);
                 break;
             }
         }
@@ -128,6 +177,44 @@ type struct LinkNames {
             weak:      function_.is_weak,
             instance:  function_.is_specialization,
         });
+    }
+
+    /// `take`, of the function `owner` is.
+    private take_written(mut &this, ctx: CompilationContext*, owner: &HirOwner, module_index: u32) -> void {
+        match (&owner.item.kind) {
+            HirItemKind::Function(signature) => {
+                if (!signature.generics.is_empty()) { return; }
+            }
+            _ => { return; }
+        }
+        if (owner.body.is_none()) { return; }
+        const definition: DefId = owner.item.definition;
+        mut link_name: Option<string> = Option::None;
+        mut weak: boolean = false;
+        match (ctx.decl_index.function_effects(definition)) {
+            Option::Some(asked) => {
+                link_name = asked.link_name;
+                weak = asked.weak;
+            }
+            Option::None => { }
+        }
+        if (definition.is_valid() && definition == ctx.entry_fn && !ctx.options.mode.skip_user_main()) {
+            link_name = Option::Some("main");
+        }
+        match (link_name) {
+            Option::Some(linked) => {
+                this.definitions.push(NamedDefinition {
+                    link_name: linked,
+                    name:      ctx.resolve_str(owner.item.name),
+                    entry:     ctx.decl_index.entry_of_def(definition),
+                    span:      if (owner.item.name_span.has_location()) { owner.item.name_span } else { owner.item.span },
+                    module_index: module_index,
+                    weak:      weak,
+                    instance:  false,
+                });
+            }
+            Option::None => { }
+        }
     }
 
     private static report(ctx: mut CompilationContext*, earlier: &NamedDefinition, later: &NamedDefinition) -> void {

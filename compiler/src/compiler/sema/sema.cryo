@@ -61,7 +61,7 @@ import compiler::passes::type_resolution::{ TypeResolutionPasses, TypeResolution
 import compiler::ast::cloner::{ ASTCloner };
 import compiler::ast::declaration::{
     AssocTypeDeclNode, DeclarationNode, DeclKind, DestructureBinding, DestructureDecl,
-    DestructureTuple, EnumVariant, FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, JsonFieldOptions, MethodDecl,
+    DestructureTuple, EnumVariant, FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, MethodDecl,
     StructDecl, TraitDecl, UnionDecl, VarDecl
 };
 import compiler::ast::expression::{
@@ -82,11 +82,13 @@ import compiler::ast::statement::{
     LoopStmt, MatchStmt, ReturnStmt, StaticMatchStmt, Stmt, StmtKind, UnsafeBlockStmt,
     WhileStmt
 };
+import compiler::declarations::derivations::{ DerivationRules };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::edit_distance::{ find_best_candidate };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::diag::suggestion::{ Applicability, Suggestion, SuggestionPart };
+import compiler::hir::directive::{ HirDirective };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::resolver::{ Resolver };
 import compiler::resolver::symbol_str::{ SymbolStr };
@@ -5255,91 +5257,46 @@ type struct SemaVisitor {
     }
 
     /// Whether the implementation a `with [...]` clause generated may be
-    /// checked and kept: the clause's entry names the standard trait its
-    /// spelling chose - the head, or for a trait derived through another the
-    /// entry resolved on its own - and every field - every variant's
-    /// payload - has the trait the head implements.  A refusal names the
-    /// field and skips the generated body, whose own errors would only
-    /// restate it at the field's use.
+    /// checked and kept (`DerivationRules`).  A refusal names the field and
+    /// skips the generated body, whose own errors would only restate it at
+    /// the field's use.
     check_derivation(mut &this, node: ImplBlock*) -> boolean {
         const item: LangItem = match (node.derived_trait) {
             Option::Some(i) => { i }
             Option::None    => { return true; }
         };
-        const asked: LangItem = match (node.derived_entry_trait) {
-            Option::Some(a) => { a }
-            Option::None    => { item }
-        };
-        const entry: TypeAnnotation* = if (node.derived_entry != null) { node.derived_entry } else { node.trait_annotation };
-        const named: DefId = if (node.derived_entry != null) { TypeAnnotation::trait_def(node.derived_entry) } else { node.trait_def };
-        const span: SourceSpan = annotation_span(entry);
-        const standard_asked: DefId = this.ctx.generic_registry.wellknown(asked);
-        // An entry that names nothing was refused where it is written.
-        if (!named.is_valid()) { return false; }
-        if (!standard_asked.is_valid() || named != standard_asked) {
-            const written: string = this.intern.resolve(this.ctx.defs.path_of(named).spelling());
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0318_CANNOT_DERIVE,
-                fmt::format("`%s` names `%s`, not the standard `%s`, so it cannot be derived",
-                    asked.derived_spelling(), written, asked.derived_spelling()));
-            d = d.at(span);
-            d = d.help(fmt::format("implement `%s` by hand, or derive the standard trait under its own name", written));
-            this.ctx.emit_diagnostic(d);
-            return false;
-        }
-        // The head is the entry, or names the trait the entry is derived as
-        // by that trait's identity, answered before the name layer ran: a
-        // head that is anything else is the compiler's defect.
-        const standard: DefId = this.ctx.generic_registry.wellknown(item);
-        if (!standard.is_valid() || node.trait_def != standard) {
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-                fmt::format("the implementation `%s` is derived as does not name the standard `%s`",
-                    asked.derived_spelling(), item.derived_spelling()));
-            d = d.at(span);
-            this.ctx.emit_diagnostic(d);
-            return false;
-        }
+        const through: boolean = node.derived_entry != null;
+        const entry: TypeAnnotation* = if (through) { node.derived_entry } else { node.trait_annotation };
+        const listed: DefId = if (through) { TypeAnnotation::trait_def(node.derived_entry) } else { node.trait_def };
         const owner: DeclarationNode* = node.derived_for;
+        mut rules: DerivationRules = DerivationRules::of(this.ctx, node.derived_entry_trait.unwrap_or(item), item, "");
+        if (!rules.names_standard(listed, node.trait_def, annotation_span(entry))) { return false; }
         if (owner == null) { return true; }
         mut holds: boolean = true;
         match (&owner.kind) {
             DeclKind::Struct(s) => {
-                const owner_name: string = this.intern.resolve(s.name);
+                rules.owner_name = this.intern.resolve(s.name);
                 for (mut i: i64 = 0; i < s.fields.length(); i++) {
                     const field: FieldDecl* = DeclarationNode::field_of(s.fields[i]);
                     if (field == null) { continue; }
-                    const field_name: string = this.intern.resolve(field.name);
-                    const json: boolean = item == LangItem::ToValue || item == LangItem::FromValue;
-                    const options: JsonFieldOptions = JsonFieldOptions::of(s.fields[i], field_name);
-                    // A field read as its type's `default()` - always when
-                    // skipped, when its member is absent with `default` - needs
-                    // that type to have `Default`, which the implementation's
-                    // bounds do not give a parameter.
-                    if (item == LangItem::FromValue && (options.skip || options.defaulted)
-                            && !this.json_field_default_holds(field.resolved_type, asked, owner_name, field_name,
-                                   if (options.skip) { "skip" } else { "default" }, annotation_span(field.type_annotation))) {
-                        holds = false;
-                    }
-                    // A skipped field is neither written nor read.
-                    if (json && options.skip) { continue; }
-                    if (!this.derived_part_holds(field.resolved_type, standard, item, asked, &f"field `{field_name}`",
-                            owner_name, annotation_span(field.type_annotation), node.derived_removal)) {
+                    if (!rules.field(this.intern.resolve(field.name), field.resolved_type,
+                            &HirDirective::all_of(&s.fields[i].attached_directives), annotation_span(field.type_annotation))) {
                         holds = false;
                     }
                 }
             }
             DeclKind::Enum(e) => {
-                const owner_name: string = this.intern.resolve(e.name);
+                rules.owner_name = this.intern.resolve(e.name);
                 const enum_type: Type* = this.arena.lookup(this.ctx.decl_index.type_of_def(e.def));
                 if (enum_type == null || enum_type.kind != TypeKind::Enum) { return holds; }
                 const info: EnumType* = enum_type.as_enum();
                 for (mut v: i64 = 0; v < e.variants.length() && v < info.variants.length(); v++) {
                     const variant: EnumVariant* = DeclarationNode::variant_of(e.variants[v]);
                     if (variant == null) { continue; }
-                    const variant_name: string = this.intern.resolve(variant.name);
                     const payloads: &[TypeRef] = &info.variants[v].payload_types;
                     for (mut p: i64 = 0; p < payloads.length() && p < variant.associated_types.length(); p++) {
-                        if (!this.derived_part_holds(payloads[p], standard, item, asked, &f"the payload of `{variant_name}`",
-                                owner_name, annotation_span(variant.associated_types[p]), node.derived_removal)) {
+                        if (!rules.payload(this.intern.resolve(variant.name), payloads[p],
+                                annotation_span(variant.associated_types[p]))) {
                             holds = false;
                         }
                     }
@@ -5348,80 +5305,6 @@ type struct SemaVisitor {
             _ => { }
         }
         return holds;
-    }
-
-    /// Whether the part of a derived type whose type is `part` has the
-    /// trait `trait_def`; refused at `span` when it has not.  A parameter
-    /// of the type has it by the bound the implementation places on each;
-    /// an instantiation naming one has it where some implementation for its
-    /// template does, and that implementation's own clause is checked
-    /// against those bounds where the generated body uses the part.
-    /// `asked` is the trait the clause entry listed, `item` the one the
-    /// implementation is of: a text format's trait is derived as the
-    /// data-model trait it reads or writes through, which the part needs.
-    derived_part_holds(mut &this, part: TypeRef, trait_def: DefId, item: LangItem, asked: LangItem,
-                       part_shown: &String, owner_name: string, span: SourceSpan, removal: SourceSpan) -> boolean {
-        const t: Type* = this.arena.lookup(part);
-        if (t == null || t.kind == TypeKind::GenericParam) { return true; }
-        const holds: boolean = if (this.arena.contains_generic_param(part)) {
-            this.ctx.generic_registry.has_head_for(trait_def, part, this.intern)
-        } else {
-            this.trait_checker().type_implements_trait(part, trait_def, 0)
-        };
-        if (holds) { return true; }
-        const shown_part: string = this.ctx.type_resolver.message_display(part);
-        const trait_name: string = item.derived_spelling();
-        const listed: string = asked.derived_spelling();
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0318_CANNOT_DERIVE,
-            f"`{owner_name}` cannot derive `{listed}`: {part_shown.as_str()} has type `{shown_part}`, which does not implement `{trait_name}`");
-        d = d.at(span);
-        if (item == LangItem::Ord && t.kind == TypeKind::Float) {
-            // A float's `==` is IEEE equality, which no total order agrees
-            // with; its explicit total order is `total_compare`.
-            d = d.help(f"`{shown_part}` has no `Ord`: compare {part_shown.as_str()} with `{shown_part}::total_compare` in an `Ord` for `{owner_name}` written by hand, or remove `Ord` from the `with` clause");
-        } else if (t.kind == TypeKind::Struct || t.kind == TypeKind::Enum || t.kind == TypeKind::InstantiatedType) {
-            d = d.help(f"give `{shown_part}` `{trait_name}` - `with [{listed}]` on its declaration, or an implementation by hand - or remove `{listed}` from `{owner_name}`'s `with` clause");
-        } else if (asked == item) {
-            d = d.help(f"implement `{trait_name}` for `{owner_name}` by hand, or remove it from the `with` clause");
-        } else {
-            d = d.help(f"implement `{trait_name}` for `{owner_name}` by hand, or remove `{listed}` from the `with` clause");
-        }
-        this.ctx.emit_diagnostic(d);
-        return false;
-    }
-
-    /// Whether a field a derived `FromValue` reads as its type's `default()`
-    /// - `![json(skip)]` or `![json(default)]`, `option` naming which - has a
-    /// type with `Default`; refused at `span` when it has not.  A parameter
-    /// of the type has no `Default`: the implementation bounds each by
-    /// `FromValue` alone.  `asked` is the trait the clause listed:
-    /// `FromValue`, or a text format's trait derived as it.
-    json_field_default_holds(mut &this, part: TypeRef, asked: LangItem, owner_name: string, field_name: string,
-                             option: string, span: SourceSpan) -> boolean {
-        const t: Type* = this.arena.lookup(part);
-        const default_trait: DefId = this.ctx.generic_registry.wellknown(LangItem::Default);
-        if (t == null || !default_trait.is_valid()) { return true; }
-        const holds: boolean = if (t.kind == TypeKind::GenericParam) {
-            false
-        } else {
-            if (this.arena.contains_generic_param(part)) {
-                this.ctx.generic_registry.has_head_for(default_trait, part, this.intern)
-            } else {
-                this.trait_checker().type_implements_trait(part, default_trait, 0)
-            }
-        };
-        if (holds) { return true; }
-        const shown_part: string = this.ctx.type_resolver.message_display(part);
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0318_CANNOT_DERIVE,
-            f"`{owner_name}` cannot derive `{asked.derived_spelling()}`: field `{field_name}` is `![json({option})]`, so it is read as its type's `default()`, and `{shown_part}` does not implement `Default`");
-        d = d.at(span);
-        if (t.kind == TypeKind::GenericParam) {
-            d = d.help(f"a derived `FromValue` bounds `{shown_part}` by `FromValue` only: implement `FromValue` for `{owner_name}` by hand, or remove `{option}` from the field's `![json]`");
-        } else {
-            d = d.help(f"give `{shown_part}` `Default` - `with [Default]` on its declaration, or an implementation by hand - or remove `{option}` from the field's `![json]`");
-        }
-        this.ctx.emit_diagnostic(d);
-        return false;
     }
 
     resolve_cast(mut &this, e: ExpressionNode*, cast: mut CastExpr*) -> TypeRef {

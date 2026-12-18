@@ -9,6 +9,7 @@
 namespace compiler::declarations::printer;
 
 import compiler::ast::{ Visibility };
+import compiler::declarations::effects::{ FunctionEffects, Inlining, LayoutEffects };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::modules::module_graph::{ ModulePath };
 import compiler::resolver::decl_index::{ GlobalEntry, OverloadId };
@@ -83,10 +84,9 @@ type struct DeclarationPrinter {
     private structure(mut &this, d: DefId, s: StructType*) -> void {
         const keyword: string = if (s.is_union) { "union" } else { "struct" };
         this.out.append(f"{keyword} {this.head(d)}\n");
-        if (s.repr_c)                 { this.out.append("    repr(C)\n"); }
-        if (s.repr_packed)            { this.out.append("    repr(packed)\n"); }
-        if (s.repr_transparent)       { this.out.append("    repr(transparent)\n"); }
-        if (s.min_alignment > 0)      { this.out.append(f"    align({s.min_alignment})\n"); }
+        this.layout(d, &LayoutEffects {
+            repr_c: s.repr_c, repr_packed: s.repr_packed, repr_transparent: s.repr_transparent, min_alignment: s.min_alignment,
+        });
         if (s.custom_display.is_valid()) { this.out.append(f"    shown as {this.intern.shown(s.custom_display)}\n"); }
         for (mut i: i64 = 0; i < s.fields.length(); i++) {
             const field: &FieldInfo = &s.fields[i];
@@ -99,8 +99,9 @@ type struct DeclarationPrinter {
 
     private enumeration(mut &this, d: DefId, e: EnumType*) -> void {
         this.out.append(f"enum {this.head(d)}\n");
-        if (e.repr_c)            { this.out.append("    repr(C)\n"); }
-        if (e.min_alignment > 0) { this.out.append(f"    align({e.min_alignment})\n"); }
+        this.layout(d, &LayoutEffects {
+            repr_c: e.repr_c, repr_packed: false, repr_transparent: false, min_alignment: e.min_alignment,
+        });
         if (e.custom_display.is_valid()) { this.out.append(f"    shown as {this.intern.shown(e.custom_display)}\n"); }
         if (e.discriminant_type.is_valid()) { this.out.append(f"    discriminant {this.names.type_name(e.discriminant_type)}\n"); }
         for (mut i: i64 = 0; i < e.variants.length(); i++) {
@@ -114,6 +115,22 @@ type struct DeclarationPrinter {
             this.out.append(f" = {e.variants[i].tag_value}\n");
         }
         this.methods(&e.methods);
+    }
+
+    /// The layout the type `d` has, `recorded` on it; a template's, kept for
+    /// its instances and not given to its own type, is the one asked for.
+    private layout(mut &this, d: DefId, recorded: &LayoutEffects) -> void {
+        mut layout: LayoutEffects = *recorded;
+        if (this.ctx.generic_registry.template_of(d) != null) {
+            match (this.ctx.decl_index.layout_effects(d)) {
+                Option::Some(asked) => { layout = *asked; }
+                Option::None        => { }
+            }
+        }
+        if (layout.repr_c)            { this.out.append("    repr(C)\n"); }
+        if (layout.repr_packed)       { this.out.append("    repr(packed)\n"); }
+        if (layout.repr_transparent)  { this.out.append("    repr(transparent)\n"); }
+        if (layout.min_alignment > 0) { this.out.append(f"    align({layout.min_alignment})\n"); }
     }
 
     private trait_(mut &this, d: DefId, t: TraitType*) -> void {
@@ -174,7 +191,36 @@ type struct DeclarationPrinter {
             this.out.append(f"    returns in its owner {this.names.type_name(owner_return)}\n");
         }
         if (this.ctx.decl_index.entry_intrinsic_kind(entry) != IntrinsicKind::Call) { this.out.append("    intrinsic\n"); }
-        if (this.ctx.decl_index.converts_implicitly(d)) { this.out.append("    implicit\n"); }
+        if (this.ctx.decl_index.converts_implicitly(d)) { this.out.append("    converts implicitly\n"); }
+        match (this.ctx.decl_index.function_effects(d)) {
+            Option::Some(asked) => { this.effects(entry, asked); }
+            Option::None        => { }
+        }
+    }
+
+    /// What the directives on the function of `entry` ask of it, one to a
+    /// line; the name it is linked under is the one its entry holds.
+    private effects(mut &this, entry: OverloadId, asked: &FunctionEffects) -> void {
+        match (asked.inlining) {
+            Inlining::Always  => { this.out.append("    inline\n"); }
+            Inlining::Never   => { this.out.append("    noinline\n"); }
+            Inlining::Unasked => { }
+        }
+        if (asked.implicit)       { this.out.append("    implicit\n"); }
+        if (asked.caller_located) { this.out.append("    caller location\n"); }
+        if (asked.weak)           { this.out.append("    weak\n"); }
+        if (asked.naked)          { this.out.append("    naked\n"); }
+        if (asked.link_name.is_some()) {
+            this.out.append(f"    linked as {this.intern.resolve(this.ctx.decl_index.entry_symbol(entry).spelling())}\n");
+        }
+        match (asked.section) {
+            Option::Some(section) => { this.out.append(f"    section {section}\n"); }
+            Option::None          => { }
+        }
+        if (asked.test)         { this.out.append("    test\n"); }
+        if (asked.test_child)   { this.out.append("    test child\n"); }
+        if (asked.ignored)      { this.out.append("    ignored\n"); }
+        if (asked.should_panic) { this.out.append("    should panic\n"); }
     }
 
     // ---- Values ----
