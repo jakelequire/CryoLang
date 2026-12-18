@@ -33,7 +33,7 @@ import compiler::hir::item::{ HirAlias, HirBound, HirImplementation, HirItem, Hi
 import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
 import compiler::hir::types::{ HirTypeKind };
 import compiler::passes::type_resolution::{ TypeResolutionPasses };
-import compiler::resolver::decl_index::{ MethodRegistration, OverloadId };
+import compiler::resolver::decl_index::{ MethodRegistration, MethodSubject, OverloadId };
 import compiler::resolver::mangled_name::{ ReceiverKind };
 import compiler::resolver::res::{ DefId };
 import compiler::resolver::symbol_str::{ SymbolStr };
@@ -78,6 +78,8 @@ type struct MethodOwner {
     /// the trait's parameters; invalid and none for any other owner.
     implemented:     DefId;
     trait_arguments: [TypeRef];
+    /// Whether an implementation has a where-clause.
+    is_bounded:      boolean;
 }
 
 type struct SignatureDeclarations {
@@ -329,6 +331,7 @@ type struct SignatureDeclarations {
             recorded:   declared.generics.is_empty(),
             implemented:     DefId::invalid(),
             trait_arguments: [],
+            is_bounded:      false,
         };
         SignatureDeclarations::methods_of(ctx, program, &declared.members, &methods, waiting);
     }
@@ -351,7 +354,8 @@ type struct SignatureDeclarations {
                 ctx.type_resolver.bind_written_head(owner, read.written[i], template.param_types[i], &declared.generics, &head);
             }
         }
-        const defaults: [OwnerId] = SignatureDeclarations::defaults_taken(ctx, program, declared, &read);
+        mut defaults: [OwnerId] = [];
+        SignatureDeclarations::defaults_taken(ctx, program, declared, &read, &defaults);
         const owner_kind: TypeKind = ctx.type_arena.lookup(read.owner_type).kind;
         const methods: MethodOwner = MethodOwner {
             owner_type: read.owner_type,
@@ -361,21 +365,22 @@ type struct SignatureDeclarations {
             recorded:   declared.generics.is_empty() && (owner_kind == TypeKind::Struct || owner_kind == TypeKind::Enum),
             implemented:     read.implemented,
             trait_arguments: read.trait_arguments,
+            is_bounded:      !declared.bounds.is_empty(),
         };
         SignatureDeclarations::methods_of(ctx, program, &declared.methods, &methods, waiting);
         SignatureDeclarations::methods_of(ctx, program, &defaults, &methods, waiting);
     }
 
     /// The methods the implementation `declared`, whose head is `read`,
-    /// takes from its trait: each the trait gives a body and the
-    /// implementation does not write, but one bounded on an associated type
-    /// (`where This::Item: Ord`) the implementation binds to a type without
-    /// the bound, which the type does not have.  One whose signature a later
-    /// stage answers is left out; it waits, once, at the trait.
-    private static defaults_taken(ctx: CompilationContext*, program: &HirProgram, declared: &HirImplementation,
-                                  read: &ImplementationHead) -> [OwnerId] {
-        mut taken: [OwnerId] = [];
-        if (!read.implemented.is_valid() || !read.gives_every_parameter(ctx)) { return taken; }
+    /// takes from its trait, appended to `taken`: each the trait gives a
+    /// body and the implementation does not write, but one bounded on an
+    /// associated type (`where This::Item: Ord`) the implementation binds to
+    /// a type without the bound, which the type does not have.  One whose
+    /// signature a later stage answers is left out, and waits under its name
+    /// on the type; it is counted once, at the trait.
+    private static defaults_taken(ctx: mut CompilationContext*, program: &HirProgram, declared: &HirImplementation,
+                                  read: &ImplementationHead, taken: mut &[OwnerId]) -> void {
+        if (!read.implemented.is_valid() || !read.gives_every_parameter(ctx)) { return; }
         match (program.owner_of(ctx.defs.table_key(read.implemented))) {
             Option::Some(id) => {
                 const offered: &Slice<OwnerId> = program.owner(id).item.members();
@@ -384,8 +389,12 @@ type struct SignatureDeclarations {
                     if (owner.body.is_none() || program.owner_named(&declared.methods, owner.item.name).is_some()) { continue; }
                     match (&owner.item.kind) {
                         HirItemKind::Function(signature) => {
-                            if (!SignatureDeclarations::waits(ctx, owner, &signature)
-                                && SignatureDeclarations::member_bounds_hold(ctx, owner, &signature, read)) { taken.push(offered[i]); }
+                            if (!SignatureDeclarations::member_bounds_hold(ctx, owner, &signature, read)) { continue; }
+                            if (SignatureDeclarations::waits(ctx, owner, &signature)) {
+                                ctx.decl_index.mark_method_signature_waiting(read.owner_type, owner.item.name);
+                            } else {
+                                taken.push(offered[i]);
+                            }
                         }
                         _ => { }
                     }
@@ -393,7 +402,6 @@ type struct SignatureDeclarations {
             }
             Option::None => { }
         }
-        return taken;
     }
 
     /// Whether each associated type of its trait that the default `owner`
@@ -446,6 +454,7 @@ type struct SignatureDeclarations {
                 HirItemKind::Function(signature) => {
                     if (SignatureDeclarations::waits(ctx, owner, &signature)) {
                         *waiting = *waiting + 1;
+                        ctx.decl_index.mark_method_signature_waiting(methods.owner_type, item.name);
                         continue;
                     }
                     if (SignatureDeclarations::refused(ctx, owner, &signature)) {
@@ -495,7 +504,7 @@ type struct SignatureDeclarations {
             symbol_parameters.append(&types.parameters);
         }
         const from_trait: boolean = methods.implemented.is_valid() && ctx.defs.parent_of(item.definition) == methods.implemented;
-        ctx.decl_index.register_method(methods.owner_type, type_name, MethodRegistration {
+        const entry: OverloadId = ctx.decl_index.register_method(methods.owner_type, type_name, MethodRegistration {
             definition:   if (from_trait) { DefId::invalid() } else { item.definition },
             copy_of:      if (from_trait) { item.definition } else { DefId::invalid() },
             name:         item.name,
@@ -511,6 +520,9 @@ type struct SignatureDeclarations {
             span:         item.span,
             declaration:  null,
         }, &methods.trait_arguments, ctx.intern_table, ctx.type_arena);
+        if (entry.is_valid()) {
+            ctx.decl_index.record_method_subject(entry, MethodSubject { written_for: methods.scope.this_type, is_bounded: methods.is_bounded });
+        }
         if (!methods.recorded) { return; }
         mut arguments: [TypeRef] = [];
         arguments.append(&types.arguments);

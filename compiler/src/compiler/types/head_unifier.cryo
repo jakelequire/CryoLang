@@ -13,16 +13,24 @@ import compiler::types::type_ref::{ TypeRef };
 /// types unify when they are the same, or have the same shape over parts
 /// that unify; a variable unifies with any type that does not contain it,
 /// and stands for that type from then on.
+///
+/// Where a head is asked whether it is for a given type, only the head, the
+/// first of each pair, has variables.  Inside the implementation's own body
+/// the given type names the same parameters, each a type of its own there:
+/// `Array<T>`'s head is for the body's `Array<Option<T>>`.
 type struct HeadUnifier {
     arena:     mut TypeArena*;
     /// The parameters that stand for a type yet to be found.  Any other
     /// parameter is a type of its own.
     variables: [TypeRef];
     bindings:  TypeSubstitution;
+    /// Whether only the first type of each pair has variables.
+    is_selecting: boolean;
     /// Whether a projection, which names its type only once its base is
     /// known, unifies with every type.  It does where two heads are asked
     /// whether some type could select both, and does not where a head is
-    /// asked whether it is for a given type.
+    /// asked whether it is for a given type, until the rest of the head has
+    /// fixed its variables.
     projections_unify: boolean;
 
     /// For asking whether a head, whose parameters are `variables`, is for
@@ -30,7 +38,9 @@ type struct HeadUnifier {
     static selecting(arena: mut TypeArena*, variables: &[TypeRef]) -> HeadUnifier {
         mut held: [TypeRef] = [];
         held.append(variables);
-        return HeadUnifier { arena: arena, variables: held, bindings: TypeSubstitution::empty(), projections_unify: false };
+        return HeadUnifier {
+            arena: arena, variables: held, bindings: TypeSubstitution::empty(), is_selecting: true, projections_unify: false,
+        };
     }
 
     /// For asking whether some type could be for two heads at once, whose
@@ -38,18 +48,24 @@ type struct HeadUnifier {
     static meeting(arena: mut TypeArena*, first: &[TypeRef], second: &[TypeRef]) -> HeadUnifier {
         mut unifier: HeadUnifier = HeadUnifier::selecting(arena, first);
         unifier.variables.append(second);
+        unifier.is_selecting = false;
         unifier.projections_unify = true;
         return unifier;
     }
 
     unify(mut &this, first: TypeRef, second: TypeRef) -> boolean {
-        const a: TypeRef = this.term(first);
-        const b: TypeRef = this.term(second);
-        if (a == b) { return true; }
+        const a: TypeRef = if (this.is_selecting) { first } else { this.term(first) };
+        const b: TypeRef = if (this.is_selecting) { second } else { this.term(second) };
         // A type that did not resolve was refused where it is written.
         if (!a.is_valid() || !b.is_valid()) { return true; }
-        if (this.is_variable(a)) { return this.bind(a, b); }
-        if (this.is_variable(b)) { return this.bind(b, a); }
+        if (this.is_selecting) {
+            if (this.is_variable(a)) { return this.fix(a, b); }
+            if (a == b) { return this.fix_as_themselves(a); }
+        } else {
+            if (a == b) { return true; }
+            if (this.is_variable(a)) { return this.bind(a, b); }
+            if (this.is_variable(b)) { return this.bind(b, a); }
+        }
         const at: Type* = this.arena.lookup(a);
         const bt: Type* = this.arena.lookup(b);
         if (at.kind == TypeKind::AssocProjection || bt.kind == TypeKind::AssocProjection) { return this.projections_unify; }
@@ -95,8 +111,10 @@ type struct HeadUnifier {
     }
 
     /// `ty` with each variable in it replaced by what it stands for, the
-    /// variables in that replaced in turn.
+    /// variables in that replaced in turn.  What a head's variable stands
+    /// for is the given type's, which has none.
     resolved(&this, ty: TypeRef) -> TypeRef {
+        if (this.is_selecting) { return this.bindings.apply_without_demand(ty, this.arena); }
         mut last: TypeRef = ty;
         while (last.is_valid()) {
             const next: TypeRef = this.bindings.apply_without_demand(last, this.arena);
@@ -109,11 +127,31 @@ type struct HeadUnifier {
     /// Whether `ty` names a variable that stands for nothing yet.
     is_open(&this, ty: TypeRef) -> boolean {
         mut named: [TypeRef] = [];
-        this.arena.generic_params_in(this.resolved(ty), &named);
+        this.arena.generic_params_in(if (this.is_selecting) { ty } else { this.resolved(ty) }, &named);
         for (mut i: i64 = 0; i < named.length(); i++) {
-            if (this.is_variable(named[i])) { return true; }
+            if (this.is_variable(named[i]) && !this.bindings.get(named[i]).is_valid()) { return true; }
         }
         return false;
+    }
+
+    /// Have the head's `variable` stand for `given`, unless it stands for
+    /// another type already.
+    private fix(mut &this, variable: TypeRef, given: TypeRef) -> boolean {
+        const bound: TypeRef = this.bindings.get(variable);
+        if (bound.is_valid()) { return bound == given; }
+        this.bindings.add(variable, given);
+        return true;
+    }
+
+    /// Have each variable of the head's type `ty`, which is the given type
+    /// too, stand for itself.
+    private fix_as_themselves(mut &this, ty: TypeRef) -> boolean {
+        mut named: [TypeRef] = [];
+        this.arena.generic_params_in(ty, &named);
+        for (mut i: i64 = 0; i < named.length(); i++) {
+            if (this.is_variable(named[i]) && !this.fix(named[i], named[i])) { return false; }
+        }
+        return true;
     }
 
     private bind(mut &this, variable: TypeRef, to: TypeRef) -> boolean {

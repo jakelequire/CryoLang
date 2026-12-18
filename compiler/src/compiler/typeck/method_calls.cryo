@@ -1,0 +1,649 @@
+/// The check of `receiver.name(arguments)` on a receiver whose type is known:
+/// which method the name is, by the receiver's type and the arguments, or
+/// the call of a function a field holds.
+///
+/// The methods of a name are those the type's own declarations give it, each
+/// seen on the receiver's type.  Its own are asked before any a trait gives
+/// it, and the arguments choose among several (`MethodRules.binds`).
+///
+/// A method with type parameters or a where-clause of its own waits, and so
+/// does what only a trait answers: a receiver of a type parameter, a trait
+/// object, a fixed array, a method reached through `Deref`, and one an
+/// implementation for every type gives.
+
+namespace compiler::typeck::method_calls;
+
+import compiler::ast::declaration::{ ReceiverForm };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::expression::{ HirExpressionKind, HirMethodCall };
+import compiler::hir::ids::{ HirExpressionId, OwnerId };
+import compiler::hir::item::{ HirItemKind, HirSignature };
+import compiler::hir::origin::{ HirOrigin };
+import compiler::hir::program::{ HirOwner };
+import compiler::resolver::decl_index::{ DeclarationIndex, MethodSubject, OverloadId };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId, FamilyOwner };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::thir::expression::{ BorrowOrigin };
+import compiler::typeck::bodies::{ BodyChecker };
+import compiler::typeck::methods::{ MethodRefusals, MethodRules, MissingMethod, OfferedImplementation, OfferedMethod, WrittenMethodCall };
+import compiler::typeck::places::{ PlaceAccess };
+import compiler::typeck::results::{ Adjustment, AdjustmentStep, MemberAnswer };
+import compiler::typeck::shapes::{ StructShape };
+import compiler::typeck::signatures::{ ArgumentFit, SignatureRules };
+import compiler::types::{ RefMutability, TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::compound::{ FunctionType };
+import compiler::types::generic_registry::{ TraitImplHead };
+import compiler::types::head_unifier::{ HeadUnifier };
+import compiler::types::type_ref::{ TypeRef };
+import std::collections::string::{ String };
+import std::fmt;
+
+/// A method a call may mean, seen on the receiver's type.
+type struct MethodCandidate {
+    entry:     OverloadId;
+    /// The trait that gives it; invalid for one of the type's own.
+    given_by:  DefId;
+    /// Its type on the receiver, which is left out of it.
+    signature: TypeRef;
+    /// Whether a call of it takes more than this check decides.
+    waits:     boolean;
+
+    /// Whether `ty` names a parameter `unifier` has bound to nothing.
+    static leaves_open(arena: TypeArena*, unifier: &HeadUnifier, ty: TypeRef) -> boolean {
+        mut named: [TypeRef] = [];
+        arena.generic_params_in(ty, &named);
+        for (mut i: i64 = 0; i < named.length(); i++) {
+            if (!unifier.bindings.get(named[i]).is_valid()) { return true; }
+        }
+        return false;
+    }
+}
+
+/// The methods of one name a type has.
+type struct NamedMethods {
+    /// Those the type declares, and those its traits give it.
+    own:        [MethodCandidate];
+    given:      [MethodCandidate];
+    has_static: boolean;
+    /// Whether the type may have another, or why it has not is not decided
+    /// here: a name with none of these is not refused.
+    is_partial: boolean;
+
+    /// The candidates of `offered` that take `count` arguments.
+    static taking(rules: &SignatureRules, offered: &[MethodCandidate], count: i64) -> [MethodCandidate] {
+        mut taking: [MethodCandidate] = [];
+        for (mut i: i64 = 0; i < offered.length(); i++) {
+            if (SignatureRules::takes_count(rules.function(offered[i].signature), count)) { taking.push(offered[i]); }
+        }
+        return taking;
+    }
+
+    static any_waits(offered: &[MethodCandidate]) -> boolean {
+        for (mut i: i64 = 0; i < offered.length(); i++) {
+            if (offered[i].waits) { return true; }
+        }
+        return false;
+    }
+
+    static signatures(offered: &[MethodCandidate]) -> [TypeRef] {
+        mut signatures: [TypeRef] = [];
+        for (mut i: i64 = 0; i < offered.length(); i++) { signatures.push(offered[i].signature); }
+        return signatures;
+    }
+}
+
+/// Which of several methods the arguments of a call choose.
+type enum MethodChoice {
+    /// The one at this position, at this tier.
+    Chosen(i64, i32);
+    /// A conversion a trait or a method makes would choose one.
+    Waits;
+    None;
+}
+
+/// The receiver of a method call, checked.
+type struct CheckedReceiver {
+    expression: HirExpressionId;
+    given:      TypeRef;
+    /// The type of the value the method is called on.
+    value:      TypeRef;
+}
+
+implement struct BodyChecker {
+    private method_refusals(&this) -> MethodRefusals { return MethodRefusals { ctx: this.ctx, checker: this.checker }; }
+
+    /// Check the method call `id`.
+    method_call(mut &this, id: HirExpressionId, call: &HirMethodCall) -> TypeRef {
+        const waiting: i64 = this.results.waiting.length();
+        const given: TypeRef = this.expression(call.receiver, TypeRef::invalid());
+        if (!given.is_valid()) {
+            return if (this.results.waiting.length() > waiting) { this.wait(id, "method call") } else { given };
+        }
+        const pointers: i32 = this.checker.raw_pointers_before_value(given);
+        if (pointers > 1) {
+            this.members().beyond_one_pointer(given, pointers, this.owner.expression(call.receiver).span);
+            return TypeRef::invalid();
+        }
+        const receiver: CheckedReceiver = CheckedReceiver {
+            expression: call.receiver, given: given, value: this.checker.behind_indirections(given),
+        };
+        const name: SymbolStr = call.method.name;
+        if (!call.method.arguments.is_empty() || !this.has_known_methods(&receiver, name)) { return this.wait(id, "method call"); }
+        const owner: TypeRef = this.method_owner(receiver.value);
+        if (!owner.is_valid()) { return this.no_method(id, call, &receiver, owner, false); }
+        if (this.ctx.decl_index.method_signature_waits(owner, name)) { return this.wait(id, "method call"); }
+        const named: NamedMethods = this.methods_named(receiver.value, owner, call);
+        if (named.own.is_empty() && named.given.is_empty()) {
+            if (named.is_partial) { return this.wait(id, "method call"); }
+            return this.no_method(id, call, &receiver, owner, named.has_static);
+        }
+        return this.call_of_method(id, call, &receiver, &named);
+    }
+
+    /// Whether the methods named `name` of `receiver` are those its type's
+    /// declarations give it.
+    private has_known_methods(&this, receiver: &CheckedReceiver, name: SymbolStr) -> boolean {
+        const arena: TypeArena* = this.ctx.type_arena;
+        match (arena.kind_of(receiver.value)) {
+            TypeKind::GenericParam | TypeKind::AssocProjection | TypeKind::Object | TypeKind::Array | TypeKind::Error => { return false; }
+            TypeKind::Void => { if (this.is_open) { return false; } }
+            _              => { }
+        }
+        // A value no arguments are known of yet has its template's type.
+        if (arena.contains_projection(receiver.value) || this.ctx.generic_registry.template_of_type(receiver.value) != null) { return false; }
+        // An implementation for references is for the reference itself.
+        const behind: TypeRef = this.checker.peel_indirection(receiver.given);
+        return !behind.is_valid() || arena.kind_of(behind) != TypeKind::Reference || !this.given_to_every_type(name);
+    }
+
+    // ---- The methods of a name ----
+
+    /// The methods `call` may mean on a value of type `value`, which has its
+    /// methods from `owner`.
+    private methods_named(&this, value: TypeRef, owner: TypeRef, call: &HirMethodCall) -> NamedMethods {
+        mut named: NamedMethods = NamedMethods { own: [], given: [], has_static: false, is_partial: false };
+        const declared: DeclarationIndex* = this.ctx.decl_index;
+        const entries: [OverloadId] = declared.lookup_family_entries(FamilyOwner::Type(owner), call.method.name);
+        for (mut i: i64 = 0; i < entries.length(); i++) {
+            const given_by: DefId = declared.entry_trait(entries[i]);
+            if (call.required_trait.is_valid() && given_by != call.required_trait) { continue; }
+            const method: &HirOwner = match (this.declared_method(entries[i])) {
+                Option::Some(written) => { written }
+                Option::None          => { named.is_partial = true; continue; }
+            };
+            match (&method.item.kind) {
+                HirItemKind::Function(signature) => {
+                    if (signature.is_static) { named.has_static = true; continue; }
+                    match (this.seen_on(entries[i], &signature, value)) {
+                        Option::Some(candidate) => {
+                            if (given_by.is_valid()) { named.given.push(candidate); } else { named.own.push(candidate); }
+                        }
+                        Option::None => { named.is_partial = true; }
+                    }
+                }
+                _ => { named.is_partial = true; }
+            }
+        }
+        return named;
+    }
+
+    /// The method `entry`, written with `signature`, on a value of type
+    /// `value`; none where what it is written for is not that type.
+    private seen_on(&this, entry: OverloadId, signature: &HirSignature, value: TypeRef) -> Option<MethodCandidate> {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const declared: DeclarationIndex* = this.ctx.decl_index;
+        const subject: &MethodSubject = match (declared.method_subject(entry)) {
+            Option::Some(recorded) => { recorded }
+            Option::None           => { return Option::None; }
+        };
+        mut arguments: [TypeRef] = [];
+        match (declared.entry_trait_arguments(entry)) {
+            Option::Some(given) => { arguments.append(given); }
+            Option::None        => { }
+        }
+        mut variables: [TypeRef] = [];
+        arena.generic_params_in(subject.written_for, &variables);
+        for (mut i: i64 = 0; i < arguments.length(); i++) { arena.generic_params_in(arguments[i], &variables); }
+        mut unifier: HeadUnifier = HeadUnifier::selecting(arena, &variables);
+        if (!unifier.unify(subject.written_for, value)) { return Option::None; }
+        const given_by: DefId = declared.entry_trait(entry);
+        // What a bounded method is asked of is a parameter's bounds, or
+        // those of the type itself.
+        mut waits: boolean = !signature.generics.is_empty() || !signature.bounds.is_empty() || signature.is_async || signature.is_variadic;
+        if (subject.is_bounded && (!given_by.is_valid() || arena.contains_generic_param(value))) { waits = true; }
+        if (given_by.is_valid()) {
+            const asked: [TypeRef] = this.ctx.type_resolver.settled(&arguments, &unifier);
+            if (!this.traits().recorded_implementation(given_by, &asked, &[], value, 0)) { return Option::None; }
+        }
+        const written: FunctionType* = this.signature_rules().function(declared.entry_signature(entry));
+        mut parameters: [TypeRef] = [];
+        for (mut i: i64 = 1; i < written.param_types.length(); i++) {
+            if (MethodCandidate::leaves_open(arena, &unifier, written.param_types[i])) { waits = true; }
+            parameters.push(this.ctx.type_resolver.reduce_projections(unifier.resolved(written.param_types[i]), false));
+        }
+        if (MethodCandidate::leaves_open(arena, &unifier, written.return_type)) { waits = true; }
+        const result: TypeRef = this.ctx.type_resolver.reduce_projections(unifier.resolved(written.return_type), false);
+        return Option::Some(MethodCandidate {
+            entry: entry, given_by: given_by, signature: arena.get_function(result, parameters, written.is_variadic), waits: waits,
+        });
+    }
+
+    /// Whether an implementation for every type, or for every reference, is
+    /// of a trait that declares a method `name`.
+    private given_to_every_type(&this, name: SymbolStr) -> boolean {
+        const heads: &[TraitImplHead] = &this.ctx.generic_registry.blanket_heads;
+        for (mut i: i64 = 0; i < heads.length(); i++) {
+            match (this.program.owner_of(this.ctx.defs.table_key(heads[i].trait_id))) {
+                Option::Some(id) => { if (this.declares(id, name)) { return true; } }
+                Option::None     => { }
+            }
+        }
+        return false;
+    }
+
+    /// Whether a member of the item `id` is named `name`.
+    private declares(&this, id: OwnerId, name: SymbolStr) -> boolean {
+        const members: &Slice<OwnerId> = this.program.owner(id).item.members();
+        for (mut i: i64 = 0; i < members.length(); i++) {
+            if (this.program.owner(members[i]).item.name == name) { return true; }
+        }
+        return false;
+    }
+
+    /// Whether some trait of the program declares a method `name`.
+    private is_of_some_trait(&this, name: SymbolStr) -> boolean {
+        for (mut i: i64 = 0; i < this.program.modules().length(); i++) {
+            const items: &[OwnerId] = &this.program.modules()[i].items;
+            for (mut k: i64 = 0; k < items.length(); k++) {
+                match (&this.program.owner(items[k]).item.kind) {
+                    HirItemKind::Trait(_) => { if (this.declares(items[k], name)) { return true; } }
+                    _                     => { }
+                }
+            }
+        }
+        return false;
+    }
+
+    // ---- The method called ----
+
+    /// Check `id`, the call `call` of one of the methods `named`.
+    private call_of_method(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, named: &NamedMethods) -> TypeRef {
+        const rules: SignatureRules = this.signature_rules();
+        const arena: TypeArena* = this.ctx.type_arena;
+        const count: i64 = call.arguments.length();
+        const own: [MethodCandidate] = NamedMethods::taking(&rules, &named.own, count);
+        const given_by_traits: [MethodCandidate] = NamedMethods::taking(&rules, &named.given, count);
+        if (own.is_empty() && given_by_traits.is_empty()) { return this.refuse_count(id, call, receiver, named); }
+        // The type's own methods that take another count hide a trait's on
+        // an instance of a generic type alone.
+        if (own.is_empty() && !named.own.is_empty() && arena.inst_generic_base(receiver.value).is_valid()) { return this.wait(id, "method call"); }
+        if (NamedMethods::any_waits(&own) || NamedMethods::any_waits(&given_by_traits)) { return this.wait(id, "method call"); }
+        const offered: &[MethodCandidate] = if (own.is_empty()) { &given_by_traits } else { &own };
+        // A literal is wanted as the type every method agrees on.
+        mut hinting: [TypeRef] = NamedMethods::signatures(offered);
+        if (!own.is_empty() && this.is_declared_type(receiver.value) && !arena.inst_generic_base(receiver.value).is_valid()) {
+            hinting.append(&NamedMethods::signatures(&given_by_traits));
+        }
+        mut hints: [TypeRef] = rules.agreed_parameters(&hinting, count);
+        if (hinting.length() == 1) { hints.append(&rules.function(hinting[0]).param_types); }
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        const waiting: i64 = this.results.waiting.length();
+        const given: [TypeRef] = this.arguments_for(&call.arguments, &hints);
+        const is_unsettled: boolean = this.is_unsettled(receiver.value);
+        const several: [OfferedMethod] = this.traits_giving(offered);
+        if (several.length() > 1) {
+            if (is_unsettled) { return this.wait(id, "method call"); }
+            const tied: WrittenMethodCall = this.written_method_call(id, call, receiver);
+            this.method_refusals().given_by_several(call.method.name, receiver.value, &several,
+                Option::Some(this.method_refusals().arguments_text(&tied)), tied.callee);
+            return TypeRef::invalid();
+        }
+        mut chosen: i64 = 0;
+        if (offered.length() == 1 && given_by_traits.length() <= 1 && (own.is_empty() || given_by_traits.is_empty())) {
+            this.give_arguments(&call.arguments, &given, &rules.function(offered[0].signature).param_types);
+        } else {
+            for (mut i: i64 = 0; i < given.length(); i++) {
+                if (given[i].is_valid()) { continue; }
+                // Only an argument's type says which is called.
+                return if (this.results.waiting.length() > waiting) { this.wait(id, "method call") } else { TypeRef::invalid() };
+            }
+            match (this.choice(offered, &call.arguments, &given)) {
+                MethodChoice::Chosen(at, tier) => {
+                    chosen = at;
+                    if (this.refuse_tied(id, call, receiver, offered, at, tier, &given)) { return TypeRef::invalid(); }
+                    if (!own.is_empty() && !is_unsettled) { this.warn_hidden(id, call, receiver, &offered[at], &given_by_traits, &given); }
+                }
+                MethodChoice::Waits => { return this.wait(id, "method call"); }
+                MethodChoice::None  => {
+                    // A trait's may take them where the type's own do not.
+                    if (this.is_open || (!own.is_empty() && !given_by_traits.is_empty())) { return this.wait(id, "method call"); }
+                    mut parameters: [[TypeRef]] = [];
+                    for (mut i: i64 = 0; i < offered.length(); i++) {
+                        mut taken: [TypeRef] = [];
+                        taken.append(&rules.function(offered[i].signature).param_types);
+                        parameters.push(taken);
+                    }
+                    this.method_refusals().no_overload(&this.written_method_call(id, call, receiver), this.owner.expression(id).span, receiver.value,
+                        &parameters, &given);
+                    return TypeRef::invalid();
+                }
+            }
+            this.convert_arguments(&call.arguments, &given, &rules.function(offered[chosen].signature).param_types);
+        }
+        if (this.ctx.diagnostics.errors_since(before) > 0) { return TypeRef::invalid(); }
+        const method: &MethodCandidate = &offered[chosen];
+        this.refuse_hidden_method(id, method, call);
+        this.receive(receiver, method.entry, this.method_name_span(id, call));
+        this.results.functions.insert(id.index, method.entry);
+        return rules.function(method.signature).return_type;
+    }
+
+    /// Refuse the call `id`, whose arguments are more or fewer than any
+    /// method of `named` takes.
+    private refuse_count(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, named: &NamedMethods) -> TypeRef {
+        const rules: SignatureRules = this.signature_rules();
+        if (named.is_partial || this.given_to_every_type(call.method.name)) { return this.wait(id, "method call"); }
+        mut signatures: [TypeRef] = NamedMethods::signatures(&named.own);
+        if (signatures.is_empty() || !this.ctx.type_arena.inst_generic_base(receiver.value).is_valid()) {
+            signatures.append(&NamedMethods::signatures(&named.given));
+        }
+        this.arguments_for(&call.arguments, &[]);
+        const name: string = this.ctx.resolve_str(call.method.name);
+        if (signatures.length() == 1) {
+            this.calls().count(&this.written_call(id, &call.arguments), fmt::format("method `%s`", name).into_raw(), rules.function(signatures[0]));
+        } else {
+            this.calls().count_of_family(&this.written_call(id, &call.arguments), "method", name, &signatures);
+        }
+        return TypeRef::invalid();
+    }
+
+    /// Which of `offered` takes `arguments`, of the types `given`, at the
+    /// first tier any does: the first declared of those.
+    private choice(&this, offered: &[MethodCandidate], arguments: &[HirExpressionId], given: &[TypeRef]) -> MethodChoice {
+        for (mut tier: i32 = 0; tier <= MethodRules::last_tier(); tier++) {
+            mut chosen: i64 = -1;
+            for (mut i: i64 = 0; i < offered.length(); i++) {
+                match (this.takes_at(&offered[i], arguments, given, tier)) {
+                    Option::Some(takes) => { if (takes && chosen < 0) { chosen = i; } }
+                    Option::None        => { return MethodChoice::Waits; }
+                }
+            }
+            if (chosen >= 0) { return MethodChoice::Chosen(chosen, tier); }
+        }
+        return MethodChoice::None;
+    }
+
+    /// Whether `method` takes `arguments` at `tier`; none where that is a
+    /// conversion a trait or a method makes.
+    private takes_at(&this, method: &MethodCandidate, arguments: &[HirExpressionId], given: &[TypeRef], tier: i32) -> Option<boolean> {
+        const wanted: &[TypeRef] = &this.signature_rules().function(method.signature).param_types;
+        const rules: MethodRules = MethodRules { checker: this.checker };
+        mut converts: boolean = false;
+        for (mut i: i64 = 0; i < wanted.length(); i++) {
+            if (rules.binds(given[i], wanted[i], tier, this.is_held(arguments[i], wanted[i]))) { continue; }
+            if (tier == 0) { return Option::Some(false); }
+            if (this.conversion_through_trait(given[i], wanted[i]).is_none() && !this.has_converter(given[i], wanted[i])
+                    && !this.ctx.type_arena.contains_projection(given[i]) && !this.ctx.type_arena.contains_projection(wanted[i])) {
+                return Option::Some(false);
+            }
+            converts = true;
+        }
+        return if (converts) { Option::None } else { Option::Some(true) };
+    }
+
+    /// Refuse the call `id`, of the method at `chosen` of `offered`, where
+    /// another implementation of its trait gives one that takes the
+    /// arguments at `tier` too; whether it was refused.
+    private refuse_tied(&this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, offered: &[MethodCandidate], chosen: i64,
+                        tier: i32, given: &[TypeRef]) -> boolean {
+        const given_by: DefId = offered[chosen].given_by;
+        if (!given_by.is_valid() || this.is_unsettled(receiver.value)) { return false; }
+        mut is_tied: boolean = false;
+        for (mut i: i64 = 0; i < offered.length(); i++) {
+            if (i != chosen && this.takes_at(&offered[i], &call.arguments, given, tier).unwrap_or(false)) { is_tied = true; }
+        }
+        if (!is_tied) { return false; }
+        mut implementations: [OfferedImplementation] = [];
+        const heads: [const TraitImplHead*] = this.ctx.generic_registry.recorded_candidates(given_by, receiver.value);
+        for (mut i: i64 = 0; i < heads.length(); i++) {
+            match (&heads[i].terms) {
+                Option::Some(terms) => {
+                    if (!this.traits().recorded_head_applies(&terms, &[], &[], receiver.value, 0)) { continue; }
+                    mut arguments: [string] = [];
+                    for (mut k: i64 = 0; k < terms.trait_arguments.length(); k++) {
+                        arguments.push(this.ctx.type_resolver.message_display(terms.trait_arguments[k]));
+                    }
+                    const leaf: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(given_by));
+                    implementations.push(OfferedImplementation { trait_shown: f"{leaf}<{arguments.join(", ")}>".into_raw(), declared: heads[i].span });
+                }
+                Option::None => { }
+            }
+        }
+        this.method_refusals().given_more_than_once(&this.written_method_call(id, call, receiver), receiver.value, given_by, &implementations);
+        return true;
+    }
+
+    /// Warn where the call `id` is of `own`, a method of the type's own, and
+    /// one of `hidden`, a trait's, takes its arguments too.
+    private warn_hidden(&this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, own: &MethodCandidate,
+                        hidden: &[MethodCandidate], given: &[TypeRef]) -> void {
+        const at: i64 = match (this.choice(hidden, &call.arguments, given)) {
+            MethodChoice::Chosen(position, _) => { position }
+            _                                 => { return; }
+        };
+        const declared: DefId = this.ctx.decl_index.entry_definition(own.entry);
+        const owner_name: string = if (this.is_declared_type(receiver.value)) {
+            this.ctx.intern_table.shown(this.ctx.defs.leaf_of(this.ctx.defs.parent_of(declared)))
+        } else { this.ctx.type_resolver.message_display(receiver.value) };
+        this.method_refusals().hides_trait_method(&this.written_method_call(id, call, receiver), receiver.value, owner_name,
+            this.declared_at(own.entry), &OfferedMethod { given_by: hidden[at].given_by, declared: this.declared_at(hidden[at].entry) });
+    }
+
+    /// Each trait that gives one of `offered`, with the first it gives.
+    private traits_giving(&this, offered: &[MethodCandidate]) -> [OfferedMethod] {
+        mut traits: [DefId] = [];
+        mut given: [OfferedMethod] = [];
+        for (mut i: i64 = 0; i < offered.length(); i++) {
+            if (!offered[i].given_by.is_valid() || traits.contains(&offered[i].given_by)) { continue; }
+            traits.push(offered[i].given_by);
+            given.push(OfferedMethod { given_by: offered[i].given_by, declared: this.declared_at(offered[i].entry) });
+        }
+        return given;
+    }
+
+    /// Refuse `method`, called by `id`, where it does not reach here.
+    private refuse_hidden_method(&this, id: HirExpressionId, method: &MethodCandidate, call: &HirMethodCall) -> void {
+        if (this.owner.expression(id).origin != HirOrigin::Written) { return; }
+        const span: SourceSpan = this.method_name_span(id, call);
+        if (method.given_by.is_valid()) {
+            this.method_refusals().of_hidden_trait(call.method.name, method.given_by, span);
+            return;
+        }
+        match (this.declared_method(method.entry)) {
+            Option::Some(written) => {
+                match (&written.item.kind) {
+                    HirItemKind::Function(signature) => {
+                        this.method_refusals().hidden(written.item.definition, call.method.name, signature.visibility, written.item.span, span);
+                    }
+                    _ => { }
+                }
+            }
+            Option::None => { }
+        }
+    }
+
+    /// Record what makes `receiver` what the method `entry`, called at
+    /// `span`, takes: the value itself, or its address, which must be one to
+    /// write through where the method writes its receiver.
+    private receive(mut &this, receiver: &CheckedReceiver, entry: OverloadId, span: SourceSpan) -> void {
+        mut steps: [Adjustment] = this.steps_to(receiver.given, receiver.value);
+        match (this.declared_method(entry)) {
+            Option::Some(written) => {
+                match (&written.item.kind) {
+                    HirItemKind::Function(signature) => {
+                        if (signature.receiver == ReceiverForm::ByReference) {
+                            const writes: boolean = written.local(signature.parameters[0].local).mutable;
+                            if (writes) {
+                                match (this.access_within(receiver.expression)) {
+                                    PlaceAccess::ReadOnly(cause, by) => { this.places().call(cause, &this.deciding_expression(by), span); }
+                                    PlaceAccess::Writable            => { }
+                                }
+                            }
+                            steps.push(Adjustment {
+                                step:  AdjustmentStep::Borrow(BorrowOrigin::Receiver),
+                                gives: this.ctx.type_arena.get_reference_to(receiver.value,
+                                    if (writes) { RefMutability::Mutable } else { RefMutability::Immutable }),
+                            });
+                        }
+                    }
+                    _ => { }
+                }
+            }
+            Option::None => { }
+        }
+        if (!steps.is_empty()) { this.results.adjustments.insert(receiver.expression.index, steps); }
+    }
+
+    // ---- No method of the name ----
+
+    /// Check `id`, a call of a name that is no method of the type of
+    /// `receiver`, which has its methods from `owner`: of the function its
+    /// field of the name holds, or refused.
+    private no_method(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, owner: TypeRef, is_static: boolean) -> TypeRef {
+        const name: SymbolStr = call.method.name;
+        if (call.required_trait.is_valid()) { return this.wait(id, "method call"); }
+        match (StructShape::of(this.ctx, receiver.value)) {
+            Option::Some(shape) => {
+                const position: i64 = shape.position(name);
+                if (position >= 0) { return this.call_of_field(id, call, receiver, &shape, position); }
+                if (this.writes_field(&shape, name)) { return this.wait(id, "method call"); }
+            }
+            Option::None => { }
+        }
+        const is_refused: boolean = owner.is_valid() && this.ctx.decl_index.method_signature_refused(owner, name);
+        if (this.given_to_every_type(name) || this.dereferences(receiver.value)
+                || (!is_refused && !is_static && this.is_of_some_trait(name))) {
+            return this.wait(id, "method call");
+        }
+        // A call with an argument that was refused is that argument's
+        // failure.
+        const waiting: i64 = this.results.waiting.length();
+        const given: [TypeRef] = this.arguments_for(&call.arguments, &[]);
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            if (given[i].is_valid()) { continue; }
+            return if (this.results.waiting.length() > waiting) { this.wait(id, "method call") } else { TypeRef::invalid() };
+        }
+        if (is_refused) { return TypeRef::invalid(); }
+        const span: SourceSpan = this.method_name_span(id, call);
+        const refusals: MethodRefusals = this.method_refusals();
+        if (is_static) {
+            refusals.static_through_value(name, receiver.value, span);
+        } else if (!owner.is_valid()) {
+            this.ctx.emit_diagnostic(refusals.undefined(name, receiver.value, span));
+        } else {
+            const known: MissingMethod = if (this.is_of_text(receiver.value, name)) {
+                MissingMethod::OfText(this.place_text(receiver.expression), this.is_local(receiver.expression))
+            } else { MissingMethod::Unknown(this.member_names(receiver.value, owner)) };
+            this.ctx.emit_diagnostic(refusals.missing(name, receiver.value, &known, span));
+        }
+        return TypeRef::invalid();
+    }
+
+    /// Check `id`, a call of what the field at `position` of `receiver`,
+    /// whose shape is `shape`, holds.
+    private call_of_field(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, shape: &StructShape, position: i64) -> TypeRef {
+        this.is_reachable(shape, position, this.method_name_span(id, call), false);
+        const held: TypeRef = shape.field_type(this.ctx, position);
+        const function_: FunctionType* = this.signature_rules().function(held);
+        if (function_ == null) {
+            if (this.is_unsettled(held) || this.ctx.type_arena.contains_projection(held)) { return this.wait(id, "call of a bounded value"); }
+            this.arguments_for(&call.arguments, &[]);
+            this.calls().not_callable(this.callee_span(id, call), held);
+            return TypeRef::invalid();
+        }
+        this.results.members.insert(id.index, MemberAnswer::Field(position));
+        this.reach(receiver.expression, receiver.given, receiver.value);
+        const given: [TypeRef] = this.arguments_for(&call.arguments, &function_.param_types);
+        if (!this.calls().count(&this.written_call(id, &call.arguments), "the called field", function_)) {
+            for (mut i: i64 = 0; i < function_.param_types.length(); i++) {
+                if (!this.is_taken(i, call.arguments[i], given[i], function_.param_types[i])) { return this.wait(id, "argument of a called field"); }
+            }
+            this.give_arguments(&call.arguments, &given, &function_.param_types);
+        }
+        return function_.return_type;
+    }
+
+    /// Whether the parameter at `position` of a field's function, of type
+    /// `wanted`, takes the argument `id`, of type `given`, with nothing to
+    /// refuse; true of an argument that has no type.  One that does not fit
+    /// is not refused here: a program that gives one compiles.
+    private is_taken(&this, position: i64, id: HirExpressionId, given: TypeRef, wanted: TypeRef) -> boolean {
+        if (!given.is_valid() || given == wanted) { return true; }
+        if (this.checker.gives_write_access(wanted)) { return false; }
+        return match (this.calls().argument_fit(position, given, wanted, this.is_held(id, wanted))) {
+            ArgumentFit::Taken => { true }
+            _                  => { false }
+        };
+    }
+
+    /// Whether `value` is the C string and the text type declares a method
+    /// `name`, one called on a value.
+    private is_of_text(&this, value: TypeRef, name: SymbolStr) -> boolean {
+        const text: DefId = this.ctx.generic_registry.wellknown(LangItem::Str);
+        if (this.ctx.type_arena.kind_of(value) != TypeKind::String || !text.is_valid()) { return false; }
+        const entries: [OverloadId] = this.ctx.decl_index.lookup_family_entries(
+            FamilyOwner::Type(this.ctx.decl_index.type_of_def(text)), name);
+        for (mut i: i64 = 0; i < entries.length(); i++) {
+            match (this.declared_method(entries[i])) {
+                Option::Some(written) => {
+                    match (&written.item.kind) {
+                        HirItemKind::Function(signature) => { if (!signature.is_static) { return true; } }
+                        _                                => { }
+                    }
+                }
+                Option::None => { }
+            }
+        }
+        return false;
+    }
+
+    private is_local(&this, id: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Local(_) => { true }
+            _                           => { false }
+        };
+    }
+
+    // ---- Where it is written ----
+
+    /// The method name of the call `id`.
+    private method_name_span(&this, id: HirExpressionId, call: &HirMethodCall) -> SourceSpan {
+        return if (call.method.span.has_location()) { call.method.span } else { this.owner.expression(id).span };
+    }
+
+    /// What the call `id` calls: the receiver and the method's name.
+    private callee_span(&this, id: HirExpressionId, call: &HirMethodCall) -> SourceSpan {
+        return SourceSpan::covering(this.owner.expression(call.receiver).span, this.method_name_span(id, call));
+    }
+
+    /// The call `id` as a refusal of it needs it.
+    private written_method_call(&this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver) -> WrittenMethodCall {
+        mut arguments: [SourceSpan] = [];
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) { arguments.push(this.owner.expression(call.arguments[i]).span); }
+        return WrittenMethodCall {
+            name: call.method.name, callee: this.callee_span(id, call), receiver: this.owner.expression(call.receiver).span,
+            receiver_type: receiver.given, arguments: arguments,
+        };
+    }
+
+    /// The name of the method `entry` where it is declared.
+    private declared_at(&this, entry: OverloadId) -> SourceSpan {
+        return match (this.declared_method(entry)) {
+            Option::Some(written) => { written.item.name_span }
+            Option::None          => { this.ctx.decl_index.entry_span(entry) }
+        };
+    }
+}

@@ -1,0 +1,312 @@
+/// The rules of calling a method of a value: how well a parameter takes an
+/// argument where several methods of one name are offered, and the refusals
+/// of such a call, worded here from types, names and places alone.
+///
+/// A method of the type's own is chosen before any a trait gives it, and
+/// among several the arguments choose: the methods are tried at each tier in
+/// turn (`MethodRules.binds`), the closest first.
+///
+/// Refused here: a name that is no method of the type, and one that takes no
+/// receiver (E0358); arguments no method of the name takes (E0214); a method
+/// two traits, or two implementations of one, both give (E0156); and a
+/// method the caller may not reach (E0353).  Warned about: a trait's method
+/// that one of the type's own hides (W0019).
+
+namespace compiler::typeck::methods;
+
+import compiler::ast::{ Visibility };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::modules::module_graph::{ ModulePath };
+import compiler::resolver::res::{ DefId };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::typeck::aggregates::{ AggregateRefusals };
+import compiler::typeck::signatures::{ CallRefusals };
+import compiler::types::{ TypeKind };
+import compiler::types::checker::{ TypeChecker };
+import compiler::types::trait_checker::{ TraitChecker };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+import std::collections::str::{ Str };
+import std::fmt;
+
+type struct MethodRules {
+    checker: TypeChecker*;
+
+    /// The last tier a method's arguments are tried at.
+    static last_tier() -> i32 { return 3; }
+
+    /// Whether a parameter of type `wanted` takes an argument of type
+    /// `given` at `tier`, by the types alone:
+    ///   0  the same type;
+    ///   1  an implicit conversion, but never between pointers to different
+    ///      pointees; an integer literal whose value `wanted` holds
+    ///      (`is_held`); a value for its address; one kind of address for
+    ///      the other;
+    ///   2  tier 1, with the pointer conversions.
+    /// A conversion a trait makes counts from tier 1 and one a method makes
+    /// at the last, both of which the caller asks.
+    binds(&this, given: TypeRef, wanted: TypeRef, tier: i32, is_held: boolean) -> boolean {
+        if (given == wanted) { return true; }
+        if (tier == 0) { return false; }
+        const from: Type* = this.checker.arena.lookup(given);
+        const to: Type* = this.checker.arena.lookup(wanted);
+        const repointed: boolean = tier == 1 && from != null && to != null
+            && from.kind == TypeKind::Pointer && to.kind == TypeKind::Pointer
+            && from.as_pointer().pointee != to.as_pointer().pointee;
+        if (!repointed && this.checker.can_implicit_convert(given, wanted)) { return true; }
+        if (is_held) { return true; }
+        const addressed: TypeRef = this.checker.peel_indirection(wanted);
+        return addressed.is_valid() && (addressed == given || addressed == this.checker.peel_indirection(given));
+    }
+}
+
+/// Where a method call is written, as a refusal of it needs it.
+type struct WrittenMethodCall {
+    name:          SymbolStr;
+    /// The receiver and the name: what is called.
+    callee:        SourceSpan;
+    receiver:      SourceSpan;
+    receiver_type: TypeRef;
+    arguments:     [SourceSpan];
+}
+
+/// A method a call may mean: the trait that gives it and where it is
+/// declared.
+type struct OfferedMethod {
+    given_by: DefId;
+    declared: SourceSpan;
+}
+
+/// An implementation of a trait a call may mean.
+type struct OfferedImplementation {
+    /// The trait as the implementation writes it, with its arguments.
+    trait_shown: string;
+    declared:    SourceSpan;
+}
+
+/// What is said of a method a type does not have.
+type enum MissingMethod {
+    /// It is declared for the instances the head written names, and the
+    /// type is none of them.
+    OfOtherInstances(string);
+    /// `Str` declares it, and the type is the C string.  The receiver as a
+    /// place, empty where it is none, and whether that is a single name.
+    OfText(string, boolean);
+    /// The trait declares it, and the type does not implement the trait.
+    OfTrait(DefId);
+    /// The names the type has instead.
+    Unknown([string]);
+}
+
+type struct MethodRefusals {
+    ctx:     mut CompilationContext*;
+    checker: TypeChecker*;
+
+    private shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
+
+    /// The arguments of `call` as a path to its method takes them, quoted
+    /// from the source: the receiver first - its address, which the call
+    /// takes by itself, unless it is an address or a trait object already -
+    /// and the call's own after it.
+    arguments_text(&this, call: &WrittenMethodCall) -> string {
+        mut receiver: string = this.ctx.source_text(call.receiver);
+        if (receiver.length() == 0) { receiver = "receiver"; }
+        const is_address: boolean = match (this.ctx.type_arena.kind_of(call.receiver_type)) {
+            TypeKind::Reference | TypeKind::Pointer | TypeKind::Object => { true }
+            _                                                          => { false }
+        };
+        if (!is_address) { receiver = "&" + receiver; }
+        if (call.arguments.is_empty()) { return receiver; }
+        const first: &SourceSpan = &call.arguments[0];
+        const last: &SourceSpan = &call.arguments[call.arguments.length() - 1];
+        const rest: string = this.ctx.source_text(SourceSpan::new(first.file, first.start_line, first.start_col, last.end_line, last.end_col));
+        return receiver + ", " + (if (rest.length() == 0) { "..." } else { rest });
+    }
+
+    // ---- Which method is meant ----
+
+    /// Refuse (E0156) `name`, used at `span` on `owner`, which every trait
+    /// of `offered` gives and no method of the type's own is chosen over.
+    /// The help writes the path that names each trait's, with `arguments`
+    /// where the use is a call; none for a method taken as a value.
+    given_by_several(&this, name: SymbolStr, owner: TypeRef, offered: &[OfferedMethod], arguments: Option<string>, span: SourceSpan) -> void {
+        const owner_shown: string = this.shown(owner);
+        const leaf: string = this.ctx.resolve_str(name);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0156_AMBIGUOUS_TRAIT_METHOD,
+            fmt::format("`%s` is provided by more than one trait implemented for `%s`", leaf, owner_shown));
+        diag = diag.at_with_label(span, fmt::format("which `%s` is meant here is ambiguous", leaf));
+        mut traits: [DefId] = [];
+        for (mut i: i64 = 0; i < offered.length(); i++) { traits.push(offered[i].given_by); }
+        const names: [string] = this.ctx.type_resolver.definitions_message_display(&traits);
+        mut forms: [string] = [];
+        for (mut i: i64 = 0; i < offered.length(); i++) {
+            const note: string = fmt::format("candidate #%lld: `%s::%s`, from `implement trait %s for %s`", i + 1, names[i], leaf,
+                names[i], owner_shown).into_raw();
+            diag = if (offered[i].declared.has_location()) { diag.with_note_at(note, offered[i].declared) } else { diag.with_note(note) };
+            const called: string = match (&arguments) {
+                Option::Some(written) => { f"({written})".into_raw() }
+                Option::None          => { "" }
+            };
+            forms.push(f"`({names[i]} for {owner_shown})::{leaf}{called}`".into_raw());
+        }
+        this.ctx.emit_diagnostic(diag.help(f"name the implementation the call is meant through: {forms.join(" or ")}"));
+    }
+
+    /// Refuse (E0156) `call` on a value of type `owner`, for which the trait
+    /// `given_by` is implemented more than once, as `offered`, the method of
+    /// more than one of them taking the arguments as well as any.
+    given_more_than_once(&this, call: &WrittenMethodCall, owner: TypeRef, given_by: DefId, offered: &[OfferedImplementation]) -> void {
+        const trait_shown: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(given_by));
+        const owner_shown: string = this.shown(owner);
+        const leaf: string = this.ctx.resolve_str(call.name);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0156_AMBIGUOUS_TRAIT_METHOD,
+            f"`{trait_shown}` is implemented for `{owner_shown}` more than once, and more than one implementation's `{leaf}` accepts these arguments");
+        diag = diag.at_with_label(call.callee, "which implementation is meant here is ambiguous");
+        const arguments: string = this.arguments_text(call);
+        mut forms: [string] = [];
+        for (mut i: i64 = 0; i < offered.length(); i++) {
+            diag = diag.with_note_at(f"candidate #{i + 1}: `implement trait {offered[i].trait_shown} for {owner_shown}`", offered[i].declared);
+            forms.push(f"`({offered[i].trait_shown} for {owner_shown})::{leaf}({arguments})`".into_raw());
+        }
+        this.ctx.emit_diagnostic(diag.help(f"name the implementation with the impl-qualified path: {forms.join(" or ")}"));
+    }
+
+    /// Warn (W0019) that `call` is of the method declared at `own`, of the
+    /// type `owner` named `owner_name`, where the method `hidden` of a trait
+    /// the type implements takes the arguments too: a method added to a type
+    /// does not take over a trait's without a word.
+    hides_trait_method(&this, call: &WrittenMethodCall, owner: TypeRef, owner_name: string, own: SourceSpan, hidden: &OfferedMethod) -> void {
+        const leaf: string = this.ctx.resolve_str(call.name);
+        const trait_shown: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(hidden.given_by));
+        const owner_shown: string = this.shown(owner);
+        const arguments: string = this.arguments_text(call);
+        mut diag: Diagnostic = Diagnostic::warning(ErrorCode::W0019_TRAIT_METHOD_HIDDEN,
+            f"`{leaf}` calls `{owner_shown}`'s own method, not `{trait_shown}::{leaf}`");
+        diag = diag.at_with_label(call.callee,
+            f"`{owner_name}::{leaf}` is called here; `{trait_shown}::{leaf}`, implemented for `{owner_shown}`, accepts these arguments too");
+        diag = diag.with_note_at(f"`{owner_name}::{leaf}`, the type's own method", own);
+        diag = diag.with_note_at(f"`{trait_shown}::{leaf}`, the trait's method", hidden.declared);
+        diag = diag.help(f"a type's own method is chosen over a trait's method of the same name; name the one meant: `{trait_shown}::{leaf}({arguments})` for the trait's, or `{owner_name}::{leaf}({arguments})` for the type's own");
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0214) `call`, the whole of it at `span`, on a value of type
+    /// `owner`, whose arguments, of types `given`, none of the methods of
+    /// the name takes, their parameters being `offered`.  Nothing is refused
+    /// where an argument names no one type: there is nothing to judge.
+    no_overload(&this, call: &WrittenMethodCall, span: SourceSpan, owner: TypeRef, offered: &[[TypeRef]], given: &[TypeRef]) -> void {
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            if (!this.checker.arg_type_names_one_type(given[i])) { return; }
+        }
+        const calls: CallRefusals = CallRefusals { ctx: this.ctx, checker: this.checker };
+        const leaf: string = this.ctx.resolve_str(call.name);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH,
+            fmt::format("no overload of `%s` accepts these arguments", leaf));
+        diag = diag.at_with_label(span, f"no `{leaf}` on `{this.shown(owner)}` takes `{calls.parameter_list(given)}`");
+        mut candidates: string = "";
+        for (mut i: i64 = 0; i < offered.length(); i++) {
+            const before: string = if (i == 0) { "" } else { if (i + 1 == offered.length()) { " and " } else { ", " } };
+            candidates = f"{candidates}{before}`{leaf}{calls.parameter_list(&offered[i])}`".into_raw();
+        }
+        if (!offered.is_empty()) { diag = diag.with_note(f"candidates are {candidates}"); }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    // ---- What is no method of the type ----
+
+    /// The refusal (E0358) of the method `name`, written at `span`, on a
+    /// value of type `owner`, which has none of the name.
+    undefined(&this, name: SymbolStr, owner: TypeRef, span: SourceSpan) -> Diagnostic {
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
+            fmt::format("no method named `%s` found on type `%s`", this.ctx.resolve_str(name), this.shown(owner)));
+        return diag.at(span);
+    }
+
+    /// `undefined`, with what is known of the name.
+    missing(&this, name: SymbolStr, owner: TypeRef, known: &MissingMethod, span: SourceSpan) -> Diagnostic {
+        const diag: Diagnostic = this.undefined(name, owner, span);
+        const leaf: string = this.ctx.resolve_str(name);
+        const owner_shown: string = this.shown(owner);
+        return match (known) {
+            MissingMethod::OfOtherInstances(head) => {
+                diag.with_note(fmt::format("the method `%s` is declared for `%s` only, and `%s` is not one of those instances",
+                    leaf, head, owner_shown))
+            }
+            MissingMethod::OfText(place, is_name) => {
+                diag.with_note("a string literal is a `string`, the C string, wherever no other type is asked of it, and `string` has no text methods")
+                    .help(if (is_name) {
+                        f"`Str` declares `{leaf}`: call it on `Str::new({place})`, or declare `{place}` with the type `Str`: `const {place}: Str = \"...\";`"
+                    } else {
+                        if (place.length() > 0) { f"`Str` declares `{leaf}`: call it on `Str::new({place})`" }
+                        else { f"`Str` declares `{leaf}`: call it on the text as a `Str`, `Str::new(\"...\").{leaf}(...)`" }
+                    })
+            }
+            MissingMethod::OfTrait(declaring) => {
+                const trait_shown: string = this.shown(this.ctx.decl_index.type_of_def(declaring));
+                const traits: TraitChecker = TraitChecker::new(this.ctx.type_arena, this.ctx.generic_registry, this.ctx.intern_table,
+                    this.ctx.diagnostics, this.ctx.type_resolver);
+                diag.with_note(fmt::format("the method `%s` is defined on trait `%s`", leaf, trait_shown))
+                    .help(traits.bound_failure_help(owner, declaring, trait_shown, owner_shown,
+                        fmt::format("implement `%s` for `%s`, or change the receiver to a type that already does", trait_shown, owner_shown).into_raw()))
+            }
+            MissingMethod::Unknown(has) => {
+                mut names: [string] = [];
+                names.append(&has);
+                diag.did_you_mean(leaf, names, "method", span, span.has_location())
+            }
+        };
+    }
+
+    /// Refuse (E0358) to call `name`, a static function of `owner`, through
+    /// a value: it takes no receiver.  No edit is offered, since the path
+    /// the help names no longer evaluates the value, and the owner's name
+    /// may mean something else where the call is written.
+    static_through_value(&this, name: SymbolStr, owner: TypeRef, span: SourceSpan) -> void {
+        const leaf: string = this.ctx.resolve_str(name);
+        const owner_shown: string = this.shown(owner);
+        // A path writes an owner's type arguments after `::`.
+        const text: Str = Str::new(owner_shown);
+        const arguments_at: i64 = text.find("<").unwrap_or(-1);
+        const owner_path: string = if (arguments_at < 0) { owner_shown } else {
+            f"{text.byte_substring(0, arguments_at)}::{text.byte_substring(arguments_at, text.length())}".into_raw()
+        };
+        mut diag: Diagnostic = this.undefined(name, owner, span);
+        diag = diag.with_note(fmt::format("`%s` is a static function of `%s`; it takes no receiver", leaf, owner_shown));
+        this.ctx.emit_diagnostic(diag.help(f"call it through its type: `{owner_path}::{leaf}(...)`"));
+    }
+
+    // ---- Who may call it ----
+
+    /// Refuse (E0353) the method `name` of the trait `given_by`, called at
+    /// `span`, where the trait is not visible there.  A trait's method has
+    /// no visibility of its own.
+    of_hidden_trait(&this, name: SymbolStr, given_by: DefId, span: SourceSpan) -> void {
+        if (!this.ctx.hidden_from(given_by, this.ctx.module_of_file(span.file))) { return; }
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0353_PRIVATE_ACCESS,
+            fmt::format("method `%s` of the %s trait `%s` cannot be called here", this.ctx.resolve_str(name),
+                this.ctx.declared_visibility(given_by).label(), this.ctx.intern_table.shown(this.ctx.defs.path_of(given_by))));
+        diag = diag.at_with_label(span, "a trait's methods are reachable only where the trait is");
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0353) the method `definition`, named `name`, of visibility
+    /// `visibility`, called at `span`, where it does not reach there.  It is
+    /// declared where it is written, at `declared`, which for one in an
+    /// `implement` block is the block's module and not its type's.
+    hidden(&this, definition: DefId, name: SymbolStr, visibility: Visibility, declared: SourceSpan, span: SourceSpan) -> void {
+        // Asked of every method call: one that is public needs no module
+        // looked up by its file.
+        if (visibility == Visibility::Public) { return; }
+        const home: ModulePath = this.ctx.module_of_file(declared.file);
+        if (this.ctx.reaches(visibility, home, this.ctx.module_of_file(span.file))) { return; }
+        const aggregates: AggregateRefusals = AggregateRefusals { ctx: this.ctx };
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0353_PRIVATE_ACCESS,
+            fmt::format("method `%s` of `%s` is %s", this.ctx.resolve_str(name),
+                this.ctx.intern_table.shown(this.ctx.defs.path_of(this.ctx.defs.parent_of(definition))), visibility.label()));
+        diag = diag.at_with_label(span, fmt::format("%s method reached outside %s", visibility.label(), aggregates.outside_of(visibility, home)));
+        this.ctx.emit_diagnostic(diag);
+    }
+}

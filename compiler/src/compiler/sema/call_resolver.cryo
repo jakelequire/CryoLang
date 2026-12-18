@@ -63,6 +63,7 @@ import compiler::ast::expression::{
 import compiler::lex::{ Token, TokenType };
 import compiler::sema::sema::{ TraitConversionOutcome, SemaVisitor };
 import compiler::typeck::formats::{ FormatArgument, FormatCheck };
+import compiler::typeck::methods::{ MethodRefusals, MethodRules, MissingMethod, OfferedImplementation, OfferedMethod, WrittenMethodCall };
 import compiler::typeck::places::{ PlaceAccess, ReadOnlyCause };
 import compiler::typeck::signatures::{ ArgumentFit, CallRefusals, SignatureRules };
 import compiler::diag::diagnostic::{ Diagnostic };
@@ -1725,6 +1726,13 @@ type struct CallResolver {
         return function_type.return_type;
     }
 
+    /// Refuse the call `call_e` of the function a field of type `field`
+    /// holds where it gives more or fewer arguments than that takes.
+    count_field_arguments(mut &this, call_e: ExpressionNode*, field: TypeRef) -> void {
+        const signature: FunctionType* = this.arena.lookup(this.callable_signature(field)).as_function();
+        this.diag.calls().count(&this.diag.written_call(call_e), "the called field", signature);
+    }
+
     /// Whether a call's callee is a name, a path or a member - the callees
     /// a declaration is selected for - rather than a value an expression
     /// computes.
@@ -2790,7 +2798,7 @@ type struct CallResolver {
         const overloads: [TypeRef] = this.family_signatures_of(callee);
         if (overloads.length() == 0) { return false; }
         if (overloads.length() > 1) {
-            return this.diag.calls().count_of_family(&this.diag.written_call(call_e), this.intern.resolve(ident.name), &overloads);
+            return this.diag.calls().count_of_family(&this.diag.written_call(call_e), "function", this.intern.resolve(ident.name), &overloads);
         }
         const ft_raw: Type* = this.arena.lookup(overloads[0]);
         if (ft_raw == null || ft_raw.kind != TypeKind::Function) { return false; }
@@ -3132,53 +3140,34 @@ type struct CallResolver {
         return DeclarationNode::fn_of(mn.func).origin_trait;
     }
 
-    /// No member of an overload set accepts this call's arguments.
+    /// E0214 for a method call whose name has several candidates of its
+    /// arity on `recv` and whose arguments, judged by the selection, bind to
+    /// none of them: an overload set has no single parameter to point at, so
+    /// the receiver, the arguments and the candidate list are what make it
+    /// actionable.
     ///
-    /// Reported here rather than deferred to `check_args_against_params`, which
-    /// needs ONE signature to compare against: the defining feature of this case
-    /// is that there are several and none of them fits, so the argument types
-    /// and the candidate list are what make it actionable.
-    ///
-    /// Silent unless every argument names one type - an abstract one has
-    /// nothing to judge, and the same guard is why `check_args_against_params`
-    /// skips those positions; an instantiation not yet minted (`B0<u8>`)
-    /// names one.  Silent in a generic body too, except for a
-    /// call the selection bound to nothing on the body's own instantiation
-    /// (`unbound_in_body`), which the body's copies are not checked for.
+    /// Silent in a generic body, except for a call the selection bound to
+    /// nothing on the body's own instantiation (`unbound_in_body`), which
+    /// the body's copies are not checked for.
     emit_no_matching_overload(mut &this, call_e: ExpressionNode*, call: CallExpr*, member: MemberAccessExpr*,
                               recv: TypeRef, cand_params: &[TypeRef], argc: i64,
                               unbound_in_body: boolean) -> void {
         if (this.state.in_symbolic_check && !unbound_in_body) { return; }
-        mut argstr: string = "";
+        mut given: [TypeRef] = [];
         for (mut i: i64 = 0; i < call.arguments.length(); i++) {
             const arg: ExpressionNode* = call.arguments[i];
             if (arg == null) { return; }
-            if (!this.checker.arg_type_names_one_type(arg.resolved_type)) { return; }
-            if (i > 0) { argstr = argstr + ", "; }
-            argstr = argstr + this.ctx.type_resolver.message_display(arg.resolved_type);
+            given.push(arg.resolved_type);
         }
-        const name_str: string = this.intern.resolve(member.member);
-        mut diag: Diagnostic = Diagnostic::error(
-            ErrorCode::E0214_ARGUMENT_MISMATCH,
-            fmt::format("no overload of `%s` accepts these arguments", name_str));
-        diag = diag.at_with_label(call_e.span,
-            fmt::format("no `%s` on `%s` takes `(%s)`", name_str,
-                   this.ctx.type_resolver.message_display(recv), argstr));
+        mut offered: [[TypeRef]] = [];
         if (argc > 0) {
-            const count: i64 = cand_params.length() / argc;
-            mut note: string = "candidates are ";
-            for (mut c: i64 = 0; c < count; c++) {
-                if (c > 0) {
-                    if (c + 1 == count) { note = note + " and "; }
-                    else                { note = note + ", "; }
-                }
+            for (mut c: i64 = 0; c < cand_params.length() / argc; c++) {
                 mut parameters: [TypeRef] = [];
                 for (mut p: i64 = 0; p < argc; p++) { parameters.push(cand_params[c * argc + p]); }
-                note = note + "`" + name_str + this.diag.calls().parameter_list(&parameters) + "`";
+                offered.push(parameters);
             }
-            if (count > 0) { diag = diag.with_note(note); }
         }
-        this.ctx.emit_diagnostic(diag);
+        this.diag.methods().no_overload(&this.written_method_call(call, member), call_e.span, recv, &offered, &given);
     }
 
     /// Per-argument type checking for an instance method call.  Gathers same-named
@@ -4561,9 +4550,6 @@ type struct CallResolver {
         if (hidden == null || hidden.func == null) { return; }
         const trait_def: DefId = DeclarationNode::fn_of(hidden.func).origin_trait;
         if (!trait_def.is_valid()) { return; }
-        const leaf: string = this.intern.resolve(member.member);
-        const trait_leaf: string = this.intern.shown(this.ctx.defs.leaf_of(trait_def));
-        const recv_shown: string = this.ctx.type_resolver.message_display(sel.recv);
         // The type's own method is reached by its owner's name: a declared
         // type's leaf, a primitive's own spelling.
         const own_fn: FunctionDecl* = DeclarationNode::fn_of(own.func);
@@ -4574,17 +4560,10 @@ type struct CallResolver {
         } else {
             this.ctx.type_resolver.message_display(base_ref)
         };
-        const args_text: string = this.receiver_call_args_text(call, member);
-        mut d: Diagnostic = Diagnostic::warning(ErrorCode::W0019_TRAIT_METHOD_HIDDEN,
-            f"`{leaf}` calls `{recv_shown}`'s own method, not `{trait_leaf}::{leaf}`");
-        d = d.at_with_label(call.callee.span,
-            f"`{owner_leaf}::{leaf}` is called here; `{trait_leaf}::{leaf}`, implemented for `{recv_shown}`, accepts these arguments too");
         const own_span: SourceSpan = if (own.func.has_name_span()) { own.func.name_span } else { own.func.span };
-        d = d.with_note_at(f"`{owner_leaf}::{leaf}`, the type's own method", own_span);
         const hidden_span: SourceSpan = if (hidden.func.has_name_span()) { hidden.func.name_span } else { hidden.func.span };
-        d = d.with_note_at(f"`{trait_leaf}::{leaf}`, the trait's method", hidden_span);
-        d = d.help(f"a type's own method is chosen over a trait's method of the same name; name the one meant: `{trait_leaf}::{leaf}({args_text})` for the trait's, or `{owner_leaf}::{leaf}({args_text})` for the type's own");
-        this.ctx.emit_diagnostic(d);
+        this.diag.methods().hides_trait_method(&this.written_method_call(call, member), sel.recv, owner_leaf, own_span,
+            &OfferedMethod { given_by: trait_def, declared: hidden_span });
     }
 
     /// E0156 for a method call `recv.member(args)` on `owner`: the tie's
@@ -4592,9 +4571,9 @@ type struct CallResolver {
     /// form takes them.  See `report_trait_method_tie`.
     report_method_call_tie(mut &this, call: CallExpr*, member: MemberAccessExpr*, owner: TypeRef,
                            traits: &[DefId], decl_spans: &[SourceSpan]) -> void {
-        const args_text: string = this.receiver_call_args_text(call, member);
-        this.report_trait_method_tie(call.callee.span, member.member, owner,
-            traits, decl_spans, args_text, true);
+        const written: WrittenMethodCall = this.written_method_call(call, member);
+        const arguments: string = this.diag.methods().arguments_text(&written);
+        this.report_trait_method_tie(call.callee.span, member.member, owner, traits, decl_spans, Option::Some(arguments));
     }
 
     /// E0156 for a method call `recv.member(args)` that a trait implemented
@@ -4632,46 +4611,26 @@ type struct CallResolver {
                 this.method_type_is_variadic(m.function_type), sel.tier, mfn_decl, null);
         }
         if (!tied) { return false; }
-        const trait_leaf: string = this.intern.shown(this.ctx.defs.leaf_of(origin));
-        const owner_shown: string = this.ctx.type_resolver.message_display(owner);
-        const leaf: string = this.intern.resolve(member.member);
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0156_AMBIGUOUS_TRAIT_METHOD,
-            f"`{trait_leaf}` is implemented for `{owner_shown}` more than once, and more than one implementation's `{leaf}` accepts these arguments");
-        d = d.at_with_label(call.callee.span, "which implementation is meant here is ambiguous");
-        const args_text: string = this.receiver_call_args_text(call, member);
-        mut help: string = "";
+        mut offered: [OfferedImplementation] = [];
         for (mut h: i64 = 0; h < heads.length(); h++) {
-            const head_str: string = TypeAnnotation::spell(DeclarationNode::impl_of(heads[h]).trait_annotation, this.intern);
-            d = d.with_note_at(f"candidate #{h + 1}: `implement trait {head_str} for {owner_shown}`", heads[h].span);
-            const form: string = f"`({head_str} for {owner_shown})::{leaf}({args_text})`".into_raw();
-            help = if (help.length() == 0) { form } else { help + " or " + form };
+            offered.push(OfferedImplementation {
+                trait_shown: TypeAnnotation::spell(DeclarationNode::impl_of(heads[h]).trait_annotation, this.intern),
+                declared:    heads[h].span,
+            });
         }
-        d = d.help(f"name the implementation with the impl-qualified path: {help}");
-        this.ctx.emit_diagnostic(d);
+        this.diag.methods().given_more_than_once(&this.written_method_call(call, member), owner, origin, &offered);
         return true;
     }
 
-    /// A method call's arguments as the impl-qualified form writes them:
-    /// the receiver first - by reference when it is neither a reference,
-    /// a pointer nor a trait object already, as
-    /// the method form's auto-ref made it - and the call's own arguments
-    /// after it, quoted from the source.
-    receiver_call_args_text(mut &this, call: CallExpr*, member: MemberAccessExpr*) -> string {
-        mut args_text: string = this.ctx.source_text(member.object.span);
-        if (args_text.length() == 0) { args_text = "receiver"; }
-        const recv_t: Type* = this.arena.lookup(member.object.resolved_type);
-        if (recv_t == null || (recv_t.kind != TypeKind::Reference && recv_t.kind != TypeKind::Pointer
-                && recv_t.kind != TypeKind::Object)) {
-            args_text = "&" + args_text;
-        }
-        if (call.arguments.length() > 0) {
-            const first: ExpressionNode* = call.arguments[0];
-            const last: ExpressionNode* = call.arguments[call.arguments.length() - 1];
-            const rest: string = this.ctx.source_text(SourceSpan::new(first.span.file,
-                first.span.start_line, first.span.start_col, last.span.end_line, last.span.end_col));
-            args_text = args_text + ", " + (if (rest.length() == 0) { "..." } else { rest });
-        }
-        return args_text;
+    /// The method call `call`, of the callee `member`, as a refusal of it
+    /// needs it.
+    written_method_call(&this, call: CallExpr*, member: MemberAccessExpr*) -> WrittenMethodCall {
+        mut arguments: [SourceSpan] = [];
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) { arguments.push(call.arguments[i].span); }
+        return WrittenMethodCall {
+            name: member.member, callee: call.callee.span, receiver: member.object.span,
+            receiver_type: member.object.resolved_type, arguments: arguments,
+        };
     }
 
     /// Record the method a selection chose, the tier its arguments bound at
@@ -5572,46 +5531,26 @@ type struct CallResolver {
         return true;
     }
 
+    /// Whether the argument at `ai` of `call`, of type `arg`, binds to a
+    /// parameter of type `param` at `tier`: by the types
+    /// (`MethodRules.binds`), by a conversion a trait makes, or, at the
+    /// last tier, by one a method makes.
     arg_binds_to_param(&this, call: CallExpr*, ai: i64, arg: TypeRef, param: TypeRef,
                        tier: i32) -> boolean {
-        if (arg == param) { return true; }
+        const is_held: boolean = tier > 0 && ai < call.arguments.length() && call.arguments[ai] != null
+            && this.literals.int_literal_fits_target(call.arguments[ai], param);
+        const rules: MethodRules = MethodRules { checker: this.checker };
+        if (rules.binds(arg, param, tier, is_held)) { return true; }
         if (tier == 0) { return false; }
-        const at: Type* = this.arena.lookup(arg);
         const pt: Type* = this.arena.lookup(param);
-        mut allow_implicit: boolean = true;
-        if (tier == 1 && at != null && pt != null
-                && at.kind == TypeKind::Pointer && pt.kind == TypeKind::Pointer
-                && at.as_pointer().pointee != pt.as_pointer().pointee) {
-            allow_implicit = false;
-        }
-        if (allow_implicit && this.checker.can_implicit_convert(arg, param)) { return true; }
         if (pt != null && pt.kind == TypeKind::Object && this.converts_to_object(pt.as_object(), arg)) { return true; }
         // A reference to a fixed array or to a container with the slice
         // traits binds to a slice reference: the argument check converts it
         // (`SemaVisitor::convert_to_slice_reference`).
         if (pt != null && pt.is_wide_reference()
                 && this.binding.slice_reference_for_argument(param, arg) == param) { return true; }
-        if (ai < call.arguments.length() && call.arguments[ai] != null
-                && this.literals.int_literal_fits_target(call.arguments[ai], param)) {
-            return true;
-        }
-        if (pt != null) {
-            mut pointee: TypeRef = TypeRef::invalid();
-            if (pt.kind == TypeKind::Pointer) { pointee = pt.as_pointer().pointee; }
-            else if (pt.kind == TypeKind::Reference) { pointee = pt.as_reference().referent; }
-            if (pointee.is_valid()) {
-                if (pointee == arg) { return true; }
-                if (at != null) {
-                    mut arg_pointee: TypeRef = TypeRef::invalid();
-                    if (at.kind == TypeKind::Pointer) { arg_pointee = at.as_pointer().pointee; }
-                    else if (at.kind == TypeKind::Reference) { arg_pointee = at.as_reference().referent; }
-                    if (arg_pointee.is_valid() && arg_pointee == pointee) { return true; }
-                }
-            }
-        }
-        if (tier >= 3 && this.has_implicit_converter(arg, param)) { return true; }
-        if (tier >= 3 && this.binding.reads_through_deref(param, arg)) { return true; }
-        return false;
+        return tier >= MethodRules::last_tier()
+            && (this.has_implicit_converter(arg, param) || this.binding.reads_through_deref(param, arg));
     }
 
     /// Whether an argument of type `arg` binds to a parameter of `object`'s
@@ -5790,7 +5729,8 @@ type struct CallResolver {
         mut chosen: i64 = nearest[0];
         if (!member.resolved_trait.is_valid() && nearest.length() > 1) {
             const leaf: string = this.intern.resolve(member.member);
-            const args_text: string = this.receiver_call_args_text(call, member);
+            const written: WrittenMethodCall = this.written_method_call(call, member);
+            const args_text: string = this.diag.methods().arguments_text(&written);
             mut d: Diagnostic = Diagnostic::error(ErrorCode::E0156_AMBIGUOUS_TRAIT_METHOD,
                 fmt::format("`%s` is declared by more than one trait `%s` has", leaf, receiver_shown));
             d = d.at_with_label(call.callee.span, fmt::format("which `%s` is meant here is ambiguous", leaf));
@@ -5959,6 +5899,7 @@ type struct CallResolver {
             // No method of the name: a call through a function-typed field,
             // pinned here so every copy of the body carries the field.
             const field_ret: TypeRef = this.resolve_field_call(obj_type, member_e, member, call);
+            if (field_ret.is_valid()) { this.count_field_arguments(call_e, member_e.resolved_type); }
             // Nor a field: the call is through `Deref`, or names no method,
             // which the lookup below answers as it does for any receiver.
             // This walk is the only one the owner's bodies get, so a call
@@ -6173,6 +6114,7 @@ type struct CallResolver {
 
         const field_ret: TypeRef = this.resolve_field_call(lookup_ref, member_e, member, call);
         if (field_ret.is_valid()) {
+            this.count_field_arguments(call_e, member_e.resolved_type);
             return field_ret;
         }
 
@@ -6303,10 +6245,6 @@ type struct CallResolver {
             return TypeRef::invalid();
         }
 
-        mut diag: Diagnostic = Diagnostic::error(
-            ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
-            fmt::format("no method named `%s` found on type `%s`", method_name, type_display));
-        diag = diag.at(primary_span);
         // Declared by an inherent block whose head is for other instances.
         mut instance_head: string = "";
         const receiver_template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(
@@ -6336,41 +6274,20 @@ type struct CallResolver {
         mut unmet_owner: DefId = DefId::invalid();
         const unmet_bound: const TraitRef* = this.binding.projection_default_unmet(
             obj_type, member.member, &unmet_member, &unmet_associated, &unmet_owner);
-        if (instance_head != "") {
-            diag = diag.with_note(fmt::format("the method `%s` is declared for `%s` only, and `%s` is not one of those instances",
-                method_name, instance_head, type_display));
-        } else if (str_declares_method) {
-            diag = diag.with_note(
-                "a string literal is a `string`, the C string, wherever no other type is asked of it, and `string` has no text methods");
-            const receiver_text: string = this.place_text(member.object);
-            if (ExpressionNode::identifier_of(member.object) != null) {
-                diag = diag.help(f"`Str` declares `{method_name}`: call it on `Str::new({receiver_text})`, or declare `{receiver_text}` with the type `Str`: `const {receiver_text}: Str = \"...\";`");
-            } else if (receiver_text.length() > 0) {
-                diag = diag.help(f"`Str` declares `{method_name}`: call it on `Str::new({receiver_text})`");
-            } else {
-                diag = diag.help(f"`Str` declares `{method_name}`: call it on the text as a `Str`, `Str::new(\"...\").{method_name}(...)`");
-            }
-        } else if (unmet_bound != null) {
-            diag = this.explain_unmet_projection_bound(diag, method_name, type_display, unmet_bound,
-                unmet_member, unmet_associated, unmet_owner);
-        } else if (owning_trait.is_valid()) {
-            const trait_str: string = this.ctx.type_resolver.message_display(
-                this.ctx.decl_index.type_of_def(owning_trait));
-            diag = diag.with_note(fmt::format("the method `%s` is defined on trait `%s`", method_name, trait_str));
-            diag = diag.help(this.trait_checker().bound_failure_help(lookup_ref, owning_trait, trait_str, type_display,
-                fmt::format("implement `%s` for `%s`, or change the receiver to a type that already does",
-                    trait_str, type_display).into_raw()));
+        const refusals: MethodRefusals = this.diag.methods();
+        mut diag: Diagnostic = if (instance_head == "" && !str_declares_method && unmet_bound != null) {
+            this.explain_unmet_projection_bound(refusals.undefined(member.member, lookup_ref, primary_span), method_name, type_display,
+                unmet_bound, unmet_member, unmet_associated, unmet_owner)
         } else {
-            const suggestion: SymbolStr = this.diag.suggest_similar_method(lookup_ref, member.member);
-            if (suggestion.is_valid()) {
-                const sug_str: string = this.intern.resolve(suggestion);
-                diag = diag.help(fmt::format("a method with a similar name exists: `%s`", sug_str));
-                if (member.member_span.has_location()) {
-                    diag = diag.suggest(Suggestion::machine_applicable(member.member_span, sug_str,
-                        fmt::format("did you mean `%s`?", sug_str)));
+            refusals.missing(member.member, lookup_ref, &(if (instance_head != "") { MissingMethod::OfOtherInstances(instance_head) } else {
+                if (str_declares_method) {
+                    MissingMethod::OfText(this.place_text(member.object), ExpressionNode::identifier_of(member.object) != null)
+                } else {
+                    if (owning_trait.is_valid()) { MissingMethod::OfTrait(owning_trait) }
+                    else { MissingMethod::Unknown(this.diag.collect_struct_member_names(lookup_ref)) }
                 }
-            }
-        }
+            }), primary_span)
+        };
         if (this.arena.get_qualified_name(lookup_ref).is_valid()) {
             const simple: Str = QualifiedName::leaf_of(this.intern.shown(this.arena.get_qualified_name(lookup_ref)));
             if (!simple.is_empty()) {
@@ -6514,27 +6431,11 @@ type struct CallResolver {
     }
 
     /// E0358 at a call through a value of a function `owner` declares
-    /// static.  A static function takes no receiver, so the value has no
-    /// parameter to land on; the help names the call through the type.  No
-    /// edit is offered: that form no longer evaluates the value, and the
-    /// owner's name may mean something else where the call is written.
+    /// static.
     refuse_static_through_value(mut &this, member_e: ExpressionNode*, member: MemberAccessExpr*,
                                 owner: TypeRef) -> void {
-        const method_name: string = this.intern.resolve(member.member);
-        // A path writes an owner's type arguments after `::`.
-        const owner_shown: string = this.ctx.type_resolver.message_display(owner);
-        const arguments_at: i64 = Str::new(owner_shown).find("<").unwrap_or(-1);
-        const owner_text: Str = Str::new(owner_shown);
-        const owner_path: string = if (arguments_at < 0) { owner_shown } else {
-            f"{owner_text.byte_substring(0, arguments_at)}::{owner_text.byte_substring(arguments_at, owner_text.length())}".into_raw()
-        };
-        const path_form: string = fmt::format("%s::%s", owner_path, method_name).into_raw();
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
-            fmt::format("no method named `%s` found on type `%s`", method_name, owner_shown));
-        diag = diag.at(if (member.member_span.has_location()) { member.member_span } else { member_e.span });
-        diag = diag.with_note(fmt::format("`%s` is a static function of `%s`; it takes no receiver", method_name, owner_shown));
-        diag = diag.help(fmt::format("call it through its type: `%s(...)`", path_form));
-        this.ctx.emit_diagnostic(diag);
+        this.diag.methods().static_through_value(member.member, owner,
+            if (member.member_span.has_location()) { member.member_span } else { member_e.span });
     }
 
     /// E0358: a method gated behind a `where` bound the concrete type args don't satisfy.
@@ -8885,12 +8786,16 @@ type struct CallResolver {
             traits.push(this.ctx.decl_index.entry_trait(fits[i]));
             spans.push(this.ctx.decl_index.entry_span(fits[i]));
         }
-        mut args_text: string = "";
-        if (call != null && call.arguments.length() > 0) {
-            const first: ExpressionNode* = call.arguments[0];
-            const last: ExpressionNode* = call.arguments[call.arguments.length() - 1];
-            args_text = this.ctx.source_text(SourceSpan::new(first.span.file,
-                first.span.start_line, first.span.start_col, last.span.end_line, last.span.end_col));
+        mut arguments: Option<string> = Option::None;
+        if (call != null) {
+            mut args_text: string = "";
+            if (call.arguments.length() > 0) {
+                const first: ExpressionNode* = call.arguments[0];
+                const last: ExpressionNode* = call.arguments[call.arguments.length() - 1];
+                args_text = this.ctx.source_text(SourceSpan::new(first.span.file,
+                    first.span.start_line, first.span.start_col, last.span.end_line, last.span.end_col));
+            }
+            arguments = Option::Some(args_text);
         }
         // The owner whose family the candidates are - `GIgTn<i32>` for
         // `GIgTn::<i32>::go` - which a trait's method is provided for.
@@ -8900,7 +8805,7 @@ type struct CallResolver {
             FamilyOwner::Template(_) => { TypeRef::invalid() }
         };
         this.report_trait_method_tie(path_e.span, path.member_name, owner_t,
-            &traits, &spans, args_text, call != null);
+            &traits, &spans, arguments);
     }
 
 
@@ -8911,37 +8816,20 @@ type struct CallResolver {
     /// is named where it is declared (`decl_spans`), and the help names the
     /// spelling that chooses a trait's: the impl-qualified path
     /// `(Trait for Owner)::member(args)`, one rule for a method with a
-    /// receiver (the receiver its first argument, as `args_text` carries
-    /// it), a static method, and a method taken as a value.  A tie of
+    /// receiver (the receiver its first argument, as `arguments` carries
+    /// it), a static method, and a method taken as a value, which has no
+    /// `arguments`.  A tie of
     /// traits alone on an owner that holds a type parameter is silent during
     /// a symbolic generic-body walk: which impls apply depends on the
     /// argument, and the concrete instantiation reports.  On a concrete
     /// owner the tie is the same in every instantiation and is reported here.
     report_trait_method_tie(mut &this, span: SourceSpan, member: SymbolStr, owner: TypeRef,
-                            traits: &[DefId], decl_spans: &[SourceSpan],
-                            args_text: string, is_call: boolean) -> void {
+                            traits: &[DefId], decl_spans: &[SourceSpan], arguments: Option<string>) -> void {
         if (this.state.in_symbolic_check && this.types.contains_generic_param(owner)) { return; }
         if (!owner.is_valid()) { return; }
-        // The owner as the impl-qualified form writes it: `GnTf<i32>`.
-        const owner_display: string = this.ctx.type_resolver.message_display(owner);
-        const member_str: string = this.intern.resolve(member);
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0156_AMBIGUOUS_TRAIT_METHOD,
-            fmt::format("`%s` is provided by more than one trait implemented for `%s`", member_str, owner_display));
-        diag = diag.at_with_label(span,
-            fmt::format("which `%s` is meant here is ambiguous", member_str));
-        const trait_names: [string] = this.ctx.type_resolver.definitions_message_display(traits);
-        mut help: string = "";
-        for (mut i: i64 = 0; i < traits.length(); i++) {
-            const trait_name: string = trait_names[i];
-            const note: string = fmt::format("candidate #%d: `%s::%s`, from `implement trait %s for %s`",
-                (i as i32) + 1, trait_name, member_str, trait_name, owner_display).into_raw();
-            diag = if (decl_spans[i].has_location()) { diag.with_note_at(note, decl_spans[i]) } else { diag.with_note(note) };
-            const form: string = if (is_call) { fmt::format("`(%s for %s)::%s(%s)`", trait_name, owner_display, member_str, args_text).into_raw() }
-                                 else { fmt::format("`(%s for %s)::%s`", trait_name, owner_display, member_str).into_raw() };
-            help = if (help.length() == 0) { form } else { help + " or " + form };
-        }
-        diag = diag.help(fmt::format("name the implementation the call is meant through: %s", help));
-        this.ctx.emit_diagnostic(diag);
+        mut offered: [OfferedMethod] = [];
+        for (mut i: i64 = 0; i < traits.length(); i++) { offered.push(OfferedMethod { given_by: traits[i], declared: decl_spans[i] }); }
+        this.diag.methods().given_by_several(member, owner, &offered, arguments, span);
     }
 
     /// Pin a static call to the one entry of the family `(owner, leaf)` its
