@@ -1,0 +1,312 @@
+/// Written types in HIR turned into types: the type resolver read on HIR
+/// rather than on the syntax tree's annotations.  A written type is read in
+/// the owner it is written in, and each name in it is the name layer's
+/// answer, so nothing here looks a spelling up.  A template's parameters a
+/// written type leaves out are given their defaults, which are written
+/// types of the template's own item.
+///
+/// Not read here: a projection (`I::Item`, and a path with segments left
+/// after a type), an array length that is a constant expression, an opaque
+/// result (`implement Trait`) and `typeof`.  Each needs what a later stage
+/// records - a trait's associated types, the constants' values, a body's
+/// type - and `TypeResolver::written_by_later_stage` says whether a written
+/// type holds one, so the stage reading it can leave it unanswered rather
+/// than refuse it.
+
+namespace compiler::types::hir_resolver;
+
+import compiler::ast::{ ObjectForm };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::hir::ids::{ HirTypeId };
+import compiler::hir::item::{ HirGenericParameter };
+import compiler::hir::program::{ HirOwner, HirProgram };
+import compiler::hir::types::{ HirArrayLength, HirPath, HirType, HirTypeKind };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId, ResBase };
+import compiler::types::{ RefMutability, TypeKind };
+import compiler::types::generic_registry::{ TemplateEntry, TemplateKind };
+import compiler::types::resolver::{ ResolutionContext, TypeResolver };
+import compiler::types::type_base::{ Type };
+import compiler::types::type_ref::{ TypeRef };
+
+implement struct TypeResolver {
+    /// The type `id`, written in `owner`, denotes with the parameters `ctx`
+    /// binds; invalid where it denotes none.  A type the name layer refused
+    /// was reported where it is written and is invalid here.
+    resolve_written(&this, program: &HirProgram, owner: &HirOwner, id: HirTypeId, ctx: ResolutionContext*) -> TypeRef {
+        const written: &HirType = owner.type_at(id);
+        match (&written.kind) {
+            HirTypeKind::Path(path) => { return this.resolve_written_path(program, owner, &path, ctx); }
+            HirTypeKind::Pointer(pointee, mutability) => {
+                const inner: TypeRef = this.resolve_written(program, owner, pointee, ctx);
+                if (!inner.is_valid()) { return inner; }
+                return this.arena.get_pointer_to_q(inner, !mutability.is_mutable());
+            }
+            HirTypeKind::Reference(referent, mutability) => {
+                const inner: TypeRef = this.resolve_written(program, owner, referent, ctx);
+                if (!inner.is_valid()) { return inner; }
+                return this.arena.get_reference_to(inner, RefMutability::of(mutability.is_mutable()));
+            }
+            HirTypeKind::Array(element, length) => {
+                const inner: TypeRef = this.resolve_written(program, owner, element, ctx);
+                if (!inner.is_valid()) { return inner; }
+                match (length) {
+                    HirArrayLength::Growable => {
+                        if (ctx.symbolic_no_demand) { return this.arena.dynamic_array_of(inner); }
+                        return this.dynamic_array_type(inner);
+                    }
+                    HirArrayLength::Fixed(size)  => { return this.arena.get_array_of(inner, size); }
+                    HirArrayLength::Computed(_)  => { return TypeRef::invalid(); }
+                }
+            }
+            HirTypeKind::Tuple(elements) => {
+                // `()` is the unit type, not a tuple of nothing.
+                if (elements.is_empty()) { return this.arena.get_unit(); }
+                return this.arena.get_tuple(this.resolve_written_types(program, owner, &elements, ctx));
+            }
+            HirTypeKind::Function(parameters, result) => {
+                const returned: TypeRef = this.resolve_written(program, owner, result, ctx);
+                return this.arena.get_function(returned, this.resolve_written_types(program, owner, &parameters, ctx), false);
+            }
+            HirTypeKind::Object(implemented, form) => {
+                return this.resolve_written_object(program, owner, implemented, form, ctx);
+            }
+            HirTypeKind::ThisType => {
+                if (ctx.this_type.is_valid()) { return ctx.this_type; }
+                this.diagnostics.emit(Diagnostic::error(
+                    ErrorCode::E0203_UNDEFINED_TYPE,
+                    "`This` used outside a trait declaration or impl block")
+                    .at_with_label(written.span, "`This` names the enclosing type, and there is none here"));
+                return TypeRef::invalid();
+            }
+            // `_` names no type: the call writing it infers the argument.
+            // The others are answered by a later stage, or were refused.
+            HirTypeKind::Projection(_) | HirTypeKind::ImplementationOf(_) | HirTypeKind::TypeOf(_)
+            | HirTypeKind::Inferred | HirTypeKind::Error(_) => { return TypeRef::invalid(); }
+        }
+    }
+
+    /// Whether the type `id`, written in `owner`, holds a part a later stage
+    /// answers (see the module's comment).
+    written_by_later_stage(&this, owner: &HirOwner, id: HirTypeId) -> boolean {
+        match (&owner.type_at(id).kind) {
+            HirTypeKind::Path(path) => {
+                if (!path.relative.is_empty()) { return true; }
+                return this.any_written_by_later_stage(owner, &path.arguments);
+            }
+            HirTypeKind::Pointer(inner, _)   => { return this.written_by_later_stage(owner, inner); }
+            HirTypeKind::Reference(inner, _) => { return this.written_by_later_stage(owner, inner); }
+            HirTypeKind::Array(element, length) => {
+                match (length) {
+                    HirArrayLength::Computed(_) => { return true; }
+                    HirArrayLength::Growable | HirArrayLength::Fixed(_) => { return this.written_by_later_stage(owner, element); }
+                }
+            }
+            HirTypeKind::Tuple(elements) => { return this.any_written_by_later_stage(owner, &elements); }
+            HirTypeKind::Function(parameters, result) => {
+                return this.written_by_later_stage(owner, result) || this.any_written_by_later_stage(owner, &parameters);
+            }
+            HirTypeKind::Object(implemented, _) => { return this.written_by_later_stage(owner, implemented); }
+            HirTypeKind::Projection(_) | HirTypeKind::ImplementationOf(_) | HirTypeKind::TypeOf(_) => { return true; }
+            HirTypeKind::ThisType | HirTypeKind::Inferred | HirTypeKind::Error(_) => { return false; }
+        }
+    }
+
+    /// Whether the type `id`, written in `owner`, holds a name the name
+    /// layer refused; such a type was reported where it is written.
+    written_refused(&this, owner: &HirOwner, id: HirTypeId) -> boolean {
+        match (&owner.type_at(id).kind) {
+            HirTypeKind::Error(_) => { return true; }
+            HirTypeKind::Path(path) => {
+                for (mut i: i64 = 0; i < path.arguments.length(); i++) {
+                    if (this.written_refused(owner, path.arguments[i])) { return true; }
+                }
+                return false;
+            }
+            HirTypeKind::Pointer(inner, _)   => { return this.written_refused(owner, inner); }
+            HirTypeKind::Reference(inner, _) => { return this.written_refused(owner, inner); }
+            HirTypeKind::Array(element, _)   => { return this.written_refused(owner, element); }
+            HirTypeKind::Tuple(elements) => {
+                for (mut i: i64 = 0; i < elements.length(); i++) {
+                    if (this.written_refused(owner, elements[i])) { return true; }
+                }
+                return false;
+            }
+            HirTypeKind::Function(parameters, result) => {
+                for (mut i: i64 = 0; i < parameters.length(); i++) {
+                    if (this.written_refused(owner, parameters[i])) { return true; }
+                }
+                return this.written_refused(owner, result);
+            }
+            HirTypeKind::Object(implemented, _) => { return this.written_refused(owner, implemented); }
+            HirTypeKind::Projection(_) | HirTypeKind::ImplementationOf(_) | HirTypeKind::TypeOf(_)
+            | HirTypeKind::ThisType | HirTypeKind::Inferred => { return false; }
+        }
+    }
+
+    /// Give the arena what `[T]` is made of - `Array`'s template and the
+    /// allocator its second parameter defaults to - once the templates are
+    /// registered.  A program with no `Array`, or whose `Array` gives its
+    /// allocator no default, records nothing, and `[T]` names no type there.
+    note_written_dynamic_array_shape(&this, program: &HirProgram) -> void {
+        if (this.arena.dynamic_array_base.is_valid()) { return; }
+        const entry: const TemplateEntry* = this.generic_registry.template_of(
+            this.generic_registry.wellknown(LangItem::Array));
+        if (entry == null || entry.param_count != 2) { return; }
+        mut ctx: ResolutionContext = ResolutionContext::new("");
+        const element: [TypeRef] = [entry.param_types[0]];
+        const filled: [TypeRef] = this.written_default_arguments(program, entry, element, &ctx);
+        if (filled.length() != 2) { return; }
+        this.arena.set_dynamic_array_shape(entry.base_type, filled[1]);
+    }
+
+    private resolve_written_types(&this, program: &HirProgram, owner: &HirOwner, written: &[HirTypeId],
+                                  ctx: ResolutionContext*) -> [TypeRef] {
+        mut types: [TypeRef] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) { types.push(this.resolve_written(program, owner, written[i], ctx)); }
+        return types;
+    }
+
+    private any_written_by_later_stage(&this, owner: &HirOwner, written: &[HirTypeId]) -> boolean {
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            if (this.written_by_later_stage(owner, written[i])) { return true; }
+        }
+        return false;
+    }
+
+    private resolve_written_path(&this, program: &HirProgram, owner: &HirOwner, path: &HirPath,
+                                 ctx: ResolutionContext*) -> TypeRef {
+        if (!path.relative.is_empty()) { return TypeRef::invalid(); }
+        match (path.base) {
+            ResBase::GenericParam(symbol) => { return ctx.lookup_binding(symbol); }
+            ResBase::PrimTy(spelling)     => { return this.resolve_primitive(spelling); }
+            ResBase::TraitThis(_)         => { return ctx.this_type; }
+            ResBase::Def(definition) => {
+                if (path.arguments.is_empty()) {
+                    return this.written_bare_template(program, this.arena.follow_alias(this.decl_index.type_of_def(definition)));
+                }
+                return this.resolve_written_instance(program, owner, definition, &path.arguments, ctx);
+            }
+        }
+    }
+
+    /// A bare name of a struct or enum template whose every parameter has
+    /// a default is its instance at the defaults (`String` is
+    /// `String<GlobalAllocator>`), so the bare name and the written-out one
+    /// are one type; any other type is itself.
+    private written_bare_template(&this, program: &HirProgram, declared: TypeRef) -> TypeRef {
+        const t: Type* = this.arena.lookup(declared);
+        if (t == null || (t.kind != TypeKind::Struct && t.kind != TypeKind::Enum)) { return declared; }
+        const entry: const TemplateEntry* = this.generic_registry.template_of_type(declared);
+        if (entry == null || entry.param_count == 0) { return declared; }
+        mut ctx: ResolutionContext = ResolutionContext::new("");
+        const none: [TypeRef] = [];
+        const filled: [TypeRef] = this.written_default_arguments(program, entry, none, &ctx);
+        if (filled.length() != entry.param_count) { return declared; }
+        return this.arena.create_instantiation(declared, &filled);
+    }
+
+    /// The definition `definition` with the type arguments `written`; an
+    /// alias template stands for its target with its parameters bound.
+    private resolve_written_instance(&this, program: &HirProgram, owner: &HirOwner, definition: DefId,
+                                     written: &[HirTypeId], ctx: ResolutionContext*) -> TypeRef {
+        const base: TypeRef = this.arena.follow_alias(this.decl_index.type_of_def(definition));
+        if (!base.is_valid()) { return base; }
+        mut args: [TypeRef] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            const arg: TypeRef = this.resolve_written(program, owner, written[i], ctx);
+            if (!arg.is_valid()) { return arg; }
+            args.push(arg);
+        }
+        const entry: const TemplateEntry* = this.generic_registry.template_of_type(base);
+        if (entry != null) {
+            if (args.length() < entry.param_count) { args = this.written_default_arguments(program, entry, args, ctx); }
+            if (args.length() != entry.param_count) { return TypeRef::invalid(); }
+            if (entry.kind == TemplateKind::TypeAlias) {
+                match (this.template_owner(program, entry)) {
+                    Option::Some(alias_owner) => {
+                        match (&alias_owner.item.kind) {
+                            compiler::hir::item::HirItemKind::TypeAlias(declared) => {
+                                mut alias_ctx: ResolutionContext = ctx.clone();
+                                for (mut i: i64 = 0; i < entry.param_count; i++) {
+                                    alias_ctx.add_binding(entry.param_syms[i], entry.param_names[i], args[i]);
+                                }
+                                return this.resolve_written(program, alias_owner, declared.target, &alias_ctx);
+                            }
+                            _ => { }
+                        }
+                    }
+                    Option::None => { }
+                }
+            }
+        }
+        if (ctx.symbolic_no_demand) { return this.arena.create_instantiation(base, &args); }
+        return this.generic_registry.instantiate(base, args);
+    }
+
+    /// `given`, then the default of each parameter of `entry` after it, each
+    /// resolved in the template's own item with the arguments before it
+    /// bound; stops at the first parameter with no default, or whose default
+    /// does not resolve.
+    private written_default_arguments(&this, program: &HirProgram, entry: const TemplateEntry*, given: [TypeRef],
+                                      ctx: ResolutionContext*) -> [TypeRef] {
+        mut filled: [TypeRef] = given;
+        match (this.template_owner(program, entry)) {
+            Option::Some(template) => {
+                const generics: &Slice<HirGenericParameter> = template.item.generics();
+                for (mut i: i64 = filled.length(); i < entry.param_count && i < generics.length(); i++) {
+                    match (generics[i].default_type) {
+                        Option::Some(default_type) => {
+                            mut default_ctx: ResolutionContext = ctx.clone();
+                            for (mut j: i64 = 0; j < filled.length(); j++) {
+                                default_ctx.add_binding(entry.param_syms[j], entry.param_names[j], filled[j]);
+                            }
+                            const resolved: TypeRef = this.resolve_written(program, template, default_type, &default_ctx);
+                            if (!resolved.is_valid()) { return filled; }
+                            filled.push(resolved);
+                        }
+                        Option::None => { return filled; }
+                    }
+                }
+            }
+            Option::None => { }
+        }
+        return filled;
+    }
+
+    /// The item the template `entry` was registered from.
+    private template_owner(&this, program: &HirProgram, entry: const TemplateEntry*) -> Option<&HirOwner> {
+        return match (program.owner_of(this.arena.defs.table_key(entry.def))) {
+            Option::Some(id) => { Option::Some(program.owner(id)) }
+            Option::None     => { Option::None }
+        };
+    }
+
+    /// `virtual Trait<A>` and its other forms: the trait the written path
+    /// names, with its arguments.
+    private resolve_written_object(&this, program: &HirProgram, owner: &HirOwner, implemented: HirTypeId,
+                                   form: ObjectForm, ctx: ResolutionContext*) -> TypeRef {
+        match (&owner.type_at(implemented).kind) {
+            HirTypeKind::Path(path) => {
+                if (!path.relative.is_empty()) { return TypeRef::invalid(); }
+                match (path.base) {
+                    ResBase::Def(trait_def) => {
+                        const trait_type: TypeRef = this.decl_index.type_of_def(trait_def);
+                        const t: Type* = this.arena.lookup(trait_type);
+                        if (t == null || t.kind != TypeKind::Trait) { return TypeRef::invalid(); }
+                        mut args: [TypeRef] = [];
+                        for (mut i: i64 = 0; i < path.arguments.length(); i++) {
+                            const arg: TypeRef = this.resolve_written(program, owner, path.arguments[i], ctx);
+                            if (!arg.is_valid()) { return arg; }
+                            args.push(arg);
+                        }
+                        return this.arena.get_object(trait_def, trait_type, args, form);
+                    }
+                    ResBase::GenericParam(_) | ResBase::PrimTy(_) | ResBase::TraitThis(_) => { return TypeRef::invalid(); }
+                }
+            }
+            _ => { return TypeRef::invalid(); }
+        }
+    }
+}

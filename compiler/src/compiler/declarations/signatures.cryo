@@ -1,0 +1,209 @@
+/// The signature stage, on HIR: each module's alias targets, then the
+/// signature of each function the module declares, its entry in the
+/// declaration index under the definition.  It runs once every type and
+/// template is declared, module by module in the order the declaration
+/// stages walk them, a module's aliases before its functions, so a
+/// signature reads any alias its module or an earlier one declares.
+///
+/// A function's written types are read by `TypeResolver::resolve_written`;
+/// one that holds a part a later stage answers (a projection, a constant
+/// array length, an opaque result) is left without an entry and counted,
+/// not refused.  A function's link name is a directive's, recorded by the
+/// directive stage.
+
+namespace compiler::declarations::signatures;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::expression::{ HirParameter };
+import compiler::hir::ids::{ HirTypeId };
+import compiler::hir::item::{ HirAlias, HirItem, HirItemKind, HirSignature };
+import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
+import compiler::passes::type_resolution::{ TypeResolutionPasses };
+import compiler::resolver::decl_index::{ OverloadId };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::hir_resolver;
+import compiler::types::resolver::{ ResolutionContext };
+import compiler::types::type_ref::{ TypeRef };
+import std::fmt;
+
+type struct SignatureDeclarations {
+    /// Resolve the alias targets and function signatures of every module
+    /// of `program`; whether none was refused.  `waiting` counts the
+    /// signatures and alias targets left for a later stage.
+    static run(ctx: mut CompilationContext*, program: &HirProgram, waiting: mut i64*) -> boolean {
+        const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        ctx.type_resolver.note_written_dynamic_array_shape(program);
+        const order: &[u32] = &ctx.module_graph.topo_order;
+        for (mut i: i64 = 0; i < order.length(); i++) {
+            match (program.module_at(order[i])) {
+                Option::Some(module_) => {
+                    SignatureDeclarations::alias_targets(ctx, program, module_, waiting);
+                    SignatureDeclarations::functions(ctx, program, module_, waiting);
+                }
+                Option::None => { }
+            }
+        }
+        return ctx.diagnostics.errors_since(snapshot) == 0;
+    }
+
+    /// A generic alias is resolved where it is instantiated.
+    private static alias_targets(ctx: mut CompilationContext*, program: &HirProgram, module_: &HirModule,
+                                 waiting: mut i64*) -> void {
+        for (mut i: i64 = 0; i < module_.items.length(); i++) {
+            const owner: &HirOwner = program.owner(module_.items[i]);
+            match (&owner.item.kind) {
+                HirItemKind::TypeAlias(declared) => {
+                    if (declared.generics.is_empty()) {
+                        SignatureDeclarations::alias_target(ctx, program, owner, &declared, waiting);
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+
+    private static alias_target(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner,
+                                declared: &HirAlias, waiting: mut i64*) -> void {
+        if (ctx.type_resolver.written_by_later_stage(owner, declared.target)) {
+            *waiting = *waiting + 1;
+            return;
+        }
+        mut res_ctx: ResolutionContext = ResolutionContext::new("");
+        const target: TypeRef = ctx.type_resolver.resolve_written(program, owner, declared.target, &res_ctx);
+        const name: string = ctx.resolve_str(owner.item.name);
+        if (!target.is_valid()) {
+            if (!ctx.type_resolver.written_refused(owner, declared.target)) {
+                ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE,
+                    fmt::format("cannot resolve %s for `%s`", "target type", name), owner.item.span);
+            }
+            return;
+        }
+        ctx.type_resolver.settle_alias_target(ctx.decl_index.type_of_def(owner.item.definition),
+            target, name, owner.item.span);
+    }
+
+    /// The module's functions, extern ones and intrinsics among them; two
+    /// functions of one name and one signature in the module are refused
+    /// (E0206).  A function of an `extern` block is not compared.
+    private static functions(ctx: mut CompilationContext*, program: &HirProgram, module_: &HirModule,
+                             waiting: mut i64*) -> void {
+        mut seen_names: [u32] = [];
+        mut seen_types: [u64] = [];
+        for (mut i: i64 = 0; i < module_.items.length(); i++) {
+            const owner: &HirOwner = program.owner(module_.items[i]);
+            match (&owner.item.kind) {
+                HirItemKind::Function(signature) => {
+                    const entry: OverloadId = SignatureDeclarations::function(ctx, program, owner, &signature, waiting);
+                    if (!entry.is_valid() || signature.is_extern) { continue; }
+                    const declared: TypeRef = ctx.decl_index.entry_signature(entry);
+                    if (TypeResolutionPasses::signature_repeats(&seen_names, &seen_types, owner.item.name, declared.key())) {
+                        ctx.emit_error_at(ErrorCode::E0206_REDEFINED_FUNCTION,
+                            fmt::format("function `%s` is defined multiple times with the same signature",
+                                ctx.resolve_str(owner.item.name)),
+                            owner.item.span);
+                    }
+                }
+                HirItemKind::Intrinsic(signature) => {
+                    const entry: OverloadId = SignatureDeclarations::function(ctx, program, owner, &signature, waiting);
+                    if (!entry.is_valid()) { continue; }
+                    ctx.decl_index.mark_intrinsic(entry,
+                        TypeResolutionPasses::claim_intrinsic(owner.item.name, owner.item.span, ctx));
+                }
+                _ => { }
+            }
+        }
+    }
+
+    /// The function `owner` declares, with its type parameters standing for
+    /// themselves, registered under its definition in its module's family;
+    /// none when it is not registered.  A signature with a type the name
+    /// layer refused is recorded as refused, so a call to it reports
+    /// nothing more; one that does not resolve otherwise is refused here
+    /// (E0203).
+    private static function(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner,
+                            signature: &HirSignature, waiting: mut i64*) -> OverloadId {
+        const item: &HirItem = &owner.item;
+        if (SignatureDeclarations::waits(ctx, owner, signature)) {
+            *waiting = *waiting + 1;
+            return OverloadId::invalid();
+        }
+        if (SignatureDeclarations::refused(ctx, owner, signature)) {
+            ctx.defs.record_signature_refused(item.definition);
+            return OverloadId::invalid();
+        }
+        mut res_ctx: ResolutionContext = ResolutionContext::new("");
+        for (mut i: i64 = 0; i < signature.generics.length(); i++) {
+            res_ctx.add_binding(signature.generics[i].symbol, signature.generics[i].name,
+                ctx.type_arena.create_generic_param(signature.generics[i].symbol, signature.generics[i].name, i as u64));
+        }
+        mut result: TypeRef = ctx.type_arena.get_void();
+        match (signature.result) {
+            Option::Some(written) => {
+                result = ctx.type_resolver.resolve_written(program, owner, written, &res_ctx);
+                if (!result.is_valid()) {
+                    ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE,
+                        fmt::format("cannot resolve %s for `%s`", "return type", ctx.resolve_str(item.name)), item.span);
+                }
+            }
+            Option::None => { }
+        }
+        mut parameters: [TypeRef] = [];
+        mut resolved: boolean = result.is_valid();
+        for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
+            const parameter: &HirParameter = &signature.parameters[i];
+            match (parameter.parameter_type) {
+                Option::Some(written) => {
+                    const parameter_type: TypeRef = ctx.type_resolver.resolve_written(program, owner, written, &res_ctx);
+                    if (parameter_type.is_valid()) {
+                        parameters.push(parameter_type);
+                    } else {
+                        resolved = false;
+                        ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE,
+                            fmt::format("cannot resolve %s for `%s`", "type", ctx.resolve_str(owner.local(parameter.local).name)),
+                            owner.local(parameter.local).span);
+                    }
+                }
+                Option::None => { }
+            }
+        }
+        if (!resolved) { return OverloadId::invalid(); }
+        const function_type: TypeRef = ctx.type_arena.get_function(result, parameters, signature.is_variadic);
+        // A function a C library defines, and an intrinsic, is linked by
+        // its own name.
+        const linked_by_name: boolean = signature.is_extern || match (&item.kind) {
+            HirItemKind::Intrinsic(_) => { true }
+            _                         => { false }
+        };
+        const symbol: SymbolStr = if (linked_by_name) { item.name } else { SymbolStr::empty() };
+        const entry: OverloadId = ctx.decl_index.register_function_signature(
+            ctx.fn_family_of(item.definition), item.name, result, function_type,
+            ctx.intern_table, ctx.type_arena, symbol, item.span, item.definition, null);
+        ctx.decl_index.set_decl_visibility(item.definition, signature.visibility);
+        if (signature.is_extern) {
+            ctx.decl_index.note_extern_symbol(item.name, ctx.defs.path_of(item.definition).spelling(),
+                function_type, item.span,
+                ctx.module_graph != null && ctx.module_graph.is_local(ctx.module_of_file(item.span.file)));
+        }
+        return entry;
+    }
+
+    /// Whether a type of the signature holds a part a later stage answers.
+    private static waits(ctx: CompilationContext*, owner: &HirOwner, signature: &HirSignature) -> boolean {
+        const written: [HirTypeId] = signature.written_types();
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            if (ctx.type_resolver.written_by_later_stage(owner, written[i])) { return true; }
+        }
+        return false;
+    }
+
+    /// Whether a type of the signature holds a name the name layer refused.
+    private static refused(ctx: CompilationContext*, owner: &HirOwner, signature: &HirSignature) -> boolean {
+        const written: [HirTypeId] = signature.written_types();
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            if (ctx.type_resolver.written_refused(owner, written[i])) { return true; }
+        }
+        return false;
+    }
+}
