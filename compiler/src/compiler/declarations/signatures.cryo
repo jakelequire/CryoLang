@@ -5,6 +5,11 @@
 /// once every implementation's head is recorded, module by module in the
 /// order the declaration stages walk them.
 ///
+/// A trait's default method is one function, its body the trait's.  A type
+/// whose implementation does not write it has an entry for it like any of
+/// its methods, with the signature it has there, that leads to the trait's
+/// definition (`DeclarationIndex::entry_definition`); nothing is copied.
+///
 /// Every module's alias targets are resolved before any head is read
 /// (`SignatureDeclarations::aliases`), so a head or a signature reads any
 /// alias the program declares.
@@ -24,8 +29,9 @@ import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::directive::{ HirDirective };
 import compiler::hir::expression::{ HirLocalKind, HirParameter };
 import compiler::hir::ids::{ HirTypeId, OwnerId };
-import compiler::hir::item::{ HirAlias, HirImplementation, HirItem, HirItemKind, HirSignature, HirStruct, HirTrait };
+import compiler::hir::item::{ HirAlias, HirBound, HirImplementation, HirItem, HirItemKind, HirSignature, HirStruct, HirTrait };
 import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
+import compiler::hir::types::{ HirTypeKind };
 import compiler::passes::type_resolution::{ TypeResolutionPasses };
 import compiler::resolver::decl_index::{ MethodRegistration, OverloadId };
 import compiler::resolver::mangled_name::{ ReceiverKind };
@@ -36,6 +42,7 @@ import compiler::types::generic_registry::{ GenericRegistry, TemplateEntry };
 import compiler::types::hir_resolver;
 import compiler::types::resolver::{ ResolutionContext };
 import compiler::types::substitution::{ TypeSubstitution };
+import compiler::types::trait_checker::{ TraitChecker };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
 import compiler::types::user_defined::{ MethodInfo, ObjectBlocker };
@@ -314,7 +321,7 @@ type struct SignatureDeclarations {
     /// the arguments the head writes; an implementation of a trait gives
     /// each the trait and its arguments.  A head for one of its own
     /// parameters is for every type, and its methods belong to none until a
-    /// type asks for them.
+    /// type asks for them.  The trait's defaults it takes follow its own.
     private static implementation_methods(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner,
                                           declared: &HirImplementation, waiting: mut i64*) -> void {
         const read: ImplementationHead = ImplementationHead::read(ctx, program, owner, declared);
@@ -327,6 +334,7 @@ type struct SignatureDeclarations {
                 ctx.type_resolver.bind_written_head(owner, read.written[i], template.param_types[i], &declared.generics, &head);
             }
         }
+        const defaults: [OwnerId] = SignatureDeclarations::defaults_taken(ctx, program, declared, &read);
         const owner_kind: TypeKind = ctx.type_arena.lookup(read.owner_type).kind;
         const methods: MethodOwner = MethodOwner {
             owner_type: read.owner_type,
@@ -338,6 +346,68 @@ type struct SignatureDeclarations {
             trait_arguments: read.trait_arguments,
         };
         SignatureDeclarations::methods_of(ctx, program, &declared.methods, &methods, waiting);
+        SignatureDeclarations::methods_of(ctx, program, &defaults, &methods, waiting);
+    }
+
+    /// The methods the implementation `declared`, whose head is `read`,
+    /// takes from its trait: each the trait gives a body and the
+    /// implementation does not write, but one bounded on an associated type
+    /// (`where This::Item: Ord`) the implementation binds to a type without
+    /// the bound, which the type does not have.  One whose signature a later
+    /// stage answers is left out; it waits, once, at the trait.
+    private static defaults_taken(ctx: CompilationContext*, program: &HirProgram, declared: &HirImplementation,
+                                  read: &ImplementationHead) -> [OwnerId] {
+        mut taken: [OwnerId] = [];
+        if (!read.implemented.is_valid() || !read.gives_every_parameter(ctx)) { return taken; }
+        match (program.owner_of(ctx.defs.table_key(read.implemented))) {
+            Option::Some(id) => {
+                const offered: &Slice<OwnerId> = program.owner(id).item.members();
+                for (mut i: i64 = 0; i < offered.length(); i++) {
+                    const owner: &HirOwner = program.owner(offered[i]);
+                    if (owner.body.is_none() || program.owner_named(&declared.methods, owner.item.name).is_some()) { continue; }
+                    match (&owner.item.kind) {
+                        HirItemKind::Function(signature) => {
+                            if (!SignatureDeclarations::waits(ctx, owner, &signature)
+                                && SignatureDeclarations::member_bounds_hold(ctx, owner, &signature, read)) { taken.push(offered[i]); }
+                        }
+                        _ => { }
+                    }
+                }
+            }
+            Option::None => { }
+        }
+        return taken;
+    }
+
+    /// Whether each associated type of its trait that the default `owner`
+    /// writes a bound on has the bound's traits, as the implementation of
+    /// `read` binds it.
+    private static member_bounds_hold(ctx: CompilationContext*, owner: &HirOwner, signature: &HirSignature,
+                                      read: &ImplementationHead) -> boolean {
+        const checker: TraitChecker = TraitChecker::new(ctx.type_arena, ctx.generic_registry, ctx.intern_table,
+            ctx.diagnostics, ctx.type_resolver);
+        const names: &[SymbolStr] = &ctx.type_resolver.recorded_trait(read.implemented).assoc_type_names;
+        for (mut i: i64 = 0; i < signature.bounds.length(); i++) {
+            const bound: &HirBound = &signature.bounds[i];
+            match (&owner.type_at(bound.subject).kind) {
+                HirTypeKind::Projection(projection) => {
+                    const of_implementor: boolean = match (&owner.type_at(projection.base).kind) {
+                        HirTypeKind::ThisType => { true }
+                        _                     => { false }
+                    };
+                    if (!of_implementor) { continue; }
+                    for (mut k: i64 = 0; k < names.length(); k++) {
+                        if (names[k] != projection.member.name) { continue; }
+                        for (mut t: i64 = 0; t < bound.traits.length(); t++) {
+                            const asked: DefId = bound.traits[t].definition;
+                            if (asked.is_valid() && checker.associated_type_lacks(read.associated[k], asked)) { return false; }
+                        }
+                    }
+                }
+                _ => { }
+            }
+        }
+        return true;
     }
 
     /// Each method among `members` registered on `methods.owner_type`, in
@@ -407,8 +477,10 @@ type struct SignatureDeclarations {
         } else {
             symbol_parameters.append(&types.parameters);
         }
+        const from_trait: boolean = methods.implemented.is_valid() && ctx.defs.parent_of(item.definition) == methods.implemented;
         ctx.decl_index.register_method(methods.owner_type, type_name, MethodRegistration {
-            definition:   item.definition,
+            definition:   if (from_trait) { DefId::invalid() } else { item.definition },
+            copy_of:      if (from_trait) { item.definition } else { DefId::invalid() },
             name:         item.name,
             signature:    function_type,
             returned:     types.result,

@@ -232,7 +232,12 @@ type struct MethodSymbolInputs {
 /// gives it a link symbol.  `declaration` is the node it was read from,
 /// null when it was read from HIR.
 type struct MethodRegistration {
+    /// The method's own definition; invalid for one its owner does not
+    /// declare, which is the method `copy_of` as the owner has it: a trait's
+    /// default on a type whose implementation does not write it, an
+    /// instance's method of its template.
     definition:   DefId;
+    copy_of:      DefId;
     name:         SymbolStr;
     signature:    TypeRef;
     returned:     TypeRef;
@@ -359,6 +364,10 @@ type struct DeclarationIndex {
                                       // registered for: a method's MethodDecl,
                                       // a function's FunctionDecl; null for
                                       // an entry registered with no node
+    private overload_func_definition: [DefId]; // the definition whose body the
+                                      // entry runs: its own, or the one it is
+                                      // a copy of; invalid for an entry
+                                      // registered with neither.
     overload_func_trait:   [DefId];     // SymbolStr.id of the trait a trait-impl
                                       // method implements, else 0: an inherent
                                       // method beside a trait's under one key
@@ -492,6 +501,7 @@ public:
             module_global_types:      [],
             overload_func_types:   [],
             overload_func_mangled: [],
+            overload_func_definition: [],
             overload_func_trait:   [],
             overload_func_span:    [],
             overload_func_decl:    [],
@@ -758,6 +768,7 @@ public:
         const new_pos: u32 = this.overload_func_types.length() as u32;
         this.overload_func_types.push(func_type_ref);
         this.overload_func_mangled.push(symbol.id);
+        this.overload_func_definition.push(DefId::invalid());
         this.overload_func_trait.push(trait_sym);
         this.overload_func_span.push(span);
         this.overload_func_decl.push(decl);
@@ -809,6 +820,15 @@ public:
     entry_trait(&this, id: OverloadId) -> DefId {
         if (!id.is_valid()) { return DefId::invalid(); }
         return this.overload_func_trait[this.slot_of(id)];
+    }
+
+    /// The definition whose body entry `id` runs: the one it was registered
+    /// for, or the one it is its owner's copy of - a trait's default method
+    /// is one definition, however many types take it.  Invalid for an entry
+    /// registered with neither, and for an invalid id.
+    entry_definition(&this, id: OverloadId) -> DefId {
+        if (!id.is_valid()) { return DefId::invalid(); }
+        return this.overload_func_definition[this.slot_of(id)];
     }
 
     /// The arguments entry `id`'s declaration implements `entry_trait` with;
@@ -1443,8 +1463,16 @@ public:
             if (!func.resolved_return_type.is_valid()) { continue; }
             mut spec_args: [TypeRef] = [];
             spec_args.append(&func.spec_type_args);
+            // A copy is the owner's method for the definition it stands for.
+            // A specialization of a generic method is that definition AND
+            // its own type arguments, an instance the index does not hold,
+            // whether or not its symbol carries those arguments.
+            const instance: boolean = func.spec_type_args.length() > 0
+                || (method.spec_of != null && DeclarationNode::method_of(method.spec_of).func != null
+                    && DeclarationNode::fn_of(DeclarationNode::method_of(method.spec_of).func).generic_params.length() > 0);
             const entry: OverloadId = this.register_method(owner, type_sym, MethodRegistration {
                 definition:   func.def,
+                copy_of:      if (instance) { DefId::invalid() } else { func.copy_of },
                 name:         func.name,
                 signature:    arena.get_function(func.resolved_return_type, param_types, func.is_variadic),
                 returned:     func.resolved_return_type,
@@ -1464,21 +1492,13 @@ public:
             // a call sema or mono binds to it - reads the symbol and
             // signature registration wrote, and mangles nothing.
             func.set_overload_entry(entry);
-            // A copy is the owner's method for the definition it stands for.
-            // A specialization of a generic method is that definition AND
-            // its own type arguments, an instance this table does not hold,
-            // whether or not its symbol carries those arguments.
-            const instance: boolean = method.spec_of != null && DeclarationNode::method_of(method.spec_of).func != null
-                && DeclarationNode::fn_of(DeclarationNode::method_of(method.spec_of).func).generic_params.length() > 0;
-            if (func.copy_of.is_valid() && func.spec_type_args.length() == 0 && !instance && entry.is_valid()) {
-                this.copy_entries.insert(this.copy_key(owner, func.copy_of), entry);
-            }
         }
     }
 
     /// Register one method of `owner`, registered under the name
     /// `type_sym`, in the family of its name; its entry, kept as its
-    /// definition's.  A method with a link symbol is linked by it; any other
+    /// definition's, or as the owner's copy of the definition it is a copy
+    /// of.  A method with a link symbol is linked by it; any other
     /// has its symbol mangled from its owner, the trait it implements with
     /// `trait_args`, its name, receiver, parameters and return.
     register_method(mut &this, owner: TypeRef, type_sym: SymbolStr, method: MethodRegistration,
@@ -1512,6 +1532,10 @@ public:
                 method.declaration, intern, arena);
         }
         const entry: OverloadId = this.keep_def_entry(method.definition, registered);
+        if (entry.is_valid() && method.copy_of.is_valid()) {
+            this.copy_entries.insert(this.copy_key(owner, method.copy_of), entry);
+            this.overload_func_definition[this.slot_of(entry)] = method.copy_of;
+        }
         if (entry.is_valid() && method.origin_trait.is_valid() && !trait_args.is_empty()) {
             mut kept: [TypeRef] = [];
             kept.append(trait_args);
@@ -1885,6 +1909,7 @@ public:
             const slot: i64 = this.defs.slot(def);
             while (this.def_entries.length() <= slot) { this.def_entries.push(OverloadId::invalid()); }
             this.def_entries[slot] = entry;
+            this.overload_func_definition[this.slot_of(entry)] = def;
         }
         return entry;
     }
