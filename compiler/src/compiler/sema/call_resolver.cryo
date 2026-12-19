@@ -2994,7 +2994,7 @@ type struct CallResolver {
                 offered.push(parameters);
             }
         }
-        this.diag.methods().no_overload(&this.written_method_call(call, member), call_e.span, recv, &offered, &given);
+        this.diag.methods().no_overload(this.written_method_call(call, member).name, call_e.span, recv, &offered, &given);
     }
 
     /// Per-argument type checking for an instance method call.  Gathers same-named
@@ -3798,14 +3798,7 @@ type struct CallResolver {
         if (!recv.is_valid()) { return false; }
         if (visitor.receiver_implements(recv, member.resolved_trait)) { return true; }
         if (!this.state.in_symbolic_check) {
-            const shown: string = this.ctx.type_resolver.message_display(visitor.receiver_subject(recv));
-            const trait_name: string = this.intern.shown(this.ctx.defs.leaf_of(member.resolved_trait));
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
-                fmt::format("`%s` does not implement `%s`", shown, trait_name));
-            d = d.at_with_label(member.object.span,
-                fmt::format("`<=>` compares through `%s::compare`; no `implement trait %s for %s` selects an implementation here",
-                    trait_name, trait_name, shown));
-            this.ctx.emit_diagnostic(d);
+            visitor.operator_refusals().not_ordered(visitor.receiver_subject(recv), member.resolved_trait, member.object.span);
         }
         return false;
     }
@@ -4907,19 +4900,14 @@ type struct CallResolver {
     /// of the clause no bound of the body gives.
     report_clause_not_in_scope(mut &this, block: ImplBlock*, owner_inst: TypeRef, member: MemberAccessExpr*,
                                unmet: const TraitRef*, subject: TypeRef) -> void {
-        const trait_shown: string = this.intern.resolve(this.ctx.defs.leaf_of(block.trait_def).spelling());
-        const owner_shown: string = this.ctx.type_resolver.message_display(owner_inst);
-        const subject_shown: string = this.ctx.type_resolver.message_display(subject);
         mut view: TypeSubstitution = this.impl_view(block, owner_inst);
-        const bound_shown: string = this.trait_checker().trait_as_required(unmet, &view, subject);
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
-            fmt::format("the trait `%s` is not implemented for `%s`", trait_shown, owner_shown));
-        diag = diag.at_with_label(member.member_span, fmt::format("`%s` is delivered by an implementation of `%s` that requires `%s: %s`",
-            this.intern.resolve(member.member), trait_shown, subject_shown, bound_shown));
-        diag = diag.with_note(fmt::format("no bound of this body gives `%s: %s`, so not every copy of it has the method",
-            subject_shown, bound_shown));
-        this.ctx.emit_diagnostic(this.binding.with_bound_fix(diag, this.arena.generic_param_or_null(subject),
-            subject_shown, bound_shown, Applicability::MachineApplicable));
+        const bound: UnmetBound = UnmetBound {
+            subject: subject, trait_def: unmet.definition(), trait_shown: this.trait_checker().trait_as_required(unmet, &view, subject), span: unmet.span,
+        };
+        this.ctx.emit_diagnostic(this.binding.with_bound_fix(
+            this.diag.methods().undelivered_in_body(member.member, owner_inst, block.trait_def, &bound, member.member_span),
+            this.arena.generic_param_or_null(subject), this.ctx.type_resolver.message_display(subject), bound.trait_shown,
+            Applicability::MachineApplicable));
     }
 
     /// The first bound of `block`'s where-clause that the bounds in scope of
@@ -5941,29 +5929,17 @@ type struct CallResolver {
         const checker: TraitChecker = this.trait_checker();
         const refused: mut ImplBlock* = checker.diagnose_method_bounds_failure(lookup_ref, member.member);
         if (refused != null) {
-            const trait_str: string = this.ctx.type_resolver.message_display(
-                this.ctx.decl_index.type_of_def(refused.trait_def));
-            mut diag: Diagnostic = Diagnostic::error(
-                ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
-                f"the trait `{trait_str}` is not implemented for `{type_display}`");
-            diag = diag.at(primary_span);
             // The note names the bound of the implementation's where-clause
             // the receiver does not meet, as its own type is spelled.
             mut bindings: TypeSubstitution = TypeSubstitution::empty();
             mut unmet_subject: TypeRef = TypeRef::invalid();
             const unmet: const TraitRef* = checker.unmet_impl_bound(refused, lookup_ref, &bindings, &unmet_subject);
-            if (unmet != null) {
-                const subject_shown: string = this.ctx.type_resolver.message_display(unmet_subject);
-                const bound_shown: string = checker.trait_as_required(unmet, &bindings, unmet_subject);
-                diag = diag.with_note(
-                    f"the implementation of `{trait_str}` for this type requires `{subject_shown}: {bound_shown}`, which is not satisfied");
-            } else {
-                diag = diag.with_note(
-                    f"the impl of `{trait_str}` for this type has a where-clause that this specialization does not satisfy");
-            }
-            diag = diag.help(
-                f"method `{method_name}` belongs to trait `{trait_str}`; ensure the type arguments satisfy the impl's bounds");
-            this.ctx.emit_diagnostic(diag);
+            const bound: Option<UnmetBound> = if (unmet == null) { Option::None } else {
+                Option::Some(UnmetBound {
+                    subject: unmet_subject, trait_def: unmet.definition(), trait_shown: checker.trait_as_required(unmet, &bindings, unmet_subject), span: unmet.span,
+                })
+            };
+            this.ctx.emit_diagnostic(this.diag.methods().undelivered(member.member, lookup_ref, refused.trait_def, &bound, primary_span));
             return TypeRef::invalid();
         }
         if (this.try_diagnose_method_bound_failure(obj_type, member_e, member)) { return TypeRef::invalid(); }

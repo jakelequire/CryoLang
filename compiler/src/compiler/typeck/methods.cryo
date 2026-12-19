@@ -26,6 +26,7 @@ import compiler::resolver::res::{ DefId };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::typeck::aggregates::{ AggregateRefusals };
 import compiler::typeck::signatures::{ CallRefusals };
+import compiler::typeck::type_arguments::{ UnmetBound };
 import compiler::types::{ TypeKind };
 import compiler::types::checker::{ TypeChecker };
 import compiler::types::trait_checker::{ TraitChecker };
@@ -195,16 +196,16 @@ type struct MethodRefusals {
         this.ctx.emit_diagnostic(diag);
     }
 
-    /// Refuse (E0214) `call`, the whole of it at `span`, on a value of type
-    /// `owner`, whose arguments, of types `given`, none of the methods of
-    /// the name takes, their parameters being `offered`.  Nothing is refused
-    /// where an argument names no one type: there is nothing to judge.
-    no_overload(&this, call: &WrittenMethodCall, span: SourceSpan, owner: TypeRef, offered: &[[TypeRef]], given: &[TypeRef]) -> void {
+    /// Refuse (E0214) the call at `span` of a method `name` on a value of
+    /// type `owner`, whose arguments, of types `given`, none of the methods
+    /// of the name takes, their parameters being `offered`.  Nothing is
+    /// refused where an argument names no one type: there is nothing to judge.
+    no_overload(&this, name: SymbolStr, span: SourceSpan, owner: TypeRef, offered: &[[TypeRef]], given: &[TypeRef]) -> void {
         for (mut i: i64 = 0; i < given.length(); i++) {
             if (!this.checker.arg_type_names_one_type(given[i])) { return; }
         }
         const calls: CallRefusals = CallRefusals { ctx: this.ctx, checker: this.checker };
-        const leaf: string = this.ctx.resolve_str(call.name);
+        const leaf: string = this.ctx.resolve_str(name);
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH,
             fmt::format("no overload of `%s` accepts these arguments", leaf));
         diag = diag.at_with_label(span, f"no `{leaf}` on `{this.shown(owner)}` takes `{calls.parameter_list(given)}`");
@@ -280,6 +281,37 @@ type struct MethodRefusals {
         }
         const help: string = traits.bound_failure_help(concrete, trait_def, trait_shown, shown, "");
         return if (help != "") { diag.help(help) } else { diag };
+    }
+
+    /// The refusal (E0358) of the method `name`, written at `span`, that an
+    /// implementation of `given_by` gives a value of type `owner` only under
+    /// a where-clause it does not meet: by `unmet`, where that is known.
+    undelivered(&this, name: SymbolStr, owner: TypeRef, given_by: DefId, unmet: &Option<UnmetBound>, span: SourceSpan) -> Diagnostic {
+        const trait_shown: string = this.shown(this.ctx.decl_index.type_of_def(given_by));
+        const owner_shown: string = this.shown(owner);
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
+            f"the trait `{trait_shown}` is not implemented for `{owner_shown}`").at(span);
+        return diag.with_note(match (unmet) {
+            Option::Some(bound) => {
+                f"the implementation of `{trait_shown}` for this type requires `{this.shown(bound.subject)}: {bound.trait_shown}`, which is not satisfied"
+            }
+            Option::None        => {
+                f"the impl of `{trait_shown}` for this type has a where-clause that this specialization does not satisfy"
+            }
+        }).help(f"method `{this.ctx.resolve_str(name)}` belongs to trait `{trait_shown}`; ensure the type arguments satisfy the impl's bounds");
+    }
+
+    /// The refusal (E0358) of the method `name`, written at `span`, that an
+    /// implementation of `given_by` gives a value of type `owner` only where
+    /// `unmet` holds, which no bound of the body says: not every copy of the
+    /// body has the method.
+    undelivered_in_body(&this, name: SymbolStr, owner: TypeRef, given_by: DefId, unmet: &UnmetBound, span: SourceSpan) -> Diagnostic {
+        const trait_shown: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(given_by));
+        const required: string = f"{this.shown(unmet.subject)}: {unmet.trait_shown}".into_raw();
+        return Diagnostic::error(ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
+            f"the trait `{trait_shown}` is not implemented for `{this.shown(owner)}`")
+            .at_with_label(span, f"`{this.ctx.resolve_str(name)}` is delivered by an implementation of `{trait_shown}` that requires `{required}`")
+            .with_note(f"no bound of this body gives `{required}`, so not every copy of it has the method");
     }
 
     /// Refuse (E0358) to call `name`, a static function of `owner`, through

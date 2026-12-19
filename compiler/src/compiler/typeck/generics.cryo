@@ -58,9 +58,12 @@ type struct GenericFunction {
     definition:  DefId;
     name:        string;
     declared:    SourceSpan;
-    /// Its type parameters, and their names.
+    /// Its type parameters, and their names: those it declares, then those
+    /// its implementation lends it.
     variables:   [TypeRef];
     names:       [string];
+    /// How many it declares.
+    declared_count: i64;
     /// How many of them have no default.
     required:    i64;
     /// The types of its parameters, a method's receiver left out, and of its
@@ -136,6 +139,7 @@ implement struct BodyChecker {
     generic_as_seen(&this, called: CalledFunction, item: &HirOwner, signature: &HirSignature, scope: mut &ResolutionContext, seen: &HeadUnifier,
                     parameters: [TypeRef], result: TypeRef) -> GenericFunction {
         const variables: [TypeRef] = this.ctx.type_resolver.bind_written_generics(&signature.generics, scope);
+        const declared_count: i64 = variables.length();
         scope.symbolic_no_demand = true;
         mut names: [string] = [];
         mut required: i64 = 0;
@@ -160,10 +164,36 @@ implement struct BodyChecker {
         for (mut i: i64 = 0; i < item.item.directives.length(); i++) { if (item.item.directives[i].is("implicit")) { is_implicit = true; } }
         return GenericFunction {
             called: called, definition: item.item.definition, name: this.ctx.resolve_str(item.item.name), declared: item.item.name_span,
-            variables: variables, names: names, required: required, parameters: parameters, result: result, bounds: bounds, owned: owned,
+            variables: variables, names: names, declared_count: declared_count, required: required, parameters: parameters, result: result, bounds: bounds, owned: owned,
             callable: this.callable_bounds(item, scope, seen), is_method: signature.receiver.is_receiver(), is_implicit: is_implicit,
             waits: signature.is_async || signature.is_variadic || !result.is_valid(),
         };
+    }
+
+    /// Lend `function_`, a method the implementation `holder` writes in
+    /// `scope`, the parameters `lent` of the implementation, which only its
+    /// trait's arguments name: a call binds them as the method's own, and
+    /// holds them to the implementation's bounds on them.  `seen` says what
+    /// its other parameters stand for.
+    lend_parameters(&this, function_: mut &GenericFunction, holder: &HirOwner, lent: &[TypeRef], scope: &ResolutionContext, seen: &HeadUnifier) -> void {
+        for (mut i: i64 = 0; i < lent.length(); i++) {
+            function_.variables.push(lent[i]);
+            function_.names.push(this.ctx.type_resolver.message_display(lent[i]));
+            function_.required = function_.variables.length();
+        }
+        const written: [HeadBound] = this.ctx.type_resolver.written_bounds(this.program, holder, scope);
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            if (!lent.contains(&written[i].subject)) { continue; }
+            mut arguments: [TypeRef] = [];
+            mut associated: [TypeRef] = [];
+            for (mut k: i64 = 0; k < written[i].trait_arguments.length(); k++) { arguments.push(seen.resolved(written[i].trait_arguments[k])); }
+            for (mut k: i64 = 0; k < written[i].associated.length(); k++) { associated.push(seen.resolved(written[i].associated[k])); }
+            function_.bounds.push(HeadBound {
+                subject: written[i].subject, definition: written[i].definition, trait_arguments: arguments, associated: associated,
+                span: written[i].span, trait_span: written[i].trait_span,
+            });
+            function_.owned.push("");
+        }
     }
 
     /// The callable bounds of the where-clause of `item`, read in `scope`.
@@ -435,11 +465,23 @@ implement struct BodyChecker {
                 return TypeArguments::Refused;
             }
             if (!found.all_bound()) {
-                if (given.contains(&TypeRef::invalid())) { return TypeArguments::Waits; }
+                if (given.contains(&TypeRef::invalid())) {
+                    // A `[]` that nothing says the type of is itself refused.
+                    const is_refused: boolean = !this.is_open && !function_.is_method && this.lacks_only_arrays(arguments, given);
+                    return if (is_refused) { TypeArguments::Refused } else { TypeArguments::Waits };
+                }
                 // A method's parameter left open in a generic body is each
                 // copy's to bind, and an argument that does not fit is that
                 // parameter's to refuse.
                 if (function_.is_method && (this.is_open || found.unjudged || !this.takes_its_own(function_, given))) { return TypeArguments::Waits; }
+                // One its implementation lends, which the method never names,
+                // is nothing's to bind.
+                mut named: [TypeRef] = [];
+                this.ctx.type_arena.generic_params_in(function_.result, &named);
+                for (mut i: i64 = 0; i < function_.parameters.length(); i++) { this.ctx.type_arena.generic_params_in(function_.parameters[i], &named); }
+                for (mut i: i64 = function_.declared_count; i < found.bindings.length(); i++) {
+                    if (!found.bindings[i].is_valid() && !named.contains(&function_.variables[i])) { return TypeArguments::Waits; }
+                }
                 if (arguments.is_empty() && function_.is_implicit && !expected.is_valid()) {
                     this.type_arguments().implicit_without_expected(&use);
                 } else if (arguments.is_empty() || function_.is_method) {
@@ -466,6 +508,12 @@ implement struct BodyChecker {
             }
         }
         return TypeArguments::Bound(bound);
+    }
+
+    /// Whether each of `arguments` with no type in `given` is a `[]`.
+    private lacks_only_arrays(&this, arguments: &[HirExpressionId], given: &[TypeRef]) -> boolean {
+        for (mut i: i64 = 0; i < given.length(); i++) { if (!given[i].is_valid() && !this.is_empty_array(arguments[i])) { return false; } }
+        return true;
     }
 
     /// Whether each parameter of `function_` that names no type parameter of
@@ -546,14 +594,26 @@ implement struct BodyChecker {
     /// leaves the use.
     private not_given(&this, function_: &GenericFunction, at: i64, asked: &HeadBound, known: &HeadUnifier) -> BoundsAnswer {
         const bound: &HeadBound = &function_.bounds[at];
-        const unmet: UnmetBound = UnmetBound {
-            subject: asked.subject, trait_def: bound.definition, trait_shown: this.trait_as_asked(bound, known, asked.subject), span: bound.trait_span,
-        };
+        const unmet: UnmetBound = this.unmet(bound, asked, known);
         if (this.ctx.type_arena.contains_projection(bound.subject)) { return BoundsAnswer::Undecided; }
-        if (!function_.is_method || this.names_own(function_, bound.subject)) { return BoundsAnswer::Ungiven(unmet); }
+        // The other front end judges a bound on a lent parameter on no type
+        // over the body's.
+        for (mut i: i64 = function_.declared_count; i < function_.variables.length(); i++) {
+            if (bound.subject == function_.variables[i]) { return BoundsAnswer::Undecided; }
+        }
+        if (!function_.is_method || this.is_on_own(function_, bound)) { return BoundsAnswer::Ungiven(unmet); }
         const is_lacking: boolean = !Str::new(function_.owned[at]).is_empty() && asked.trait_arguments.is_empty()
             && this.ctx.type_arena.kind_of(asked.subject) == TypeKind::GenericParam && !this.is_of_implementation(function_.definition);
         return if (is_lacking) { BoundsAnswer::Lacking(function_.owned[at], unmet) } else { BoundsAnswer::Undecided };
+    }
+
+    /// Whether `bound` of `function_` is on a type parameter of its own, or
+    /// asks of another a trait at one: `K: Borrow<Q>` on a method's `Q`.
+    private is_on_own(&this, function_: &GenericFunction, bound: &HeadBound) -> boolean {
+        if (this.names_own(function_, bound.subject)) { return true; }
+        for (mut i: i64 = 0; i < bound.trait_arguments.length(); i++) { if (this.names_own(function_, bound.trait_arguments[i])) { return true; } }
+        for (mut i: i64 = 0; i < bound.associated.length(); i++) { if (this.names_own(function_, bound.associated[i])) { return true; } }
+        return false;
     }
 
     /// Whether an `implement` block holds the method `definition`, whose
@@ -589,10 +649,8 @@ implement struct BodyChecker {
                 continue;
             }
             if (this.has_trait(function_, bound, &asked)) { continue; }
-            const unmet: UnmetBound = UnmetBound {
-                subject: asked.subject, trait_def: bound.definition, trait_shown: this.trait_as_asked(bound, &known, asked.subject), span: bound.trait_span,
-            };
-            if (!function_.is_method || this.names_own(function_, bound.subject)) { return BoundsAnswer::Unmet(unmet); }
+            const unmet: UnmetBound = this.unmet(bound, &asked, &known);
+            if (!function_.is_method || this.is_on_own(function_, bound)) { return BoundsAnswer::Unmet(unmet); }
             if (Str::new(function_.owned[i]).is_empty()) { answer = BoundsAnswer::Undecided; continue; }
             return BoundsAnswer::Unavailable(function_.owned[i], unmet);
         }
@@ -612,17 +670,23 @@ implement struct BodyChecker {
         return answer;
     }
 
-    /// `bound` with the parameters `known` binds put in; an argument of the
-    /// trait still open is invalid.
-    private bound_at(&this, bound: &HeadBound, known: &HeadUnifier) -> HeadBound {
+    /// `bound` with the parameters `known` binds put in, its trait's
+    /// arguments as the bounds in scope give them; one still open is invalid.
+    bound_at(&this, bound: &HeadBound, known: &HeadUnifier) -> HeadBound {
         return HeadBound {
             subject:         this.ctx.type_resolver.reduce_projections(known.resolved(bound.subject), false),
             definition:      bound.definition,
-            trait_arguments: this.ctx.type_resolver.settled(&bound.trait_arguments, known),
-            associated:      this.ctx.type_resolver.settled(&bound.associated, known),
+            trait_arguments: this.each_as_bounds_give(this.ctx.type_resolver.settled(&bound.trait_arguments, known)),
+            associated:      this.each_as_bounds_give(this.ctx.type_resolver.settled(&bound.associated, known)),
             span:            bound.span,
             trait_span:      bound.trait_span,
         };
+    }
+
+    private each_as_bounds_give(&this, types: [TypeRef]) -> [TypeRef] {
+        mut given: [TypeRef] = [];
+        for (mut i: i64 = 0; i < types.length(); i++) { given.push(if (types[i].is_valid()) { this.as_bounds_give(types[i]) } else { types[i] }); }
+        return given;
     }
 
     /// Whether the subject of `asked`, which names no type parameter, has
@@ -715,12 +779,28 @@ implement struct BodyChecker {
     /// Whether each of `bounds`, an implementation's whose parameters stand
     /// for what `unifier` binds them to, holds in every copy of the body.
     private are_given(&this, bounds: &[HeadBound], unifier: &HeadUnifier, depth: i32) -> boolean {
+        return this.first_not_given(bounds, unifier, depth).is_none();
+    }
+
+    /// The first of `bounds`, an implementation's as `are_given` takes them,
+    /// that does not hold in every copy of the body.
+    first_not_given(&this, bounds: &[HeadBound], unifier: &HeadUnifier, depth: i32) -> Option<UnmetBound> {
         for (mut i: i64 = 0; i < bounds.length(); i++) {
             if (unifier.is_open(bounds[i].subject)) { continue; }
             const asked: HeadBound = this.bound_at(&bounds[i], unifier);
-            if (this.ctx.type_arena.contains_generic_param(asked.subject) && !this.is_given(&asked, depth)) { return false; }
+            if (this.ctx.type_arena.contains_generic_param(asked.subject) && !this.is_given(&asked, depth)) {
+                return Option::Some(this.unmet(&bounds[i], &asked, unifier));
+            }
         }
-        return true;
+        return Option::None;
+    }
+
+    /// `bound`, which is `asked` where `known` says what its parameters are,
+    /// as one that is not met.
+    unmet(&this, bound: &HeadBound, asked: &HeadBound, known: &HeadUnifier) -> UnmetBound {
+        return UnmetBound {
+            subject: asked.subject, trait_def: bound.definition, trait_shown: this.trait_as_asked(bound, known, asked.subject), span: bound.trait_span,
+        };
     }
 
     /// Whether an implementation for every type, with no where-clause, is of
