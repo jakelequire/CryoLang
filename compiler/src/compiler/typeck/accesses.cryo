@@ -15,7 +15,7 @@ import compiler::hir::ids::{ HirExpressionId };
 import compiler::hir::item::{ HirItemKind };
 import compiler::hir::program::{ HirOwner };
 import compiler::hir::types::{ HirPath, HirSegment };
-import compiler::resolver::decl_index::{ OverloadId };
+import compiler::resolver::decl_index::{ GlobalEntry, OverloadId };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId, FamilyOwner, ResBase };
 import compiler::resolver::symbol_str::{ SymbolStr };
@@ -37,7 +37,7 @@ implement struct BodyChecker {
     // ---- Names ----
 
     /// Check `id`, the path `path`, where a value of type `expected` is
-    /// expected.  One that names no global, no function and no variant waits.
+    /// expected.
     path(mut &this, id: HirExpressionId, path: &HirPath, expected: TypeRef) -> TypeRef {
         match (path.base) {
             ResBase::Def(definition) => {
@@ -46,6 +46,8 @@ implement struct BodyChecker {
             }
             _ => { }
         }
+        const constant: DefId = this.type_constant(path);
+        if (constant.is_valid()) { return this.constant_value(id, path, constant); }
         match (this.named_function(path)) {
             Option::Some(named) => { return this.function_value(id, path, &named, expected); }
             Option::None        => { }
@@ -54,7 +56,38 @@ implement struct BodyChecker {
             Option::Some(named) => { return this.variant_value(id, path, &named, expected); }
             Option::None        => { }
         }
-        return if (this.refuse_unknown_variant(id, path)) { TypeRef::invalid() } else { this.wait(id, "path") };
+        return if (this.refuse_unknown_variant(id, path)) { TypeRef::invalid() } else { this.method_value(id, path, expected) };
+    }
+
+    /// The constant a type declares that `path` names; invalid where it names
+    /// anything else.
+    type_constant(&this, path: &HirPath) -> DefId {
+        if (path.relative.length() != 1) { return DefId::invalid(); }
+        const owner: DefId = match (path.base) {
+            ResBase::Def(_) => { this.ctx.decl_index.def_of(this.declared_by(path), this.ctx.type_arena) }
+            _               => { this.ctx.const_table.type_constant_owner(path.base) }
+        };
+        return this.ctx.const_table.type_constant(owner, path.relative[0].name);
+    }
+
+    /// Check `id`, the path `path` of `constant`, which a type declares.
+    private constant_value(mut &this, id: HirExpressionId, path: &HirPath, constant: DefId) -> TypeRef {
+        const entry: GlobalEntry = this.ctx.decl_index.global_entry_of_def(constant);
+        if (!entry.type_ref.is_valid() || !path.arguments.is_empty() || !path.relative[0].arguments.is_empty()) { return this.wait(id, "path"); }
+        match (this.owner_defining(constant)) {
+            Option::Some(declared) => {
+                match (&declared.item.kind) {
+                    HirItemKind::Global(written) => {
+                        this.members().hidden_constant(path.relative[0].name, this.ctx.decl_index.type_of_def(entry.owner), written.visibility,
+                            entry.declared_in, this.owner.expression(id).span);
+                    }
+                    _ => { }
+                }
+            }
+            Option::None => { }
+        }
+        this.results.members.insert(id.index, MemberAnswer::Constant(constant));
+        return entry.type_ref;
     }
 
     // ---- Members ----
