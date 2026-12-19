@@ -22,7 +22,7 @@ import compiler::hir::item::{ HirItemKind, HirSignature };
 import compiler::hir::origin::{ HirOrigin };
 import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
 import compiler::resolver::symbol_str::{ SymbolStr };
-import compiler::typeck::{ BodyRefusals, CallableBound, DeclaredType, GivenTo, LiteralRules, TypeckResults, WaitingExpression };
+import compiler::typeck::{ BodyRefusals, CallableBound, DeclaredType, DeclaredValue, GivenTo, LiteralRules, TypeckResults, WaitingExpression };
 import compiler::types::{ TypeKind };
 import compiler::types::checker::{ TypeChecker };
 import compiler::types::hir_resolver;
@@ -30,6 +30,15 @@ import compiler::types::resolver::{ ResolutionContext };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
 import std::collections::string::{ String };
+
+/// When a body of a module is checked: after those whose types it may read.
+type enum CheckedWhen with [Eq] {
+    /// A value whose global has no written type: it is the value's.
+    Values;
+    /// A body that decides its function's result.
+    Results;
+    Others;
+}
 
 type struct BodyChecker {
     ctx:      mut CompilationContext*;
@@ -87,42 +96,46 @@ type struct BodyChecker {
                 Option::None => { }
             }
         }
+        BodyChecker::defaults(ctx, program, &checker, &checked);
         return checked;
     }
 
     private static module_bodies(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, module_: &HirModule,
                                  checked: mut &[TypeckResults]) -> void {
-        // A caller reads the result such a body decides.
-        BodyChecker::bodies_where(ctx, program, checker, module_, true, checked);
-        BodyChecker::bodies_where(ctx, program, checker, module_, false, checked);
+        // A body reads the type such a value decides, and a caller the
+        // result such a body does.
+        BodyChecker::bodies_at(ctx, program, checker, module_, CheckedWhen::Values, checked);
+        BodyChecker::bodies_at(ctx, program, checker, module_, CheckedWhen::Results, checked);
+        BodyChecker::bodies_at(ctx, program, checker, module_, CheckedWhen::Others, checked);
     }
 
-    /// Check each body of `module_` that decides its function's result,
-    /// and give the function the signature that waited for it; or, where
-    /// not `decides`, each of the others.
-    private static bodies_where(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, module_: &HirModule,
-                                decides: boolean, checked: mut &[TypeckResults]) -> void {
+    /// Check each body of `module_` that is checked at `when`.  One that
+    /// decides its function's result gives the function the signature that
+    /// waited for it.
+    private static bodies_at(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, module_: &HirModule,
+                             when: CheckedWhen, checked: mut &[TypeckResults]) -> void {
         for (mut i: i64 = 0; i < module_.items.length(); i++) {
             const id: OwnerId = module_.items[i];
             const members: &Slice<OwnerId> = program.owner(id).item.members();
             mut chosen: [OwnerId] = [];
-            if (BodyChecker::decides_its_result(ctx, program.owner(id)) == decides) { chosen.push(id); }
+            if (BodyChecker::checked_when(ctx, program.owner(id)) == when) { chosen.push(id); }
             for (mut k: i64 = 0; k < members.length(); k++) {
-                if (BodyChecker::decides_its_result(ctx, program.owner(members[k])) == decides) { chosen.push(members[k]); }
+                if (BodyChecker::checked_when(ctx, program.owner(members[k])) == when) { chosen.push(members[k]); }
             }
             if (chosen.is_empty()) { continue; }
             const scope: ResolutionContext = BodyChecker::scope_within(ctx, program, id);
             for (mut k: i64 = 0; k < chosen.length(); k++) {
                 const result: TypeRef = BodyChecker::check(ctx, program, checker, chosen[k], &scope, checked);
-                if (decides && result.is_valid()) { SignatureDeclarations::decide(ctx, program, id, chosen[k], result); }
+                if (when == CheckedWhen::Results && result.is_valid()) { SignatureDeclarations::decide(ctx, program, id, chosen[k], result); }
             }
         }
     }
 
-    private static decides_its_result(ctx: CompilationContext*, owner: &HirOwner) -> boolean {
+    private static checked_when(ctx: CompilationContext*, owner: &HirOwner) -> CheckedWhen {
+        if (BodyChecker::is_untyped_value(&owner.item)) { return CheckedWhen::Values; }
         return match (&owner.item.kind) {
-            HirItemKind::Function(signature) => { OpaqueResult::is_decided_by_body(ctx, owner, &signature) }
-            _                                => { false }
+            HirItemKind::Function(signature) if (OpaqueResult::is_decided_by_body(ctx, owner, &signature)) => { CheckedWhen::Results }
+            _                                                                                              => { CheckedWhen::Others }
         };
     }
 
@@ -140,28 +153,43 @@ type struct BodyChecker {
         };
     }
 
+    /// The check of `id`, whose types are read in `scope`, with nothing
+    /// checked yet.
+    static of(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, id: OwnerId, scope: &ResolutionContext) -> BodyChecker {
+        const owner: &HirOwner = program.owner(id);
+        mut left: [boolean] = [];
+        for (mut i: u32 = 0; i < owner.loop_count; i++) { left.push(false); }
+        mut written_through: [boolean] = [];
+        for (mut i: i64 = 0; i < owner.locals.length(); i++) { written_through.push(false); }
+        return BodyChecker {
+            ctx: ctx, program: program, owner: owner, scope: scope.clone(), returned: TypeRef::invalid(), decides_result: false,
+            returned_as: Option::None, checker: checker, literals: LiteralRules { ctx: ctx },
+            refusals: BodyRefusals { ctx: ctx, checker: checker }, results: TypeckResults::new(id, owner), is_open: false, callable: [],
+            receiver: ReceiverForm::NotReceiver, reached: true, left: left, written_through: written_through, undecided: [], decided_elsewhere: [],
+        };
+    }
+
     /// Check the body of `id`, if it is a function with one, its signature
-    /// read in `scope`; the type it returns, invalid where it is not known.
+    /// read in `scope`, or its value, if it is a global or a constant; the
+    /// type a function returns, invalid where it is not known.
     private static check(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, id: OwnerId,
                          scope: &ResolutionContext, checked: mut &[TypeckResults]) -> TypeRef {
         const owner: &HirOwner = program.owner(id);
-        const body: HirExpressionId = match (owner.body) {
-            Option::Some(written) => { written }
-            Option::None          => { return TypeRef::invalid(); }
-        };
         match (&owner.item.kind) {
+            HirItemKind::Global(declared) => {
+                mut check: BodyChecker = BodyChecker::of(ctx, program, checker, id, scope);
+                check.global(&declared);
+                checked.push(check.results);
+                return TypeRef::invalid();
+            }
             HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => {
-                mut left: [boolean] = [];
-                for (mut i: u32 = 0; i < owner.loop_count; i++) { left.push(false); }
-                mut written_through: [boolean] = [];
-                for (mut i: i64 = 0; i < owner.locals.length(); i++) { written_through.push(false); }
-                mut check: BodyChecker = BodyChecker {
-                    ctx: ctx, program: program, owner: owner, scope: scope.clone(), returned: TypeRef::invalid(), decides_result: false,
-                    returned_as: signature.result,
-                    checker: checker, literals: LiteralRules { ctx: ctx }, refusals: BodyRefusals { ctx: ctx, checker: checker },
-                    results: TypeckResults::new(id, owner), is_open: false, callable: [], receiver: signature.receiver,
-                    reached: true, left: left, written_through: written_through, undecided: [], decided_elsewhere: [],
+                const body: HirExpressionId = match (owner.body) {
+                    Option::Some(written) => { written }
+                    Option::None          => { return TypeRef::invalid(); }
                 };
+                mut check: BodyChecker = BodyChecker::of(ctx, program, checker, id, scope);
+                check.returned_as = signature.result;
+                check.receiver = signature.receiver;
                 check.function(&signature, body);
                 check.opaque_result(&signature);
                 const returned: TypeRef = check.returned;
@@ -188,14 +216,8 @@ type struct BodyChecker {
                 this.parameter_type(parameter, signature.is_variadic && i == signature.parameters.length() - 1);
         }
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
-        // A type over a parameter is made by the body's copies, so none is
-        // asked for here.
-        this.is_open = !this.scope.generic_bindings.is_empty()
-            || this.ctx.type_arena.generic_param_or_null(this.scope.this_type) != null;
-        const was_open: boolean = this.ctx.type_arena.symbolic_no_demand_active;
-        this.scope.symbolic_no_demand = this.is_open;
-        this.ctx.type_arena.set_symbolic_no_demand(this.is_open);
-        if (this.is_open) { this.read_bounds(); }
+        this.read_scope();
+        const was_open: boolean = this.enter_scope();
         const completes: boolean = !this.is_never(this.expression(body, TypeRef::invalid()));
         this.ctx.type_arena.set_symbolic_no_demand(was_open);
         this.refuse_undecided();
@@ -214,6 +236,23 @@ type struct BodyChecker {
         }
         this.refusals.missing_return(f"function `{this.ctx.resolve_str(this.owner.item.name)}`", this.owner.item.span,
             this.returned, last, whole.span);
+    }
+
+    /// Read what the scope lets the types of the body name, and the bounds
+    /// that hold of it.
+    read_scope(mut &this) -> void {
+        this.is_open = !this.scope.generic_bindings.is_empty()
+            || this.ctx.type_arena.generic_param_or_null(this.scope.this_type) != null;
+        this.scope.symbolic_no_demand = this.is_open;
+        if (this.is_open) { this.read_bounds(); }
+    }
+
+    /// Ask for no instance of a type over a parameter, which the body's
+    /// copies make; whether that was so already.
+    enter_scope(&this) -> boolean {
+        const was_open: boolean = this.ctx.type_arena.symbolic_no_demand_active;
+        this.ctx.type_arena.set_symbolic_no_demand(this.is_open);
+        return was_open;
     }
 
     /// The type the body sees a parameter as.  A receiver borrowed is seen
@@ -302,23 +341,31 @@ type struct BodyChecker {
     /// of the same type.
     private let_statement(mut &this, span: SourceSpan, origin: HirOrigin, pattern: HirPatternId, annotation: Option<HirTypeId>,
                           initializer: Option<HirExpressionId>) -> TypeRef {
-        // One written `implement Trait` is the type of its value.
-        const opaque: Option<&[HirTypeId]> = this.opaque_traits(annotation);
-        const typed_as: Option<HirTypeId> = if (opaque.is_some()) { Option::None } else { annotation };
-        const bound: Option<HirLocalId> = match (&this.owner.pattern(pattern).kind) {
-            HirPatternKind::Binding(local) => { Option::Some(local) }
-            _                              => { Option::None }
-        };
+        match (&this.owner.pattern(pattern).kind) {
+            HirPatternKind::Binding(local) => {
+                const value: DeclaredValue = this.declared_value(this.owner.local(local).name, span, origin, annotation, initializer);
+                this.results.locals[local.index as i64] = value.held;
+                return value.given;
+            }
+            _ => { }
+        }
+        const value: DeclaredValue = this.initial_value(GivenTo::Destructure, annotation, initializer);
+        match (initializer) {
+            Option::Some(taken) => { this.take_apart(taken, pattern, if (annotation.is_some()) { value.held } else { value.given }, span); }
+            Option::None        => { }
+        }
+        return value.given;
+    }
+
+    /// Check `initializer`, given where a value of the type `typed_as` is
+    /// declared: the value's type, and the one declared.
+    private initial_value(mut &this, given_to: GivenTo, typed_as: Option<HirTypeId>, initializer: Option<HirExpressionId>) -> DeclaredValue {
         const declared: DeclaredType = DeclaredType {
             named: match (typed_as) {
                 Option::Some(type_) => { this.written_type(type_) }
                 Option::None        => { TypeRef::invalid() }
             },
-            written: typed_as, due_to: this.written_at(typed_as),
-            given_to: match (bound) {
-                Option::Some(local) => { GivenTo::Local(this.ctx.resolve_str(this.owner.local(local).name)) }
-                Option::None        => { GivenTo::Destructure }
-            },
+            written: typed_as, due_to: this.written_at(typed_as), given_to: given_to,
         };
         const undecided: i64 = this.undecided.length();
         const given: TypeRef = match (initializer) {
@@ -327,40 +374,41 @@ type struct BodyChecker {
         };
         // A type written that is not known may be what says a value's.
         if (typed_as.is_some() && !declared.named.is_valid()) { this.leave_undecided(undecided); }
-        match (bound) {
-            Option::Some(local) => {
-                mut held: TypeRef = if (typed_as.is_some()) { declared.named } else { given };
-                match (opaque) {
-                    Option::Some(traits) => {
-                        this.opaque_local(this.owner.local(local).name, traits, given, this.written_at(annotation));
-                        if (this.ctx.type_arena.kind_of(given) == TypeKind::Void) { held = TypeRef::invalid(); }
-                    }
-                    Option::None         => { }
-                }
-                if (annotation.is_none()) {
-                    const name: SymbolStr = this.owner.local(local).name;
-                    match (initializer) {
-                        Option::Some(value) => {
-                            // The iterator a `for` loop holds.
-                            if (origin == HirOrigin::ForIn) { held = this.loop_iterator(value, given); }
-                            if (this.ctx.type_arena.kind_of(given) == TypeKind::Void) {
-                                this.refusals.valueless_local(name, this.written_value(value).owned, span);
-                                held = TypeRef::invalid();
-                            }
-                        }
-                        Option::None => { this.refusals.untyped_local(name, span); }
-                    }
-                }
-                this.results.locals[local.index as i64] = held;
+        return DeclaredValue { given: given, held: declared.named };
+    }
+
+    /// Check the declaration of `name` at `span`, a local's, a global's or a
+    /// constant's.  With no annotation its type is its initializer's, and
+    /// none where that gives no value.
+    declared_value(mut &this, name: SymbolStr, span: SourceSpan, origin: HirOrigin, annotation: Option<HirTypeId>,
+                   initializer: Option<HirExpressionId>) -> DeclaredValue {
+        // One written `implement Trait` is the type of its value.
+        const opaque: Option<&[HirTypeId]> = this.opaque_traits(annotation);
+        const typed_as: Option<HirTypeId> = if (opaque.is_some()) { Option::None } else { annotation };
+        const value: DeclaredValue = this.initial_value(GivenTo::Local(this.ctx.resolve_str(name)), typed_as, initializer);
+        const given: TypeRef = value.given;
+        mut held: TypeRef = if (typed_as.is_some()) { value.held } else { given };
+        match (opaque) {
+            Option::Some(traits) => {
+                this.opaque_local(name, traits, given, this.written_at(annotation));
+                if (this.ctx.type_arena.kind_of(given) == TypeKind::Void) { held = TypeRef::invalid(); }
             }
-            Option::None => {
-                match (initializer) {
-                    Option::Some(value) => { this.take_apart(value, pattern, if (annotation.is_some()) { declared.named } else { given }, span); }
-                    Option::None        => { }
+            Option::None         => { }
+        }
+        if (annotation.is_none()) {
+            match (initializer) {
+                Option::Some(written) => {
+                    // The iterator a `for` loop holds.
+                    if (origin == HirOrigin::ForIn) { held = this.loop_iterator(written, given); }
+                    if (this.ctx.type_arena.kind_of(given) == TypeKind::Void) {
+                        this.refusals.valueless_local(name, this.written_value(written).owned, span);
+                        held = TypeRef::invalid();
+                    }
                 }
+                Option::None => { this.refusals.untyped_local(name, span); }
             }
         }
-        return given;
+        return DeclaredValue { given: given, held: held };
     }
 
     /// Where the type `id` is written; nowhere for none.

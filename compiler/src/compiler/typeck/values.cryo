@@ -1,0 +1,205 @@
+/// The values that stand outside a function: those of a module's globals and
+/// constants, of the constants a type declares, and the default values of a
+/// struct's fields.
+///
+/// A global with no written type is of its value's type, which every body
+/// that reads it needs: a module's are checked before its other values and
+/// its bodies, in the order they are written.  A field's default is checked
+/// once, where the struct declares it and in the struct's own parameters,
+/// and only when a struct literal leaves the field to it.
+
+namespace compiler::typeck::values;
+
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::expression::{ HirArray, HirExpressionKind };
+import compiler::hir::ids::{ HirExpressionId, OwnerId };
+import compiler::hir::item::{ HirField, HirGlobal, HirItem, HirItemKind };
+import compiler::hir::origin::{ HirOrigin };
+import compiler::hir::program::{ HirModule, HirProgram };
+import compiler::resolver::{ DefId };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::typeck::{ BodyChecker, Coercion, DeclaredType, GivenTo, TypeckResults };
+import compiler::types::{ TypeKind, TypeRef };
+import compiler::types::checker::{ TypeChecker };
+
+/// What a declaration with an initializer binds: the type of the value
+/// given, and the one its name has.
+type struct DeclaredValue {
+    given: TypeRef;
+    held:  TypeRef;
+}
+
+/// The default value of one field, which a struct literal leaves to it.
+type struct WantedDefault with [Eq] {
+    owner: OwnerId;
+    field: i64;
+}
+
+implement struct BodyChecker {
+    // ---- Globals and constants ----
+
+    /// Whether `item` is a global or a constant with no written type.
+    static is_untyped_value(item: &HirItem) -> boolean {
+        return match (&item.kind) {
+            HirItemKind::Global(declared) => { declared.global_type.is_none() }
+            _                             => { false }
+        };
+    }
+
+    /// Check the value `declared` holds.  One with no written type is
+    /// registered with its value's, for what reads it.
+    global(mut &this, declared: &HirGlobal) -> void {
+        const item: &HirItem = &this.owner.item;
+        if (declared.global_type.is_some() && declared.initializer.is_none()) { return; }
+        const value: DeclaredValue = this.declared_value(item.name, item.span, HirOrigin::Written, declared.global_type, declared.initializer);
+        if (declared.global_type.is_some()) {
+            this.refuse_undecided();
+            return;
+        }
+        if (!value.held.is_valid() || !this.undecided.is_empty() || !this.results.waiting.is_empty()) {
+            this.leave_undecided(0);
+            this.ctx.decl_index.mark_value_waiting(item.definition);
+            return;
+        }
+        const parent: DefId = this.ctx.defs.parent_of(item.definition);
+        const is_of_type: boolean = this.program.holder_of(this.results.owner).is_some();
+        this.ctx.decl_index.register_global(item.definition, item.name, value.held, this.ctx.intern(item.span.file),
+            this.ctx.declaring_module(item.definition), false, if (is_of_type) { parent } else { DefId::invalid() });
+        this.ctx.decl_index.set_decl_visibility(item.definition, declared.visibility);
+    }
+
+    /// Refuse (E0201) `id`, which reads the value `definition`, declared
+    /// with no type, before that value is checked.  Any other whose type is
+    /// not known waits or was refused itself, and leaves `id` waiting.
+    unknown_value(mut &this, id: HirExpressionId, definition: DefId, shown: string) -> TypeRef {
+        const is_untyped: boolean = match (this.owner_defining(definition)) {
+            Option::Some(declared) => { BodyChecker::is_untyped_value(&declared.item) }
+            Option::None           => { false }
+        };
+        if (!is_untyped || this.ctx.decl_index.value_waits(definition)) { return this.wait(id, "path"); }
+        this.members().no_value(shown, this.owner.expression(id).span);
+        return TypeRef::invalid();
+    }
+
+    // ---- The default values of fields ----
+
+    /// Check the default of each field that a struct literal in `checked`,
+    /// or in such a default, leaves to it, and add what was decided.
+    static defaults(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, checked: mut &[TypeckResults]) -> void {
+        mut wanted: [WantedDefault] = [];
+        for (mut i: i64 = 0; i < checked.length(); i++) { BodyChecker::add_wanted(ctx, program, &checked[i], &wanted); }
+        mut structs: [BodyChecker] = [];
+        for (mut i: i64 = 0; i < wanted.length(); i++) {
+            mut at: i64 = 0;
+            while (at < structs.length() && structs[at].results.owner != wanted[i].owner) { at++; }
+            if (at == structs.length()) {
+                structs.push(BodyChecker::of(ctx, program, checker, wanted[i].owner, &BodyChecker::scope_within(ctx, program, wanted[i].owner)));
+                structs[at].read_scope();
+            }
+            BodyChecker::enter_module_of(ctx, program, wanted[i].owner);
+            structs[at].field_default(wanted[i].field);
+            BodyChecker::add_wanted(ctx, program, &structs[at].results, &wanted);
+        }
+        while (!structs.is_empty()) {
+            const done: BodyChecker = structs.pop().unwrap();
+            checked.push(done.results);
+        }
+    }
+
+    /// Add to `wanted` the defaults the literals in `results` leave fields
+    /// to, each once.
+    private static add_wanted(ctx: CompilationContext*, program: &HirProgram, results: &TypeckResults, wanted: mut &[WantedDefault]) -> void {
+        for (mut i: i64 = 0; i < results.expressions.length(); i++) {
+            const at: u32 = i as u32;
+            match (results.defaulted.get_reference(&at)) {
+                Option::Some(fields) => {
+                    const base: TypeRef = ctx.type_arena.inst_generic_base(results.expressions[i]);
+                    const built: DefId = ctx.decl_index.def_of(if (base.is_valid()) { base } else { results.expressions[i] }, ctx.type_arena);
+                    if (!built.is_valid()) { continue; }
+                    match (program.owner_of(ctx.defs.table_key(built))) {
+                        Option::Some(owner) => {
+                            for (mut k: i64 = 0; k < fields.length(); k++) {
+                                const default_: WantedDefault = WantedDefault { owner: owner, field: fields[k] };
+                                if (!wanted.contains(&default_)) { wanted.push(default_); }
+                            }
+                        }
+                        Option::None        => { }
+                    }
+                }
+                Option::None => { }
+            }
+        }
+    }
+
+    /// Have messages write types as the module that declares `id` does.
+    private static enter_module_of(ctx: mut CompilationContext*, program: &HirProgram, id: OwnerId) -> void {
+        const modules: &[HirModule] = program.modules();
+        for (mut i: i64 = 0; i < modules.length(); i++) {
+            if (modules[i].items.contains(&id)) {
+                ctx.switch_to_module(modules[i].index as i64);
+                return;
+            }
+        }
+    }
+
+    /// Check the default value of the field at `position` of the struct.
+    private field_default(mut &this, position: i64) -> void {
+        match (&this.owner.item.kind) {
+            HirItemKind::Struct(declared) | HirItemKind::Union(declared) => {
+                const field: &HirField = &declared.fields[position];
+                match (field.default_value) {
+                    Option::Some(value) => {
+                        const was_open: boolean = this.enter_scope();
+                        this.default_of(value, this.written_type(field.field_type), field.name);
+                        this.ctx.type_arena.set_symbolic_no_demand(was_open);
+                        this.refuse_undecided();
+                        this.undecided.truncate(0);
+                    }
+                    Option::None        => { }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    /// Check `value`, the default of the field `name` of type `wanted`.
+    /// Where the type names a parameter of the struct, a value of a type of
+    /// its own may be one of it in some instances and not in others, and a
+    /// call may be refused in the parameters and in no instance.
+    private default_of(mut &this, value: HirExpressionId, wanted: TypeRef, name: SymbolStr) -> void {
+        const declared: DeclaredType = DeclaredType {
+            named: wanted, written: Option::None, due_to: SourceSpan::none(), given_to: GivenTo::Default(this.ctx.resolve_str(name)),
+        };
+        if (!this.ctx.type_arena.contains_generic_param(wanted)) {
+            this.value_for(value, &declared);
+            return;
+        }
+        if (!this.fits_every_instance(value, wanted)) {
+            this.wait(value, "default of a generic field");
+            return;
+        }
+        const given: TypeRef = this.value_wanted_as(value, wanted);
+        if (!given.is_valid()) { return; }
+        const made: Coercion = this.coercion(value, given, &declared);
+        match (made) {
+            Coercion::Mismatch => { this.wait(value, "default of a generic field"); }
+            _                  => { this.settle(value, &made); }
+        }
+    }
+
+    /// Whether `value`, given for the type `wanted`, is an empty array or
+    /// names no function, which is checked alike in every instance.
+    private fits_every_instance(&this, value: HirExpressionId, wanted: TypeRef) -> boolean {
+        return match (&this.owner.expression(value).kind) {
+            HirExpressionKind::Path(_)     => { this.ctx.type_arena.kind_of(wanted) != TypeKind::Function }
+            HirExpressionKind::Array(held) => {
+                match (&held) {
+                    HirArray::Elements(values) => { values.is_empty() }
+                    _                          => { false }
+                }
+            }
+            _ => { false }
+        };
+    }
+}

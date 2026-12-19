@@ -7,7 +7,7 @@
 
 namespace compiler::typeck::accesses;
 
-import compiler::ast::{ LiteralKind };
+import compiler::ast::{ LiteralKind, Visibility };
 import compiler::ast::declaration::{ ReceiverForm };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::hir::expression::{ HirExpressionKind };
@@ -17,7 +17,7 @@ import compiler::hir::program::{ HirOwner };
 import compiler::hir::types::{ HirPath, HirSegment };
 import compiler::resolver::decl_index::{ GlobalEntry, OverloadId };
 import compiler::resolver::lang_item::{ LangItem };
-import compiler::resolver::res::{ DefId, FamilyOwner, ResBase };
+import compiler::resolver::res::{ DefId, DefKind, FamilyOwner, ResBase };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::typeck::{
     Adjustment, AdjustmentStep, BodyChecker, CalledFunction, MemberAnswer, MemberRefusals, MissingMember, ReachedValue, ReadMethod, StructShape,
@@ -41,8 +41,11 @@ implement struct BodyChecker {
     path(mut &this, id: HirExpressionId, path: &HirPath, expected: TypeRef) -> TypeRef {
         match (path.base) {
             ResBase::Def(definition) => {
-                const held: TypeRef = this.ctx.decl_index.global_entry_of_def(definition).type_ref;
+                const held: TypeRef = this.global_type(definition, this.owner.expression(id).span);
                 if (path.relative.is_empty() && held.is_valid()) { return held; }
+                if (path.relative.is_empty() && this.ctx.defs.kind_of(definition) == DefKind::Value) {
+                    return this.unknown_value(id, definition, this.constants().written(this.owner, id));
+                }
             }
             _ => { }
         }
@@ -59,6 +62,19 @@ implement struct BodyChecker {
         return if (this.refuse_unknown_variant(id, path)) { TypeRef::invalid() } else { this.method_value(id, path, expected) };
     }
 
+    /// The type of the global or the constant of a module that `definition`
+    /// is, named at `span`, where it is refused if its module does not show
+    /// it there; invalid for one not known, and for any other definition.
+    global_type(&this, definition: DefId, span: SourceSpan) -> TypeRef {
+        const held: TypeRef = this.ctx.decl_index.global_entry_of_def(definition).type_ref;
+        // Finding the module of a place is a lookup by its file's path.
+        if (held.is_valid() && !this.is_open && this.ctx.declared_visibility(definition) != Visibility::Public
+                && this.ctx.hidden_from(definition, this.ctx.module_of_file(span.file))) {
+            this.members().hidden_global(definition, span);
+        }
+        return held;
+    }
+
     /// The constant a type declares that `path` names; invalid where it names
     /// anything else.
     type_constant(&this, path: &HirPath) -> DefId {
@@ -72,6 +88,7 @@ implement struct BodyChecker {
 
     /// Check `id`, the path `path` of `constant`, which a type declares.
     private constant_value(mut &this, id: HirExpressionId, path: &HirPath, constant: DefId) -> TypeRef {
+        if (!this.ctx.decl_index.global_entry_of_def(constant).valid) { return this.unknown_value(id, constant, this.path_text(path)); }
         const held: TypeRef = this.constant_type(path, constant, this.owner.expression(id).span);
         if (!held.is_valid()) { return this.wait(id, "path"); }
         this.results.members.insert(id.index, MemberAnswer::Constant(constant));

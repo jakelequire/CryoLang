@@ -4,6 +4,9 @@
 /// constant table by the constant's definition, so a constant or an enum a
 /// later module declares is read as one declared before its use is.
 ///
+/// A constant of a floating type is read as the real number it is, by
+/// `real`.
+///
 /// What a value is, and the arithmetic on it, is `ConstantValue`'s.  Not
 /// folded here: `sizeof` and `alignof`, whose layouts are computed once
 /// every type's fields are known, and a name whose value is no integer.
@@ -11,11 +14,13 @@
 namespace compiler::types::hir_constants;
 
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::hir::expression::{ HirExpression, HirExpressionKind, HirLocal, HirLocalKind, HirPatternKind, HirStatementKind };
+import compiler::ast::{ LiteralKind };
+import compiler::hir::expression::{ BinaryOperator, HirExpression, HirExpressionKind, HirLocal, HirLocalKind, HirPatternKind, HirStatementKind, UnaryOperator };
 import compiler::hir::ids::{ HirExpressionId, HirLocalId, HirTypeId };
 import compiler::hir::item::{ HirEnum, HirItemKind };
 import compiler::hir::program::{ HirOwner, HirProgram };
 import compiler::hir::types::{ HirPath, HirTypeKind };
+import compiler::lex::lexer::{ Lexer };
 import compiler::resolver::const_table::{ ConstantTable, ConstantValue, FoldedInteger, FoldedOperation };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::res::{ DefId, Res, ResBase };
@@ -132,6 +137,81 @@ type struct HirConstants {
         }
     }
 
+    /// The real number the expression `id`, written in `owner`, is; none for
+    /// one that is not a constant.  What is no operation on reals is read as
+    /// the integer it is.
+    real(&this, owner: &HirOwner, id: HirExpressionId) -> Option<f64> {
+        match (&owner.expression(id).kind) {
+            HirExpressionKind::Literal(literal) if (literal.kind == LiteralKind::Float) => { return Lexer::float_literal_value(literal.text); }
+            HirExpressionKind::Path(path) => {
+                const named: DefId = this.constant_named(&path);
+                if (named.is_valid()) { return this.real_constant(named); }
+            }
+            HirExpressionKind::Cast(value, _) => { return this.real(owner, value); }
+            HirExpressionKind::Unary(UnaryOperator::Negate, operand) => {
+                return match (this.real(owner, operand)) {
+                    Option::Some(value) => { Option::Some(0.0 - value) }
+                    Option::None        => { Option::None }
+                };
+            }
+            HirExpressionKind::Binary(operator, left, right) => {
+                return match ((this.real(owner, left), this.real(owner, right))) {
+                    // A division by zero is the infinity or the NaN that the
+                    // program computes.
+                    (Option::Some(first), Option::Some(second)) => {
+                        match (operator) {
+                            BinaryOperator::Add      => { Option::Some(first + second) }
+                            BinaryOperator::Subtract => { Option::Some(first - second) }
+                            BinaryOperator::Multiply => { Option::Some(first * second) }
+                            BinaryOperator::Divide   => { Option::Some(first / second) }
+                            _                        => { Option::None }
+                        }
+                    }
+                    _ => { Option::None }
+                };
+            }
+            _ => { }
+        }
+        return HirConstants::promoted(this.fold(owner, id));
+    }
+
+    /// The real number the constant `definition` is; none for a definition
+    /// that is no constant, or whose initializer is no number.  One of an
+    /// integer type is the integer its initializer gives in that type:
+    /// `1 / 2` is 0.
+    real_constant(&this, definition: DefId) -> Option<f64> {
+        if (!definition.is_valid() || this.table.folding.contains(&definition)) { return Option::None; }
+        const owner: &HirOwner = match (this.program.owner_of(this.table.defs.table_key(definition))) {
+            Option::Some(id) => { this.program.owner(id) }
+            Option::None     => { return Option::None; }
+        };
+        match (&owner.item.kind) {
+            HirItemKind::Global(declared) => {
+                const is_integer: boolean = match (declared.global_type) {
+                    Option::Some(written) => { ConstantTable::holds_integer(this.primitive_of(owner, written)) }
+                    Option::None          => { false }
+                };
+                if (is_integer) { return HirConstants::promoted(this.constant(definition)); }
+                if (declared.mutable) { return Option::None; }
+                this.table.folding.push(definition);
+                const value: Option<f64> = match (declared.initializer) {
+                    Option::Some(holds) => { this.real(owner, holds) }
+                    Option::None        => { Option::None }
+                };
+                this.table.folding.pop();
+                return value;
+            }
+            _ => { return Option::None; }
+        }
+    }
+
+    private static promoted(value: Option<ConstantValue>) -> Option<f64> {
+        return match (value) {
+            Option::Some(folded) => { Option::Some(folded.value.to_f64()) }
+            Option::None         => { Option::None }
+        };
+    }
+
     /// The value of `local`, a `const` declared in the body of `owner`; none
     /// for any other local, as for `constant`.  Its initializer names only
     /// what is declared before it, so no local is reached from its own fold.
@@ -217,20 +297,26 @@ type struct HirConstants {
         };
     }
 
-    /// The value the path names: a constant, one its type declares
-    /// (`u8::MAX`), or the tag of a variant with no payload.  A variant
-    /// with one is a constructor, not a value.
-    private named(&this, path: &HirPath) -> Option<ConstantValue> {
+    /// What the path names where that may be a constant: a module's value, or
+    /// the constant its type declares (`u8::MAX`); invalid for any other.
+    private constant_named(&this, path: &HirPath) -> DefId {
         if (path.relative.is_empty()) {
             return match (path.base) {
-                ResBase::Def(definition) => { this.constant(definition) }
-                _                        => { Option::None }
+                ResBase::Def(definition) => { definition }
+                _                        => { DefId::invalid() }
             };
         }
+        if (path.relative.length() != 1) { return DefId::invalid(); }
+        return this.table.type_constant(this.table.type_constant_owner(path.base), path.relative[0].name);
+    }
+
+    /// The value the path names: a constant, or the tag of a variant with no
+    /// payload.  A variant with one is a constructor, not a value.
+    private named(&this, path: &HirPath) -> Option<ConstantValue> {
+        const declared: DefId = this.constant_named(path);
+        if (declared.is_valid()) { return this.constant(declared); }
         if (path.relative.length() != 1) { return Option::None; }
         const member: SymbolStr = path.relative[0].name;
-        const declared: DefId = this.table.type_constant(this.table.type_constant_owner(path.base), member);
-        if (declared.is_valid()) { return this.constant(declared); }
         const enum_definition: DefId = match (path.base) {
             ResBase::Def(definition) => { definition }
             _                        => { return Option::None; }
