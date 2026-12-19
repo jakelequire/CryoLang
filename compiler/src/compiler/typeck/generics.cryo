@@ -23,10 +23,10 @@ import compiler::hir::types::{ HirPath, HirTypeKind };
 import compiler::resolver::decl_index::{ OverloadId };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId };
-import compiler::typeck::bodies::{ BodyChecker };
-import compiler::typeck::results::{ CalledFunction };
-import compiler::typeck::signatures::{ CallRefusals, SignatureRules };
-import compiler::typeck::type_arguments::{ CallInference, GenericUse, InferenceRules, TypeArgumentRefusals, UnmetBound, UnmetCallableBound };
+import compiler::typeck::{
+    BodyChecker, CallInference, CallRefusals, CalledFunction, GenericUse, InferenceRules, SignatureRules, TypeArgumentRefusals, UnmetBound,
+    UnmetCallableBound,
+};
 import compiler::types::{ TypeKind };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::compound::{ FunctionType };
@@ -183,10 +183,15 @@ implement struct BodyChecker {
 
     /// Whether `ty` names a type parameter of `function_` itself.
     names_own(&this, function_: &GenericFunction, ty: TypeRef) -> boolean {
+        return this.names_any(ty, &function_.variables);
+    }
+
+    /// Whether `ty` names one of the type parameters `parameters`.
+    names_any(&this, ty: TypeRef, parameters: &[TypeRef]) -> boolean {
         mut named: [TypeRef] = [];
         this.ctx.type_arena.generic_params_in(ty, &named);
         for (mut i: i64 = 0; i < named.length(); i++) {
-            if (function_.variables.contains(&named[i])) { return true; }
+            if (parameters.contains(&named[i])) { return true; }
         }
         return false;
     }
@@ -284,6 +289,7 @@ implement struct BodyChecker {
             if (this.adopts_its_type(function_, arguments[i])) { continue; }
             if (!this.is_open && arena.contains_generic_param(given[i])) { found.unjudged = true; continue; }
             const wanted: TypeRef = function_.parameters[i];
+            if (this.bind_by_variant(arguments[i], wanted, &bound)) { found.unjudged = true; continue; }
             const actual: TypeRef = this.lent_for(wanted, given[i]);
             bound.conflict_from = TypeRef::invalid();
             bound.conflict_to = TypeRef::invalid();
@@ -441,7 +447,10 @@ implement struct BodyChecker {
                         this.ctx.type_resolver.message_display(wanted), given[found.misfit], CallRefusals::not_as_declared(found.misfit),
                         SourceSpan::none(), &Option::Some(this.written_value(misfit)));
                 } else if (found.unjudged) {
-                    return if (this.refuse_unmet(function_, &found.bindings, span)) { TypeArguments::Refused } else { TypeArguments::Waits };
+                    // A variant given that says no instance of its enum is
+                    // itself refused where nothing else says it.
+                    const is_refused: boolean = this.refuse_unmet(function_, &found.bindings, span) || (!this.is_open && this.gives_undecided(arguments));
+                    return if (is_refused) { TypeArguments::Refused } else { TypeArguments::Waits };
                 } else { this.type_arguments().unbound_by_arguments(&use); }
                 return TypeArguments::Refused;
             }
@@ -467,9 +476,15 @@ implement struct BodyChecker {
     /// Hold the array literals among `arguments` to the parameters `wanted`
     /// that their numbers now have: `[1, 2]` for a `[T]` that another
     /// argument makes an `[i64]` is one.  One holding a number its parameter
-    /// is not keeps its own type.
-    settle_literals(mut &this, arguments: &[HirExpressionId], given: mut &[TypeRef], wanted: &[TypeRef]) -> void {
+    /// is not keeps its own type.  A variant whose instance nothing in it
+    /// says is of the one its parameter is.
+    settle_arguments(mut &this, arguments: &[HirExpressionId], given: mut &[TypeRef], wanted: &[TypeRef]) -> void {
         for (mut i: i64 = 0; i < arguments.length(); i++) {
+            if (this.undecided_variant(arguments[i]).is_some()) {
+                this.decide_variant(arguments[i], wanted[i]);
+                given[i] = this.results.type_of(arguments[i]);
+                continue;
+            }
             if (!this.is_array_literal(arguments[i]) || !this.is_unsuffixed_number(arguments[i]) || given[i] == wanted[i]) { continue; }
             if (this.ctx.type_arena.contains_generic_param(wanted[i]) || !this.fits_numbers(arguments[i], wanted[i])) { continue; }
             given[i] = this.expression(arguments[i], wanted[i]);
@@ -767,7 +782,7 @@ implement struct BodyChecker {
             return this.wait(id, "call");
         }
         mut passed: [TypeRef] = given;
-        this.settle_literals(arguments, &passed, &called.param_types);
+        this.settle_arguments(arguments, &passed, &called.param_types);
         this.give_arguments(arguments, &passed, &called.param_types);
         this.results.functions.insert(callee.index, function_.called);
         this.results.arguments.insert(callee.index, bound);

@@ -1,0 +1,382 @@
+/// The check of a variant that a path names by its enum, as a value
+/// (`Shape::Empty`) and called with what it holds (`Shape::Dot(1)`).
+///
+/// A variant of a generic enum is of one instance of it: the one whose type
+/// arguments the path writes, after the enum or after the variant, else the
+/// one expected where it stands, else the one what it holds binds.  Where
+/// none of those says which, the place it is given to may - the other branch
+/// of an `if`, a parameter of a generic call, a field of a generic struct.
+/// Until then it has the type of the enum itself, and one nothing decides is
+/// refused (E0307) when the body is checked.
+
+namespace compiler::typeck::variants;
+
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::{ HirExpressionId, HirExpressionKind };
+import compiler::hir::expression::{ HirExpression };
+import compiler::hir::ids::{ HirTypeId };
+import compiler::hir::types::{ HirPath, HirTypeKind };
+import compiler::resolver::{ DefId, SymbolStr };
+import compiler::resolver::res::{ ResBase };
+import compiler::typeck::{ AggregateRefusals, BodyChecker, MemberAnswer };
+import compiler::types::{ Type, TypeArena, TypeKind, TypeRef, TypeSubstitution };
+import compiler::types::generic_registry::{ TemplateEntry, TemplateKind };
+import compiler::types::hir_resolver;
+import compiler::types::inference::{ InferCtx };
+import compiler::types::user_defined::{ EnumType };
+import std::fmt;
+
+/// A variant as a path names it.
+type struct NamedVariant {
+    /// The enum it is of: of a generic one, its template.
+    declared: TypeRef;
+    position: i64;
+    name:     SymbolStr;
+    /// The type arguments the path writes, invalid at each `_`; none where it
+    /// writes none.
+    written:  [TypeRef];
+    /// The one type the path says the variant is of: the enum itself where
+    /// that is not generic, the instance where every argument is written.
+    /// Invalid where it says none.
+    instance: TypeRef;
+    /// Whether the path writes type arguments that are not those the enum
+    /// takes.
+    waits:    boolean;
+}
+
+implement struct BodyChecker {
+    // ---- What the path names ----
+
+    /// The type `path` names a member of, as it is declared: what an alias
+    /// stands for.  Invalid for a type parameter and a primitive type.
+    private declared_by(&this, path: &HirPath) -> TypeRef {
+        return match (path.base) {
+            ResBase::Def(definition) => { this.ctx.type_arena.follow_alias(this.ctx.decl_index.type_of_def(definition)) }
+            _                        => { TypeRef::invalid() }
+        };
+    }
+
+    /// The enum `path` names a member of, the template of a generic one;
+    /// invalid where it names a member of anything else, and where the type
+    /// has a method or a constant of the member's name.
+    private enum_of_member(&this, path: &HirPath) -> TypeRef {
+        const nothing: TypeRef = TypeRef::invalid();
+        if (path.relative.length() != 1) { return nothing; }
+        const named: TypeRef = this.declared_by(path);
+        const base: TypeRef = this.ctx.type_arena.inst_generic_base(named);
+        const declared: TypeRef = if (base.is_valid()) { base } else { named };
+        if (this.ctx.type_arena.kind_of(declared) != TypeKind::Enum) { return nothing; }
+        const member: SymbolStr = path.relative[0].name;
+        const definition: DefId = this.ctx.decl_index.def_of(declared, this.ctx.type_arena);
+        if (this.ctx.decl_index.has_method_named(declared, member) || this.ctx.const_table.type_constant(definition, member).is_valid()) {
+            return nothing;
+        }
+        return declared;
+    }
+
+    private enum_at(&this, declared: TypeRef) -> EnumType* { return this.ctx.type_arena.lookup(declared).as_enum(); }
+
+    /// The variant `path` names; none where it names anything else.
+    named_variant(&this, path: &HirPath) -> Option<NamedVariant> {
+        const declared: TypeRef = this.enum_of_member(path);
+        if (!declared.is_valid()) { return Option::None; }
+        const position: i64 = this.enum_at(declared).variant_index(path.relative[0].name);
+        if (position < 0) { return Option::None; }
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(declared);
+        const arguments: &[HirTypeId] = if (path.arguments.is_empty()) { &path.relative[0].arguments } else { &path.arguments };
+        mut named: NamedVariant = NamedVariant {
+            declared: declared, position: position, name: path.relative[0].name, written: [],
+            instance: if (template == null) { declared } else { TypeRef::invalid() }, waits: false,
+        };
+        if (arguments.is_empty()) {
+            // An alias of an alias has no arguments of its own to read.
+            const stands_for: TypeRef = this.declared_by(path);
+            if (this.ctx.type_arena.inst_generic_base(stands_for) == declared) { named.instance = stands_for; }
+            return Option::Some(named);
+        }
+        if (template == null || arguments.length() > template.param_count) {
+            named.waits = true;
+            return Option::Some(named);
+        }
+        for (mut i: i64 = 0; i < arguments.length(); i++) { named.written.push(this.written_argument(arguments[i])); }
+        if (this.writes_every(arguments)) {
+            named.instance = this.ctx.type_resolver.resolve_written_instance(this.program, this.owner,
+                this.ctx.decl_index.def_of(declared, this.ctx.type_arena), arguments, &this.scope);
+            named.waits = !named.instance.is_valid();
+        } else { named.waits = arguments.length() != template.param_count; }
+        return Option::Some(named);
+    }
+
+    /// Refuse `path`, written at `id`, where it names a member of an enum
+    /// that has no such variant; whether it was refused.
+    refuse_unknown_variant(&this, id: HirExpressionId, path: &HirPath) -> boolean {
+        const declared: TypeRef = this.enum_of_member(path);
+        if (!declared.is_valid() || this.enum_at(declared).variant_index(path.relative[0].name) >= 0) { return false; }
+        this.aggregates().unknown_variant(this.ctx.resolve_str(path.name), this.ctx.resolve_str(path.relative[0].name), this.enum_at(declared),
+            this.owner.expression(id).span, path.relative[0].span);
+        return true;
+    }
+
+    // ---- The instance ----
+
+    /// The types the variant `named` holds, of the enum at the type arguments
+    /// `arguments`; invalid for one over a parameter whose argument is
+    /// invalid or left out.
+    private payload_at(&this, named: &NamedVariant, arguments: &[TypeRef]) -> [TypeRef] {
+        const held: &[TypeRef] = &this.enum_at(named.declared).variants[named.position].payload_types;
+        mut payload: [TypeRef] = [];
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(named.declared);
+        if (template == null) {
+            payload.append(held);
+            return payload;
+        }
+        mut known: [TypeRef] = [];
+        mut given: [TypeRef] = [];
+        mut open: [TypeRef] = [];
+        for (mut i: i64 = 0; i < template.param_types.length(); i++) {
+            if (i < arguments.length() && arguments[i].is_valid()) {
+                known.push(template.param_types[i]);
+                given.push(arguments[i]);
+            } else { open.push(template.param_types[i]); }
+        }
+        const bound: TypeSubstitution = TypeSubstitution::from_params(&known, &given);
+        for (mut i: i64 = 0; i < held.length(); i++) {
+            payload.push(if (this.names_any(held[i], &open)) { TypeRef::invalid() } else { this.ctx.type_resolver.apply_reduced(&bound, held[i]) });
+        }
+        return payload;
+    }
+
+    /// The types the variant `named` holds in the instance `instance`.
+    private payload_of(&this, named: &NamedVariant, instance: TypeRef) -> [TypeRef] {
+        mut arguments: [TypeRef] = [];
+        for (mut i: i64 = 0; i < this.ctx.type_arena.inst_type_arg_count(instance); i++) {
+            arguments.push(this.ctx.type_arena.inst_type_arg_at(instance, i));
+        }
+        return this.payload_at(named, &arguments);
+    }
+
+    /// The instance the path or the type `expected` says `named` is of;
+    /// invalid where neither does.
+    private said_instance(&this, named: &NamedVariant, expected: TypeRef) -> TypeRef {
+        return if (named.instance.is_valid()) { named.instance } else { this.expected_instance(named.declared, &named.written, expected) };
+    }
+
+    /// The instance that `arguments`, of the types `given`, bind for the
+    /// variant `named`: each the type of a parameter the variant holds as it
+    /// is, beside those the path writes.  Invalid where one is left open.
+    private bound_variant(&this, named: &NamedVariant, given: &[TypeRef]) -> TypeRef {
+        mut parameters: [TypeRef] = [];
+        parameters.append(&this.ctx.generic_registry.template_of_type(named.declared).param_types);
+        mut bound: InferCtx = InferCtx::for_template(this.ctx.type_arena, parameters);
+        for (mut i: i64 = 0; i < named.written.length(); i++) { bound.bind_slot(i, named.written[i]); }
+        const held: &[TypeRef] = &this.enum_at(named.declared).variants[named.position].payload_types;
+        for (mut i: i64 = 0; i < held.length(); i++) {
+            if (this.is_judged(given[i])) { bound.bind_slot(bound.binding_index(held[i]), given[i]); }
+        }
+        return this.bound_instance(named.declared, &bound.bindings);
+    }
+
+    // ---- The variant ----
+
+    /// Check `id`, the variant `named` as a value, where one of type
+    /// `expected` is expected.  One that holds something is made by a call.
+    variant_value(mut &this, id: HirExpressionId, path: &HirPath, named: &NamedVariant, expected: TypeRef) -> TypeRef {
+        const instance: TypeRef = this.said_instance(named, expected);
+        const payload: [TypeRef] = this.payload_of(named, instance);
+        if (named.waits || (this.is_open && !payload.is_empty())) { return this.wait(id, "path"); }
+        if (!payload.is_empty()) {
+            this.aggregates().variant_without_payload(this.variant_text(path), payload.length(), this.owner.expression(id).span);
+            return TypeRef::invalid();
+        }
+        this.results.members.insert(id.index, MemberAnswer::Variant(named.position));
+        if (instance.is_valid()) { return instance; }
+        this.undecided.push(id);
+        return named.declared;
+    }
+
+    /// Check the call `id` by `callee` of the variant `named`, holding
+    /// `arguments`, where a value of type `expected` is expected.
+    variant_call(mut &this, id: HirExpressionId, callee: HirExpressionId, path: &HirPath, named: &NamedVariant,
+                 arguments: &[HirExpressionId], expected: TypeRef) -> TypeRef {
+        if (named.waits) { return this.wait(id, "call"); }
+        mut instance: TypeRef = this.said_instance(named, expected);
+        mut payload: [TypeRef] = if (instance.is_valid()) { this.payload_of(named, instance) } else { this.payload_at(named, &named.written) };
+        const waiting: i64 = this.results.waiting.length();
+        const given: [TypeRef] = this.arguments_for(arguments, &payload);
+        if (payload.length() != arguments.length()) {
+            if (this.is_open) { return this.wait(id, "call"); }
+            this.calls().wrong_count(&this.written_call(id, arguments), fmt::format("variant `%s`", this.variant_text(path)).into_raw(),
+                payload.length(), false, &payload);
+            return TypeRef::invalid();
+        }
+        if (!instance.is_valid()) {
+            // What the missing type of one would bind is not known.
+            if (given.contains(&TypeRef::invalid())) {
+                return if (this.results.waiting.length() > waiting) { this.wait(id, "call") } else { TypeRef::invalid() };
+            }
+            instance = this.bound_variant(named, &given);
+            if (instance.is_valid()) { payload = this.payload_of(named, instance); }
+        }
+        this.results.members.insert(callee.index, MemberAnswer::Variant(named.position));
+        this.hold(named, arguments, &given, payload);
+        if (!instance.is_valid()) {
+            this.undecided.push(id);
+            instance = named.declared;
+        }
+        this.results.expressions[callee.index as i64] = instance;
+        return instance;
+    }
+
+    /// `path`, which names a variant, as a message writes it: the enum and
+    /// the variant.
+    private variant_text(&this, path: &HirPath) -> string {
+        return fmt::format("%s::%s", this.ctx.resolve_str(path.name), this.ctx.resolve_str(path.relative[0].name)).into_raw();
+    }
+
+    /// Make `arguments`, of the types `given`, what the variant `named` holds
+    /// of them: the types `payload`, invalid for one not known yet.  In a
+    /// generic body one held inside another type waits where it is another:
+    /// only the body's copies use it.
+    private hold(mut &this, named: &NamedVariant, arguments: &[HirExpressionId], given: &[TypeRef], payload: [TypeRef]) -> void {
+        mut wanted: [TypeRef] = payload;
+        const declared: &[TypeRef] = &this.enum_at(named.declared).variants[named.position].payload_types;
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            if (!given[i].is_valid() || !wanted[i].is_valid()) { continue; }
+            const is_within: boolean = declared[i] != wanted[i] && this.ctx.type_arena.kind_of(declared[i]) != TypeKind::GenericParam;
+            if (this.is_open && is_within && !this.checker.can_assign(given[i], wanted[i])) {
+                this.wait(arguments[i], "payload of a variant");
+                wanted[i] = TypeRef::invalid();
+                continue;
+            }
+            this.aggregates().borrowed_payload(given[i], wanted[i], this.owner.expression(arguments[i]).span, this.checker);
+        }
+        this.give_arguments(arguments, given, &wanted);
+    }
+
+    // ---- What decides a variant later ----
+
+    /// The path of the variant `value` is, where it is one still typed as
+    /// its generic enum; none for anything else.
+    undecided_variant(&this, value: HirExpressionId) -> Option<HirExpressionId> {
+        const path: HirExpressionId = match (&this.owner.expression(value).kind) {
+            HirExpressionKind::Path(_)         => { value }
+            HirExpressionKind::Call(callee, _) => { callee }
+            _                                  => { return Option::None; }
+        };
+        const is_variant: boolean = match (this.results.members.get(&path.index)) {
+            Option::Some(MemberAnswer::Variant(_)) => { true }
+            _                                      => { false }
+        };
+        return if (is_variant && this.ctx.generic_registry.is_template(this.results.type_of(value))) { Option::Some(path) } else { Option::None };
+    }
+
+    /// Whether one of `arguments` is a variant still typed as its generic
+    /// enum.
+    gives_undecided(&this, arguments: &[HirExpressionId]) -> boolean {
+        for (mut i: i64 = 0; i < arguments.length(); i++) { if (this.undecided_variant(arguments[i]).is_some()) { return true; } }
+        return false;
+    }
+
+    /// The variant `value` is, by the path at `path`.
+    private variant_at(&this, path: HirExpressionId) -> Option<NamedVariant> {
+        return match (&this.owner.expression(path).kind) {
+            HirExpressionKind::Path(written) => { this.named_variant(&written) }
+            _                                => { Option::None }
+        };
+    }
+
+    /// The values the call `value` of a variant holds; none for one written
+    /// without a call.
+    private held_by(&this, value: HirExpressionId) -> [HirExpressionId] {
+        return match (&this.owner.expression(value).kind) {
+            HirExpressionKind::Call(_, arguments) => { arguments.clone() }
+            _                                     => { [] }
+        };
+    }
+
+    /// Give `value`, where it is a variant still typed as its generic enum,
+    /// the type `wanted` that the place it stands in is found to have, where
+    /// that is an instance of the enum.  What it holds was checked without
+    /// it, and waits where it is not what the instance holds.
+    decide_variant(mut &this, value: HirExpressionId, wanted: TypeRef) -> void {
+        const path: HirExpressionId = match (this.undecided_variant(value)) {
+            Option::Some(found) => { found }
+            Option::None        => { return; }
+        };
+        const named: NamedVariant = match (this.variant_at(path)) {
+            Option::Some(found) => { found }
+            Option::None        => { return; }
+        };
+        const instance: TypeRef = this.expected_instance(named.declared, &named.written, wanted);
+        if (!instance.is_valid()) { return; }
+        const payload: [TypeRef] = this.payload_of(&named, instance);
+        const held: [HirExpressionId] = this.held_by(value);
+        mut given: [TypeRef] = [];
+        for (mut i: i64 = 0; i < held.length(); i++) {
+            this.decide_variant(held[i], payload[i]);
+            given.push(this.results.type_of(held[i]));
+            if (!given[i].is_valid() || this.checker.can_assign(given[i], payload[i]) || this.is_held(held[i], payload[i])) { continue; }
+            this.wait(held[i], "payload of a variant");
+            given[i] = TypeRef::invalid();
+        }
+        this.hold(&named, &held, &given, payload);
+        this.results.expressions[path.index as i64] = instance;
+        this.results.expressions[value.index as i64] = instance;
+    }
+
+    /// Bind in `bound` what `value`, a variant still typed as its generic
+    /// enum, holds, where something of type `wanted`, over the parameters of
+    /// `bound`, takes it: `Result::Ok(1)` for a `Result<T, E>` makes `T` an
+    /// `i32` and leaves `E`.  Whether `value` is such a variant; its own type
+    /// binds nothing.
+    bind_by_variant(&this, value: HirExpressionId, wanted: TypeRef, bound: mut &InferCtx) -> boolean {
+        const path: HirExpressionId = match (this.undecided_variant(value)) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        const named: NamedVariant = match (this.variant_at(path)) {
+            Option::Some(found) => { found }
+            Option::None        => { return true; }
+        };
+        const arena: TypeArena* = this.ctx.type_arena;
+        if (arena.inst_generic_base(wanted) != named.declared) { return true; }
+        mut parameters: [TypeRef] = [];
+        parameters.append(&this.ctx.generic_registry.template_of_type(named.declared).param_types);
+        mut own: InferCtx = InferCtx::for_template(arena, parameters);
+        const payload: &[TypeRef] = &this.enum_at(named.declared).variants[named.position].payload_types;
+        const held: [HirExpressionId] = this.held_by(value);
+        for (mut i: i64 = 0; i < held.length(); i++) {
+            if (this.is_judged(this.results.type_of(held[i]))) { own.unify(payload[i], this.results.type_of(held[i])); }
+        }
+        for (mut i: i64 = 0; i < own.bindings.length() && i < arena.inst_type_arg_count(wanted); i++) {
+            if (own.bindings[i].is_valid()) { bound.unify(arena.inst_type_arg_at(wanted, i), own.bindings[i]); }
+        }
+        return true;
+    }
+
+    /// Refuse `value`, a variant, where nothing said which instance of its
+    /// enum it is of.  Which one it is in a generic body is its copies' to
+    /// say.
+    refuse_undecided_variant(mut &this, value: HirExpressionId) -> void {
+        const path: HirExpressionId = match (this.undecided_variant(value)) {
+            Option::Some(found) => { found }
+            Option::None        => { return; }
+        };
+        if (this.is_open) {
+            this.wait(value, "path");
+            return;
+        }
+        const named: NamedVariant = match (this.variant_at(path)) {
+            Option::Some(found) => { found }
+            Option::None        => { return; }
+        };
+        const written: &HirExpression = this.owner.expression(path);
+        match (&written.kind) {
+            HirExpressionKind::Path(spelled) => {
+                this.aggregates().untyped_variant(named.declared, this.ctx.resolve_str(named.name),
+                    this.enum_at(named.declared).variants[named.position].has_payload(), written.span, spelled.name_span);
+            }
+            _ => { }
+        }
+    }
+}
