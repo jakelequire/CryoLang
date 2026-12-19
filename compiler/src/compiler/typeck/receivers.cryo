@@ -11,7 +11,7 @@ namespace compiler::typeck::receivers;
 
 import compiler::ast::declaration::{ ReceiverForm };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::hir::{ HirExpressionId, HirItemKind, HirMethodCall, HirSignature };
+import compiler::hir::{ HirExpressionId, HirItemKind, HirMethodCall, HirOwner };
 import compiler::resolver::{ DefId, LangItem, SymbolStr };
 import compiler::thir::expression::{ BorrowOrigin };
 import compiler::typeck::{
@@ -24,6 +24,21 @@ import compiler::types::{ FunctionType, GenericRegistry, MethodInfo, ObjectType,
 type struct ReachedValue {
     value: TypeRef;
     steps: [Adjustment];
+}
+
+/// A trait's method as the table of an object of it, or of one that inherits
+/// it, holds it.
+type struct TableEntry {
+    called:    CalledFunction;
+    /// The method's type but for its receiver, what its trait leaves open put
+    /// in as the object's type binds it.
+    signature: TypeRef;
+    /// Whether the method takes its receiver to write it.
+    writes:    boolean;
+    /// Whether the object's type binds each associated type it names.
+    is_bound:  boolean;
+    /// Why no table holds it; empty for one that is held.
+    reason:    string;
 }
 
 /// How writable a place behind a `Deref` target is, where the target is an
@@ -216,10 +231,39 @@ implement struct BodyChecker {
             } else { refusals.not_declared(name, span); }
             return TypeRef::invalid();
         }
-        return match (&this.program.owner(several[0].method).item.kind) {
-            HirItemKind::Function(signature) => { this.call_by_table(id, call, receiver, &several[0], &signature, &refusals) }
-            _                                => { this.wait(id, "method call") }
+        return match (this.table_entry(receiver.value, &several[0])) {
+            Option::Some(entry) => { this.call_by_table(id, call, receiver, &several[0], &entry, &refusals) }
+            Option::None        => { this.wait(id, "method call") }
         };
+    }
+
+    /// `method` as the table of the trait object `value` holds it; none where
+    /// a later stage says its type.
+    table_entry(&this, value: TypeRef, method: &TraitMethod) -> Option<TableEntry> {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const object: ObjectType* = arena.lookup(value).as_object();
+        const declared: &HirOwner = this.program.owner(method.method);
+        const recorded: MethodInfo* = this.recorded_method(method.declared_in, declared.item.name);
+        if (recorded == null) { return Option::None; }
+        match (&declared.item.kind) {
+            HirItemKind::Function(signature) => {
+                const written: FunctionType* = this.signature_rules().function(recorded.function_type);
+                mut parameters: [TypeRef] = [];
+                const result: TypeRef = this.ctx.type_resolver.object_method_type(object, method.declared_in, written.return_type);
+                mut is_bound: boolean = !arena.mentions_this(result);
+                for (mut i: i64 = 0; i < written.param_types.length(); i++) {
+                    parameters.push(this.ctx.type_resolver.object_method_type(object, method.declared_in, written.param_types[i]));
+                    if (arena.mentions_this(parameters[i])) { is_bound = false; }
+                }
+                return Option::Some(TableEntry {
+                    called: CalledFunction::ThroughObject(declared.item.definition), signature: arena.get_function(result, parameters, written.is_variadic),
+                    writes: signature.receiver == ReceiverForm::ByReference && declared.local(signature.parameters[0].local).mutable, is_bound: is_bound,
+                    reason: GenericRegistry::kept_from_objects(arena, signature.receiver != ReceiverForm::NotReceiver,
+                        signature.receiver == ReceiverForm::ByValue, !signature.generics.is_empty(), &written.param_types, written.return_type),
+                });
+            }
+            _ => { return Option::None; }
+        }
     }
 
     /// Those of `declared` that the method of no other of them shadows.
@@ -236,30 +280,17 @@ implement struct BodyChecker {
         return unshadowed;
     }
 
-    /// `call_through_object`, of `method`, written with `signature`.
+    /// `call_through_object`, of `method`, which the table holds as `entry`.
     private call_by_table(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, method: &TraitMethod,
-                          signature: &HirSignature, refusals: &ObjectMethodRefusals) -> TypeRef {
-        const arena: mut TypeArena* = this.ctx.type_arena;
-        const object: ObjectType* = arena.lookup(receiver.value).as_object();
+                          entry: &TableEntry, refusals: &ObjectMethodRefusals) -> TypeRef {
         const name: SymbolStr = call.method.name;
         const span: SourceSpan = this.method_name_span(id, call);
-        const recorded: MethodInfo* = this.recorded_method(method.declared_in, name);
-        if (recorded == null) { return this.wait(id, "method call"); }
-        const written: FunctionType* = this.signature_rules().function(recorded.function_type);
-        const reason: string = GenericRegistry::kept_from_objects(arena, signature.receiver != ReceiverForm::NotReceiver,
-            signature.receiver == ReceiverForm::ByValue, !signature.generics.is_empty(), &written.param_types, written.return_type);
-        mut parameters: [TypeRef] = [];
-        mut is_bound: boolean = true;
-        for (mut i: i64 = 0; i < written.param_types.length(); i++) {
-            parameters.push(this.ctx.type_resolver.object_method_type(object, method.declared_in, written.param_types[i]));
-            if (arena.mentions_this(parameters[i])) { is_bound = false; }
-        }
-        const result: TypeRef = this.ctx.type_resolver.object_method_type(object, method.declared_in, written.return_type);
-        if (arena.mentions_this(result)) { is_bound = false; }
-        const is_callable: boolean = reason.length() == 0 && is_bound;
-        const given: [TypeRef] = this.arguments_for(&call.arguments, if (is_callable) { &parameters } else { &[] });
-        if (reason.length() > 0) {
-            refusals.unavailable(name, reason, span);
+        const seen: FunctionType* = this.signature_rules().function(entry.signature);
+        const parameters: &[TypeRef] = &seen.param_types;
+        const is_callable: boolean = entry.reason.length() == 0 && entry.is_bound;
+        const given: [TypeRef] = this.arguments_for(&call.arguments, if (is_callable) { parameters } else { &[] });
+        if (entry.reason.length() > 0) {
+            refusals.unavailable(name, entry.reason, span);
             return TypeRef::invalid();
         }
         // A method with type parameters of its own is in no table, so any
@@ -269,18 +300,16 @@ implement struct BodyChecker {
                 0, call.method.arguments.length(), span);
             return TypeRef::invalid();
         }
-        const called: CalledFunction = CalledFunction::ThroughObject(this.program.owner(method.method).item.definition);
-        this.receive(receiver, &called, span);
-        if (!is_bound) {
+        this.receive(receiver, &entry.called, span);
+        if (!entry.is_bound) {
             refusals.unbound(name, method.declared_in, span);
             return TypeRef::invalid();
         }
-        const seen: FunctionType* = this.signature_rules().function(arena.get_function(result, &parameters, written.is_variadic));
         if (this.calls().count(&this.written_call(id, &call.arguments), f"method `{this.ctx.resolve_str(name)}`".into_raw(), seen)) { return TypeRef::invalid(); }
-        if (this.passes_closure_as_function(&given, &parameters)) { return this.wait(id, "call with a closure"); }
-        this.give_arguments(&call.arguments, &given, &parameters);
-        this.results.functions.insert(id.index, called);
-        return result;
+        if (this.passes_closure_as_function(&given, parameters)) { return this.wait(id, "call with a closure"); }
+        this.give_arguments(&call.arguments, &given, parameters);
+        this.results.functions.insert(id.index, entry.called);
+        return seen.return_type;
     }
 
     // ---- Of a fixed array ----

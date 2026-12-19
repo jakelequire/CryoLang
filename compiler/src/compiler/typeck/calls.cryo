@@ -3,7 +3,8 @@
 /// expression holds.  And of a function named as a value.
 ///
 /// Each argument is typed where its parameter says what is expected, then
-/// held to it.  A value of a type parameter waits.
+/// held to it.  An f-string given for a `fmt::Arguments` records the pieces
+/// of its text in place of making it.  A value of a type parameter waits.
 
 namespace compiler::typeck::calls;
 
@@ -262,7 +263,8 @@ implement struct BodyChecker {
                     }
                     _ => { }
                 }
-                match (this.named_function(&path)) {
+                const meant: Option<NamedFunction> = if (this.pieces.contains(&id)) { this.pieces_builder(&path) } else { this.named_function(&path) };
+                match (meant) {
                     Option::Some(named) => {
                         if (named.is_generic) {
                             match (this.call_of_family(id, callee, &path, &named, arguments, expected)) {
@@ -545,12 +547,12 @@ implement struct BodyChecker {
     private argument(mut &this, id: HirExpressionId, wanted: TypeRef) -> TypeRef {
         const nothing: TypeRef = TypeRef::invalid();
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
-        if (this.records_pieces(id, wanted)) { return this.wait(id, "format arguments"); }
         const given: TypeRef = match (this.constant_of(id)) {
             Option::Some(constant) => {
                 const adopts: boolean = this.literals.adopts_parameter(&constant.read_as_literal(), wanted);
                 this.constant_as(id, &constant, &ConstantReading { expected: if (adopts) { wanted } else { nothing }, by_value: true })
             }
+            Option::None if (this.records_pieces(id, wanted)) => { this.format_arguments(id, wanted) }
             Option::None => { this.expression(id, if (this.is_typed_by_parameter(id, wanted)) { wanted } else { nothing }) }
         };
         if (this.ctx.diagnostics.errors_since(before) > 0) { return nothing; }
@@ -566,6 +568,55 @@ implement struct BodyChecker {
         if (!wanted.is_valid() || this.owner.expression(id).origin != HirOrigin::FormattedString) { return false; }
         const pieces: DefId = this.ctx.generic_registry.wellknown(LangItem::FormatArguments);
         return pieces.is_valid() && this.ctx.decl_index.type_of_def(pieces) == wanted;
+    }
+
+    /// Check the f-string `id`, passed for a `fmt::Arguments`, the type
+    /// `wanted`: each of its builders is the one that records the same piece,
+    /// and the pieces are lent to the function that makes the `Arguments`.
+    private format_arguments(mut &this, id: HirExpressionId, wanted: TypeRef) -> TypeRef {
+        mut earlier: Option<HirExpressionId> = Option::Some(id);
+        loop {
+            const builder: HirExpressionId = match (earlier) {
+                Option::Some(call) => { call }
+                Option::None       => { break; }
+            };
+            this.pieces.push(builder);
+            // The builder that starts the text takes none before it.
+            earlier = match (&this.owner.expression(builder).kind) {
+                HirExpressionKind::Call(_, arguments) if (!arguments.is_empty()) => { Option::Some(arguments[0]) }
+                _                                                                => { Option::None }
+            };
+        }
+        const made: TypeRef = this.expression(id, TypeRef::invalid());
+        if (!made.is_valid()) { return made; }
+        const maker: OverloadId = this.ctx.decl_index.family_entries_of_def(this.ctx.generic_registry.wellknown(LangItem::FormatArgumentsNew))[0];
+        this.record_steps(id, &[
+            Adjustment {
+                step: AdjustmentStep::Borrow(BorrowOrigin::Argument), gives: this.ctx.type_arena.get_reference_to(made, RefMutability::Immutable),
+            },
+            Adjustment { step: AdjustmentStep::Object, gives: this.signature_rules().function(this.ctx.decl_index.entry_signature(maker)).param_types[0] },
+            Adjustment { step: AdjustmentStep::Call(CalledFunction::Declared(maker)), gives: wanted },
+        ]);
+        return wanted;
+    }
+
+    /// The function that records the piece the f-string builder `path` names
+    /// appends to the text.
+    private pieces_builder(&this, path: &HirPath) -> Option<NamedFunction> {
+        const builder: DefId = match (path.base) {
+            ResBase::Def(named) => { named }
+            _                   => { return Option::None; }
+        };
+        const items: [LangItem] = LangItem::all();
+        for (mut i: i64 = 0; i < items.length(); i++) {
+            match (items[i].pieces_builder()) {
+                Option::Some(recording) if (this.ctx.generic_registry.wellknown(items[i]) == builder) => {
+                    return this.named_function(&HirPath::unwritten(ResBase::Def(this.ctx.generic_registry.wellknown(recording)), [], [], path.name_span));
+                }
+                _ => { }
+            }
+        }
+        return Option::None;
     }
 
     /// Whether the type `wanted` of a parameter says what is expected of the

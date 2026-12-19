@@ -1,0 +1,126 @@
+/// The methods that an implementation written for every type, or for every
+/// reference, gives: `5.twice()` and `Meter::twice(&meter)` where
+/// `implement<T> trait Twice for T`.
+///
+/// They are asked for after the methods the type's own declarations give it.
+/// Such an implementation is of the trait at arguments that name the type it
+/// is for (`implement<T> trait From<T> for T`), so the method is the one the
+/// trait declares, at those.  A type over the parameters of a generic body
+/// has only what its bounds give it.
+
+namespace compiler::typeck::every_type;
+
+import compiler::ast::declaration::{ ReceiverForm };
+import compiler::hir::ids::{ OwnerId };
+import compiler::hir::item::{ HirItemKind };
+import compiler::resolver::res::{ DefId };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::typeck::{ BodyChecker, CalledFunction, MethodCandidate, MethodChoice, NamedMethods, PathCall, PathOwner, TraitMethod };
+import compiler::types::{ TypeKind };
+import compiler::types::generic_registry::{ TraitImplHead };
+import compiler::types::type_ref::{ TypeRef };
+
+implement struct BodyChecker {
+    /// The methods `name` that the implementations for every type give a
+    /// value of type `value`, or those for every reference where it is one:
+    /// of `required` alone where that is a trait, and at `asked` where those
+    /// are arguments of it.  The receiver is a parameter with `by_path`.
+    methods_for_every_type(&this, value: TypeRef, name: SymbolStr, required: DefId, asked: &[TypeRef], by_path: boolean) -> [MethodCandidate] {
+        mut given: [MethodCandidate] = [];
+        if (!value.is_valid() || this.ctx.type_arena.contains_generic_param(value)) { return given; }
+        const heads: &[TraitImplHead] = &this.ctx.generic_registry.blanket_heads;
+        for (mut i: i64 = 0; i < heads.length(); i++) {
+            if (required.is_valid() && heads[i].trait_id != required) { continue; }
+            const method: OwnerId = match (this.method_declared_in(heads[i].trait_id, name)) {
+                Option::Some(found) => { found }
+                Option::None        => { continue; }
+            };
+            const arguments: [TypeRef] = match (this.arguments_for_every_type(i, value, asked)) {
+                Option::Some(settled) => { settled }
+                Option::None          => { continue; }
+            };
+            match (&this.program.owner(method).item.kind) {
+                HirItemKind::Function(signature) if (by_path || signature.receiver != ReceiverForm::NotReceiver) => {
+                    const called: CalledFunction = CalledFunction::ForEveryType(this.program.owner(method).item.definition, i);
+                    const declared: TraitMethod = TraitMethod { declared_in: heads[i].trait_id, method: method };
+                    match (this.required_method(&declared, &signature, name, value, called, &arguments, by_path)) {
+                        Option::Some(candidate) => { given.push(candidate); }
+                        Option::None            => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+        return given;
+    }
+
+    /// The arguments of its trait at which the implementation at `position`
+    /// of those for every type is one for `value`, those `asked` first; none
+    /// where it is not for it.
+    arguments_for_every_type(&this, position: i64, value: TypeRef, asked: &[TypeRef]) -> Option<[TypeRef]> {
+        match (&this.ctx.generic_registry.blanket_heads[position].terms) {
+            Option::Some(terms) => {
+                // One for every type gives a reference what it refers to has.
+                if (this.is_reference(terms.subject) != this.is_reference(value)) { return Option::None; }
+                if (!this.traits().recorded_head_applies(&terms, asked, &[], value, 0)) { return Option::None; }
+                return match (this.ctx.type_resolver.head_bound_to(&terms, value, asked)) {
+                    Option::Some(unifier) => { Option::Some(this.ctx.type_resolver.settled(&terms.trait_arguments, &unifier)) }
+                    Option::None          => { Option::None }
+                };
+            }
+            Option::None => { return Option::None; }
+        }
+    }
+
+    private is_reference(&this, ty: TypeRef) -> boolean { return this.ctx.type_arena.kind_of(ty) == TypeKind::Reference; }
+
+    /// Whether an implementation for every reference is of a trait that
+    /// declares a method `name`.
+    is_given_to_references(&this, name: SymbolStr) -> boolean {
+        const heads: &[TraitImplHead] = &this.ctx.generic_registry.blanket_heads;
+        for (mut i: i64 = 0; i < heads.length(); i++) {
+            match (&heads[i].terms) {
+                Option::Some(terms) => { if (this.is_reference(terms.subject) && this.trait_declares(heads[i].trait_id, name)) { return true; } }
+                Option::None        => { }
+            }
+        }
+        return false;
+    }
+
+    /// The first type `given` leads to through its references that is itself
+    /// a reference and that an implementation for every reference gives a
+    /// method `name`: of `required` alone where that is a trait.  A method is
+    /// called on a reference to its receiver, so a reference `given` is
+    /// looked through once before it is asked.
+    reference_having(&this, given: TypeRef, name: SymbolStr, required: DefId) -> Option<TypeRef> {
+        mut reached: TypeRef = if (this.is_reference(given)) { this.checker.peel_indirection(given) } else { given };
+        while (this.is_reference(reached)) {
+            if (!this.methods_for_every_type(reached, name, required, &[], false).is_empty()) { return Option::Some(reached); }
+            reached = this.checker.peel_indirection(reached);
+        }
+        return Option::None;
+    }
+
+    /// `offered` as the methods of one name a type has.
+    static given_alone(offered: [MethodCandidate]) -> NamedMethods {
+        return NamedMethods { own: [], given: offered, has_static: false, withheld: [], is_partial: false };
+    }
+
+    /// The method that a bound in scope on `owner`, a type that is no
+    /// parameter, or an implementation for every type gives it and that
+    /// takes the arguments of `call`, of the types `given`.
+    given_besides(&this, owner: &PathOwner, call: &PathCall, given: &[TypeRef]) -> Option<MethodCandidate> {
+        if (this.is_bounded_subject(owner.value)) { return Option::None; }
+        mut everywhere: [MethodCandidate] = this.methods_for_every_type(owner.value, call.name, call.required, &call.asked, true);
+        if (!call.is_by_head()) { everywhere.append(&this.bounded_methods(owner.value, call.name, call.required, true).given); }
+        const offered: [MethodCandidate] = NamedMethods::taking(&this.signature_rules(), &everywhere, given.length());
+        const settled: [MethodCandidate] = match (this.at_arguments(&offered, owner.value, &[], &call.arguments, given, call.expected)) {
+            Option::Some(bound) => { bound }
+            Option::None        => { return Option::None; }
+        };
+        return match (this.choice(&settled, &call.arguments, given)) {
+            MethodChoice::Chosen(at, _) => { Option::Some(offered[at]) }
+            MethodChoice::None          => { Option::None }
+        };
+    }
+}

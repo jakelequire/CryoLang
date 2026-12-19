@@ -16,13 +16,13 @@ import compiler::ast::declaration::{ ReceiverForm };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::hir::{ HirExpressionId, HirItemKind, HirMethodCall, HirOwner, HirSignature, HirTraitReference, OwnerId };
 import compiler::lex::{ TokenType };
-import compiler::resolver::{ DefId, LangItem, SymbolStr };
+import compiler::resolver::{ DefId, LangItem, SymbolID, SymbolStr };
 import compiler::typeck::{
     BodyChecker, BoundPlace, BoundRefusals, CalledFunction, CheckedReceiver, MethodCandidate, NamedMethods, OperatorTraitMap, UnlicensedOperand,
 };
 import compiler::types::{
-    AssocProjectionType, FunctionType, GenericParamType, HeadBound, HeadUnifier, MethodInfo, ResolutionContext, TraitType, TypeArena, TypeKind, TypeRef,
-    TypeSubstitution,
+    AssocProjectionType, FunctionType, GenericParamType, HeadBound, HeadUnifier, MethodInfo, OwnershipQuery, ResolutionContext, TraitType, TypeArena, TypeKind,
+    TypeRef, TypeSubstitution,
 };
 
 /// A method of a trait, by the trait and the method's own declaration.
@@ -87,6 +87,21 @@ implement struct BodyChecker {
             if (this.results.bounds[i].subject == subject && this.traits().recorded_traits_from(this.results.bounds[i].definition).contains(&asked)) { return true; }
         }
         return false;
+    }
+
+    /// Whether a value of type `ty` is `Copy` in every copy of the body: by
+    /// itself, or by the bounds on the parameters it names.
+    is_copied(&this, ty: TypeRef) -> boolean {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const copied: DefId = this.ctx.generic_registry.wellknown(LangItem::Copy);
+        if (arena.kind_of(ty) == TypeKind::AssocProjection) { return this.has_bound(ty, copied); }
+        mut parameters: [SymbolID] = [];
+        for (mut i: i64 = 0; i < this.results.bounds.length(); i++) {
+            const subject: TypeRef = this.results.bounds[i].subject;
+            const parameter: GenericParamType* = arena.generic_param_or_null(subject);
+            if (parameter != null && this.has_bound(subject, copied)) { parameters.push(parameter.param_sym); }
+        }
+        return OwnershipQuery::is_copy_given(arena, this.ctx.generic_registry, this.ctx.intern_table, ty, &parameters);
     }
 
     /// Whether a bound on `subject` names a trait that was refused, or is on
@@ -174,7 +189,8 @@ implement struct BodyChecker {
                         named.has_static = true;
                         if (!by_path) { continue; }
                     }
-                    match (this.required_method(declared, &signature, name, subject, i, by_path)) {
+                    match (this.required_method(declared, &signature, name, subject,
+                        CalledFunction::Required(this.program.owner(declared.method).item.definition, i), &this.trait_arguments_by(i, declared.declared_in), by_path)) {
                         Option::Some(candidate) => { named.given.push(candidate); }
                         Option::None            => { named.is_partial = true; }
                     }
@@ -256,11 +272,11 @@ implement struct BodyChecker {
     }
 
     /// The method `declared`, written with `signature`, as a value of type
-    /// `subject` has it by the bound at `position`; none where a later stage
-    /// says its type.  Its receiver is a parameter with `by_path`.
-    private required_method(&this, declared: &TraitMethod, signature: &HirSignature, name: SymbolStr, subject: TypeRef,
-                            position: i64, by_path: boolean) -> Option<MethodCandidate> {
-        const arguments: [TypeRef] = this.trait_arguments_by(position, declared.declared_in);
+    /// `subject` has it by what gives it the trait at `arguments`, which a
+    /// call of it records as `called`; none where a later stage says its
+    /// type.  Its receiver is a parameter with `by_path`.
+    required_method(&this, declared: &TraitMethod, signature: &HirSignature, name: SymbolStr, subject: TypeRef,
+                    called: CalledFunction, arguments: &[TypeRef], by_path: boolean) -> Option<MethodCandidate> {
         const arena: mut TypeArena* = this.ctx.type_arena;
         const method: MethodInfo* = this.recorded_method(declared.declared_in, name);
         if (method == null) { return Option::None; }
@@ -271,7 +287,7 @@ implement struct BodyChecker {
         for (mut i: i64 = 0; i < arguments.length(); i++) { arena.generic_params_in(arguments[i], &held); }
         mut waits: boolean = signature.is_variadic || arguments.contains(&TypeRef::invalid());
         for (mut i: i64 = 0; i < own.length(); i++) { if (held.contains(&own[i])) { waits = true; } }
-        const seen: HeadUnifier = this.as_required(declared.declared_in, subject, &arguments);
+        const seen: HeadUnifier = this.as_required(declared.declared_in, subject, arguments);
         const written: FunctionType* = this.signature_rules().function(method.function_type);
         mut parameters: [TypeRef] = [];
         if (by_path && signature.receiver != ReceiverForm::NotReceiver) {
@@ -281,7 +297,7 @@ implement struct BodyChecker {
         for (mut i: i64 = 0; i < written.param_types.length(); i++) { parameters.push(this.as_bounds_give(seen.resolved(written.param_types[i]))); }
         const is_generic: boolean = !signature.generics.is_empty() || !signature.bounds.is_empty();
         return Option::Some(MethodCandidate {
-            called: CalledFunction::Required(this.program.owner(declared.method).item.definition, position), given_by: declared.declared_in,
+            called: called, given_by: declared.declared_in,
             signature: arena.get_function(this.as_bounds_give(seen.resolved(written.return_type)), parameters, written.is_variadic),
             is_generic: is_generic, has_parameters: !signature.generics.is_empty(), is_static: signature.is_static, is_judged: !is_generic && subject != this.scope.this_type, waits: waits, not_given: Option::None,
         });

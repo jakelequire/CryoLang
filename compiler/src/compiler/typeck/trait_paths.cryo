@@ -23,9 +23,10 @@ import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::{ HirExpressionId, HirExpressionKind, HirPath, HirTypeId, HirTypeKind };
 import compiler::resolver::{ DefId, ResBase, SymbolStr };
 import compiler::typeck::{
-    BodyChecker, BoundPlace, MethodCandidate, NamedMethods, ObjectMethodRefusals, OfferedImplementation, PathCall, PathOwner, SignatureRules,
+    BodyChecker, BoundPlace, MethodCandidate, NamedMethods, ObjectMethodRefusals, OfferedImplementation, PathCall, PathOwner, SignatureRules, TableEntry,
+    TraitMethod,
 };
-import compiler::types::{ MethodInfo, Type, TypeKind, TypeRef };
+import compiler::types::{ FunctionType, MethodInfo, Type, TypeKind, TypeRef };
 import std::fmt;
 
 /// The refusals of a path that names a trait's method, worded from types,
@@ -185,11 +186,20 @@ implement struct BodyChecker {
             this.arguments_for(arguments, &[]);
             return TypeRef::invalid();
         }
-        const owner: PathOwner = match (this.path_owner(path)) {
+        mut owner: PathOwner = match (this.path_owner(path)) {
             Option::Some(found) => { found }
             Option::None        => { return this.wait(id, "call"); }
         };
         if (path.relative.length() != 1) { return this.wait(id, "call"); }
+        // A head's type written with no arguments is the one its parameters'
+        // defaults make, where each has one.
+        if (owner.template != null && path.arguments.is_empty()) {
+            const by_default: TypeRef = this.ctx.type_resolver.written_bare_template(this.program, owner.template.base_type);
+            if (!this.ctx.generic_registry.is_template(by_default)) {
+                owner.value = by_default;
+                owner.template = null;
+            }
+        }
         mut call: PathCall = this.path_call(id, callee, path, arguments, expected);
         call.required = required;
         call.head = this.ctx.source_text(this.owner.type_at(written).span);
@@ -231,7 +241,7 @@ implement struct BodyChecker {
         while (this.checker.peel_indirection(reached).is_valid()) { reached = this.checker.peel_indirection(reached); }
         if (this.ctx.type_arena.kind_of(reached) == TypeKind::Object) {
             const own: DefId = this.ctx.type_arena.lookup(reached).as_object().trait_def;
-            if (this.traits().recorded_traits_from(own).contains(&required)) { return this.wait(id, "call"); }
+            if (this.traits().recorded_traits_from(own).contains(&required)) { return this.call_on_object(&call, reached); }
             this.path_arguments(&call, &[]);
             const refusals: ObjectMethodRefusals = ObjectMethodRefusals { ctx: this.ctx, object: reached };
             refusals.not_inherited(required, own, call.name_span);
@@ -248,6 +258,30 @@ implement struct BodyChecker {
             }
         } else if (!this.is_bounded_subject(reached) && (!owner.declared.is_valid() || this.ctx.generic_registry.is_template(reached))) { return this.wait(id, "call"); }
         return this.call_by_path(&owner, &call);
+    }
+
+    /// Check `call`, whose first argument reaches the trait object `object`:
+    /// of the method its table holds for the one the path's trait declares.
+    private call_on_object(mut &this, call: &PathCall, object: TypeRef) -> TypeRef {
+        const declared: [TraitMethod] = this.methods_of_trait(this.ctx.type_arena.lookup(object).as_object().trait_def, call.name, call.required);
+        const entry: TableEntry = match (if (declared.length() == 1) { this.table_entry(object, &declared[0]) } else { Option::None }) {
+            Option::Some(found) => { found }
+            Option::None        => { return this.wait(call.id, "call"); }
+        };
+        const signature: FunctionType* = this.signature_rules().function(entry.signature);
+        mut wanted: [TypeRef] = [object];
+        wanted.append(&signature.param_types);
+        mut given: [TypeRef] = this.path_arguments(call, &wanted);
+        if (given.length() != wanted.length() || given[0] != object || entry.reason.length() > 0 || !entry.is_bound || !call.written.is_empty()
+                || (entry.writes && !this.access_within(call.arguments[0]).is_writable()) || this.passes_closure_as_function(&given, &wanted)) {
+            while (wanted.length() > given.length()) { wanted.pop(); }
+            return this.leave_call(call, &given, &wanted);
+        }
+        this.give_arguments(&call.arguments, &given, &wanted);
+        this.results.functions.insert(call.callee.index, entry.called);
+        this.results.owners.insert(call.callee.index, object);
+        this.results.expressions[call.callee.index as i64] = this.ctx.type_arena.get_function(signature.return_type, wanted, signature.is_variadic);
+        return signature.return_type;
     }
 
     /// Whether a bound on `parameter` itself names `trait_def`.
@@ -322,9 +356,17 @@ implement struct BodyChecker {
 
     // ---- A type ----
 
+    /// Refuse `call`, which no method of the implementation its path names
+    /// for the type `owner` takes.
+    no_member_of_implementation(&this, owner: &PathOwner, call: &PathCall) -> TypeRef {
+        this.ctx.emit_diagnostic(this.trait_path_refusals().no_member(call.name, this.ctx.type_resolver.message_display(owner.declared),
+            call.required, call.name_span));
+        return TypeRef::invalid();
+    }
+
     /// Refuse `call`, whose trait gives the type `owner` no such method.
     no_implementation(mut &this, owner: &PathOwner, call: &PathCall, is_partial: boolean) -> TypeRef {
-        if (is_partial || this.is_open || !call.asked.is_empty() || this.given_to_every_type(call.name)) { return this.wait(call.id, "call"); }
+        if (is_partial || this.is_open || !call.asked.is_empty() || this.is_given_to_references(call.name)) { return this.wait(call.id, "call"); }
         this.path_arguments(call, &[]);
         if (this.traits().type_implements_trait(owner.value, call.required, 0)) {
             this.ctx.emit_diagnostic(this.trait_path_refusals().no_member(call.name, this.ctx.type_resolver.message_display(owner.declared),
