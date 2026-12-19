@@ -23,6 +23,7 @@ import compiler::resolver::decl_index::{ DeclarationIndex, OverloadId };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId, ResBase };
 import compiler::thir::expression::{ BorrowOrigin };
+import compiler::typeck::{ Coercion };
 import compiler::typeck::bodies::{ BodyChecker };
 import compiler::typeck::formats::{ FormatArgument, FormatCheck };
 import compiler::typeck::generics::{ GenericFunction };
@@ -467,7 +468,7 @@ implement struct BodyChecker {
         for (mut i: i64 = 0; i < wanted.length(); i++) {
             if (!given[i].is_valid()) { continue; }
             const passed: TypeRef = this.borrowed_as(arguments[i], given[i], wanted[i]);
-            if (passed.is_valid() && passed != wanted[i]) { this.convert(arguments[i], passed, wanted[i]); }
+            if (passed.is_valid() && passed != wanted[i]) { this.settle(arguments[i], &this.passed_as(arguments[i], passed, wanted[i])); }
         }
     }
 
@@ -485,38 +486,43 @@ implement struct BodyChecker {
     private give_argument(mut &this, position: i64, id: HirExpressionId, own: TypeRef, wanted: TypeRef) -> void {
         if (!own.is_valid() || !wanted.is_valid()) { return; }
         const given: TypeRef = this.borrowed_as(id, own, wanted);
-        if (given.is_valid() && given != wanted && this.is_accepted(position, id, given, wanted)) { this.convert(id, given, wanted); }
+        if (given.is_valid() && given != wanted) { this.settle(id, &this.argument_coercion(position, id, given, wanted)); }
     }
 
-    /// Whether a parameter of type `wanted` takes the argument `id` at
-    /// `position`, of type `given`, by a conversion the language has.  One
-    /// that it does not take is refused, or left waiting where something not
-    /// decided here may convert it.
-    is_accepted(mut &this, position: i64, id: HirExpressionId, given: TypeRef, wanted: TypeRef) -> boolean {
+    /// How the argument `id` at `position`, of type `given`, becomes one of
+    /// the type `wanted` its parameter has.  One that does not is refused.
+    argument_coercion(mut &this, position: i64, id: HirExpressionId, given: TypeRef, wanted: TypeRef) -> Coercion {
         const arena: TypeArena* = this.ctx.type_arena;
         if (arena.contains_projection(given) || arena.contains_projection(wanted)) {
-            this.wait(id, "associated type");
-            return false;
+            return Coercion::Waits("associated type");
         }
         // A value passed for a pointer to its own type is judged whatever
         // the type is: no copy of the body gives the value an address.
-        if (!this.checker.value_for_pointer(given, wanted) && (!this.is_judged(given) || !this.is_judged(wanted))) { return false; }
+        if (!this.checker.value_for_pointer(given, wanted) && (!this.is_judged(given) || !this.is_judged(wanted))) { return Coercion::Left; }
         const reason: string = match (this.calls().argument_fit(position, given, wanted, this.is_held(id, wanted))) {
-            ArgumentFit::Taken       => { return true; }
+            ArgumentFit::Taken       => { return this.passed_as(id, given, wanted); }
             ArgumentFit::Refused(by) => { by }
             ArgumentFit::Unlike      => {
                 match (this.conversion_through_trait(given, wanted)) {
-                    Option::Some(construct) => { this.wait(id, construct); return false; }
-                    Option::None            => { }
+                    Option::Some(how) => {
+                        match (this.converted_by(id, &how, given, wanted)) {
+                            Coercion::Mismatch => { }
+                            made               => { return made; }
+                        }
+                    }
+                    Option::None => { }
                 }
-                if (this.checker.indirection_compatible(given, wanted)) { return true; }
-                if (this.has_converter(given, wanted)) { this.wait(id, "implicit converter"); return false; }
+                if (this.checker.indirection_compatible(given, wanted)) { return this.passed_as(id, given, wanted); }
+                match (this.converter(given, wanted)) {
+                    Option::Some(by) => { return Coercion::Made([Adjustment { step: AdjustmentStep::Call(CalledFunction::Declared(by)), gives: wanted }]); }
+                    Option::None     => { }
+                }
                 CallRefusals::not_as_declared(position)
             }
         };
         this.refusals.mismatch(ErrorCode::E0214_ARGUMENT_MISMATCH, this.owner.expression(id).span, wanted,
             this.ctx.type_resolver.message_display(wanted), given, reason, SourceSpan::none(), &Option::Some(this.written_value(id)));
-        return false;
+        return Coercion::Left;
     }
 
     /// Whether `ty`, the type of an argument or of its parameter, is one a
@@ -563,16 +569,15 @@ implement struct BodyChecker {
         return writable;
     }
 
-    /// Record what makes the argument `id`, of type `given`, one of the type
+    /// The steps from the argument `id`, of type `given`, to the type
     /// `wanted` that takes it.  A value given where a reference to one is
     /// wanted is borrowed for the call.
-    private convert(mut &this, id: HirExpressionId, given: TypeRef, wanted: TypeRef) -> void {
+    private passed_as(&this, id: HirExpressionId, given: TypeRef, wanted: TypeRef) -> Coercion {
         const t: Type* = this.ctx.type_arena.lookup(wanted);
         if (t.kind == TypeKind::Reference && this.checker.is_same_type(given, t.as_reference().referent)) {
             const origin: BorrowOrigin = if (this.is_borrowed_receiver(id)) { BorrowOrigin::Receiver } else { BorrowOrigin::Argument };
-            this.results.adjustments.insert(id.index, [Adjustment { step: AdjustmentStep::Borrow(origin), gives: wanted }]);
-            return;
+            return Coercion::Made([Adjustment { step: AdjustmentStep::Borrow(origin), gives: wanted }]);
         }
-        this.settle(id, &this.conversion_steps(given, wanted));
+        return this.conversion_steps(given, wanted);
     }
 }

@@ -1,0 +1,85 @@
+/// The refusals (E0315) of a value where a trait object is wanted: the type
+/// behind the address given does not implement the object's trait, or it is
+/// not known to.  Asked by the check of each body on the tree and by the one
+/// on HIR.
+
+namespace compiler::typeck::objects;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Applicability };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::resolver::{ DefId };
+import compiler::typeck::{ BoundPlace, BoundRefusals };
+import compiler::types::{ ObjectType, TypeRef };
+import std::collections::string::{ String };
+
+/// An address given where a trait object is wanted.
+type struct ObjectWanted {
+    from:  TypeRef;
+    /// The object's type.
+    to:    TypeRef;
+    /// The type of what the address leads to.
+    value: TypeRef;
+}
+
+type struct ObjectRefusals {
+    ctx: CompilationContext*;
+
+    private shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
+
+    /// The trait of `wanted`'s object, at the arguments the object names.
+    private trait_shown(&this, wanted: &ObjectWanted) -> string {
+        const object: ObjectType* = this.ctx.type_arena.lookup(wanted.to).as_object();
+        if (this.ctx.type_arena.lookup(object.trait_type) == null) { return this.shown(wanted.to); }
+        return this.ctx.type_resolver.trait_message_display(object.trait_type, &object.args);
+    }
+
+    private refuse(&this, message: String, span: SourceSpan) -> void {
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0315_OBJECT_CONVERSION, message).at(span));
+    }
+
+    /// Refuse a slice at `span`, which has no address of its own.
+    of_a_slice(&this, wanted: &ObjectWanted, span: SourceSpan) -> void {
+        this.refuse(f"`{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`: an object holds its value's address, and a slice is borrowed as its two words, never by address", span);
+    }
+
+    /// Refuse a value at `span` whose type names a type parameter, so that
+    /// each copy of the body has an implementation for it or has none.
+    not_known(&this, wanted: &ObjectWanted, span: SourceSpan) -> void {
+        this.refuse(f"`{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`: `{this.shown(wanted.value)}` names a type parameter, so whether it implements `{this.trait_shown(wanted)}` is not known here", span);
+    }
+
+    /// Refuse a value at `span` whose type is a type parameter no bound
+    /// gives the trait.  `place` is where that bound goes, where one can be
+    /// written.
+    not_bounded(&this, wanted: &ObjectWanted, place: &Option<BoundPlace>, span: SourceSpan) -> void {
+        const value: string = this.shown(wanted.value);
+        const required: string = this.trait_shown(wanted);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0315_OBJECT_CONVERSION,
+            f"`{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`: `{value}` is a type parameter, and no bound in scope says it implements `{required}`").at(span);
+        match (place) {
+            Option::Some(written) => {
+                const bounds: BoundRefusals = BoundRefusals { ctx: this.ctx };
+                refusal = bounds.with_fix(refusal, &written, value, required, Applicability::MachineApplicable);
+            }
+            Option::None => { }
+        }
+        this.ctx.diagnostics.emit(refusal);
+    }
+
+    /// Refuse a value at `span` whose type does not implement the trait.
+    not_implemented(&this, wanted: &ObjectWanted, span: SourceSpan) -> void {
+        this.refuse(f"`{this.shown(wanted.value)}` does not implement `{this.trait_shown(wanted)}`, so `{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`", span);
+    }
+
+    /// Refuse a value at `span` whose type implements the trait and not
+    /// `missing`, one the trait inherits.
+    not_inherited(&this, wanted: &ObjectWanted, missing: DefId, span: SourceSpan) -> void {
+        const object: ObjectType* = this.ctx.type_arena.lookup(wanted.to).as_object();
+        const arguments: [TypeRef] = this.ctx.type_resolver.object_trait_arguments(object, missing);
+        const required: string = this.ctx.type_resolver.trait_message_display(this.ctx.decl_index.type_of_def(missing), &arguments);
+        this.refuse(f"`{this.shown(wanted.value)}` does not implement `{required}`, which `{this.trait_shown(wanted)}` requires, so `{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`", span);
+    }
+}

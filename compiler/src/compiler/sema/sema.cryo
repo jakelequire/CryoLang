@@ -117,7 +117,7 @@ import compiler::types::compound::{ ArrayType, ObjectType, PointerType, Referenc
 import compiler::types::generic::{ AssocProjectionType, GenericParamType, InstantiatedType };
 import compiler::types::generic_registry::{ GenericRegistry, TemplateEntry, TemplateKind };
 import compiler::types::inference::{ InferCtx };
-import compiler::typeck::{ BoundPlace, TryRefusals, UnlicensedOperand };
+import compiler::typeck::{ BoundPlace, ObjectRefusals, ObjectWanted, TryRefusals, UnlicensedOperand };
 import compiler::typeck::aggregates::{ AggregateRefusals, NamedField };
 import compiler::typeck::casts::{ CastOperand, CastRefusals };
 import compiler::typeck::literals::{ ConstantReading, WrittenConstant };
@@ -4213,18 +4213,10 @@ type struct SemaVisitor {
         const value_t: Type* = this.arena.lookup(value);
         if (value_t == null) { return TraitConversionOutcome::Mismatch; }
 
-        const shown_from: string = this.ctx.type_resolver.message_display(from);
-        const shown_to: string = this.ctx.type_resolver.message_display(to);
-        const shown_value: string = this.ctx.type_resolver.message_display(value);
-        const shown_trait: string = if (this.arena.lookup(object.trait_type) != null) {
-            this.ctx.type_resolver.trait_message_display(object.trait_type, &object.args)
-        } else {
-            shown_to
-        };
+        const refusals: ObjectRefusals = ObjectRefusals { ctx: this.ctx };
+        const wanted: ObjectWanted = ObjectWanted { from: from, to: to, value: value };
         if (this.arena.is_slice(value)) {
-            this.ctx.emit_error_at(ErrorCode::E0315_OBJECT_CONVERSION,
-                fmt::format("`%s` cannot become `%s`: an object holds its value's address, and a slice is borrowed as its two words, never by address",
-                    shown_from, shown_to), expr.span);
+            refusals.of_a_slice(&wanted, expr.span);
             return TraitConversionOutcome::Refused;
         }
         if (this.arena.contains_generic_param(value)) {
@@ -4233,21 +4225,14 @@ type struct SemaVisitor {
             if (this.implemented_in_every_copy(object, value)) {
                 return TraitConversionOutcome::Converted(ExpressionNode::object_conversion(expr, value, null, to));
             }
-            if (value_t.kind != TypeKind::GenericParam) {
-                this.ctx.emit_error_at(ErrorCode::E0315_OBJECT_CONVERSION,
-                    fmt::format("`%s` cannot become `%s`: `%s` names a type parameter, so whether it implements `%s` is not known here",
-                        shown_from, shown_to, shown_value, shown_trait), expr.span);
-                return TraitConversionOutcome::Refused;
+            if (value_t.kind == TypeKind::GenericParam) {
+                const place: Option<BoundPlace> = if (this.arena.is_this_placeholder(value_t.as_generic_param())) { Option::None } else {
+                    Option::Some(this.binding.bound_place(value_t.as_generic_param()))
+                };
+                refusals.not_bounded(&wanted, &place, expr.span);
+            } else {
+                refusals.not_known(&wanted, expr.span);
             }
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0315_OBJECT_CONVERSION,
-                fmt::format("`%s` cannot become `%s`: `%s` is a type parameter, and no bound in scope says it implements `%s`",
-                    shown_from, shown_to, shown_value, shown_trait));
-            d = d.at(expr.span);
-            if (!this.arena.is_this_placeholder(value_t.as_generic_param())) {
-                d = this.binding.with_bound_fix(d, value_t.as_generic_param(), shown_value, shown_trait,
-                    Applicability::MachineApplicable);
-            }
-            this.ctx.emit_diagnostic(d);
             return TraitConversionOutcome::Refused;
         }
         // A check that reported its own error while answering (a where-clause
@@ -4256,15 +4241,14 @@ type struct SemaVisitor {
         const implementation: DeclarationNode* = checker.object_implementation(object, value);
         if (implementation == null) {
             if (this.ctx.diagnostics.errors_since(before) > 0) { return TraitConversionOutcome::Refused; }
-            this.ctx.emit_error_at(ErrorCode::E0315_OBJECT_CONVERSION,
-                fmt::format("`%s` does not implement `%s`, so `%s` cannot become `%s`",
-                    shown_value, shown_trait, shown_from, shown_to), expr.span);
+            refusals.not_implemented(&wanted, expr.span);
             return TraitConversionOutcome::Refused;
         }
         const block: mut ImplBlock* = DeclarationNode::impl_of(implementation);
         mut blocks: [mut ImplBlock*] = [];
-        if (!this.object_table_implementations(expr, object, value, block, &blocks, shown_from, shown_to,
-                shown_value, shown_trait)) {
+        const missing: DefId = this.ctx.type_resolver.object_table_blocks(object, value, block, &blocks);
+        if (missing.is_valid()) {
+            refusals.not_inherited(&wanted, missing, expr.span);
             return TraitConversionOutcome::Refused;
         }
         this.ctx.note_object_conversion(implementation, value, blocks);
@@ -4294,25 +4278,6 @@ type struct SemaVisitor {
         if (node == null || node.trait_def != object.trait_def) { return false; }
         if (value != this.state.this_type) { return false; }
         return this.ctx.generic_registry.binds_trait_arguments(node, object.trait_def, &object.args, this.intern);
-    }
-
-    /// The implementation for `value` of each trait the table of an object
-    /// of `object`'s trait holds methods of, in the table's order, `own`
-    /// in the object's trait's place (`TypeResolver::object_table_blocks`);
-    /// false, with E0315 reported, when it does not implement a supertrait
-    /// the table holds methods of.
-    object_table_implementations(mut &this, expr: ExpressionNode*, object: ObjectType*, value: TypeRef,
-                                 own: mut ImplBlock*, blocks: mut &[mut ImplBlock*], shown_from: string,
-                                 shown_to: string, shown_value: string, shown_trait: string) -> boolean {
-        const missing: DefId = this.ctx.type_resolver.object_table_blocks(object, value, own, blocks);
-        if (!missing.is_valid()) { return true; }
-        const args: [TypeRef] = this.ctx.type_resolver.object_trait_arguments(object, missing);
-        const shown_super: string = this.ctx.type_resolver.trait_message_display(
-            this.ctx.decl_index.type_of_def(missing), &args);
-        this.ctx.emit_error_at(ErrorCode::E0315_OBJECT_CONVERSION,
-            fmt::format("`%s` does not implement `%s`, which `%s` requires, so `%s` cannot become `%s`",
-                shown_value, shown_super, shown_trait, shown_from, shown_to), expr.span);
-        return false;
     }
 
     /// E0312 at an implementation of a trait for a type that does not

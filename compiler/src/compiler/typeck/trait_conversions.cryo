@@ -1,0 +1,262 @@
+/// The conversions a method or an implementation makes where a value is
+/// given for another type: the slice a container lends, a trait object, the
+/// `Copy` target a value's `Deref` reaches, and what an `![implicit]`
+/// function gives.
+///
+/// Whether a trait may make the conversion is a question of the two types
+/// alone, asked too where a method is chosen among several.  Making it
+/// records the steps, the calls among them by the function called, or
+/// refuses the value where the trait is there and does not allow it.
+
+namespace compiler::typeck::trait_conversions;
+
+import compiler::declarations::heads::{ ImplementationHead };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::{ HirExpressionId, HirItemKind, HirOwner };
+import compiler::resolver::{ DeclarationIndex, DefId, LangItem, OverloadId };
+import compiler::thir::expression::{ BorrowOrigin };
+import compiler::typeck::{
+    Adjustment, AdjustmentStep, BodyChecker, BoundPlace, CalledFunction, Coercion, MethodCandidate, MethodRules, ObjectRefusals, ObjectWanted,
+    ReadOnlyCause, TraitAnswer,
+};
+import compiler::types::{
+    AssociatedType, ObjectType, OwnershipQuery, ReferenceType, RefMutability, Type, TypeArena, TypeKind, TypeRef,
+};
+
+/// How a trait makes a value of one type one of another.
+type enum TraitConversion {
+    /// The slice a fixed array or a container lends of its elements.
+    Slice;
+    /// A trait object of what an address leads to.
+    Object;
+    /// The `Copy` target of the value's `Deref`, read out of it.
+    Dereferenced;
+}
+
+implement struct BodyChecker {
+    // ---- Which conversion ----
+
+    /// How a trait may make a value of type `from` one of type `to`; none
+    /// where no trait does.
+    conversion_through_trait(&this, from: TypeRef, to: TypeRef) -> Option<TraitConversion> {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const source: Type* = arena.lookup(from);
+        const target: Type* = arena.lookup(to);
+        if (target.is_wide_reference()) {
+            if (source.kind != TypeKind::Reference || arena.is_slice(source.as_reference().referent)) { return Option::None; }
+            return if (this.lends_slice(source.as_reference().referent, target.as_reference().is_mutable())) {
+                Option::Some(TraitConversion::Slice)
+            } else {
+                Option::None
+            };
+        }
+        if (target.kind == TypeKind::Object) {
+            return if (this.traits().object_value(target.as_object(), from).is_valid()) { Option::Some(TraitConversion::Object) } else { Option::None };
+        }
+        const dereferences: DefId = this.ctx.generic_registry.wellknown(LangItem::Deref);
+        if (!dereferences.is_valid() || (source.kind != TypeKind::Struct && source.kind != TypeKind::Enum
+                && source.kind != TypeKind::InstantiatedType)) {
+            return Option::None;
+        }
+        const reached: TypeRef = this.ctx.type_resolver.recorded_member(from, AssociatedType { declared_in: dereferences, slot: 0 }, &[]);
+        if (reached != to || !OwnershipQuery::is_copy(arena, this.ctx.generic_registry, this.ctx.intern_table, to)) { return Option::None; }
+        return Option::Some(TraitConversion::Dereferenced);
+    }
+
+    /// Whether a reference to a `lender` is lent as a slice of its elements,
+    /// one that writes them where `is_writable`.
+    private lends_slice(&this, lender: TypeRef, is_writable: boolean) -> boolean {
+        if (this.ctx.type_arena.kind_of(lender) == TypeKind::Array) { return true; }
+        const lends: DefId = this.ctx.generic_registry.wellknown(if (is_writable) { LangItem::AsMutableSlice } else { LangItem::AsSlice });
+        if (!lends.is_valid()) { return false; }
+        return if (this.is_bounded_subject(lender)) { this.has_bound(lender, lends) } else { this.traits().type_implements_trait(lender, lends, 0) };
+    }
+
+    /// Whether a method that takes a value of type `to` is chosen for one of
+    /// type `from` at `tier` by a conversion a trait or a function makes:
+    /// the last tier alone reads through `Deref` or calls a function.
+    is_converted_at(&this, from: TypeRef, to: TypeRef, tier: i32) -> boolean {
+        match (this.conversion_through_trait(from, to)) {
+            Option::Some(how) => {
+                match (how) {
+                    TraitConversion::Slice => {
+                        const held: TypeRef = this.lent_element(from, to);
+                        return held.is_valid() && held == this.ctx.type_arena.inst_type_arg_at(this.checker.peel_indirection(to), 0);
+                    }
+                    TraitConversion::Object => {
+                        const object: ObjectType* = this.ctx.type_arena.lookup(to).as_object();
+                        const value: TypeRef = this.traits().object_value(object, from);
+                        return this.ctx.type_arena.contains_generic_param(value) || this.implements_for_object(object, value);
+                    }
+                    TraitConversion::Dereferenced => { }
+                }
+                return tier >= MethodRules::last_tier();
+            }
+            Option::None => { }
+        }
+        return tier >= MethodRules::last_tier() && this.converter(from, to).is_some();
+    }
+
+    /// The type of the elements of the slice a value of type `from`, a
+    /// reference, is lent as where a `to` is wanted; invalid where the method
+    /// that lends it is not one.
+    private lent_element(&this, from: TypeRef, to: TypeRef) -> TypeRef {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const lender: TypeRef = arena.lookup(from).as_reference().referent;
+        if (arena.kind_of(lender) == TypeKind::Array) { return arena.lookup(lender).as_array().element; }
+        return match (this.lending_method(lender, arena.lookup(to).as_reference().is_mutable())) {
+            TraitAnswer::Method(method) => {
+                arena.inst_type_arg_at(this.checker.peel_indirection(this.signature_rules().function(method.signature).return_type), 0)
+            }
+            _ => { TypeRef::invalid() }
+        };
+    }
+
+    private lending_method(&this, lender: TypeRef, is_writable: boolean) -> TraitAnswer {
+        return this.method_of_item(if (is_writable) { LangItem::AsMutableSliceAsMutableSlice } else { LangItem::AsSliceAsSlice }, lender, &[], &[], &[]);
+    }
+
+    // ---- Making it ----
+
+    /// Make `value`, of type `from`, one of type `to` by `how`.
+    converted_by(mut &this, value: HirExpressionId, how: &TraitConversion, from: TypeRef, to: TypeRef) -> Coercion {
+        return match (how) {
+            TraitConversion::Slice        => { this.lent_as_slice(value, from, to) }
+            TraitConversion::Object       => { this.as_object(value, from, to) }
+            TraitConversion::Dereferenced => { this.read_by_deref(from, to) }
+        };
+    }
+
+    /// Lend what `value` refers to as the slice `to`.  One that writes the
+    /// elements is lent of a writable reference alone.
+    private lent_as_slice(&this, value: HirExpressionId, from: TypeRef, to: TypeRef) -> Coercion {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const source: ReferenceType* = arena.lookup(from).as_reference();
+        const is_writable: boolean = arena.lookup(to).as_reference().is_mutable();
+        if (is_writable && !source.is_mutable()) {
+            this.places().borrow(ReadOnlyCause::Borrow, &this.deciding_expression(value), this.owner.expression(value).span);
+            return Coercion::Left;
+        }
+        if (arena.kind_of(source.referent) == TypeKind::Array) {
+            const is_of_elements: boolean = this.lent_element(from, to) == arena.inst_type_arg_at(this.checker.peel_indirection(to), 0);
+            return if (is_of_elements) { Coercion::Made([Adjustment { step: AdjustmentStep::Slice, gives: to }]) } else { Coercion::Mismatch };
+        }
+        const method: MethodCandidate = match (this.lending_method(source.referent, is_writable)) {
+            TraitAnswer::Method(found) => { found }
+            TraitAnswer::Waits         => { return Coercion::Waits("slice view"); }
+            TraitAnswer::None          => { return Coercion::Mismatch; }
+        };
+        const made: TypeRef = this.signature_rules().function(method.signature).return_type;
+        if (!this.checker.can_assign(made, to)) { return Coercion::Mismatch; }
+        const lent: TypeRef = arena.get_reference_to(source.referent, if (is_writable) { RefMutability::Mutable } else { RefMutability::Immutable });
+        mut steps: [Adjustment] = [];
+        if (!this.add_steps(&steps, from, lent)) { return Coercion::Waits("slice view"); }
+        steps.push(Adjustment { step: AdjustmentStep::Call(method.called), gives: made });
+        return if (this.add_steps(&steps, made, to)) { Coercion::Made(steps) } else { Coercion::Waits("slice view") };
+    }
+
+    /// Read the value's `Deref` target out of it, a copy of it.
+    private read_by_deref(&this, from: TypeRef, to: TypeRef) -> Coercion {
+        return match (this.method_of_item(LangItem::DerefDeref, from, &[], &[], &[])) {
+            TraitAnswer::Method(method) => {
+                const made: TypeRef = this.signature_rules().function(method.signature).return_type;
+                return Coercion::Made([
+                    Adjustment {
+                        step: AdjustmentStep::Borrow(BorrowOrigin::Receiver), gives: this.ctx.type_arena.get_reference_to(from, RefMutability::Immutable),
+                    },
+                    Adjustment { step: AdjustmentStep::Call(method.called), gives: made },
+                    Adjustment { step: AdjustmentStep::Dereference, gives: to },
+                ]);
+            }
+            TraitAnswer::Waits => { Coercion::Waits("read through deref") }
+            TraitAnswer::None  => { Coercion::Mismatch }
+        };
+    }
+
+    /// The `![implicit]` function registered from the type `from` to `to`,
+    /// or to the generic type `to` is an instance of.
+    converter(&this, from: TypeRef, to: TypeRef) -> Option<OverloadId> {
+        const declared: DeclarationIndex* = this.ctx.decl_index;
+        mut found: DefId = declared.lookup_implicit_converter(from, to);
+        if (!found.is_valid()) {
+            const base: TypeRef = this.ctx.type_arena.inst_generic_base(to);
+            if (base.is_valid()) { found = declared.lookup_implicit_converter(from, base); }
+        }
+        const entry: OverloadId = declared.entry_of_def(found);
+        return if (entry.is_valid()) { Option::Some(entry) } else { Option::None };
+    }
+
+    // ---- Trait objects ----
+
+    /// Make what `value` leads to the trait object `to`.  Its type
+    /// implements the trait, and each the trait inherits, or is known to in
+    /// every copy of a generic body.
+    private as_object(&this, value: HirExpressionId, from: TypeRef, to: TypeRef) -> Coercion {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const object: ObjectType* = arena.lookup(to).as_object();
+        const held: TypeRef = this.traits().object_value(object, from);
+        const span: SourceSpan = this.owner.expression(value).span;
+        const refusals: ObjectRefusals = ObjectRefusals { ctx: this.ctx };
+        const wanted: ObjectWanted = ObjectWanted { from: from, to: to, value: held };
+        const made: Coercion = Coercion::Made([Adjustment { step: AdjustmentStep::Object, gives: to }]);
+        if (arena.is_slice(held)) {
+            refusals.of_a_slice(&wanted, span);
+            return Coercion::Left;
+        }
+        if (arena.contains_generic_param(held)) {
+            if (this.implements_in_every_copy(object, held)) { return made; }
+            if (arena.kind_of(held) == TypeKind::GenericParam) {
+                const place: Option<BoundPlace> = if (this.is_declared_parameter(held)) { Option::Some(this.bound_place(held)) } else { Option::None };
+                refusals.not_bounded(&wanted, &place, span);
+            } else {
+                refusals.not_known(&wanted, span);
+            }
+            return Coercion::Left;
+        }
+        // What an answer reported of its own is not reported again as a
+        // type that does not implement the trait.
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        if (!this.implements_for_object(object, held)) {
+            if (this.ctx.diagnostics.errors_since(before) == 0) { refusals.not_implemented(&wanted, span); }
+            return Coercion::Left;
+        }
+        const inherited: [DefId] = this.ctx.generic_registry.object_table_traits(object.trait_def);
+        for (mut i: i64 = 0; i < inherited.length(); i++) {
+            if (inherited[i] == object.trait_def) { continue; }
+            const arguments: [TypeRef] = this.ctx.type_resolver.object_trait_arguments(object, inherited[i]);
+            if (!this.traits().recorded_implementation(inherited[i], &arguments, &[], held, 0)) {
+                refusals.not_inherited(&wanted, inherited[i], span);
+                return Coercion::Left;
+            }
+        }
+        return made;
+    }
+
+    private implements_for_object(&this, object: ObjectType*, value: TypeRef) -> boolean {
+        return this.traits().recorded_implementation(object.trait_def, &object.args, &[], value, 0);
+    }
+
+    /// Whether every copy of the body has an implementation of `object`'s
+    /// trait for `value`, a type that names its parameters: a parameter a
+    /// bound gives the trait, `This` in a method of the trait itself, or the
+    /// type an implementation of the trait is for, in a method of it.
+    private implements_in_every_copy(&this, object: ObjectType*, value: TypeRef) -> boolean {
+        if (this.ctx.type_arena.kind_of(value) == TypeKind::GenericParam && this.is_declared_parameter(value)) {
+            return this.is_named_by_bound(value, object.trait_def, &object.args);
+        }
+        if (value != this.scope.this_type) { return false; }
+        const holder: &HirOwner = match (this.program.holder_of(this.results.owner)) {
+            Option::Some(id) => { this.program.owner(id) }
+            Option::None     => { return false; }
+        };
+        return match (&holder.item.kind) {
+            HirItemKind::Trait(_)                => { object.args.is_empty() && holder.item.definition == object.trait_def }
+            HirItemKind::Implementation(written) => {
+                const head: ImplementationHead = ImplementationHead::read(this.ctx, this.program, holder, &written);
+                head.implemented == object.trait_def && BodyChecker::agree(&head.trait_arguments, &object.args)
+            }
+            _                                    => { false }
+        };
+    }
+}
