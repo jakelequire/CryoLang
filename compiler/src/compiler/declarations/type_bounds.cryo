@@ -1,0 +1,181 @@
+/// The where-clause of a generic type, on HIR: whether the arguments each
+/// written type gives a struct, union or enum meet the bounds it declares.
+/// It is asked once every head is recorded, of what a declaration writes
+/// before any body is checked, and then of what is written in each body.
+///
+/// An argument that names a type parameter is each copy's to judge, and so
+/// is an instance the program uses and does not write.
+
+namespace compiler::declarations::type_bounds;
+
+import compiler::declarations::{ ItemScope };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::ids::{ HirTypeId, OwnerId };
+import compiler::hir::item::{ HirBound, HirItemKind, HirSignature };
+import compiler::hir::program::{ HirOwner, HirProgram };
+import compiler::hir::types::{ HirPath, HirTypeKind };
+import compiler::resolver::res::{ DefId, ResBase };
+import compiler::types::{ TypeKind };
+import compiler::types::generic_registry::{ HeadBound, TemplateEntry, TemplateKind };
+import compiler::types::head_unifier::{ HeadUnifier };
+import compiler::types::hir_resolver;
+import compiler::types::recorded_heads;
+import compiler::types::resolver::{ ResolutionContext };
+import compiler::types::trait_checker::{ TraitChecker };
+import compiler::types::type_ref::{ TypeRef };
+
+type struct TypeBounds {
+    ctx:     mut CompilationContext*;
+    program: &HirProgram;
+    checker: TraitChecker;
+
+    static of(ctx: mut CompilationContext*, program: &HirProgram) -> TypeBounds {
+        return TypeBounds {
+            ctx: ctx, program: program,
+            checker: TraitChecker::new(ctx.type_arena, ctx.generic_registry, ctx.intern_table, ctx.diagnostics, ctx.type_resolver),
+        };
+    }
+
+    /// Judge the types the item `id` declares with: all it writes, or of a
+    /// function those of its signature.  A global's are left to its value.
+    declared(&this, id: OwnerId) -> void {
+        const owner: &HirOwner = this.program.owner(id);
+        match (&owner.item.kind) {
+            HirItemKind::Global(_) => { }
+            HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => { this.signature(owner, &signature); }
+            _ => { this.every_type(owner, &ItemScope::of(this.ctx, this.program, id)); }
+        }
+    }
+
+    private signature(&this, owner: &HirOwner, signature: &HirSignature) -> void {
+        const scope: ResolutionContext = ItemScope::of(this.ctx, this.program, owner.id);
+        this.named_types(owner, &signature.written_types(), &scope);
+        for (mut i: i64 = 0; i < signature.bounds.length(); i++) {
+            const bound: &HirBound = &signature.bounds[i];
+            this.named_type(owner, bound.subject, &scope);
+            for (mut k: i64 = 0; k < bound.traits.length(); k++) { this.named_types(owner, &bound.traits[k].arguments, &scope); }
+        }
+    }
+
+    /// Judge each type written in a function with a body, or in a global or
+    /// a constant.
+    bodies(&this) -> void {
+        for (mut i: i64 = 0; i < this.program.owner_count(); i++) {
+            const id: OwnerId = OwnerId { index: i as u32 };
+            const owner: &HirOwner = this.program.owner(id);
+            const is_judged: boolean = match (&owner.item.kind) {
+                HirItemKind::Global(_)   => { true }
+                HirItemKind::Function(_) => { owner.body.is_some() }
+                _                        => { false }
+            };
+            if (is_judged) { this.every_type(owner, &ItemScope::of(this.ctx, this.program, id)); }
+        }
+    }
+
+    private every_type(&this, owner: &HirOwner, scope: &ResolutionContext) -> void {
+        for (mut i: i64 = 0; i < owner.types.length(); i++) { this.judge(owner, HirTypeId { index: i as u32 }, scope); }
+    }
+
+    private named_types(&this, owner: &HirOwner, written: &[HirTypeId], scope: &ResolutionContext) -> void {
+        for (mut i: i64 = 0; i < written.length(); i++) { this.named_type(owner, written[i], scope); }
+    }
+
+    /// Judge the type `id` and each it is built from.
+    private named_type(&this, owner: &HirOwner, id: HirTypeId, scope: &ResolutionContext) -> void {
+        this.judge(owner, id, scope);
+        this.named_types(owner, &owner.parts_of(id), scope);
+    }
+
+    /// Refuse the type `id` where its own arguments do not meet a bound.
+    /// One that holds a refused type is not refused again for it.
+    private judge(&this, owner: &HirOwner, id: HirTypeId, scope: &ResolutionContext) -> void {
+        match (this.refusal(owner, id, scope)) {
+            Option::Some(found) => { if (!this.holds_refused(owner, id, scope)) { this.ctx.emit_diagnostic(found); } }
+            Option::None        => { }
+        }
+    }
+
+    private holds_refused(&this, owner: &HirOwner, id: HirTypeId, scope: &ResolutionContext) -> boolean {
+        const parts: [HirTypeId] = owner.parts_of(id);
+        for (mut i: i64 = 0; i < parts.length(); i++) {
+            if (this.refusal(owner, parts[i], scope).is_some() || this.holds_refused(owner, parts[i], scope)) { return true; }
+        }
+        return false;
+    }
+
+    /// The refusal of the type `id`; none where its arguments meet every
+    /// bound, or where one is each copy's to judge.
+    private refusal(&this, owner: &HirOwner, id: HirTypeId, scope: &ResolutionContext) -> Option<Diagnostic> {
+        const path: &HirPath = match (&owner.type_at(id).kind) {
+            HirTypeKind::Path(written) => { &written }
+            _                          => { return Option::None; }
+        };
+        const named: DefId = match (path.base) {
+            ResBase::Def(definition) => { definition }
+            _                        => { return Option::None; }
+        };
+        if (path.arguments.is_empty()) { return Option::None; }
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of(named);
+        if (template == null) { return Option::None; }
+        mut given: [TypeRef] = [];
+        for (mut i: i64 = 0; i < path.arguments.length(); i++) {
+            given.push(this.ctx.type_resolver.resolve_written(this.program, owner, path.arguments[i], scope));
+        }
+        const arguments: [TypeRef] = this.ctx.type_resolver.written_default_arguments(this.program, template, given, scope);
+        if (arguments.length() != template.param_count || arguments.contains(&TypeRef::invalid())) { return Option::None; }
+        return match (this.program.owner_of(this.ctx.defs.table_key(template.def))) {
+            Option::Some(declared) => {
+                match (template.kind) {
+                    TemplateKind::TypeAlias => { this.through_alias(declared, template, &arguments) }
+                    TemplateKind::Struct | TemplateKind::Union | TemplateKind::Enum => {
+                        this.unmet_clause(declared, template, &arguments, owner.type_at(id).span)
+                    }
+                    _ => { Option::None }
+                }
+            }
+            Option::None => { Option::None }
+        };
+    }
+
+    /// The refusal of what the alias `declared` writes, its parameters
+    /// standing for `arguments`.
+    private through_alias(&this, declared: OwnerId, template: const TemplateEntry*, arguments: &[TypeRef]) -> Option<Diagnostic> {
+        mut scope: ResolutionContext = ResolutionContext::new("");
+        scope.symbolic_no_demand = true;
+        for (mut i: i64 = 0; i < template.param_count; i++) {
+            scope.add_binding(template.param_syms[i], template.param_names[i], arguments[i]);
+        }
+        const alias_: &HirOwner = this.program.owner(declared);
+        for (mut i: i64 = 0; i < alias_.types.length(); i++) {
+            const found: Option<Diagnostic> = this.refusal(alias_, HirTypeId { index: i as u32 }, &scope);
+            if (found.is_some()) { return found; }
+        }
+        return Option::None;
+    }
+
+    /// The refusal (E0306) of the type written at `span` for the first bound
+    /// of `declared` on one of its parameters that `arguments` do not meet.
+    /// A bound on a type built from one is judged where the instance is
+    /// made.
+    private unmet_clause(&this, declared: OwnerId, template: const TemplateEntry*, arguments: &[TypeRef], span: SourceSpan) -> Option<Diagnostic> {
+        const holder: &HirOwner = this.program.owner(declared);
+        if (holder.item.bounds().is_empty()) { return Option::None; }
+        const bounds: [HeadBound] = this.ctx.type_resolver.written_bounds(this.program, holder, &ItemScope::of(this.ctx, this.program, declared));
+        mut known: HeadUnifier = HeadUnifier::selecting(this.ctx.type_arena, &template.param_types);
+        for (mut i: i64 = 0; i < template.param_count; i++) { known.bindings.add(template.param_types[i], arguments[i]); }
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            const subject: TypeRef = known.resolved(bounds[i].subject);
+            if (!template.param_types.contains(&bounds[i].subject) || this.ctx.type_arena.contains_generic_param(subject)) { continue; }
+            const is_met: boolean = if (this.ctx.type_arena.kind_of(subject) == TypeKind::Object) {
+                this.checker.type_implements_trait(subject, bounds[i].definition, 0)
+            } else { this.checker.recorded_bound_holds(&bounds[i], &known, subject, 0) };
+            if (is_met) { continue; }
+            return Option::Some(this.checker.unmet_type_bound(subject, bounds[i].definition,
+                this.ctx.intern_table.shown(this.ctx.defs.leaf_of(bounds[i].definition)), bounds[i].trait_span,
+                this.ctx.type_resolver.message_display(template.base_type), holder.item.name_span, span));
+        }
+        return Option::None;
+    }
+}
