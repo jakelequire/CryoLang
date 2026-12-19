@@ -1,0 +1,114 @@
+/// The stage that builds the THIR of every checked body, and writes it when
+/// the build was asked for it: a module's globals, then its functions and
+/// methods in the order they are written.
+///
+/// A body with no THIR yet is written as one line, `unbuilt` with what it is
+/// the body of and the construct that stops it, so that what is left to
+/// build is counted and never mistaken for a body that is not there.
+
+namespace compiler::thir::building;
+
+import compiler::ast::node_arena::{ cryo_alloc_arena_set_active };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::driver::compile_mode::{ EmittedForm };
+import compiler::hir::{ HirItemKind, HirModule, HirOwner, HirProgram, OwnerId };
+import compiler::resolver::{ OverloadId };
+import compiler::thir::builder::{ ThirBuilder };
+import compiler::thir::names::{ ProgramNames };
+import compiler::thir::printer::{ ThirPrinter };
+import compiler::typeck::{ TypeckResults };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashmap::{ HashMap };
+import std::collections::string::{ String };
+import std::core::hash::{ FnvHasher };
+
+type struct ThirBuilding {
+    ctx:      mut CompilationContext*;
+    program:  &HirProgram;
+    /// What was decided about each owner with a body, by its number.
+    results:  HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>;
+    /// How many bodies have no THIR yet.
+    unbuilt:  i64;
+    /// The text of the module being built, where it is written.
+    text:     String;
+
+    /// Build the body of every owner `checked` holds the check of; how many
+    /// could not be.
+    static run(ctx: mut CompilationContext*, program: &HirProgram, checked: &[TypeckResults]) -> i64 {
+        mut building: ThirBuilding = ThirBuilding {
+            ctx: ctx, program: program, results: HashMap::<u32, &TypeckResults, GlobalAllocator, FnvHasher>::new(), unbuilt: 0, text: String::new(),
+        };
+        for (mut i: i64 = 0; i < checked.length(); i++) { building.results.insert(checked[i].owner.index, &checked[i]); }
+        const modules: &[HirModule] = program.modules();
+        // A body is let go as soon as it is written, which the arena would
+        // not give back before the target ends.
+        cryo_alloc_arena_set_active(false);
+        for (mut i: i64 = 0; i < modules.length(); i++) { building.module_bodies(&modules[i]); }
+        cryo_alloc_arena_set_active(true);
+        return building.unbuilt;
+    }
+
+    private module_bodies(mut &this, module_: &HirModule) -> void {
+        this.text = String::new();
+        this.bodies(module_, true);
+        this.bodies(module_, false);
+        match (this.ctx.options.emitted_form) {
+            EmittedForm::Thir => { this.ctx.write_module_text(module_.index as i64, "thir", &this.text); }
+            _                 => { }
+        }
+    }
+
+    /// Build the bodies of the globals and constants of `module_`, or those
+    /// of its functions and methods.
+    private bodies(mut &this, module_: &HirModule, globals: boolean) -> void {
+        for (mut i: i64 = 0; i < module_.items.length(); i++) {
+            const id: OwnerId = module_.items[i];
+            this.body(id, globals);
+            const members: &Slice<OwnerId> = this.program.owner(id).item.members();
+            for (mut k: i64 = 0; k < members.length(); k++) { this.body(members[k], globals); }
+        }
+    }
+
+    private body(mut &this, id: OwnerId, globals: boolean) -> void {
+        const owner: &HirOwner = this.program.owner(id);
+        // One defined by a C library has nothing to build.
+        const is_global: boolean = match (&owner.item.kind) {
+            HirItemKind::Global(declared) if (declared.initializer.is_some())                => { true }
+            HirItemKind::Function(_) | HirItemKind::Intrinsic(_) if (owner.body.is_some()) => { false }
+            // The default values of a struct's fields are built where a
+            // literal takes them.
+            _                                                                                => { return; }
+        };
+        if (is_global != globals) { return; }
+        const results: &TypeckResults = match (this.results.get(&id.index)) {
+            Option::Some(decided) => { decided }
+            Option::None          => { return; }
+        };
+        match (ThirBuilder::build(this.ctx, this.program, results)) {
+            Result::Ok(built)   => {
+                match (this.ctx.options.emitted_form) {
+                    EmittedForm::Thir => { this.text.append(ThirPrinter::print(this.ctx, &built)); }
+                    _                 => { }
+                }
+            }
+            Result::Err(failed) => {
+                this.unbuilt++;
+                this.text.append(f"unbuilt {this.name_of(owner)}: {failed.reason}\n\n");
+            }
+        }
+    }
+
+    /// What `owner` is the body of, as the text of one that is built names
+    /// it.
+    private name_of(&this, owner: &HirOwner) -> String {
+        const names: ProgramNames = ProgramNames { ctx: this.ctx };
+        const entry: OverloadId = this.ctx.decl_index.entry_of_def(owner.item.definition);
+        if (entry.is_valid()) { return f"function {names.function_name(entry)}"; }
+        // A trait's default is registered as no function of its own.
+        const kind: string = match (&owner.item.kind) {
+            HirItemKind::Global(_) => { "global" }
+            _                      => { "function" }
+        };
+        return f"{kind} {names.definition(owner.item.definition)}";
+    }
+}

@@ -1,0 +1,354 @@
+/// Building expressions: names, literals, places, calls of functions named
+/// by a path, and the expressions that choose between others.
+
+namespace compiler::thir::build_expressions;
+
+import compiler::ast::{ LiteralKind };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::{ HirArray, HirExpression, HirExpressionId, HirExpressionKind, HirLiteral, HirLocalId, HirPath, HirTypeId };
+import compiler::lex::lexer::{ Lexer };
+import compiler::resolver::{ ConstantValue, DeclarationIndex, DefId, LangItem, OverloadId, ResBase };
+import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
+import compiler::thir::body::{ ExpressionId, LocalId, LocalKind, ScopeId, ThirStatement, ThirStatementKind };
+import compiler::thir::builder::{ ThirBuilder };
+import compiler::thir::conversion::{ Conversion };
+import compiler::thir::expression::{
+    BinaryOperation, BorrowOrigin, DereferenceOrigin, RepeatCount, ThirCall, ThirCallee, ThirExpressionKind, ThirIf, ThirLiteral, ThirRepeat,
+};
+import compiler::thir::lowering::{ LoweringFailure };
+import compiler::typeck::{ CalledFunction, MemberAnswer };
+import compiler::types::{ HirConstants, TypeKind, TypeRef };
+
+implement struct ThirBuilder {
+    /// `id` as it stands, before any step the check recorded for it: a place
+    /// for one that names storage, else the value.
+    expression(mut &this, id: HirExpressionId) -> Result<ExpressionId, LoweringFailure> {
+        const written: &HirExpression = this.owner.expression(id);
+        const span: SourceSpan = written.span;
+        const given: TypeRef = this.checked_type(id);
+        return match (&written.kind) {
+            HirExpressionKind::Literal(literal)                   => { this.literal(&literal, false, given, span) }
+            HirExpressionKind::Local(local)                       => { this.local_use(local, given, span) }
+            HirExpressionKind::Path(path)                         => { this.path(id, &path, span) }
+            HirExpressionKind::Member(object, _)                  => { this.member(id, object, span) }
+            HirExpressionKind::Call(callee, arguments)            => { this.call(id, callee, &arguments, span) }
+            HirExpressionKind::Unary(operator, operand)           => { this.unary(id, operator, operand) }
+            HirExpressionKind::Binary(operator, left, right)      => { this.binary(id, operator, left, right) }
+            HirExpressionKind::Assign(place, value)               => { this.assignment(id, place, value, this.arena.kind_of(given) != TypeKind::Void) }
+            HirExpressionKind::AssignWith(operator, place, value) => {
+                this.compound_assignment(id, operator, place, value, this.arena.kind_of(given) != TypeKind::Void)
+            }
+            HirExpressionKind::Index(array, index)                => { this.element(id, array, index, span) }
+            HirExpressionKind::Borrow(place)                      => {
+                const lent: ExpressionId = this.adjusted(place)?;
+                const address: TypeRef = if (this.results.raw_borrows.contains(&id.index)) { this.arena.get_pointer_to(this.type_of(lent)) } else { given };
+                Result::Ok(this.add(ThirExpressionKind::Borrow(lent, BorrowOrigin::Written), address, span))
+            }
+            HirExpressionKind::Dereference(pointer)               => { this.dereference(id, pointer, span) }
+            HirExpressionKind::Cast(value, _)                     => {
+                const held: ExpressionId = this.adjusted(value)?;
+                this.converted(held, given, this.span_of(value))
+            }
+            HirExpressionKind::Tuple(elements)                    => {
+                const values: [ExpressionId] = this.values(&elements)?;
+                Result::Ok(this.add(ThirExpressionKind::Tuple(values), given, span))
+            }
+            HirExpressionKind::Array(held)                        => { this.array(&held, given, span) }
+            HirExpressionKind::SizeOf(measured)                   => { Result::Ok(this.add(ThirExpressionKind::SizeOf(this.measured(measured)), given, span)) }
+            HirExpressionKind::AlignOf(measured)                  => { Result::Ok(this.add(ThirExpressionKind::AlignOf(this.measured(measured)), given, span)) }
+            HirExpressionKind::Delete(operand)                    => {
+                const address: ExpressionId = this.value(operand)?;
+                Result::Ok(this.add(ThirExpressionKind::Delete(address), this.arena.get_void(), span))
+            }
+            HirExpressionKind::Block(_)                           => { this.block_of(id) }
+            HirExpressionKind::If(condition, then, otherwise)     => {
+                match (otherwise) {
+                    Option::Some(other) if (!this.is_block(then)) => { this.choice(condition, then, other, given, span) }
+                    _                                             => { this.chosen(condition, then, otherwise, span) }
+                }
+            }
+            HirExpressionKind::Loop(repeated)                     => { this.repeated(&repeated, span) }
+            HirExpressionKind::Break(target)                      => {
+                Result::Ok(this.add(ThirExpressionKind::Break(this.loop_of(target)), this.arena.get_never(), span))
+            }
+            HirExpressionKind::Continue(target)                   => {
+                Result::Ok(this.add(ThirExpressionKind::Continue(this.loop_of(target)), this.arena.get_never(), span))
+            }
+            HirExpressionKind::Return(value)                      => { this.returned(value, span) }
+            HirExpressionKind::Assembly(assembly)                 => { this.assembly(&assembly, span) }
+            HirExpressionKind::MethodCall(_)                      => { this.unbuilt("method call", span) }
+            HirExpressionKind::QualifiedPath(_, _)                => { this.unbuilt("path by a trait", span) }
+            HirExpressionKind::Struct(_, _)                       => { this.unbuilt("struct literal", span) }
+            HirExpressionKind::New(_)                             => { this.unbuilt("new", span) }
+            HirExpressionKind::Match(_, _)                        => { this.unbuilt("match", span) }
+            HirExpressionKind::Try(_)                             => { this.unbuilt("?", span) }
+            HirExpressionKind::Lambda(_)                          => { this.unbuilt("lambda", span) }
+            HirExpressionKind::StaticMatch(_)                     => { this.unbuilt("static match", span) }
+            HirExpressionKind::Await(_)                           => { this.unbuilt("await", span) }
+            // Refused by the check.
+            HirExpressionKind::Yield(_) | HirExpressionKind::TypeOf(_) | HirExpressionKind::Error(_) => { this.unbuilt("expression that was refused", span) }
+        };
+    }
+
+    /// The value of each of `written`, in order.
+    private values(mut &this, written: &[HirExpressionId]) -> Result<[ExpressionId], LoweringFailure> {
+        mut made: [ExpressionId] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) { made.push(this.value(written[i])?); }
+        return Result::Ok(made);
+    }
+
+    private measured(&this, written: HirTypeId) -> TypeRef { return this.arena.concrete(this.results.written.get(&written.index).unwrap()); }
+
+    // ---- Names ----
+
+    /// A use of `local` as a `used`.  `this` in a method that borrows it is
+    /// the value the method was called on, which the receiver points at, and
+    /// a variadic function's arguments are their address.
+    private local_use(mut &this, local: HirLocalId, used: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const declared: LocalId = this.locals[local.index as i64].unwrap();
+        const named: ExpressionId = this.local_place(declared, span);
+        return match (this.body.local(declared).kind) {
+            LocalKind::Receiver  => { this.followed(named, DereferenceOrigin::Implied, span) }
+            LocalKind::Arguments => {
+                const address: ExpressionId = this.add(ThirExpressionKind::Borrow(named, BorrowOrigin::Argument),
+                    this.arena.get_pointer_to(this.type_of(named)), span);
+                this.converted(address, used, span)
+            }
+            _                    => { Result::Ok(named) }
+        };
+    }
+
+    private path(mut &this, id: HirExpressionId, path: &HirPath, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const given: TypeRef = this.checked_type(id);
+        match (this.results.members.get(&id.index)) {
+            Option::Some(member) => {
+                return match (member) {
+                    MemberAnswer::Constant(constant) => { Result::Ok(this.add(ThirExpressionKind::Global(constant), given, span)) }
+                    MemberAnswer::Variant(variant)   => { Result::Ok(this.add(ThirExpressionKind::Variant(variant, []), given, span)) }
+                    MemberAnswer::Field(_)           => { this.unbuilt("path that names a field", span) }
+                };
+            }
+            Option::None => { }
+        }
+        if (this.results.functions.contains_key(&id.index)) {
+            const entry: OverloadId = this.plain_function(id, span)?;
+            return Result::Ok(this.add(ThirExpressionKind::Function(entry), given, span));
+        }
+        return match (path.base) {
+            ResBase::Def(definition) => { Result::Ok(this.add(ThirExpressionKind::Global(definition), given, span)) }
+            _                        => { this.unbuilt("path that names no value", span) }
+        };
+    }
+
+    /// The function the path `id` names, where it is used at no type
+    /// arguments, its own or its type's.
+    private plain_function(&this, id: HirExpressionId, span: SourceSpan) -> Result<OverloadId, LoweringFailure> {
+        if (this.results.arguments.contains_key(&id.index)) { return this.unbuilt("use of a generic function", span); }
+        if (this.results.owners.contains_key(&id.index)) { return this.unbuilt("method named by its type", span); }
+        return match (this.results.functions.get(&id.index).unwrap()) {
+            CalledFunction::Declared(entry) => { Result::Ok(entry) }
+            _                               => { this.unbuilt("method of a trait", span) }
+        };
+    }
+
+    // ---- Literals ----
+
+    /// The number, the text or the other value `literal` writes, as a
+    /// `given`; `negative` where a `-` stands before it, the two being one
+    /// number.
+    literal(mut &this, literal: &HirLiteral, negative: boolean, given: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const value: ThirLiteral = match (literal.kind) {
+            LiteralKind::Integer => { this.number(Lexer::integer_literal_value(literal.text, literal.suffix).unwrap(), negative, given) }
+            LiteralKind::Float   => {
+                const number: f64 = Lexer::float_literal_value(literal.text).unwrap();
+                ThirLiteral::Float(if (negative) { -number } else { number })
+            }
+            LiteralKind::Boolean => { ThirLiteral::Boolean(Lexer::boolean_literal_value(literal.text)) }
+            LiteralKind::Char    => { ThirLiteral::Character(Lexer::char_literal_value(literal.text) as u32) }
+            LiteralKind::String  => { ThirLiteral::String(literal.text, literal.byte_length) }
+            LiteralKind::Null    => { ThirLiteral::Null }
+        };
+        return Result::Ok(this.add(ThirExpressionKind::Literal(value), given, span));
+    }
+
+    /// The integer at `magnitude` from zero as a literal of type `given`,
+    /// which may be a floating-point type.
+    private number(&this, magnitude: u128, negative: boolean, given: TypeRef) -> ThirLiteral {
+        if (this.arena.kind_of(given) != TypeKind::Float) { return ThirLiteral::Integer(magnitude, negative); }
+        return ThirLiteral::Float(if (negative) { -(magnitude as f64) } else { magnitude as f64 });
+    }
+
+    /// `id`, an operation on literals the check typed as the one number it
+    /// computes; none for any other, whose operand `operand` has a type.
+    computed_number(mut &this, id: HirExpressionId, operand: HirExpressionId) -> Option<ExpressionId> {
+        if (this.results.type_of(operand).is_valid()) { return Option::None; }
+        const folded: ConstantValue = HirConstants::new(this.program, this.ctx.const_table, this.ctx.intern_table).fold(this.owner, id).unwrap();
+        const given: TypeRef = this.checked_type(id);
+        const value: ThirLiteral = this.number(folded.value.magnitude(), folded.value.negative, given);
+        return Option::Some(this.add(ThirExpressionKind::Literal(value), given, this.span_of(id)));
+    }
+
+    // ---- Places ----
+
+    private member(mut &this, id: HirExpressionId, object: HirExpressionId, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const owner: ExpressionId = this.adjusted(object)?;
+        match (this.results.members.get(&id.index)) {
+            Option::Some(MemberAnswer::Field(field)) => { return Result::Ok(this.add(ThirExpressionKind::Field(owner, field), this.checked_type(id), span)); }
+            _                                        => { }
+        }
+        if (this.kind_of(owner) != TypeKind::Array) { return this.unbuilt("member that is no field", span); }
+        return Result::Ok(this.array_length(id, owner, span));
+    }
+
+    /// `array.length`: a number its type gives, and `array` evaluated
+    /// before it where it does more than name a local.
+    private array_length(mut &this, id: HirExpressionId, array: ExpressionId, span: SourceSpan) -> ExpressionId {
+        const given: TypeRef = this.checked_type(id);
+        const size: i64 = this.arena.lookup(this.type_of(array)).as_array().size;
+        const length: ExpressionId = this.add(ThirExpressionKind::Literal(ThirLiteral::Integer(size as u128, false)), given, span);
+        match (&this.body.expression(array).kind) {
+            ThirExpressionKind::Local(_) => { return length; }
+            _                            => { }
+        }
+        const outer: ScopeId = this.begin_block(span);
+        const evaluated: [ThirStatement] = [ThirStatement { kind: ThirStatementKind::Expression(array), scope: this.temporaries, span: span }];
+        return this.end_block(outer, evaluated, Option::Some(length), given, span);
+    }
+
+    private element(mut &this, id: HirExpressionId, array: HirExpressionId, index: HirExpressionId, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        if (this.results.functions.contains_key(&id.index)) { return this.unbuilt("[] by a method", span); }
+        const given: TypeRef = this.checked_type(id);
+        const indexed: ExpressionId = this.adjusted(array)?;
+        match (this.results.members.get(&id.index)) {
+            Option::Some(MemberAnswer::Field(position)) => { return Result::Ok(this.add(ThirExpressionKind::Field(indexed, position), given, span)); }
+            _                                           => { }
+        }
+        return match (this.kind_of(indexed)) {
+            TypeKind::Array   => {
+                const at: ExpressionId = this.value(index)?;
+                Result::Ok(this.add(ThirExpressionKind::Index(indexed, at), given, span))
+            }
+            TypeKind::Pointer => { this.element_past(this.read(indexed, this.span_of(array)), index, span) }
+            TypeKind::String  => {
+                // The bytes of a string, read as the element's type.
+                const bytes: TypeRef = this.arena.get_pointer_to(this.arena.get_u8());
+                const base: ExpressionId = this.converted(indexed, bytes, this.span_of(array))?;
+                const byte: ExpressionId = this.element_past(base, index, span)?;
+                this.converted(byte, given, span)
+            }
+            _                 => { this.unbuilt("index of a value that has no elements", span) }
+        };
+    }
+
+    /// The place `index` elements past the pointer `base`.
+    private element_past(mut &this, base: ExpressionId, index: HirExpressionId, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const count: ExpressionId = this.value(index)?;
+        const address: ExpressionId = this.add(ThirExpressionKind::Binary(BinaryOperation::Advance, base, count), this.type_of(base), span);
+        return this.followed(address, DereferenceOrigin::Element, span);
+    }
+
+    /// `*pointer`.  On the receiver of a method that borrows it, which is
+    /// already the value it reaches, `*` reaches no further.
+    private dereference(mut &this, id: HirExpressionId, pointer: HirExpressionId, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        if (this.results.functions.contains_key(&id.index)) { return this.unbuilt("* by a method", span); }
+        const given: TypeRef = this.checked_type(id);
+        const operand: ExpressionId = this.adjusted(pointer)?;
+        if (this.type_of(operand) == given) { return Result::Ok(operand); }
+        if (this.kind_of(operand) != TypeKind::String) { return this.followed(operand, DereferenceOrigin::Written, span); }
+        const bytes: ExpressionId = this.converted(operand, this.arena.get_pointer_to(this.arena.get_u8()), this.span_of(pointer))?;
+        const first: ExpressionId = this.followed(bytes, DereferenceOrigin::Written, span)?;
+        return this.converted(first, given, span);
+    }
+
+    // ---- Aggregates ----
+
+    private array(mut &this, written: &HirArray, given: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const is_fixed: boolean = this.arena.kind_of(given) == TypeKind::Array;
+        return match (written) {
+            HirArray::Elements(elements)   => {
+                const values: [ExpressionId] = this.values(&elements)?;
+                Result::Ok(this.add(if (is_fixed) { ThirExpressionKind::Array(values) } else { ThirExpressionKind::GrowableArray(values) }, given, span))
+            }
+            HirArray::Repeat(value, count) => {
+                const copied: ExpressionId = this.value(value)?;
+                const times: RepeatCount = if (is_fixed) { RepeatCount::Fixed(this.arena.lookup(given).as_array().size) } else { RepeatCount::Computed(this.value(count)?) };
+                Result::Ok(this.add(ThirExpressionKind::Repeat(ThirRepeat { value: copied, count: times }), given, span))
+            }
+        };
+    }
+
+    // ---- Choices ----
+
+    /// An `if` that gives a value.  What the condition and either branch
+    /// borrow dies with the statement around it.
+    private choice(mut &this, condition: HirExpressionId, then: HirExpressionId, otherwise: HirExpressionId, given: TypeRef,
+                   span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const test: ExpressionId = this.value(condition)?;
+        const held: ExpressionId = this.adjusted(then)?;
+        const taken: ExpressionId = this.converted(held, given, this.span_of(then))?;
+        const passed: ExpressionId = this.adjusted(otherwise)?;
+        const other: ExpressionId = this.converted(passed, given, this.span_of(otherwise))?;
+        return Result::Ok(this.add(ThirExpressionKind::If(ThirIf { condition: test, then: taken, otherwise: Option::Some(other) }), given, span));
+    }
+
+    // ---- Calls ----
+
+    private call(mut &this, id: HirExpressionId, callee: HirExpressionId, arguments: &[HirExpressionId], span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const given: TypeRef = this.checked_type(id);
+        if (this.results.functions.contains_key(&callee.index)) {
+            const entry: OverloadId = this.plain_function(callee, span)?;
+            const values: [ExpressionId] = this.values(arguments)?;
+            return this.call_function(entry, values, given, span);
+        }
+        match (this.results.members.get(&callee.index)) {
+            Option::Some(MemberAnswer::Variant(variant)) => {
+                const payload: [ExpressionId] = this.values(arguments)?;
+                return Result::Ok(this.add(ThirExpressionKind::Variant(variant, payload), given, span));
+            }
+            _ => { }
+        }
+        mut called: ExpressionId = this.adjusted(callee)?;
+        while (this.arena.pointee_of(this.type_of(called)).is_valid()) { called = this.followed(called, DereferenceOrigin::Implied, this.span_of(callee))?; }
+        if (this.kind_of(called) != TypeKind::Function) { return this.unbuilt("call of a closure", span); }
+        const function_: ExpressionId = this.read(called, this.span_of(callee));
+        const values: [ExpressionId] = this.values(arguments)?;
+        return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Value(function_), arguments: values }), given, span));
+    }
+
+    /// A call of the function `entry`, given `arguments` and, when it
+    /// reports its caller's location, the one written at `span`.
+    private call_function(mut &this, entry: OverloadId, arguments: [ExpressionId], given: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const kind: IntrinsicKind = this.ctx.decl_index.entry_intrinsic_kind(entry);
+        if (kind == IntrinsicKind::Location) {
+            const address: ExpressionId = this.location(this.arena.get_pointer_to(given), true, span);
+            const place: ExpressionId = this.followed(address, DereferenceOrigin::Implied, span)?;
+            return Result::Ok(this.read(place, span));
+        }
+        mut passed: [ExpressionId] = arguments;
+        if (kind != IntrinsicKind::Call) {
+            return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Intrinsic(kind, entry), arguments: passed }), given, span));
+        }
+        if (this.ctx.decl_index.takes_location(entry)) {
+            const is_read: boolean = this.ctx.generic_registry.wellknown(LangItem::Location).is_valid();
+            passed.push(this.location(DeclarationIndex::caller_location_type(this.arena), is_read, span));
+        }
+        return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Function(entry), arguments: passed }), given, span));
+    }
+
+    /// The address, as a `wanted`, of the `Location` a call at `span` makes
+    /// or passes: its own place, or inside a `![caller_location]` function
+    /// the one its caller passed, so that a chain of them reports the first
+    /// call outside the chain.  Null when it is not read: the program
+    /// declares no `Location` to read it as.
+    private location(mut &this, wanted: TypeRef, is_read: boolean, span: SourceSpan) -> ExpressionId {
+        match (this.caller_location) {
+            Option::Some(caller) => {
+                const address: ExpressionId = this.read(this.local_place(caller, span), span);
+                return if (this.type_of(address) == wanted) { address } else { this.add(ThirExpressionKind::Convert(address, Conversion::Address), wanted, span) };
+            }
+            Option::None => { }
+        }
+        const literal: ThirLiteral = if (is_read) { ThirLiteral::Location(span, this.inside) } else { ThirLiteral::Null };
+        return this.add(ThirExpressionKind::Literal(literal), wanted, span);
+    }
+}

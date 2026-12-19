@@ -1,11 +1,10 @@
 /// Lowering statements to HIR: blocks, the declarations a body makes, and
 /// every loop as `loop` with `break` and `continue`.
 ///
-/// `while (c) body` is `loop L { if (!c) { break L; } body }`, so its
-/// `continue` repeats L.  A loop whose test or step runs after its body
-/// (`do`-`while`, a C-style `for`) runs the body in an inner loop it leaves
-/// at once, `loop L { loop I { body; break I; } step-or-test }`: there
-/// `continue` leaves I and reaches the step.  `for (x in c) body` is
+/// `while (c) body` is `loop L if (c) body else break L`.  What runs after
+/// each pass stands beside the body, where a `continue` reaches it: a
+/// C-style `for` is the same loop with its step there, and `do body while
+/// (c)` is `loop L body next if (!c) break L`.  `for (x in c) body` is
 ///
 ///     { let it = c; loop L { match (it.next()) { Option::Some(x) => body, Option::None => break L } } }
 ///
@@ -14,16 +13,16 @@
 
 namespace compiler::hir::lower_bodies;
 
-import compiler::ast::{ LiteralKind };
 import compiler::ast::declaration::{ DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, VarDecl };
+import compiler::ast::expression::{ ExpressionNode };
 import compiler::ast::statement::{ AsmBlockStmt, AsmOperand, BlockStmt, ForInStmt, Stmt, StmtKind };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::hir::expression::{
     HirArm, HirAssembly, HirAssemblyOperand, HirBlock, HirExpression, HirExpressionKind, HirFieldPattern, HirLocalKind,
-    HirLiteral, HirLoop, HirMethodCall, HirPattern, HirPatternKind, HirStatement, HirStatementKind, UnaryOperator
+    HirLoop, HirMethodCall, HirPattern, HirPatternKind, HirStatement, HirStatementKind, UnaryOperator
 };
 import compiler::hir::ids::{ HirExpressionId, HirLocalId, HirLoopId, HirPatternId, HirStatementId, HirTypeId };
-import compiler::hir::lowering::{ HirLowering, LoopTargets };
+import compiler::hir::lowering::{ HirLowering };
 import compiler::hir::origin::{ HirOrigin };
 import compiler::hir::types::{ HirPath, HirSegment };
 import compiler::resolver::res::{ DefId, Res, ResBase, ResSlot };
@@ -136,99 +135,70 @@ implement struct HirLowering {
                     s.span, origin));
             }
             StmtKind::Break => {
-                const count: i64 = this.loops.length();
-                const leave: Option<HirLoopId> = if (count == 0) { Option::None } else { Option::Some(this.loops[count - 1].leave) };
-                into.push(this.statement_of(this.add_expression(HirExpressionKind::Break(leave), s.span, origin), s.span, origin));
+                const target: Option<HirLoopId> = this.innermost_loop();
+                into.push(this.statement_of(this.add_expression(HirExpressionKind::Break(target), s.span, origin), s.span, origin));
             }
             StmtKind::Continue => {
-                const count: i64 = this.loops.length();
-                mut kind: HirExpressionKind = HirExpressionKind::Continue(Option::None);
-                if (count > 0) {
-                    const target: LoopTargets = this.loops[count - 1];
-                    kind = if (target.continue_leaves) {
-                        HirExpressionKind::Break(Option::Some(target.again))
-                    } else {
-                        HirExpressionKind::Continue(Option::Some(target.again))
-                    };
-                }
-                into.push(this.statement_of(this.add_expression(kind, s.span, origin), s.span, origin));
+                const target: Option<HirLoopId> = this.innermost_loop();
+                into.push(this.statement_of(this.add_expression(HirExpressionKind::Continue(target), s.span, origin), s.span, origin));
             }
             StmtKind::Loop(l) => {
                 const id: HirLoopId = this.nodes.add_loop();
-                this.loops.push(LoopTargets { leave: id, again: id, continue_leaves: false });
-                const body: HirExpressionId = this.lower_block_statement(l.body, HirOrigin::Written);
-                this.loops.pop();
-                into.push(this.statement_of(this.add_expression(HirExpressionKind::Loop(HirLoop { id: id, body: body }),
-                    s.span, origin), s.span, origin));
+                const body: HirExpressionId = this.loop_body(id, l.body);
+                into.push(this.loop_statement(HirLoop { id: id, body: body, next: Option::None, is_ended: false }, s.span, origin));
             }
             StmtKind::While(w) => {
                 const id: HirLoopId = this.nodes.add_loop();
-                mut repeated: [HirStatementId] = [];
-                repeated.push(this.leave_unless(this.lower_expression(w.condition), id, w.condition.span));
-                this.loops.push(LoopTargets { leave: id, again: id, continue_leaves: false });
-                repeated.push(this.statement_of(this.lower_block_statement(w.body, HirOrigin::Written), w.body.span,
-                    HirOrigin::Written));
-                this.loops.pop();
-                into.push(this.loop_statement(id, repeated, s.span));
+                const body: HirExpressionId = this.guarded(id, w.condition, w.body, s.span);
+                into.push(this.loop_statement(HirLoop { id: id, body: body, next: Option::None, is_ended: false }, s.span, HirOrigin::While));
             }
             StmtKind::DoWhile(w) => {
                 const id: HirLoopId = this.nodes.add_loop();
-                mut repeated: [HirStatementId] = [];
-                repeated.push(this.body_once(id, w.body));
-                repeated.push(this.leave_unless(this.lower_expression(w.condition), id, w.condition.span));
-                into.push(this.loop_statement(id, repeated, s.span));
+                const body: HirExpressionId = this.loop_body(id, w.body);
+                const test: HirExpressionId = this.lower_expression(w.condition);
+                const ends: HirExpressionId = this.add_expression(HirExpressionKind::Unary(UnaryOperator::Not, test), w.condition.span,
+                    HirOrigin::While);
+                const leave: HirExpressionId = this.add_expression(HirExpressionKind::Break(Option::Some(id)), s.span, HirOrigin::While);
+                const next: HirExpressionId = this.add_expression(HirExpressionKind::If(ends, leave, Option::None), s.span, HirOrigin::While);
+                into.push(this.loop_statement(HirLoop { id: id, body: body, next: Option::Some(next), is_ended: false }, s.span, HirOrigin::While));
             }
             StmtKind::For(f) => {
                 const id: HirLoopId = this.nodes.add_loop();
-                mut repeated: [HirStatementId] = [];
-                // With no test written, the test is `true`: what follows the
-                // loop is reached as it is after any other `for`.
-                const test: HirExpressionId = if (f.condition != null) {
-                    this.lower_expression(f.condition)
-                } else {
-                    this.add_expression(HirExpressionKind::Literal(HirLiteral {
-                        kind: LiteralKind::Boolean, text: "true", suffix: "", byte_length: 0,
-                    }), s.span, HirOrigin::While)
-                };
-                repeated.push(this.leave_unless(test, id, if (f.condition != null) { f.condition.span } else { s.span }));
-                repeated.push(this.body_once(id, f.body));
-                if (f.update != null) { this.lower_statement(f.update, &repeated); }
-                into.push(this.loop_statement(id, repeated, s.span));
+                const body: HirExpressionId = if (f.condition != null) { this.guarded(id, f.condition, f.body, s.span) } else { this.loop_body(id, f.body) };
+                mut next: Option<HirExpressionId> = Option::None;
+                if (f.update != null) { next = Option::Some(this.lower_block_statement(f.update, HirOrigin::While)); }
+                into.push(this.loop_statement(HirLoop { id: id, body: body, next: next, is_ended: f.condition == null }, s.span, HirOrigin::While));
             }
             StmtKind::ForIn(n) => { into.push(this.lower_for_in(s, n)); }
         }
     }
 
-    /// `if (!condition) { break id; }`, made for a loop's test.
-    leave_unless(mut &this, condition: HirExpressionId, id: HirLoopId, span: SourceSpan) -> HirStatementId {
-        const negated: HirExpressionId = this.add_expression(HirExpressionKind::Unary(UnaryOperator::Not, condition),
-            span, HirOrigin::While);
-        const leave: HirExpressionId = this.add_expression(HirExpressionKind::Break(Option::Some(id)), span, HirOrigin::While);
-        const branch: HirExpressionId = this.block_of([this.statement_of(leave, span, HirOrigin::While)], span, HirOrigin::While);
-        return this.statement_of(this.add_expression(HirExpressionKind::If(negated, branch, Option::None), span,
-            HirOrigin::While), span, HirOrigin::While);
+    /// The loop a `break` or a `continue` written here is of; none outside
+    /// any loop.
+    innermost_loop(&this) -> Option<HirLoopId> {
+        const count: i64 = this.loops.length();
+        return if (count == 0) { Option::None } else { Option::Some(this.loops[count - 1]) };
     }
 
-    /// `loop id { repeated }`, as a statement.
-    loop_statement(mut &this, id: HirLoopId, repeated: [HirStatementId], span: SourceSpan) -> HirStatementId {
-        const body: HirExpressionId = this.block_of(repeated, span, HirOrigin::While);
-        return this.statement_of(this.add_expression(HirExpressionKind::Loop(HirLoop { id: id, body: body }), span,
-            HirOrigin::While), span, HirOrigin::While);
-    }
-
-    /// `loop inner { body; break inner; }`: the body of the loop `outer`
-    /// run once, so `continue` leaves it and reaches what follows it.
-    body_once(mut &this, outer: HirLoopId, body: Stmt*) -> HirStatementId {
-        const inner: HirLoopId = this.nodes.add_loop();
-        this.loops.push(LoopTargets { leave: outer, again: inner, continue_leaves: true });
-        const written: HirExpressionId = this.lower_block_statement(body, HirOrigin::Written);
+    /// `body`, whose `break` and `continue` are of the loop `id`.
+    loop_body(mut &this, id: HirLoopId, body: Stmt*) -> HirExpressionId {
+        this.loops.push(id);
+        const lowered: HirExpressionId = this.lower_block_statement(body, HirOrigin::Written);
         this.loops.pop();
-        const leave: HirExpressionId = this.add_expression(HirExpressionKind::Break(Option::Some(inner)), body.span, HirOrigin::While);
-        const once: HirExpressionId = this.block_of([
-            this.statement_of(written, body.span, HirOrigin::Written), this.statement_of(leave, body.span, HirOrigin::While)
-        ], body.span, HirOrigin::While);
-        return this.statement_of(this.add_expression(HirExpressionKind::Loop(HirLoop { id: inner, body: once }),
-            body.span, HirOrigin::While), body.span, HirOrigin::While);
+        return lowered;
+    }
+
+    /// `if (condition) body else break id`: a pass of the loop `id`, written
+    /// at `span`, or its end.
+    guarded(mut &this, id: HirLoopId, condition: ExpressionNode*, body: Stmt*, span: SourceSpan) -> HirExpressionId {
+        const test: HirExpressionId = this.lower_expression(condition);
+        const pass: HirExpressionId = this.loop_body(id, body);
+        const leave: HirExpressionId = this.add_expression(HirExpressionKind::Break(Option::Some(id)), span, HirOrigin::While);
+        return this.add_expression(HirExpressionKind::If(test, pass, Option::Some(leave)), span, HirOrigin::While);
+    }
+
+    loop_statement(mut &this, repeated: HirLoop, span: SourceSpan, origin: HirOrigin) -> HirStatementId {
+        return this.statement_of(this.add_expression(HirExpressionKind::Loop(repeated), span, origin), span, origin);
     }
 
     /// The variant `item` of the `Option` the name layer answered `answer`,
@@ -286,9 +256,7 @@ implement struct HirLowering {
             taken_apart = Option::Some(this.add_statement(
                 HirStatementKind::Let(taken, Option::None, Option::Some(value)), n.binding_span, origin));
         }
-        this.loops.push(LoopTargets { leave: id, again: id, continue_leaves: false });
-        mut body: HirExpressionId = this.lower_block_statement(n.body, HirOrigin::Written);
-        this.loops.pop();
+        mut body: HirExpressionId = this.loop_body(id, n.body);
         match (taken_apart) {
             Option::Some(statement) => {
                 body = this.block_of([statement, this.statement_of(body, n.body.span, HirOrigin::Written)],
@@ -304,9 +272,8 @@ implement struct HirLowering {
         ];
         const matched: HirExpressionId = this.add_expression(HirExpressionKind::Match(next, arms), span, origin);
         const repeated: HirExpressionId = this.block_of([this.statement_of(matched, span, origin)], span, origin);
-        const looped: HirExpressionId = this.add_expression(HirExpressionKind::Loop(HirLoop { id: id, body: repeated }),
-            span, origin);
-        const whole: HirExpressionId = this.block_of([held, this.statement_of(looped, span, origin)], span, origin);
+        const looped: HirStatementId = this.loop_statement(HirLoop { id: id, body: repeated, next: Option::None, is_ended: false }, span, origin);
+        const whole: HirExpressionId = this.block_of([held, looped], span, origin);
         return this.statement_of(whole, span, origin);
     }
 

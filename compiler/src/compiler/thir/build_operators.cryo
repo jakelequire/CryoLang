@@ -1,0 +1,238 @@
+/// Building the built-in operators: arithmetic, comparison, and the ones
+/// that write their operand.
+
+namespace compiler::thir::build_operators;
+
+import compiler::ast::{ LiteralKind };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::{ BinaryOperator, HirExpressionId, HirExpressionKind, UnaryOperator };
+import compiler::thir::body::{ ExpressionId, LocalId, LocalKind, ScopeId, ScopeKind, ThirStatement, ThirStatementKind };
+import compiler::thir::builder::{ ThirBuilder };
+import compiler::thir::conversion::{ Conversion };
+import compiler::thir::expression::{ BinaryOperation, ThirBlock, ThirExpressionKind, ThirIf, ThirLiteral, UnaryOperation };
+import compiler::thir::lowering::{ LoweringFailure };
+import compiler::types::{ TypeKind, TypeRef };
+
+implement struct ThirBuilder {
+    binary(mut &this, id: HirExpressionId, operator: BinaryOperator, left: HirExpressionId, right: HirExpressionId) -> Result<ExpressionId, LoweringFailure> {
+        const span: SourceSpan = this.span_of(id);
+        const given: TypeRef = this.checked_type(id);
+        if (this.results.functions.contains_key(&id.index)) { return this.unbuilt("operator by a method", span); }
+        match (this.computed_number(id, left)) {
+            Option::Some(number) => { return Result::Ok(number); }
+            Option::None         => { }
+        }
+        const operation: BinaryOperation = match (BinaryOperation::written_by(operator.token())) {
+            Option::Some(written) => { written }
+            Option::None          => { return this.short_circuit(left, right, operator == BinaryOperator::And, given, span); }
+        };
+        const first: ExpressionId = this.adjusted(left)?;
+        if (operation.is_comparison()) { return this.comparison(operation, left, first, right, given, span); }
+        return this.arithmetic(operation, first, left, right, given, span);
+    }
+
+    /// `first operation right`, computed at the type `result`.  `left` is
+    /// what `first` is the value of.
+    private arithmetic(mut &this, operation: BinaryOperation, first: ExpressionId, left: HirExpressionId, right: HirExpressionId, result: TypeRef,
+                       span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        if (this.arena.kind_of(result) == TypeKind::String) { return this.unbuilt("+ of two strings", span); }
+        if (Conversion::is_address(this.kind_of(first))) {
+            const address: ExpressionId = this.read(first, this.span_of(left));
+            const count: ExpressionId = this.value(right)?;
+            const step: BinaryOperation = match (operation.stepping()) {
+                Option::Some(stepping) => { stepping }
+                Option::None           => { return this.unbuilt("operator no address has", span); }
+            };
+            return Result::Ok(this.add(ThirExpressionKind::Binary(step, address, count), this.type_of(address), span));
+        }
+        const operand: ExpressionId = this.converted(first, result, this.span_of(left))?;
+        const other: ExpressionId = this.adjusted(right)?;
+        const second: ExpressionId = if (operation.is_shift()) { this.read(other, this.span_of(right)) } else { this.converted(other, result, this.span_of(right))? };
+        return Result::Ok(this.add(ThirExpressionKind::Binary(operation, operand, second), result, span));
+    }
+
+    /// `first`, the value of `left`, compared with `right`.  Two integers
+    /// compare by their true values, so each stays at its own type; every
+    /// other pair compares at one.
+    private comparison(mut &this, operation: BinaryOperation, left: HirExpressionId, first: ExpressionId, right: HirExpressionId, given: TypeRef,
+                       span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const second: ExpressionId = this.adjusted(right)?;
+        const first_span: SourceSpan = this.span_of(left);
+        const second_span: SourceSpan = this.span_of(right);
+        const by_identity: boolean = operation == BinaryOperation::Equal || operation == BinaryOperation::NotEqual;
+        const with_null: boolean = this.is_null(left) || this.is_null(right);
+        const first_kind: TypeKind = this.kind_of(first);
+        const second_kind: TypeKind = this.kind_of(second);
+        if (first_kind == TypeKind::Enum && second_kind == TypeKind::Enum) {
+            const first_tag: ExpressionId = this.add(ThirExpressionKind::Discriminant(first), this.arena.get_i64(), first_span);
+            const second_tag: ExpressionId = this.add(ThirExpressionKind::Discriminant(second), this.arena.get_i64(), second_span);
+            return Result::Ok(this.add(ThirExpressionKind::Binary(operation, first_tag, second_tag), given, span));
+        }
+        const strings: boolean = first_kind == TypeKind::String && second_kind == TypeKind::String && by_identity && !with_null;
+        mut common: TypeRef = TypeRef::invalid();
+        if (first_kind == TypeKind::Float || second_kind == TypeKind::Float) {
+            common = this.checker.get_common_numeric_type(this.type_of(first), this.type_of(second));
+        } else if (!strings && (with_null || Conversion::is_address(first_kind) || Conversion::is_address(second_kind))) {
+            common = this.arena.get_pointer_to(this.arena.get_void());
+        }
+        if (!common.is_valid()) {
+            const one: ExpressionId = this.read(first, first_span);
+            const other: ExpressionId = this.read(second, second_span);
+            return Result::Ok(this.add(ThirExpressionKind::Binary(if (strings) { operation.between_strings() } else { operation }, one, other), given, span));
+        }
+        const one: ExpressionId = this.converted(first, common, first_span)?;
+        const other: ExpressionId = this.converted(second, common, second_span)?;
+        return Result::Ok(this.add(ThirExpressionKind::Binary(operation, one, other), given, span));
+    }
+
+    private is_null(&this, id: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Literal(literal) => { literal.kind == LiteralKind::Null }
+            _                                   => { false }
+        };
+    }
+
+    /// `left && right` where `both`, else `left || right`: the right operand
+    /// is computed only when the left one does not decide.
+    private short_circuit(mut &this, left: HirExpressionId, right: HirExpressionId, both: boolean, given: TypeRef,
+                          span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const first: ExpressionId = this.value(left)?;
+        const second: ExpressionId = this.value(right)?;
+        const decided: ExpressionId = this.add(ThirExpressionKind::Literal(ThirLiteral::Boolean(!both)), given, span);
+        return Result::Ok(this.add(ThirExpressionKind::If(ThirIf {
+            condition: first, then: if (both) { second } else { decided }, otherwise: Option::Some(if (both) { decided } else { second }),
+        }), given, span));
+    }
+
+    unary(mut &this, id: HirExpressionId, operator: UnaryOperator, operand: HirExpressionId) -> Result<ExpressionId, LoweringFailure> {
+        const span: SourceSpan = this.span_of(id);
+        const given: TypeRef = this.checked_type(id);
+        if (this.results.functions.contains_key(&id.index)) { return this.unbuilt("operator by a method", span); }
+        if (operator.is_step()) { return this.step(id, operator, operand, true); }
+        if (operator == UnaryOperator::Negate) {
+            match (&this.owner.expression(operand).kind) {
+                HirExpressionKind::Literal(literal) => { return this.literal(&literal, true, given, span); }
+                _                                   => { }
+            }
+        }
+        match (this.computed_number(id, operand)) {
+            Option::Some(number) => { return Result::Ok(number); }
+            Option::None         => { }
+        }
+        const held: ExpressionId = this.adjusted(operand)?;
+        if (operator == UnaryOperator::Negate) {
+            const negated: ExpressionId = this.converted(held, given, this.span_of(operand))?;
+            return Result::Ok(this.add(ThirExpressionKind::Unary(UnaryOperation::Negate, negated), given, span));
+        }
+        const value: ExpressionId = this.read(held, this.span_of(operand));
+        const operation: UnaryOperation = if (this.kind_of(value) == TypeKind::Bool) { UnaryOperation::Not } else { UnaryOperation::Complement };
+        return Result::Ok(this.add(ThirExpressionKind::Unary(operation, value), given, span));
+    }
+
+    // ---- Operators that write their operand ----
+
+    /// `place = value`.  Where the value is `wanted` it is the one the place
+    /// holds once stored.
+    assignment(mut &this, id: HirExpressionId, place: HirExpressionId, value: HirExpressionId, wanted: boolean) -> Result<ExpressionId, LoweringFailure> {
+        const span: SourceSpan = this.span_of(id);
+        if (!wanted) {
+            const stored: ExpressionId = this.adjusted(place)?;
+            const given: ExpressionId = this.value(value)?;
+            return Result::Ok(this.add(ThirExpressionKind::Assign(stored, given), this.arena.get_void(), span));
+        }
+        mut statements: [ThirStatement] = [];
+        const outer: ScopeId = this.begin_block(span);
+        const target: LocalId = this.alias(place, &statements)?;
+        const given: ExpressionId = this.value(value)?;
+        this.store(target, given, span, &statements);
+        return Result::Ok(this.written(outer, statements, target, wanted, span));
+    }
+
+    /// `place operator= value`: the place once, the new value computed from
+    /// what it holds, the value stored back.
+    compound_assignment(mut &this, id: HirExpressionId, operator: BinaryOperator, place: HirExpressionId, value: HirExpressionId,
+                        wanted: boolean) -> Result<ExpressionId, LoweringFailure> {
+        const span: SourceSpan = this.span_of(id);
+        if (this.results.functions.contains_key(&id.index)) { return this.unbuilt("operator by a method", span); }
+        mut statements: [ThirStatement] = [];
+        const outer: ScopeId = this.begin_block(span);
+        const target: LocalId = this.alias(place, &statements)?;
+        const held: ExpressionId = this.local_place(target, this.span_of(place));
+        const operation: BinaryOperation = BinaryOperation::written_by(operator.token()).unwrap();
+        const updated: ExpressionId = this.arithmetic(operation, held, place, value, this.type_of(held), span)?;
+        this.store(target, updated, span, &statements);
+        return Result::Ok(this.written(outer, statements, target, wanted, span));
+    }
+
+    /// `++` or `--`: the operand's new value, or what it held before when
+    /// the operator is written after it.  With the value not `wanted` there
+    /// is none.
+    step(mut &this, id: HirExpressionId, operator: UnaryOperator, operand: HirExpressionId, wanted: boolean) -> Result<ExpressionId, LoweringFailure> {
+        const span: SourceSpan = this.span_of(id);
+        const operand_span: SourceSpan = this.span_of(operand);
+        mut statements: [ThirStatement] = [];
+        const outer: ScopeId = this.begin_block(span);
+        const target: LocalId = this.alias(operand, &statements)?;
+        const held: TypeRef = this.body.local(target).local_type;
+        mut read_back: LocalId = target;
+        if (wanted && operator.is_postfix()) {
+            read_back = this.declare_synthetic(LocalKind::Synthetic, held, span);
+            const before: ExpressionId = this.read(this.local_place(target, operand_span), operand_span);
+            statements.push(ThirStatement { kind: ThirStatementKind::Let(this.binding(read_back, span), Option::Some(before)), scope: this.temporaries, span: span });
+        }
+        const before: ExpressionId = this.read(this.local_place(target, operand_span), operand_span);
+        const is_address: boolean = Conversion::is_address(this.arena.kind_of(held));
+        mut operation: BinaryOperation = match (operator) {
+            UnaryOperator::PreIncrement | UnaryOperator::PostIncrement => { BinaryOperation::Add }
+            _                                                          => { BinaryOperation::Subtract }
+        };
+        if (is_address) { operation = operation.stepping().unwrap(); }
+        const one: ThirLiteral = if (this.arena.kind_of(held) == TypeKind::Float) { ThirLiteral::Float(1.0) } else { ThirLiteral::Integer(1, false) };
+        const amount: ExpressionId = this.add(ThirExpressionKind::Literal(one), if (is_address) { this.arena.get_i64() } else { held }, span);
+        const updated: ExpressionId = this.add(ThirExpressionKind::Binary(operation, before, amount), held, span);
+        this.store(target, updated, span, &statements);
+        return Result::Ok(this.written(outer, statements, read_back, wanted, span));
+    }
+
+    /// End the block `statements` of an operator that wrote its operand: its
+    /// value, where `wanted`, is a copy of what `result` holds.  The check
+    /// gives the value of one that owns something no type.
+    private written(mut &this, outer: ScopeId, statements: [ThirStatement], result: LocalId, wanted: boolean, span: SourceSpan) -> ExpressionId {
+        if (!wanted) { return this.end_block(outer, statements, Option::None, this.arena.get_void(), span); }
+        const value: ExpressionId = this.read(this.local_place(result, span), span);
+        return this.end_block(outer, statements, Option::Some(value), this.body.local(result).local_type, span);
+    }
+
+    /// A new local that is another name for the place `id` names.
+    private alias(mut &this, id: HirExpressionId, statements: mut &[ThirStatement]) -> Result<LocalId, LoweringFailure> {
+        const span: SourceSpan = this.span_of(id);
+        const place: ExpressionId = this.adjusted(id)?;
+        const local: LocalId = this.declare_synthetic(LocalKind::Alias, this.type_of(place), span);
+        statements.push(ThirStatement { kind: ThirStatementKind::Alias(local, place), scope: this.temporaries, span: span });
+        return Result::Ok(local);
+    }
+
+    /// Store `value` in the place the local `target` names.
+    private store(mut &this, target: LocalId, value: ExpressionId, span: SourceSpan, statements: mut &[ThirStatement]) -> void {
+        const place: ExpressionId = this.local_place(target, span);
+        const stored: ExpressionId = this.add(ThirExpressionKind::Assign(place, value), this.arena.get_void(), span);
+        statements.push(ThirStatement { kind: ThirStatementKind::Expression(stored), scope: this.temporaries, span: span });
+    }
+
+    /// Start a block the source writes as an expression.  Its temporaries
+    /// are the enclosing statement's.  The scope locals go back to is
+    /// returned.
+    begin_block(mut &this, span: SourceSpan) -> ScopeId {
+        const outer: ScopeId = this.block;
+        this.block = this.body.add_scope(ScopeKind::Block, Option::Some(this.temporaries), span);
+        return outer;
+    }
+
+    end_block(mut &this, outer: ScopeId, statements: [ThirStatement], value: Option<ExpressionId>, value_type: TypeRef, span: SourceSpan) -> ExpressionId {
+        const scope: ScopeId = this.block;
+        this.block = outer;
+        return this.add(ThirExpressionKind::Block(ThirBlock {
+            statements: statements, value: value, scope: scope, kept: Option::None, is_unsafe: false,
+        }), value_type, span);
+    }
+}

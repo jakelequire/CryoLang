@@ -1,0 +1,291 @@
+/// Building THIR from a body's HIR and what its type check decided.
+///
+/// The check recorded the type of each expression and the steps that make
+/// its value what the place it is given to takes; the builder writes the
+/// expression and then each step as a node of its own, and asks nothing
+/// about types that the tables answer.  Only what THIR itself defines is
+/// decided here: that arithmetic takes two operands of its result's type,
+/// that a comparison takes two of one, and which conversion a written `as`
+/// is.
+///
+/// A body that holds a construct not built yet has no THIR; the construct
+/// is named.
+
+namespace compiler::thir::builder;
+
+import compiler::ast::declaration::{ ReceiverForm };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::{ HirExpression, HirExpressionId, HirExpressionKind, HirItemKind, HirLocal, HirLocalId, HirLocalKind, HirOwner, HirProgram, HirSignature };
+import compiler::resolver::{ DeclarationIndex, OverloadId, SymbolStr };
+import compiler::thir::body::{ BodyOwner, ExpressionId, LocalId, LocalKind, LoopId, ScopeId, ScopeKind, ThirBody, ThirLocal };
+import compiler::thir::conversion::{ Conversion };
+import compiler::thir::expression::{ BorrowOrigin, DereferenceOrigin, ThirExpression, ThirExpressionKind };
+import compiler::thir::lowering::{ LoweringFailure };
+import compiler::typeck::{ Adjustment, AdjustmentStep, TypeckResults };
+import compiler::types::{ FunctionType, TypeArena, TypeChecker, TypeKind, TypeRef };
+
+type struct ThirBuilder {
+    ctx:         mut CompilationContext*;
+    arena:       mut TypeArena*;
+    program:     &HirProgram;
+    owner:       &HirOwner;
+    results:     &TypeckResults;
+    checker:     TypeChecker;
+    body:        ThirBody;
+    /// The local each of the owner's became, by its number there; none for
+    /// one not declared yet.
+    locals:      [Option<LocalId>];
+    /// The loop each of the owner's became.
+    loops:       [Option<LoopId>];
+    /// The scope a declaration's locals belong to.
+    block:       ScopeId;
+    /// The scope the temporaries of what is being built die in.
+    temporaries: ScopeId;
+    /// The function the code is written in, as a `Location` names it.
+    inside:      string;
+    /// The address of its caller's `Location`, in a `![caller_location]`
+    /// function.
+    caller_location: Option<LocalId>;
+
+    /// The THIR of the body or the value `results` is the check of.
+    static build(ctx: mut CompilationContext*, program: &HirProgram, results: &TypeckResults) -> Result<ThirBody, LoweringFailure> {
+        const owner: &HirOwner = program.owner(results.owner);
+        const span: SourceSpan = owner.item.span;
+        if (results.is_open) { return Result::Err(LoweringFailure::of("generic body", span)); }
+        if (!results.waiting.is_empty()) { return Result::Err(LoweringFailure::of(results.waiting[0].construct, span)); }
+        return match (&owner.item.kind) {
+            HirItemKind::Global(declared) => {
+                const initializer: HirExpressionId = declared.initializer.unwrap();
+                const held: TypeRef = ctx.decl_index.global_entry_of_def(owner.item.definition).type_ref;
+                mut builder: ThirBuilder = ThirBuilder::new(ctx, program, owner, results, BodyOwner::Global(owner.item.definition), held,
+                    owner.expression(initializer).span);
+                builder.body.value = builder.value(initializer)?;
+                Result::Ok(builder.body)
+            }
+            HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => { ThirBuilder::function(ctx, program, owner, results, &signature) }
+            _ => { Result::Err(LoweringFailure::of("default value of a field", span)) }
+        };
+    }
+
+    private static new(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner, results: &TypeckResults, of: BodyOwner,
+                       result: TypeRef, span: SourceSpan) -> ThirBuilder {
+        mut body: ThirBody = ThirBody::new(of, ctx.type_arena.concrete(result));
+        const outermost: ScopeId = body.add_scope(ScopeKind::Body, Option::None, span);
+        mut locals: [Option<LocalId>] = [];
+        for (mut i: i64 = 0; i < owner.locals.length(); i++) { locals.push(Option::None); }
+        mut loops: [Option<LoopId>] = [];
+        for (mut i: u32 = 0; i < owner.loop_count; i++) { loops.push(Option::None); }
+        return ThirBuilder {
+            ctx: ctx, arena: ctx.type_arena, program: program, owner: owner, results: results,
+            checker: TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver), body: body, locals: locals, loops: loops,
+            block: outermost, temporaries: outermost, inside: ctx.intern_table.shown(ctx.defs.path_of(owner.item.definition)),
+            caller_location: Option::None,
+        };
+    }
+
+    private static function(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner, results: &TypeckResults,
+                            signature: &HirSignature) -> Result<ThirBody, LoweringFailure> {
+        const entry: OverloadId = ctx.decl_index.entry_of_def(owner.item.definition);
+        if (signature.is_async) { return Result::Err(LoweringFailure::of("async function", owner.item.span)); }
+        if (!entry.is_valid()) { return Result::Err(LoweringFailure::of("function of no entry", owner.item.span)); }
+        const taken: FunctionType* = ctx.type_arena.lookup(ctx.decl_index.entry_signature(entry)).as_function();
+        const whole: HirExpressionId = owner.body.unwrap();
+        const span: SourceSpan = owner.expression(whole).span;
+        mut builder: ThirBuilder = ThirBuilder::new(ctx, program, owner, results, BodyOwner::Function(entry), taken.return_type, span);
+        for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
+            const local: HirLocalId = signature.parameters[i].local;
+            const written: &HirLocal = owner.local(local);
+            // One past those a call passes names a variadic function's
+            // other arguments.
+            if (i >= taken.param_types.length()) {
+                builder.declare(local, LocalKind::Arguments, ctx.type_arena.get_va_list(), true, written.span);
+                continue;
+            }
+            const borrowed: boolean = match (signature.receiver) {
+                ReceiverForm::ByReference => { written.kind == HirLocalKind::Receiver }
+                _                         => { false }
+            };
+            // The `mut` of `mut &this` is the reference's: nothing gives
+            // `this` another value.
+            builder.body.parameters.push(if (borrowed) {
+                builder.declare(local, LocalKind::Receiver, taken.param_types[i], false, written.span)
+            } else {
+                builder.declare(local, LocalKind::Parameter, taken.param_types[i], written.mutable, written.span)
+            });
+        }
+        if (ctx.decl_index.takes_location(entry)) {
+            const caller: LocalId = builder.declare_synthetic(LocalKind::Parameter, DeclarationIndex::caller_location_type(ctx.type_arena), span);
+            builder.body.parameters.push(caller);
+            builder.caller_location = Option::Some(caller);
+        }
+        builder.body.value = builder.block_of(whole)?;
+        return Result::Ok(builder.body);
+    }
+
+    // ---- Nodes ----
+
+    /// Add the expression `kind`, written at `span`.
+    add(mut &this, kind: ThirExpressionKind, value_type: TypeRef, span: SourceSpan) -> ExpressionId {
+        return this.body.add_expression(ThirExpression {
+            kind: kind, value_type: this.arena.concrete(value_type), span: span, scope: this.temporaries,
+        });
+    }
+
+    type_of(&this, expression: ExpressionId) -> TypeRef { return this.body.expression(expression).value_type; }
+
+    kind_of(&this, expression: ExpressionId) -> TypeKind { return this.arena.kind_of(this.type_of(expression)); }
+
+    span_of(&this, id: HirExpressionId) -> SourceSpan { return this.owner.expression(id).span; }
+
+    /// The type the check gave `id`.
+    checked_type(&this, id: HirExpressionId) -> TypeRef { return this.arena.concrete(this.results.type_of(id)); }
+
+    /// `construct`, at `span`, is one the builder does not build.
+    unbuilt<T>(&this, construct: string, span: SourceSpan) -> Result<T, LoweringFailure> {
+        return Result::Err(LoweringFailure::of(construct, span));
+    }
+
+    // ---- Locals and scopes ----
+
+    /// Make the local the owner's `local` is, in the block being built.
+    declare(mut &this, local: HirLocalId, kind: LocalKind, local_type: TypeRef, mutable: boolean, span: SourceSpan) -> LocalId {
+        const written: &HirLocal = this.owner.local(local);
+        // A receiver that is borrowed is written `&this`, and used as `this`.
+        const name: SymbolStr = if (kind == LocalKind::Receiver) { this.ctx.intern_table.intern("this") } else { written.name };
+        const made: LocalId = this.body.add_local(ThirLocal {
+            name: name, kind: kind, local_type: this.arena.concrete(local_type), mutable: mutable, scope: this.block, span: span,
+            name_span: written.span, value_point: SourceSpan::none(),
+        });
+        this.locals[local.index as i64] = Option::Some(made);
+        return made;
+    }
+
+    /// Make a local no name reaches.
+    declare_synthetic(mut &this, kind: LocalKind, local_type: TypeRef, span: SourceSpan) -> LocalId {
+        return this.body.add_local(ThirLocal {
+            name: SymbolStr::empty(), kind: kind, local_type: local_type, mutable: false, scope: this.block, span: span,
+            name_span: SourceSpan::none(), value_point: SourceSpan::none(),
+        });
+    }
+
+    local_place(mut &this, local: LocalId, span: SourceSpan) -> ExpressionId {
+        return this.add(ThirExpressionKind::Local(local), this.body.local(local).local_type, span);
+    }
+
+    /// Start a scope for temporaries inside the current one; the one to go
+    /// back to is returned.
+    enter(mut &this, kind: ScopeKind, span: SourceSpan) -> ScopeId {
+        const outer: ScopeId = this.temporaries;
+        this.temporaries = this.body.add_scope(kind, Option::Some(outer), span);
+        return outer;
+    }
+
+    // ---- Values ----
+
+    /// The value of `id` as the place it is given to takes it: the steps the
+    /// check recorded, then read where that names a place.
+    value(mut &this, id: HirExpressionId) -> Result<ExpressionId, LoweringFailure> {
+        const held: ExpressionId = this.adjusted(id)?;
+        return Result::Ok(this.read(held, this.span_of(id)));
+    }
+
+    /// `id` with each step the check recorded for it: a place where the last
+    /// of them leads to one.
+    adjusted(mut &this, id: HirExpressionId) -> Result<ExpressionId, LoweringFailure> {
+        const natural: ExpressionId = this.expression(id)?;
+        return match (this.results.adjustments.get_reference(&id.index)) {
+            Option::Some(steps) => { this.stepped(natural, steps, this.span_of(id)) }
+            Option::None        => { Result::Ok(natural) }
+        };
+    }
+
+    private stepped(mut &this, natural: ExpressionId, steps: &[Adjustment], span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        mut held: ExpressionId = natural;
+        for (mut i: i64 = 0; i < steps.length(); i++) {
+            const gives: TypeRef = this.arena.concrete(steps[i].gives);
+            held = match (&steps[i].step) {
+                AdjustmentStep::Dereference         => { this.followed(held, DereferenceOrigin::Implied, span)? }
+                AdjustmentStep::Borrow(origin)      => { this.add(ThirExpressionKind::Borrow(held, origin), gives, span) }
+                AdjustmentStep::Convert(conversion) => { this.convert(held, conversion, gives, span) }
+                AdjustmentStep::Call(_)             => { return this.unbuilt("conversion by a call", span); }
+                AdjustmentStep::Slice               => { return this.unbuilt("slice of an array", span); }
+                AdjustmentStep::Object              => { return this.unbuilt("trait object", span); }
+            };
+        }
+        return Result::Ok(held);
+    }
+
+    /// The receiver `place` is the value of, in a method that borrows it.
+    private borrowed_receiver(&this, place: ExpressionId) -> Option<LocalId> {
+        const address: ExpressionId = match (&this.body.expression(place).kind) {
+            ThirExpressionKind::Dereference(followed, DereferenceOrigin::Implied) => { followed }
+            _                                                                     => { return Option::None; }
+        };
+        const named: ExpressionId = match (&this.body.expression(address).kind) {
+            ThirExpressionKind::Copy(read) => { read }
+            _                              => { return Option::None; }
+        };
+        return match (&this.body.expression(named).kind) {
+            ThirExpressionKind::Local(local) if (this.body.local(local).kind == LocalKind::Receiver) => { Option::Some(local) }
+            _                                                                                        => { Option::None }
+        };
+    }
+
+    /// `held` converted to a `gives`, where it is not one already: a borrow
+    /// wanted as a raw pointer may be made as one.
+    private convert(mut &this, held: ExpressionId, conversion: Conversion, gives: TypeRef, span: SourceSpan) -> ExpressionId {
+        const value: ExpressionId = this.read(held, span);
+        return if (this.type_of(value) == gives) { value } else { this.add(ThirExpressionKind::Convert(value, conversion), gives, span) };
+    }
+
+    /// `held`, an operand or a value written `as` a `wanted`, read and
+    /// converted to one.
+    converted(mut &this, held: ExpressionId, wanted: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const from: TypeRef = this.type_of(held);
+        const to: TypeRef = this.arena.concrete(wanted);
+        const source: TypeKind = this.arena.kind_of(from);
+        const target: TypeKind = this.arena.kind_of(to);
+        if (from == to || source == TypeKind::Never || target == TypeKind::Void || target == TypeKind::Unit) { return Result::Ok(this.read(held, span)); }
+        if (Conversion::is_address(target) && !Conversion::is_address(source)) {
+            match (this.borrowed_receiver(held)) {
+                Option::Some(receiver) => { return this.converted(this.local_place(receiver, span), to, span); }
+                Option::None           => { }
+            }
+        }
+        if (source == TypeKind::Array && Conversion::is_address(target)) {
+            // An array stands for the address of its first element.
+            const whole: ExpressionId = this.add(ThirExpressionKind::Borrow(held, BorrowOrigin::Argument), this.arena.get_pointer_to(from), span);
+            return Result::Ok(this.add(ThirExpressionKind::Convert(whole, Conversion::Address), to, span));
+        }
+        if (source == TypeKind::Enum && target == TypeKind::Float) {
+            const tag: ExpressionId = this.converted(held, this.arena.enum_tag_type(this.arena.lookup(from).as_enum()), span)?;
+            return this.converted(tag, to, span);
+        }
+        return match (Conversion::between(this.arena, from, to)) {
+            Option::Some(conversion) => { Result::Ok(this.convert(held, conversion, to, span)) }
+            Option::None             => { this.unbuilt("conversion", span) }
+        };
+    }
+
+    /// `held`, read when it is a place: copied when its type is `Copy`, else
+    /// moved out.
+    read(mut &this, held: ExpressionId, span: SourceSpan) -> ExpressionId {
+        if (!this.body.expression(held).kind.is_place()) { return held; }
+        const value_type: TypeRef = this.type_of(held);
+        return this.add(if (this.ctx.is_copy(value_type)) { ThirExpressionKind::Copy(held) } else { ThirExpressionKind::Move(held) }, value_type, span);
+    }
+
+    /// What the pointer or reference `held` points at.  The address is
+    /// copied: reaching through one never moves it.
+    followed(mut &this, held: ExpressionId, origin: DereferenceOrigin, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const target: TypeRef = this.arena.pointee_of(this.type_of(held));
+        if (!target.is_valid()) { return this.unbuilt("dereference of a value that is no address", span); }
+        const address: ExpressionId = if (this.body.expression(held).kind.is_place()) {
+            this.add(ThirExpressionKind::Copy(held), this.type_of(held), span)
+        } else {
+            held
+        };
+        return Result::Ok(this.add(ThirExpressionKind::Dereference(address, origin), target, span));
+    }
+}

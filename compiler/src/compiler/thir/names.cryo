@@ -14,6 +14,7 @@ import compiler::resolver::res::{ DefId, FamilyOwner, NameOrigin };
 import compiler::types::{ TypeKind };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::generic::{ AssocProjectionType };
+import compiler::types::generic_registry::{ TemplateEntry };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
 import compiler::types::user_defined::{ FieldInfo };
@@ -91,18 +92,12 @@ type struct ProgramNames {
         const method: MethodDecl* = DeclarationNode::method_of(declaration);
         if (method != null) { declaration = method.func; }
         const function_: FunctionDecl* = DeclarationNode::fn_of(declaration);
-        if (function_ == null) { return String::from(this.ctx.intern_table.shown(this.ctx.decl_index.entry_symbol(entry))); }
+        if (function_ == null) { return this.declared_name(entry); }
         const copied: OverloadId = this.ctx.decl_index.entry_of_def(function_.copy_of);
         const named: DefId = if (function_.copy_of.is_valid()) { function_.copy_of } else { function_.def };
-        mut name: String = match (this.ctx.decl_index.entry_owner(entry)) {
-            FamilyOwner::Type(owner) => {
-                const implementing: OverloadId = if (this.ctx.decl_index.entry_trait(entry).is_valid()) { entry } else { copied };
-                f"{this.implementation(implementing, owner)}::{this.ctx.intern_table.shown(this.ctx.defs.leaf_of(named))}"
-            }
-            FamilyOwner::Def(_) | FamilyOwner::Template(_) => {
-                String::from(if (function_.instance.is_valid()) { this.type_name(function_.instance) } else { this.definition(named) })
-            }
-        };
+        const implementing: OverloadId = if (this.ctx.decl_index.entry_trait(entry).is_valid()) { entry } else { copied };
+        mut name: String = this.member_name(entry, implementing, named,
+            if (function_.instance.is_valid()) { this.type_name(function_.instance) } else { this.definition(named) });
         mut arguments: [string] = [];
         if (!function_.instance.is_valid()) {
             for (mut i: i64 = 0; i < function_.spec_type_args.length(); i++) { arguments.push(this.type_name(function_.spec_type_args[i])); }
@@ -115,6 +110,35 @@ type struct ProgramNames {
         const for_closures: boolean = declared == 0 && arguments.is_empty() && !function_.instance.is_valid();
         if (overloaded || for_closures) { name.append(f"[{this.type_name(this.ctx.decl_index.entry_signature(entry))}]"); }
         return name;
+    }
+
+    /// The name of `entry`, which no declaration of the program's syntax tree
+    /// is recorded for: the definition it was registered for, or its symbol
+    /// where there is none.
+    private declared_name(&this, entry: OverloadId) -> String {
+        const named: DefId = this.ctx.decl_index.entry_definition(entry);
+        if (!named.is_valid()) { return String::from(this.ctx.intern_table.shown(this.ctx.decl_index.entry_symbol(entry))); }
+        mut name: String = this.member_name(entry, entry, named, this.definition(named));
+        if (this.ctx.decl_index.overloads_of(entry).length() > 1) { name.append(f"[{this.type_name(this.ctx.decl_index.entry_signature(entry))}]"); }
+        return name;
+    }
+
+    /// The method `named` by the type `entry` is registered on and the trait
+    /// `implementing` implements; `path` for a function that is no method.
+    private member_name(&this, entry: OverloadId, implementing: OverloadId, named: DefId, path: string) -> String {
+        return match (this.ctx.decl_index.entry_owner(entry)) {
+            FamilyOwner::Type(owner) => { f"{this.implementation(implementing, this.written_for(entry, owner))}::{this.ctx.intern_table.shown(this.ctx.defs.leaf_of(named))}" }
+            FamilyOwner::Def(_) | FamilyOwner::Template(_) => { String::from(path) }
+        };
+    }
+
+    /// The type the method `entry` is written for: one instance of the type
+    /// `owner` it is registered on where its block names one.
+    private written_for(&this, entry: OverloadId, owner: TypeRef) -> TypeRef {
+        return match (this.ctx.decl_index.method_subject(entry)) {
+            Option::Some(subject) => { subject.written_for }
+            Option::None          => { owner }
+        };
     }
 
     /// The type `owner`, with the trait the method `entry` of it implements
@@ -136,15 +160,28 @@ type struct ProgramNames {
         return String::from(f"{this.definition(declaring)}::{this.ctx.intern_table.resolve(method.name)}");
     }
 
-    /// A struct's field by its name, a tuple's element by its position.
+    /// The type that lists the variants of `owner`: itself, or for an
+    /// instance that is not made its template, which has the same.
+    private declaring(&this, owner: TypeRef) -> Type* {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const is_instance: boolean = arena.kind_of(owner) == TypeKind::InstantiatedType;
+        return arena.lookup(if (is_instance) { arena.inst_generic_base(owner) } else { owner });
+    }
+
+    /// A struct's field by its name, a tuple's element by its position.  A
+    /// template lists the fields of an instance that is not made.
     field(&this, owner: TypeRef, field: i64) -> String {
-        const t: Type* = this.ctx.type_arena.lookup(owner);
+        const t: Type* = this.declaring(owner);
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(this.ctx.type_arena.inst_generic_base(owner));
+        if (template != null && field < template.fields.length()) {
+            return String::from(this.ctx.intern_table.shown(template.fields[field].decl_name()));
+        }
         if (t == null || t.kind != TypeKind::Struct) { return String::from(field); }
         return String::from(this.ctx.intern_table.shown(this.ctx.type_arena.pinned_field(t, field).decl_name()));
     }
 
     variant(&this, owner: TypeRef, variant: i64) -> string {
-        return this.ctx.type_arena.lookup(owner).as_enum().variants[variant].display_name(this.ctx.intern_table);
+        return this.declaring(owner).as_enum().variants[variant].display_name(this.ctx.intern_table);
     }
 
     /// A character by its code point where it is not seen, so that it is
