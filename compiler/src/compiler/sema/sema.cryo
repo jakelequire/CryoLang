@@ -33,7 +33,7 @@ import compiler::ast::{
 import compiler::passes::pass_id::{ PassResult, Provision };
 import compiler::declarations::conflicts::{ ConflictRefusals, MethodPlace };
 import compiler::declarations::refusals::{ DeclarationRefusals, EntryPoint };
-import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::driver::compilation_context::{ CompilationContext, TypedExpression };
 import compiler::driver::compile_mode::{ EmittedForm };
 import compiler::lex::{ Token, TokenType };
 import compiler::types::{
@@ -117,7 +117,7 @@ import compiler::types::compound::{ ArrayType, ObjectType, PointerType, Referenc
 import compiler::types::generic::{ AssocProjectionType, GenericParamType, InstantiatedType };
 import compiler::types::generic_registry::{ GenericRegistry, TemplateEntry, TemplateKind };
 import compiler::types::inference::{ InferCtx };
-import compiler::typeck::{ OpaqueItem, OpaqueRefusals };
+import compiler::typeck::{ ListedTypes, OpaqueItem, OpaqueRefusals };
 import compiler::typeck::{
     AggregateRefusals, BodyRefusals, BoundPlace, CastOperand, CastRefusals, ConstantReading, DecidingBinding, DecidingExpression, GivenTo,
     NamedField, ObjectRefusals, ObjectWanted, OperatorRefusals, OperatorTraitMap, PatternRefusals, PlaceAccess, PlaceRefusals, ReadOnlyCause, TryRefusals,
@@ -1439,9 +1439,7 @@ type struct SemaVisitor {
     visit_static_match_stmt(mut &this, stmt: Stmt*, node: mut StaticMatchStmt*) -> void {
         if (node.arms.length() == 0) { return; }
         if (node.arms.length() > 1 && !this.state.in_symbolic_check) {
-            this.ctx.emit_error_at(ErrorCode::E0645_NO_STATIC_MATCH_ARM,
-                "`static match` outside a generic context is not supported yet (its type could not be resolved to a single arm)",
-                stmt.span);
+            this.diag.narrowing().not_generic(stmt.span);
         }
         this.check_static_match_covers_bounds(node.scrutinee, &node.arms, stmt.span);
         // A concrete (already-pruned) static match has exactly one arm.
@@ -2094,7 +2092,9 @@ type struct SemaVisitor {
                 // A copy's expressions are its original's, at the same
                 // places under other types.
                 const checked: FunctionDecl* = DeclarationNode::fn_of(this.state.current_func);
-                if (checked == null || !checked.copy_of.is_valid()) { this.ctx.typed_expressions.push(expr); }
+                if (checked == null || !checked.copy_of.is_valid()) {
+                    this.ctx.typed_expressions.push(TypedExpression { expression: expr, narrowed: this.symbolic.narrowing() });
+                }
             }
             _ => { }
         }
@@ -4718,9 +4718,7 @@ type struct SemaVisitor {
     resolve_static_match_expr(mut &this, e: ExpressionNode*, sm: mut StaticMatchExpr*) -> TypeRef {
         if (sm == null || sm.arms.length() == 0) { return TypeRef::invalid(); }
         if (sm.arms.length() > 1 && !this.state.in_symbolic_check) {
-            this.ctx.emit_error_at(ErrorCode::E0645_NO_STATIC_MATCH_ARM,
-                "`static match` outside a generic context is not supported yet (its type could not be resolved to a single arm)",
-                e.span);
+            this.diag.narrowing().not_generic(e.span);
         }
         const outer_expected: TypeRef = this.state.expected_type;
         mut result_type: TypeRef = TypeRef::invalid();
@@ -4764,54 +4762,20 @@ type struct SemaVisitor {
         for (mut w: i64 = 0; w < written.length(); w++) {
             const chain: [DefId] = this.binding.trait_chain(written[w]);
             for (mut c: i64 = 0; c < chain.length(); c++) {
-                if (checker.is_primitive_trait(chain[c])) { bounding.push(chain[c]); }
+                bounding.push(chain[c]);
             }
         }
-        if (bounding.length() == 0) { return; }
-        const allowed: [TypeRef] = checker.primitive_types_admitted(&bounding);
-        const param_shown: string = TypeAnnotation::spell(scrutinee, this.intern);
-        mut named: [TypeRef] = [];
-        mut has_wildcard: boolean = false;
+        mut listed: [ListedTypes] = [];
         for (mut i: i64 = 0; i < arms.length(); i++) {
             if (arms[i] == null) { continue; }
-            if (arms[i].type_patterns.length() == 0) { has_wildcard = true; }
+            mut arm: ListedTypes = ListedTypes { types: [], places: [] };
             for (mut p: i64 = 0; p < arms[i].type_patterns.length(); p++) {
-                const pattern: TypeAnnotation* = arms[i].type_patterns[p];
-                const arm_type: TypeRef = this.ctx.type_resolver.resolve(pattern, &rc);
-                named.push(arm_type);
-                if (!arm_type.is_valid() || TraitChecker::lists_type(&allowed, arm_type)) { continue; }
-                const arm_shown: string = this.ctx.type_resolver.message_display(arm_type);
-                mut w: Diagnostic = Diagnostic::warning(ErrorCode::W0009_DEAD_CODE,
-                    fmt::format("unreachable `static match` arm: the bounds of `%s` exclude `%s`, so this arm can never be chosen",
-                        param_shown, arm_shown));
-                w = w.at_with_label(annotation_span(pattern), fmt::format("`%s` never meets the bounds of `%s`", arm_shown, param_shown));
-                w = w.help(if (arms[i].type_patterns.length() == 1) {
-                    "remove this arm"
-                } else {
-                    fmt::format("remove `%s` from this arm", arm_shown).into_raw()
-                });
-                this.ctx.emit_diagnostic(w);
+                arm.types.push(this.ctx.type_resolver.resolve(arms[i].type_patterns[p], &rc));
+                arm.places.push(annotation_span(arms[i].type_patterns[p]));
             }
+            listed.push(arm);
         }
-        if (has_wildcard) { return; }
-        mut missing: string = "";
-        mut count: i64 = 0;
-        for (mut a: i64 = 0; a < allowed.length(); a++) {
-            if (TraitChecker::lists_type(&named, allowed[a])) { continue; }
-            const shown: string = this.ctx.type_resolver.message_display(allowed[a]);
-            missing = if (count == 0) { fmt::format("`%s`", shown).into_raw() } else { fmt::format("%s, `%s`", missing, shown).into_raw() };
-            count += 1;
-        }
-        if (count == 0) { return; }
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0645_NO_STATIC_MATCH_ARM,
-            fmt::format("this `static match` has no arm for %s, which the bounds of `%s` allow", missing, param_shown));
-        d = d.at(span);
-        d = d.help(if (count == 1) {
-            fmt::format("add an arm for %s, or a `_` arm", missing).into_raw()
-        } else {
-            fmt::format("add arms for %s, or a `_` arm", missing).into_raw()
-        });
-        this.ctx.emit_diagnostic(d);
+        this.diag.narrowing().cover_bounds(&checker, TypeAnnotation::spell(scrutinee, this.intern), &bounding, &listed, span);
     }
 
     /// Walk one arm of a `static match (T)`, reporting what is wrong in it

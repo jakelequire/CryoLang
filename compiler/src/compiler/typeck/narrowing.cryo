@@ -1,0 +1,303 @@
+/// The check of `static match`, and what it refuses.
+///
+/// A type parameter is the type an arm lists within that arm: in the types
+/// written there, in those of the locals, the receiver and the bounds in
+/// scope, and in the one the function returns.  An arm is checked once for
+/// each type it lists, with tables of its own for each, and the `_` arm as
+/// the rest of the body is.  Which arm a copy of the body keeps is not
+/// asked here, so each is checked whichever it is.
+
+namespace compiler::typeck::narrowing;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::{ HirExpressionId, HirExpressionKind };
+import compiler::hir::expression::{ HirStaticArm, HirStaticMatch };
+import compiler::resolver::{ DefId };
+import compiler::typeck::{ BodyChecker, CallableBound, Coercion, DeclaredType, GivenTo, NarrowedArm };
+import compiler::types::{ GenericParamType, HeadBound, ResolutionContext, TypeArena, TypeKind, TypeRef, TypeSubstitution };
+import compiler::types::trait_checker::{ TraitChecker };
+import std::fmt;
+
+/// The types an arm of a `static match` lists and where each is written;
+/// none for the `_` arm.
+type struct ListedTypes {
+    types:  [TypeRef];
+    places: [SourceSpan];
+}
+
+/// The refusals of a `static match` itself.
+type struct NarrowingRefusals {
+    ctx: mut CompilationContext*;
+
+    private shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
+
+    /// Refuse (E0645) the `static match` at `span`, in a body with no type
+    /// parameters.
+    not_generic(&this, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0645_NO_STATIC_MATCH_ARM,
+            "`static match` outside a generic context is not supported yet (its type could not be resolved to a single arm)", span);
+    }
+
+    /// Hold `arms`, those of the `static match` at `span` on the parameter
+    /// written `parameter`, to the types that the primitive traits among
+    /// `bounds`, the traits it is bounded by, allow it: a type outside them
+    /// is never chosen (W0009), and with no `_` arm each of them needs an arm
+    /// (E0645).
+    cover_bounds(&this, checker: &TraitChecker, parameter: string, bounds: &[DefId], arms: &[ListedTypes], span: SourceSpan) -> void {
+        mut bounding: [DefId] = [];
+        for (mut i: i64 = 0; i < bounds.length(); i++) { if (checker.is_primitive_trait(bounds[i])) { bounding.push(bounds[i]); } }
+        if (bounding.is_empty()) { return; }
+        const allowed: [TypeRef] = checker.primitive_types_admitted(&bounding);
+        mut named: [TypeRef] = [];
+        mut has_wildcard: boolean = false;
+        for (mut i: i64 = 0; i < arms.length(); i++) {
+            if (arms[i].types.is_empty()) { has_wildcard = true; }
+            for (mut k: i64 = 0; k < arms[i].types.length(); k++) {
+                const listed: TypeRef = arms[i].types[k];
+                named.push(listed);
+                if (listed.is_valid() && !TraitChecker::lists_type(&allowed, listed)) {
+                    this.never_chosen(parameter, listed, arms[i].types.length() == 1, arms[i].places[k]);
+                }
+            }
+        }
+        if (has_wildcard) { return; }
+        mut missing: [string] = [];
+        for (mut i: i64 = 0; i < allowed.length(); i++) {
+            if (!TraitChecker::lists_type(&named, allowed[i])) { missing.push(fmt::format("`%s`", this.shown(allowed[i])).into_raw()); }
+        }
+        if (!missing.is_empty()) { this.left_out(parameter, &missing, span); }
+    }
+
+    /// Warn (W0009) that the arm for `listed`, its only type where `is_only`,
+    /// is never chosen.
+    private never_chosen(&this, parameter: string, listed: TypeRef, is_only: boolean, span: SourceSpan) -> void {
+        const shown: string = this.shown(listed);
+        mut diag: Diagnostic = Diagnostic::warning(ErrorCode::W0009_DEAD_CODE,
+            fmt::format("unreachable `static match` arm: the bounds of `%s` exclude `%s`, so this arm can never be chosen", parameter, shown));
+        diag = diag.at_with_label(span, fmt::format("`%s` never meets the bounds of `%s`", shown, parameter));
+        diag = diag.help(if (is_only) { "remove this arm" } else { fmt::format("remove `%s` from this arm", shown).into_raw() });
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    private left_out(&this, parameter: string, missing: &[string], span: SourceSpan) -> void {
+        const listed: string = missing.join(", ").into_raw();
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0645_NO_STATIC_MATCH_ARM,
+            fmt::format("this `static match` has no arm for %s, which the bounds of `%s` allow", listed, parameter));
+        diag = diag.at(span);
+        diag = diag.help(if (missing.length() == 1) {
+            fmt::format("add an arm for %s, or a `_` arm", listed).into_raw()
+        } else {
+            fmt::format("add arms for %s, or a `_` arm", listed).into_raw()
+        });
+        this.ctx.emit_diagnostic(diag);
+    }
+}
+
+/// What the arms of a `static match` give, as each is checked.
+type struct StaticArms {
+    /// Whether a value is read of it.
+    gives_value: boolean;
+    /// The type expected of that value; invalid where nothing is.
+    expected:    TypeRef;
+    /// The type of the first arm's value, or an invalid one; none before it.
+    first:       Option<TypeRef>;
+    /// Whether control comes out of one that gives no value.
+    completes:   boolean;
+}
+
+implement struct BodyChecker {
+    private narrowing(&this) -> NarrowingRefusals { return NarrowingRefusals { ctx: this.ctx }; }
+
+    /// Check the `static match` `id`, written as a statement; `never` where
+    /// control comes out of none of its arms.
+    static_statement(mut &this, id: HirExpressionId, choice: &HirStaticMatch) -> TypeRef {
+        mut given: StaticArms = StaticArms { gives_value: false, expected: TypeRef::invalid(), first: Option::None, completes: false };
+        return if (this.static_arms(id, choice, &given)) { this.completed(given.completes) } else { TypeRef::invalid() };
+    }
+
+    /// Check the `static match` `id` where a value of type `expected` is
+    /// expected: it is of that type, and where nothing is expected of the
+    /// first arm's.
+    static_value(mut &this, id: HirExpressionId, choice: &HirStaticMatch, expected: TypeRef) -> TypeRef {
+        mut given: StaticArms = StaticArms { gives_value: true, expected: expected, first: Option::None, completes: false };
+        if (!this.static_arms(id, choice, &given)) { return TypeRef::invalid(); }
+        if (expected.is_valid()) { return expected; }
+        return match (given.first) {
+            Option::Some(first) if (first.is_valid()) => { first }
+            _                                         => { this.wait(id, "static match") }
+        };
+    }
+
+    /// Check the arms of the `static match` `id`; whether they could be.  An
+    /// arm may say the type of a value before it that has none yet, or of
+    /// the function's result, in some copies and not in others.
+    private static_arms(mut &this, id: HirExpressionId, choice: &HirStaticMatch, given: mut &StaticArms) -> boolean {
+        if (this.decides_result || !this.undecided.is_empty()) {
+            this.leave_undecided(0);
+            this.wait(id, "static match");
+            return false;
+        }
+        const span: SourceSpan = this.owner.expression(id).span;
+        if (!this.is_open) {
+            if (choice.arms.length() > 1) { this.narrowing().not_generic(span); }
+            if (!choice.arms.is_empty()) { this.static_arm(choice.arms[0].body, given); }
+            return true;
+        }
+        const subject: TypeRef = this.written_type(choice.subject);
+        const parameter: GenericParamType* = this.ctx.type_arena.generic_param_or_null(subject);
+        mut listed: [ListedTypes] = [];
+        for (mut i: i64 = 0; i < choice.arms.length(); i++) { listed.push(this.listed_types(&choice.arms[i])); }
+        if (parameter != null) {
+            this.narrowing().cover_bounds(&this.traits(), this.ctx.resolve_str(parameter.param_name), &this.traits_bounding(subject), &listed, span);
+        }
+        for (mut i: i64 = 0; i < choice.arms.length(); i++) {
+            const body: HirExpressionId = choice.arms[i].body;
+            // Another subject than a parameter, or a type that names one,
+            // leaves the parameters what they are.
+            mut is_checked: boolean = false;
+            for (mut k: i64 = 0; k < listed[i].types.length(); k++) {
+                const type_: TypeRef = listed[i].types[k];
+                if (parameter != null && type_.is_valid() && !this.ctx.type_arena.contains_generic_param(type_)) {
+                    this.narrowed_arm(body, subject, type_, given);
+                } else if (!is_checked) {
+                    is_checked = true;
+                    this.static_arm(body, given);
+                }
+            }
+            if (listed[i].types.is_empty()) { this.static_arm(body, given); }
+        }
+        return true;
+    }
+
+    private listed_types(&this, arm: &HirStaticArm) -> ListedTypes {
+        mut listed: ListedTypes = ListedTypes { types: [], places: [] };
+        for (mut i: i64 = 0; i < arm.types.length(); i++) {
+            listed.types.push(this.written_type(arm.types[i]));
+            listed.places.push(this.owner.type_at(arm.types[i]).span);
+        }
+        return listed;
+    }
+
+    /// The traits the bounds in scope on `subject` give it, each with those
+    /// it inherits.
+    private traits_bounding(&this, subject: TypeRef) -> [DefId] {
+        mut found: [DefId] = [];
+        for (mut i: i64 = 0; i < this.results.bounds.length(); i++) {
+            if (this.results.bounds[i].subject == subject) { found.append(&this.traits().recorded_traits_from(this.results.bounds[i].definition)); }
+        }
+        return found;
+    }
+
+    /// Check the arm whose body is `body` with the parameter `subject` the
+    /// type `listed`, into tables of its own.
+    private narrowed_arm(mut &this, body: HirExpressionId, subject: TypeRef, listed: TypeRef, given: mut &StaticArms) -> void {
+        const known: TypeSubstitution = TypeSubstitution::from_params(&[subject], &[listed]);
+        mut within: BodyChecker = this.narrowed(&known);
+        mut made: StaticArms = StaticArms {
+            gives_value: given.gives_value, expected: this.known_as(&known, given.expected), first: given.first, completes: given.completes,
+        };
+        within.static_arm(body, &made);
+        given.first = made.first;
+        given.completes = made.completes;
+        within.refuse_undecided();
+        for (mut i: i64 = 0; i < this.left.length(); i++) { if (within.left[i]) { this.left[i] = true; } }
+        this.results.waiting.append(&within.results.waiting);
+        this.results.narrowed.push(NarrowedArm { body: body, results: within.results });
+    }
+
+    private known_as(&this, known: &TypeSubstitution, ty: TypeRef) -> TypeRef {
+        return if (ty.is_valid()) { known.apply_without_demand(ty, this.ctx.type_arena) } else { ty };
+    }
+
+    /// The check of a part of this body in which the parameters `known`
+    /// replaces are what it replaces them with.  A bound on one of those is
+    /// left on the parameter, where nothing asks for it: the type has what
+    /// its implementations give.  The type parameters are still the body's,
+    /// so what only a copy says waits as it does outside.
+    private narrowed(&this, known: &TypeSubstitution) -> BodyChecker {
+        mut scope: ResolutionContext = this.scope.clone();
+        for (mut i: i64 = 0; i < scope.generic_bindings.length(); i++) {
+            scope.generic_bindings[i].ty = this.known_as(known, scope.generic_bindings[i].ty);
+        }
+        scope.this_type = this.known_as(known, scope.this_type);
+        mut within: BodyChecker = BodyChecker::of(this.ctx, this.program, this.checker, this.results.owner, &scope);
+        within.returned = this.known_as(known, this.returned);
+        within.returned_as = this.returned_as;
+        within.is_open = this.is_open;
+        within.receiver = this.receiver;
+        within.reached = this.reached;
+        for (mut i: i64 = 0; i < this.results.locals.length(); i++) {
+            within.results.locals[i] = this.known_as(known, this.results.locals[i]);
+            within.written_through[i] = this.written_through[i];
+        }
+        for (mut i: i64 = 0; i < this.results.bounds.length(); i++) { within.results.bounds.push(this.narrowed_bound(known, &this.results.bounds[i])); }
+        for (mut i: i64 = 0; i < this.callable.length(); i++) {
+            const held: &CallableBound = &this.callable[i];
+            within.callable.push(CallableBound {
+                subject: held.subject, signature: this.known_as(known, held.signature), span: held.span,
+            });
+        }
+        return within;
+    }
+
+    private narrowed_bound(&this, known: &TypeSubstitution, bound: &HeadBound) -> HeadBound {
+        const is_known: boolean = this.known_as(known, bound.subject) != bound.subject;
+        mut trait_arguments: [TypeRef] = [];
+        for (mut i: i64 = 0; i < bound.trait_arguments.length(); i++) {
+            trait_arguments.push(if (is_known) { bound.trait_arguments[i] } else { this.known_as(known, bound.trait_arguments[i]) });
+        }
+        mut associated: [TypeRef] = [];
+        for (mut i: i64 = 0; i < bound.associated.length(); i++) {
+            associated.push(if (is_known) { bound.associated[i] } else { this.known_as(known, bound.associated[i]) });
+        }
+        return HeadBound {
+            subject: bound.subject, definition: bound.definition, trait_arguments: trait_arguments, associated: associated,
+            span: bound.span, trait_span: bound.trait_span,
+        };
+    }
+
+    /// Check the arm whose body is `body`, and add what it gives to `given`.
+    /// A value that is not of the type the others are waits.
+    private static_arm(mut &this, body: HirExpressionId, given: mut &StaticArms) -> void {
+        const value: HirExpressionId = match (if (given.gives_value) { this.value_of_arm(body) } else { Option::None }) {
+            Option::Some(last) => { last }
+            Option::None       => {
+                if (!this.is_never(this.expression(body, TypeRef::invalid()))) { given.completes = true; }
+                if (given.first.is_none()) { given.first = Option::Some(TypeRef::invalid()); }
+                return;
+            }
+        };
+        const entered: boolean = this.reached;
+        match (&this.owner.expression(body).kind) {
+            HirExpressionKind::Block(block) => { if (body != value) { this.statements(&block, block.statements.length() - 1); } }
+            _                               => { }
+        }
+        const wanted: TypeRef = if (given.expected.is_valid()) { given.expected } else { given.first.unwrap_or(TypeRef::invalid()) };
+        const narrows: boolean = match (this.constant_of(value)) {
+            Option::Some(constant) => { this.literals.narrows(&constant, wanted) }
+            Option::None           => { false }
+        };
+        const typed: TypeRef = if (wanted.is_valid() && !narrows) { this.value_wanted_as(value, wanted) } else { this.expression(value, wanted) };
+        this.reached = entered;
+        if (body != value) { this.results.expressions[body.index as i64] = this.results.type_of(value); }
+        if (given.first.is_none()) { given.first = Option::Some(typed); }
+        if (!wanted.is_valid() || !typed.is_valid()) { return; }
+        const made: Coercion = if (narrows) {
+            Coercion::Mismatch
+        } else {
+            this.coercion(value, typed, &DeclaredType {
+                named: wanted, written: Option::None, due_to: SourceSpan::none(), given_to: GivenTo::Return,
+            })
+        };
+        match (made) {
+            Coercion::Mismatch => { this.wait(value, "static match"); }
+            _                  => {
+                this.settle(value, &made);
+                if (body != value) { this.results.expressions[body.index as i64] = wanted; }
+            }
+        }
+    }
+}
