@@ -1,0 +1,551 @@
+/// The check of a call of a method that a path names by its type:
+/// `Shape::square(2)`, `Wrap::<i32>::make(3)`, `Shape::area(&shape)`, whose
+/// receiver is its first argument, and the constructor a range is written
+/// for.
+///
+/// A path to a generic type need not say which instance is meant.  It is
+/// then, in order, the one the arguments bind, the one the type expected of
+/// the call makes of the result, the expected type itself, and the one the
+/// parameters' defaults complete.  A number made only of literals binds
+/// nothing by itself: an instance that only its default type would give is
+/// refused (E0307), but for a range's.  The method is then the instance's,
+/// as if the path had written its type arguments.
+///
+/// Waiting: a method an implementation for every type may give, several of
+/// one generic type that take as many arguments, several of another where an
+/// argument has a type only by what is expected of it, and a path whose type
+/// is a parameter or a trait.
+
+namespace compiler::typeck::static_calls;
+
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::ids::{ HirExpressionId, HirTypeId };
+import compiler::hir::origin::{ HirOrigin };
+import compiler::hir::types::{ HirPath };
+import compiler::resolver::decl_index::{ DeclarationIndex };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId, ResBase };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::typeck::{
+    BodyChecker, GenericFunction, MethodCandidate, NamedMethods, OfferedMethod, SignatureRules, TypeArguments, WrittenCall,
+};
+import compiler::types::{ TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::compound::{ FunctionType };
+import compiler::types::generic_registry::{ TemplateEntry, TemplateKind };
+import compiler::types::hir_resolver;
+import compiler::types::inference::{ InferCtx };
+import compiler::types::type_ref::{ TypeRef };
+import std::fmt;
+
+/// The type a path names a method by.
+type struct PathOwner {
+    /// The type itself: of a generic one whose instance the path does not
+    /// write whole, the one over its own parameters.
+    value:    TypeRef;
+    /// The registered type it has its methods from.
+    declared: TypeRef;
+    /// The template of a generic type whose instance is still to be found;
+    /// null for a type the path says.
+    template: const TemplateEntry*;
+    /// The type arguments such a path writes, invalid at each `_`; none
+    /// where it writes none.
+    written:  [TypeRef];
+}
+
+/// A call through a path of a type.
+type struct PathCall {
+    id:        HirExpressionId;
+    callee:    HirExpressionId;
+    name:      SymbolStr;
+    /// The type and the method as the path writes them.
+    owner:     string;
+    shown:     string;
+    owner_span: SourceSpan;
+    /// The type arguments written after the method.
+    written:   [HirTypeId];
+    arguments: [HirExpressionId];
+    expected:  TypeRef;
+}
+
+/// Which instance of its generic type a path means.
+type enum OwnerAnswer {
+    Found(TypeRef);
+    /// Only the default type of a number made of literals gives it.
+    Guessed(TypeRef);
+    Waits;
+    None;
+}
+
+implement struct BodyChecker {
+    // ---- The type ----
+
+    /// The type `path` names a member of; none for a type parameter, a trait
+    /// and an alias with parameters of its own, and where its type arguments
+    /// are not as many as the type has.
+    private path_owner(&this, path: &HirPath) -> Option<PathOwner> {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        mut owner: PathOwner = PathOwner { value: TypeRef::invalid(), declared: TypeRef::invalid(), template: null, written: [] };
+        match (path.base) {
+            ResBase::PrimTy(_) => {
+                owner.value = this.ctx.type_resolver.resolve_written_base(this.program, this.owner, path, &this.scope);
+            }
+            ResBase::Def(_)    => {
+                const named: TypeRef = this.declared_by(path);
+                const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(named);
+                if (arena.kind_of(named) == TypeKind::Trait) { return Option::None; }
+                if (template == null) {
+                    if (!path.arguments.is_empty()) { return Option::None; }
+                    owner.value = named;
+                } else if (template.kind != TemplateKind::Struct && template.kind != TemplateKind::Union && template.kind != TemplateKind::Enum) {
+                    return Option::None;
+                } else if (this.writes_every(&path.arguments)) {
+                    owner.value = this.ctx.type_resolver.resolve_written_base(this.program, this.owner, path, &this.scope);
+                } else {
+                    if (!path.arguments.is_empty() && path.arguments.length() != template.param_count) { return Option::None; }
+                    for (mut i: i64 = 0; i < path.arguments.length(); i++) { owner.written.push(this.written_argument(path.arguments[i])); }
+                    owner.value = arena.create_instantiation(template.base_type, &template.param_types);
+                    owner.template = template;
+                }
+            }
+            ResBase::GenericParam(_) | ResBase::TraitThis(_) => { return Option::None; }
+        }
+        if (!owner.value.is_valid()) { return Option::None; }
+        owner.declared = this.method_owner(owner.value);
+        return if (owner.declared.is_valid()) { Option::Some(owner) } else { Option::None };
+    }
+
+    /// The type the constructor `definition`, of a range, is declared in.
+    private range_owner(&this, definition: DefId) -> Option<PathOwner> {
+        return this.path_owner(&HirPath::unwritten(ResBase::Def(this.ctx.defs.parent_of(definition)), [], [], SourceSpan::none()));
+    }
+
+    // ---- The call ----
+
+    /// Check the call `id` by `callee` of the method that `path` names by
+    /// its type, with `arguments`, where a value of type `expected` is
+    /// expected.
+    static_call(mut &this, id: HirExpressionId, callee: HirExpressionId, path: &HirPath, arguments: &[HirExpressionId], expected: TypeRef) -> TypeRef {
+        if (path.relative.length() != 1) { return this.wait(id, "call"); }
+        const owner: PathOwner = match (this.path_owner(path)) {
+            Option::Some(found) => { found }
+            Option::None        => { return this.wait(id, "call"); }
+        };
+        const named: string = this.ctx.resolve_str(path.name);
+        return this.call_by_path(&owner, &PathCall {
+            id: id, callee: callee, name: path.relative[0].name, owner: named,
+            shown: fmt::format("%s::%s", named, this.ctx.resolve_str(path.relative[0].name)).into_raw(), owner_span: path.name_span,
+            written: path.relative[0].arguments.clone(), arguments: arguments.clone(), expected: expected,
+        });
+    }
+
+    /// Check the range `id`, the call by `callee` of `constructor` with its
+    /// ends.
+    range(mut &this, id: HirExpressionId, callee: HirExpressionId, constructor: DefId, ends: &[HirExpressionId], expected: TypeRef) -> TypeRef {
+        const owner: PathOwner = match (this.range_owner(constructor)) {
+            Option::Some(found) => { found }
+            Option::None        => { return this.wait(id, "call"); }
+        };
+        const named: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(this.ctx.defs.parent_of(constructor)));
+        const name: SymbolStr = match (this.owner_defining(constructor)) {
+            Option::Some(declared) => { declared.item.name }
+            Option::None           => { return this.wait(id, "call"); }
+        };
+        return this.call_by_path(&owner, &PathCall {
+            id: id, callee: callee, name: name, owner: named, shown: fmt::format("%s::%s", named, this.ctx.resolve_str(name)).into_raw(),
+            owner_span: SourceSpan::none(), written: [], arguments: ends.clone(), expected: expected,
+        });
+    }
+
+    private call_by_path(mut &this, owner: &PathOwner, call: &PathCall) -> TypeRef {
+        if (!this.has_declared_methods(owner.value) || this.ctx.decl_index.method_signature_waits(owner.declared, call.name)) {
+            return this.wait(call.id, "call");
+        }
+        const rules: SignatureRules = this.signature_rules();
+        const named: NamedMethods = this.methods_named(owner.value, owner.declared, call.name, DefId::invalid(), &[], true);
+        if (named.own.is_empty() && named.given.is_empty()) { return this.no_member(owner, call, named.is_partial); }
+        const own: [MethodCandidate] = NamedMethods::taking(&rules, &named.own, call.arguments.length());
+        const given_by_traits: [MethodCandidate] = NamedMethods::taking(&rules, &named.given, call.arguments.length());
+        if (own.is_empty() && given_by_traits.is_empty()) { return this.refuse_path_count(owner, call, &named); }
+        if (named.is_partial || NamedMethods::any_waits(&own) || NamedMethods::any_waits(&given_by_traits)) { return this.wait(call.id, "call"); }
+        const is_only: boolean = named.own.length() + named.given.length() == 1;
+        if (!is_only && !this.is_of_generic(owner)) { return this.call_among(owner, call, &named); }
+        // The count alone says which method of a generic type is meant, its
+        // own before a trait's.
+        const offered: &[MethodCandidate] = if (own.is_empty()) { &given_by_traits } else { &own };
+        if (offered.length() > 1) { return this.refuse_path_tie(owner, call, offered); }
+        return if (owner.template == null) { this.call_on_owner(owner, call, &offered[0], Option::None) } else { this.call_on_open(owner, call, &offered[0]) };
+    }
+
+    /// Whether `owner` is a generic type, or an instance of one.
+    private is_of_generic(&this, owner: &PathOwner) -> boolean {
+        return owner.template != null || this.ctx.type_arena.inst_generic_base(owner.value).is_valid();
+    }
+
+    /// Check `call` of `candidate`, the method it names on the type `owner`,
+    /// its arguments of the types `checked` where they were checked already.
+    private call_on_owner(mut &this, owner: &PathOwner, call: &PathCall, candidate: &MethodCandidate, checked: Option<[TypeRef]>) -> TypeRef {
+        if (candidate.is_generic) { return this.generic_call_on_owner(owner, call, candidate, checked); }
+        // A method with no type parameters is not given type arguments.
+        if (!call.written.is_empty()) { return this.wait(call.id, "call"); }
+        const wanted: &[TypeRef] = &this.signature_rules().function(candidate.signature).param_types;
+        const given: [TypeRef] = match (checked) {
+            Option::Some(types) => { types }
+            Option::None        => { this.arguments_for(&call.arguments, wanted) }
+        };
+        if (this.is_left_to_copies(call, &given, wanted)) { return this.wait(call.id, "call"); }
+        mut passed: [TypeRef] = given;
+        this.settle_arguments(&call.arguments, &passed, wanted);
+        this.give_arguments(&call.arguments, &passed, wanted);
+        return this.called_on(owner, call, candidate);
+    }
+
+    /// Whether an argument of `call`, of the types `given`, that its
+    /// parameter in `wanted` does not take is not refused: the parameter
+    /// names a type parameter of the body, whose copies say what it is, or
+    /// an implementation for every type may give another method.  A
+    /// parameter of no type here is not judged.
+    private is_left_to_copies(&this, call: &PathCall, given: &[TypeRef], wanted: &[TypeRef]) -> boolean {
+        const is_of_every: boolean = this.given_to_every_type(call.name);
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            if (i >= wanted.length() || !wanted[i].is_valid() || (!is_of_every && !this.is_unsettled(wanted[i]))) { continue; }
+            if (!this.is_taken(i, call.arguments[i], given[i], wanted[i])) { return true; }
+        }
+        return false;
+    }
+
+    /// Record that `call` is of `candidate` on `owner`; what it gives.
+    private called_on(mut &this, owner: &PathOwner, call: &PathCall, candidate: &MethodCandidate) -> TypeRef {
+        this.refuse_hidden_method(call.id, candidate, call.name, this.owner.expression(call.id).span);
+        this.results.functions.insert(call.callee.index, candidate.called);
+        this.results.owners.insert(call.callee.index, owner.value);
+        this.results.expressions[call.callee.index as i64] = candidate.signature;
+        return this.signature_rules().function(candidate.signature).return_type;
+    }
+
+    /// Check `call` of `candidate`, which has type parameters or a
+    /// where-clause of its own, on the type `owner`.
+    private generic_call_on_owner(mut &this, owner: &PathOwner, call: &PathCall, candidate: &MethodCandidate, checked: Option<[TypeRef]>) -> TypeRef {
+        mut method: GenericFunction = match (this.generic_method(candidate, owner.value)) {
+            Option::Some(found) => { found }
+            Option::None        => { return this.wait(call.id, "call"); }
+        };
+        method.is_method = this.is_of_generic(owner);
+        if (method.waits || (method.variables.is_empty() && !call.written.is_empty())) { return this.wait(call.id, "call"); }
+        mut written: [TypeRef] = [];
+        match (this.written_arguments(&method, call.shown, &call.written, this.owner.expression(call.id).span)) {
+            TypeArguments::Bound(named) => { written = named; }
+            TypeArguments::Waits        => { return this.wait(call.id, "call"); }
+            TypeArguments::Refused      => { this.arguments_for(&call.arguments, &[]); return TypeRef::invalid(); }
+        }
+        const wanted: [TypeRef] = this.expected_of(&method, &written);
+        const given: [TypeRef] = match (checked) {
+            Option::Some(types) => { types }
+            Option::None        => { this.own_arguments(&method, &call.arguments, &wanted) }
+        };
+        if (this.is_left_to_copies(call, &given, &wanted)) { return this.wait(call.id, "call"); }
+        this.refuse_hidden_method(call.id, candidate, call.name, this.owner.expression(call.id).span);
+        this.results.owners.insert(call.callee.index, owner.value);
+        return this.call_at_arguments(call.id, call.callee, &call.written, &method, &written, &call.arguments, given, call.expected);
+    }
+
+    // ---- An instance to be found ----
+
+    /// Check `call` of `candidate`, a method of the generic type `owner`
+    /// whose instance the path does not say.
+    private call_on_open(mut &this, owner: &PathOwner, call: &PathCall, candidate: &MethodCandidate) -> TypeRef {
+        mut method: GenericFunction = match (this.generic_method(candidate, owner.value)) {
+            Option::Some(found) => { found }
+            Option::None        => { return this.wait(call.id, "call"); }
+        };
+        if (method.waits || (method.variables.is_empty() && !call.written.is_empty())) { return this.wait(call.id, "call"); }
+        const span: SourceSpan = this.owner.expression(call.id).span;
+        mut written: [TypeRef] = [];
+        match (this.written_arguments(&method, call.shown, &call.written, span)) {
+            TypeArguments::Bound(named) => { written = named; }
+            TypeArguments::Waits        => { return this.wait(call.id, "call"); }
+            TypeArguments::Refused      => { this.arguments_for(&call.arguments, &[]); return TypeRef::invalid(); }
+        }
+        const waiting: i64 = this.results.waiting.length();
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        // A parameter that names one of the type's still to be found says
+        // nothing of its argument.
+        mut variables: [TypeRef] = [];
+        variables.append(&owner.template.param_types);
+        variables.append(&method.variables);
+        method.variables = variables;
+        mut known: [TypeRef] = [];
+        for (mut i: i64 = 0; i < owner.template.param_count; i++) {
+            known.push(if (i < owner.written.length()) { owner.written[i] } else { TypeRef::invalid() });
+        }
+        known.append(&written);
+        const given: [TypeRef] = this.own_arguments(&method, &call.arguments, &this.expected_of(&method, &known));
+        mut found: TypeRef = TypeRef::invalid();
+        match (this.instance_meant(owner, call, &method, &given)) {
+            OwnerAnswer::Found(meant)   => { found = meant; }
+            OwnerAnswer::Guessed(meant) => {
+                if (!this.is_range(owner)) { this.refuse_unsaid_owner(owner, call, true); }
+                found = meant;
+            }
+            OwnerAnswer::Waits => {
+                return if (this.results.waiting.length() == waiting && this.ctx.diagnostics.errors_since(before) > 0) { TypeRef::invalid() }
+                else { this.wait(call.id, "call") };
+            }
+            OwnerAnswer::None  => {
+                if (candidate.is_generic) { return this.wait(call.id, "call"); }
+                this.refuse_unsaid_owner(owner, call, false);
+                return TypeRef::invalid();
+            }
+        }
+        const instance: PathOwner = PathOwner { value: found, declared: owner.declared, template: null, written: [] };
+        match (this.same_on(candidate, &instance, call.name)) {
+            Option::Some(on_instance) => { return this.call_on_owner(&instance, call, &on_instance, Option::Some(given)); }
+            Option::None              => { return this.wait(call.id, "call"); }
+        }
+    }
+
+    /// `candidate`, a method of a generic type, as its instance `owner` has
+    /// it; none where the instance does not, and where it takes more to say.
+    private same_on(&this, candidate: &MethodCandidate, owner: &PathOwner, name: SymbolStr) -> Option<MethodCandidate> {
+        const named: NamedMethods = this.methods_named(owner.value, owner.declared, name, DefId::invalid(), &[], true);
+        const offered: &[MethodCandidate] = if (candidate.given_by.is_valid()) { &named.given } else { &named.own };
+        const wanted: DefId = this.definition_called(&candidate.called);
+        for (mut i: i64 = 0; i < offered.length(); i++) {
+            if (this.definition_called(&offered[i].called) == wanted && !offered[i].waits) { return Option::Some(offered[i]); }
+        }
+        return Option::None;
+    }
+
+    /// The instance of `owner` that `call` of `method`, with arguments of the
+    /// types `given`, means.
+    private instance_meant(&this, owner: &PathOwner, call: &PathCall, method: &GenericFunction, given: &[TypeRef]) -> OwnerAnswer {
+        const named: TypeRef = owner.template.base_type;
+        mut by_arguments: InferCtx = this.seeded(owner);
+        const is_judged: boolean = this.bind_by_arguments(call, method, given, &by_arguments);
+        this.bind_callable_bounds(owner.template, &by_arguments);
+        const given_there: TypeRef = this.bound_instance(named, &by_arguments.bindings);
+        if (given_there.is_valid()) { return OwnerAnswer::Found(given_there); }
+        // What the missing type of an argument would bind is not known.
+        if (!is_judged) { return OwnerAnswer::Waits; }
+        const is_expected: boolean = call.expected.is_valid() && (this.is_open || !this.ctx.type_arena.contains_generic_param(call.expected));
+        if (is_expected) {
+            mut by_result: InferCtx = this.seeded(owner);
+            if (by_result.unify(method.result, call.expected)) {
+                const of_result: TypeRef = this.bound_instance(named, &by_result.bindings);
+                if (of_result.is_valid()) { return OwnerAnswer::Found(of_result); }
+            }
+            const same: TypeRef = this.expected_instance(named, &owner.written, call.expected);
+            if (same.is_valid()) { return OwnerAnswer::Found(same); }
+        }
+        if (this.decided_elsewhere.contains(&call.id)) { return OwnerAnswer::Waits; }
+        mut partly: InferCtx = this.seeded(owner);
+        this.bind_by_arguments(call, method, given, &partly);
+        if (is_expected) { partly.unify(method.result, call.expected); }
+        const by_default: [TypeRef] = this.with_defaults(owner, &partly.bindings);
+        const defaulted: TypeRef = this.bound_instance(named, &by_default);
+        if (defaulted.is_valid() && InferCtx::keeps_written(&by_default, &owner.written)) { return OwnerAnswer::Found(defaulted); }
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            if (!this.is_plain_number(call.arguments[i])) { continue; }
+            const slot: i64 = by_arguments.binding_index(method.parameters[i]);
+            if (slot >= 0) { by_arguments.bind_slot(slot, given[i]); }
+        }
+        const by_numbers: [TypeRef] = this.with_defaults(owner, &by_arguments.bindings);
+        const guessed: TypeRef = this.bound_instance(named, &by_numbers);
+        return if (guessed.is_valid() && InferCtx::keeps_written(&by_numbers, &owner.written)) { OwnerAnswer::Guessed(guessed) } else { OwnerAnswer::None };
+    }
+
+    /// The parameters of the generic type `owner`, those its path writes
+    /// bound.
+    private seeded(&this, owner: &PathOwner) -> InferCtx {
+        mut parameters: [TypeRef] = [];
+        parameters.append(&owner.template.param_types);
+        mut bound: InferCtx = InferCtx::for_template(this.ctx.type_arena, parameters);
+        for (mut i: i64 = 0; i < owner.written.length(); i++) { bound.bind_slot(i, owner.written[i]); }
+        return bound;
+    }
+
+    /// Bind in `bound` what each argument of `call`, of the types `given`,
+    /// says by a type of its own; whether each was read.
+    private bind_by_arguments(&this, call: &PathCall, method: &GenericFunction, given: &[TypeRef], bound: mut &InferCtx) -> boolean {
+        mut is_judged: boolean = true;
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            const argument: HirExpressionId = call.arguments[i];
+            if (!given[i].is_valid()) { is_judged = false; continue; }
+            if (this.is_plain_number(argument) || this.is_null(argument)) { continue; }
+            if (this.bind_by_variant(argument, method.parameters[i], bound)) { is_judged = false; continue; }
+            if (this.ctx.generic_registry.is_template(given[i]) || (!this.is_open && this.ctx.type_arena.contains_generic_param(given[i]))) {
+                is_judged = false;
+                continue;
+            }
+            bound.unify(method.parameters[i], this.lent_for(method.parameters[i], given[i]));
+        }
+        return is_judged;
+    }
+
+    /// Whether `id`, of type `given`, would be of another type were one
+    /// expected of it: a number made only of literals, an array literal,
+    /// `null`, and a variant whose type nothing in it decides.
+    private is_typed_by_use(&this, id: HirExpressionId, given: TypeRef) -> boolean {
+        return this.is_unsuffixed_number(id) || this.is_array_literal(id) || this.is_null(id) || this.ctx.generic_registry.is_template(given);
+    }
+
+    /// Whether `id` is a number made only of literals with no suffix.
+    private is_plain_number(&this, id: HirExpressionId) -> boolean { return this.is_unsuffixed_number(id) && !this.is_array_literal(id); }
+
+    /// `bound` up to the first that is not, then the defaults of the
+    /// parameters of `owner` after it; an invalid one where one has none.
+    private with_defaults(&this, owner: &PathOwner, bound: &[TypeRef]) -> [TypeRef] {
+        mut leading: [TypeRef] = [];
+        for (mut i: i64 = 0; i < bound.length() && bound[i].is_valid(); i++) { leading.push(bound[i]); }
+        mut filled: [TypeRef] = this.ctx.type_resolver.written_default_arguments(this.program, owner.template, leading, &this.scope);
+        while (filled.length() < owner.template.param_count) { filled.push(TypeRef::invalid()); }
+        return filled;
+    }
+
+    /// Whether `owner` is the type of a range, whose ends are by definition
+    /// the integers a literal is by default.
+    private is_range(&this, owner: &PathOwner) -> boolean {
+        const ranges: [LangItem] = [LangItem::Range, LangItem::RangeInclusive, LangItem::RangeFrom, LangItem::RangeTo];
+        for (mut i: i64 = 0; i < ranges.length(); i++) {
+            if (this.ctx.generic_registry.wellknown(ranges[i]) == owner.template.def) { return true; }
+        }
+        return false;
+    }
+
+    /// Refuse `call`, which does not say which instance of `owner` is meant.
+    private refuse_unsaid_owner(&this, owner: &PathOwner, call: &PathCall, is_guessed: boolean) -> void {
+        mut parameters: [string] = [];
+        for (mut i: i64 = 0; i < owner.template.param_count && !owner.template.defaults[i].is_valid(); i++) {
+            parameters.push(this.ctx.resolve_str(owner.template.param_names[i]));
+        }
+        this.type_arguments().unsaid_owner(call.owner, this.ctx.resolve_str(call.name), parameters.join(", ").into_raw(), is_guessed,
+            this.owner.expression(call.id).span, call.owner_span);
+    }
+
+    // ---- Several methods ----
+
+    /// Check `call` of one of several methods `named` of the type `owner`,
+    /// which is not generic: the one that takes the arguments exactly, else
+    /// the one that takes the address of a value given for a reference.
+    private call_among(mut &this, owner: &PathOwner, call: &PathCall, named: &NamedMethods) -> TypeRef {
+        const rules: SignatureRules = this.signature_rules();
+        const count: i64 = call.arguments.length();
+        mut offered: [MethodCandidate] = [];
+        offered.append(&named.own);
+        offered.append(&named.given);
+        if (!call.written.is_empty()) { return this.wait(call.id, "call"); }
+        const waiting: i64 = this.results.waiting.length();
+        const hints: [TypeRef] = rules.agreed_parameters(&this.hinting(&offered, owner.value), count);
+        const is_one: boolean = NamedMethods::taking(&rules, &offered, count).length() == 1;
+        for (mut i: i64 = 0; i < hints.length(); i++) { if (!hints[i].is_valid() && !is_one) { this.decided_elsewhere.push(call.arguments[i]); } }
+        const given: [TypeRef] = this.arguments_for(&call.arguments, &hints);
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            if (!is_one && i < hints.length() && !hints[i].is_valid() && this.is_typed_by_use(call.arguments[i], given[i])) { return this.wait(call.id, "call"); }
+            if (given[i].is_valid()) { continue; }
+            // Only an argument's type says which is called.
+            return if (this.results.waiting.length() > waiting) { this.wait(call.id, "call") } else { TypeRef::invalid() };
+        }
+        mut fits: [MethodCandidate] = this.exactly_taking(owner, call, &offered, &given, false);
+        if (fits.is_empty()) { fits = this.exactly_taking(owner, call, &offered, &given, true); }
+        if (fits.is_empty()) {
+            if (this.is_open || NamedMethods::any_generic(&offered) || this.given_to_every_type(call.name)) { return this.wait(call.id, "call"); }
+            this.calls().no_overload(&this.written_call(call.id, &call.arguments), this.ctx.resolve_str(call.name),
+                &NamedMethods::signatures(&offered), &given, this.any_literal(&call.arguments));
+            return TypeRef::invalid();
+        }
+        mut own: [MethodCandidate] = [];
+        for (mut i: i64 = 0; i < fits.length(); i++) { if (!fits[i].given_by.is_valid()) { own.push(fits[i]); } }
+        const meant: &[MethodCandidate] = if (own.is_empty()) { &fits } else { &own };
+        if (meant.length() > 1) { return this.refuse_path_tie(owner, call, meant); }
+        return this.call_on_owner(owner, call, &meant[0], Option::Some(given));
+    }
+
+    /// Those of `offered` that take the arguments of `call`, of the types
+    /// `given`, as they are, or with `addressed` a value for its reference.
+    private exactly_taking(&this, owner: &PathOwner, call: &PathCall, offered: &[MethodCandidate], given: &[TypeRef], addressed: boolean) -> [MethodCandidate] {
+        const rules: SignatureRules = this.signature_rules();
+        mut taking: [MethodCandidate] = [];
+        for (mut i: i64 = 0; i < offered.length(); i++) {
+            const wanted: &[TypeRef] = &rules.function(offered[i].signature).param_types;
+            if (wanted.length() != given.length()) { continue; }
+            if (offered[i].is_generic) {
+                match (this.generic_method(&offered[i], owner.value)) {
+                    Option::Some(method) => { if (this.fits(&method, &[], &call.arguments, given, call.expected)) { taking.push(offered[i]); } }
+                    Option::None         => { }
+                }
+                continue;
+            }
+            mut takes: boolean = true;
+            for (mut k: i64 = 0; k < given.length(); k++) {
+                const is_addressed: boolean = addressed && this.ctx.type_arena.kind_of(wanted[k]) == TypeKind::Reference
+                    && this.checker.peel_indirection(wanted[k]) == given[k];
+                if (!is_addressed && !rules.takes_exactly(wanted[k], given[k])) { takes = false; }
+            }
+            if (takes) { taking.push(offered[i]); }
+        }
+        return taking;
+    }
+
+    /// Refuse `call`, which each of `offered` takes and none before the
+    /// others, where each is another trait's.
+    private refuse_path_tie(mut &this, owner: &PathOwner, call: &PathCall, offered: &[MethodCandidate]) -> TypeRef {
+        const several: [OfferedMethod] = this.traits_giving(offered);
+        if (several.length() != offered.length() || owner.template != null || this.is_unsettled(owner.value)) { return this.wait(call.id, "call"); }
+        mut text: string = "";
+        if (!call.arguments.is_empty()) {
+            const first: SourceSpan = this.owner.expression(call.arguments[0]).span;
+            const last: SourceSpan = this.owner.expression(call.arguments[call.arguments.length() - 1]).span;
+            text = this.ctx.source_text(SourceSpan::new(first.file, first.start_line, first.start_col, last.end_line, last.end_col));
+        }
+        this.method_refusals().given_by_several(call.name, owner.value, &several, Option::Some(text), this.owner.expression(call.callee).span);
+        return TypeRef::invalid();
+    }
+
+    // ---- What no method is ----
+
+    /// Refuse `call`, whose arguments are more or fewer than any method of
+    /// `named` takes.  Of several, and of a generic type's, those with no
+    /// receiver are counted where there are any.
+    private refuse_path_count(mut &this, owner: &PathOwner, call: &PathCall, named: &NamedMethods) -> TypeRef {
+        if (named.is_partial || this.given_to_every_type(call.name)) { return this.wait(call.id, "call"); }
+        mut offered: [MethodCandidate] = [];
+        offered.append(&named.own);
+        offered.append(&named.given);
+        const is_generic_owner: boolean = this.is_of_generic(owner);
+        const written: WrittenCall = this.written_call(call.id, &call.arguments);
+        const name: string = this.ctx.resolve_str(call.name);
+        if (offered.length() == 1 && !is_generic_owner) {
+            this.arguments_for(&call.arguments, &[]);
+            this.calls().count(&written, fmt::format("function `%s`", name).into_raw(), this.signature_rules().function(offered[0].signature));
+            return TypeRef::invalid();
+        }
+        mut statics: [TypeRef] = [];
+        for (mut i: i64 = 0; i < offered.length(); i++) { if (offered[i].is_static) { statics.push(offered[i].signature); } }
+        this.arguments_for(&call.arguments, &[]);
+        if (statics.is_empty()) {
+            this.calls().count_of_family(&written, "method", name, &NamedMethods::signatures(&offered));
+        } else {
+            this.calls().count_of_family(&written, "static method", name, &statics);
+        }
+        return TypeRef::invalid();
+    }
+
+    /// Refuse `call`, of a name that is no method of `owner`.
+    private no_member(mut &this, owner: &PathOwner, call: &PathCall, is_partial: boolean) -> TypeRef {
+        const declared: DeclarationIndex* = this.ctx.decl_index;
+        const definition: DefId = declared.def_of(owner.declared, this.ctx.type_arena);
+        if (is_partial || this.ctx.const_table.type_constant(definition, call.name).is_valid() || this.given_to_every_type(call.name)) {
+            return this.wait(call.id, "call");
+        }
+        const waiting: i64 = this.results.waiting.length();
+        // A call with an argument that was refused is that argument's
+        // failure.
+        if (this.arguments_for(&call.arguments, &[]).contains(&TypeRef::invalid())) {
+            return if (this.results.waiting.length() > waiting) { this.wait(call.id, "call") } else { TypeRef::invalid() };
+        }
+        if (declared.method_signature_refused(owner.declared, call.name)) { return TypeRef::invalid(); }
+        this.ctx.emit_diagnostic(this.method_refusals().missing_in_path(call.shown, this.owner.expression(call.callee).span));
+        return TypeRef::invalid();
+    }
+}
