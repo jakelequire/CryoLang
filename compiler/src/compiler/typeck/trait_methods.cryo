@@ -17,6 +17,7 @@ import compiler::resolver::{ DefId, LangItem, SymbolStr };
 import compiler::thir::expression::{ BorrowOrigin };
 import compiler::typeck::{
     Adjustment, AdjustmentStep, BodyChecker, CallInference, CheckedReceiver, Coercion, MethodCandidate, MethodChoice, NamedMethods, OperatorTraitMap,
+    WithheldMethod,
 };
 import compiler::types::{ RefMutability, TypeArena, TypeCheckResult, TypeKind, TypeRef };
 
@@ -86,6 +87,113 @@ implement struct BodyChecker {
         const method: DefId = this.ctx.generic_registry.wellknown(item);
         if (!method.is_valid()) { return TraitAnswer::None; }
         return this.trait_method(this.ctx.defs.parent_of(method), this.ctx.defs.leaf_of(method).spelling(), value, asked, arguments, given);
+    }
+
+    /// The method that compares `value`, of type `ty`, with another of its
+    /// type as `==` does.
+    equality_of(&this, value: HirExpressionId, ty: TypeRef) -> TraitAnswer {
+        const map: OperatorTraitMap = OperatorTraitMap::for_binary(TokenType::EqualEqual);
+        const lent: TypeRef = this.ctx.type_arena.get_reference_to(ty, RefMutability::Immutable);
+        return this.trait_method(this.ctx.generic_registry.wellknown(map.lang), this.ctx.intern(map.method), ty, &[ty], &[value], &[lent]);
+    }
+
+    /// The type of the iterator a `for` loop over `collection`, of type
+    /// `given`, drives: `given` where that is an `Iterator`, and otherwise
+    /// what the `iterate` of its `Iterable` gives, a fixed array being looped
+    /// over as the slice of its elements.  A value that is neither is
+    /// refused, and so is, in a generic body, an iterator no bound can say is
+    /// one.
+    loop_iterator(mut &this, collection: HirExpressionId, given: TypeRef) -> TypeRef {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        if (!given.is_valid()) { return given; }
+        // No fixed array is an iterator, whatever it is of.
+        const behind: TypeRef = this.checker.behind_indirections(given);
+        if (arena.kind_of(behind) != TypeKind::Array) {
+            match (this.method_of_item(LangItem::IteratorNext, behind, &[], &[], &[])) {
+                TraitAnswer::Method(_) | TraitAnswer::Unfit(_) | TraitAnswer::Waits => { return given; }
+                TraitAnswer::None => { }
+            }
+        }
+        mut steps: [Adjustment] = [];
+        mut value: TypeRef = given;
+        if (arena.kind_of(given) == TypeKind::Array) {
+            value = arena.slice_of(arena.lookup(given).as_array().element);
+            steps = this.lent_slice(&this.receiver_of(collection, given, given), value, RefMutability::Immutable);
+        } else if (arena.is_slice_reference(given)) {
+            value = arena.lookup(given).as_reference().referent;
+            steps.push(Adjustment { step: AdjustmentStep::Dereference, gives: value });
+        }
+        const span: SourceSpan = this.owner.expression(collection).span;
+        const method: MethodCandidate = match (this.iterate_of(value)) {
+            TraitAnswer::Method(found)                 => { found }
+            TraitAnswer::Waits | TraitAnswer::Unfit(_) => {
+                return if (this.refuse_unmet_loop(value, span)) { TypeRef::invalid() } else { this.wait(collection, "loop") };
+            }
+            TraitAnswer::None                          => {
+                this.refuse_loop(value, span);
+                return TypeRef::invalid();
+            }
+        };
+        const gives: TypeRef = this.as_bounds_give(this.signature_rules().function(method.signature).return_type);
+        match (this.method_of_item(LangItem::IteratorNext, this.checker.behind_indirections(gives), &[], &[], &[])) {
+            TraitAnswer::Method(_) | TraitAnswer::Unfit(_) | TraitAnswer::Waits => {
+                if (arena.kind_of(gives) != TypeKind::AssocProjection) {
+                    steps.push(Adjustment { step: AdjustmentStep::Call(method.called), gives: gives });
+                    this.record_steps(collection, &steps);
+                    return gives;
+                }
+            }
+            TraitAnswer::None => { }
+        }
+        if (this.is_open) { this.refusals.iterable_in_generic_body(value, gives, span); } else { this.refuse_loop(gives, span); }
+        return TypeRef::invalid();
+    }
+
+    /// The method that makes a value of type `value`, and not what it leads
+    /// to, an iterator over its elements.
+    private iterate_of(&this, value: TypeRef) -> TraitAnswer {
+        const iterable: DefId = this.ctx.generic_registry.wellknown(LangItem::Iterable);
+        const is_lent: boolean = this.checker.peel_indirection(value).is_valid();
+        if (is_lent && !this.ctx.generic_registry.has_head_for(iterable, value, this.ctx.intern_table)) { return TraitAnswer::None; }
+        return this.trait_method(iterable, this.ctx.intern("iterate"), value, &[], &[], &[]);
+    }
+
+    /// Refuse the loop over the value of type `value` written at `span`,
+    /// which is neither an `Iterator` nor an `Iterable`.
+    private refuse_loop(&this, value: TypeRef, span: SourceSpan) -> void {
+        const behind: TypeRef = this.checker.behind_indirections(value);
+        const is_lent: boolean = behind != value && match (this.iterate_of(behind)) {
+            TraitAnswer::Method(_) => { true }
+            _                      => { false }
+        };
+        this.refusals.not_looped_over(value, if (is_lent) { behind } else { TypeRef::invalid() }, span);
+    }
+
+    /// Refuse the loop over the value of type `value` written at `span`
+    /// where the implementation of `Iterable` for it asks for a bound that is
+    /// not met; whether it was refused.
+    private refuse_unmet_loop(&this, value: TypeRef, span: SourceSpan) -> boolean {
+        const name: SymbolStr = this.ctx.intern("iterate");
+        const owner: TypeRef = this.method_owner(value);
+        if (!owner.is_valid()) { return false; }
+        const named: NamedMethods = this.methods_named(value, owner, name, this.ctx.generic_registry.wellknown(LangItem::Iterable), &[], false);
+        for (mut i: i64 = 0; i < named.withheld.length(); i++) {
+            match (&named.withheld[i]) {
+                WithheldMethod::Unmet(given_by, unmet) => {
+                    this.ctx.emit_diagnostic(this.method_refusals().undelivered(name, value, given_by, &unmet, span));
+                    return true;
+                }
+                _ => { }
+            }
+        }
+        if (named.given.length() != 1) { return false; }
+        match (&named.given[0].not_given) {
+            Option::Some(unmet) => {
+                this.undelivered_in_body(name, value, named.given[0].given_by, &unmet, span);
+                return true;
+            }
+            Option::None        => { return false; }
+        }
     }
 
     /// Record that `id` calls `method` on `receiver`; what it gives.

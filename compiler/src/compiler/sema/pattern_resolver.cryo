@@ -40,12 +40,13 @@ import compiler::diag::suggestion::{ Applicability, Suggestion };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::symbol_id::{ SymbolID };
-import compiler::sema::helpers::{ sema_copy_type_refs, sema_decode_range_bound };
+import compiler::sema::helpers::{ sema_copy_type_refs };
 import compiler::sema::loop_exits::{ LoopExits };
 import compiler::sema::scope_manager::{ ScopeManager };
 import compiler::sema::state::{ SemaState };
 import compiler::sema::symbolic_checker::{ SymbolicChecker };
 import compiler::sema::type_utils::{ TypeUtils };
+import compiler::typeck::{ Alternative, PatternRefusals, RangeEnd, TestedPattern };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::generic::{ InstantiatedType };
 import compiler::types::generic_registry::{ GenericRegistry, TemplateEntry };
@@ -83,6 +84,8 @@ type struct PatternResolver {
         this.scopes   = scopes;
     }
 
+
+    refusals(&this) -> PatternRefusals { return PatternRefusals { ctx: this.ctx }; }
 
     // -- Binding --
 
@@ -122,78 +125,16 @@ type struct PatternResolver {
     }
 
     /// Refuse an arm whose alternatives (`A(v) | B(v)`) do not bind the same
-    /// names with the same types, each written `mut` alike (E0407).  The
-    /// arm's body runs after whichever alternative matched, and the name
-    /// layer gives each name one binding across them, so a name another
-    /// alternative leaves unbound is read without ever being set, and a name
-    /// typed differently is read as a type its value may not have.
-    check_alternatives_agree(mut &this, arm: MatchArmNode*) -> void {
-        mut first: [BoundName] = [];
-        if (arm.patterns[0] == null) { return; }
-        arm.patterns[0].bound_names(&first);
-        for (mut i: i64 = 1; i < arm.patterns.length(); i++) {
-            const alt: Pattern* = arm.patterns[i];
-            if (alt == null) { continue; }
-            mut here: [BoundName] = [];
-            alt.bound_names(&here);
-            for (mut k: i64 = 0; k < here.length(); k++) {
-                const b: BoundName = here[k];
-                const f: i64 = PatternResolver::alt_binding_position(&first, b.sym);
-                if (f < 0) {
-                    this.report_alternatives(b.name, b.span,
-                        fmt::format("`%s` is bound in this alternative but not in the arm's first",
-                            this.intern.resolve(b.name)).into_raw(),
-                        "bound only here", arm.patterns[0].span,
-                        "the first alternative binds no such name");
-                    continue;
-                }
-                const fb: BoundName = first[f];
-                if (fb.ty.is_valid() && b.ty.is_valid() && !this.types.types_equivalent(fb.ty, b.ty)) {
-                    this.report_alternatives(b.name, b.span,
-                        fmt::format("`%s` has type `%s` here but `%s` in the arm's first alternative",
-                            this.intern.resolve(b.name), this.ctx.type_resolver.message_display(b.ty),
-                            this.ctx.type_resolver.message_display(fb.ty)).into_raw(),
-                        fmt::format("`%s` here", this.ctx.type_resolver.message_display(b.ty)).into_raw(),
-                        fb.span,
-                        fmt::format("`%s` here", this.ctx.type_resolver.message_display(fb.ty)).into_raw());
-                }
-                if (fb.written_mut != b.written_mut) {
-                    this.report_alternatives(b.name, b.span,
-                        fmt::format("`%s` is written `mut` in one alternative of this arm and not in another",
-                            this.intern.resolve(b.name)).into_raw(),
-                        if (b.written_mut) { "written `mut` here" } else { "written without `mut` here" },
-                        fb.span,
-                        if (fb.written_mut) { "written `mut` here" } else { "written without `mut` here" });
-                }
-            }
-            for (mut k: i64 = 0; k < first.length(); k++) {
-                if (PatternResolver::alt_binding_position(&here, first[k].sym) >= 0) { continue; }
-                this.report_alternatives(first[k].name, alt.span,
-                    fmt::format("`%s` is not bound in this alternative",
-                        this.intern.resolve(first[k].name)).into_raw(),
-                    fmt::format("binds no `%s`", this.intern.resolve(first[k].name)).into_raw(),
-                    first[k].span,
-                    "bound here, in the arm's first alternative");
-            }
+    /// names alike.
+    check_alternatives_agree(&this, arm: MatchArmNode*) -> void {
+        mut written: [Alternative] = [];
+        for (mut i: i64 = 0; i < arm.patterns.length(); i++) {
+            if (arm.patterns[i] == null) { return; }
+            mut names: [BoundName] = [];
+            arm.patterns[i].bound_names(&names);
+            written.push(Alternative { span: arm.patterns[i].span, names: names });
         }
-    }
-
-    report_alternatives(mut &this, name: SymbolStr, at: SourceSpan, message: string, label: string,
-                        other: SourceSpan, other_label: string) -> void {
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0407_INCONSISTENT_ALTERNATIVES, message);
-        diag = diag.at_with_label(at, label);
-        diag = diag.also_at(other, other_label);
-        diag = diag.with_note(fmt::format(
-            "the arm's body runs whichever alternative matched, so every alternative binds `%s` alike: the same name, the same type, and `mut` written alike",
-            this.intern.resolve(name)));
-        this.ctx.emit_diagnostic(diag);
-    }
-
-    static alt_binding_position(list: &[BoundName], sym: SymbolID) -> i64 {
-        for (mut i: i64 = 0; i < list.length(); i++) {
-            if (list[i].sym == sym) { return i; }
-        }
-        return -1;
+        this.refusals().alternatives_agree(&written);
     }
 
     /// Bind a pattern's name `sym` to `ty`, the whole subject it matched.
@@ -342,12 +283,7 @@ type struct PatternResolver {
         if (named_t == null) { return true; }
         if (PatternResolver::enum_definition_id(named_t)
                 == PatternResolver::enum_definition_id(subject)) { return true; }
-        const want: string = this.intern.shown(subject.as_enum().qualified_name);
-        const got: string = this.intern.shown(named_t.as_enum().qualified_name);
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
-            fmt::format("pattern names enum `%s`, but the value matched is `%s`", got, want));
-        diag = diag.at_with_label(enum_pat.enum_span, fmt::format("expected `%s`", want));
-        this.ctx.emit_diagnostic(diag);
+        this.refusals().other_enum(named_t.as_enum(), subject.as_enum(), enum_pat.enum_span);
         return false;
     }
 
@@ -361,40 +297,12 @@ type struct PatternResolver {
 
     /// Report a pattern naming a variant the enum does not have.
     ///
-    /// Without this the arm is silently accepted: `resolve_variant_payload_types`
-    /// finds no payload, and the binder falls back to binding the element
-    /// against the SUBJECT's type - a fallback that exists for genuinely
-    /// unresolved types during the symbolic walk. The arm then never matches,
-    /// so the case the author meant to handle goes to whatever else covers it.
-    /// Exhaustiveness catches that when nothing else does (E0405), but a typo
-    /// alongside complete coverage otherwise compiles to silent dead code, and
-    /// the binding's apparent type is the whole subject rather than a payload -
-    /// which surfaces later as a baffling error about the enum type itself.
-    ///
     /// Only reported once the subject's enum type is known and the walk is
     /// committed: during the symbolic pass a pattern may legitimately be
     /// checked against a type that is not its own.
-    report_unknown_variant(mut &this, et: EnumType*, enum_pat: EnumPattern*) -> void {
-        if (et == null || enum_pat == null) { return; }
-        if (this.state.in_symbolic_check) { return; }
-        if (!enum_pat.variant_name.is_valid()) { return; }
-
-        const enum_name: string = this.intern.shown(et.qualified_name);
-        const variant_name: string = this.intern.resolve(enum_pat.variant_name);
-
-        mut diag: Diagnostic = Diagnostic::error(
-            ErrorCode::E0406_UNKNOWN_ENUM_VARIANT,
-            fmt::format("enum `%s` has no variant named `%s`", enum_name, variant_name));
-        diag = diag.at_with_label(enum_pat.variant_span, "not a variant of this enum");
-
-        mut cands: [string] = [];
-        for (mut i: i64 = 0; i < et.variants.length(); i++) {
-            cands.push(et.variants[i].display_name(this.intern));
-        }
-        diag = diag.did_you_mean(variant_name, cands, "variant", enum_pat.variant_span, true);
-        diag = diag.with_note(
-            "a pattern naming a variant that does not exist never matches, so the arm is dead code");
-        this.ctx.emit_diagnostic(diag);
+    report_unknown_variant(&this, et: EnumType*, enum_pat: EnumPattern*) -> void {
+        if (this.state.in_symbolic_check || !enum_pat.variant_name.is_valid()) { return; }
+        this.refusals().unknown_variant(et, enum_pat.variant_name, enum_pat.variant_span);
     }
 
     /// Bind the names of an enum pattern matched against a value of `value_type`,
@@ -436,47 +344,20 @@ type struct PatternResolver {
         }
     }
 
-    /// Refuse a constant pattern that cannot be compared with a value of
-    /// `value_type`.  Codegen compares the value with the constant's value as
-    /// it would with a literal of the value's own type, so a constant of any
-    /// other type - a `u32` against an `i32`, an integer against a `boolean` -
-    /// would be read at the value's width and match a value it does not equal
-    /// (E0200).  A constant of a type no pattern compares by value - a struct,
-    /// an enum carrying a payload - has no comparison to emit (E0113).
-    check_constant_pattern(mut &this, pat: Pattern*, c: ConstantPattern*, value_type: TypeRef) -> void {
+    /// Hold a constant pattern to the value it is compared with, of type
+    /// `value_type`, and say where it never matches one.
+    check_constant_pattern(&this, pat: Pattern*, c: ConstantPattern*, value_type: TypeRef) -> void {
         const constant_type: TypeRef = this.constant_pattern_type(c);
         if (!value_type.is_valid() || !constant_type.is_valid()) { return; }
         if (this.symbolic.symbolic_type_unresolved(value_type)
                 || this.symbolic.symbolic_type_unresolved(constant_type)) { return; }
         const written: string = this.intern.resolve(c.name);
-        if (value_type != constant_type) {
-            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
-                fmt::format("constant `%s` of type `%s` cannot match a value of type `%s`", written,
-                    this.ctx.type_resolver.message_display(constant_type),
-                    this.ctx.type_resolver.message_display(value_type)));
-            diag = diag.at_with_label(pat.span,
-                fmt::format("expected a constant of type `%s`", this.ctx.type_resolver.message_display(value_type)));
-            diag = diag.with_note("a constant pattern compares only with a value of the constant's own type");
-            this.ctx.emit_diagnostic(diag);
-            return;
-        }
-        if (this.compares_by_value(constant_type)) {
-            if (this.constant_is_nan(c, constant_type)) {
-                mut warning: Diagnostic = Diagnostic::warning(ErrorCode::W0016_NAN_CONSTANT_PATTERN,
-                    fmt::format("constant `%s` is NaN, so this pattern never matches", written));
-                warning = warning.at_with_label(pat.span, "never matches");
-                warning = warning.with_note("NaN equals no value, NaN included; test a value with `is_nan()`");
-                this.ctx.emit_diagnostic(warning);
-            }
-            return;
-        }
-        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN,
-            fmt::format("constant `%s` of type `%s` cannot be matched against", written,
-                this.ctx.type_resolver.message_display(constant_type)));
-        refusal = refusal.at_with_label(pat.span, "not comparable in a pattern");
-        refusal = refusal.with_note(
-            "a constant pattern compares an integer, `char`, `boolean`, float, `string` or payload-less enum value");
-        this.ctx.emit_diagnostic(refusal);
+        if (!this.refusals().constant_fits(written, constant_type, value_type, pat.span) || !this.constant_is_nan(c, constant_type)) { return; }
+        mut warning: Diagnostic = Diagnostic::warning(ErrorCode::W0016_NAN_CONSTANT_PATTERN,
+            fmt::format("constant `%s` is NaN, so this pattern never matches", written));
+        warning = warning.at_with_label(pat.span, "never matches");
+        warning = warning.with_note("NaN equals no value, NaN included; test a value with `is_nan()`");
+        this.ctx.emit_diagnostic(warning);
     }
 
     /// Whether `c` names a float constant whose value folds to NaN.  A float
@@ -506,23 +387,6 @@ type struct PatternResolver {
             ResSlot::Answered(Res::Local(s)) => { this.scopes.type_of(s) }
             ResSlot::Answered(Res::Def(_))   => { this.types.spelling_global(c.res) }
             _                                => { TypeRef::invalid() }
-        };
-    }
-
-    /// Whether a pattern compares values of type `t` by value: the scalar
-    /// kinds, `string` by content, and an enum none of whose variants
-    /// carries a payload, by its tag.
-    compares_by_value(&this, t: TypeRef) -> boolean {
-        const ty: Type* = this.arena.lookup(t);
-        if (ty == null) { return false; }
-        return match (ty.kind) {
-            TypeKind::Int    => { true }
-            TypeKind::Char   => { true }
-            TypeKind::Bool   => { true }
-            TypeKind::Float  => { true }
-            TypeKind::String => { true }
-            TypeKind::Enum   => { ty.as_enum().is_simple_enum() }
-            _                => { false }
         };
     }
 
@@ -593,54 +457,9 @@ type struct PatternResolver {
     /// at `last_element`, can take apart a value of type `value`: a tuple of
     /// as many elements.  Reports why not.  A generic body's value whose
     /// type is not yet known is checked in each specialization.
-    tuple_pattern_fits(mut &this, span: SourceSpan, arity: i64, last_element: SourceSpan, value: TypeRef) -> boolean {
-        const t: Type* = this.arena.lookup(value);
-        const shown: string = this.ctx.type_resolver.message_display(value);
-        if (t == null || t.kind != TypeKind::Tuple) {
-            if (this.symbolic.symbolic_defer_type(value)) { return false; }
-            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0361_DESTRUCTURE_NON_STRUCT,
-                fmt::format("cannot take apart `%s` with a tuple pattern: it is not a tuple", shown));
-            diag = diag.at_with_label(span, fmt::format("a tuple pattern, but the value is `%s`", shown));
-            // A pattern takes its elements apart by value, so through a
-            // pointer or a reference to a tuple it would move them out of a
-            // tuple it does not own.
-            mut pointed_at: TypeRef = TypeRef::invalid();
-            if (t != null && t.kind == TypeKind::Pointer) { pointed_at = t.as_pointer().pointee; }
-            if (t != null && t.kind == TypeKind::Reference) { pointed_at = t.as_reference().referent; }
-            const pointed_at_type: Type* = if (pointed_at.is_valid()) { this.arena.lookup(pointed_at) } else { null };
-            if (pointed_at_type != null && pointed_at_type.kind == TypeKind::Tuple) {
-                diag = diag.help("a tuple pattern takes a tuple apart by value, not through a pointer or reference to it; to loop over tuples by value, iterate with `iterate()`, which moves each one out, or `.iter()`, which copies each one");
-            } else {
-                diag = diag.help("a tuple pattern takes apart a tuple; to bind the whole value, write a name in its place");
-            }
-            this.ctx.emit_diagnostic(diag);
-            return false;
-        }
-        const value_arity: i64 = t.as_tuple().elements.length();
-        if (value_arity == arity) { return true; }
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0362_DESTRUCTURE_INCOMPLETE,
-            fmt::format("a tuple pattern of %lld element%s cannot take apart `%s`, which has %lld",
-                arity, if (arity == 1) { "" } else { "s" }, shown, value_arity));
-        diag = diag.at_with_label(span, fmt::format("%lld element%s here",
-            arity, if (arity == 1) { "" } else { "s" }));
-        diag = diag.with_note("a tuple pattern names every element of the tuple, in order, and no more");
-        if (value_arity > arity && last_element.has_location()) {
-            mut discards: string = "";
-            for (mut i: i64 = arity; i < value_arity; i++) { discards = fmt::format("%s, _", discards).into_raw(); }
-            const at: SourceSpan = SourceSpan::new(last_element.file, last_element.end_line, last_element.end_col,
-                last_element.end_line, last_element.end_col);
-            diag = diag.suggest(Suggestion::machine_applicable(at, discards,
-                if (value_arity - arity == 1) { "discard the remaining element with `_`" }
-                else { "discard the remaining elements with `_`" }));
-        } else if (value_arity < arity) {
-            diag = diag.help(if (arity - value_arity == 1) {
-                "remove the pattern's last element"
-            } else {
-                fmt::format("remove the pattern's last %lld elements", arity - value_arity).into_raw()
-            });
-        }
-        this.ctx.emit_diagnostic(diag);
-        return false;
+    tuple_pattern_fits(&this, span: SourceSpan, arity: i64, last_element: SourceSpan, value: TypeRef) -> boolean {
+        if (this.arena.kind_of(value) != TypeKind::Tuple && this.symbolic.symbolic_defer_type(value)) { return false; }
+        return this.refusals().tuple_fits(span, arity, last_element, value);
     }
 
 
@@ -1003,8 +822,7 @@ type struct PatternResolver {
             }
             if (is_default) {
                 if (seen_default) {
-                    this.ctx.emit_error_at(ErrorCode::E0114_DUPLICATE_DEFAULT,
-                        "duplicate `_` arm: a match may have at most one wildcard arm", arm.span);
+                    this.refusals().duplicate_default(arm.span);
                 }
                 seen_default = true;
             }
@@ -1048,8 +866,9 @@ type struct PatternResolver {
         if (pat == null || pat.has_error) { return; }
         mut literal_kind: LiteralKind = LiteralKind::Integer;
         mut range: RangePattern* = null;
+        mut has_test: boolean = false;
         match (pat.kind) {
-            PatternKind::Literal(l) => { literal_kind = l.literal_kind; }
+            PatternKind::Literal(l) => { literal_kind = l.literal_kind; has_test = l.equals != null; }
             PatternKind::Range(r)   => { literal_kind = r.literal_kind; range = r; }
             PatternKind::Tuple(t)   => {
                 for (mut j: i64 = 0; j < t.elements.length(); j++) {
@@ -1067,89 +886,13 @@ type struct PatternResolver {
             _                       => { return; }
         }
 
-        mut value: Type* = null;
-        if (value_type.is_valid()) { value = this.arena.lookup(value_type); }
-        if (value != null) {
-            this.check_pattern_fits_subject(pat, literal_kind, range != null, value, value_type, whole_subject);
-        }
+        const tested: TestedPattern = TestedPattern {
+            kind: literal_kind, is_range: range != null, span: pat.span, whole_subject: whole_subject,
+        };
+        if (value_type.is_valid() && !has_test) { this.refusals().literal_fits(&tested, value_type); }
         if (range == null) { return; }
-
-        // The bounds are ordered as the value's are: signed unless the value
-        // is an unsigned integer or a char, so a `u64` bound past `i64::MAX`
-        // is a large value, not a negative one.
-        const lo: u128 = sema_decode_range_bound(
-            this.intern.resolve(range.low), range.low_suffix, range.literal_kind);
-        const hi: u128 = sema_decode_range_bound(
-            this.intern.resolve(range.high), range.high_suffix, range.literal_kind);
-        mut ordered_unsigned: boolean = range.literal_kind == LiteralKind::Char;
-        if (value != null && value.kind == TypeKind::Char) { ordered_unsigned = true; }
-        if (value != null && value.kind == TypeKind::Int && value.int_kind().is_unsigned()) {
-            ordered_unsigned = true;
-        }
-        if (ordered_unsigned && lo > hi) {
-            this.ctx.emit_error_at(ErrorCode::E0628_PATTERN_MATCHING_ERROR,
-                f"range pattern lower bound ({lo}) exceeds upper bound ({hi})", pat.span);
-        }
-        const low: i128 = lo as i128;
-        const high: i128 = hi as i128;
-        if (!ordered_unsigned && low > high) {
-            this.ctx.emit_error_at(ErrorCode::E0628_PATTERN_MATCHING_ERROR,
-                f"range pattern lower bound ({low}) exceeds upper bound ({high})", pat.span);
-        }
-    }
-
-    /// E0200 when a literal or range pattern's kind is not the own type of
-    /// the value it tests, the subject or, not `whole_subject`, a tuple
-    /// pattern's element (see `check_literal_patterns`).
-    check_pattern_fits_subject(mut &this, pat: Pattern*, literal_kind: LiteralKind, is_range: boolean,
-                               subject: Type*, subject_type: TypeRef, whole_subject: boolean) -> void {
-        const k: TypeKind = subject.kind;
-        const tested_value: string = if (whole_subject) { "subject" } else { "element" };
-        mut fits: boolean = true;
-        mut kind: string = "";
-        mut wants: string = "";
-        match (literal_kind) {
-            LiteralKind::String  => {
-                const tested: boolean = match (pat.kind) {
-                    PatternKind::Literal(l) => { l.equals != null }
-                    _                       => { false }
-                };
-                if (k == TypeKind::String || tested) { return; }
-                if (!whole_subject) {
-                    mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
-                        fmt::format("string pattern requires a `string` element, found `%s`",
-                            this.ctx.type_resolver.message_display(subject_type)));
-                    refusal = refusal.at(pat.span);
-                    refusal = refusal.with_note("a string pattern inside a tuple pattern compares a `string` element by content");
-                    this.ctx.emit_diagnostic(refusal);
-                    return;
-                }
-                mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
-                    fmt::format("string pattern requires a `string` subject, or one a string converts to, found `%s`",
-                        this.ctx.type_resolver.message_display(subject_type)));
-                diag = diag.at(pat.span);
-                diag = diag.with_note("a string pattern compares a `string` subject by content, and a subject of another type through its `Eq`, with the literal converted to that type by the converter declared for it");
-                this.ctx.emit_diagnostic(diag);
-                return;
-            }
-            LiteralKind::Char    => {
-                fits = k == TypeKind::Char; kind = "char"; wants = "a `char`";
-            }
-            LiteralKind::Integer => {
-                fits = k == TypeKind::Int || k == TypeKind::Char;
-                kind = "integer"; wants = "an integer";
-            }
-            LiteralKind::Boolean => {
-                fits = k == TypeKind::Bool; kind = "boolean"; wants = "a `boolean`";
-            }
-            _                    => { }
-        }
-        if (fits) { return; }
-        const shape: string = if (is_range) { "range pattern" } else { "pattern" };
-        this.ctx.emit_error_at(ErrorCode::E0200_TYPE_MISMATCH,
-            fmt::format("%s %s requires %s %s, found `%s`", kind, shape, wants, tested_value,
-                this.ctx.type_resolver.message_display(subject_type)),
-            pat.span);
+        this.refusals().range_order(&tested, RangeEnd { text: this.intern.resolve(range.low), suffix: range.low_suffix },
+            RangeEnd { text: this.intern.resolve(range.high), suffix: range.high_suffix }, value_type);
     }
 }
 

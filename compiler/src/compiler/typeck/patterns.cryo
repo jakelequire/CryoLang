@@ -1,0 +1,385 @@
+/// What a pattern is held to by the type of the value it tests, and what is
+/// said of one that does not fit it: asked by both checks of a body.
+
+namespace compiler::typeck::patterns;
+
+import compiler::ast::{ LiteralKind };
+import compiler::ast::pattern::{ BoundName, LiteralPattern };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Suggestion };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::lex::lexer::{ Lexer };
+import compiler::resolver::{ SymbolStr };
+import compiler::resolver::symbol_id::{ SymbolID };
+import compiler::types::{ Type, TypeKind, TypeRef };
+import compiler::types::user_defined::{ EnumType };
+import std::fmt;
+
+/// A pattern that tests a value against what it writes: a literal, or the
+/// two ends of a range.
+type struct TestedPattern {
+    kind:          LiteralKind;
+    is_range:      boolean;
+    span:          SourceSpan;
+    /// Whether the value is the one matched, and not a part of it.
+    whole_subject: boolean;
+}
+
+/// One end of a range pattern as it is written.
+type struct RangeEnd {
+    text:   string;
+    suffix: string;
+}
+
+/// One of the patterns that select an arm, and the names it binds.
+type struct Alternative {
+    span:  SourceSpan;
+    names: [BoundName];
+
+    /// The binding of `symbol` in it; none where it binds no such name.
+    binding(&this, symbol: SymbolID) -> Option<&BoundName> {
+        for (mut i: i64 = 0; i < this.names.length(); i++) {
+            if (this.names[i].sym == symbol) { return Option::Some(&this.names[i]); }
+        }
+        return Option::None;
+    }
+}
+
+type struct PatternRefusals {
+    ctx: mut CompilationContext*;
+
+    private shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
+
+    // ---- Variants ----
+
+    /// Refuse (E0200) a pattern that names a variant of `named`, at `span`,
+    /// where a value of the enum `matched` is tested.
+    other_enum(&this, named: EnumType*, matched: EnumType*, span: SourceSpan) -> void {
+        const wanted: string = this.ctx.intern_table.shown(matched.qualified_name);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
+            fmt::format("pattern names enum `%s`, but the value matched is `%s`", this.ctx.intern_table.shown(named.qualified_name), wanted));
+        diag = diag.at_with_label(span, fmt::format("expected `%s`", wanted));
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0406) a pattern that names the variant `variant`, written at
+    /// `span`, which `matched` does not have.  Accepted, the arm would never
+    /// match, and the case it is written for would go to whatever else
+    /// covers it.
+    unknown_variant(&this, matched: EnumType*, variant: SymbolStr, span: SourceSpan) -> void {
+        const written: string = this.ctx.resolve_str(variant);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0406_UNKNOWN_ENUM_VARIANT,
+            fmt::format("enum `%s` has no variant named `%s`", this.ctx.intern_table.shown(matched.qualified_name), written));
+        diag = diag.at_with_label(span, "not a variant of this enum");
+        mut candidates: [string] = [];
+        for (mut i: i64 = 0; i < matched.variants.length(); i++) { candidates.push(matched.variants[i].display_name(this.ctx.intern_table)); }
+        diag = diag.did_you_mean(written, candidates, "variant", span, true);
+        diag = diag.with_note("a pattern naming a variant that does not exist never matches, so the arm is dead code");
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    // ---- Constants ----
+
+    /// Refuse (E0113) the path `written` at `span`, which names a member of
+    /// a type that is no constant.
+    not_a_constant(&this, written: string, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN,
+            fmt::format("`%s` is not a constant, so it cannot be matched against", written));
+        diag = diag.at_with_label(span, "not a constant");
+        diag = diag.with_note("a path in a pattern names an enum variant or a constant");
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse the constant `name`, of type `constant`, written at `span`,
+    /// that cannot be compared with a value of type `value`; whether it can.
+    /// The value is compared as with a literal of its own type, so a
+    /// constant of any other type would be read at the value's width and
+    /// match a value it does not equal (E0200), and one of a type no pattern
+    /// compares by value has no comparison (E0113).
+    constant_fits(&this, name: string, constant: TypeRef, value: TypeRef, span: SourceSpan) -> boolean {
+        if (value != constant) {
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
+                fmt::format("constant `%s` of type `%s` cannot match a value of type `%s`", name, this.shown(constant), this.shown(value)));
+            diag = diag.at_with_label(span, fmt::format("expected a constant of type `%s`", this.shown(value)));
+            diag = diag.with_note("a constant pattern compares only with a value of the constant's own type");
+            this.ctx.emit_diagnostic(diag);
+            return false;
+        }
+        if (this.compares_by_value(constant)) { return true; }
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN,
+            fmt::format("constant `%s` of type `%s` cannot be matched against", name, this.shown(constant)));
+        diag = diag.at_with_label(span, "not comparable in a pattern");
+        diag = diag.with_note("a constant pattern compares an integer, `char`, `boolean`, float, `string` or payload-less enum value");
+        this.ctx.emit_diagnostic(diag);
+        return false;
+    }
+
+    /// Whether a pattern compares values of type `ty` by value: the scalar
+    /// kinds, `string` by content, and an enum none of whose variants
+    /// carries a payload, by its tag.
+    private compares_by_value(&this, ty: TypeRef) -> boolean {
+        return match (this.ctx.type_arena.kind_of(ty)) {
+            TypeKind::Int | TypeKind::Char | TypeKind::Bool | TypeKind::Float | TypeKind::String => { true }
+            TypeKind::Enum => { this.ctx.type_arena.lookup(ty).as_enum().is_simple_enum() }
+            _              => { false }
+        };
+    }
+
+    // ---- Tuples ----
+
+    /// Refuse a tuple pattern at `span` of `arity` elements, the last at
+    /// `last_element`, that cannot take apart a value of type `value`;
+    /// whether it can: a tuple of as many elements.
+    tuple_fits(&this, span: SourceSpan, arity: i64, last_element: SourceSpan, value: TypeRef) -> boolean {
+        const matched: Type* = this.ctx.type_arena.lookup(value);
+        if (matched.kind != TypeKind::Tuple) {
+            this.no_tuple(span, matched, value);
+            return false;
+        }
+        const held: i64 = matched.as_tuple().elements.length();
+        if (held == arity) { return true; }
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0362_DESTRUCTURE_INCOMPLETE,
+            fmt::format("a tuple pattern of %lld element%s cannot take apart `%s`, which has %lld",
+                arity, if (arity == 1) { "" } else { "s" }, this.shown(value), held));
+        diag = diag.at_with_label(span, fmt::format("%lld element%s here", arity, if (arity == 1) { "" } else { "s" }));
+        diag = diag.with_note("a tuple pattern names every element of the tuple, in order, and no more");
+        if (held > arity && last_element.has_location()) {
+            mut discards: string = "";
+            for (mut i: i64 = arity; i < held; i++) { discards = fmt::format("%s, _", discards).into_raw(); }
+            const at: SourceSpan = SourceSpan::new(last_element.file, last_element.end_line, last_element.end_col,
+                last_element.end_line, last_element.end_col);
+            diag = diag.suggest(Suggestion::machine_applicable(at, discards,
+                if (held - arity == 1) { "discard the remaining element with `_`" } else { "discard the remaining elements with `_`" }));
+        } else if (held < arity) {
+            diag = diag.help(if (arity - held == 1) {
+                "remove the pattern's last element"
+            } else {
+                fmt::format("remove the pattern's last %lld elements", arity - held).into_raw()
+            });
+        }
+        this.ctx.emit_diagnostic(diag);
+        return false;
+    }
+
+    /// Refuse (E0361) the tuple pattern at `span` of `matched`, which is no
+    /// tuple.
+    private no_tuple(&this, span: SourceSpan, matched: Type*, value: TypeRef) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0361_DESTRUCTURE_NON_STRUCT,
+            fmt::format("cannot take apart `%s` with a tuple pattern: it is not a tuple", this.shown(value)));
+        diag = diag.at_with_label(span, fmt::format("a tuple pattern, but the value is `%s`", this.shown(value)));
+        // A pattern takes its elements apart by value, so through a pointer
+        // or a reference to a tuple it would move them out of a tuple it
+        // does not own.
+        mut pointed_at: TypeRef = TypeRef::invalid();
+        if (matched.kind == TypeKind::Pointer) { pointed_at = matched.as_pointer().pointee; }
+        if (matched.kind == TypeKind::Reference) { pointed_at = matched.as_reference().referent; }
+        diag = diag.help(if (this.ctx.type_arena.kind_of(pointed_at) == TypeKind::Tuple) {
+            "a tuple pattern takes a tuple apart by value, not through a pointer or reference to it; to loop over tuples by value, iterate with `iterate()`, which moves each one out, or `.iter()`, which copies each one"
+        } else {
+            "a tuple pattern takes apart a tuple; to bind the whole value, write a name in its place"
+        });
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    // ---- Fields ----
+
+    /// Refuse (E0361) the declaration at `span`, which takes a value of type
+    /// `value`, no struct, apart by its fields.
+    not_a_struct(&this, value: TypeRef, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0361_DESTRUCTURE_NON_STRUCT,
+            fmt::format("cannot destructure non-struct type `%s`", this.shown(value)), span);
+    }
+
+    /// Refuse (E0356) the binding at `span` of the field `name`, which
+    /// another before it binds; `previous` is the binding just before it.
+    field_bound_twice(&this, name: SymbolStr, previous: SourceSpan, span: SourceSpan) -> void {
+        const field: string = this.ctx.resolve_str(name);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0356_DUPLICATE_FIELD,
+            fmt::format("field `%s` bound more than once in destructure", field));
+        diag = diag.at_with_label(span, fmt::format("duplicate binding for `%s`", field));
+        if (previous.has_location() && span.has_location()) {
+            const removal: SourceSpan = SourceSpan::new(span.file, previous.end_line, previous.end_col, span.end_line, span.end_col);
+            diag = diag.suggest(Suggestion::machine_applicable(removal, "", fmt::format("remove the duplicate binding `%s`", field)));
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0350) the binding at `span` of the field `name`, which a
+    /// value of type `value`, of the fields `fields`, does not have.
+    no_field(&this, name: SymbolStr, value: TypeRef, fields: [string], span: SourceSpan) -> void {
+        const field: string = this.ctx.resolve_str(name);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0350_STRUCT_FIELD_NOT_FOUND,
+            fmt::format("no field `%s` on type `%s`", field, this.shown(value)));
+        diag = diag.at_with_label(span, "unknown field");
+        diag = diag.did_you_mean(field, fields, "field", span, true);
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0362) the declaration at `span`, which leaves `missing`
+    /// unbound of the `total` fields a value of type `value` has.
+    fields_left_out(&this, value: TypeRef, total: i64, missing: &[string], span: SourceSpan) -> void {
+        mut listed: string = "";
+        for (mut i: i64 = 0; i < missing.length(); i++) {
+            listed = if (i == 0) { missing[i] } else { fmt::format("%s, %s", listed, missing[i]).into_raw() };
+        }
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0362_DESTRUCTURE_INCOMPLETE,
+            fmt::format("destructure of `%s` must bind all %lld field(s); missing: %s", this.shown(value), total, listed));
+        diag = diag.at_with_label(span, fmt::format("missing %lld field%s", missing.length(), if (missing.length() == 1) { "" } else { "s" }));
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    // ---- Literals and ranges ----
+
+    /// Refuse (E0200) the literal or range `pattern` where it is not of the
+    /// own type of the value it tests, `value`: nothing looks through a
+    /// reference, a pointer or a conversion to compare it, so one let past
+    /// would never match.  Not asked of a string that converts to the type.
+    literal_fits(&this, pattern: &TestedPattern, value: TypeRef) -> void {
+        if (this.tests(pattern.kind, value)) { return; }
+        mut named: string = "";
+        mut wants: string = "";
+        match (pattern.kind) {
+            LiteralKind::String  => {
+                this.text_of_another(pattern, value);
+                return;
+            }
+            LiteralKind::Char    => { named = "char"; wants = "a `char`"; }
+            LiteralKind::Integer => { named = "integer"; wants = "an integer"; }
+            LiteralKind::Boolean => { named = "boolean"; wants = "a `boolean`"; }
+            _                    => { }
+        }
+        this.ctx.emit_error_at(ErrorCode::E0200_TYPE_MISMATCH,
+            fmt::format("%s %s requires %s %s, found `%s`", named, if (pattern.is_range) { "range pattern" } else { "pattern" }, wants,
+                if (pattern.whole_subject) { "subject" } else { "element" }, this.shown(value)),
+            pattern.span);
+    }
+
+    /// Whether a pattern of literals of `kind` tests a value of type `value`.
+    tests(&this, kind: LiteralKind, value: TypeRef) -> boolean {
+        const tested: TypeKind = this.ctx.type_arena.kind_of(value);
+        return match (kind) {
+            LiteralKind::String  => { tested == TypeKind::String }
+            LiteralKind::Char    => { tested == TypeKind::Char }
+            LiteralKind::Integer => { tested == TypeKind::Int || tested == TypeKind::Char }
+            LiteralKind::Boolean => { tested == TypeKind::Bool }
+            _                    => { true }
+        };
+    }
+
+    private text_of_another(&this, pattern: &TestedPattern, value: TypeRef) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, if (pattern.whole_subject) {
+            fmt::format("string pattern requires a `string` subject, or one a string converts to, found `%s`", this.shown(value))
+        } else {
+            fmt::format("string pattern requires a `string` element, found `%s`", this.shown(value))
+        });
+        diag = diag.at(pattern.span);
+        diag = diag.with_note(if (pattern.whole_subject) {
+            "a string pattern compares a `string` subject by content, and a subject of another type through its `Eq`, with the literal converted to that type by the converter declared for it"
+        } else {
+            "a string pattern inside a tuple pattern compares a `string` element by content"
+        });
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0628) the range `pattern` from `low` to `high` where it ends
+    /// before it starts.  Its ends are ordered as the values it tests, of
+    /// type `value`, are: signed, but for an unsigned integer's and a
+    /// `char`'s, so an end past the signed range is a large number there and
+    /// not a negative one.
+    range_order(&this, pattern: &TestedPattern, low: RangeEnd, high: RangeEnd, value: TypeRef) -> void {
+        const first: u128 = PatternRefusals::value_of(low, pattern.kind);
+        const last: u128 = PatternRefusals::value_of(high, pattern.kind);
+        const tested: Type* = this.ctx.type_arena.lookup(value);
+        const is_unsigned: boolean = pattern.kind == LiteralKind::Char || (tested != null && (tested.kind == TypeKind::Char
+            || (tested.kind == TypeKind::Int && tested.int_kind().is_unsigned())));
+        if (is_unsigned && first > last) {
+            this.ctx.emit_error_at(ErrorCode::E0628_PATTERN_MATCHING_ERROR,
+                f"range pattern lower bound ({first}) exceeds upper bound ({last})", pattern.span);
+        }
+        const signed_first: i128 = first as i128;
+        const signed_last: i128 = last as i128;
+        if (!is_unsigned && signed_first > signed_last) {
+            this.ctx.emit_error_at(ErrorCode::E0628_PATTERN_MATCHING_ERROR,
+                f"range pattern lower bound ({signed_first}) exceeds upper bound ({signed_last})", pattern.span);
+        }
+    }
+
+    /// The bits of the end `written` of a range of `kind`.
+    private static value_of(written: RangeEnd, kind: LiteralKind) -> u128 {
+        if (written.text.length() == 0) { return 0; }
+        if (kind == LiteralKind::Char) { return Lexer::char_literal_value(written.text) as u128; }
+        return LiteralPattern::integer_bits(written.text, written.suffix).unwrap_or(0);
+    }
+
+    // ---- Arms ----
+
+    /// Refuse (E0114) the arm at `span`, whose `_` another arm before it
+    /// writes.
+    duplicate_default(&this, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0114_DUPLICATE_DEFAULT, "duplicate `_` arm: a match may have at most one wildcard arm", span);
+    }
+
+    /// Refuse (E0407) the alternatives `written` of an arm that do not bind
+    /// the same names with the same types, each written `mut` alike.  The
+    /// arm's body runs after whichever of them matched, and each name has one
+    /// binding across them, so a name another one leaves unbound is read
+    /// without ever being set, and one typed differently as a type its value
+    /// may not have.
+    alternatives_agree(&this, written: &[Alternative]) -> void {
+        const first: &Alternative = &written[0];
+        for (mut i: i64 = 1; i < written.length(); i++) {
+            for (mut k: i64 = 0; k < written[i].names.length(); k++) {
+                const here: &BoundName = &written[i].names[k];
+                match (first.binding(here.sym)) {
+                    Option::Some(bound) => { this.bound_alike(here, bound); }
+                    Option::None        => {
+                        this.alternatives(here.name, here.span,
+                            fmt::format("`%s` is bound in this alternative but not in the arm's first", this.ctx.resolve_str(here.name)).into_raw(),
+                            "bound only here", first.span, "the first alternative binds no such name");
+                    }
+                }
+            }
+            for (mut k: i64 = 0; k < first.names.length(); k++) {
+                if (written[i].binding(first.names[k].sym).is_some()) { continue; }
+                const name: string = this.ctx.resolve_str(first.names[k].name);
+                this.alternatives(first.names[k].name, written[i].span, fmt::format("`%s` is not bound in this alternative", name).into_raw(),
+                    fmt::format("binds no `%s`", name).into_raw(), first.names[k].span, "bound here, in the arm's first alternative");
+            }
+        }
+    }
+
+    /// Refuse `here` where `first`, the same name in its arm's first
+    /// alternative, is bound to another type or written `mut` otherwise.
+    private bound_alike(&this, here: &BoundName, first: &BoundName) -> void {
+        const name: string = this.ctx.resolve_str(here.name);
+        if (first.ty.is_valid() && here.ty.is_valid() && first.ty != here.ty) {
+            this.alternatives(here.name, here.span,
+                fmt::format("`%s` has type `%s` here but `%s` in the arm's first alternative", name, this.shown(here.ty), this.shown(first.ty)).into_raw(),
+                fmt::format("`%s` here", this.shown(here.ty)).into_raw(), first.span,
+                fmt::format("`%s` here", this.shown(first.ty)).into_raw());
+        }
+        if (here.written_mut == first.written_mut) { return; }
+        this.alternatives(here.name, here.span,
+            fmt::format("`%s` is written `mut` in one alternative of this arm and not in another", name).into_raw(),
+            if (here.written_mut) { "written `mut` here" } else { "written without `mut` here" }, first.span,
+            if (first.written_mut) { "written `mut` here" } else { "written without `mut` here" });
+    }
+
+    private alternatives(&this, name: SymbolStr, at: SourceSpan, message: string, label: string, other: SourceSpan, other_label: string) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0407_INCONSISTENT_ALTERNATIVES, message);
+        diag = diag.at_with_label(at, label);
+        diag = diag.also_at(other, other_label);
+        diag = diag.with_note(fmt::format(
+            "the arm's body runs whichever alternative matched, so every alternative binds `%s` alike: the same name, the same type, and `mut` written alike",
+            this.ctx.resolve_str(name)));
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Why the arms of a `match` that gives a value agree on its type.
+    static arms_must_agree() -> string { return "every arm of a `match` expression must produce the same type"; }
+
+    /// Why an arm of a `match` that gives a value gives one.
+    static arms_must_give() -> string { return "every arm of a `match` expression must produce a value or leave it"; }
+}

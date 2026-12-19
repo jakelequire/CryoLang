@@ -119,7 +119,7 @@ import compiler::types::generic_registry::{ GenericRegistry, TemplateEntry, Temp
 import compiler::types::inference::{ InferCtx };
 import compiler::typeck::{
     AggregateRefusals, BodyRefusals, BoundPlace, CastOperand, CastRefusals, ConstantReading, DecidingBinding, DecidingExpression, GivenTo,
-    NamedField, ObjectRefusals, ObjectWanted, OperatorRefusals, OperatorTraitMap, PlaceAccess, PlaceRefusals, ReadOnlyCause, TryRefusals,
+    NamedField, ObjectRefusals, ObjectWanted, OperatorRefusals, OperatorTraitMap, PatternRefusals, PlaceAccess, PlaceRefusals, ReadOnlyCause, TryRefusals,
     UnlicensedOperand, WrittenConstant, WrittenOperand,
 };
 import compiler::types::ownership::{ OwnershipQuery };
@@ -1779,9 +1779,12 @@ type struct SemaVisitor {
                     if (iterator_id.is_valid() && init_type.is_valid()
                             && !this.receiver_implements(init_type, iterator_id)) {
                         if (this.state.in_symbolic_check && consumed) {
-                            this.refuse_generic_iterable_loop(consumed_type, init_type, var_node.initializer.span);
+                            this.diag.refusals().iterable_in_generic_body(consumed_type, init_type, var_node.initializer.span);
                         } else {
-                            this.refuse_loop_subject(init_type, iterable_id, var_node.initializer.span);
+                            const referred: TypeRef = this.receiver_subject(init_type);
+                            const is_lent: boolean = referred != init_type && this.value_implements(referred, iterable_id);
+                            this.diag.refusals().not_looped_over(init_type, if (is_lent) { referred } else { TypeRef::invalid() },
+                                var_node.initializer.span);
                         }
                         init_type = TypeRef::invalid();
                     }
@@ -1923,15 +1926,12 @@ type struct SemaVisitor {
             // A generic body's type with no field list of its own (a type
             // parameter, a projection) is checked in each specialization.
             if (!this.symbolic.symbolic_defer_type(node.resolved_type)) {
-                this.ctx.emit_error_at(ErrorCode::E0361_DESTRUCTURE_NON_STRUCT,
-                    fmt::format("cannot destructure non-struct type `%s`",
-                        this.ctx.type_resolver.message_display(node.resolved_type)), d.span);
+                this.patterns.refusals().not_a_struct(node.resolved_type, d.span);
             }
             this.register_destructure_locals_void(node);
             return;
         }
-        const positions: [i64] = this.check_destructure_shape(d, node, &fields,
-            this.ctx.type_resolver.message_display(node.resolved_type));
+        const positions: [i64] = this.check_destructure_shape(d, node, &fields, node.resolved_type);
         for (mut i: i64 = 0; i < node.bindings.length(); i++) {
             mut b: DestructureBinding = node.bindings[i];
             if (positions[i] < 0) {
@@ -1954,11 +1954,11 @@ type struct SemaVisitor {
     }
 
     /// Report a destructure whose bindings do not match the fields `fields`
-    /// of the type it destructures (`ty_name` in the messages): a field bound
+    /// of the type `value` it destructures: a field bound
     /// twice, a field the type does not have, a field left out.  Each
     /// binding's field position in `fields`, or -1 for one reported here.
-    check_destructure_shape(mut &this, d: DeclarationNode*, node: DestructureDecl*, fields: &[FieldAnswer],
-                            ty_name: string) -> [i64] {
+    check_destructure_shape(&this, d: DeclarationNode*, node: DestructureDecl*, fields: &[FieldAnswer], value: TypeRef) -> [i64] {
+        const refusals: PatternRefusals = this.patterns.refusals();
         mut positions: [i64] = [];
         for (mut i: i64 = 0; i < node.bindings.length(); i++) {
             const b: DestructureBinding = node.bindings[i];
@@ -1967,16 +1967,7 @@ type struct SemaVisitor {
                 if (node.bindings[j].source_field.id == b.source_field.id) { dup = true; break; }
             }
             if (dup) {
-                const dup_name: string = this.intern.resolve(b.source_field);
-                mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0356_DUPLICATE_FIELD,
-                    fmt::format("field `%s` bound more than once in destructure", dup_name));
-                diag = diag.at_with_label(b.span, fmt::format("duplicate binding for `%s`", dup_name));
-                const prev: DestructureBinding = node.bindings[i - 1];
-                if (prev.span.has_location() && b.span.has_location()) {
-                    const removal: SourceSpan = SourceSpan::new(b.span.file, prev.span.end_line, prev.span.end_col, b.span.end_line, b.span.end_col);
-                    diag = diag.suggest(Suggestion::machine_applicable(removal, "", fmt::format("remove the duplicate binding `%s`", dup_name)));
-                }
-                this.ctx.emit_diagnostic(diag);
+                refusals.field_bound_twice(b.source_field, node.bindings[i - 1].span, b.span);
                 positions.push(-1);
                 continue;
             }
@@ -1985,36 +1976,23 @@ type struct SemaVisitor {
                 if (fields[k].name.id == b.source_field.id) { pos = k; break; }
             }
             if (pos < 0) {
-                const field_name: string = this.intern.resolve(b.source_field);
-                mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0350_STRUCT_FIELD_NOT_FOUND,
-                    fmt::format("no field `%s` on type `%s`", field_name, ty_name));
-                diag = diag.at_with_label(b.span, "unknown field");
-                mut cands: [string] = [];
-                for (mut k: i64 = 0; k < fields.length(); k++) { cands.push(this.intern.resolve(fields[k].name)); }
-                diag = diag.did_you_mean(field_name, cands, "field", b.span, true);
-                this.ctx.emit_diagnostic(diag);
+                mut names: [string] = [];
+                for (mut k: i64 = 0; k < fields.length(); k++) { names.push(this.intern.resolve(fields[k].name)); }
+                refusals.no_field(b.source_field, value, names, b.span);
             }
             positions.push(pos);
         }
 
         if (node.bindings.length() < fields.length()) {
-            mut missing: string = "";
-            mut count: i64 = 0;
+            mut missing: [string] = [];
             for (mut k: i64 = 0; k < fields.length(); k++) {
                 mut bound: boolean = false;
                 for (mut bi: i64 = 0; bi < node.bindings.length(); bi++) {
                     if (node.bindings[bi].source_field.id == fields[k].name.id) { bound = true; break; }
                 }
-                if (!bound) {
-                    if (count > 0) { missing = fmt::format("%s, %s", missing, this.intern.resolve(fields[k].name)).into_raw(); }
-                    else { missing = this.intern.resolve(fields[k].name); }
-                    count++;
-                }
+                if (!bound) { missing.push(this.intern.resolve(fields[k].name)); }
             }
-            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0362_DESTRUCTURE_INCOMPLETE,
-                fmt::format("destructure of `%s` must bind all %lld field(s); missing: %s", ty_name, fields.length(), missing));
-            diag = diag.at_with_label(d.span, fmt::format("missing %lld field%s", count, if (count == 1) { "" } else { "s" }));
-            this.ctx.emit_diagnostic(diag);
+            refusals.fields_left_out(value, fields.length(), &missing, d.span);
         }
         return positions;
     }
@@ -2613,41 +2591,6 @@ type struct SemaVisitor {
         const param: GenericParamType* = this.binding.receiver_type_param(subject);
         if (param != null && this.binding.param_bounded_by(param, trait_id)) { return true; }
         return this.trait_checker().type_satisfies_opaque_bound(subject, trait_id);
-    }
-
-    /// E0306 for a `for` loop over `ty`, written at `at`, which is neither an
-    /// `Iterator` nor an `Iterable`.  A reference or a pointer to a value
-    /// that is `Iterable` is told the loop consumes what it loops over.
-    refuse_loop_subject(&this, ty: TypeRef, iterable_id: DefId, at: SourceSpan) -> void {
-        const shown: string = this.ctx.type_resolver.message_display(ty);
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
-            fmt::format("`%s` cannot be looped over: it implements neither `Iterator` nor `Iterable`", shown));
-        d = d.at_with_label(at,
-            fmt::format("no `implement trait Iterable for %s` selects an implementation here", shown));
-        const referred: TypeRef = this.receiver_subject(ty);
-        if (referred != ty && this.value_implements(referred, iterable_id)) {
-            d = d.help(fmt::format(
-                "a loop consumes what it loops over, and a reference gives away nothing it refers to: loop over the `%s` itself to consume it, or over an iterator that borrows its elements, such as `iterate_references()`",
-                this.ctx.type_resolver.message_display(referred)));
-        }
-        this.ctx.emit_diagnostic(d);
-    }
-
-    /// E0306 for a `for` loop in a generic body over `subject`, a value the
-    /// bounds in scope make `Iterable` and not an `Iterator`, written at
-    /// `at`: `iteration` is what its `iterate` returns, and the loop's `next`
-    /// on it is answered by no copy of the body, a bound written on the
-    /// projection included.  The help names the form that works, a
-    /// parameter bounded by `Iterator`.
-    refuse_generic_iterable_loop(&this, subject: TypeRef, iteration: TypeRef, at: SourceSpan) -> void {
-        const shown: string = this.ctx.type_resolver.message_display(subject);
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
-            fmt::format("`%s` cannot be looped over in a generic body: a loop over a parameter bounded by `Iterable` is not supported", shown));
-        d = d.at_with_label(at,
-            fmt::format("the loop would drive `%s`, the iterator `iterate` returns, and a generic body does not drive an iterator it reaches through `Iterable`",
-                this.ctx.type_resolver.message_display(iteration)));
-        d = d.help("bound the parameter by `Iterator` and pass it the iterator, `iterate()` of the collection, or loop where the collection's type is known, outside the generic body");
-        this.ctx.emit_diagnostic(d);
     }
 
     /// Decide whether operand type `ty` overloads `map`'s operator and, if so,
@@ -4595,11 +4538,7 @@ type struct SemaVisitor {
         const written: string = fmt::format("%s::%s",
             this.intern.resolve(e.enum_name), this.intern.resolve(e.variant_name)).into_raw();
         if (this.calls.owner_declares_member(owner, e.variant_name)) {
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN,
-                fmt::format("`%s` is not a constant, so it cannot be matched against", written));
-            d = d.at_with_label(pat.span, "not a constant");
-            d = d.with_note("a path in a pattern names an enum variant or a constant");
-            this.ctx.emit_diagnostic(d);
+            this.patterns.refusals().not_a_constant(written, pat.span);
         } else {
             this.diag.members().no_value(written, pat.span);
         }
@@ -4688,7 +4627,7 @@ type struct SemaVisitor {
                             } else {
                                 this.check_branch_agreement(result_type, result_span,
                                     arm_type, value,
-                                    "every arm of a `match` expression must produce the same type");
+                                    PatternRefusals::arms_must_agree());
                                 const unified: TypeRef = this.checker.branch_type(result_type,
                                     ExpressionNode::is_null_literal(result_value), arm_type);
                                 if (unified != result_type) {
@@ -4738,7 +4677,7 @@ type struct SemaVisitor {
         if (agreed == none) { return none; }
         for (mut i: i64 = 0; i < valueless.length(); i++) {
             this.diag.emit_type_mismatch(ErrorCode::E0238_BRANCH_TYPE_MISMATCH, valueless[i], agreed, none,
-                "every arm of a `match` expression must produce a value or leave it", agreed_span);
+                PatternRefusals::arms_must_give(), agreed_span);
         }
         return agreed;
     }

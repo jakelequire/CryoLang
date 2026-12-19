@@ -1,0 +1,632 @@
+/// The check of patterns, and of what takes a value apart by them: `match`,
+/// as a statement and as a value, and a declaration that binds the parts of
+/// a tuple or of a struct.
+///
+/// A pattern is held to the type of the value it tests and gives each name
+/// it binds its type.  A variant is looked for through the references and
+/// pointers in front of its enum, and what it holds is bound in place, so a
+/// name may be written where the value matched may be.  In a generic body a
+/// pattern that only the type of a copy would refuse waits.
+
+namespace compiler::typeck::matches;
+
+import compiler::ast::{ LiteralKind };
+import compiler::ast::pattern::{ BoundName };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::{ HirExpressionId, HirExpressionKind };
+import compiler::hir::expression::{ HirArm, HirBlock, HirFieldPattern, HirLiteral, HirLocal, HirPattern, HirPatternKind, HirStatementKind };
+import compiler::hir::ids::{ HirPatternId };
+import compiler::hir::types::{ HirPath };
+import compiler::resolver::{ DefId, OverloadId };
+import compiler::resolver::res::{ ResBase };
+import compiler::typeck::{
+    Alternative, BodyChecker, ConvertedText, MemberAnswer, PatternAnswer, PatternRefusals, RangeEnd, StructShape, TestedPattern, TraitAnswer,
+    WrittenConstant, WrittenValue,
+};
+import compiler::types::{ TypeArena, TypeKind, TypeRef };
+import compiler::types::user_defined::{ EnumType };
+import std::fmt;
+
+/// What the arms of a `match` that gives a value give, as each is checked.
+type struct ArmValues {
+    /// The type the values agree on so far; invalid before the first.
+    agreed:    TypeRef;
+    /// The value whose type that is.
+    agreed_by: HirExpressionId;
+    values:    [HirExpressionId];
+    /// The body each of those is the value of.
+    bodies:    [HirExpressionId];
+    /// The arms that reach their end and give no value.
+    valueless: [SourceSpan];
+    /// Whether a value has no type.
+    untyped:   boolean;
+}
+
+/// Whether the arms of a `match` leave a value none of them takes.
+type enum Coverage {
+    /// None, or a value whose absence is refused.
+    Whole;
+    Partial;
+    Waits;
+}
+
+implement struct BodyChecker {
+    patterns(&this) -> PatternRefusals { return PatternRefusals { ctx: this.ctx }; }
+
+    // ---- Patterns ----
+
+    /// Check `pattern`, which tests a value of type `value`, and give the
+    /// names it binds their types.  They may be written where `writable`.
+    /// What waits in it waits as part of `at`.
+    private pattern(mut &this, at: HirExpressionId, pattern: HirPatternId, value: TypeRef, writable: boolean) -> void {
+        const written: &HirPattern = this.owner.pattern(pattern);
+        mut answer: PatternAnswer = PatternAnswer { value: value, named: Option::None, text: Option::None };
+        match (&written.kind) {
+            HirPatternKind::Binding(local) => {
+                this.results.locals[local.index as i64] = value;
+                this.written_through[local.index as i64] = writable;
+            }
+            HirPatternKind::Constant(path)          => { answer.named = this.constant_pattern(at, &path, written.span, value); }
+            HirPatternKind::Variant(path, elements) => {
+                answer.named = this.variant_pattern(at, &path, path.span, &elements, value, writable);
+            }
+            HirPatternKind::Tuple(elements)         => { this.tuple_pattern(at, written.span, &elements, value, writable); }
+            HirPatternKind::Error(elements)         => { this.unmatched(at, &elements); }
+            _ => { }
+        }
+        this.results.patterns.insert(pattern.index, answer);
+    }
+
+    /// Check `elements`, the patterns inside one that tests no value.
+    private unmatched(mut &this, at: HirExpressionId, elements: &[HirPatternId]) -> void {
+        for (mut i: i64 = 0; i < elements.length(); i++) { this.pattern(at, elements[i], TypeRef::invalid(), false); }
+    }
+
+    /// Check the pattern at `span` that compares a value of type `value` with
+    /// what `path` names: a constant, or a variant that holds nothing, which
+    /// is recorded where a type has it.
+    private constant_pattern(mut &this, at: HirExpressionId, path: &HirPath, span: SourceSpan, value: TypeRef) -> Option<MemberAnswer> {
+        if (path.relative.is_empty()) {
+            const held: TypeRef = match (path.base) {
+                ResBase::Def(definition) => { this.ctx.decl_index.global_entry_of_def(definition).type_ref }
+                _                        => { TypeRef::invalid() }
+            };
+            this.compared_with(at, path, held, value, span);
+            return Option::None;
+        }
+        const constant: DefId = this.type_constant(path);
+        if (constant.is_valid()) {
+            this.compared_with(at, path, this.constant_type(path, constant, span), value, span);
+            return Option::Some(MemberAnswer::Constant(constant));
+        }
+        const named: TypeRef = this.declared_by(path);
+        if (path.relative.length() != 1 || !named.is_valid()) {
+            this.wait(at, "pattern");
+            return Option::None;
+        }
+        if (this.enum_named(path) != null) { return this.variant_pattern(at, path, path.name_span, &[], value, false); }
+        const written: string = fmt::format("%s::%s", this.ctx.resolve_str(path.name), this.ctx.resolve_str(path.relative[0].name)).into_raw();
+        if (this.ctx.decl_index.has_method_named(named, path.relative[0].name)) {
+            this.patterns().not_a_constant(written, span);
+        } else {
+            this.members().no_value(written, span);
+        }
+        return Option::None;
+    }
+
+    /// Hold the constant `path` names, of type `constant`, to the value of
+    /// type `value` that the pattern at `span` compares it with.
+    private compared_with(mut &this, at: HirExpressionId, path: &HirPath, constant: TypeRef, value: TypeRef, span: SourceSpan) -> void {
+        if (!value.is_valid()) { return; }
+        if (!constant.is_valid() || this.is_unsettled(value) || this.is_unsettled(constant)) {
+            this.wait(at, "pattern");
+            return;
+        }
+        const name: string = this.ctx.resolve_str(if (path.relative.is_empty()) { path.name } else { path.relative[0].name });
+        this.patterns().constant_fits(name, constant, value, span);
+    }
+
+    /// The enum `path` names a member of, the template of a generic one; null
+    /// for any other type.
+    private enum_named(&this, path: &HirPath) -> EnumType* { return this.enum_matched(this.declared_by(path)); }
+
+    /// The enum a value of type `value` is of, the template of a generic
+    /// one; null for a value of any other type.
+    private enum_matched(&this, value: TypeRef) -> EnumType* {
+        const declared: TypeRef = this.template_or_own(value);
+        return if (this.ctx.type_arena.kind_of(declared) == TypeKind::Enum) { this.ctx.type_arena.lookup(declared).as_enum() } else { null };
+    }
+
+    /// The template `value` is an instance of, or `value` itself.
+    private template_or_own(&this, value: TypeRef) -> TypeRef {
+        const base: TypeRef = this.ctx.type_arena.inst_generic_base(value);
+        return if (base.is_valid()) { base } else { value };
+    }
+
+    /// Check the pattern that names a variant by `path`, its enum written at
+    /// `enum_span`, and takes what it holds apart by `elements`; the variant.
+    private variant_pattern(mut &this, at: HirExpressionId, path: &HirPath, enum_span: SourceSpan, elements: &[HirPatternId],
+                            value: TypeRef, writable: boolean) -> Option<MemberAnswer> {
+        if (!value.is_valid()) {
+            this.unmatched(at, elements);
+            return Option::None;
+        }
+        const held: TypeRef = this.checker.behind_indirections(value);
+        const matched: EnumType* = this.enum_matched(held);
+        const named: EnumType* = this.enum_named(path);
+        const position: i64 = if (matched == null) { -1 } else { matched.variant_index(path.relative[0].name) };
+        if (matched == null || named == null || matched != named || position < 0) {
+            if (matched == null || named == null || this.is_open) {
+                this.wait(at, "pattern");
+            } else if (matched != named) {
+                this.patterns().other_enum(named, matched, enum_span);
+            } else {
+                this.patterns().unknown_variant(matched, path.relative[0].name, path.relative[0].span);
+            }
+            this.unmatched(at, elements);
+            return Option::None;
+        }
+        const payload: [TypeRef] = this.payload_of(this.template_or_own(held), position, held);
+        for (mut i: i64 = 0; i < elements.length(); i++) {
+            const is_held: boolean = i < payload.length() && payload[i].is_valid();
+            if (!is_held) { this.wait(at, "pattern"); }
+            this.pattern(at, elements[i], if (is_held) { payload[i] } else { TypeRef::invalid() }, writable);
+        }
+        return Option::Some(MemberAnswer::Variant(position));
+    }
+
+    /// Check the tuple pattern at `span`, of `elements`, each of which binds
+    /// or tests the tuple's element at its position in place.
+    private tuple_pattern(mut &this, at: HirExpressionId, span: SourceSpan, elements: &[HirPatternId], value: TypeRef, writable: boolean) -> void {
+        const count: i64 = elements.length();
+        const arena: TypeArena* = this.ctx.type_arena;
+        mut taken: TypeRef = value;
+        if (value.is_valid() && arena.kind_of(value) != TypeKind::Tuple && this.is_open && arena.contains_generic_param(value)) {
+            this.wait(at, "pattern");
+            taken = TypeRef::invalid();
+        }
+        const last: SourceSpan = if (count == 0) { SourceSpan::none() } else { this.owner.pattern(elements[count - 1]).span };
+        if (!taken.is_valid() || !this.patterns().tuple_fits(span, count, last, taken)) {
+            this.unmatched(at, elements);
+            return;
+        }
+        for (mut i: i64 = 0; i < count; i++) { this.pattern(at, elements[i], arena.lookup(taken).as_tuple().elements[i], writable); }
+    }
+
+    // ---- A declaration that takes a value apart ----
+
+    /// Check `pattern`, by which the declaration at `span` takes apart what
+    /// `at` gives, of type `value`.  Each name is written where it is
+    /// declared so.
+    take_apart(mut &this, at: HirExpressionId, pattern: HirPatternId, value: TypeRef, span: SourceSpan) -> void {
+        match (&this.owner.pattern(pattern).kind) {
+            HirPatternKind::Fields(fields) => { if (value.is_valid()) { this.fields_pattern(at, &fields, value, span); } }
+            _                              => { this.pattern(at, pattern, value, false); }
+        }
+    }
+
+    /// Check `fields`, which name every field of a struct of type `value`.
+    private fields_pattern(mut &this, at: HirExpressionId, fields: &[HirFieldPattern], value: TypeRef, span: SourceSpan) -> void {
+        const shape: StructShape = match (StructShape::of(this.ctx, value)) {
+            Option::Some(found) => { found }
+            Option::None        => {
+                if (this.is_open && this.ctx.type_arena.contains_generic_param(value)) {
+                    this.wait(at, "pattern");
+                } else { this.patterns().not_a_struct(value, span); }
+                return;
+            }
+        };
+        mut positions: [i64] = [];
+        for (mut i: i64 = 0; i < fields.length(); i++) {
+            const field: &HirFieldPattern = &fields[i];
+            const bound_at: SourceSpan = this.owner.pattern(field.pattern).span;
+            if (BodyChecker::binds_before(fields, i)) {
+                this.patterns().field_bound_twice(field.field, this.owner.pattern(fields[i - 1].pattern).span, bound_at);
+                continue;
+            }
+            const position: i64 = shape.position(field.field);
+            if (position < 0) {
+                this.patterns().no_field(field.field, value, this.field_names(&shape), bound_at);
+                continue;
+            }
+            positions.push(position);
+            this.is_reachable(&shape, position, bound_at, false);
+            this.pattern(at, field.pattern, shape.field_type(this.ctx, position), false);
+            this.results.patterns.insert(field.pattern.index, PatternAnswer {
+                value: shape.field_type(this.ctx, position), named: Option::Some(MemberAnswer::Field(position)), text: Option::None,
+            });
+        }
+        if (fields.length() >= shape.fields.length()) { return; }
+        mut missing: [string] = [];
+        for (mut i: i64 = 0; i < shape.fields.length(); i++) {
+            if (!positions.contains(&i)) { missing.push(this.ctx.resolve_str(shape.fields[i].decl_name().spelling())); }
+        }
+        this.patterns().fields_left_out(value, shape.fields.length(), &missing, span);
+    }
+
+    /// Whether one of `fields` before the one at `position` names the same
+    /// field.
+    private static binds_before(fields: &[HirFieldPattern], position: i64) -> boolean {
+        for (mut i: i64 = 0; i < position; i++) { if (fields[i].field == fields[position].field) { return true; } }
+        return false;
+    }
+
+    // ---- What every `match` is held to ----
+
+    /// Whether the names the patterns of a `match` on `subject` bind may be
+    /// written: as what it borrows may, as what it leads to may, or as the
+    /// place it is.
+    private binds_writable(&this, subject: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(subject).kind) {
+            HirExpressionKind::Borrow(place) => { this.place_access(place).is_writable() }
+            _                                => { this.access_within(subject).is_writable() }
+        };
+    }
+
+    /// Check the patterns and the guard of `arm`, of the `match` `id` on a
+    /// value of type `tested`.
+    private arm_head(mut &this, id: HirExpressionId, arm: &HirArm, tested: TypeRef, writable: boolean) -> void {
+        mut written: [Alternative] = [];
+        mut binds: boolean = false;
+        for (mut i: i64 = 0; i < arm.patterns.length(); i++) {
+            this.pattern(id, arm.patterns[i], tested, writable);
+            if (arm.patterns.length() == 1) { break; }
+            mut names: [BoundName] = [];
+            this.names_bound(arm.patterns[i], &names);
+            if (!names.is_empty()) { binds = true; }
+            written.push(Alternative { span: this.owner.pattern(arm.patterns[i]).span, names: names });
+        }
+        // What a type parameter stands for may make two types one.
+        if (binds && this.is_open) { this.wait(id, "pattern"); }
+        if (binds && !this.is_open) { this.patterns().alternatives_agree(&written); }
+        match (arm.guard) {
+            Option::Some(guard) => { this.condition(guard); }
+            Option::None        => { }
+        }
+    }
+
+    /// Add to `names` those `pattern` binds, in the order they are written.
+    private names_bound(&this, pattern: HirPatternId, names: mut &[BoundName]) -> void {
+        match (&this.owner.pattern(pattern).kind) {
+            HirPatternKind::Binding(id) => {
+                const local: &HirLocal = this.owner.local(id);
+                names.push(BoundName {
+                    sym: local.symbol, name: local.name, ty: this.results.local_type(id), written_mut: local.mutable, span: local.span,
+                });
+            }
+            HirPatternKind::Variant(_, elements) | HirPatternKind::Tuple(elements) | HirPatternKind::Error(elements) => {
+                for (mut i: i64 = 0; i < elements.length(); i++) { this.names_bound(elements[i], names); }
+            }
+            _ => { }
+        }
+    }
+
+    /// Refuse each of `arms` after the first that takes every value by `_`.
+    private refuse_second_default(&this, arms: &[HirArm]) -> void {
+        mut is_taken: boolean = false;
+        for (mut i: i64 = 0; i < arms.length(); i++) {
+            if (arms[i].guard.is_some()) { continue; }
+            mut is_default: boolean = false;
+            for (mut k: i64 = 0; k < arms[i].patterns.length(); k++) {
+                match (&this.owner.pattern(arms[i].patterns[k]).kind) {
+                    HirPatternKind::Wildcard => { is_default = true; }
+                    _                        => { }
+                }
+            }
+            if (is_default && is_taken) { this.patterns().duplicate_default(arms[i].span); }
+            if (is_default) { is_taken = true; }
+        }
+    }
+
+    /// Hold the literals and the ranges of `arms` to the values they test.
+    /// A string that is a whole pattern may be of another type than
+    /// `tested`, the type of the value matched, where it converts to it: the
+    /// two are compared by the `Eq` of that type.
+    private check_tests(mut &this, id: HirExpressionId, subject: HirExpressionId, arms: &[HirArm], tested: TypeRef) -> void {
+        if (!tested.is_valid()) { return; }
+        for (mut i: i64 = 0; i < arms.length(); i++) {
+            for (mut k: i64 = 0; k < arms[i].patterns.length(); k++) {
+                const pattern: HirPatternId = arms[i].patterns[k];
+                if (!this.is_text(pattern) || this.ctx.type_arena.kind_of(tested) == TypeKind::String) {
+                    this.check_test(id, pattern, true);
+                    continue;
+                }
+                match (this.converter(this.ctx.type_arena.get_string(), tested)) {
+                    Option::Some(by) => { this.compare_text(id, subject, pattern, by, tested); }
+                    Option::None     => { this.check_test(id, pattern, true); }
+                }
+            }
+        }
+    }
+
+    private is_text(&this, pattern: HirPatternId) -> boolean {
+        return match (&this.owner.pattern(pattern).kind) {
+            HirPatternKind::Literal(literal) => { literal.kind == LiteralKind::String }
+            _                                => { false }
+        };
+    }
+
+    /// Record how the string `pattern` is compared with `subject`, of type
+    /// `tested`, which `by` makes it one of.
+    private compare_text(mut &this, id: HirExpressionId, subject: HirExpressionId, pattern: HirPatternId, by: OverloadId, tested: TypeRef) -> void {
+        match (this.equality_of(subject, tested)) {
+            TraitAnswer::Method(method) => {
+                this.results.patterns.insert(pattern.index, PatternAnswer {
+                    value: tested, named: Option::None, text: Option::Some(ConvertedText { converted_by: by, compared_by: method.called }),
+                });
+            }
+            _ => { this.wait(id, "pattern"); }
+        }
+    }
+
+    /// Hold `pattern`, and each inside it, to the value it tests.
+    /// `whole_subject` says that is the value matched.
+    private check_test(mut &this, id: HirExpressionId, pattern: HirPatternId, whole_subject: boolean) -> void {
+        const written: &HirPattern = this.owner.pattern(pattern);
+        match (&written.kind) {
+            HirPatternKind::Literal(literal) => { this.literal_pattern(id, pattern, &literal, Option::None, whole_subject); }
+            HirPatternKind::Range(low, high) => { this.literal_pattern(id, pattern, &low, Option::Some(&high), whole_subject); }
+            HirPatternKind::Tuple(elements) => {
+                for (mut i: i64 = 0; i < elements.length(); i++) { this.check_test(id, elements[i], false); }
+            }
+            HirPatternKind::Variant(_, elements) => {
+                for (mut i: i64 = 0; i < elements.length(); i++) {
+                    if (this.tests_another(elements[i])) { this.wait(id, "pattern"); } else { this.check_test(id, elements[i], false); }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    /// Whether `pattern` is a literal of another kind than the value it
+    /// tests.
+    private tests_another(&this, pattern: HirPatternId) -> boolean {
+        return match (&this.owner.pattern(pattern).kind) {
+            HirPatternKind::Literal(literal) => {
+                const value: TypeRef = this.tested_by(pattern);
+                value.is_valid() && !this.patterns().tests(literal.kind, value)
+            }
+            _ => { false }
+        };
+    }
+
+    /// The type of the value `pattern` tests; invalid where it tests none.
+    private tested_by(&this, pattern: HirPatternId) -> TypeRef {
+        return match (this.results.patterns.get(&pattern.index)) {
+            Option::Some(answer) => { answer.value }
+            Option::None         => { TypeRef::invalid() }
+        };
+    }
+
+    /// Hold `pattern`, the literal `low` or the range from it to `high`, to
+    /// the value it tests.
+    private literal_pattern(mut &this, id: HirExpressionId, pattern: HirPatternId, low: &HirLiteral, high: Option<&HirLiteral>,
+                            whole_subject: boolean) -> void {
+        const value: TypeRef = this.tested_by(pattern);
+        if (!value.is_valid()) { return; }
+        // No literal is a value of every type a parameter stands for.
+        if (this.is_unsettled(value) && !this.is_declared_parameter(value)) {
+            this.wait(id, "pattern");
+            return;
+        }
+        const tested: TestedPattern = TestedPattern {
+            kind: low.kind, is_range: high.is_some(), span: this.owner.pattern(pattern).span, whole_subject: whole_subject,
+        };
+        this.patterns().literal_fits(&tested, value);
+        match (high) {
+            Option::Some(last) => {
+                this.patterns().range_order(&tested, RangeEnd { text: low.text, suffix: low.suffix },
+                    RangeEnd { text: last.text, suffix: last.suffix }, value);
+            }
+            Option::None       => { }
+        }
+    }
+
+    // ---- As a statement ----
+
+    /// Check a `match` whose value nothing reads: `void` where control comes
+    /// out of it, by an arm or past them all, and `never` where it does not.
+    match_statement(mut &this, id: HirExpressionId, subject: HirExpressionId, arms: &[HirArm]) -> TypeRef {
+        const tested: TypeRef = this.expression(subject, TypeRef::invalid());
+        const writable: boolean = this.binds_writable(subject);
+        mut completes: boolean = false;
+        for (mut i: i64 = 0; i < arms.length(); i++) {
+            this.arm_head(id, &arms[i], tested, writable);
+            if (!this.is_never(this.expression(arms[i].body, TypeRef::invalid()))) { completes = true; }
+        }
+        this.refuse_second_default(arms);
+        this.check_tests(id, subject, arms, tested);
+        if (completes) { return this.completed(true); }
+        return match (this.coverage(arms, tested)) {
+            Coverage::Whole   => { this.completed(false) }
+            Coverage::Partial => { this.completed(true) }
+            Coverage::Waits   => { this.wait(id, "match") }
+        };
+    }
+
+    /// Whether `arms` leave a value of type `tested` to none of them.  An
+    /// enum's is refused where they do.
+    private coverage(&this, arms: &[HirArm], tested: TypeRef) -> Coverage {
+        if (!tested.is_valid()) { return Coverage::Whole; }
+        mut tests_true: boolean = false;
+        mut tests_false: boolean = false;
+        for (mut i: i64 = 0; i < arms.length(); i++) {
+            if (arms[i].guard.is_some()) { continue; }
+            for (mut k: i64 = 0; k < arms[i].patterns.length(); k++) {
+                if (this.takes_every_value(arms[i].patterns[k])) { return Coverage::Whole; }
+                match (&this.owner.pattern(arms[i].patterns[k]).kind) {
+                    HirPatternKind::Literal(literal) => {
+                        if (literal.kind == LiteralKind::Boolean) {
+                            if (literal.text == "true") { tests_true = true; } else { tests_false = true; }
+                        }
+                    }
+                    _ => { }
+                }
+            }
+        }
+        if (this.enum_matched(this.checker.behind_indirections(tested)) != null || (tests_true && tests_false)) { return Coverage::Whole; }
+        return if (this.ctx.type_arena.kind_of(tested) == TypeKind::Tuple) { Coverage::Waits } else { Coverage::Partial };
+    }
+
+    /// Whether `pattern` takes any value of its type.
+    private takes_every_value(&this, pattern: HirPatternId) -> boolean {
+        match (&this.owner.pattern(pattern).kind) {
+            HirPatternKind::Wildcard | HirPatternKind::Binding(_) => { return true; }
+            HirPatternKind::Tuple(elements) => {
+                for (mut i: i64 = 0; i < elements.length(); i++) { if (!this.takes_every_value(elements[i])) { return false; } }
+                return true;
+            }
+            _ => { return false; }
+        }
+    }
+
+    // ---- As a value ----
+
+    /// Check a `match` that gives a value where one of type `expected` is
+    /// expected: its arms' values, which agree on their type.  A number made
+    /// only of literals is typed after the other arms, as it is beside an
+    /// operand.  Nothing is expected of the subject.
+    match_value(mut &this, id: HirExpressionId, subject: HirExpressionId, arms: &[HirArm], expected: TypeRef) -> TypeRef {
+        const tested: TypeRef = this.expression(subject, TypeRef::invalid());
+        const writable: boolean = this.binds_writable(subject);
+        this.refuse_second_default(arms);
+        mut given: [Option<HirExpressionId>] = [];
+        mut constants: [Option<WrittenConstant>] = [];
+        mut any_typed: boolean = false;
+        for (mut i: i64 = 0; i < arms.length(); i++) {
+            const value: Option<HirExpressionId> = this.value_of_arm(arms[i].body);
+            const constant: Option<WrittenConstant> = match (value) {
+                Option::Some(written) => { this.constant_of(written) }
+                Option::None          => { Option::None }
+            };
+            if (value.is_some() && constant.is_none()) { any_typed = true; }
+            given.push(value);
+            constants.push(constant);
+        }
+        mut made: ArmValues = ArmValues { agreed: TypeRef::invalid(), agreed_by: id, values: [], bodies: [], valueless: [], untyped: false };
+        for (mut pass: i32 = 0; pass < 2; pass++) {
+            const beside: TypeRef = made.agreed;
+            for (mut i: i64 = 0; i < arms.length(); i++) {
+                const waits: boolean = any_typed && constants[i].is_some();
+                if (waits != (pass == 1)) { continue; }
+                this.arm_head(id, &arms[i], tested, writable);
+                match (given[i]) {
+                    Option::Some(value) => {
+                        const sibling: Option<WrittenConstant> = if (waits) { constants[i] } else { Option::None };
+                        this.arm_value(arms[i].body, value, &sibling, beside, expected, &made);
+                    }
+                    Option::None => {
+                        if (!this.is_never(this.expression(arms[i].body, TypeRef::invalid()))) {
+                            made.valueless.push(this.owner.expression(arms[i].body).span);
+                        }
+                    }
+                }
+            }
+        }
+        const agreed: TypeRef = this.agreed_type(id, &made);
+        this.check_tests(id, subject, arms, tested);
+        return agreed;
+    }
+
+    /// The value the arm whose body is `body` gives: the body, or where that
+    /// is a block the expression its last statement is; none for an arm that
+    /// gives none.
+    private value_of_arm(&this, body: HirExpressionId) -> Option<HirExpressionId> {
+        const last: HirExpressionId = match (&this.owner.expression(body).kind) {
+            HirExpressionKind::Block(block) => {
+                const count: i64 = block.statements.length();
+                if (count == 0) { return Option::None; }
+                match (&this.owner.statement(block.statements[count - 1]).kind) {
+                    HirStatementKind::Expression(expression) => { expression }
+                    _                                        => { return Option::None; }
+                }
+            }
+            _ => { return Option::Some(body); }
+        };
+        return if (this.is_statement(last)) { Option::None } else { Option::Some(last) };
+    }
+
+    /// Whether `id` is written as a statement alone, and so gives no value.
+    private is_statement(&this, id: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Block(_) | HirExpressionKind::Loop(_) | HirExpressionKind::Break(_) | HirExpressionKind::Continue(_)
+                | HirExpressionKind::Return(_) | HirExpressionKind::Assembly(_) => { true }
+            HirExpressionKind::If(_, then_branch, _) => { this.is_block(then_branch) }
+            _ => { false }
+        };
+    }
+
+    /// Check the arm whose body `body` gives `value`, and add that to `made`.
+    /// `constant` is the number it is where it is typed beside the type
+    /// `beside` that the other arms agree on.
+    private arm_value(mut &this, body: HirExpressionId, value: HirExpressionId, constant: &Option<WrittenConstant>, beside: TypeRef,
+                      expected: TypeRef, made: mut &ArmValues) -> void {
+        const entered: boolean = this.reached;
+        match (&this.owner.expression(body).kind) {
+            HirExpressionKind::Block(block) => { if (body != value) { this.statements(&block, block.statements.length() - 1); } }
+            _                               => { }
+        }
+        const typed: TypeRef = match (constant) {
+            Option::Some(number) => { this.constant_beside(value, &number, beside, true, expected) }
+            Option::None         => { this.expression(value, expected) }
+        };
+        this.reached = entered;
+        if (body != value) { this.results.expressions[body.index as i64] = typed; }
+        if (!typed.is_valid()) {
+            made.untyped = true;
+            return;
+        }
+        made.values.push(value);
+        made.bodies.push(body);
+        if (!made.agreed.is_valid()) {
+            made.agreed = typed;
+            made.agreed_by = value;
+            return;
+        }
+        if (!this.checker.branches_agree(this.as_bounds_give(made.agreed), this.as_bounds_give(typed))) {
+            this.refusals.mismatch(ErrorCode::E0238_BRANCH_TYPE_MISMATCH, this.owner.expression(value).span, made.agreed,
+                this.ctx.type_resolver.message_display(made.agreed), typed, PatternRefusals::arms_must_agree(),
+                this.owner.expression(made.agreed_by).span, &Option::Some(this.written_value(value)));
+        }
+        const unified: TypeRef = this.checker.branch_type(made.agreed, this.is_null(made.agreed_by), typed);
+        if (unified != made.agreed) {
+            made.agreed = unified;
+            made.agreed_by = value;
+        }
+    }
+
+    /// The type of the `match` `id` whose arms gave `made`: `never` where
+    /// none gives a value, and `void` where one then reaches its end.  A
+    /// variant whose instance nothing in it says takes the one the first arm
+    /// that has one does.
+    private agreed_type(mut &this, id: HirExpressionId, made: &ArmValues) -> TypeRef {
+        mut decided: TypeRef = TypeRef::invalid();
+        mut any_undecided: boolean = false;
+        for (mut i: i64 = 0; i < made.values.length(); i++) {
+            const given: TypeRef = this.results.type_of(made.values[i]);
+            if (this.undecided_variant(made.values[i]).is_some()) { any_undecided = true; }
+            else if (!decided.is_valid() && !this.is_never(given)) { decided = given; }
+        }
+        if (made.untyped) { return if (any_undecided) { this.wait(id, "branches") } else { TypeRef::invalid() }; }
+        mut agreed: TypeRef = made.agreed;
+        if (any_undecided) {
+            const is_undecided: boolean = this.undecided_variant(made.agreed_by).is_some();
+            for (mut i: i64 = 0; i < made.values.length(); i++) {
+                this.decide_variant(made.values[i], decided);
+                this.results.expressions[made.bodies[i].index as i64] = this.results.type_of(made.values[i]);
+            }
+            if (is_undecided) { agreed = this.results.type_of(made.agreed_by); }
+        }
+        if (!agreed.is_valid()) { agreed = this.ctx.type_arena.get_never(); }
+        if (made.valueless.is_empty()) { return agreed; }
+        const nothing: TypeRef = this.ctx.type_arena.get_void();
+        const no_value: Option<WrittenValue> = Option::None;
+        if (this.is_never(agreed) || agreed == nothing) { return nothing; }
+        for (mut i: i64 = 0; i < made.valueless.length(); i++) {
+            this.refusals.mismatch(ErrorCode::E0238_BRANCH_TYPE_MISMATCH, made.valueless[i], agreed, this.ctx.type_resolver.message_display(agreed),
+                nothing, PatternRefusals::arms_must_give(), this.owner.expression(made.agreed_by).span, &no_value);
+        }
+        return agreed;
+    }
+}

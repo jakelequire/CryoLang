@@ -17,6 +17,7 @@ import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::expression::{ HirBlock, HirExpression, HirExpressionKind, HirLocalKind, HirParameter, HirPatternKind, HirStatement, HirStatementKind };
 import compiler::hir::ids::{ HirExpressionId, HirLocalId, HirPatternId, HirStatementId, HirTypeId, OwnerId };
 import compiler::hir::item::{ HirItemKind, HirSignature };
+import compiler::hir::origin::{ HirOrigin };
 import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::typeck::{ BodyRefusals, CallableBound, DeclaredType, GivenTo, LiteralRules, TypeckResults, WaitingExpression };
@@ -54,6 +55,9 @@ type struct BodyChecker {
     reached:  boolean;
     /// Whether each loop of the body is left by a `break`.
     left:     [boolean];
+    /// Whether each local a pattern of a `match` binds may be written, the
+    /// value it is a part of being one that may.
+    written_through: [boolean];
     /// The values nothing has given a type: a `[]`, a literal of a generic
     /// struct typed as its template, and a variant typed as its generic
     /// enum.
@@ -122,12 +126,14 @@ type struct BodyChecker {
             HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => {
                 mut left: [boolean] = [];
                 for (mut i: u32 = 0; i < owner.loop_count; i++) { left.push(false); }
+                mut written_through: [boolean] = [];
+                for (mut i: i64 = 0; i < owner.locals.length(); i++) { written_through.push(false); }
                 mut check: BodyChecker = BodyChecker {
                     ctx: ctx, program: program, owner: owner, scope: scope.clone(), returned: TypeRef::invalid(),
                     returned_as: signature.result,
                     checker: checker, literals: LiteralRules { ctx: ctx }, refusals: BodyRefusals { ctx: ctx, checker: checker },
                     results: TypeckResults::new(id, owner), is_open: false, callable: [], receiver: signature.receiver,
-                    reached: true, left: left, undecided: [], decided_elsewhere: [],
+                    reached: true, left: left, written_through: written_through, undecided: [], decided_elsewhere: [],
                 };
                 check.function(&signature, body);
                 checked.push(check.results);
@@ -216,14 +222,21 @@ type struct BodyChecker {
     /// out of one of them.
     block(mut &this, block: &HirBlock) -> TypeRef {
         const entered: boolean = this.reached;
+        const completes: boolean = this.statements(block, block.statements.length());
+        this.reached = entered;
+        return this.completed(completes);
+    }
+
+    /// Check the first `count` statements of `block`; whether control comes
+    /// out of them.
+    statements(mut &this, block: &HirBlock, count: i64) -> boolean {
         mut completes: boolean = true;
-        for (mut i: i64 = 0; i < block.statements.length(); i++) {
+        for (mut i: i64 = 0; i < count; i++) {
             if (!this.is_never(this.statement(block.statements[i]))) { continue; }
             completes = false;
             this.reached = false;
         }
-        this.reached = entered;
-        return this.completed(completes);
+        return completes;
     }
 
     /// The type of something that gives no value: `void` where control comes
@@ -244,16 +257,16 @@ type struct BodyChecker {
                 };
             }
             HirStatementKind::Let(pattern, annotation, initializer) => {
-                return this.let_statement(written.span, pattern, annotation, initializer);
+                return this.let_statement(written.span, written.origin, pattern, annotation, initializer);
             }
         }
     }
 
     /// Check the declaration at `span`, the type of the value it binds
     /// returned.  A local with no annotation has its initializer's type, and
-    /// none where that gives no value; the locals any other pattern binds
-    /// keep none, and a use of one waits.
-    private let_statement(mut &this, span: SourceSpan, pattern: HirPatternId, annotation: Option<HirTypeId>,
+    /// none where that gives no value; any other pattern takes apart a value
+    /// of the same type.
+    private let_statement(mut &this, span: SourceSpan, origin: HirOrigin, pattern: HirPatternId, annotation: Option<HirTypeId>,
                           initializer: Option<HirExpressionId>) -> TypeRef {
         const bound: Option<HirLocalId> = match (&this.owner.pattern(pattern).kind) {
             HirPatternKind::Binding(local) => { Option::Some(local) }
@@ -284,6 +297,8 @@ type struct BodyChecker {
                     const name: SymbolStr = this.owner.local(local).name;
                     match (initializer) {
                         Option::Some(value) => {
+                            // The iterator a `for` loop holds.
+                            if (origin == HirOrigin::ForIn) { held = this.loop_iterator(value, given); }
                             if (this.ctx.type_arena.kind_of(given) == TypeKind::Void) {
                                 this.refusals.valueless_local(name, this.written_value(value).owned, span);
                                 held = TypeRef::invalid();
@@ -294,7 +309,12 @@ type struct BodyChecker {
                 }
                 this.results.locals[local.index as i64] = held;
             }
-            Option::None => { }
+            Option::None => {
+                match (initializer) {
+                    Option::Some(value) => { this.take_apart(value, pattern, if (annotation.is_some()) { declared.named } else { given }, span); }
+                    Option::None        => { }
+                }
+            }
         }
         return given;
     }
