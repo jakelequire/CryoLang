@@ -21,13 +21,10 @@ import compiler::hir::ids::{ HirExpressionId, HirLocalId, HirTypeId };
 import compiler::hir::item::{ HirItemKind };
 import compiler::resolver::decl_name::{ DeclName };
 import compiler::resolver::res::{ DefId, DefKind };
-import compiler::resolver::symbol_id::{ SymbolID };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::typeck::{ BodyChecker, Capture, ClosureRefusals, DeclaredType, GivenTo };
 import compiler::types::{ RefMutability, TypeKind };
 import compiler::types::arena::{ TypeArena };
-import compiler::types::generic::{ GenericParamType };
-import compiler::types::generic_registry::{ TemplateEntry, TemplateKind };
 import compiler::types::ownership::{ OwnershipQuery };
 import compiler::types::type_ref::{ TypeRef };
 import compiler::types::user_defined::{ FieldInfo, MethodInfo, StructType };
@@ -73,18 +70,21 @@ implement struct BodyChecker {
         const decides_result: boolean = this.decides_result;
         const reached: boolean = this.reached;
         const first_local: u32 = this.first_local;
+        const in_lambda: boolean = this.in_lambda;
         const waiting: i64 = this.results.waiting.length();
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         this.returned = result;
         this.returned_as = lambda.result;
         this.decides_result = false;
         this.first_local = lambda.first_local;
+        this.in_lambda = true;
         const completes: boolean = !this.is_never(this.expression(lambda.body, TypeRef::invalid()));
         this.returned = returned;
         this.returned_as = returned_as;
         this.decides_result = decides_result;
         this.reached = reached;
         this.first_local = first_local;
+        this.in_lambda = in_lambda;
         // As for a function's: what waits or was refused may be what ends it.
         if (!completes || this.results.waiting.length() > waiting || this.ctx.diagnostics.errors_since(before) > 0) { return; }
         this.refuse_missing_return(String::from_str("the closure"), this.owner.expression(id).span, result, lambda.body);
@@ -165,9 +165,8 @@ implement struct BodyChecker {
             if (captures[i].is_borrowed || is_handle || arena.holds_frame_borrow(held)) { borrows_frame = true; }
         }
         const definition: DefId = this.ctx.register_closure(span);
-        const path: SymbolStr = this.ctx.defs.path_of(definition).spelling();
-        const made: TypeRef = arena.create_struct(path, this.ctx.declaring_module(definition), span);
-        this.ctx.decl_index.register_type(definition, made, Visibility::Public);
+        const parameters: [TypeRef] = this.parameters_in_scope();
+        const made: TypeRef = this.ctx.declare_made_struct(definition, span, &parameters);
         const closure: mut StructType* = arena.lookup(made).as_struct();
         closure.borrows_frame = borrows_frame;
         mut called: MethodInfo = MethodInfo::new(this.ctx.intern("__call__"), signature, false);
@@ -175,12 +174,10 @@ implement struct BodyChecker {
         closure.add_method(called);
         closure.set_display_name(DeclName::of(this.ctx.intern(
             f"closure ({this.ctx.program_file_names.name_of(span.file)}:{span.start_line}:{span.start_col})".into_raw())));
-        const parameters: [TypeRef] = this.parameters_in_scope();
         if (parameters.is_empty()) {
             closure.set_fields(fields);
             return made;
         }
-        this.ctx.generic_registry.register_template(this.closure_template(definition, made, &parameters));
         mut recorded: [FieldInfo] = [];
         recorded.append(&fields);
         this.ctx.generic_registry.record_template_fields(definition, recorded);
@@ -199,22 +196,6 @@ implement struct BodyChecker {
             if (this.ctx.type_arena.generic_param_or_null(named[i]) != null && !parameters.contains(&named[i])) { parameters.push(named[i]); }
         }
         return parameters;
-    }
-
-    /// The entry of the template `made`, the closure `definition`, over
-    /// `parameters`.
-    private closure_template(&this, definition: DefId, made: TypeRef, parameters: &[TypeRef]) -> TemplateEntry {
-        mut names: [SymbolStr] = [];
-        mut symbols: [SymbolID] = [];
-        mut types: [TypeRef] = [];
-        for (mut i: i64 = 0; i < parameters.length(); i++) {
-            const parameter: GenericParamType* = this.ctx.type_arena.generic_param_or_null(parameters[i]);
-            names.push(parameter.param_name);
-            symbols.push(parameter.param_sym);
-            types.push(parameters[i]);
-        }
-        return TemplateEntry::new(this.ctx.defs.leaf_of(definition).spelling(), this.ctx.defs.path_of(definition).spelling(), definition,
-            this.ctx.current_module(), names, symbols, types, null, TemplateKind::Struct, made);
     }
 
     // ---- Where a closure is given ----

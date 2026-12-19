@@ -1,0 +1,110 @@
+/// `await x` in a body: where it may stand, and what it gives, the output
+/// of the future `x` is.
+
+namespace compiler::typeck::awaits;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::ids::{ HirExpressionId };
+import compiler::hir::item::{ HirItemKind };
+import compiler::hir::program::{ HirOwner };
+import compiler::resolver::{ DefId, LangItem };
+import compiler::typeck::{ BodyChecker };
+import compiler::types::{ AssociatedType, AssocProjectionType, TypeKind, TypeRef };
+import std::fmt;
+
+/// Where an `await` stands that no `async` body holds.
+type enum AwaitPlace {
+    /// In a lambda's body, whatever the function around it is.
+    Lambda;
+    Function;
+    /// In a value that belongs to no function.
+    Value;
+}
+
+/// The refusals of an `await`, worded from types and places alone.
+type struct AwaitRefusals {
+    ctx: mut CompilationContext*;
+
+    /// Refuse (E0600) the `await` expression at `span`, which stands at
+    /// `place`.  Only an `async` body can be left and gone on with.
+    outside(&this, place: AwaitPlace, span: SourceSpan) -> void {
+        const label: string = match (place) {
+            AwaitPlace::Lambda   => { "a lambda's body is a function of its own, and it is not `async`" }
+            AwaitPlace::Function => { "the enclosing function is not `async`" }
+            AwaitPlace::Value    => { "this is outside every function" }
+        };
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0600_CODEGEN_FAILED,
+            "`await` is only allowed in the body of an `async` function or method").at_with_label(span, label));
+    }
+
+    /// Refuse (E0306) the `await` expression at `span` of a value of type
+    /// `given`, which is no future.
+    not_a_future(&this, given: TypeRef, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
+            fmt::format("`await` requires an expression whose type implements `Future`; `%s` does not",
+                this.ctx.type_resolver.message_display(given)), span);
+    }
+}
+
+implement struct BodyChecker {
+    /// Check `await operand`, the expression `id`.  One that may not stand
+    /// where it does still has its type, so its refusal is the only one.
+    awaited(mut &this, id: HirExpressionId, operand: HirExpressionId) -> TypeRef {
+        const refusals: AwaitRefusals = AwaitRefusals { ctx: this.ctx };
+        const span: SourceSpan = this.owner.expression(id).span;
+        match (&this.owner.item.kind) {
+            HirItemKind::Function(_) if (this.in_lambda)         => { refusals.outside(AwaitPlace::Lambda, span); }
+            HirItemKind::Function(signature) if (signature.is_async) => { }
+            HirItemKind::Function(_)                             => { refusals.outside(AwaitPlace::Function, span); }
+            _                                                    => {
+                refusals.outside(if (this.in_lambda) { AwaitPlace::Lambda } else { AwaitPlace::Value }, span);
+            }
+        }
+        const waiting: i64 = this.results.waiting.length();
+        const given: TypeRef = this.expression(operand, TypeRef::invalid());
+        if (!given.is_valid()) { return if (this.results.waiting.length() > waiting) { this.wait(id, "await") } else { given }; }
+        const future: DefId = this.ctx.generic_registry.wellknown(LangItem::Future);
+        if (!future.is_valid()) { return this.wait(id, "await"); }
+        const declared: TypeRef = this.output_of_required(given);
+        if (declared.is_valid()) { return declared; }
+        const output: TypeRef = this.ctx.type_resolver.recorded_member(given, AssociatedType { declared_in: future, slot: 0 }, &[]);
+        if (output.is_valid()) { return this.as_bounds_give(output); }
+        // Each copy of a generic body may find an implementation.
+        if (this.ctx.type_arena.contains_generic_param(given)) { return this.wait(id, "await"); }
+        refusals.not_a_future(given, span);
+        return TypeRef::invalid();
+    }
+
+    /// What `given` yields where it is the future of a trait's `async`
+    /// method on a type only bounds describe: the result the trait writes,
+    /// which every implementation's agrees with.  Invalid for any other
+    /// type, and for a method with parameters of its own, which its future's
+    /// type does not name.
+    private output_of_required(&this, given: TypeRef) -> TypeRef {
+        if (this.ctx.type_arena.kind_of(given) != TypeKind::AssocProjection) { return TypeRef::invalid(); }
+        const projected: AssocProjectionType* = this.ctx.type_arena.lookup(given).as_assoc_projection();
+        const declaring: DefId = this.ctx.decl_index.def_of(projected.owning_trait, this.ctx.type_arena);
+        const method: DefId = match (this.ctx.type_resolver.recorded_trait(declaring).method_of_future(projected.slot)) {
+            Option::Some(definition) => { definition }
+            Option::None             => { return TypeRef::invalid(); }
+        };
+        const written: &HirOwner = this.owner_defining(method).unwrap();
+        match (&written.item.kind) {
+            HirItemKind::Function(signature) if (signature.generics.is_empty()) => {
+                const result: TypeRef = match (signature.result) {
+                    Option::Some(id) => {
+                        this.ctx.type_resolver.resolve_written(this.program, written, id,
+                            &this.ctx.type_resolver.written_trait_scope(this.owner_defining(declaring).unwrap().item.generics()))
+                    }
+                    Option::None     => { this.ctx.type_arena.get_unit() }
+                };
+                if (this.ctx.type_arena.kind_of(result) == TypeKind::Void) { return this.ctx.type_arena.get_unit(); }
+                return this.as_bounds_give(this.as_required(declaring, projected.base, &projected.trait_args).resolved(result));
+            }
+            _ => { return TypeRef::invalid(); }
+        }
+    }
+}

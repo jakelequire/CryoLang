@@ -1,0 +1,122 @@
+/// The futures stage, on HIR: the type of the future each `async` function
+/// and method of the program gives, made before any implementation's head is
+/// read, since the head of a trait with an `async` method binds it.
+///
+/// A default of a trait is a function of each implementation that takes it,
+/// and has a future for each.  What a future yields is its function's result,
+/// recorded with the function's signature
+/// (`SignatureDeclarations::yields`).
+
+namespace compiler::declarations::futures;
+
+import compiler::declarations::heads::{ ImplementationHead };
+import compiler::declarations::refusals::{ DeclarationRefusals };
+import compiler::declarations::signatures::{ SignatureDeclarations };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::ids::{ HirTypeId, OwnerId };
+import compiler::hir::item::{ HirGenericParameter, HirImplementation, HirItemKind };
+import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
+import compiler::modules::module_graph::{ ModulePath };
+import compiler::resolver::lang_item::{ LangItem };
+import compiler::resolver::res::{ DefId, DefKind };
+import compiler::types::futures::{ AsyncFuture };
+import compiler::types::hir_resolver;
+import compiler::types::resolver::{ ResolutionContext };
+import compiler::types::type_ref::{ TypeRef };
+import std::core::option::{ Option };
+
+type struct FutureDeclarations {
+    ctx:     mut CompilationContext*;
+    program: &HirProgram;
+    /// The module being declared, and the futures it has so far.
+    module_: ModulePath;
+    count:   u64;
+
+    /// Make the futures of `program`, in the order the declaration stages
+    /// walk its modules; whether none was refused.
+    static run(ctx: mut CompilationContext*, program: &HirProgram) -> boolean {
+        const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        const order: &[u32] = &ctx.module_graph.topo_order;
+        for (mut i: i64 = 0; i < order.length(); i++) {
+            match (program.module_at(order[i])) {
+                Option::Some(module_) => {
+                    mut stage: FutureDeclarations = FutureDeclarations { ctx: ctx, program: program, module_: ModulePath::none(), count: 0 };
+                    stage.module_futures(module_);
+                }
+                Option::None => { }
+            }
+        }
+        return ctx.diagnostics.errors_since(snapshot) == 0;
+    }
+
+    private module_futures(mut &this, module_: &HirModule) -> void {
+        for (mut i: i64 = 0; i < module_.items.length(); i++) {
+            const owner: &HirOwner = this.program.owner(module_.items[i]);
+            this.module_ = this.ctx.module_of_file(owner.item.span.file);
+            match (&owner.item.kind) {
+                HirItemKind::Function(_)     => { this.future_of(module_.items[i], "", &[], Option::None); }
+                HirItemKind::Struct(declared) | HirItemKind::Union(declared) => {
+                    this.methods(&declared.members, this.ctx.resolve_str(owner.item.name), &declared.generics);
+                }
+                HirItemKind::Implementation(declared) => { this.implementation(module_.items[i], owner, &declared); }
+                _                                     => { }
+            }
+        }
+    }
+
+    private methods(mut &this, members: &[OwnerId], type_name: string, generics: &[HirGenericParameter]) -> void {
+        for (mut i: i64 = 0; i < members.length(); i++) { this.future_of(members[i], type_name, generics, Option::None); }
+    }
+
+    /// The futures of the methods the implementation `id` writes and of the
+    /// defaults it takes.  One for every type has none: its methods belong
+    /// to no type until one asks for them.
+    private implementation(mut &this, id: OwnerId, owner: &HirOwner, declared: &HirImplementation) -> void {
+        const target: DefId = owner.named_definition(declared.target);
+        const read: ImplementationHead = ImplementationHead::read(this.ctx, this.program, owner, declared);
+        if (!read.owner_type.is_valid()) { return; }
+        const type_name: string = if (target.is_valid()) {
+            this.ctx.resolve_str(this.ctx.defs.leaf_of(target).spelling())
+        } else {
+            this.ctx.type_resolver.message_display(read.owner_type)
+        };
+        this.methods(&declared.methods, type_name, &declared.generics);
+        mut taken: [OwnerId] = [];
+        SignatureDeclarations::defaults_offered(this.ctx, this.program, declared, &read, &taken);
+        for (mut i: i64 = 0; i < taken.length(); i++) { this.future_of(taken[i], type_name, &declared.generics, Option::Some(id)); }
+    }
+
+    /// Make the future of the function `id` if it is `async`: a struct named
+    /// for the function and the type `type_name` it is a method of, over
+    /// the parameters `around` of what it is written in and its own.
+    private future_of(mut &this, id: OwnerId, type_name: string, around: &[HirGenericParameter], taken_by: Option<OwnerId>) -> void {
+        const owner: &HirOwner = this.program.owner(id);
+        match (&owner.item.kind) {
+            HirItemKind::Function(signature) if (signature.is_async && owner.body.is_some()) => {
+                if (!this.ctx.generic_registry.wellknown(LangItem::Poll).is_valid()
+                    || !this.ctx.generic_registry.wellknown(LangItem::Context).is_valid()) {
+                    DeclarationRefusals { ctx: this.ctx }.async_without_futures(owner.item.span);
+                    return;
+                }
+                mut scope: ResolutionContext = ResolutionContext::new("");
+                mut parameters: [TypeRef] = this.ctx.type_resolver.bind_written_generics(around, &scope);
+                parameters.append(&this.ctx.type_resolver.bind_written_generics(&signature.generics, &scope));
+                const name: string = this.ctx.resolve_str(owner.item.name);
+                const base: string = if (type_name.length() > 0) { f"{type_name}${name}".into_raw() } else { name };
+                const definition: DefId = this.ctx.register_in_module(this.module_,
+                    this.ctx.intern(f"{base}$Future_{this.count}".as_str()), DefKind::Type, owner.item.span);
+                this.count += 1;
+                const made: TypeRef = this.ctx.declare_made_struct(definition, SourceSpan::none(), &parameters);
+                const was_open: boolean = this.ctx.type_arena.symbolic_no_demand_active;
+                this.ctx.type_arena.set_symbolic_no_demand(true);
+                const future: TypeRef = if (parameters.is_empty()) { made } else { this.ctx.generic_registry.instantiate(made, &parameters) };
+                this.ctx.type_arena.set_symbolic_no_demand(was_open);
+                this.ctx.generic_registry.futures.record(this.ctx.defs.table_key(owner.item.definition),
+                    AsyncFuture { taken_by: taken_by, definition: definition, future: future, parameters: parameters });
+            }
+            _ => { }
+        }
+    }
+}
