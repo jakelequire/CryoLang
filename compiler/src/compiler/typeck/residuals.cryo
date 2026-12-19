@@ -1,0 +1,93 @@
+/// What is said of a `?` that has nothing to try, or nothing to return early
+/// with: worded here from types and places alone.
+///
+/// Refused here: an operand whose type does not implement `Try` (E0234), a
+/// function whose return type is not built from what the operand stops with
+/// (E0235), an error the function's own error type is not converted from
+/// (E0214), and a where-clause those types do not meet (E0306).
+
+namespace compiler::typeck::residuals;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Applicability, Suggestion };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::typeck::{ BoundPlace, BoundRefusals };
+import compiler::types::{ TypeRef };
+import std::fmt;
+
+type struct TryRefusals {
+    ctx: mut CompilationContext*;
+
+    private shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
+
+    /// Refuse (E0234) the `?` expression at `span`, where a value of type
+    /// `expected` is expected, on an operand of type `operand`.
+    not_tried(&this, operand: TypeRef, expected: TypeRef, span: SourceSpan) -> void {
+        const operand_shown: string = this.shown(operand);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0234_INVALID_TRY_OPERAND,
+            fmt::format("the `?` operator requires a value whose type implements `Try`, but the operand has type `%s`", operand_shown));
+        refusal = refusal.at_with_label(span, fmt::format("`%s` does not implement `Try`", operand_shown));
+        // The `?` is the expression's last character.  Deleting it is the fix
+        // only where the operand already has the type expected there.
+        if (span.has_location() && span.end_col > 0 && expected.is_valid() && expected == operand) {
+            const mark: SourceSpan = SourceSpan::new(span.file, span.end_line, span.end_col - 1, span.end_line, span.end_col);
+            refusal = refusal.suggest(Suggestion::machine_applicable(mark, "", "remove the `?`"));
+        }
+        this.ctx.emit_diagnostic(refusal);
+    }
+
+    /// Refuse (E0235) the `?` at `span` on an operand of type `operand`,
+    /// which stops with a `residual`, in a function that returns `returned`,
+    /// written at `written`, no location where it is not.
+    not_returned(&this, residual: TypeRef, returned: TypeRef, operand: TypeRef, written: SourceSpan, span: SourceSpan) -> void {
+        const residual_shown: string = this.shown(residual);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0235_TRY_OUTSIDE_RESULT_FN,
+            fmt::format("the `?` operator can only be used in a function whose return type implements `FromResidual<%s>`", residual_shown));
+        refusal = refusal.at_with_label(span, fmt::format("propagates a `%s`, but `%s` cannot be built from it", residual_shown, this.shown(returned)));
+        if (written.has_location()) {
+            const wanted: string = this.shown(operand);
+            refusal = refusal.suggest(Suggestion::single(written, wanted, fmt::format("change the return type to `%s`", wanted),
+                Applicability::HasPlaceholders));
+        }
+        this.ctx.emit_diagnostic(refusal);
+    }
+
+    /// Refuse (E0214) the `?` at `span`, which would return the error `from`
+    /// as a `to` nothing converts it into.  `bounded` is where a bound that
+    /// converts it goes, where one of the two names a type parameter.
+    not_converted(&this, from: TypeRef, to: TypeRef, bounded: Option<BoundPlace>, span: SourceSpan) -> void {
+        const from_shown: string = this.shown(from);
+        const to_shown: string = this.shown(to);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH,
+            fmt::format("the `?` operator cannot convert the error `%s` into `%s`", from_shown, to_shown));
+        match (bounded) {
+            Option::Some(place) => {
+                refusal = refusal.at_with_label(span, fmt::format("no `where` bound gives `%s: From<%s>`", to_shown, from_shown));
+                refusal = refusal.help("a bound giving the conversion lets `?` make it; the error can also be converted with `map_err` before the `?`");
+                const bounds: BoundRefusals = BoundRefusals { ctx: this.ctx };
+                refusal = bounds.with_fix(refusal, &place, to_shown, fmt::format("From<%s>", from_shown).into_raw(), Applicability::MachineApplicable);
+            }
+            Option::None => {
+                refusal = refusal.at_with_label(span, fmt::format("`%s` does not implement `From<%s>`", to_shown, from_shown));
+                refusal = refusal.help(fmt::format("implement `From<%s>` for `%s`, or convert the error with `map_err` before the `?`",
+                    from_shown, to_shown));
+            }
+        }
+        this.ctx.emit_diagnostic(refusal);
+    }
+
+    /// Refuse (E0306) the `?` at `span`, which returns a `residual` as a
+    /// `returned`, whose implementation for that does not hold for the two.
+    not_held(&this, residual: TypeRef, returned: TypeRef, span: SourceSpan) -> void {
+        const residual_shown: string = this.shown(residual);
+        const returned_shown: string = this.shown(returned);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
+            fmt::format("the trait bound `%s: FromResidual<%s>` is not satisfied", returned_shown, residual_shown));
+        refusal = refusal.at_with_label(span, fmt::format("propagates a `%s` into a function that returns `%s`", residual_shown, returned_shown));
+        refusal = refusal.with_note(fmt::format("the implementation of `FromResidual<%s>` for `%s` has a where-clause these types do not satisfy",
+            residual_shown, returned_shown));
+        this.ctx.emit_diagnostic(refusal);
+    }
+}

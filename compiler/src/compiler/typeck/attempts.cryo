@@ -1,0 +1,136 @@
+/// `x?` in a body: what the value goes on as, and how the body's function
+/// returns early with what it stops with.
+///
+/// `x` is split by the `branch` of its type's `Try`, and what it stops with
+/// is made the function's result by the `from_residual` of the return type's
+/// `FromResidual`.  Both methods are recorded with the expression.
+
+namespace compiler::typeck::attempts;
+
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::ids::{ HirExpressionId };
+import compiler::resolver::{ DefId, FamilyOwner, LangItem, OverloadId };
+import compiler::typeck::{ BodyChecker, BoundPlace, CalledFunction, CheckedReceiver, MethodCandidate, TraitAnswer, TryRefusals };
+import compiler::types::{ HeadBound, TraitImplHead, TypeArena, TypeRef };
+
+/// How a function's return type is built from what a `?` stops with.
+type enum EarlyReturn {
+    /// By the method `from_residual` of an implementation.
+    By(OverloadId);
+    /// Something not decided here says it.
+    Waits;
+    /// No implementation is for the two types.
+    None;
+}
+
+implement struct BodyChecker {
+    /// Check `operand?`, the expression `id`, where a value of type
+    /// `expected` is expected.
+    attempt(mut &this, id: HirExpressionId, operand: HirExpressionId, expected: TypeRef) -> TypeRef {
+        const waiting: i64 = this.results.waiting.length();
+        const given: TypeRef = this.expression(operand, TypeRef::invalid());
+        if (!given.is_valid()) { return if (this.results.waiting.length() > waiting) { this.wait(id, "try") } else { given }; }
+        const refusals: TryRefusals = TryRefusals { ctx: this.ctx };
+        const span: SourceSpan = this.owner.expression(id).span;
+        const value: TypeRef = this.checker.behind_indirections(given);
+        if (this.is_bounded_subject(value)) { return this.wait(id, "try"); }
+        const branch: MethodCandidate = match (this.method_of_item(LangItem::TryBranch, value, &[], &[], &[])) {
+            TraitAnswer::Method(method) => { method }
+            TraitAnswer::Waits          => { return this.wait(id, "try"); }
+            TraitAnswer::None           => {
+                if (!this.ctx.generic_registry.wellknown(LangItem::TryBranch).is_valid()) { return this.wait(id, "try"); }
+                refusals.not_tried(given, expected, span);
+                return TypeRef::invalid();
+            }
+        };
+        // `ControlFlow<Break, Continue>`: what it stops with, then what it
+        // goes on with.
+        const arena: TypeArena* = this.ctx.type_arena;
+        const flow: TypeRef = this.signature_rules().function(branch.signature).return_type;
+        const residual: TypeRef = arena.inst_type_arg_at(flow, 0);
+        const goes_on: TypeRef = arena.inst_type_arg_at(flow, 1);
+        if (!residual.is_valid() || !goes_on.is_valid() || !this.returned.is_valid() || this.is_bounded_subject(this.returned)
+                || arena.contains_projection(residual) || arena.contains_projection(this.returned)) {
+            return this.wait(id, "try");
+        }
+        match (this.early_return(residual)) {
+            EarlyReturn::By(method) => {
+                if (!this.is_early_return_held(method, value, residual, span)) { return TypeRef::invalid(); }
+                this.results.residuals.insert(id.index, CalledFunction::Declared(method));
+            }
+            EarlyReturn::Waits => { return this.wait(id, "try"); }
+            EarlyReturn::None  => {
+                refusals.not_returned(residual, this.returned, given, this.written_at(this.returned_as), span);
+                return TypeRef::invalid();
+            }
+        }
+        this.call_by(id, &CheckedReceiver { expression: operand, given: given, value: value }, &branch);
+        return goes_on;
+    }
+
+    /// How the type the body's function returns is built from `residual`.
+    /// Whether the where-clause of what builds it holds is not asked.
+    private early_return(&this, residual: TypeRef) -> EarlyReturn {
+        const builds: DefId = this.ctx.generic_registry.wellknown(LangItem::FromResidual);
+        const method: DefId = this.ctx.generic_registry.wellknown(LangItem::FromResidualFromResidual);
+        if (!builds.is_valid() || !method.is_valid()) { return EarlyReturn::Waits; }
+        mut is_built: boolean = false;
+        const heads: [const TraitImplHead*] = this.ctx.generic_registry.recorded_candidates(builds, this.returned);
+        for (mut i: i64 = 0; i < heads.length(); i++) {
+            match (&heads[i].terms) {
+                Option::Some(terms) => { if (this.ctx.type_resolver.head_bound_to(&terms, this.returned, &[residual]).is_some()) { is_built = true; } }
+                Option::None        => { return EarlyReturn::Waits; }
+            }
+        }
+        if (!is_built) { return EarlyReturn::None; }
+        const owner: TypeRef = this.method_owner(this.returned);
+        if (!owner.is_valid()) { return EarlyReturn::Waits; }
+        const entries: [OverloadId] = this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(owner), this.ctx.defs.leaf_of(method).spelling());
+        for (mut i: i64 = 0; i < entries.length(); i++) {
+            if (this.ctx.decl_index.entry_trait(entries[i]) == builds && this.head_of(entries[i], this.returned, &[residual]).is_some()) {
+                return EarlyReturn::By(entries[i]);
+            }
+        }
+        return EarlyReturn::Waits;
+    }
+
+    /// Whether `method`, which makes a `residual` the function's result,
+    /// does so for these types; refused at `span` where it does not.
+    ///
+    /// Of two `Result`s it converts the error of `value` through `From`, so
+    /// one the function's own error type does not hold as it is needs an
+    /// implementation that converts it.  Where either error names a type
+    /// parameter a bound in scope is what gives one: each copy of the body
+    /// has the implementation its types select.
+    private is_early_return_held(&this, method: OverloadId, value: TypeRef, residual: TypeRef, span: SourceSpan) -> boolean {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const refusals: TryRefusals = TryRefusals { ctx: this.ctx };
+        if (this.is_result(value) && this.is_result(this.returned)) {
+            const from: TypeRef = arena.inst_type_arg_at(value, 1);
+            const to: TypeRef = arena.inst_type_arg_at(this.returned, 1);
+            if (!from.is_valid() || !to.is_valid() || this.checker.can_assign(from, to)) { return true; }
+            const converts: DefId = this.ctx.generic_registry.wellknown(LangItem::From);
+            if (arena.contains_generic_param(from) || arena.contains_generic_param(to)) {
+                const asked: HeadBound = HeadBound {
+                    subject: to, definition: converts, trait_arguments: [from], associated: [], span: SourceSpan::none(), trait_span: SourceSpan::none(),
+                };
+                if (converts.is_valid() && this.is_bounded_by(&asked)) { return true; }
+                refusals.not_converted(from, to, Option::Some(this.bound_place(to)), span);
+                return false;
+            }
+            if (converts.is_valid() && this.traits().recorded_implementation(converts, &[from], &[], to, 0)) { return true; }
+            refusals.not_converted(from, to, Option::None, span);
+            return false;
+        }
+        if (arena.contains_generic_param(this.returned) || arena.contains_generic_param(residual)) { return true; }
+        if (this.traits().recorded_implementation(this.ctx.decl_index.entry_trait(method), &[residual], &[], this.returned, 0)) { return true; }
+        refusals.not_held(residual, this.returned, span);
+        return false;
+    }
+
+    /// Whether `ty` is the language's `Result`.
+    private is_result(&this, ty: TypeRef) -> boolean {
+        const result: DefId = this.ctx.generic_registry.wellknown(LangItem::Result);
+        return result.is_valid() && this.ctx.decl_index.def_of(ty, this.ctx.type_arena) == result;
+    }
+}

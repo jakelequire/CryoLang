@@ -117,7 +117,7 @@ import compiler::types::compound::{ ArrayType, ObjectType, PointerType, Referenc
 import compiler::types::generic::{ AssocProjectionType, GenericParamType, InstantiatedType };
 import compiler::types::generic_registry::{ GenericRegistry, TemplateEntry, TemplateKind };
 import compiler::types::inference::{ InferCtx };
-import compiler::typeck::{ UnlicensedOperand };
+import compiler::typeck::{ BoundPlace, TryRefusals, UnlicensedOperand };
 import compiler::typeck::aggregates::{ AggregateRefusals, NamedField };
 import compiler::typeck::casts::{ CastOperand, CastRefusals };
 import compiler::typeck::literals::{ ConstantReading, WrittenConstant };
@@ -5150,7 +5150,10 @@ type struct SemaVisitor {
         const branch: mut ExpressionNode* = ExpressionNode::member_access_expr(node.operand,
             this.ctx.defs.leaf_of(registry.wellknown(LangItem::TryBranch)).spelling(), span, span);
         this.calls.stamp_trait_item(ExpressionNode::member_access_of(branch), registry.wellknown(LangItem::Try));
-        const desugar: mut ExpressionNode* = ExpressionNode::match_expr(ExpressionNode::call_expr(branch, span), span);
+        branch.generated = true;
+        const split: mut ExpressionNode* = ExpressionNode::call_expr(branch, span);
+        split.generated = true;
+        const desugar: mut ExpressionNode* = ExpressionNode::match_expr(split, span);
         mut match_expr: mut MatchExpr* = ExpressionNode::match_of(desugar);
         const ok_node: mut Pattern* = Pattern::enum_variant(enum_name, ok_variant, span);
         mut ok_pat: mut EnumPattern* = ok_node.enum_payload();
@@ -5188,6 +5191,7 @@ type struct SemaVisitor {
         };
         err_pat.add_element(PatternElement::Binding(err_pb));
         const err_ident: mut ExpressionNode* = ExpressionNode::identifier_expr(err_bind, span);
+        err_ident.generated = true;
         ExpressionNode::identifier_of(err_ident).set_res(Res::Local(err_sym));
         mut ret_value: mut ExpressionNode* = this.build_from_residual_call(ret_ty, err_ident, span);
         // Inside the `poll` an `async fn` was lowered into, every `return`
@@ -5197,6 +5201,7 @@ type struct SemaVisitor {
         // concrete, which is after specialization — so it wraps its own.
         if (this.state.async_poll_output.is_valid()) {
             ret_value = this.make_poll_ready(ret_value, this.state.return_type, span);
+            ret_value.generated = true;
         }
         mut err_arm: mut MatchArmNode* = MatchArmNode::new(span);
         err_arm.add_pattern(err_node);
@@ -5233,7 +5238,9 @@ type struct SemaVisitor {
                 res:          ResSlot::Pending,
             }));
         }
+        scope.generated = true;
         mut call: mut ExpressionNode* = ExpressionNode::call_expr(scope, span);
+        call.generated = true;
         ExpressionNode::call_of(call).add_argument(residual);
         return call;
     }
@@ -5267,6 +5274,8 @@ type struct SemaVisitor {
         }
         return false;
     }
+
+    private try_refusals(&this) -> TryRefusals { return TryRefusals { ctx: this.ctx }; }
 
     resolve_try_expr(mut &this, e: ExpressionNode*, node: mut TryExpr*) -> TypeRef {
         // The operand is resolved on EVERY visit, including one that reuses an
@@ -5308,19 +5317,7 @@ type struct SemaVisitor {
         const subject: TypeRef = this.trait_checker().receiver_core(operand_type);
         if (!this.trait_checker().type_implements_trait(subject, this.ctx.generic_registry.wellknown(LangItem::Try), 0)) {
             if (this.symbolic.symbolic_type_unresolved(subject)) { return TypeRef::invalid(); }
-            const disp: string = this.ctx.type_resolver.message_display(operand_type);
-            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0234_INVALID_TRY_OPERAND,
-                fmt::format("the `?` operator requires a value whose type implements `Try`, but the operand has type `%s`", disp));
-            diag = diag.at_with_label(e.span, fmt::format("`%s` does not implement `Try`", disp));
-            // The `?` is the expression's last character.  Deleting it is the
-            // fix only where the operand already has the type expected there.
-            if (e.span.has_location() && e.span.end_col > 0
-                    && this.state.expected_type.is_valid() && this.state.expected_type == operand_type) {
-                const mark: SourceSpan = SourceSpan::new(e.span.file, e.span.end_line, e.span.end_col - 1,
-                                                         e.span.end_line, e.span.end_col);
-                diag = diag.suggest(Suggestion::machine_applicable(mark, "", "remove the `?`"));
-            }
-            this.ctx.emit_diagnostic(diag);
+            this.try_refusals().not_tried(operand_type, this.state.expected_type, e.span);
             return TypeRef::invalid();
         }
         const residual: TypeRef = this.try_residual(subject);
@@ -5341,18 +5338,7 @@ type struct SemaVisitor {
             // written.  One that names a type parameter is judged as written:
             // no copy of the body is checked again.
             if (!fn_ret.is_valid()) { return TypeRef::invalid(); }
-            const residual_shown: string = this.ctx.type_resolver.message_display(residual);
-            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0235_TRY_OUTSIDE_RESULT_FN,
-                fmt::format("the `?` operator can only be used in a function whose return type implements `FromResidual<%s>`",
-                    residual_shown));
-            diag = diag.at_with_label(e.span, fmt::format("propagates a `%s`, but `%s` cannot be built from it",
-                residual_shown, this.ctx.type_resolver.message_display(fn_ret)));
-            const ann_span: SourceSpan = annotation_span(this.state.return_type_ann);
-            if (ann_span.has_location()) {
-                const ret_repl: string = this.ctx.type_resolver.message_display(operand_type);
-                diag = diag.suggest(Suggestion::single(ann_span, ret_repl, fmt::format("change the return type to `%s`", ret_repl), Applicability::HasPlaceholders));
-            }
-            this.ctx.emit_diagnostic(diag);
+            this.try_refusals().not_returned(residual, fn_ret, operand_type, annotation_span(this.state.return_type_ann), e.span);
             return TypeRef::invalid();
         }
         // The error `from_residual` returns is converted through `From`
@@ -5376,21 +5362,10 @@ type struct SemaVisitor {
                     this.bound_gives_from(from_error, to_error)
                 } else { this.implements_from(from_error, to_error) };
                 if (!converts) {
-                    const from_shown: string = this.ctx.type_resolver.message_display(from_error);
-                    const to_shown: string = this.ctx.type_resolver.message_display(to_error);
-                    mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH,
-                        fmt::format("the `?` operator cannot convert the error `%s` into `%s`", from_shown, to_shown));
-                    if (by_bound) {
-                        diag = diag.at_with_label(e.span, fmt::format("no `where` bound gives `%s: From<%s>`", to_shown, from_shown));
-                        diag = diag.help("a bound giving the conversion lets `?` make it; the error can also be converted with `map_err` before the `?`");
-                        diag = this.binding.with_bound_fix(diag, this.arena.generic_param_or_null(to_error), to_shown,
-                            fmt::format("From<%s>", from_shown).into_raw(), Applicability::MachineApplicable);
-                    } else {
-                        diag = diag.at_with_label(e.span, fmt::format("`%s` does not implement `From<%s>`", to_shown, from_shown));
-                        diag = diag.help(fmt::format("implement `From<%s>` for `%s`, or convert the error with `map_err` before the `?`",
-                            from_shown, to_shown));
-                    }
-                    this.ctx.emit_diagnostic(diag);
+                    const place: Option<BoundPlace> = if (by_bound) {
+                        Option::Some(this.binding.bound_place(this.arena.generic_param_or_null(to_error)))
+                    } else { Option::None };
+                    this.try_refusals().not_converted(from_error, to_error, place, e.span);
                     return TypeRef::invalid();
                 }
             }
@@ -5399,15 +5374,7 @@ type struct SemaVisitor {
             const residual_args: [TypeRef] = [residual];
             if (!this.trait_checker().impl_applies_at(head, this.ctx.generic_registry.wellknown(LangItem::FromResidual),
                     &residual_args, fn_ret, 0)) {
-                const residual_shown: string = this.ctx.type_resolver.message_display(residual);
-                const ret_shown: string = this.ctx.type_resolver.message_display(fn_ret);
-                mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
-                    fmt::format("the trait bound `%s: FromResidual<%s>` is not satisfied", ret_shown, residual_shown));
-                diag = diag.at_with_label(e.span, fmt::format("propagates a `%s` into a function that returns `%s`",
-                    residual_shown, ret_shown));
-                diag = diag.with_note(fmt::format("the implementation of `FromResidual<%s>` for `%s` has a where-clause these types do not satisfy",
-                    residual_shown, ret_shown));
-                this.ctx.emit_diagnostic(diag);
+                this.try_refusals().not_held(residual, fn_ret, e.span);
                 return TypeRef::invalid();
             }
         }
