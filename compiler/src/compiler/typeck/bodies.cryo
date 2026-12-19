@@ -79,6 +79,9 @@ type struct BodyChecker {
     /// say: the receiver of a call that is expected to be of a type, and an
     /// argument for a parameter whose bound names a trait at arguments.
     decided_elsewhere: [HirExpressionId];
+    /// The number the first local of the lambda being checked has; 0 outside
+    /// one.  A local numbered before it is captured.
+    first_local: u32;
 
     /// Check every body of `program`; what was decided about each, in the
     /// order of the modules and of their items.
@@ -165,7 +168,7 @@ type struct BodyChecker {
             ctx: ctx, program: program, owner: owner, scope: scope.clone(), returned: TypeRef::invalid(), decides_result: false,
             returned_as: Option::None, checker: checker, literals: LiteralRules { ctx: ctx },
             refusals: BodyRefusals { ctx: ctx, checker: checker }, results: TypeckResults::new(id, owner), is_open: false, callable: [],
-            receiver: ReceiverForm::NotReceiver, reached: true, left: left, written_through: written_through, undecided: [], decided_elsewhere: [],
+            receiver: ReceiverForm::NotReceiver, reached: true, left: left, written_through: written_through, undecided: [], decided_elsewhere: [], first_local: 0,
         };
     }
 
@@ -224,7 +227,14 @@ type struct BodyChecker {
         // A construct that waits may be what ends the body, and so may one
         // that was refused.
         if (!completes || !this.results.waiting.is_empty() || this.ctx.diagnostics.errors_since(before) > 0) { return; }
-        if (!this.refusals.requires_return(this.returned)) { return; }
+        this.refuse_missing_return(f"function `{this.ctx.resolve_str(this.owner.item.name)}`", this.owner.item.span, this.returned, body);
+    }
+
+    /// Refuse `body`, which control comes out of, where it is declared to
+    /// return a `returned`.  `subject` names what it is the body of, written
+    /// at `at`.
+    refuse_missing_return(&this, subject: String, at: SourceSpan, returned: TypeRef, body: HirExpressionId) -> void {
+        if (!this.refusals.requires_return(returned)) { return; }
         const whole: &HirExpression = this.owner.expression(body);
         mut last: SourceSpan = SourceSpan::none();
         match (&whole.kind) {
@@ -234,8 +244,7 @@ type struct BodyChecker {
             }
             _ => { }
         }
-        this.refusals.missing_return(f"function `{this.ctx.resolve_str(this.owner.item.name)}`", this.owner.item.span,
-            this.returned, last, whole.span);
+        this.refusals.missing_return(subject, at, returned, last, whole.span);
     }
 
     /// Read what the scope lets the types of the body name, and the bounds
@@ -258,7 +267,7 @@ type struct BodyChecker {
     /// The type the body sees a parameter as.  A receiver borrowed is seen
     /// as the value it refers to; the pointer an unwritten tail of C
     /// arguments arrives as has no type of its own.
-    private parameter_type(&this, parameter: &HirParameter, is_tail: boolean) -> TypeRef {
+    parameter_type(&this, parameter: &HirParameter, is_tail: boolean) -> TypeRef {
         const is_receiver: boolean = this.owner.local(parameter.local).kind == HirLocalKind::Receiver;
         match (parameter.parameter_type) {
             Option::Some(written) => {
@@ -344,7 +353,8 @@ type struct BodyChecker {
                           initializer: Option<HirExpressionId>) -> TypeRef {
         match (&this.owner.pattern(pattern).kind) {
             HirPatternKind::Binding(local) => {
-                const value: DeclaredValue = this.declared_value(this.owner.local(local).name, span, origin, annotation, initializer);
+                const value: DeclaredValue = this.declared_value(this.owner.local(local).name, this.owner.local(local).span, span, origin,
+                    annotation, initializer);
                 this.results.locals[local.index as i64] = value.held;
                 return value.given;
             }
@@ -378,15 +388,15 @@ type struct BodyChecker {
         return DeclaredValue { given: given, held: declared.named };
     }
 
-    /// Check the declaration of `name` at `span`, a local's, a global's or a
-    /// constant's.  With no annotation its type is its initializer's, and
+    /// Check the declaration at `span` of `name`, written at `named`, a
+    /// local's, a global's or a constant's.  With no annotation its type is its initializer's, and
     /// none where that gives no value.
-    declared_value(mut &this, name: SymbolStr, span: SourceSpan, origin: HirOrigin, annotation: Option<HirTypeId>,
+    declared_value(mut &this, name: SymbolStr, named: SourceSpan, span: SourceSpan, origin: HirOrigin, annotation: Option<HirTypeId>,
                    initializer: Option<HirExpressionId>) -> DeclaredValue {
         // One written `implement Trait` is the type of its value.
         const opaque: Option<&[HirTypeId]> = this.opaque_traits(annotation);
         const typed_as: Option<HirTypeId> = if (opaque.is_some()) { Option::None } else { annotation };
-        const value: DeclaredValue = this.initial_value(GivenTo::Local(this.ctx.resolve_str(name)), typed_as, initializer);
+        const value: DeclaredValue = this.initial_value(GivenTo::Local(this.ctx.resolve_str(name), named), typed_as, initializer);
         const given: TypeRef = value.given;
         mut held: TypeRef = if (typed_as.is_some()) { value.held } else { given };
         match (opaque) {
@@ -409,6 +419,14 @@ type struct BodyChecker {
                 Option::None => { this.refusals.untyped_local(name, span); }
             }
         }
+        const is_global: boolean = match (&this.owner.item.kind) {
+            HirItemKind::Global(_) => { true }
+            _                      => { false }
+        };
+        this.closures().held_scope_handle(held, match (initializer) {
+            Option::Some(written) => { this.owner.expression(written).span }
+            Option::None          => { span }
+        }, if (is_global) { "a global" } else { "a variable" }, !is_global);
         return DeclaredValue { given: given, held: held };
     }
 

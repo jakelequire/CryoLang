@@ -25,6 +25,7 @@ import compiler::hir::origin::{ HirOrigin };
 import compiler::hir::program::{ HirOwner };
 import compiler::resolver::decl_index::{ DeclarationIndex, MethodSubject, OverloadId };
 import compiler::resolver::lang_item::{ LangItem };
+import compiler::types::ownership::{ OwnershipQuery };
 import compiler::resolver::res::{ DefId, FamilyOwner };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::thir::expression::{ BorrowOrigin };
@@ -862,6 +863,15 @@ implement struct BodyChecker {
             return TypeRef::invalid();
         }
         mut chosen: i64 = 0;
+        if (this.passes_closure(&given)) {
+            // Which parameters the closure is held to is one method's to say.
+            if (!is_single) { return this.wait(id, "call with a closure"); }
+            const is_refused: boolean = this.refuse_passed(&call.arguments, &given, match (&alone) {
+                Option::Some(method) => { &method.parameters }
+                Option::None         => { &rules.function(offered[0].signature).param_types }
+            }, f"`{this.ctx.resolve_str(call.method.name)}`".into_raw());
+            if (is_refused && alone.is_some()) { return TypeRef::invalid(); }
+        }
         if (is_single) {
             match (&alone) {
                 Option::Some(method) => {
@@ -1213,6 +1223,13 @@ implement struct BodyChecker {
             }
             Option::None => { }
         }
+        // A closure that owns what it captures is released by a `Drop` of its
+        // own, which nothing declares.
+        const releases: DefId = this.ctx.generic_registry.wellknown(LangItem::Drop);
+        if (this.closures().is_closure(receiver.value) && releases.is_valid() && this.trait_declares(releases, name)
+                && !OwnershipQuery::is_copy(this.ctx.type_arena, this.ctx.generic_registry, this.ctx.intern_table, receiver.value)) {
+            return this.wait(id, "method call");
+        }
         const is_refused: boolean = owner.is_valid() && this.ctx.decl_index.method_signature_refused(owner, name);
         if (this.may_be_given(receiver.value, name)) { return this.wait(id, "method call"); }
         // A call with an argument that was refused is that argument's
@@ -1289,6 +1306,14 @@ implement struct BodyChecker {
         this.results.members.insert(id.index, MemberAnswer::Field(position));
         this.record_steps(receiver.expression, &receiver.steps);
         const given: [TypeRef] = this.arguments_for(&call.arguments, &function_.param_types);
+        const is_function: boolean = this.ctx.type_arena.kind_of(held) == TypeKind::Function;
+        if (!is_function && (this.passes_closure(&given)
+                || (this.closures().is_closure(held) && !SignatureRules::takes_count(function_, call.arguments.length())))) {
+            return this.wait(id, "call of a closure");
+        }
+        if (this.refuse_passed(&call.arguments, &given, &function_.param_types, f"`{this.ctx.resolve_str(call.method.name)}`".into_raw())) {
+            return TypeRef::invalid();
+        }
         if (!this.calls().count(&this.written_call(id, &call.arguments), "the called field", function_)) {
             for (mut i: i64 = 0; i < function_.param_types.length(); i++) {
                 if (!this.is_taken(i, call.arguments[i], given[i], function_.param_types[i])) { return this.wait(id, "argument of a called field"); }

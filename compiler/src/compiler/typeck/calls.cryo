@@ -323,7 +323,24 @@ implement struct BodyChecker {
             this.calls().not_callable(this.owner.expression(callee).span, held);
             return TypeRef::invalid();
         }
+        // One called where it is made is not typed by the other front end,
+        // which names the method it makes for a closure's calls in others.
+        const is_closure: boolean = this.closures().is_closure(signature);
+        if (is_computed && is_closure) { return this.wait(id, "call of a closure"); }
         const given: [TypeRef] = this.arguments_for(arguments, &function_.param_types);
+        if (is_closure && !SignatureRules::takes_count(function_, arguments.length())) { return this.wait(id, "call of a closure"); }
+        if (this.passes_closure(&given)) {
+            const is_function: boolean = arena.kind_of(held) == TypeKind::Function;
+            match (&this.owner.expression(callee).kind) {
+                HirExpressionKind::Local(_) if (is_function)        => {
+                    this.refuse_passed(arguments, &given, &function_.param_types, f"the function value {called}".into_raw());
+                }
+                HirExpressionKind::Member(_, name) if (is_function) => {
+                    this.refuse_passed(arguments, &given, &function_.param_types, f"`{this.ctx.resolve_str(name.name)}`".into_raw());
+                }
+                _ => { return this.wait(id, "call with a closure"); }
+            }
+        }
         if (!this.calls().count(&this.written_call(id, arguments), called, function_)) {
             this.give_arguments(arguments, &given, &function_.param_types);
         }
@@ -404,6 +421,7 @@ implement struct BodyChecker {
         if (named.entries.length() == 1) {
             const only: FunctionType* = rules.function(named.signatures[0]);
             if (!this.calls().count(&call, fmt::format("function `%s`", name).into_raw(), only)) {
+                if (!this.copied_for_closures(named, 0, name, arguments, &given)) { return this.wait(id, "call with a closure"); }
                 this.give_arguments(arguments, &given, &only.param_types);
                 if (only.is_variadic) { this.refuse_unreadable(arguments, &given, only.param_types.length()); }
             }
@@ -415,16 +433,51 @@ implement struct BodyChecker {
             // Only an argument's type says which is called.
             return if (this.results.waiting.length() > waiting) { this.wait(id, "call") } else { TypeRef::invalid() };
         }
-        const selected: i64 = rules.selected(&named.signatures, &given);
+        const selected: i64 = rules.selected(&named.signatures, &this.called_types(&given));
         if (selected < 0) {
             if (this.is_open) { return this.wait(id, "call"); }
             this.calls().no_overload(&call, name, &named.signatures, &given, this.any_literal(arguments));
             return TypeRef::invalid();
         }
         const chosen: FunctionType* = rules.function(named.signatures[selected]);
+        if (!this.copied_for_closures(named, selected, name, arguments, &given)) { return this.wait(id, "call with a closure"); }
         this.convert_arguments(arguments, &given, &chosen.param_types);
         if (chosen.is_variadic) { this.refuse_unreadable(arguments, &given, chosen.param_types.length()); }
         return this.called(id, callee, named.entries[selected]);
+    }
+
+    /// Whether a call of the function at `position` of `named`, written
+    /// `name`, with `arguments` of the types `given` is decided here where
+    /// one is a closure.  A function of this module is copied for the
+    /// closure; one whose body is not here takes a function pointer, and is
+    /// refused it.  The other front end copies none for a closure called by
+    /// another signature than the parameter's, or in a generic body.
+    private copied_for_closures(&this, named: &NamedFunction, position: i64, name: string, arguments: &[HirExpressionId],
+                                given: &[TypeRef]) -> boolean {
+        const wanted: &[TypeRef] = &this.signature_rules().function(named.signatures[position]).param_types;
+        if (!this.passes_closure_as_function(given, wanted)) { return true; }
+        const called: [TypeRef] = this.called_types(given);
+        for (mut i: i64 = 0; i < wanted.length(); i++) {
+            const takes_function: boolean = this.ctx.type_arena.kind_of(wanted[i]) == TypeKind::Function;
+            if (takes_function && this.closures().is_closure(given[i]) && called[i] != wanted[i]) { return false; }
+        }
+        const definition: DefId = this.ctx.decl_index.entry_definition(named.entries[position]);
+        const has_body: boolean = match (this.owner_defining(definition)) {
+            Option::Some(declared) => { declared.body.is_some() }
+            Option::None           => { false }
+        };
+        if (has_body && this.ctx.declaring_module(definition) == this.ctx.unit_module) { return !this.is_open; }
+        this.refuse_passed(arguments, given, wanted, f"`{name}` (declared in another module)".into_raw());
+        return true;
+    }
+
+    /// The types `given`, each closure's the function it is called as.
+    private called_types(&this, given: &[TypeRef]) -> [TypeRef] {
+        mut called: [TypeRef] = [];
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            called.push(if (this.closures().is_closure(given[i])) { this.ctx.type_resolver.call_signature_of(given[i]) } else { given[i] });
+        }
+        return called;
     }
 
     /// Record that `callee` is the function `entry`; what the call `id` of

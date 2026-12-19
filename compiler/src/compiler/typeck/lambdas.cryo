@@ -1,0 +1,283 @@
+/// The check of a lambda, and of where the closure it makes is given.
+///
+/// A lambda that names no local from outside it is a function.  Any other
+/// is a closure: a struct no program names, with a field for each local it
+/// captures, the value or a reference to it, called by the lambda's own
+/// signature.  Its fields are what says whether a closure is `Copy`, what
+/// it releases and whether a thread may take it, as any struct's are.
+///
+/// One written in a generic body may be different in each copy of the
+/// body, so there it is a template over the body's type parameters, and
+/// its value an instance at them.
+
+namespace compiler::typeck::lambdas;
+
+import compiler::ast::{ Visibility };
+import compiler::ast::declaration::{ ReceiverForm };
+import compiler::diag::snapshot::{ DiagnosticSnapshot };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::expression::{ HirExpression, HirExpressionKind, HirLambda, HirLocal, HirLocalKind };
+import compiler::hir::ids::{ HirExpressionId, HirLocalId, HirTypeId };
+import compiler::hir::item::{ HirItemKind };
+import compiler::resolver::decl_name::{ DeclName };
+import compiler::resolver::res::{ DefId, DefKind };
+import compiler::resolver::symbol_id::{ SymbolID };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::typeck::{ BodyChecker, Capture, ClosureRefusals, DeclaredType, GivenTo };
+import compiler::types::{ RefMutability, TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::generic::{ GenericParamType };
+import compiler::types::generic_registry::{ TemplateEntry, TemplateKind };
+import compiler::types::ownership::{ OwnershipQuery };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::types::user_defined::{ FieldInfo, MethodInfo, StructType };
+import std::collections::string::{ String };
+
+implement struct BodyChecker {
+    closures(&this) -> ClosureRefusals { return ClosureRefusals { ctx: this.ctx }; }
+
+    // ---- A lambda ----
+
+    /// Check the lambda `id`.  One whose signature or whose captures are not
+    /// all known waits.
+    lambda(mut &this, id: HirExpressionId, lambda: &HirLambda) -> TypeRef {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        mut parameters: [TypeRef] = [];
+        for (mut i: i64 = 0; i < lambda.parameters.length(); i++) {
+            parameters.push(this.parameter_type(&lambda.parameters[i], false));
+            this.results.locals[lambda.parameters[i].local.index as i64] = parameters[i];
+        }
+        const result: TypeRef = match (lambda.result) {
+            Option::Some(written) => { this.written_type(written) }
+            Option::None          => { arena.get_void() }
+        };
+        this.lambda_body(id, lambda, result);
+        if (!result.is_valid() || parameters.contains(&TypeRef::invalid())) { return this.wait(id, "lambda"); }
+        const signature: TypeRef = arena.get_function(result, &parameters, false);
+        const captures: [Capture] = this.captures_of(lambda);
+        if (captures.is_empty()) { return signature; }
+        for (mut i: i64 = 0; i < captures.length(); i++) {
+            if (!this.results.local_type(captures[i].local).is_valid()) { return this.wait(id, "lambda"); }
+        }
+        const made: TypeRef = this.closure_type(id, lambda, &captures, signature);
+        this.results.captures.insert(id.index, captures);
+        return made;
+    }
+
+    /// Check the body of the lambda `id`, which returns a `result`: a body of
+    /// its own, whose `return` and `?` leave it and not the one around it,
+    /// and in which what it captures is not written.
+    private lambda_body(mut &this, id: HirExpressionId, lambda: &HirLambda, result: TypeRef) -> void {
+        const returned: TypeRef = this.returned;
+        const returned_as: Option<HirTypeId> = this.returned_as;
+        const decides_result: boolean = this.decides_result;
+        const reached: boolean = this.reached;
+        const first_local: u32 = this.first_local;
+        const waiting: i64 = this.results.waiting.length();
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        this.returned = result;
+        this.returned_as = lambda.result;
+        this.decides_result = false;
+        this.first_local = lambda.first_local;
+        const completes: boolean = !this.is_never(this.expression(lambda.body, TypeRef::invalid()));
+        this.returned = returned;
+        this.returned_as = returned_as;
+        this.decides_result = decides_result;
+        this.reached = reached;
+        this.first_local = first_local;
+        // As for a function's: what waits or was refused may be what ends it.
+        if (!completes || this.results.waiting.length() > waiting || this.ctx.diagnostics.errors_since(before) > 0) { return; }
+        this.refuse_missing_return(String::from_str("the closure"), this.owner.expression(id).span, result, lambda.body);
+    }
+
+    /// What `lambda` captures: each local from outside it that it names, or
+    /// that a lambda in it does, in the order it names them.  A `Copy` value
+    /// is copied into any closure; any other is moved into a `move` closure
+    /// and borrowed by every other one.
+    private captures_of(&this, lambda: &HirLambda) -> [Capture] {
+        mut captures: [Capture] = [];
+        for (mut i: u32 = lambda.first_expression; i < lambda.body.index; i++) {
+            const named: &HirExpression = this.owner.expression(HirExpressionId { index: i });
+            match (&named.kind) {
+                HirExpressionKind::Local(local) if (local.index < lambda.first_local) => {
+                    if (BodyChecker::is_among(&captures, local)) { continue; }
+                    const held: TypeRef = this.results.local_type(local);
+                    captures.push(Capture {
+                        local: local, named: named.span,
+                        is_borrowed: !lambda.moves
+                            && !OwnershipQuery::is_copy(this.ctx.type_arena, this.ctx.generic_registry, this.ctx.intern_table, held),
+                    });
+                }
+                _ => { }
+            }
+        }
+        return captures;
+    }
+
+    private static is_among(captures: &[Capture], local: HirLocalId) -> boolean {
+        for (mut i: i64 = 0; i < captures.length(); i++) { if (captures[i].local == local) { return true; } }
+        return false;
+    }
+
+    /// Whether `local` is captured by the lambda being checked: it is
+    /// declared outside it, and is a value of the closure's there.
+    is_captured(&this, local: HirLocalId) -> boolean { return local.index < this.first_local; }
+
+    /// Whether `id` names a local a closure captures.
+    is_captured_place(&this, id: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Local(local) => { this.is_captured(local) }
+            _                               => { false }
+        };
+    }
+
+    /// Whether `id` is `this` as a closure holds it, of a method that does
+    /// not take its receiver to write it.  The other front end refuses no
+    /// write of one.
+    is_captured_for_reading(&this, id: HirExpressionId) -> boolean {
+        if (!this.is_receiver(id) || !this.is_captured_place(id)) { return false; }
+        return match (&this.owner.item.kind) {
+            HirItemKind::Function(signature) => {
+                signature.receiver != ReceiverForm::ByReference || !this.owner.local(signature.parameters[0].local).mutable
+            }
+            _ => { false }
+        };
+    }
+
+    // ---- The type of a closure ----
+
+    /// The type of the closure the lambda `id` makes, which has `captures`
+    /// and is called by `signature`.  The thread scope's handle is refused
+    /// in a `move` closure, which would own it beyond the scope's body.
+    private closure_type(&this, id: HirExpressionId, lambda: &HirLambda, captures: &[Capture], signature: TypeRef) -> TypeRef {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const span: SourceSpan = this.owner.expression(id).span;
+        mut fields: [FieldInfo] = [];
+        mut borrows_frame: boolean = false;
+        for (mut i: i64 = 0; i < captures.length(); i++) {
+            const held: TypeRef = this.results.local_type(captures[i].local);
+            const local: &HirLocal = this.owner.local(captures[i].local);
+            const name: SymbolStr = if (local.kind == HirLocalKind::Receiver) { this.ctx.intern("this") } else { local.name };
+            fields.push(FieldInfo::new(name,
+                if (captures[i].is_borrowed) { arena.get_reference_to(held, RefMutability::Immutable) } else { held }, Visibility::Public, false));
+            const is_handle: boolean = arena.holds_thread_scope(held);
+            if (is_handle && lambda.moves) { this.closures().moved_scope_handle(this.ctx.resolve_str(name), captures[i].named, span); }
+            if (captures[i].is_borrowed || is_handle || arena.holds_frame_borrow(held)) { borrows_frame = true; }
+        }
+        const definition: DefId = this.ctx.register_closure(span);
+        const path: SymbolStr = this.ctx.defs.path_of(definition).spelling();
+        const made: TypeRef = arena.create_struct(path, this.ctx.declaring_module(definition), span);
+        this.ctx.decl_index.register_type(definition, made, Visibility::Public);
+        const closure: mut StructType* = arena.lookup(made).as_struct();
+        closure.borrows_frame = borrows_frame;
+        mut called: MethodInfo = MethodInfo::new(this.ctx.intern("__call__"), signature, false);
+        called.param_types.append(&arena.lookup(signature).as_function().param_types);
+        closure.add_method(called);
+        closure.set_display_name(DeclName::of(this.ctx.intern(
+            f"closure ({this.ctx.program_file_names.name_of(span.file)}:{span.start_line}:{span.start_col})".into_raw())));
+        const parameters: [TypeRef] = this.parameters_in_scope();
+        if (parameters.is_empty()) {
+            closure.set_fields(fields);
+            return made;
+        }
+        this.ctx.generic_registry.register_template(this.closure_template(definition, made, &parameters));
+        mut recorded: [FieldInfo] = [];
+        recorded.append(&fields);
+        this.ctx.generic_registry.record_template_fields(definition, recorded);
+        closure.set_fields(fields);
+        return this.ctx.generic_registry.instantiate(made, &parameters);
+    }
+
+    /// The type parameters the types of the body may name: its owner's, its
+    /// own, and `This` of a trait.
+    private parameters_in_scope(&this) -> [TypeRef] {
+        mut named: [TypeRef] = [];
+        for (mut i: i64 = 0; i < this.scope.generic_bindings.length(); i++) { named.push(this.scope.generic_bindings[i].ty); }
+        named.push(this.scope.this_type);
+        mut parameters: [TypeRef] = [];
+        for (mut i: i64 = 0; i < named.length(); i++) {
+            if (this.ctx.type_arena.generic_param_or_null(named[i]) != null && !parameters.contains(&named[i])) { parameters.push(named[i]); }
+        }
+        return parameters;
+    }
+
+    /// The entry of the template `made`, the closure `definition`, over
+    /// `parameters`.
+    private closure_template(&this, definition: DefId, made: TypeRef, parameters: &[TypeRef]) -> TemplateEntry {
+        mut names: [SymbolStr] = [];
+        mut symbols: [SymbolID] = [];
+        mut types: [TypeRef] = [];
+        for (mut i: i64 = 0; i < parameters.length(); i++) {
+            const parameter: GenericParamType* = this.ctx.type_arena.generic_param_or_null(parameters[i]);
+            names.push(parameter.param_name);
+            symbols.push(parameter.param_sym);
+            types.push(parameters[i]);
+        }
+        return TemplateEntry::new(this.ctx.defs.leaf_of(definition).spelling(), this.ctx.defs.path_of(definition).spelling(), definition,
+            this.ctx.current_module(), names, symbols, types, null, TemplateKind::Struct, made);
+    }
+
+    // ---- Where a closure is given ----
+
+    /// Refuse `value`, of type `given`, where the place `declared` would
+    /// hold with it a closure that borrows from the body, the thread
+    /// scope's handle, or a capturing closure as a function pointer.
+    refuse_held(&this, value: HirExpressionId, given: TypeRef, declared: &DeclaredType) -> void {
+        if (!given.is_valid()) { return; }
+        const span: SourceSpan = this.owner.expression(value).span;
+        const refusals: ClosureRefusals = this.closures();
+        const holder: string = declared.given_to.holder();
+        mut annotation: SourceSpan = SourceSpan::none();
+        match (declared.given_to) {
+            GivenTo::Return         => { this.refuse_returned(value, given); }
+            GivenTo::Local(_, name) => {
+                const written: SourceSpan = this.written_at(declared.written);
+                if (name.has_location() && written.has_location()) { annotation = SourceSpan::covering(name.end_point(), written); }
+            }
+            _                       => { }
+        }
+        if (!declared.named.is_valid()) { return; }
+        refusals.stored(given, declared.named, span, holder, annotation);
+        match (declared.given_to) {
+            GivenTo::Field(_) | GivenTo::Default(_) => { refusals.held_scope_handle(given, span, holder, false); }
+            _                                       => { }
+        }
+    }
+
+    /// Refuse `value`, of type `given`, as what the body returns where it
+    /// would outlive what it borrows or the thread scope.
+    refuse_returned(&this, value: HirExpressionId, given: TypeRef) -> void {
+        const span: SourceSpan = this.owner.expression(value).span;
+        this.closures().returned_borrow(given, span);
+        this.closures().held_scope_handle(given, span, GivenTo::Return.holder(), false);
+    }
+
+    /// Refuse each of `arguments`, of the types `given`, that is a capturing
+    /// closure where what `called` names takes a function pointer by its
+    /// parameters of the types `wanted`; whether one was.
+    refuse_passed(&this, arguments: &[HirExpressionId], given: &[TypeRef], wanted: &[TypeRef], called: string) -> boolean {
+        if (wanted.is_empty()) { return false; }
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            this.closures().passed(given[i], if (i < wanted.length()) { wanted[i] } else { TypeRef::invalid() }, called,
+                this.owner.expression(arguments[i]).span);
+        }
+        return this.ctx.diagnostics.errors_since(before) > 0;
+    }
+
+    /// Whether one of `given`, the types of a call's arguments, is a
+    /// capturing closure's.
+    passes_closure(&this, given: &[TypeRef]) -> boolean {
+        for (mut i: i64 = 0; i < given.length(); i++) { if (this.closures().is_closure(given[i])) { return true; } }
+        return false;
+    }
+
+    /// Whether one of `given`, the types of a call's arguments, is a
+    /// capturing closure's where the parameter, of `wanted`, is a function.
+    passes_closure_as_function(&this, given: &[TypeRef], wanted: &[TypeRef]) -> boolean {
+        for (mut i: i64 = 0; i < given.length() && i < wanted.length(); i++) {
+            if (this.ctx.type_arena.kind_of(wanted[i]) == TypeKind::Function && this.closures().is_closure(given[i])) { return true; }
+        }
+        return false;
+    }
+}

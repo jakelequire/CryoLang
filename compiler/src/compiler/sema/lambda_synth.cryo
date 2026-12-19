@@ -27,7 +27,7 @@ import compiler::ast::{
     cloner, declaration, expression, MemberPin, NamedAnnotation, WrittenPath, node, statement,
     TypeAnnotation, Visibility
 };
-import compiler::diag::{ diagnostic, ErrorCode, source_span };
+import compiler::diag::{ source_span };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::sema::{ state, symbolic_checker, scope_manager };
 import std::core::{ option, mem };
@@ -52,9 +52,7 @@ import compiler::ast::expression::{
 import compiler::ast::node::{ Node };
 import compiler::ast::statement::{ BlockStmt, Stmt, StmtKind };
 import compiler::sema::sema::{ SemaVisitor };
-import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::diag::suggestion::{ Applicability, Suggestion };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::mangled_name::{ MangledName };
 import compiler::resolver::qualified_name::{ QualifiedName };
@@ -69,6 +67,7 @@ import compiler::sema::state::{ LocalBinding, SemaState };
 import compiler::resolver::symbol_id::{ SymbolKey };
 import std::collections::hashset::{ HashSet };
 import compiler::sema::symbolic_checker::{ SymbolicChecker };
+import compiler::typeck::{ ClosureRefusals };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::compound::{ FunctionType };
 import compiler::types::generic_registry::{ GenericRegistry };
@@ -384,7 +383,7 @@ type struct LambdaSynth {
             // a `move` closure would own it beyond the body.
             if (arena_ptr.holds_thread_scope(lambda.captured_types[i])) {
                 if (lambda.is_move) {
-                    this.refuse_moved_scope_handle(lambda, i, span);
+                    this.closures().moved_scope_handle(intern_ptr.resolve(lambda.captured_names[i]), lambda.captured_spans[i], span);
                 }
                 borrows_frame = true;
             }
@@ -911,117 +910,8 @@ type struct LambdaSynth {
             this.intern, this.arena, QualifiedName::from_symbol(orig), &closure_tys);
     }
 
-    /// Where the closure of type `closure_ty` is written: the lambda its
-    /// struct was made for.
-    static closure_site(decl_index: DeclarationIndex*, closure_ty: TypeRef) -> SourceSpan {
-        return decl_index.defs.span_of(decl_index.registered_def(closure_ty));
-    }
-
-    /// The advice to make a borrowing closure own what it captures.  No edit
-    /// is offered: a `move` closure moves every capture that is not `Copy`,
-    /// so a later use of one in the function becomes a use after move.
-    static own_captures_help() -> string {
-        return "make the closure own what it captures: a `move` closure takes each captured value where it is made, so the function cannot use those values after it";
-    }
-
-    /// `d` with the advice to make the first closure `held_ty` holds that
-    /// borrows from its frame own its captures; `d` unchanged when it holds
-    /// none.
-    static with_own_captures_help(d: Diagnostic, arena: TypeArena*, held_ty: TypeRef) -> Diagnostic {
-        mut borrowing: [TypeRef] = [];
-        arena.frame_borrowing_closures(held_ty, &borrowing);
-        if (borrowing.length() == 0) { return d; }
-        return d.help(LambdaSynth::own_captures_help());
-    }
-
-    /// E0457 when the value of type `value_ty` returned at `span` holds a
-    /// closure that borrows from this frame: what it borrows is released
-    /// when the function returns, and the closure would read it afterwards.
-    refuse_returned_borrow(mut &this, value_ty: TypeRef, span: SourceSpan) -> void {
-        mut held: [TypeRef] = [];
-        this.arena.frame_borrowing_closures(value_ty, &held);
-        if (held.length() == 0) { return; }
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0457_NON_COPY_CAPTURE,
-            "cannot return a closure that borrows values of this function");
-        diag = diag.at_with_label(span, "this value holds a closure that borrows local values");
-        const site: SourceSpan = LambdaSynth::closure_site(this.ctx.decl_index, held[0]);
-        if (site.has_location()) {
-            diag = diag.also_at(site, "this closure borrows what it captures");
-        }
-        diag = diag.with_note(
-            "a closure written without `move` borrows each captured value that is not `Copy`, and those values are released when the function returns");
-        diag = diag.help(LambdaSynth::own_captures_help());
-        this.ctx.emit_diagnostic(diag);
-    }
-
-    /// E0455 when a value of `value_ty` holding the thread scope's handle is
-    /// held by `what` - a returned value, a field, a global, an array element,
-    /// or a variable or argument of any type but the handle's own (`&Scope` /
-    /// `mut &Scope`), which `admits_handle` allows.  The scope joins its
-    /// threads when its body returns, so the handle must not outlive the
-    /// body.  A value holding a closure that uses the handle is the borrowing
-    /// closure's to refuse (`refuse_returned_borrow` and the rest).
-    refuse_held_scope_handle(mut &this, value_ty: TypeRef, span: SourceSpan, what: string,
-                             admits_handle: boolean) -> void {
-        if (!this.arena.holds_thread_scope(value_ty)) { return; }
-        // The scope itself is a local only where `thread::scope` makes it:
-        // its field is private and it has no public constructor.
-        if (admits_handle && (this.arena.is_thread_scope_handle(value_ty)
-                || value_ty == this.arena.thread_scope)) { return; }
-        if (this.arena.holds_frame_borrow(value_ty)) { return; }
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0455_DANGLING_POINTER,
-            fmt::format("the thread scope's handle cannot be held by %s", what));
-        diag = diag.at_with_label(span, fmt::format("this value of type `%s` holds the handle",
-            this.ctx.type_resolver.message_display(value_ty)));
-        diag = diag.with_note(
-            "`thread::scope` joins its threads when its body returns, so the handle may only be a `&Scope` or `mut &Scope` local or parameter of the body, or be used by a closure written without `move`");
-        this.ctx.emit_diagnostic(diag);
-    }
-
-    /// E0455 when `lambda`, a `move` closure written at `closure`, captures
-    /// the thread scope's handle in its capture `i`: it would own the handle
-    /// beyond the scope's body.
-    refuse_moved_scope_handle(mut &this, lambda: LambdaExpr*, i: i64, closure: SourceSpan) -> void {
-        const shown: string = this.intern.resolve(lambda.captured_names[i]);
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0455_DANGLING_POINTER,
-            fmt::format("a `move` closure cannot capture the thread scope's handle `%s`", shown));
-        diag = diag.at_with_label(lambda.captured_spans[i], "the handle is captured here");
-        diag = diag.also_at(closure, "this `move` closure would own it");
-        diag = diag.with_note(
-            "`thread::scope` joins its threads when its body returns, so only a closure that borrows from the body may use the handle");
-        diag = diag.help("leave out `move`, so the closure borrows from the scope's body");
-        this.ctx.emit_diagnostic(diag);
-    }
-
-    /// E0458 when a capturing closure of type `value_ty` is held by a slot
-    /// of function type `slot_ty` - `what`, a variable, a field, an array
-    /// element, a variant's payload, an assigned place or a returned value.
-    /// A function-typed slot holds a function pointer, which has no room for
-    /// the closure's captures; a slot of the closure's own type, or of a type
-    /// parameter, holds it.  `annotation` is a variable's written `: Type`,
-    /// from the end of its name, which the fix removes; no location for any
-    /// other slot.
-    refuse_stored_closure(mut &this, value_ty: TypeRef, slot_ty: TypeRef, span: SourceSpan,
-                          what: string, annotation: SourceSpan) -> void {
-        if (!this.is_closure_struct_type(value_ty)) { return; }
-        const st: Type* = this.arena.lookup(slot_ty);
-        if (st == null || st.kind != TypeKind::Function) { return; }
-        const shown: string = this.ctx.type_resolver.message_display(slot_ty);
-        mut diag: Diagnostic = Diagnostic::error(
-            ErrorCode::E0458_CLOSURE_ARG_NON_FREE,
-            fmt::format("a capturing closure cannot be held by %s of function type `%s`", what, shown));
-        diag = diag.at_with_label(span, "this closure captures from its environment");
-        diag = diag.with_note(
-            "a function-typed value is a function pointer, with no room for a closure's captures; a binding of the closure's own type holds it, and so does a value of a type parameter");
-        diag = diag.help(fmt::format(
-            "leave a variable's type to inference (`const f = (...) -> T { ... };`), or give the slot a type parameter with a callable bound: `where F: %s`",
-            shown));
-        if (annotation.has_location()) {
-            diag = diag.suggest(Suggestion::machine_applicable(annotation, "",
-                "let the variable take the closure's own type"));
-        }
-        this.ctx.emit_diagnostic(diag);
-    }
+    /// The refusals of closures, which both front ends' checks word alike.
+    closures(&this) -> ClosureRefusals { return ClosureRefusals { ctx: this.ctx }; }
 
     /// E0458 for each capturing closure among `call`'s arguments that lands
     /// on a parameter of function type in `param_types`, the parameters of
@@ -1041,21 +931,7 @@ type struct LambdaSynth {
         for (mut i: i64 = 0; i < call.arguments.length(); i++) {
             const arg: ExpressionNode* = call.arguments[i];
             if (arg == null) { continue; }
-            if (!this.is_closure_struct_type(arg.resolved_type)) { continue; }
-            const slot: Type* = if (i < param_types.length()) { this.arena.lookup(param_types[i]) } else { null };
-            if (slot != null && slot.kind != TypeKind::Function) { continue; }
-            const shown: string = if (slot != null) { this.ctx.type_resolver.message_display(param_types[i]) } else { "(...) -> ..." };
-            mut diag: Diagnostic = Diagnostic::error(
-                ErrorCode::E0458_CLOSURE_ARG_NON_FREE,
-                fmt::format("a capturing closure cannot be passed to a parameter of function type `%s` of %s",
-                    shown, callee));
-            diag = diag.at_with_label(arg.span, "this closure captures from its environment");
-            diag = diag.with_note(
-                "a function-typed parameter takes a function pointer, which has no room for a closure's captures; only a non-generic free function of this module is copied for each closure passed to it");
-            diag = diag.help(fmt::format(
-                "declare the parameter's type as a type parameter with a callable bound, which takes a closure: `<F>(f: F) where F: %s`",
-                shown));
-            this.ctx.emit_diagnostic(diag);
+            this.closures().passed(arg.resolved_type, if (i < param_types.length()) { param_types[i] } else { TypeRef::invalid() }, callee, arg.span);
         }
     }
 }

@@ -1,0 +1,145 @@
+/// What is said of a closure that outlives what it borrows, or that is held
+/// where only a function pointer fits, and of the thread scope's handle held
+/// beyond the scope: worded here from types and places alone, which each
+/// front end's check passes.
+///
+/// Refused here: a returned value that holds a closure borrowing from the
+/// function (E0457), the thread scope's handle held by what may outlive the
+/// scope's body (E0455), and a capturing closure given to a place or a
+/// parameter of function type (E0458).
+
+namespace compiler::typeck::closures;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Suggestion };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::types::{ TypeKind, TypeRef };
+import std::fmt;
+
+type struct ClosureRefusals {
+    ctx: mut CompilationContext*;
+
+    private shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
+
+    /// Whether a value of type `ty` is a capturing closure.  A lambda that
+    /// captures nothing is a function pointer.
+    is_closure(&this, ty: TypeRef) -> boolean {
+        return this.ctx.type_arena.kind_of(ty) != TypeKind::Function && this.ctx.type_resolver.call_signature_of(ty).is_valid();
+    }
+
+    private borrowing_within(&this, ty: TypeRef) -> [TypeRef] {
+        mut held: [TypeRef] = [];
+        this.ctx.type_arena.frame_borrowing_closures(ty, &held);
+        return held;
+    }
+
+    /// The advice to make a borrowing closure own what it captures.  No edit
+    /// is offered: a `move` closure moves every capture that is not `Copy`,
+    /// so a later use of one in the function becomes a use after move.
+    private static own_captures() -> string {
+        return "make the closure own what it captures: a `move` closure takes each captured value where it is made, so the function cannot use those values after it";
+    }
+
+    /// `refusal` with the advice to make the closure a value of type `held`
+    /// holds own its captures; unchanged where it holds none that borrows
+    /// from its frame.
+    with_own_captures(&this, refusal: Diagnostic, held: TypeRef) -> Diagnostic {
+        if (this.borrowing_within(held).is_empty()) { return refusal; }
+        return refusal.help(ClosureRefusals::own_captures());
+    }
+
+    /// Refuse (E0457) the value of type `returned` at `span` where it holds
+    /// a closure that borrows from the function returning it: what that
+    /// borrows is released when the function returns.
+    returned_borrow(&this, returned: TypeRef, span: SourceSpan) -> void {
+        const held: [TypeRef] = this.borrowing_within(returned);
+        if (held.is_empty()) { return; }
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0457_NON_COPY_CAPTURE,
+            "cannot return a closure that borrows values of this function");
+        refusal = refusal.at_with_label(span, "this value holds a closure that borrows local values");
+        const site: SourceSpan = this.ctx.defs.span_of(this.ctx.decl_index.registered_def(held[0]));
+        if (site.has_location()) { refusal = refusal.also_at(site, "this closure borrows what it captures"); }
+        refusal = refusal.with_note(
+            "a closure written without `move` borrows each captured value that is not `Copy`, and those values are released when the function returns");
+        this.ctx.emit_diagnostic(refusal.help(ClosureRefusals::own_captures()));
+    }
+
+    /// Refuse (E0455) the value of type `held` at `span` where it holds the
+    /// thread scope's handle and is held by `what`: a returned value, a
+    /// field, a global, or a variable of any type but the handle's own, which
+    /// `admits_handle` allows.  The scope joins its threads when its body
+    /// returns, so the handle must not outlive the body.  A value holding a
+    /// closure that uses the handle is refused as a borrowing closure.
+    held_scope_handle(&this, held: TypeRef, span: SourceSpan, what: string, admits_handle: boolean) -> void {
+        if (!this.ctx.type_arena.holds_thread_scope(held)) { return; }
+        // The scope itself is a local only where `thread::scope` makes it:
+        // its field is private and it has no public constructor.
+        if (admits_handle && (this.ctx.type_arena.is_thread_scope_handle(held) || held == this.ctx.type_arena.thread_scope)) { return; }
+        if (this.ctx.type_arena.holds_frame_borrow(held)) { return; }
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0455_DANGLING_POINTER,
+            fmt::format("the thread scope's handle cannot be held by %s", what));
+        refusal = refusal.at_with_label(span, fmt::format("this value of type `%s` holds the handle", this.shown(held)));
+        refusal = refusal.with_note(
+            "`thread::scope` joins its threads when its body returns, so the handle may only be a `&Scope` or `mut &Scope` local or parameter of the body, or be used by a closure written without `move`");
+        this.ctx.emit_diagnostic(refusal);
+    }
+
+    /// Refuse (E0455) the capture at `captured` of `name`, the thread
+    /// scope's handle, by the `move` closure written at `closure`, which
+    /// would own it beyond the scope's body.
+    moved_scope_handle(&this, name: string, captured: SourceSpan, closure: SourceSpan) -> void {
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0455_DANGLING_POINTER,
+            fmt::format("a `move` closure cannot capture the thread scope's handle `%s`", name));
+        refusal = refusal.at_with_label(captured, "the handle is captured here");
+        refusal = refusal.also_at(closure, "this `move` closure would own it");
+        refusal = refusal.with_note(
+            "`thread::scope` joins its threads when its body returns, so only a closure that borrows from the body may use the handle");
+        this.ctx.emit_diagnostic(refusal.help("leave out `move`, so the closure borrows from the scope's body"));
+    }
+
+    /// Refuse (E0458) the capturing closure of type `given` at `span` where
+    /// `what` - a variable, a field, an array element, a variant's payload,
+    /// an assigned place or a returned value - is declared to be of the
+    /// function type `declared`: a function pointer has no room for the
+    /// closure's captures.  `annotation` is a variable's written `: Type`,
+    /// from the end of its name, which the fix removes; no location for any
+    /// other place.
+    stored(&this, given: TypeRef, declared: TypeRef, span: SourceSpan, what: string, annotation: SourceSpan) -> void {
+        if (this.ctx.type_arena.kind_of(declared) != TypeKind::Function || !this.is_closure(given)) { return; }
+        const shown: string = this.shown(declared);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0458_CLOSURE_ARG_NON_FREE,
+            fmt::format("a capturing closure cannot be held by %s of function type `%s`", what, shown));
+        refusal = refusal.at_with_label(span, "this closure captures from its environment");
+        refusal = refusal.with_note(
+            "a function-typed value is a function pointer, with no room for a closure's captures; a binding of the closure's own type holds it, and so does a value of a type parameter");
+        refusal = refusal.help(fmt::format(
+            "leave a variable's type to inference (`const f = (...) -> T { ... };`), or give the slot a type parameter with a callable bound: `where F: %s`",
+            shown));
+        if (annotation.has_location()) {
+            refusal = refusal.suggest(Suggestion::machine_applicable(annotation, "", "let the variable take the closure's own type"));
+        }
+        this.ctx.emit_diagnostic(refusal);
+    }
+
+    /// Refuse (E0458) the argument of type `given` at `span` where it is a
+    /// capturing closure and its parameter, of type `declared`, takes a
+    /// function pointer; `callee` names what is called.  A parameter whose
+    /// type is a type parameter takes the closure as the value it is.  An
+    /// argument past the parameters, for which `declared` is invalid,
+    /// reaches nothing but a function pointer either.
+    passed(&this, given: TypeRef, declared: TypeRef, callee: string, span: SourceSpan) -> void {
+        if (declared.is_valid() && this.ctx.type_arena.kind_of(declared) != TypeKind::Function) { return; }
+        if (!this.is_closure(given)) { return; }
+        const shown: string = if (declared.is_valid()) { this.shown(declared) } else { "(...) -> ..." };
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0458_CLOSURE_ARG_NON_FREE,
+            fmt::format("a capturing closure cannot be passed to a parameter of function type `%s` of %s", shown, callee));
+        refusal = refusal.at_with_label(span, "this closure captures from its environment");
+        refusal = refusal.with_note(
+            "a function-typed parameter takes a function pointer, which has no room for a closure's captures; only a non-generic free function of this module is copied for each closure passed to it");
+        refusal = refusal.help(fmt::format(
+            "declare the parameter's type as a type parameter with a callable bound, which takes a closure: `<F>(f: F) where F: %s`", shown));
+        this.ctx.emit_diagnostic(refusal);
+    }
+}
