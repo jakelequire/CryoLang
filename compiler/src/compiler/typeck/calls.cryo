@@ -23,7 +23,7 @@ import compiler::resolver::res::{ DefId, ResBase };
 import compiler::thir::expression::{ BorrowOrigin };
 import compiler::typeck::{
     Adjustment, AdjustmentStep, ArgumentFit, BodyChecker, CallRefusals, CalledFunction, Coercion, ConstantReading, FormatArgument, FormatCheck,
-    GenericFunction, PlaceAccess, ReadOnlyCause, SignatureRules, WrittenCall,
+    GenericFunction, PlaceAccess, ReadOnlyCause, SignatureRules, TypeArguments, WrittenCall,
 };
 import compiler::types::{ RefMutability, TypeKind };
 import compiler::types::arena::{ TypeArena };
@@ -115,7 +115,7 @@ implement struct BodyChecker {
     function_value(mut &this, id: HirExpressionId, path: &HirPath, named: &NamedFunction, expected: TypeRef) -> TypeRef {
         const span: SourceSpan = this.owner.expression(id).span;
         if (named.is_generic) {
-            if (named.entries.length() != 1) { return this.wait(id, "path"); }
+            if (named.entries.length() != 1) { return this.value_of_family(id, path, named, expected); }
             match (this.generic_function(named.entries[0])) {
                 Option::Some(function_) => {
                     if (function_.waits) { return this.wait(id, "path"); }
@@ -126,6 +126,13 @@ implement struct BodyChecker {
             }
         }
         this.refuse_hidden(id, named, span);
+        return this.plain_value(id, path, named, expected);
+    }
+
+    /// Check `id`, one of the functions `named`, which have no type
+    /// parameters, as a value where one of type `expected` is.
+    private plain_value(mut &this, id: HirExpressionId, path: &HirPath, named: &NamedFunction, expected: TypeRef) -> TypeRef {
+        const span: SourceSpan = this.owner.expression(id).span;
         mut chosen: OverloadId = this.ctx.decl_index.entry_of_def(named.definition);
         mut differ: boolean = false;
         for (mut i: i64 = 0; i < named.entries.length(); i++) {
@@ -133,15 +140,73 @@ implement struct BodyChecker {
             if (named.signatures[i] == expected) { chosen = named.entries[i]; }
         }
         if (differ && !expected.is_valid()) {
-            mut overloads: [SourceSpan] = [];
-            for (mut i: i64 = 0; i < named.entries.length(); i++) { overloads.push(this.ctx.decl_index.entry_span(named.entries[i])); }
-            this.calls().undecided_value(this.path_text(path), span, &overloads, this.initialized_by(id), named.signatures[0]);
-            return TypeRef::invalid();
+            return this.refuse_undecided(id, path, &named.entries, named.signatures[0]);
         }
         if (this.refuse_located(chosen, span)) { return TypeRef::invalid(); }
         if (this.is_async(chosen)) { return this.wait(id, "path"); }
         this.results.functions.insert(id.index, CalledFunction::Declared(chosen));
         return this.ctx.decl_index.entry_signature(chosen);
+    }
+
+    /// Check `id`, one of the functions `named`, some of which have type
+    /// parameters, as a value where one of type `expected` is: the one whose
+    /// type, at the type arguments `path` writes where it does, is that.
+    private value_of_family(mut &this, id: HirExpressionId, path: &HirPath, named: &NamedFunction, expected: TypeRef) -> TypeRef {
+        const span: SourceSpan = this.owner.expression(id).span;
+        const wanted: TypeRef = this.expected_function(expected);
+        mut generic: [Option<GenericFunction>] = [];
+        mut has_generic: boolean = false;
+        for (mut i: i64 = 0; i < named.entries.length(); i++) {
+            generic.push(this.generic_function(named.entries[i]));
+            match (&generic[i]) {
+                Option::Some(function_) => {
+                    has_generic = true;
+                    if (function_.waits) { return this.wait(id, "path"); }
+                }
+                Option::None => { if (this.ctx.type_arena.contains_generic_param(named.signatures[i])) { return this.wait(id, "path"); } }
+            }
+        }
+        if (!has_generic) { return this.wait(id, "path"); }
+        this.refuse_hidden(id, named, span);
+        if (path.arguments.is_empty() && !wanted.is_valid()) { return this.refuse_undecided(id, path, &named.entries, named.signatures[0]); }
+        mut fitting: [OverloadId] = [];
+        mut example: TypeRef = TypeRef::invalid();
+        mut chosen: i64 = -1;
+        for (mut i: i64 = 0; i < named.entries.length(); i++) {
+            mut given: Option<TypeRef> = Option::None;
+            match (&generic[i]) {
+                Option::Some(function_) => {
+                    if (!path.arguments.is_empty() && path.arguments.length() != function_.variables.length()) { continue; }
+                    match (this.written_arguments(&function_, function_.name, &path.arguments, span)) {
+                        TypeArguments::Bound(written) => { given = this.value_type(&function_, &written, wanted); }
+                        TypeArguments::Waits          => { return this.wait(id, "path"); }
+                        TypeArguments::Refused        => { return TypeRef::invalid(); }
+                    }
+                }
+                Option::None => {
+                    if (path.arguments.is_empty() && named.signatures[i] == wanted) { given = Option::Some(named.signatures[i]); }
+                }
+            }
+            match (given) {
+                Option::Some(type_) => { fitting.push(named.entries[i]); example = type_; chosen = i; }
+                Option::None        => { }
+            }
+        }
+        if (fitting.is_empty()) { return this.wait(id, "path"); }
+        if (fitting.length() > 1) { return this.refuse_undecided(id, path, &fitting, example); }
+        return match (&generic[chosen]) {
+            Option::Some(function_) => { this.generic_value(id, path, &function_, expected) }
+            Option::None            => { this.plain_value(id, path, named, expected) }
+        };
+    }
+
+    /// Refuse `id`, the function `path` names as a value, where nothing
+    /// chooses among `entries`, one of them of the type `example`.
+    private refuse_undecided(&this, id: HirExpressionId, path: &HirPath, entries: &[OverloadId], example: TypeRef) -> TypeRef {
+        mut overloads: [SourceSpan] = [];
+        for (mut i: i64 = 0; i < entries.length(); i++) { overloads.push(this.ctx.decl_index.entry_span(entries[i])); }
+        this.calls().undecided_value(this.path_text(path), this.owner.expression(id).span, &overloads, this.initialized_by(id), example);
+        return TypeRef::invalid();
     }
 
     /// Refuse `entry` as a value at `span` where a call of it passes the
@@ -275,6 +340,7 @@ implement struct BodyChecker {
         const call: WrittenCall = this.written_call(id, arguments);
         mut generic: [GenericFunction] = [];
         mut plain: [TypeRef] = [];
+        mut plain_spans: [SourceSpan] = [];
         mut has_generic: boolean = false;
         for (mut i: i64 = 0; i < named.entries.length(); i++) {
             const signature: FunctionType* = this.signature_rules().function(named.signatures[i]);
@@ -286,11 +352,19 @@ implement struct BodyChecker {
                 }
                 Option::None => {
                     if (this.ctx.type_arena.contains_generic_param(named.signatures[i])) { return Option::Some(this.wait(id, "call")); }
-                    if (SignatureRules::takes_count(signature, arguments.length())) { plain.push(named.signatures[i]); }
+                    if (SignatureRules::takes_count(signature, arguments.length())) {
+                        plain.push(named.signatures[i]);
+                        plain_spans.push(this.ctx.decl_index.entry_span(named.entries[i]));
+                    }
                 }
             }
         }
-        if (!has_generic) { return Option::Some(this.wait(id, "call")); }
+        if (!has_generic) {
+            this.refuse_hidden(callee, named, span);
+            this.arguments_for(arguments, &[]);
+            this.type_arguments().excess(this.ctx.intern_table.shown(this.ctx.defs.leaf_of(named.definition)), 0, path.arguments.length(), span);
+            return Option::Some(TypeRef::invalid());
+        }
         this.refuse_hidden(callee, named, span);
         if (generic.is_empty() && plain.is_empty()) {
             this.arguments_for(arguments, &[]);
@@ -303,7 +377,7 @@ implement struct BodyChecker {
         if (generic.length() == 1 && (plain.is_empty() || !path.arguments.is_empty())) {
             return Option::Some(this.call_of_generic(id, callee, path, &generic[0], arguments, expected));
         }
-        return this.call_among_generic(id, callee, path, &generic, &plain, arguments, expected);
+        return this.call_among_generic(id, callee, path, &named.signatures, &generic, &plain, &plain_spans, arguments, expected);
     }
 
     /// Check the call `id` of the function `named` by `callee`.  The one
