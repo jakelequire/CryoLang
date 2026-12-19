@@ -13,37 +13,52 @@
 namespace compiler::typeck::method_values;
 
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::hir::ids::{ HirExpressionId };
-import compiler::hir::types::{ HirPath };
-import compiler::resolver::decl_index::{ OverloadId };
-import compiler::resolver::res::{ DefId };
-import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::hir::{ HirExpressionId, HirPath, HirTypeId };
+import compiler::resolver::{ DefId, SymbolStr };
 import compiler::typeck::{ BodyChecker, BoundsAnswer, CalledFunction, GenericFunction, MethodCandidate, NamedMethods, OfferedMethod, PathOwner, TypeArguments };
-import compiler::types::{ TypeKind };
-import compiler::types::arena::{ TypeArena };
-import compiler::types::inference::{ InferCtx };
-import compiler::types::type_ref::{ TypeRef };
+import compiler::types::{ InferCtx, TypeArena, TypeKind, TypeRef };
 import std::fmt;
 
 implement struct BodyChecker {
     /// Check `id`, the path `path` of a member of a type that is neither a
     /// variant nor a constant, where a value of type `expected` is expected.
     method_value(mut &this, id: HirExpressionId, path: &HirPath, expected: TypeRef) -> TypeRef {
+        // A trait's own path selects by the first argument of a call.
+        if (this.trait_of_path(path).is_valid()) {
+            if (this.is_open) { return this.wait(id, "path"); }
+            this.members().no_value(this.path_text(path), this.owner.expression(id).span);
+            return TypeRef::invalid();
+        }
+        return this.value_by_path(id, path, DefId::invalid(), &[], expected);
+    }
+
+    /// Check `id`, the method `path` names of the implementation the head
+    /// `written` names, where a value of type `expected` is expected.
+    qualified_value(mut &this, id: HirExpressionId, path: &HirPath, written: HirTypeId, expected: TypeRef) -> TypeRef {
+        const required: DefId = this.trait_of_head(written);
+        if (!required.is_valid()) { return if (this.refuse_head(path, written)) { TypeRef::invalid() } else { this.wait(id, "path") }; }
+        return this.value_by_path(id, path, required, &this.arguments_of_head(written), expected);
+    }
+
+    /// Check `id`, the method `path` names of a type by itself, or of its
+    /// implementation of the trait `required` at the arguments `asked`.
+    private value_by_path(mut &this, id: HirExpressionId, path: &HirPath, required: DefId, asked: &[TypeRef], expected: TypeRef) -> TypeRef {
         if (path.relative.length() != 1) { return this.wait(id, "path"); }
         const owner: PathOwner = match (this.path_owner(path)) {
             Option::Some(found) => { found }
             Option::None        => { return this.wait(id, "path"); }
         };
         const name: SymbolStr = path.relative[0].name;
+        if (this.is_bounded_subject(owner.value)) { return this.value_on_parameter(id, path, &owner, required); }
         if (!this.has_declared_methods(owner.value) || this.ctx.decl_index.method_signature_waits(owner.declared, name)) { return this.wait(id, "path"); }
-        const named: NamedMethods = this.methods_named(owner.value, owner.declared, name, DefId::invalid(), &[], true);
+        const named: NamedMethods = this.methods_named(owner.value, owner.declared, name, required, asked, true);
         const shown: string = this.path_text(path);
         mut offered: [MethodCandidate] = [];
         offered.append(&named.own);
         offered.append(&named.given);
         if (named.is_partial || NamedMethods::any_waits(&offered)) { return this.wait(id, "path"); }
         if (offered.is_empty()) {
-            if (this.is_open || this.given_to_every_type(name)) { return this.wait(id, "path"); }
+            if (this.is_open || !asked.is_empty() || this.given_to_every_type(name)) { return this.wait(id, "path"); }
             if (!this.ctx.decl_index.method_signature_refused(owner.declared, name)) {
                 this.members().no_value(shown, this.owner.expression(id).span);
             }
@@ -53,6 +68,7 @@ implement struct BodyChecker {
         // The other front end gives such a path the type of the enum, not of
         // the method.
         if (is_generic_owner && this.ctx.type_arena.kind_of(owner.declared) == TypeKind::Enum) { return this.wait(id, "path"); }
+        if (required.is_valid() && (offered.length() > 1 || offered[0].is_generic || owner.template != null)) { return this.wait(id, "path"); }
         if (offered.length() > 1) {
             if (is_generic_owner || NamedMethods::any_generic(&offered)) { return this.wait(id, "path"); }
             match (this.method_expected(id, name, &owner, shown, &offered, expected)) {
@@ -64,6 +80,21 @@ implement struct BodyChecker {
         // A method with no type parameters is not given type arguments.
         if (!path.relative[0].arguments.is_empty()) { return this.wait(id, "path"); }
         return this.method_as_value(id, &owner, name, &offered[0]);
+    }
+
+    /// Check `id`, the method `path` names of the type parameter `owner`.
+    /// What a head names on one each copy of the body says.
+    private value_on_parameter(mut &this, id: HirExpressionId, path: &HirPath, owner: &PathOwner, required: DefId) -> TypeRef {
+        const name: SymbolStr = path.relative[0].name;
+        const named: NamedMethods = this.bounded_methods(owner.value, name, required, true);
+        if (named.given.is_empty()) {
+            if (this.waits_on_parameter(owner.value, name, required)) { return this.wait(id, "path"); }
+            return this.no_parameter_member(owner.value, name, required, this.path_text(path), path.name_span, path.relative[0].span);
+        }
+        if (required.is_valid() || named.given.length() > 1 || named.given[0].waits || named.given[0].is_generic || !path.relative[0].arguments.is_empty()) {
+            return this.wait(id, "path");
+        }
+        return this.method_as_value(id, owner, name, &named.given[0]);
     }
 
     /// The one of `offered`, methods of `owner` named `name` and written as
@@ -104,7 +135,7 @@ implement struct BodyChecker {
         const span: SourceSpan = this.owner.expression(id).span;
         match (method.called) {
             CalledFunction::Declared(entry) => { if (this.refuse_located(entry, span)) { return TypeRef::invalid(); } }
-            _                               => { return this.wait(id, "path"); }
+            _                               => { }
         }
         this.refuse_hidden_method(id, method, name, span);
         this.results.functions.insert(id.index, method.called);

@@ -1,0 +1,377 @@
+/// The check of a call of a method that a path names by its trait, or by a
+/// type parameter whose bounds give it: `(Shape for Square)::area(&square)`,
+/// `Shape::area(&square)`, whose first argument's type says whose
+/// implementation is meant, and `T::area(&item)` under `where T: Shape`.
+///
+/// A path that names its trait is of that trait's method alone, whichever
+/// others the type has of the name.  The arguments a head writes after its
+/// trait name one implementation of several; a head that writes none leaves
+/// them to the call's arguments.  A parameter has what its bounds declare,
+/// the receiver first, and each copy of the body finds the implementation.
+///
+/// Refused here: a head or a trait's path that the type has no
+/// implementation for (E0306) or whose implementation has no such method
+/// (E0233), a trait's path with no argument to select by (E0233), and a
+/// reference only to read given for one to write through (E0214).
+
+namespace compiler::typeck::trait_paths;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirPath, HirTypeId, HirTypeKind };
+import compiler::resolver::{ DefId, ResBase, SymbolStr };
+import compiler::typeck::{
+    BodyChecker, BoundPlace, MethodCandidate, NamedMethods, OfferedImplementation, PathCall, PathOwner, SignatureRules,
+};
+import compiler::types::{ MethodInfo, Type, TypeKind, TypeRef };
+import std::fmt;
+
+/// The refusals of a path that names a trait's method, worded from types,
+/// names and places alone.
+type struct TraitPathRefusals {
+    ctx: mut CompilationContext*;
+
+    private trait_shown(&this, trait_def: DefId) -> string { return this.ctx.type_resolver.definition_message_display(trait_def); }
+
+    /// Refuse (E0233) the head `written` of a path at `span`, which names no
+    /// trait.
+    not_a_trait(&this, written: string, span: SourceSpan) -> void {
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0233_UNDEFINED_SYMBOL, fmt::format("`%s` is not a trait", written));
+        this.ctx.emit_diagnostic(diag.at_with_label(span, "`(Trait for Type)::member` names the member of the trait's implementation for the type"));
+    }
+
+    /// Refuse (E0306) a path at `span` to a method of `trait_def` for
+    /// `owner`, which does not implement it.
+    not_implemented(&this, owner: string, trait_def: DefId, span: SourceSpan) -> void {
+        const shown: string = this.trait_shown(trait_def);
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED, fmt::format("`%s` does not implement `%s`", owner, shown));
+        this.ctx.emit_diagnostic(diag.at_with_label(span, fmt::format("no `implement trait %s for %s` selects an implementation here", shown, owner)));
+    }
+
+    /// The refusal (E0233) of `name`, written at `span`, which the
+    /// implementation of `trait_def` for `owner` has no method of.
+    no_member(&this, name: SymbolStr, owner: string, trait_def: DefId, span: SourceSpan) -> Diagnostic {
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0233_UNDEFINED_SYMBOL,
+            f"`{this.trait_shown(trait_def)}`'s implementation for `{owner}` has no method `{this.ctx.resolve_str(name)}`");
+        return diag.at_with_label(span, "not a method of this implementation");
+    }
+
+    /// Refuse (E0233) the call at `span` of `name` by the path of
+    /// `trait_def`, with no argument whose type selects an implementation.
+    selects_nothing(&this, name: SymbolStr, trait_def: DefId, span: SourceSpan) -> void {
+        const leaf: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(trait_def));
+        const member: string = this.ctx.resolve_str(name);
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0233_UNDEFINED_SYMBOL,
+            fmt::format("`%s::%s()` selects no implementation: a call through a trait's path selects by its first argument's type, and there is none",
+                leaf, member));
+        this.ctx.emit_diagnostic(diag.at_with_label(span, "no argument to select an implementation by")
+            .help(fmt::format("name the implementation: `(%s for Type)::%s()`", leaf, member)));
+    }
+
+    /// Refuse (E0156) the head `written` of a path at `span` to `name`: each
+    /// of `offered` is an implementation of `trait_def` for `owner` whose
+    /// method takes the call's arguments.
+    names_several(&this, name: SymbolStr, written: string, owner: string, trait_def: DefId, offered: &[OfferedImplementation], span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0156_AMBIGUOUS_TRAIT_METHOD,
+            f"`{this.ctx.intern_table.shown(this.ctx.defs.leaf_of(trait_def))}` is implemented for `{owner}` more than once, and `({written} for {owner})` names no one implementation");
+        diag = diag.at_with_label(span, "which implementation is meant here is ambiguous");
+        mut forms: [string] = [];
+        for (mut i: i64 = 0; i < offered.length(); i++) {
+            diag = diag.with_note_at(f"candidate #{i + 1}: `implement trait {offered[i].trait_shown} for {owner}`", offered[i].declared);
+            forms.push(f"`({offered[i].trait_shown} for {owner})::{this.ctx.resolve_str(name)}`".into_raw());
+        }
+        this.ctx.emit_diagnostic(diag.help(f"write the trait's arguments in the head: {forms.join(" or ")}"));
+    }
+
+    /// Refuse (E0214) the argument at `position` of `count`, written at
+    /// `span`, of a call of `name` by a trait's path: a reference only to
+    /// read, where the parameter writes through it.  Such a call borrows
+    /// nothing again; `borrowed` names what the argument borrows, empty
+    /// where that is no name.
+    shared_for_exclusive(&this, name: SymbolStr, position: i64, count: i64, borrowed: string, span: SourceSpan) -> void {
+        const member: string = this.ctx.resolve_str(name);
+        const what: string = if (position == 0) { "its receiver" } else { fmt::format("argument %lld", position + 1).into_raw() };
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH,
+            fmt::format("`%s` takes %s as an exclusive reference (`mut &`), and this is a shared one", member, what))
+            .at_with_label(span, "a shared reference; the parameter is `mut &`");
+        if (borrowed.length() == 0) {
+            this.ctx.emit_diagnostic(diag.help("pass the value itself: a call borrows it exclusively where the parameter is `mut &`"));
+        } else if (position == 0) {
+            this.ctx.emit_diagnostic(diag.help(fmt::format("pass `%s` itself, which the call borrows exclusively, or call the method: `%s.%s(%s)`",
+                borrowed, borrowed, member, if (count == 1) { "" } else { "..." })));
+        } else {
+            this.ctx.emit_diagnostic(diag.help(fmt::format("pass `%s` itself, which the call borrows exclusively", borrowed)));
+        }
+    }
+}
+
+implement struct BodyChecker {
+    private trait_path_refusals(&this) -> TraitPathRefusals { return TraitPathRefusals { ctx: this.ctx }; }
+
+    // ---- The trait a path names ----
+
+    /// The trait `definition` is; invalid for any other definition.
+    private as_trait(&this, definition: DefId) -> DefId {
+        return if (this.ctx.type_arena.kind_of(this.ctx.decl_index.type_of_def(definition)) == TypeKind::Trait) { definition } else { DefId::invalid() };
+    }
+
+    /// The trait `path` names a method of by its own name, as `Shape::area`
+    /// does; invalid for a path through anything else.
+    trait_of_path(&this, path: &HirPath) -> DefId {
+        if (path.relative.length() != 1) { return DefId::invalid(); }
+        return match (path.base) {
+            ResBase::Def(definition) => { this.as_trait(definition) }
+            _                        => { DefId::invalid() }
+        };
+    }
+
+    /// The trait the head `written` of a path names; invalid where it names
+    /// none.
+    trait_of_head(&this, written: HirTypeId) -> DefId {
+        return match (&this.owner.type_at(written).kind) {
+            HirTypeKind::Path(path) => {
+                match (path.base) {
+                    ResBase::Def(definition) => { this.as_trait(definition) }
+                    _                        => { DefId::invalid() }
+                }
+            }
+            _ => { DefId::invalid() }
+        };
+    }
+
+    /// The arguments the head `written` gives its trait, where each is a
+    /// type of its own; none where one is left to infer or names a type
+    /// parameter, which names no one implementation.
+    arguments_of_head(&this, written: HirTypeId) -> [TypeRef] {
+        mut arguments: [TypeRef] = [];
+        match (&this.owner.type_at(written).kind) {
+            HirTypeKind::Path(path) => {
+                for (mut i: i64 = 0; i < path.arguments.length(); i++) {
+                    const argument: TypeRef = this.written_argument(path.arguments[i]);
+                    if (!argument.is_valid() || this.ctx.type_arena.contains_generic_param(argument)) { return []; }
+                    arguments.push(argument);
+                }
+            }
+            _ => { }
+        }
+        return arguments;
+    }
+
+    /// Refuse the head `written` of `path`, which names no trait; whether it
+    /// was refused.  In a generic body each copy of it refuses it.
+    refuse_head(&this, path: &HirPath, written: HirTypeId) -> boolean {
+        match (&this.owner.type_at(written).kind) {
+            // Reported where it was refused.
+            HirTypeKind::Error(_) => { return true; }
+            _                     => { }
+        }
+        if (this.is_open) { return false; }
+        this.trait_path_refusals().not_a_trait(this.ctx.source_text(this.owner.type_at(written).span), path.name_span);
+        return true;
+    }
+
+    // ---- The call ----
+
+    /// Check the call `id` by `callee` of the method `path` names of the
+    /// implementation the head `written` names, with `arguments`, where a
+    /// value of type `expected` is expected.
+    qualified_call(mut &this, id: HirExpressionId, callee: HirExpressionId, path: &HirPath, written: HirTypeId, arguments: &[HirExpressionId],
+                   expected: TypeRef) -> TypeRef {
+        const required: DefId = this.trait_of_head(written);
+        if (!required.is_valid()) {
+            if (!this.refuse_head(path, written)) { return this.wait(id, "call"); }
+            this.arguments_for(arguments, &[]);
+            return TypeRef::invalid();
+        }
+        const owner: PathOwner = match (this.path_owner(path)) {
+            Option::Some(found) => { found }
+            Option::None        => { return this.wait(id, "call"); }
+        };
+        if (path.relative.length() != 1) { return this.wait(id, "call"); }
+        mut call: PathCall = this.path_call(id, callee, path, arguments, expected);
+        call.required = required;
+        call.head = this.ctx.source_text(this.owner.type_at(written).span);
+        call.asked = this.arguments_of_head(written);
+        return this.call_by_path(&owner, &call);
+    }
+
+    /// Check the call `id` by `callee` of the method that `path` names by
+    /// the trait `required`: of the implementation for the type of the first
+    /// of `arguments`, behind any reference or pointer.
+    trait_call(mut &this, id: HirExpressionId, callee: HirExpressionId, path: &HirPath, required: DefId, arguments: &[HirExpressionId],
+               expected: TypeRef) -> TypeRef {
+        if (!path.arguments.is_empty()) { return this.wait(id, "call"); }
+        mut call: PathCall = this.path_call(id, callee, path, arguments, expected);
+        call.required = required;
+        if (this.method_declared_in(required, call.name).is_none()) {
+            this.path_arguments(&call, &[]);
+            this.ctx.emit_diagnostic(this.method_refusals().missing_in_path(call.shown, this.owner.expression(callee).span));
+            return TypeRef::invalid();
+        }
+        if (arguments.is_empty()) {
+            if (this.is_open) { return this.wait(id, "call"); }
+            this.trait_path_refusals().selects_nothing(call.name, required, this.owner.expression(id).span);
+            return TypeRef::invalid();
+        }
+        const waiting: i64 = this.results.waiting.length();
+        const receiver: TypeRef = this.arguments_for(&[arguments[0]], &[])[0];
+        call.receiver = Option::Some(receiver);
+        if (!receiver.is_valid()) {
+            mut given: [TypeRef] = this.path_arguments(&call, &[]);
+            if (this.results.waiting.length() == waiting) { return receiver; }
+            const declared: MethodInfo* = this.recorded_method(required, call.name);
+            mut wanted: [TypeRef] = [receiver];
+            if (declared != null) { wanted.append(&this.signature_rules().function(declared.function_type).param_types); }
+            while (wanted.length() > given.length()) { wanted.pop(); }
+            return this.leave_call(&call, &given, &wanted);
+        }
+        mut reached: TypeRef = receiver;
+        while (this.checker.peel_indirection(reached).is_valid()) { reached = this.checker.peel_indirection(reached); }
+        mut owner: PathOwner = PathOwner { value: reached, declared: this.method_owner(reached), template: null, written: [] };
+        if (this.is_declared_parameter(reached)) {
+            if (!this.is_bounded_by(reached, required)) {
+                this.path_arguments(&call, &[]);
+                const shown: string = this.ctx.type_resolver.message_display(reached);
+                const place: BoundPlace = this.bound_place(reached);
+                this.ctx.emit_diagnostic(this.bound_refusals().not_given(shown, required, &place, path.name_span));
+                return TypeRef::invalid();
+            }
+        } else if (!this.is_bounded_subject(reached) && (!owner.declared.is_valid() || this.ctx.generic_registry.is_template(reached))) { return this.wait(id, "call"); }
+        return this.call_by_path(&owner, &call);
+    }
+
+    /// Whether a bound on `parameter` itself names `trait_def`.
+    private is_bounded_by(&this, parameter: TypeRef, trait_def: DefId) -> boolean {
+        for (mut i: i64 = 0; i < this.results.bounds.length(); i++) {
+            if (this.results.bounds[i].subject == parameter && this.results.bounds[i].definition == trait_def) { return true; }
+        }
+        return false;
+    }
+
+    // ---- A type parameter ----
+
+    /// Check `call` of a method of the type parameter `owner`: the one its
+    /// bounds declare.
+    call_on_parameter(mut &this, owner: &PathOwner, call: &PathCall) -> TypeRef {
+        const named: NamedMethods = this.bounded_methods(owner.value, call.name, call.required, true);
+        if (named.given.is_empty()) {
+            if (this.waits_on_parameter(owner.value, call.name, call.required)) { return this.wait(call.id, "call"); }
+            this.path_arguments(call, &[]);
+            return this.no_parameter_member(owner.value, call.name, call.required, call.shown, call.owner_span, call.name_span);
+        }
+        const method: &MethodCandidate = &named.given[0];
+        if (named.given.length() > 1 || method.waits) { return this.wait(call.id, "call"); }
+        if (call.receiver.is_some() && method.is_generic) { return this.wait(call.id, "call"); }
+        const rules: SignatureRules = this.signature_rules();
+        // A head's trait with parameters has its arguments in the copies
+        // alone.
+        if (call.is_by_head() && this.ctx.type_resolver.trait_parameter_count(call.required) > 0) { return this.wait(call.id, "call"); }
+        if (!SignatureRules::takes_count(rules.function(method.signature), call.arguments.length())) {
+            if (this.is_checked_in_copies(owner, call)) { return this.wait(call.id, "call"); }
+            this.path_arguments(call, &[]);
+            this.calls().count(&this.written_call(call.id, &call.arguments), fmt::format("method `%s`", this.ctx.resolve_str(call.name)).into_raw(),
+                rules.function(method.signature));
+            return TypeRef::invalid();
+        }
+        return this.call_on_owner(owner, call, method, Option::None);
+    }
+
+    /// Whether the arguments of `call` are checked in each copy of the body:
+    /// those of a method a head names on a type parameter, and of one a
+    /// trait's default calls on the type that takes it.
+    is_checked_in_copies(&this, owner: &PathOwner, call: &PathCall) -> boolean {
+        return this.is_bounded_subject(owner.value) && (call.is_by_head() || !this.is_declared_parameter(owner.value));
+    }
+
+    /// Whether what the bounds in scope give `parameter` under `name`, by the
+    /// trait `required` where that is one, is not decided here.
+    waits_on_parameter(&this, parameter: TypeRef, name: SymbolStr, required: DefId) -> boolean {
+        if (this.given_to_every_type(name)) { return true; }
+        if (required.is_valid()) { return this.method_declared_in(required, name).is_some() || !this.is_declared_parameter(parameter); }
+        for (mut i: i64 = 0; i < this.results.bounds.length(); i++) {
+            if (this.results.bounds[i].subject != parameter) { continue; }
+            if (!this.methods_of_trait(this.results.bounds[i].definition, name, required).is_empty()) { return true; }
+        }
+        return false;
+    }
+
+    /// Refuse the member `name`, at `name_span`, of the path `shown` through
+    /// `parameter`, at `owner_span`, which no bound gives it, nor the trait
+    /// `required` that a head names.
+    no_parameter_member(mut &this, parameter: TypeRef, name: SymbolStr, required: DefId, shown: string, owner_span: SourceSpan,
+                        name_span: SourceSpan) -> TypeRef {
+        if (required.is_valid()) {
+            this.ctx.emit_diagnostic(this.trait_path_refusals().no_member(name, this.ctx.type_resolver.message_display(parameter), required, name_span));
+        } else if (this.is_declared_parameter(parameter)) {
+            this.refuse_unbounded_member(name, parameter, name_span);
+        } else {
+            this.ctx.emit_diagnostic(this.method_refusals().missing_in_path(shown, owner_span));
+        }
+        return TypeRef::invalid();
+    }
+
+    // ---- A type ----
+
+    /// Refuse `call`, whose trait gives the type `owner` no such method.
+    no_implementation(mut &this, owner: &PathOwner, call: &PathCall, is_partial: boolean) -> TypeRef {
+        if (is_partial || this.is_open || !call.asked.is_empty() || this.given_to_every_type(call.name)) { return this.wait(call.id, "call"); }
+        this.path_arguments(call, &[]);
+        if (this.traits().type_implements_trait(owner.value, call.required, 0)) {
+            this.ctx.emit_diagnostic(this.trait_path_refusals().no_member(call.name, this.ctx.type_resolver.message_display(owner.declared),
+                call.required, call.name_span));
+        } else {
+            const shown: string = this.ctx.type_resolver.message_display(if (owner.template == null) { owner.value } else { owner.declared });
+            this.trait_path_refusals().not_implemented(shown, call.required, call.owner_span);
+        }
+        return TypeRef::invalid();
+    }
+
+    /// Refuse `call`, whose head names more than one implementation of its
+    /// trait for `owner` that takes the arguments.
+    refuse_head_tie(mut &this, owner: &PathOwner, call: &PathCall) -> TypeRef {
+        if (call.receiver.is_some() || owner.template != null || this.is_unsettled(owner.value)) { return this.wait(call.id, "call"); }
+        this.trait_path_refusals().names_several(call.name, call.head, this.ctx.type_resolver.message_display(owner.value), call.required,
+            &this.implementations_of(call.required, owner.value), call.owner_span);
+        return TypeRef::invalid();
+    }
+
+    /// Whether `call`, which names a trait, gives a reference only to read
+    /// where one of `wanted` writes through it.  Refused where each other
+    /// argument, of the types `given`, is taken as it is; none where one is
+    /// not, which is left.
+    refuse_shared(mut &this, call: &PathCall, given: &[TypeRef], wanted: &[TypeRef]) -> Option<boolean> {
+        mut first: i64 = -1;
+        mut rest_fits: boolean = true;
+        for (mut i: i64 = 0; i < wanted.length(); i++) {
+            if (!given[i].is_valid()) { rest_fits = false; continue; }
+            if (this.signature_rules().takes_exactly(wanted[i], given[i])) { continue; }
+            const parameter: Type* = this.ctx.type_arena.lookup(wanted[i]);
+            const argument: Type* = this.ctx.type_arena.lookup(given[i]);
+            if (parameter.kind == TypeKind::Reference && argument.kind == TypeKind::Reference && parameter.as_reference().is_mutable()
+                && !argument.as_reference().is_mutable() && parameter.as_reference().referent == argument.as_reference().referent) {
+                if (first < 0) { first = i; }
+            } else { rest_fits = false; }
+        }
+        if (first < 0) { return Option::Some(false); }
+        if (!rest_fits) { return Option::None; }
+        this.trait_path_refusals().shared_for_exclusive(call.name, first, wanted.length(), this.name_borrowed(call.arguments[first]),
+            this.owner.expression(call.arguments[first]).span);
+        return Option::Some(true);
+    }
+
+    /// The name `id` borrows, where it is `&name`; empty for any other.
+    private name_borrowed(&this, id: HirExpressionId) -> string {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Borrow(place) => {
+                match (&this.owner.expression(place).kind) {
+                    HirExpressionKind::Local(local) => { this.ctx.resolve_str(this.owner.local(local).name) }
+                    HirExpressionKind::Path(path)   => { this.ctx.resolve_str(path.name) }
+                    _                               => { "" }
+                }
+            }
+            _ => { "" }
+        };
+    }
+}

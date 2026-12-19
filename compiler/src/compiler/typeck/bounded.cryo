@@ -32,7 +32,7 @@ type struct TraitMethod {
 }
 
 implement struct BodyChecker {
-    private bound_refusals(&this) -> BoundRefusals { return BoundRefusals { ctx: this.ctx }; }
+    bound_refusals(&this) -> BoundRefusals { return BoundRefusals { ctx: this.ctx }; }
 
     // ---- The bounds in scope ----
 
@@ -157,7 +157,9 @@ implement struct BodyChecker {
     /// The methods `name` the bounds on `subject` give a value of it, those
     /// of the trait `required` alone where that is one: for each bound, the
     /// nearest of its trait and those it inherits that declares the name.
-    bounded_methods(&this, subject: TypeRef, name: SymbolStr, required: DefId) -> NamedMethods {
+    /// Named by a path, with `by_path`, those with no receiver are among
+    /// them, and the receiver of the others is their first parameter.
+    bounded_methods(&this, subject: TypeRef, name: SymbolStr, required: DefId, by_path: boolean) -> NamedMethods {
         mut named: NamedMethods = NamedMethods { own: [], given: [], has_static: false, is_partial: this.may_have_more(subject) };
         for (mut i: i64 = 0; i < this.results.bounds.length(); i++) {
             const bound: &HeadBound = &this.results.bounds[i];
@@ -168,8 +170,11 @@ implement struct BodyChecker {
             if (this.is_given_again(&named.given, i, declared.declared_in)) { continue; }
             match (&this.program.owner(declared.method).item.kind) {
                 HirItemKind::Function(signature) => {
-                    if (signature.receiver == ReceiverForm::NotReceiver) { named.has_static = true; continue; }
-                    match (this.required_method(declared, &signature, name, subject, i)) {
+                    if (signature.receiver == ReceiverForm::NotReceiver) {
+                        named.has_static = true;
+                        if (!by_path) { continue; }
+                    }
+                    match (this.required_method(declared, &signature, name, subject, i, by_path)) {
                         Option::Some(candidate) => { named.given.push(candidate); }
                         Option::None            => { named.is_partial = true; }
                     }
@@ -252,9 +257,9 @@ implement struct BodyChecker {
 
     /// The method `declared`, written with `signature`, as a value of type
     /// `subject` has it by the bound at `position`; none where a later stage
-    /// says its type.
+    /// says its type.  Its receiver is a parameter with `by_path`.
     private required_method(&this, declared: &TraitMethod, signature: &HirSignature, name: SymbolStr, subject: TypeRef,
-                            position: i64) -> Option<MethodCandidate> {
+                            position: i64, by_path: boolean) -> Option<MethodCandidate> {
         const arguments: [TypeRef] = this.trait_arguments_by(position, declared.declared_in);
         const arena: mut TypeArena* = this.ctx.type_arena;
         const method: MethodInfo* = this.recorded_method(declared.declared_in, name);
@@ -269,13 +274,34 @@ implement struct BodyChecker {
         const seen: HeadUnifier = this.as_required(declared.declared_in, subject, &arguments);
         const written: FunctionType* = this.signature_rules().function(method.function_type);
         mut parameters: [TypeRef] = [];
+        if (by_path && signature.receiver != ReceiverForm::NotReceiver) {
+            const receiver: TypeRef = this.receiver_declared(declared, signature);
+            parameters.push(this.as_bounds_give(seen.resolved(receiver)));
+        }
         for (mut i: i64 = 0; i < written.param_types.length(); i++) { parameters.push(this.as_bounds_give(seen.resolved(written.param_types[i]))); }
         const is_generic: boolean = !signature.generics.is_empty() || !signature.bounds.is_empty();
         return Option::Some(MethodCandidate {
             called: CalledFunction::Required(this.program.owner(declared.method).item.definition, position), given_by: declared.declared_in,
             signature: arena.get_function(this.as_bounds_give(seen.resolved(written.return_type)), parameters, written.is_variadic),
-            is_generic: is_generic, is_static: false, is_judged: !is_generic && subject != this.scope.this_type, waits: waits,
+            is_generic: is_generic, is_static: signature.is_static, is_judged: !is_generic && subject != this.scope.this_type, waits: waits,
         });
+    }
+
+    /// The type the trait of `declared` writes for the receiver of that
+    /// method, `This` by itself where it writes none.
+    private receiver_declared(&this, declared: &TraitMethod, signature: &HirSignature) -> TypeRef {
+        const placeholder: TypeRef = this.ctx.type_arena.this_placeholder(this.ctx.intern("This"));
+        const holder: &HirOwner = match (this.owner_defining(declared.declared_in)) {
+            Option::Some(owner) => { owner }
+            Option::None        => { return placeholder; }
+        };
+        return match (signature.parameters[0].parameter_type) {
+            Option::Some(written) => {
+                this.ctx.type_resolver.resolve_written(this.program, this.program.owner(declared.method), written,
+                    &this.ctx.type_resolver.written_trait_scope(holder.item.generics()))
+            }
+            Option::None => { placeholder }
+        };
     }
 
     /// What `This` and the parameters of `trait_def` stand for where a bound
@@ -301,7 +327,7 @@ implement struct BodyChecker {
     /// bounds give it.
     call_through_bounds(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, expected: TypeRef) -> TypeRef {
         const name: SymbolStr = call.method.name;
-        const named: NamedMethods = this.bounded_methods(receiver.value, name, call.required_trait);
+        const named: NamedMethods = this.bounded_methods(receiver.value, name, call.required_trait, false);
         if (!named.given.is_empty()) { return this.call_of_method(id, call, receiver, &named, expected); }
         const is_destructor: boolean = call.arguments.is_empty()
             && this.ctx.generic_registry.names_lang_method(name, LangItem::DropDrop);
@@ -321,14 +347,20 @@ implement struct BodyChecker {
         } else if (!this.is_declared_parameter(receiver.value)) {
             this.bound_refusals().no_method_of_associated(name, receiver.value, span);
         } else {
-            const parameter: string = this.ctx.type_resolver.message_display(receiver.value);
-            const place: BoundPlace = this.bound_place(receiver.value);
-            mut is_bounded: boolean = place.is_refused;
-            for (mut i: i64 = 0; i < this.results.bounds.length(); i++) { if (this.results.bounds[i].subject == receiver.value) { is_bounded = true; } }
-            this.ctx.emit_diagnostic(this.bound_refusals().with_member_fix(
-                this.bound_refusals().no_member(name, parameter, is_bounded, span), name, &place, parameter));
+            this.refuse_unbounded_member(name, receiver.value, span);
         }
         return TypeRef::invalid();
+    }
+
+    /// Refuse the member `name`, written at `span`, which no bound of
+    /// `parameter` gives it.
+    refuse_unbounded_member(&this, name: SymbolStr, parameter: TypeRef, span: SourceSpan) -> void {
+        const shown: string = this.ctx.type_resolver.message_display(parameter);
+        const place: BoundPlace = this.bound_place(parameter);
+        mut is_bounded: boolean = place.is_refused;
+        for (mut i: i64 = 0; i < this.results.bounds.length(); i++) { if (this.results.bounds[i].subject == parameter) { is_bounded = true; } }
+        this.ctx.emit_diagnostic(this.bound_refusals().with_member_fix(
+            this.bound_refusals().no_member(name, shown, is_bounded, span), name, &place, shown));
     }
 
     /// Where the body's function writes a bound on `parameter`, or could.

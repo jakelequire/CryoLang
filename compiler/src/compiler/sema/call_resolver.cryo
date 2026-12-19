@@ -64,8 +64,8 @@ import compiler::lex::{ Token, TokenType };
 import compiler::sema::sema::{ TraitConversionOutcome, SemaVisitor };
 import compiler::typeck::{
     ArgumentFit, CallInference, CallRefusals, FormatArgument, FormatCheck, GenericUse, InferenceRules, MethodRefusals, MethodRules, MissingMethod,
-    ObjectMethodRefusals, OfferedImplementation, OfferedMethod, PlaceAccess, ReadOnlyCause, SignatureRules, TypeArgumentRefusals, UnmetBound,
-    UnmetCallableBound, WrittenMethodCall,
+    ObjectMethodRefusals, OfferedImplementation, OfferedMethod, PlaceAccess, ReadOnlyCause, SignatureRules, TraitPathRefusals, TypeArgumentRefusals,
+    UnmetBound, UnmetCallableBound, WrittenMethodCall,
 };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
@@ -6596,8 +6596,8 @@ type struct CallResolver {
             const item: DefId = this.trait_item_def(head, scope);
             if (!item.is_valid()) {
                 if (param != null && !is_this) {
-                    this.refuse_param_path(scope, this.impl_member_miss(scope, head,
-                        this.arena.format_generic_param(param), scope.member_name));
+                    this.refuse_param_path(scope, this.trait_path_refusals().no_member(scope.member_name,
+                        this.arena.format_generic_param(param), head, scope.member_span));
                 }
                 return TypeRef::invalid();
             }
@@ -7063,14 +7063,8 @@ type struct CallResolver {
         if (func == null) { return; }
         const tr: const TraitRef* = this.parameter_trait_bound(call, owner_ty, trait_sym, func);
         if (tr == null) {
-            const trait_leaf: string = this.intern.shown(this.ctx.defs.leaf_of(trait_sym));
-            const param_display: string = this.arena.format_generic_param(param);
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
-                fmt::format("`%s` does not implement `%s`", param_display, trait_leaf));
-            d = d.at_with_label(scope.scope_span,
-                fmt::format("no bound in scope gives `%s` the trait `%s`", param_display, trait_leaf));
-            this.ctx.emit_diagnostic(this.binding.with_bound_fix(d, param, param_display, trait_leaf,
-                Applicability::MachineApplicable));
+            this.ctx.emit_diagnostic(this.binding.bound_refusals().not_given(this.arena.format_generic_param(param), trait_sym,
+                &this.binding.bound_place(param), scope.scope_span));
             return;
         }
         call.template_method = item;
@@ -7151,14 +7145,7 @@ type struct CallResolver {
     report_trait_qualified_unselected(mut &this, scope: ScopeResolutionExpr*, trait_sym: DefId,
                                       member_sym: SymbolStr, call_e: ExpressionNode*, call: CallExpr*) -> void {
         if (this.state.in_symbolic_check) { return; }
-        const trait_leaf: string = this.intern.shown(this.ctx.defs.leaf_of(trait_sym));
-        const member_str: string = this.intern.resolve(member_sym);
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0233_UNDEFINED_SYMBOL,
-            fmt::format("`%s::%s()` selects no implementation: a call through a trait's path selects by its first argument's type, and there is none",
-                trait_leaf, member_str));
-        d = d.at_with_label(call_e.span, "no argument to select an implementation by");
-        d = d.help(fmt::format("name the implementation: `(%s for Type)::%s()`", trait_leaf, member_str));
-        this.ctx.emit_diagnostic(d);
+        this.trait_path_refusals().selects_nothing(member_sym, trait_sym, call_e.span);
     }
 
     /// The signature an overloaded function taken as a VALUE names: the
@@ -7987,7 +7974,6 @@ type struct CallResolver {
                 if (first_shared < 0) { first_shared = pi; }
             }
             if (!rest_fit || first_shared < 0) { continue; }
-            const member: string = this.intern.resolve(scope.member_name);
             const arg: ExpressionNode* = call.arguments[first_shared];
             // The borrowed binding's name, when the argument is `&name`.
             mut borrowed: string = "";
@@ -7999,23 +7985,7 @@ type struct CallResolver {
                     borrowed = this.intern.resolve(operand_id.name);
                 }
             }
-            const what: string = if (first_shared == 0) { "its receiver" } else {
-                fmt::format("argument %lld", first_shared + 1).into_raw()
-            };
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH,
-                fmt::format("`%s` takes %s as an exclusive reference (`mut &`), and this is a shared one",
-                    member, what));
-            d = d.at_with_label(arg.span, "a shared reference; the parameter is `mut &`");
-            if (borrowed.length() == 0) {
-                d = d.help("pass the value itself: a call borrows it exclusively where the parameter is `mut &`");
-            } else if (first_shared == 0) {
-                const rest: string = if (call.arguments.length() == 1) { "" } else { "..." };
-                d = d.help(fmt::format("pass `%s` itself, which the call borrows exclusively, or call the method: `%s.%s(%s)`",
-                    borrowed, borrowed, member, rest));
-            } else {
-                d = d.help(fmt::format("pass `%s` itself, which the call borrows exclusively", borrowed));
-            }
-            this.ctx.emit_diagnostic(d);
+            this.trait_path_refusals().shared_for_exclusive(scope.member_name, first_shared, call.arguments.length(), borrowed, arg.span);
             return;
         }
     }
@@ -8136,11 +8106,7 @@ type struct CallResolver {
         const trait_def: DefId = this.impl_head_trait(scope);
         if (trait_def.is_valid()) { return trait_def; }
         if (this.state.in_symbolic_check) { return DefId::invalid(); }
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0233_UNDEFINED_SYMBOL,
-            fmt::format("`%s` is not a trait", TypeAnnotation::spell(scope.impl_trait, this.intern)));
-        d = d.at_with_label(scope.scope_span,
-            "`(Trait for Type)::member` names the member of the trait's implementation for the type");
-        this.ctx.emit_diagnostic(d);
+        this.trait_path_refusals().not_a_trait(TypeAnnotation::spell(scope.impl_trait, this.intern), scope.scope_span);
         return DefId::invalid();
     }
 
@@ -8184,20 +8150,14 @@ type struct CallResolver {
         const heads: [DeclarationNode*] = this.ctx.generic_registry.heads_for(trait_sym, owner, this.intern);
         if (heads.length() < 2) { return; }
         if (this.state.in_symbolic_check && this.types.contains_generic_param(owner)) { return; }
-        const trait_leaf: string = this.intern.shown(this.ctx.defs.leaf_of(trait_sym));
-        const owner_shown: string = this.ctx.type_resolver.message_display(owner);
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0156_AMBIGUOUS_TRAIT_METHOD,
-            f"`{trait_leaf}` is implemented for `{owner_shown}` more than once, and `({TypeAnnotation::spell(scope.impl_trait, this.intern)} for {owner_shown})` names no one implementation");
-        d = d.at_with_label(scope.scope_span, "which implementation is meant here is ambiguous");
-        mut help: string = "";
+        mut offered: [OfferedImplementation] = [];
         for (mut h: i64 = 0; h < heads.length(); h++) {
-            const head_str: string = TypeAnnotation::spell(DeclarationNode::impl_of(heads[h]).trait_annotation, this.intern);
-            d = d.with_note_at(f"candidate #{h + 1}: `implement trait {head_str} for {owner_shown}`", heads[h].span);
-            const form: string = f"`({head_str} for {owner_shown})::{this.intern.resolve(member_sym)}`".into_raw();
-            help = if (help.length() == 0) { form } else { help + " or " + form };
+            offered.push(OfferedImplementation {
+                trait_shown: TypeAnnotation::spell(DeclarationNode::impl_of(heads[h]).trait_annotation, this.intern), declared: heads[h].span,
+            });
         }
-        d = d.help(f"write the trait's arguments in the head: {help}");
-        this.ctx.emit_diagnostic(d);
+        this.trait_path_refusals().names_several(member_sym, TypeAnnotation::spell(scope.impl_trait, this.intern),
+            this.ctx.type_resolver.message_display(owner), trait_sym, &offered, scope.scope_span);
     }
 
     /// The entries of `owner`'s family `scope.member_name` that an
@@ -8251,30 +8211,15 @@ type struct CallResolver {
     report_impl_qualified_miss(mut &this, scope: ScopeResolutionExpr*, owner: TypeRef,
                                trait_sym: DefId, member_sym: SymbolStr) -> void {
         if (this.state.in_symbolic_check) { return; }
-        const trait_shown: string = this.ctx.type_resolver.definition_message_display(trait_sym);
         const owner_shown: string = this.ctx.type_resolver.message_display(owner);
         if (!this.trait_checker().type_implements_trait(owner, trait_sym, 0)) {
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
-                fmt::format("`%s` does not implement `%s`", owner_shown, trait_shown));
-            d = d.at_with_label(scope.scope_span,
-                fmt::format("no `implement trait %s for %s` selects an implementation here",
-                    trait_shown, owner_shown));
-            this.ctx.emit_diagnostic(d);
+            this.trait_path_refusals().not_implemented(owner_shown, trait_sym, scope.scope_span);
             return;
         }
-        this.ctx.emit_diagnostic(this.impl_member_miss(scope, trait_sym, Str::new(owner_shown), member_sym));
+        this.ctx.emit_diagnostic(this.trait_path_refusals().no_member(member_sym, owner_shown, trait_sym, scope.member_span));
     }
 
-    /// `(Trait for Owner)::member` where the implementation has no method
-    /// `member`, at the path's member segment; `owner_shown` is the owner
-    /// as the message names it.
-    impl_member_miss(&this, scope: ScopeResolutionExpr*, trait_sym: DefId, owner_shown: Str,
-                     member_sym: SymbolStr) -> Diagnostic {
-        const trait_leaf: string = this.ctx.type_resolver.definition_message_display(trait_sym);
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0233_UNDEFINED_SYMBOL,
-            f"`{trait_leaf}`'s implementation for `{owner_shown}` has no method `{this.intern.resolve(member_sym)}`");
-        return d.at_with_label(scope.member_span, "not a method of this implementation");
-    }
+    private trait_path_refusals(&this) -> TraitPathRefusals { return TraitPathRefusals { ctx: this.ctx }; }
 
     /// Pin the static method a `Type::method` VALUE names, by the symbol
     /// codegen's registry is keyed by - the same one the CALL form of this path
