@@ -19,6 +19,7 @@ import compiler::resolver::decl_index::{ OverloadId };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId, FamilyOwner, ResBase };
 import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::typeck::{ ReachedValue };
 import compiler::typeck::bodies::{ BodyChecker };
 import compiler::typeck::members::{ MemberRefusals, MissingMember, ReadMethod };
 import compiler::typeck::results::{ Adjustment, AdjustmentStep, CalledFunction, MemberAnswer };
@@ -67,14 +68,22 @@ implement struct BodyChecker {
         }
         const span: SourceSpan = if (name.span.has_location()) { name.span } else { this.owner.expression(id).span };
         const value: TypeRef = this.checker.behind_indirections(given);
-        const held: TypeRef = this.member_of(id, object, value, name.name, span);
-        if (held.is_valid()) { this.reach(object, given, value); }
+        const reached: ReachedValue = match (this.having_member(value, name.name, false)) {
+            Option::Some(found) => { found }
+            Option::None        => { return this.wait(id, "member"); }
+        };
+        mut steps: [Adjustment] = this.steps_to(given, value);
+        steps.append(&reached.steps);
+        this.record_steps(object, &steps);
+        const held: TypeRef = this.member_of(id, object, value, reached.value, name.name, span);
+        if (!held.is_valid()) { this.record_steps(object, &[]); }
         return held;
     }
 
     /// The type of the member `name` of `object`, whose value is of type
-    /// `value`.
-    private member_of(mut &this, id: HirExpressionId, object: HirExpressionId, value: TypeRef, name: SymbolStr,
+    /// `written` and has it on one of type `value`: itself, or what its
+    /// `Deref` reads.
+    private member_of(mut &this, id: HirExpressionId, object: HirExpressionId, written: TypeRef, value: TypeRef, name: SymbolStr,
                       span: SourceSpan) -> TypeRef {
         const arena: TypeArena* = this.ctx.type_arena;
         match (arena.kind_of(value)) {
@@ -110,7 +119,7 @@ implement struct BodyChecker {
             }
             Option::None => { }
         }
-        return this.no_field(id, value, name, span);
+        return this.no_field(id, written, value, name, span);
     }
 
     /// The element at `position` of a tuple of type `value`, recorded as
@@ -139,10 +148,11 @@ implement struct BodyChecker {
         return this.ctx.type_arena.get_pointer_to_q(pointer.as_pointer().pointee, false);
     }
 
-    /// Say why `name` is no field of the type `value`: refused where the
-    /// type has none, and left waiting where its `Deref` may reach one or
-    /// only the body's copies say what the type is.
-    private no_field(mut &this, id: HirExpressionId, value: TypeRef, name: SymbolStr, span: SourceSpan) -> TypeRef {
+    /// Say why `name` is no field of a value of type `written`, where what
+    /// may have a method of the name is of type `value`: refused where the
+    /// type has none, and left waiting where only the body's copies say what
+    /// the type is.
+    private no_field(mut &this, id: HirExpressionId, written: TypeRef, value: TypeRef, name: SymbolStr, span: SourceSpan) -> TypeRef {
         const arena: TypeArena* = this.ctx.type_arena;
         const parameter: GenericParamType* = arena.generic_param_or_null(value);
         if (parameter != null && !arena.is_this_placeholder(parameter)) {
@@ -156,15 +166,14 @@ implement struct BodyChecker {
             this.members().without_members(name, value, span);
             return TypeRef::invalid();
         }
-        const type_name: string = this.ctx.resolve_str(this.ctx.decl_index.lookup_type_name(owner));
+        const type_name: string = this.ctx.resolve_str(this.ctx.decl_index.lookup_type_name(this.method_owner(written)));
         const methods: [OverloadId] = this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(owner), name);
         if (!methods.is_empty()) {
             this.members().method_read(&ReadMethod {
-                name: name, parenthesized: false, without_arguments: this.called_without_arguments(&methods),
+                name: name, parenthesized: false, without_arguments: written == value && this.called_without_arguments(&methods),
             }, type_name, span);
             return TypeRef::invalid();
         }
-        if (this.dereferences(value)) { return this.wait(id, "member"); }
         const definition: DefId = this.ctx.decl_index.def_of(value, arena);
         const is_constant: boolean = this.ctx.const_table.type_constant(definition, name).is_valid();
         const missing: MissingMember = if (is_constant) { MissingMember::Constant } else { MissingMember::Unknown(this.member_names(value, owner)) };
@@ -195,16 +204,18 @@ implement struct BodyChecker {
 
     definition_called(&this, called: &CalledFunction) -> DefId {
         return match (called) {
-            CalledFunction::Declared(entry)         => { this.ctx.decl_index.entry_definition(entry) }
-            CalledFunction::Required(definition, _) => { definition }
+            CalledFunction::Declared(entry)           => { this.ctx.decl_index.entry_definition(entry) }
+            CalledFunction::Required(definition, _)   => { definition }
+            CalledFunction::ThroughObject(definition) => { definition }
+            CalledFunction::OfArray(definition)       => { definition }
         };
     }
 
     /// The trait that gives `called`; invalid for a function of none.
     trait_called(&this, called: &CalledFunction) -> DefId {
         return match (called) {
-            CalledFunction::Declared(entry)         => { this.ctx.decl_index.entry_trait(entry) }
-            CalledFunction::Required(definition, _) => { this.ctx.defs.parent_of(definition) }
+            CalledFunction::Declared(entry) => { this.ctx.decl_index.entry_trait(entry) }
+            _                               => { this.ctx.defs.parent_of(this.definition_called(called)) }
         };
     }
 
@@ -309,8 +320,7 @@ implement struct BodyChecker {
     /// Record the steps from the value of `object`, of type `given`, to what
     /// it leads to, of type `value`.
     reach(mut &this, object: HirExpressionId, given: TypeRef, value: TypeRef) -> void {
-        const steps: [Adjustment] = this.steps_to(given, value);
-        if (!steps.is_empty()) { this.results.adjustments.insert(object.index, steps); }
+        this.record_steps(object, &this.steps_to(given, value));
     }
 
     /// The steps through pointers and references from a value of type

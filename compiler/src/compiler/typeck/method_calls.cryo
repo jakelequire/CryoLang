@@ -6,9 +6,9 @@
 /// seen on the receiver's type.  Its own are asked before any a trait gives
 /// it, and the arguments choose among several (`MethodRules.binds`).
 ///
-/// A receiver of a type parameter has the methods its bounds give it.  What
-/// else only a trait answers waits: a trait object, a fixed array, a method
-/// reached through `Deref`, and one an implementation for every type gives.
+/// A receiver of a type parameter has the methods its bounds give it, and
+/// one whose type has none of the name those of what its `Deref` reads.  A
+/// method an implementation for every type gives waits.
 
 namespace compiler::typeck::method_calls;
 
@@ -123,12 +123,19 @@ type enum MethodChoice {
 type struct CheckedReceiver {
     expression: HirExpressionId;
     given:      TypeRef;
-    /// The type of the value the method is called on.
+    /// The type of the value the method is called on, and the steps to it.
     value:      TypeRef;
+    steps:      [Adjustment];
 }
 
 implement struct BodyChecker {
     method_refusals(&this) -> MethodRefusals { return MethodRefusals { ctx: this.ctx, checker: this.checker }; }
+
+    /// `expression`, of type `given`, as the receiver of a method called on
+    /// the value of type `value` it leads to.
+    receiver_of(&this, expression: HirExpressionId, given: TypeRef, value: TypeRef) -> CheckedReceiver {
+        return CheckedReceiver { expression: expression, given: given, value: value, steps: this.steps_to(given, value) };
+    }
 
     /// Check the method call `id`, where a value of type `expected` is
     /// expected.
@@ -143,21 +150,37 @@ implement struct BodyChecker {
             this.members().beyond_one_pointer(given, pointers, this.owner.expression(call.receiver).span);
             return TypeRef::invalid();
         }
-        const receiver: CheckedReceiver = CheckedReceiver {
-            expression: call.receiver, given: given, value: this.checker.behind_indirections(given),
-        };
+        mut receiver: CheckedReceiver = this.receiver_of(call.receiver, given, this.checker.behind_indirections(given));
+        match (this.ctx.type_arena.kind_of(receiver.value)) {
+            TypeKind::GenericParam | TypeKind::AssocProjection => { return this.call_through_bounds(id, call, &receiver, expected); }
+            TypeKind::Object                                   => { return this.call_through_object(id, call, &receiver); }
+            TypeKind::Array                                    => { return this.call_on_array(id, call, &receiver, expected); }
+            _                                                  => { }
+        }
+        if (!this.has_known_methods(&receiver, call.method.name)) { return this.wait(id, "method call"); }
+        match (this.having_member(receiver.value, call.method.name, true)) {
+            Option::Some(reached) => {
+                receiver.value = reached.value;
+                receiver.steps.append(&reached.steps);
+            }
+            Option::None => { return this.wait(id, "method call"); }
+        }
+        return this.call_on_value(id, call, &receiver, expected);
+    }
+
+    /// Check the method call `id` on `receiver`, whose methods are those its
+    /// type's declarations give it.
+    call_on_value(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, expected: TypeRef) -> TypeRef {
         const name: SymbolStr = call.method.name;
-        if (this.is_bounded_subject(receiver.value)) { return this.call_through_bounds(id, call, &receiver, expected); }
-        if (!this.has_known_methods(&receiver, name)) { return this.wait(id, "method call"); }
         const owner: TypeRef = this.method_owner(receiver.value);
-        if (!owner.is_valid()) { return this.no_method(id, call, &receiver, owner, false); }
-        if (this.ctx.decl_index.method_signature_waits(owner, name)) { return this.wait(id, "method call"); }
+        if (!owner.is_valid()) { return this.no_method(id, call, receiver, owner, false); }
+        if (!this.has_declared_methods(receiver.value) || this.ctx.decl_index.method_signature_waits(owner, name)) { return this.wait(id, "method call"); }
         const named: NamedMethods = this.methods_named(receiver.value, owner, name, call.required_trait, &[]);
         if (named.own.is_empty() && named.given.is_empty()) {
             if (named.is_partial) { return this.wait(id, "method call"); }
-            return this.no_method(id, call, &receiver, owner, named.has_static);
+            return this.no_method(id, call, receiver, owner, named.has_static);
         }
-        return this.call_of_method(id, call, &receiver, &named, expected);
+        return this.call_of_method(id, call, receiver, &named, expected);
     }
 
     /// Whether the methods named `name` of `receiver` are those its type's
@@ -325,6 +348,7 @@ implement struct BodyChecker {
                 arguments = this.ctx.type_resolver.settled(&this.head_arguments(entry), &seen);
             }
             CalledFunction::Required(_, position) => { arguments = this.trait_arguments_by(position, declared_in); }
+            _                                     => { return Option::None; }
         }
         if (is_of_trait) { seen = this.as_required(declared_in, value, &arguments); }
         const method: &HirOwner = this.program.owner(id);
@@ -402,18 +426,21 @@ implement struct BodyChecker {
         return false;
     }
 
-    /// Whether some trait of the program declares a method `name`.
-    private is_of_some_trait(&this, name: SymbolStr) -> boolean {
+    /// The traits of the program that declare a method `name`.
+    private traits_declaring(&this, name: SymbolStr) -> [DefId] {
+        mut declaring: [DefId] = [];
         for (mut i: i64 = 0; i < this.program.modules().length(); i++) {
             const items: &[OwnerId] = &this.program.modules()[i].items;
             for (mut k: i64 = 0; k < items.length(); k++) {
                 match (&this.program.owner(items[k]).item.kind) {
-                    HirItemKind::Trait(_) => { if (this.declares(items[k], name)) { return true; } }
-                    _                     => { }
+                    HirItemKind::Trait(_) => {
+                        if (this.declares(items[k], name)) { declaring.push(this.program.owner(items[k]).item.definition); }
+                    }
+                    _ => { }
                 }
             }
         }
-        return false;
+        return declaring;
     }
 
     // ---- The method called ----
@@ -755,7 +782,10 @@ implement struct BodyChecker {
     /// `span`, takes: the value itself, or its address, which must be one to
     /// write through where the method writes its receiver.
     receive(mut &this, receiver: &CheckedReceiver, called: &CalledFunction, span: SourceSpan) -> void {
+        const id: HirExpressionId = receiver.expression;
+        this.record_steps(id, &receiver.steps);
         mut steps: [Adjustment] = [];
+        const is_object: boolean = this.ctx.type_arena.kind_of(receiver.value) == TypeKind::Object;
         match (this.declaration_called(called)) {
             Option::Some(written) => {
                 match (&written.item.kind) {
@@ -763,23 +793,26 @@ implement struct BodyChecker {
                         if (signature.receiver == ReceiverForm::ByReference) {
                             const writes: boolean = written.local(signature.parameters[0].local).mutable;
                             if (writes) {
-                                match (this.access_within(receiver.expression)) {
+                                match (this.access_within(id)) {
                                     PlaceAccess::ReadOnly(cause, by) => {
                                         // One that a bound gives is not judged.
                                         match (called) {
-                                            CalledFunction::Declared(_)    => { this.places().call(cause, &this.deciding_expression(by), span); }
-                                            CalledFunction::Required(_, _) => { this.wait(receiver.expression, "borrow for writing"); }
+                                            CalledFunction::Required(_, _) => { this.wait(id, "borrow for writing"); }
+                                            _                              => { this.places().call(cause, &this.deciding_expression(by), span); }
                                         }
                                     }
                                     PlaceAccess::Writable => { }
                                 }
-                                this.write_through(receiver.expression);
+                                if (!this.is_read_by_deref(id) || this.write_by_deref(id)) { this.write_through(id); }
                             }
-                            steps.push(Adjustment {
-                                step:  AdjustmentStep::Borrow(BorrowOrigin::Receiver),
-                                gives: this.ctx.type_arena.get_reference_to(receiver.value,
-                                    if (writes) { RefMutability::Mutable } else { RefMutability::Immutable }),
-                            });
+                            // An object holds the address the method takes.
+                            if (!is_object) {
+                                steps.push(Adjustment {
+                                    step:  AdjustmentStep::Borrow(BorrowOrigin::Receiver),
+                                    gives: this.ctx.type_arena.get_reference_to(receiver.value,
+                                        if (writes) { RefMutability::Mutable } else { RefMutability::Immutable }),
+                                });
+                            }
                         }
                     }
                     _ => { }
@@ -787,9 +820,9 @@ implement struct BodyChecker {
             }
             Option::None => { }
         }
-        mut whole: [Adjustment] = this.steps_to(this.results.type_of(receiver.expression), receiver.value);
+        mut whole: [Adjustment] = this.steps_of(id);
         whole.append(&steps);
-        if (!whole.is_empty()) { this.results.adjustments.insert(receiver.expression.index, whole); }
+        this.record_steps(id, &whole);
     }
 
     // ---- No method of the name ----
@@ -797,7 +830,7 @@ implement struct BodyChecker {
     /// Check `id`, a call of a name that is no method of the type of
     /// `receiver`, which has its methods from `owner`: of the function its
     /// field of the name holds, or refused.
-    private no_method(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, owner: TypeRef, is_static: boolean) -> TypeRef {
+    no_method(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, owner: TypeRef, is_static: boolean) -> TypeRef {
         const name: SymbolStr = call.method.name;
         if (call.required_trait.is_valid()) { return this.wait(id, "method call"); }
         match (StructShape::of(this.ctx, receiver.value)) {
@@ -809,10 +842,7 @@ implement struct BodyChecker {
             Option::None => { }
         }
         const is_refused: boolean = owner.is_valid() && this.ctx.decl_index.method_signature_refused(owner, name);
-        if (this.given_to_every_type(name) || this.dereferences(receiver.value)
-                || (!is_refused && !is_static && this.is_of_some_trait(name))) {
-            return this.wait(id, "method call");
-        }
+        if (this.given_to_every_type(name)) { return this.wait(id, "method call"); }
         // A call with an argument that was refused is that argument's
         // failure.
         const waiting: i64 = this.results.waiting.length();
@@ -829,9 +859,12 @@ implement struct BodyChecker {
         } else if (!owner.is_valid()) {
             this.ctx.emit_diagnostic(refusals.undefined(name, receiver.value, span));
         } else {
+            const declaring: [DefId] = this.traits_declaring(name);
             const known: MissingMethod = if (this.is_of_text(receiver.value, name)) {
                 MissingMethod::OfText(this.place_text(receiver.expression), this.is_local(receiver.expression))
-            } else { MissingMethod::Unknown(this.member_names(receiver.value, owner)) };
+            } else {
+                if (declaring.is_empty()) { MissingMethod::Unknown(this.member_names(receiver.value, owner)) } else { MissingMethod::OfTrait(declaring[0]) }
+            };
             this.ctx.emit_diagnostic(refusals.missing(name, receiver.value, &known, span));
         }
         return TypeRef::invalid();
@@ -850,7 +883,7 @@ implement struct BodyChecker {
             return TypeRef::invalid();
         }
         this.results.members.insert(id.index, MemberAnswer::Field(position));
-        this.reach(receiver.expression, receiver.given, receiver.value);
+        this.record_steps(receiver.expression, &receiver.steps);
         const given: [TypeRef] = this.arguments_for(&call.arguments, &function_.param_types);
         if (!this.calls().count(&this.written_call(id, &call.arguments), "the called field", function_)) {
             for (mut i: i64 = 0; i < function_.param_types.length(); i++) {
@@ -910,12 +943,12 @@ implement struct BodyChecker {
     }
 
     /// What the call `id` calls: the receiver and the method's name.
-    private callee_span(&this, id: HirExpressionId, call: &HirMethodCall) -> SourceSpan {
+    callee_span(&this, id: HirExpressionId, call: &HirMethodCall) -> SourceSpan {
         return SourceSpan::covering(this.owner.expression(call.receiver).span, this.method_name_span(id, call));
     }
 
     /// The call `id` as a refusal of it needs it.
-    private written_method_call(&this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver) -> WrittenMethodCall {
+    written_method_call(&this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver) -> WrittenMethodCall {
         mut arguments: [SourceSpan] = [];
         for (mut i: i64 = 0; i < call.arguments.length(); i++) { arguments.push(this.owner.expression(call.arguments[i]).span); }
         return WrittenMethodCall {

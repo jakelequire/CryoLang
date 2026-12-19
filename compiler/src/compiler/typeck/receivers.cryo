@@ -1,0 +1,360 @@
+/// What a member or a method is taken of where that is not what the value
+/// leads to: the target its `Deref` reads, the trait object it is, and the
+/// slice a fixed array lends.
+///
+/// A name its type does not have is looked for on the `Deref` target, and on
+/// that one's, and the reads are recorded as steps of the value.  What is
+/// reached so is a place, as writable as the value, and writing it makes the
+/// reads `DerefMutable`'s.
+
+namespace compiler::typeck::receivers;
+
+import compiler::ast::declaration::{ ReceiverForm };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::{ HirExpressionId, HirItemKind, HirMethodCall, HirSignature };
+import compiler::resolver::{ DefId, LangItem, SymbolStr };
+import compiler::thir::expression::{ BorrowOrigin };
+import compiler::typeck::{
+    Adjustment, AdjustmentStep, BodyChecker, CalledFunction, CheckedReceiver, MethodCandidate, ObjectMethodRefusals, OfferedMethod, PlaceAccess,
+    ReadOnlyCause, StructShape, TraitAnswer, TraitMethod,
+};
+import compiler::types::{ FunctionType, GenericRegistry, MethodInfo, ObjectType, RefMutability, TypeArena, TypeKind, TypeRef };
+
+/// What a value leads to, by `steps` from it.
+type struct ReachedValue {
+    value: TypeRef;
+    steps: [Adjustment];
+}
+
+/// How writable a place behind a `Deref` target is, where the target is an
+/// indirection.
+type struct TargetBehind {
+    access:  PlaceAccess<HirExpressionId>;
+    /// The type `deref` gives where the target is read.
+    read_as: TypeRef;
+}
+
+/// How `Deref` reads out of a value.
+type enum DerefAnswer {
+    /// By these steps, the last of which gives the target.
+    Reads([Adjustment]);
+    /// A bound, or a conversion a trait makes, says it.
+    Waits;
+    /// Its type does not implement `Deref`.
+    None;
+}
+
+implement struct BodyChecker {
+    // ---- Through Deref ----
+
+    /// The steps from a value of type `value` to its `Deref` target.
+    read_by_deref(&this, value: TypeRef) -> DerefAnswer {
+        return match (this.method_of_item(LangItem::DerefDeref, value, &[], &[], &[])) {
+            TraitAnswer::Method(method) => {
+                const made: TypeRef = this.signature_rules().function(method.signature).return_type;
+                DerefAnswer::Reads([
+                    Adjustment {
+                        step: AdjustmentStep::Borrow(BorrowOrigin::Receiver), gives: this.ctx.type_arena.get_reference_to(value, RefMutability::Immutable),
+                    },
+                    Adjustment { step: AdjustmentStep::Call(method.called), gives: made },
+                    Adjustment { step: AdjustmentStep::Dereference, gives: this.checker.peel_indirection(made) },
+                ])
+            }
+            TraitAnswer::Waits => { DerefAnswer::Waits }
+            TraitAnswer::None  => { DerefAnswer::None }
+        };
+    }
+
+    /// Whether a value of type `value` has a field or a method `name` of its
+    /// own, one that is called where `is_called`.
+    private has_member(&this, value: TypeRef, name: SymbolStr, is_called: boolean) -> boolean {
+        const owner: TypeRef = this.method_owner(value);
+        if (owner.is_valid() && this.ctx.decl_index.has_method_named(owner, name)) { return true; }
+        return match (StructShape::of(this.ctx, value)) {
+            Option::Some(shape) => {
+                const position: i64 = shape.position(name);
+                if (position < 0) { return this.writes_field(&shape, name); }
+                const held: TypeRef = this.called_as(shape.field_type(this.ctx, position));
+                !is_called || this.is_unsettled(held) || this.signature_rules().function(held) != null
+            }
+            Option::None => { false }
+        };
+    }
+
+    /// What has the member `name` of a value of type `value`, one that is
+    /// called where `is_called`: the value itself, or the nearest it reads
+    /// through `Deref` that has it.  Itself where neither does; none where
+    /// that is not decided here.
+    having_member(&this, value: TypeRef, name: SymbolStr, is_called: boolean) -> Option<ReachedValue> {
+        const most_reads: i64 = 6;
+        mut reached: ReachedValue = ReachedValue { value: value, steps: [] };
+        for (mut i: i64 = 0; i <= most_reads; i++) {
+            if (this.has_member(reached.value, name, is_called)) { return Option::Some(reached); }
+            if (!this.is_of_declared_kind(reached.value) || !this.dereferences(reached.value)) { break; }
+            match (this.read_by_deref(reached.value)) {
+                DerefAnswer::Reads(steps) => {
+                    const target: TypeRef = steps[steps.length() - 1].gives;
+                    reached.value = this.checker.behind_indirections(target);
+                    reached.steps.append(&steps);
+                    reached.steps.append(&this.steps_to(target, reached.value));
+                }
+                DerefAnswer::Waits => { return Option::None; }
+                DerefAnswer::None  => { break; }
+            }
+        }
+        return Option::Some(ReachedValue { value: value, steps: [] });
+    }
+
+    /// The steps recorded of `id`.
+    steps_of(&this, id: HirExpressionId) -> [Adjustment] {
+        mut steps: [Adjustment] = [];
+        match (this.results.adjustments.get_reference(&id.index)) {
+            Option::Some(recorded) => { steps.append(recorded); }
+            Option::None           => { }
+        }
+        return steps;
+    }
+
+    /// Record `steps` as those made of the value of `id`, in place of any.
+    record_steps(mut &this, id: HirExpressionId, steps: &[Adjustment]) -> void {
+        if (steps.is_empty()) {
+            this.results.adjustments.remove(&id.index);
+            return;
+        }
+        mut recorded: [Adjustment] = [];
+        recorded.append(steps);
+        this.results.adjustments.insert(id.index, recorded);
+    }
+
+    /// Whether the step at `position` of `steps` is a call of a method of
+    /// `Deref` or of `DerefMutable`.
+    private static is_call(steps: &[Adjustment], position: i64) -> boolean {
+        return position >= 0 && match (&steps[position].step) {
+            AdjustmentStep::Call(_) => { true }
+            _                       => { false }
+        };
+    }
+
+    /// Whether a member of `id` is one of what its `Deref` reads.
+    is_read_by_deref(&this, id: HirExpressionId) -> boolean {
+        const steps: [Adjustment] = this.steps_of(id);
+        for (mut i: i64 = 0; i < steps.length(); i++) { if (BodyChecker::is_call(&steps, i)) { return true; } }
+        return false;
+    }
+
+    /// What the last `Deref` target of `id` that is an indirection decides
+    /// about a place behind it; none where none is one.
+    target_behind(&this, id: HirExpressionId) -> Option<TargetBehind> {
+        const steps: [Adjustment] = this.steps_of(id);
+        for (mut i: i64 = steps.length() - 1; i > 0; i--) {
+            if (!BodyChecker::is_call(&steps, i - 1)) { continue; }
+            match (PlaceAccess::<HirExpressionId>::through(this.ctx.type_arena, steps[i].gives, id, false)) {
+                Option::Some(access) => { return Option::Some(TargetBehind { access: access, read_as: steps[i - 1].gives }); }
+                Option::None         => { }
+            }
+        }
+        return Option::None;
+    }
+
+    /// Make each read through `Deref` on the way from `id` to a member that
+    /// is written one through `DerefMutable`; whether what is before them is
+    /// written too.  What a pointer or a reference leads to is written
+    /// through that.
+    write_by_deref(mut &this, id: HirExpressionId) -> boolean {
+        if (!this.is_read_by_deref(id)) { return this.indirection(id).is_none(); }
+        if (!this.access_within(id).is_writable()) { return false; }
+        mut steps: [Adjustment] = this.steps_of(id);
+        mut is_whole: boolean = true;
+        mut i: i64 = steps.length() - 1;
+        while (i >= 0) {
+            if (!BodyChecker::is_call(&steps, i - 1)) {
+                is_whole = false;
+                break;
+            }
+            const value: TypeRef = this.checker.peel_indirection(steps[i - 2].gives);
+            match (this.method_of_item(LangItem::DerefMutableDerefMutable, value, &[], &[], &[])) {
+                TraitAnswer::Method(method) => {
+                    steps[i - 2].gives = this.ctx.type_arena.get_reference_to(value, RefMutability::Mutable);
+                    steps[i - 1] = Adjustment {
+                        step: AdjustmentStep::Call(method.called), gives: this.signature_rules().function(method.signature).return_type,
+                    };
+                }
+                TraitAnswer::Waits => { this.wait(id, "write through a method"); }
+                TraitAnswer::None  => {
+                    this.operators().not_written_through("*", value, LangItem::DerefMutable, this.owner.expression(id).span);
+                }
+            }
+            i -= 3;
+        }
+        this.record_steps(id, &steps);
+        return is_whole;
+    }
+
+    // ---- Through a trait object ----
+
+    /// Check `id`, the call `call` on `receiver`, a trait object: of the
+    /// method its table holds for the nearest declaration of the name among
+    /// the object's trait and those it inherits.
+    call_through_object(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver) -> TypeRef {
+        const object: ObjectType* = this.ctx.type_arena.lookup(receiver.value).as_object();
+        const name: SymbolStr = call.method.name;
+        const span: SourceSpan = this.method_name_span(id, call);
+        const refusals: ObjectMethodRefusals = ObjectMethodRefusals { ctx: this.ctx, object: receiver.value };
+        const declared: [TraitMethod] = this.methods_of_trait(object.trait_def, name, call.required_trait);
+        const several: [TraitMethod] = this.unshadowed(&declared);
+        if (several.length() != 1) {
+            this.arguments_for(&call.arguments, &[]);
+            if (!several.is_empty()) {
+                mut offered: [OfferedMethod] = [];
+                for (mut i: i64 = 0; i < several.length(); i++) {
+                    offered.push(OfferedMethod { given_by: several[i].declared_in, declared: this.program.owner(several[i].method).item.name_span });
+                }
+                refusals.declared_by_several(name, &offered, this.method_refusals().arguments_text(&this.written_method_call(id, call, receiver)),
+                    this.callee_span(id, call), this.owner.expression(id).span);
+            } else if (call.required_trait.is_valid() && !this.methods_of_trait(object.trait_def, name, DefId::invalid()).is_empty()) {
+                refusals.not_inherited(call.required_trait, object.trait_def, span);
+            } else { refusals.not_declared(name, span); }
+            return TypeRef::invalid();
+        }
+        return match (&this.program.owner(several[0].method).item.kind) {
+            HirItemKind::Function(signature) => { this.call_by_table(id, call, receiver, &several[0], &signature, &refusals) }
+            _                                => { this.wait(id, "method call") }
+        };
+    }
+
+    /// Those of `declared` that the method of no other of them shadows.
+    private unshadowed(&this, declared: &[TraitMethod]) -> [TraitMethod] {
+        mut declaring: [DefId] = [];
+        mut reached: [[DefId]] = [];
+        for (mut i: i64 = 0; i < declared.length(); i++) {
+            declaring.push(declared[i].declared_in);
+            reached.push(this.traits().recorded_traits_from(declared[i].declared_in));
+        }
+        const nearest: [i64] = ObjectMethodRefusals::nearest(&declaring, &reached);
+        mut unshadowed: [TraitMethod] = [];
+        for (mut i: i64 = 0; i < nearest.length(); i++) { unshadowed.push(declared[nearest[i]]); }
+        return unshadowed;
+    }
+
+    /// `call_through_object`, of `method`, written with `signature`.
+    private call_by_table(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, method: &TraitMethod,
+                          signature: &HirSignature, refusals: &ObjectMethodRefusals) -> TypeRef {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const object: ObjectType* = arena.lookup(receiver.value).as_object();
+        const name: SymbolStr = call.method.name;
+        const span: SourceSpan = this.method_name_span(id, call);
+        const recorded: MethodInfo* = this.recorded_method(method.declared_in, name);
+        if (recorded == null) { return this.wait(id, "method call"); }
+        const written: FunctionType* = this.signature_rules().function(recorded.function_type);
+        const reason: string = GenericRegistry::kept_from_objects(arena, signature.receiver != ReceiverForm::NotReceiver,
+            signature.receiver == ReceiverForm::ByValue, !signature.generics.is_empty(), &written.param_types, written.return_type);
+        mut parameters: [TypeRef] = [];
+        mut is_bound: boolean = true;
+        for (mut i: i64 = 0; i < written.param_types.length(); i++) {
+            parameters.push(this.ctx.type_resolver.object_method_type(object, method.declared_in, written.param_types[i]));
+            if (arena.mentions_this(parameters[i])) { is_bound = false; }
+        }
+        const result: TypeRef = this.ctx.type_resolver.object_method_type(object, method.declared_in, written.return_type);
+        if (arena.mentions_this(result)) { is_bound = false; }
+        const is_callable: boolean = reason.length() == 0 && is_bound;
+        const given: [TypeRef] = this.arguments_for(&call.arguments, if (is_callable) { &parameters } else { &[] });
+        if (reason.length() > 0) {
+            refusals.unavailable(name, reason, span);
+            return TypeRef::invalid();
+        }
+        // A method with type parameters of its own is in no table, so any
+        // type argument written is one too many.
+        if (!call.method.arguments.is_empty()) {
+            this.type_arguments().excess(f"{this.ctx.resolve_str(this.ctx.defs.leaf_of(method.declared_in).spelling())}::{this.ctx.resolve_str(name)}".into_raw(),
+                0, call.method.arguments.length(), span);
+            return TypeRef::invalid();
+        }
+        const called: CalledFunction = CalledFunction::ThroughObject(this.program.owner(method.method).item.definition);
+        this.receive(receiver, &called, span);
+        if (!is_bound) {
+            refusals.unbound(name, method.declared_in, span);
+            return TypeRef::invalid();
+        }
+        const seen: FunctionType* = this.signature_rules().function(arena.get_function(result, &parameters, written.is_variadic));
+        if (this.calls().count(&this.written_call(id, &call.arguments), f"method `{this.ctx.resolve_str(name)}`".into_raw(), seen)) { return TypeRef::invalid(); }
+        this.give_arguments(&call.arguments, &given, &parameters);
+        this.results.functions.insert(id.index, called);
+        return result;
+    }
+
+    // ---- Of a fixed array ----
+
+    /// Check `id`, the call `call` on `receiver`, a fixed array: of one of
+    /// the two methods that lend its slice, or of a method the slice has for
+    /// it.
+    call_on_array(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, expected: TypeRef) -> TypeRef {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const name: SymbolStr = call.method.name;
+        // One behind a pointer, or behind two references, lends nothing.
+        const is_lent: boolean = receiver.given == receiver.value
+            || (arena.kind_of(receiver.given) == TypeKind::Reference && this.checker.peel_indirection(receiver.given) == receiver.value);
+        const is_writable: boolean = this.ctx.generic_registry.names_lang_method(name, LangItem::AsMutableSliceAsMutableSlice);
+        if (is_lent && (is_writable || this.ctx.generic_registry.names_lang_method(name, LangItem::AsSliceAsSlice))) {
+            return this.slice_of_array(id, call, receiver, is_writable);
+        }
+        if (!is_lent || !this.is_answered_by_slice(receiver.value, name)) { return this.no_method(id, call, receiver, TypeRef::invalid(), false); }
+        const slice: TypeRef = arena.slice_of(arena.lookup(receiver.value).as_array().element);
+        const lent: CheckedReceiver = CheckedReceiver {
+            expression: receiver.expression, given: receiver.given, value: slice, steps: this.lent_slice(receiver, slice, RefMutability::Immutable),
+        };
+        return this.call_on_value(id, call, &lent, expected);
+    }
+
+    /// The steps from `receiver`, a fixed array or a reference to one, to
+    /// the `slice` it lends.
+    private lent_slice(&this, receiver: &CheckedReceiver, slice: TypeRef, mutability: RefMutability) -> [Adjustment] {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        mut steps: [Adjustment] = [];
+        if (receiver.given == receiver.value) {
+            steps.push(Adjustment { step: AdjustmentStep::Borrow(BorrowOrigin::Receiver), gives: arena.get_reference_to(receiver.value, mutability) });
+        }
+        steps.push(Adjustment { step: AdjustmentStep::Slice, gives: arena.get_reference_to(slice, mutability) });
+        steps.push(Adjustment { step: AdjustmentStep::Dereference, gives: slice });
+        return steps;
+    }
+
+    /// Whether `name` is a method of a trait the fixed array `array` has
+    /// through the slice of its elements.
+    private is_answered_by_slice(&this, array: TypeRef, name: SymbolStr) -> boolean {
+        const traits: [DefId] = this.traits().traits_answered_through_slice();
+        for (mut i: i64 = 0; i < traits.length(); i++) {
+            if (this.method_declared_in(traits[i], name).is_some()) { return this.traits().type_implements_trait(array, traits[i], 0); }
+        }
+        return false;
+    }
+
+    /// Check `id`, a call of the method that lends the slice of `receiver`,
+    /// a fixed array or a reference to one: of writable elements where
+    /// `is_writable`, which a writable array alone lends.
+    private slice_of_array(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, is_writable: boolean) -> TypeRef {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        this.arguments_for(&call.arguments, &[]);
+        if (!call.arguments.is_empty()) {
+            this.calls().wrong_count(&this.written_call(id, &call.arguments), f"method `{this.ctx.resolve_str(call.method.name)}`".into_raw(), 0, false, &[]);
+            return TypeRef::invalid();
+        }
+        if (is_writable) {
+            match (this.access_within(receiver.expression)) {
+                PlaceAccess::ReadOnly(cause, by) => {
+                    this.places().borrow(cause, &this.deciding_expression(by), this.method_name_span(id, call));
+                    return TypeRef::invalid();
+                }
+                PlaceAccess::Writable => { if (receiver.given == receiver.value) { this.write_through(receiver.expression); } }
+            }
+        }
+        const mutability: RefMutability = if (is_writable) { RefMutability::Mutable } else { RefMutability::Immutable };
+        const slice: TypeRef = arena.slice_of(arena.lookup(receiver.value).as_array().element);
+        mut steps: [Adjustment] = this.lent_slice(receiver, slice, mutability);
+        const lent: TypeRef = steps[steps.length() - 2].gives;
+        steps.pop();
+        this.record_steps(receiver.expression, &steps);
+        const item: LangItem = if (is_writable) { LangItem::AsMutableSliceAsMutableSlice } else { LangItem::AsSliceAsSlice };
+        this.results.functions.insert(id.index, CalledFunction::OfArray(this.ctx.generic_registry.wellknown(item)));
+        return lent;
+    }
+}

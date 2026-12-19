@@ -62,6 +62,7 @@ import compiler::ast::expression::{
 };
 import compiler::lex::{ Token, TokenType };
 import compiler::sema::sema::{ TraitConversionOutcome, SemaVisitor };
+import compiler::typeck::{ ObjectMethodRefusals };
 import compiler::typeck::formats::{ FormatArgument, FormatCheck };
 import compiler::typeck::methods::{ MethodRefusals, MethodRules, MissingMethod, OfferedImplementation, OfferedMethod, WrittenMethodCall };
 import compiler::typeck::places::{ PlaceAccess, ReadOnlyCause };
@@ -5510,16 +5511,12 @@ type struct CallResolver {
     resolve_object_call(mut &this, visitor: mut SemaVisitor*, call_e: ExpressionNode*, call: mut CallExpr*,
                         member: mut MemberAccessExpr*, receiver: TypeRef) -> TypeRef {
         const object: ObjectType* = this.arena.lookup(receiver).as_object();
-        const receiver_shown: string = this.ctx.type_resolver.message_display(receiver);
+        const refusals: ObjectMethodRefusals = ObjectMethodRefusals { ctx: this.ctx, object: receiver };
         const registry: GenericRegistry* = this.ctx.generic_registry;
         const at: SourceSpan = if (member.member_span.has_location()) { member.member_span } else { call.callee.span };
         const members: [TraitMember] = registry.trait_members_declaring(object.trait_def, member.member);
         if (members.length() == 0) {
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
-                fmt::format("no method named `%s` can be called on `%s`",
-                    this.intern.resolve(member.member), receiver_shown));
-            d = d.at(at);
-            this.ctx.emit_diagnostic(d);
+            refusals.not_declared(member.member, at);
             return TypeRef::invalid();
         }
         // The trait the call names - its path's, `Debug::fmt(obj, f)` - is
@@ -5529,55 +5526,25 @@ type struct CallResolver {
         // two supertraits' - are a tie only the path form chooses between,
         // since an object's concrete type, whose implementations might, is
         // not known.
-        // `inherits[j][k]`: member j's trait inherits member k's, so j's
-        // declaration shadows k's - unless k's inherits j's too, a cycle in
-        // which neither is nearer.
-        mut inherits: [[boolean]] = [];
-        for (mut j: i64 = 0; j < members.length(); j++) {
-            const chain: [DefId] = registry.trait_and_supertraits(members[j].trait_def);
-            mut row: [boolean] = [];
-            for (mut k: i64 = 0; k < members.length(); k++) {
-                mut reaches: boolean = false;
-                for (mut i: i64 = 1; i < chain.length(); i++) {
-                    if (chain[i] == members[k].trait_def) { reaches = true; }
-                }
-                row.push(reaches);
-            }
-            inherits.push(row);
+        mut traits: [DefId] = [];
+        mut reached: [[DefId]] = [];
+        for (mut i: i64 = 0; i < members.length(); i++) {
+            traits.push(members[i].trait_def);
+            reached.push(registry.trait_and_supertraits(members[i].trait_def));
         }
-        mut nearest: [i64] = [];
-        for (mut k: i64 = 0; k < members.length(); k++) {
-            mut shadowed: boolean = false;
-            for (mut j: i64 = 0; j < members.length(); j++) {
-                if (inherits[j][k] && !inherits[k][j]) { shadowed = true; }
-            }
-            if (!shadowed) { nearest.push(k); }
-        }
+        const nearest: [i64] = ObjectMethodRefusals::nearest(&traits, &reached);
         mut chosen: i64 = nearest[0];
         if (!member.resolved_trait.is_valid() && nearest.length() > 1) {
-            const leaf: string = this.intern.resolve(member.member);
             const written: WrittenMethodCall = this.written_method_call(call, member);
-            const args_text: string = this.diag.methods().arguments_text(&written);
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0156_AMBIGUOUS_TRAIT_METHOD,
-                fmt::format("`%s` is declared by more than one trait `%s` has", leaf, receiver_shown));
-            d = d.at_with_label(call.callee.span, fmt::format("which `%s` is meant here is ambiguous", leaf));
-            mut choices: string = "";
-            mut forms: string = "";
-            for (mut n: i64 = 0; n < nearest.length(); n++) {
-                const k: i64 = nearest[n];
-                const trait_leaf: string = this.intern.shown(this.ctx.defs.leaf_of(members[k].trait_def));
-                const declared: DeclarationNode* = registry.get_trait_decl(members[k].trait_def).methods[members[k].slot];
-                const note: string = fmt::format("candidate #%d: `%s::%s`", (n as i32) + 1, trait_leaf, leaf).into_raw();
-                d = if (declared.has_name_span()) { d.with_note_at(note, declared.name_span) } else { d.with_note(note) };
-                choices = if (n == 0) { trait_leaf } else { choices + " or " + trait_leaf };
-                const form: string = fmt::format("`%s::%s(%s)`", trait_leaf, leaf, args_text).into_raw();
-                forms = if (n == 0) { form } else { forms + " or " + form };
+            mut offered: [OfferedMethod] = [];
+            for (mut i: i64 = 0; i < nearest.length(); i++) {
+                const of: TraitMember = members[nearest[i]];
+                const declared: DeclarationNode* = registry.get_trait_decl(of.trait_def).methods[of.slot];
+                offered.push(OfferedMethod {
+                    given_by: of.trait_def, declared: if (declared.has_name_span()) { declared.name_span } else { SourceSpan::none() },
+                });
             }
-            d = d.help(fmt::format("name the trait the call is meant through: %s", forms));
-            d = d.suggest(Suggestion::single(call_e.span,
-                fmt::format("<%s>::%s(%s)", choices, leaf, args_text).into_raw(),
-                "call it through the path of the trait meant", Applicability::HasPlaceholders));
-            this.ctx.emit_diagnostic(d);
+            refusals.declared_by_several(member.member, &offered, this.diag.methods().arguments_text(&written), call.callee.span, call_e.span);
             return TypeRef::invalid();
         }
         if (member.resolved_trait.is_valid()) {
@@ -5586,13 +5553,7 @@ type struct CallResolver {
                 if (members[k].trait_def == member.resolved_trait) { chosen = k; }
             }
             if (chosen < 0) {
-                const named_leaf: string = this.intern.shown(this.ctx.defs.leaf_of(member.resolved_trait));
-                mut d: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
-                    fmt::format("`%s` does not implement `%s`", receiver_shown, named_leaf));
-                d = d.at_with_label(at, fmt::format("`%s` is not `%s` or a trait it inherits from",
-                    named_leaf, this.intern.shown(this.ctx.defs.leaf_of(object.trait_def))));
-                d = d.help("an object has the methods of its own trait and of the traits that trait inherits from; name one of those");
-                this.ctx.emit_diagnostic(d);
+                refusals.not_inherited(member.resolved_trait, object.trait_def, at);
                 return TypeRef::invalid();
             }
         }
@@ -5601,12 +5562,7 @@ type struct CallResolver {
         const method: DeclarationNode* = registry.get_trait_decl(declaring).methods[slot];
         const reason: string = registry.method_object_unavailable(method);
         if (reason.length() > 0) {
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0314_OBJECT_METHOD_UNAVAILABLE,
-                fmt::format("`%s` cannot be called through `%s`",
-                    this.intern.resolve(member.member), receiver_shown));
-            d = d.at(at);
-            d = d.with_note(reason);
-            this.ctx.emit_diagnostic(d);
+            refusals.unavailable(member.member, reason, at);
             return TypeRef::invalid();
         }
         // A method with type parameters of its own is unavailable above, so
@@ -5638,14 +5594,7 @@ type struct CallResolver {
             if (this.arena.mentions_this(params[i])) { unbound = true; }
         }
         if (unbound) {
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0314_OBJECT_METHOD_UNAVAILABLE,
-                fmt::format("`%s` cannot be called through `%s`",
-                    this.intern.resolve(member.member), receiver_shown));
-            d = d.at(at);
-            d = d.with_note(fmt::format("its signature names an associated type of `%s` that `%s` does not bind",
-                this.intern.resolve(this.ctx.defs.leaf_of(declaring).spelling()),
-                receiver_shown));
-            this.ctx.emit_diagnostic(d);
+            refusals.unbound(member.member, declaring, at);
             return TypeRef::invalid();
         }
         member.set_resolved_trait_item(declaring, slot);

@@ -1,0 +1,94 @@
+/// Which method a call through a trait object is of, where its trait and
+/// those it inherits declare several of the name, and the refusals of such a
+/// call.  Asked by the check of each body on the tree and by the one on HIR.
+
+namespace compiler::typeck::object_methods;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Applicability, Suggestion };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::resolver::{ DefId, SymbolStr };
+import compiler::typeck::{ OfferedMethod };
+import compiler::types::{ TypeRef };
+import std::collections::string::{ String };
+
+type struct ObjectMethodRefusals {
+    ctx:    mut CompilationContext*;
+    /// The type of the object called through.
+    object: TypeRef;
+
+    /// The positions of those of `declaring`, traits that declare a method
+    /// of one name, that no other of them shadows: a trait's shadows those
+    /// of the traits it inherits, which `reached` gives for each, itself
+    /// first.  Of two that inherit each other neither is nearer.
+    static nearest(declaring: &[DefId], reached: &[[DefId]]) -> [i64] {
+        mut nearest: [i64] = [];
+        for (mut i: i64 = 0; i < declaring.length(); i++) {
+            mut is_shadowed: boolean = false;
+            for (mut k: i64 = 0; k < declaring.length(); k++) {
+                if (k != i && reached[k].contains(&declaring[i]) && !reached[i].contains(&declaring[k])) { is_shadowed = true; }
+            }
+            if (!is_shadowed) { nearest.push(i); }
+        }
+        return nearest;
+    }
+
+    private shown(&this) -> string { return this.ctx.type_resolver.message_display(this.object); }
+
+    private trait_shown(&this, definition: DefId) -> string { return this.ctx.intern_table.shown(this.ctx.defs.leaf_of(definition)); }
+
+    private refuse(&this, diag: Diagnostic) -> void { this.ctx.emit_diagnostic(diag); }
+
+    /// Refuse (E0358) a call at `span` of `name`, which no trait of the
+    /// object declares.
+    not_declared(&this, name: SymbolStr, span: SourceSpan) -> void {
+        this.refuse(Diagnostic::error(ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
+            f"no method named `{this.ctx.resolve_str(name)}` can be called on `{this.shown()}`").at(span));
+    }
+
+    /// Refuse (E0156) the call at `span`, whose callee is at `callee`, of
+    /// `name`, which each of `offered` declares and none shadows.
+    /// `arguments` are those the path of each takes.
+    declared_by_several(&this, name: SymbolStr, offered: &[OfferedMethod], arguments: string, callee: SourceSpan, span: SourceSpan) -> void {
+        const leaf: string = this.ctx.resolve_str(name);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0156_AMBIGUOUS_TRAIT_METHOD,
+            f"`{leaf}` is declared by more than one trait `{this.shown()}` has").at_with_label(callee, f"which `{leaf}` is meant here is ambiguous");
+        mut choices: [string] = [];
+        mut forms: [string] = [];
+        for (mut i: i64 = 0; i < offered.length(); i++) {
+            const declaring: string = this.trait_shown(offered[i].given_by);
+            const note: string = f"candidate #{i + 1}: `{declaring}::{leaf}`".into_raw();
+            diag = if (offered[i].declared.has_location()) { diag.with_note_at(note, offered[i].declared) } else { diag.with_note(note) };
+            choices.push(declaring);
+            forms.push(f"`{declaring}::{leaf}({arguments})`".into_raw());
+        }
+        diag = diag.help(f"name the trait the call is meant through: {forms.join(" or ")}");
+        this.refuse(diag.suggest(Suggestion::single(span, f"<{choices.join(" or ")}>::{leaf}({arguments})".into_raw(),
+            "call it through the path of the trait meant", Applicability::HasPlaceholders)));
+    }
+
+    /// Refuse (E0306) a call at `span` through the path of `named`, which is
+    /// neither `own`, the object's trait, nor one that inherits.
+    not_inherited(&this, named: DefId, own: DefId, span: SourceSpan) -> void {
+        const leaf: string = this.trait_shown(named);
+        this.refuse(Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED, f"`{this.shown()}` does not implement `{leaf}`")
+            .at_with_label(span, f"`{leaf}` is not `{this.trait_shown(own)}` or a trait it inherits from")
+            .help("an object has the methods of its own trait and of the traits that trait inherits from; name one of those"));
+    }
+
+    /// Refuse (E0314) a call at `span` of `name`, which the object's table
+    /// does not hold, as `reason` says.
+    unavailable(&this, name: SymbolStr, reason: string, span: SourceSpan) -> void {
+        this.refuse(Diagnostic::error(ErrorCode::E0314_OBJECT_METHOD_UNAVAILABLE,
+            f"`{this.ctx.resolve_str(name)}` cannot be called through `{this.shown()}`").at(span).with_note(reason));
+    }
+
+    /// Refuse (E0314) a call at `span` of `name`, whose signature names an
+    /// associated type of `declaring` that the object does not bind.
+    unbound(&this, name: SymbolStr, declaring: DefId, span: SourceSpan) -> void {
+        const leaf: string = this.ctx.resolve_str(this.ctx.defs.leaf_of(declaring).spelling());
+        this.unavailable(name, f"its signature names an associated type of `{leaf}` that `{this.shown()}` does not bind".into_raw(), span);
+    }
+}

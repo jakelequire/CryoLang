@@ -17,7 +17,7 @@ import compiler::hir::{ HirExpressionId, HirItemKind, HirOwner };
 import compiler::resolver::{ DeclarationIndex, DefId, LangItem, OverloadId };
 import compiler::thir::expression::{ BorrowOrigin };
 import compiler::typeck::{
-    Adjustment, AdjustmentStep, BodyChecker, BoundPlace, CalledFunction, Coercion, MethodCandidate, MethodRules, ObjectRefusals, ObjectWanted,
+    Adjustment, AdjustmentStep, BodyChecker, BoundPlace, CalledFunction, Coercion, DerefAnswer, MethodCandidate, MethodRules, ObjectRefusals, ObjectWanted,
     ReadOnlyCause, TraitAnswer,
 };
 import compiler::types::{
@@ -124,7 +124,13 @@ implement struct BodyChecker {
         return match (how) {
             TraitConversion::Slice        => { this.lent_as_slice(value, from, to) }
             TraitConversion::Object       => { this.as_object(value, from, to) }
-            TraitConversion::Dereferenced => { this.read_by_deref(from, to) }
+            TraitConversion::Dereferenced => {
+                match (this.read_by_deref(from)) {
+                    DerefAnswer::Reads(steps) => { Coercion::Made(steps) }
+                    DerefAnswer::Waits        => { Coercion::Waits("read through deref") }
+                    DerefAnswer::None         => { Coercion::Mismatch }
+                }
+            }
         };
     }
 
@@ -156,34 +162,10 @@ implement struct BodyChecker {
         return if (this.add_steps(&steps, made, to)) { Coercion::Made(steps) } else { Coercion::Waits("slice view") };
     }
 
-    /// Read the value's `Deref` target out of it, a copy of it.
-    private read_by_deref(&this, from: TypeRef, to: TypeRef) -> Coercion {
-        return match (this.method_of_item(LangItem::DerefDeref, from, &[], &[], &[])) {
-            TraitAnswer::Method(method) => {
-                const made: TypeRef = this.signature_rules().function(method.signature).return_type;
-                return Coercion::Made([
-                    Adjustment {
-                        step: AdjustmentStep::Borrow(BorrowOrigin::Receiver), gives: this.ctx.type_arena.get_reference_to(from, RefMutability::Immutable),
-                    },
-                    Adjustment { step: AdjustmentStep::Call(method.called), gives: made },
-                    Adjustment { step: AdjustmentStep::Dereference, gives: to },
-                ]);
-            }
-            TraitAnswer::Waits => { Coercion::Waits("read through deref") }
-            TraitAnswer::None  => { Coercion::Mismatch }
-        };
-    }
-
-    /// The `![implicit]` function registered from the type `from` to `to`,
-    /// or to the generic type `to` is an instance of.
+    /// The `![implicit]` function registered from the type `from` to `to`.
     converter(&this, from: TypeRef, to: TypeRef) -> Option<OverloadId> {
         const declared: DeclarationIndex* = this.ctx.decl_index;
-        mut found: DefId = declared.lookup_implicit_converter(from, to);
-        if (!found.is_valid()) {
-            const base: TypeRef = this.ctx.type_arena.inst_generic_base(to);
-            if (base.is_valid()) { found = declared.lookup_implicit_converter(from, base); }
-        }
-        const entry: OverloadId = declared.entry_of_def(found);
+        const entry: OverloadId = declared.entry_of_def(declared.lookup_implicit_converter(from, to));
         return if (entry.is_valid()) { Option::Some(entry) } else { Option::None };
     }
 
