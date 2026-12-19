@@ -1,0 +1,302 @@
+/// The methods of the language's own traits that a body calls without
+/// writing a call: an operator, `[]` and `*` on a value whose type
+/// implements the trait, and the writes made through `[]` and `*`.
+///
+/// The method is found as one called by its name is, among those that trait
+/// alone gives the type, and is recorded under the expression it is called
+/// by.  `*` and `[]` give the place its result refers to, but a `[]` of a
+/// view gives the view; a comparison by `Ord` asks the operator's question
+/// of the order the method gives.
+
+namespace compiler::typeck::trait_methods;
+
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::{ HirExpressionId, HirExpressionKind };
+import compiler::lex::{ TokenType };
+import compiler::resolver::{ DefId, LangItem, OverloadId, SymbolStr };
+import compiler::thir::expression::{ BorrowOrigin };
+import compiler::typeck::{
+    Adjustment, AdjustmentStep, BodyChecker, CheckedReceiver, Coercion, MethodCandidate, MethodChoice, NamedMethods, OperatorTraitMap,
+};
+import compiler::types::{ RefMutability, TypeArena, TypeCheckResult, TypeKind, TypeRef };
+
+/// What a type has of a trait's method.
+type enum TraitAnswer {
+    Method(MethodCandidate);
+    /// A bound, or a conversion a trait makes, says it.
+    Waits;
+    /// No implementation of the trait is for the type.
+    None;
+}
+
+/// What an operator is on its operands.
+type enum OperatorAnswer {
+    /// No method: the built-in operator, where it takes them.
+    BuiltIn;
+    /// A method's call that gives this type.
+    Gives(TypeRef);
+    Waits;
+    Refused;
+}
+
+implement struct BodyChecker {
+    // ---- The method of a trait ----
+
+    /// The method `name` of `declared_in` that a value of type `value` has
+    /// for `arguments`, of the types `given`.  Of several implementations of
+    /// the trait, one at the arguments `asked` is chosen before any other.
+    private trait_method(&this, declared_in: DefId, name: SymbolStr, value: TypeRef, asked: &[TypeRef],
+                         arguments: &[HirExpressionId], given: &[TypeRef]) -> TraitAnswer {
+        if (!declared_in.is_valid()) { return TraitAnswer::None; }
+        if (!this.has_declared_methods(value) || this.ctx.type_arena.kind_of(value) == TypeKind::Reference) { return TraitAnswer::Waits; }
+        const owner: TypeRef = this.method_owner(value);
+        mut offered: [MethodCandidate] = [];
+        if (owner.is_valid()) {
+            if (this.ctx.decl_index.method_signature_waits(owner, name)) { return TraitAnswer::Waits; }
+            offered.append(&this.methods_named(value, owner, name, declared_in, asked).given);
+            if (offered.is_empty() && !asked.is_empty()) {
+                // One for arguments of its own choosing was asked for these.
+                const others: NamedMethods = this.methods_named(value, owner, name, declared_in, &[]);
+                for (mut i: i64 = 0; i < others.given.length(); i++) { if (!others.given[i].waits) { offered.push(others.given[i]); } }
+            }
+        }
+        if (offered.is_empty()) {
+            const is_for_it: boolean = this.ctx.generic_registry.has_head_for(declared_in, value, this.ctx.intern_table);
+            return if (is_for_it) { TraitAnswer::Waits } else { TraitAnswer::None };
+        }
+        if (NamedMethods::any_waits(&offered) || NamedMethods::any_generic(&offered)) { return TraitAnswer::Waits; }
+        return match (this.choice(&offered, arguments, given)) {
+            MethodChoice::Chosen(at, _) => { TraitAnswer::Method(offered[at]) }
+            // The only one is what is called, and refuses the argument.
+            MethodChoice::None          => { return if (offered.length() == 1) { TraitAnswer::Method(offered[0]) } else { TraitAnswer::Waits }; }
+            _                           => { TraitAnswer::Waits }
+        };
+    }
+
+    /// `trait_method`, of the method the language item `item` is.
+    private method_of_item(&this, item: LangItem, value: TypeRef, asked: &[TypeRef], arguments: &[HirExpressionId],
+                           given: &[TypeRef]) -> TraitAnswer {
+        const method: DefId = this.ctx.generic_registry.wellknown(item);
+        if (!method.is_valid()) { return TraitAnswer::None; }
+        return this.trait_method(this.ctx.defs.parent_of(method), this.ctx.defs.leaf_of(method).spelling(), value, asked, arguments, given);
+    }
+
+    /// Record that `id` calls `method` on `receiver`; what it gives.
+    private call_by(mut &this, id: HirExpressionId, receiver: &CheckedReceiver, method: &MethodCandidate) -> TypeRef {
+        this.receive(receiver, method.entry, this.owner.expression(id).span);
+        this.results.functions.insert(id.index, method.entry);
+        return this.signature_rules().function(method.signature).return_type;
+    }
+
+    // ---- Operators ----
+
+    /// What `left op right` is, between operands of the types `first` and
+    /// `second` that the built-in operator `takes` or not.
+    ///
+    /// Two references are compared by the values they refer to, through the
+    /// referent's implementation whatever kind of type it is, and refused
+    /// where it has none.  Any other operator is the left operand's
+    /// implementation where that is of a declared type, read through
+    /// references only where the built-in operator does not take them, or a
+    /// number's, a `char`'s or a `boolean`'s for the right operand's type.
+    operator_method(mut &this, id: HirExpressionId, op: TokenType, left: HirExpressionId, first: TypeRef,
+                    right: HirExpressionId, second: TypeRef, takes: boolean) -> OperatorAnswer {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const map: OperatorTraitMap = OperatorTraitMap::for_binary(op);
+        const operator_trait: DefId = if (map.valid) { this.ctx.generic_registry.wellknown(map.lang) } else { DefId::invalid() };
+        if (!operator_trait.is_valid()) { return OperatorAnswer::BuiltIn; }
+        const is_lent: boolean = arena.kind_of(second) == TypeKind::Reference;
+        const compares_referents: boolean = takes && map.compares() && is_lent && arena.kind_of(first) == TypeKind::Reference;
+        const operand: TypeRef = this.behind_references(second);
+        mut value: TypeRef = first;
+        if (compares_referents) { value = this.checker.peel_indirection(first); }
+        if (!takes) { value = this.behind_references(first); }
+        if (!compares_referents && !this.is_of_declared_kind(value)) {
+            const none: [TypeRef] = [];
+            const is_reflected: boolean = !takes && !map.compares() && match (arena.kind_of(first)) {
+                TypeKind::Int | TypeKind::Float | TypeKind::Char | TypeKind::Bool => {
+                    this.traits().recorded_implementation(operator_trait, &[second], &none, first, 0)
+                }
+                _ => { false }
+            };
+            if (!is_reflected) { return OperatorAnswer::BuiltIn; }
+        }
+        const lent: TypeRef = if (is_lent) { second } else { arena.get_reference_to(second, RefMutability::Immutable) };
+        match (this.trait_method(operator_trait, this.ctx.intern(map.method), value, &[operand], &[right], &[lent])) {
+            TraitAnswer::Method(method) => {
+                const given: TypeRef = this.call_by(id, &CheckedReceiver { expression: left, given: first, value: value }, &method);
+                this.lend(right, second, lent, this.signature_rules().function(method.signature).param_types[0]);
+                return OperatorAnswer::Gives(if (map.compares()) { arena.get_bool() } else { given });
+            }
+            TraitAnswer::Waits => { return OperatorAnswer::Waits; }
+            TraitAnswer::None  => { }
+        }
+        if (!compares_referents) { return OperatorAnswer::BuiltIn; }
+        if (this.is_unsettled(value)) { return OperatorAnswer::Waits; }
+        this.operators().reference_comparison(&this.written_operand(left, first), &this.written_operand(right, second), first, &map, op,
+            this.owner.expression(id).span);
+        return OperatorAnswer::Refused;
+    }
+
+    /// Record what makes the operand `id`, of type `given`, the `wanted` its
+    /// operator's method takes: its address, of type `lent`, where it is
+    /// none itself.
+    private lend(mut &this, id: HirExpressionId, given: TypeRef, lent: TypeRef, wanted: TypeRef) -> void {
+        mut steps: [Adjustment] = [];
+        if (given != lent) { steps.push(Adjustment { step: AdjustmentStep::Borrow(BorrowOrigin::Argument), gives: lent }); }
+        match (this.conversion_steps(lent, wanted)) {
+            Coercion::Made(more) => { steps.append(&more); }
+            _                    => { this.wait(id, "conversion"); }
+        }
+        this.settle(id, &Coercion::Made(steps));
+    }
+
+    /// The type of `id`, a unary `op` the built-in operator does not take
+    /// `operand` for, of type `given`, as `refused` says: what the method of
+    /// the operator's trait gives, and for `*` the place that refers to.
+    unary_by_method(mut &this, id: HirExpressionId, op: TokenType, operand: HirExpressionId, given: TypeRef,
+                    refused: &TypeCheckResult) -> TypeRef {
+        const map: OperatorTraitMap = OperatorTraitMap::for_unary(op);
+        const value: TypeRef = this.behind_references(given);
+        if (map.valid && this.is_of_declared_kind(value)) {
+            const operator_trait: DefId = this.ctx.generic_registry.wellknown(map.lang);
+            match (this.trait_method(operator_trait, this.ctx.intern(map.method), value, &[], &[], &[])) {
+                TraitAnswer::Method(method) => {
+                    const made: TypeRef = this.call_by(id, &CheckedReceiver { expression: operand, given: given, value: value }, &method);
+                    return if (map.deref_wrap) { this.checker.peel_indirection(made) } else { made };
+                }
+                TraitAnswer::Waits => { return this.wait(id, "operator method"); }
+                TraitAnswer::None  => { }
+            }
+        }
+        if (this.is_unsettled(given)) { return this.wait(id, "operator method"); }
+        const span: SourceSpan = this.owner.expression(id).span;
+        if (!this.operators().missing_implementation(given, &map, op, span)) { this.operators().unary(refused, span); }
+        return given;
+    }
+
+    // ---- Indexing ----
+
+    /// Check `id`, `array[index]` with an index of type `at`, which the
+    /// built-in rules do not answer for a value of type `given`, as
+    /// `refused` says: a view where its type gives one for the index, and
+    /// otherwise an element.
+    index_by_method(mut &this, id: HirExpressionId, array: HirExpressionId, given: TypeRef, index: HirExpressionId, at: TypeRef,
+                    refused: &TypeCheckResult) -> TypeRef {
+        const value: TypeRef = this.behind_references(given);
+        if (this.is_of_declared_kind(value)) {
+            if (!at.is_valid()) { return at; }
+            const receiver: CheckedReceiver = CheckedReceiver { expression: array, given: given, value: value };
+            // An index is converted to what `Index` takes; a view is of an
+            // index of its own type alone.
+            const view: DefId = this.ctx.generic_registry.wellknown(LangItem::IndexView);
+            const is_view: boolean = view.is_valid() && !this.ctx.type_arena.contains_generic_param(at)
+                && this.traits().recorded_implementation(view, &[at], &[], value, 0);
+            const read: LangItem = if (is_view) { LangItem::IndexViewView } else { LangItem::IndexIndex };
+            match (this.method_of_item(read, value, &[at], &[index], &[at])) {
+                TraitAnswer::Method(method) => {
+                    const made: TypeRef = this.call_by(id, &receiver, &method);
+                    this.give_arguments(&[index], &[at], &this.signature_rules().function(method.signature).param_types);
+                    return if (is_view) { made } else { this.checker.peel_indirection(made) };
+                }
+                TraitAnswer::Waits => { return this.wait(id, "index"); }
+                TraitAnswer::None  => { }
+            }
+        }
+        if (this.is_unsettled(given) || this.is_unsettled(at) || (this.is_declared_type(at) && !this.is_of_declared_kind(value))) {
+            return this.wait(id, "index");
+        }
+        this.members().not_indexed(given, refused.error_message, this.owner.expression(id).span);
+        return TypeRef::invalid();
+    }
+
+    // ---- Places read through a method ----
+
+    /// Whether the method `id` calls is one of the trait the language item
+    /// `reader` is, or of `writer`, the trait that writes what it reads.
+    private calls_of(&this, id: HirExpressionId, reader: LangItem, writer: LangItem) -> boolean {
+        const entry: OverloadId = match (this.results.functions.get(&id.index)) {
+            Option::Some(called) => { called }
+            Option::None         => { return false; }
+        };
+        const given_by: DefId = this.ctx.decl_index.entry_trait(entry);
+        return given_by.is_valid()
+            && (given_by == this.ctx.generic_registry.wellknown(reader) || given_by == this.ctx.generic_registry.wellknown(writer));
+    }
+
+    /// The value the place `id` is read out of by `Index` or `Deref`: such a
+    /// place is written by the method on that value that writes, so it is as
+    /// writable as the value.  None for any other place.
+    read_out_of(&this, id: HirExpressionId) -> Option<HirExpressionId> {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Index(array, _) => {
+                return if (this.calls_of(id, LangItem::Index, LangItem::IndexMutable)) { Option::Some(array) } else { Option::None };
+            }
+            HirExpressionKind::Dereference(pointer) => {
+                return if (this.calls_of(id, LangItem::Deref, LangItem::DerefMutable)) { Option::Some(pointer) } else { Option::None };
+            }
+            _ => { Option::None }
+        };
+    }
+
+    /// The value `id`, a `[]` that gives a view, is a view of; none for any
+    /// other expression.
+    viewed_by(&this, id: HirExpressionId) -> Option<HirExpressionId> {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Index(array, _) => {
+                return if (this.calls_of(id, LangItem::IndexView, LangItem::IndexViewMutable)) { Option::Some(array) } else { Option::None };
+            }
+            _ => { Option::None }
+        };
+    }
+
+    /// Make each read on the way into the place `id`, which is written, the
+    /// write it is: `[]` calls `index_mutable` or `view_mutable` and `*`
+    /// calls `deref_mutable`.  A place reached through an indirection is
+    /// written through that and leaves what is before it as it is.
+    write_through(mut &this, id: HirExpressionId) -> void {
+        match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Index(array, index) => {
+                if (this.viewed_by(id).is_some()) {
+                    this.write_by(id, array, &[index], LangItem::IndexViewMutable, LangItem::IndexViewMutableViewMutable);
+                } else if (this.read_out_of(id).is_some()) {
+                    this.write_by(id, array, &[index], LangItem::IndexMutable, LangItem::IndexMutableIndexMutable);
+                } else if (this.indirection(array).is_none()) { this.write_through(array); }
+            }
+            HirExpressionKind::Dereference(pointer) => {
+                if (this.read_out_of(id).is_some()) {
+                    this.write_by(id, pointer, &[], LangItem::DerefMutable, LangItem::DerefMutableDerefMutable);
+                }
+            }
+            HirExpressionKind::Member(object, _) => {
+                if (this.indirection(object).is_none()) { this.write_through(object); }
+            }
+            _ => { }
+        }
+    }
+
+    /// Make `id`, a read of `holder` with `arguments`, the call of `writer`,
+    /// a method of `writer_trait`.  Refused where the type of `holder` does
+    /// not have it; a `holder` that is not writable is reported by the write
+    /// itself.
+    private write_by(mut &this, id: HirExpressionId, holder: HirExpressionId, arguments: &[HirExpressionId], writer_trait: LangItem,
+                     writer: LangItem) -> void {
+        if (!this.ctx.generic_registry.wellknown(writer).is_valid() || !this.access_within(holder).is_writable()) { return; }
+        const given: TypeRef = this.results.type_of(holder);
+        const value: TypeRef = this.behind_references(given);
+        mut types: [TypeRef] = [];
+        for (mut i: i64 = 0; i < arguments.length(); i++) { types.push(this.results.type_of(arguments[i])); }
+        match (this.method_of_item(writer, value, &types, arguments, &types)) {
+            TraitAnswer::Method(method) => {
+                const made: TypeRef = this.call_by(id, &CheckedReceiver { expression: holder, given: given, value: value }, &method);
+                // A view made writable is a value of another type.
+                if (this.viewed_by(id).is_some()) { this.results.expressions[id.index as i64] = made; }
+            }
+            TraitAnswer::Waits => { this.wait(id, "write through a method"); }
+            TraitAnswer::None  => {
+                this.operators().not_written_through(if (writer_trait == LangItem::DerefMutable) { "*" } else { "[]" }, value, writer_trait,
+                    this.owner.expression(id).span);
+            }
+        }
+    }
+}

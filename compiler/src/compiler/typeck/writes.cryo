@@ -15,8 +15,10 @@ import compiler::lex::{ TokenType };
 import compiler::typeck::bodies::{ BodyChecker };
 import compiler::typeck::conversions::{ DeclaredType };
 import compiler::typeck::literals::{ ConstantReading };
+import compiler::typeck::operators::{ OperatorTraitMap };
 import compiler::typeck::places::{ DecidingBinding, DecidingExpression, PlaceAccess, PlaceRefusals, ReadOnlyCause };
 import compiler::typeck::refusals::{ GivenTo };
+import compiler::typeck::trait_methods::{ OperatorAnswer };
 import compiler::types::{ RefMutability, TypeKind };
 import compiler::types::checker::{ TypeCheckResult };
 import compiler::types::ownership::{ OwnershipQuery };
@@ -62,7 +64,7 @@ implement struct BodyChecker {
         if (!this.checker.gives_write_access(expected)) { return this.ctx.type_arena.get_reference_to(given, RefMutability::Immutable); }
         match (this.place_access(place)) {
             PlaceAccess::ReadOnly(cause, by) => { this.places().borrow(cause, &this.deciding_expression(by), written.span); }
-            PlaceAccess::Writable            => { }
+            PlaceAccess::Writable            => { this.write_through(place); }
         }
         return this.ctx.type_arena.get_reference_to(given, RefMutability::Mutable);
     }
@@ -73,7 +75,7 @@ implement struct BodyChecker {
         const given: TypeRef = this.expression(pointer, expected);
         if (!given.is_valid() || this.is_receiver(pointer)) { return given; }
         const result: TypeCheckResult = this.checker.check_unary_op(TokenType::Star, given);
-        if (!result.success) { return this.unary_by_method(id, TokenType::Star, given, &result); }
+        if (!result.success) { return this.unary_by_method(id, TokenType::Star, pointer, given, &result); }
         const written: &HirExpression = this.owner.expression(id);
         if (written.origin == HirOrigin::Written && this.ctx.type_arena.lookup(given).is_wide_reference()) {
             this.places().slice_held(given, written.span);
@@ -97,6 +99,7 @@ implement struct BodyChecker {
         if (!held.is_valid()) { return held; }
         const given: TypeRef = this.value_wanted_as(value, held);
         this.check_written_place(place, "");
+        this.write_through(place);
         this.give(value, given, &DeclaredType {
             named: held, written: Option::None, due_to: this.owner.expression(place).span, given_to: GivenTo::Assignment,
         });
@@ -120,16 +123,24 @@ implement struct BodyChecker {
         };
         if (this.refuse_negative(op, true, place, held, value, false, span)) { return this.assignment_type(id, held); }
         this.check_written_place(place, "");
+        this.write_through(place);
         if (!given.is_valid()) { return this.assignment_type(id, held); }
         if (this.is_unsettled(held) || this.is_unsettled(given)) { return this.wait(id, "operator method"); }
         const result: TypeCheckResult = this.checker.check_binary_op(op, held, given);
-        if (!result.success) {
-            if (this.is_declared_type(held)) { return this.wait(id, "operator method"); }
-            this.operators().binary(&result, span);
-        } else if (!this.checker.can_assign(result.result_type, held)) {
+        if (result.success && !this.checker.can_assign(result.result_type, held)) {
             this.operators().stored_narrower(op, result.result_type, held, span);
-        } else {
-            this.refuse_shift(operator, held, value);
+            return this.assignment_type(id, held);
+        }
+        match (this.operator_method(id, op, place, held, value, given, result.success)) {
+            OperatorAnswer::Waits                             => { return this.wait(id, "operator method"); }
+            OperatorAnswer::Gives(_) | OperatorAnswer::Refused => { }
+            OperatorAnswer::BuiltIn                           => {
+                if (result.success) {
+                    this.refuse_shift(operator, held, value);
+                } else if (!this.operators().missing_implementation(held, &OperatorTraitMap::for_binary(op), op, span)) {
+                    this.operators().binary(&result, span);
+                }
+            }
         }
         return this.assignment_type(id, held);
     }
@@ -180,7 +191,9 @@ implement struct BodyChecker {
             HirExpressionKind::Local(_) | HirExpressionKind::Dereference(_) => { true }
             HirExpressionKind::Path(path) => { this.named_function(&path).is_none() }
             HirExpressionKind::Member(object, _) => { this.indirection(object).is_some() || this.is_place(object) }
-            HirExpressionKind::Index(array, _)   => { this.element_access(array).is_some() || this.is_place(array) }
+            HirExpressionKind::Index(array, _)   => {
+                this.results.functions.contains_key(&id.index) || this.element_access(array).is_some() || this.is_place(array)
+            }
             _ => { false }
         };
     }
@@ -195,7 +208,12 @@ implement struct BodyChecker {
                 if (binding.mutable || binding.kind == HirLocalKind::Receiver) { return; }
                 this.places().immutable_binding(this.ctx.resolve_str(binding.name), binding.keyword, written.span);
             }
-            HirExpressionKind::Dereference(_)    => { this.refuse_write(this.place_access(id), written.span); }
+            HirExpressionKind::Dereference(_)    => {
+                match (this.read_out_of(id)) {
+                    Option::Some(held) => { this.check_part_writable(held, this.indirection(held), written.span); }
+                    Option::None       => { this.refuse_write(this.place_access(id), written.span); }
+                }
+            }
             HirExpressionKind::Member(object, _) => { this.check_part_writable(object, this.indirection(object), written.span); }
             HirExpressionKind::Index(array, _)   => { this.check_part_writable(array, this.element_access(array), written.span); }
             _ => { }
@@ -231,14 +249,22 @@ implement struct BodyChecker {
     }
 
     /// How writable what is reached through `id` is; none where its type is
-    /// no indirection.
-    private indirection(&this, id: HirExpressionId) -> Option<PlaceAccess<HirExpressionId>> {
-        return PlaceAccess::<HirExpressionId>::through(this.ctx.type_arena, this.results.type_of(id), id, false);
+    /// no indirection.  A view is made a writable one where it is written
+    /// through, so it is as writable as what it is a view of, whatever its
+    /// own type says.
+    indirection(&this, id: HirExpressionId) -> Option<PlaceAccess<HirExpressionId>> {
+        return match (this.viewed_by(id)) {
+            Option::Some(viewed) => { Option::Some(this.access_within(viewed)) }
+            Option::None         => {
+                PlaceAccess::<HirExpressionId>::through(this.ctx.type_arena, this.results.type_of(id), id, false)
+            }
+        };
     }
 
     /// How writable an element of `array` is; none where its type is no
     /// indirection.
     private element_access(&this, array: HirExpressionId) -> Option<PlaceAccess<HirExpressionId>> {
+        if (this.viewed_by(array).is_some()) { return this.indirection(array); }
         return PlaceAccess::<HirExpressionId>::element_of(this.ctx.type_arena, this.results.type_of(array), array);
     }
 
@@ -267,6 +293,7 @@ implement struct BodyChecker {
                 };
             }
             HirExpressionKind::Dereference(pointer) => {
+                if (this.read_out_of(id).is_some() || this.viewed_by(pointer).is_some()) { return this.access_within(pointer); }
                 const through: Option<PlaceAccess<HirExpressionId>> =
                     PlaceAccess::<HirExpressionId>::through(this.ctx.type_arena, this.results.type_of(pointer), pointer, true);
                 return through.unwrap_or(PlaceAccess::Writable);

@@ -3,8 +3,7 @@
 ///
 /// Such a number takes its type from what stands beside it, so the other
 /// operand is checked first; beside one with no type nothing says what it
-/// is, and it is left with none.  An operator a type's implementation of
-/// the operator's trait answers waits: it is a call.
+/// is, and it is left with none.
 
 namespace compiler::typeck::operations;
 
@@ -21,6 +20,7 @@ import compiler::typeck::bodies::{ BodyChecker };
 import compiler::typeck::literals::{ ConstantForm, ConstantReading, WrittenConstant };
 import compiler::typeck::operators::{ OperatorRefusals, OperatorTraitMap, WrittenOperand };
 import compiler::typeck::refusals::{ BodyRefusals };
+import compiler::typeck::trait_methods::{ OperatorAnswer };
 import compiler::types::{ TypeKind };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::checker::{ TypeCheckResult };
@@ -137,9 +137,13 @@ implement struct BodyChecker {
 
     /// Whether `ty`, or what it refers to, is a type a program declares.
     is_declared_type(&this, ty: TypeRef) -> boolean {
-        mut t: Type* = this.ctx.type_arena.lookup(ty);
-        while (t != null && t.kind == TypeKind::Reference) { t = this.ctx.type_arena.lookup(t.as_reference().referent); }
-        return t != null && (t.kind == TypeKind::Struct || t.kind == TypeKind::Enum || t.kind == TypeKind::InstantiatedType);
+        return this.is_of_declared_kind(this.behind_references(ty));
+    }
+
+    /// Whether `ty` itself is a type a program declares.
+    is_of_declared_kind(&this, ty: TypeRef) -> boolean {
+        const kind: TypeKind = this.ctx.type_arena.kind_of(ty);
+        return kind == TypeKind::Struct || kind == TypeKind::Enum || kind == TypeKind::InstantiatedType;
     }
 
     traits(&this) -> TraitChecker {
@@ -147,32 +151,8 @@ implement struct BodyChecker {
             this.ctx.type_resolver);
     }
 
-    /// Whether `op`, between operands of types the built-in operator
-    /// `takes` or not, is the call of a method: the left one's own where it
-    /// is of a declared type, a reference's referent's where two references
-    /// are compared, and one a built-in type has for the right operand's.
-    private calls_method(&this, op: TokenType, left: TypeRef, right: TypeRef, takes: boolean) -> boolean {
-        const map: OperatorTraitMap = OperatorTraitMap::for_binary(op);
-        if (!map.valid) { return false; }
-        const arena: TypeArena* = this.ctx.type_arena;
-        const operator_trait: DefId = this.ctx.generic_registry.wellknown(map.lang);
-        if (!operator_trait.is_valid()) { return false; }
-        if (takes) {
-            if (map.compares() && arena.kind_of(left) == TypeKind::Reference && arena.kind_of(right) == TypeKind::Reference) { return true; }
-            return arena.kind_of(left) == TypeKind::Enum && this.traits().type_implements_trait(left, operator_trait, 0);
-        }
-        if (this.is_declared_type(left)) { return true; }
-        const none: [TypeRef] = [];
-        return match (arena.kind_of(left)) {
-            TypeKind::Int | TypeKind::Float | TypeKind::Char | TypeKind::Bool => {
-                !map.compares() && this.traits().recorded_implementation(operator_trait, &[right], &none, left, 0)
-            }
-            _ => { false }
-        };
-    }
-
     /// `id`, an operand of type `ty`, as a refusal of its operator writes it.
-    private written_operand(&this, id: HirExpressionId, ty: TypeRef) -> WrittenOperand {
+    written_operand(&this, id: HirExpressionId, ty: TypeRef) -> WrittenOperand {
         const written: &HirExpression = this.owner.expression(id);
         return WrittenOperand {
             operand_type: ty, span: written.span, is_null: this.is_null(id), place: this.place_text(id),
@@ -231,8 +211,7 @@ implement struct BodyChecker {
         const otherwise: TypeRef = if (compares) { this.ctx.type_arena.get_bool() } else { TypeRef::invalid() };
         if (!first.is_valid() || !second.is_valid()) { return otherwise; }
         if ((this.is_unsettled(first) || this.is_unsettled(second)) && !this.pointer_rules_settle(first, second)) {
-            this.wait(id, "operator method");
-            return otherwise;
+            return this.open_operator(id, op, left, first, right, second, otherwise);
         }
         if (refusals.has_object(first, second)) {
             refusals.beside_object(op, &this.written_operand(left, first), &this.written_operand(right, second), span);
@@ -248,9 +227,13 @@ implement struct BodyChecker {
         }
         mut result: TypeCheckResult = this.checker.check_binary_op(op, first, second);
         const beside_address: boolean = !result.success && refusals.compares_with_address(op, first, second);
-        if (!beside_address && this.calls_method(op, first, second, result.success)) {
-            this.wait(id, "operator method");
-            return otherwise;
+        if (!beside_address) {
+            match (this.operator_method(id, op, left, first, right, second, result.success)) {
+                OperatorAnswer::Gives(given) => { return given; }
+                OperatorAnswer::Waits        => { this.wait(id, "operator method"); return otherwise; }
+                OperatorAnswer::Refused      => { return otherwise; }
+                OperatorAnswer::BuiltIn      => { }
+            }
         }
         if (result.success) {
             this.refuse_shift(operator, first, right);
@@ -262,10 +245,27 @@ implement struct BodyChecker {
             refusals.binary(&result, span);
             return otherwise;
         }
+        if (refusals.missing_implementation(first, &OperatorTraitMap::for_binary(op), op, span)) { return otherwise; }
         const negative_refused: boolean = !operator.is_shift() && !compares
             && (this.refuse_negative(op, false, left, first, right, false, span)
                 || this.refuse_negative(op, false, right, second, left, true, span));
         if (!negative_refused) { refusals.binary(&result, span); }
+        return otherwise;
+    }
+
+    /// What `left op right` gives where the type of an operand, `first` or
+    /// `second`, names a type parameter: what the method of a declared type
+    /// over one gives.  What a bound gives waits, and `otherwise` is then
+    /// its type.
+    private open_operator(mut &this, id: HirExpressionId, op: TokenType, left: HirExpressionId, first: TypeRef, right: HirExpressionId,
+                          second: TypeRef, otherwise: TypeRef) -> TypeRef {
+        if (this.is_declared_type(first) && this.ctx.type_arena.kind_of(this.behind_references(second)) != TypeKind::GenericParam) {
+            match (this.operator_method(id, op, left, first, right, second, false)) {
+                OperatorAnswer::Gives(given) => { return given; }
+                _                            => { }
+            }
+        }
+        this.wait(id, "operator method");
         return otherwise;
     }
 
@@ -383,7 +383,7 @@ implement struct BodyChecker {
         if (!given.is_valid()) { return given; }
         const op: TokenType = operator.token();
         const result: TypeCheckResult = this.checker.check_unary_op(op, given);
-        if (!result.success) { return this.unary_by_method(id, op, given, &result); }
+        if (!result.success) { return this.unary_by_method(id, op, operand, given, &result); }
         match (operator) {
             UnaryOperator::PreIncrement | UnaryOperator::PreDecrement | UnaryOperator::PostIncrement | UnaryOperator::PostDecrement => {
                 this.check_written_place(operand, op.to_string());
@@ -400,17 +400,6 @@ implement struct BodyChecker {
             _ => { }
         }
         return result.result_type;
-    }
-
-    /// The type of `id`, a unary `op` the built-in operator does not take an
-    /// operand of type `given` for, as `refused` says: a method's call waits,
-    /// and any other is refused.
-    unary_by_method(mut &this, id: HirExpressionId, op: TokenType, given: TypeRef, refused: &TypeCheckResult) -> TypeRef {
-        if (this.is_unsettled(given) || (OperatorTraitMap::for_unary(op).valid && this.is_declared_type(given))) {
-            return this.wait(id, "operator method");
-        }
-        this.operators().unary(refused, this.owner.expression(id).span);
-        return given;
     }
 
     // ---- Branches that give a value ----
