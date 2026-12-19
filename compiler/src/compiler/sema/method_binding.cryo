@@ -20,6 +20,7 @@
 
 namespace compiler::sema::method_binding;
 
+import compiler::typeck::{ BoundPlace, BoundRefusals };
 import compiler::types::{
     type_ref, type_base, arena, compound, user_defined, generic, substitution,
     inference, trait_checker, generic_registry, resolver, ownership, RefMutability, TypeKind
@@ -35,7 +36,7 @@ import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::sema::{ state, type_utils, symbolic_checker, helpers };
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::diag::suggestion::{ Applicability, Suggestion };
+import compiler::diag::suggestion::{ Applicability };
 import std::fmt;
 import compiler::ast::declaration::{
     AssocTypeDeclNode, FunctionDecl, DeclarationNode, GenericParamDecl, ImplBlock,
@@ -709,30 +710,29 @@ type struct MethodBinding {
     /// Every use the one bound settles is one report.
     with_bound_fix(&this, d: Diagnostic, param: GenericParamType*, shown: string, bound: string,
                    applicability: Applicability) -> Diagnostic {
-        const func: FunctionDecl* = DeclarationNode::fn_of(this.state.symbolic_current_func);
-        if (func == null || !func.bounds_anchor.has_location()) {
-            return d.help(fmt::format("add the bound: `where %s: %s`", shown, bound));
-        }
-        mut at: SourceSpan = func.bounds_anchor;
-        mut text: string = if (func.trait_bounds.length() == 0) {
-            fmt::format(" where %s: %s", shown, bound).into_raw()
-        } else {
-            fmt::format(", %s: %s", shown, bound).into_raw()
+        return this.bound_refusals().with_fix(d, &this.bound_place(param), shown, bound, applicability);
+    }
+
+    bound_refusals(&this) -> BoundRefusals { return BoundRefusals { ctx: this.ctx }; }
+
+    /// Where the function being checked writes a bound on `param`, null for
+    /// a subject that is no type parameter, or could.
+    bound_place(&this, param: GenericParamType*) -> BoundPlace {
+        mut place: BoundPlace = BoundPlace {
+            clause: SourceSpan::none(), has_clause: false, own: Option::None, is_refused: false,
         };
+        const func: FunctionDecl* = DeclarationNode::fn_of(this.state.symbolic_current_func);
+        if (func == null) { return place; }
+        place.clause = func.bounds_anchor;
+        place.has_clause = func.trait_bounds.length() > 0;
         for (mut i: i64 = 0; param != null && i < func.trait_bounds.length(); i++) {
             if (!MethodBinding::bound_names_param(&func.trait_bounds[i], param)) { continue; }
             for (mut t: i64 = 0; t < func.trait_bounds[i].trait_refs.length(); t++) {
-                if (func.trait_bounds[i].trait_refs[t].refused) {
-                    return d.with_note(f"a trait the bounds of `{shown}` write was refused above, so they may lack `{shown}: {bound}` only because of that; fix the refusal first");
-                }
+                if (func.trait_bounds[i].trait_refs[t].refused) { place.is_refused = true; }
             }
-            at = func.trait_bounds[i].span.end_point();
-            text = fmt::format(" + %s", bound).into_raw();
+            place.own = Option::Some(func.trait_bounds[i].span);
         }
-        const r: Diagnostic = d.suggest(Suggestion::single(at, text,
-            fmt::format("add the bound `%s: %s`", shown, bound), applicability));
-        return r.caused_by(fmt::format("bound:%s:%u:%u:%s:%s", at.file, at.start_line, at.start_col, shown, bound),
-            fmt::format("`%s` is used in ways its bounds do not allow: it needs `%s: %s`", shown, shown, bound));
+        return place;
     }
 
     /// Whether one of `bounds` has `param` itself as its subject; a bound on a
@@ -929,29 +929,35 @@ type struct MethodBinding {
     /// A parameter constrained by a WHERE clause rather than inline stays a
     /// plain `GenericParam` whose bounds live on the enclosing function/impl
     /// node, so the receiver's own type cannot answer this.
-    param_types_through_param_bounds(mut &this, param: GenericParamType*, method_name: SymbolStr,
-                                     arg_count: i64) -> [TypeRef] {
+    param_types_through_param_bounds(mut &this, subject: TypeRef, method_name: SymbolStr, arg_count: i64) -> [TypeRef] {
+        const param: GenericParamType* = this.arena.generic_param_or_null(subject);
         if (param == null) { return []; }
+        // `This` in a trait's default has the trait's own methods.
+        if (this.arena.is_this_placeholder(param) && this.state.symbolic_trait.is_valid()) {
+            mut own: DefId = DefId::invalid();
+            return this.trait_method_param_types(this.ctx.decl_index.def_of(this.state.symbolic_trait, this.arena), method_name, arg_count, &own);
+        }
         if (this.state.symbolic_current_func != null) {
             const r: [TypeRef] = this.scan_param_bound_param_types(
-                &DeclarationNode::fn_of(this.state.symbolic_current_func).trait_bounds, param, method_name, arg_count);
+                &DeclarationNode::fn_of(this.state.symbolic_current_func).trait_bounds, subject, method_name, arg_count);
             if (r.length() > 0) { return r; }
         }
         if (this.state.symbolic_impl_node != null) {
             const r: [TypeRef] = this.scan_param_bound_param_types(
-                &this.state.symbolic_impl_node.where_bounds, param, method_name, arg_count);
+                &this.state.symbolic_impl_node.where_bounds, subject, method_name, arg_count);
             if (r.length() > 0) { return r; }
         }
         return [];
     }
 
-    /// Search `bounds` for a BARE-parameter bound on `param` and return the
-    /// first bound trait's declaration of `method_name` taking `arg_count`
-    /// arguments. The parameter-list sibling of `scan_bounds_on`.  Each
+    /// Search `bounds` for a bound on `subject`, a type parameter, and return
+    /// the first bound trait's declaration of `method_name` taking `arg_count`
+    /// arguments, at the arguments the bound writes. The parameter-list sibling of `scan_bounds_on`.  Each
     /// trait's methods are matched by the position the trait-method door
     /// gives the leaf.
-    scan_param_bound_param_types(mut &this, bounds: &[TraitBound], param: GenericParamType*,
+    scan_param_bound_param_types(mut &this, bounds: &[TraitBound], subject: TypeRef,
                                  method_name: SymbolStr, arg_count: i64) -> [TypeRef] {
+        const param: GenericParamType* = this.arena.generic_param_or_null(subject);
         for (mut bi: i64 = 0; bi < bounds.length(); bi++) {
             const b: const TraitBound* = &bounds[bi];
             if (b.has_projection_subject()) { continue; }
@@ -959,29 +965,40 @@ type struct MethodBinding {
             for (mut ti: i64 = 0; ti < b.trait_refs.length(); ti++) {
                 const tr: const TraitRef* = &b.trait_refs[ti];
                 if (tr.path.length() == 0) { continue; }
-                // Identity rather than the written leaf: the leaf reaches the
-                // arena's leaf index only while it is unique program-wide.  The
-                // bound's trait first, then its supertraits nearest first.
-                const members: [TraitMember] = this.ctx.generic_registry.trait_members_declaring(tr.definition(), method_name);
-                for (mut k: i64 = 0; k < members.length(); k++) {
-                    const declaring: DefId = members[k].trait_def;
-                    const tref: TypeRef = this.ctx.decl_index.type_of_def(declaring);
-                    if (!tref.is_valid()) { continue; }
-                    const t: Type* = this.arena.lookup(tref);
-                    if (t == null || t.kind != TypeKind::Trait) { continue; }
-                    const tt: TraitType* = t.as_trait();
-                    for (mut mi: i64 = 0; mi < tt.required_methods.length(); mi++) {
-                        const m: MethodInfo* = &tt.required_methods[mi];
-                        const held: boolean = this.ctx.generic_registry.trait_item_slot(declaring, m.name) == members[k].slot;
-                        if (!held) { continue; }
-                        if (m.param_types.length() != arg_count) { continue; }
-                        mut out: [TypeRef] = [];
-                        for (mut pi: i64 = 0; pi < m.param_types.length(); pi++) {
-                            out.push(m.param_types[pi]);
-                        }
-                        return out;
-                    }
+                mut declaring: DefId = DefId::invalid();
+                mut taken: [TypeRef] = this.trait_method_param_types(tr.definition(), method_name, arg_count, &declaring);
+                if (taken.is_empty()) { continue; }
+                for (mut pi: i64 = 0; pi < taken.length(); pi++) {
+                    taken[pi] = this.subst_bound_declaring_args(taken[pi], tr, declaring, subject);
                 }
+                return taken;
+            }
+        }
+        return [];
+    }
+
+    /// The parameters of the method `method_name` taking `arg_count`
+    /// arguments that the trait `trait_def` declares, or else the nearest of
+    /// its supertraits that declares one, `*declared_in`; empty where none
+    /// does.  The trait is asked by identity: a leaf reaches the arena's leaf index only while
+    /// it is unique program-wide.
+    private trait_method_param_types(&this, trait_def: DefId, method_name: SymbolStr, arg_count: i64, declared_in: mut DefId*) -> [TypeRef] {
+        const members: [TraitMember] = this.ctx.generic_registry.trait_members_declaring(trait_def, method_name);
+        for (mut k: i64 = 0; k < members.length(); k++) {
+            const declaring: DefId = members[k].trait_def;
+            const tref: TypeRef = this.ctx.decl_index.type_of_def(declaring);
+            if (!tref.is_valid()) { continue; }
+            const t: Type* = this.arena.lookup(tref);
+            if (t == null || t.kind != TypeKind::Trait) { continue; }
+            const tt: TraitType* = t.as_trait();
+            for (mut mi: i64 = 0; mi < tt.required_methods.length(); mi++) {
+                const m: MethodInfo* = &tt.required_methods[mi];
+                if (this.ctx.generic_registry.trait_item_slot(declaring, m.name) != members[k].slot) { continue; }
+                if (m.param_types.length() != arg_count) { continue; }
+                mut out: [TypeRef] = [];
+                out.append(&m.param_types);
+                *declared_in = declaring;
+                return out;
             }
         }
         return [];

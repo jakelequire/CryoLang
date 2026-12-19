@@ -117,6 +117,7 @@ import compiler::types::compound::{ ArrayType, ObjectType, PointerType, Referenc
 import compiler::types::generic::{ AssocProjectionType, GenericParamType, InstantiatedType };
 import compiler::types::generic_registry::{ GenericRegistry, TemplateEntry, TemplateKind };
 import compiler::types::inference::{ InferCtx };
+import compiler::typeck::{ UnlicensedOperand };
 import compiler::typeck::aggregates::{ AggregateRefusals, NamedField };
 import compiler::typeck::casts::{ CastOperand, CastRefusals };
 import compiler::typeck::literals::{ ConstantReading, WrittenConstant };
@@ -2911,62 +2912,18 @@ type struct SemaVisitor {
         const param: GenericParamType* = this.binding.receiver_type_param(ty);
         if (param == null) { return false; }
         if (this.binding.param_bounded_by(param, lang_def)) { return false; }
-        const shown: string = this.intern.resolve(param.param_name);
-        const op_text: string = op.to_string();
-        // The trait is spelled by its path: a bound of the program's own may
-        // share its name.
-        const trait_path: string = this.intern.shown(this.ctx.defs.path_of(lang_def));
-        const bounds: [DefId] = this.binding.param_bound_traits(param);
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0229_INVALID_BINARY_OP,
-            fmt::format("the `%s` operator cannot be applied to `%s`: its bounds do not give it `%s`",
-                op_text, shown, trait_path));
-        diag = diag.at_with_label(span, fmt::format("`%s` needs `%s: %s`", op_text, shown, trait_path));
-        if (bounds.length() == 0) {
-            diag = diag.with_note(fmt::format(
-                "`%s` is a type parameter with no bound, so no operator applies to it", shown));
-        } else if (bounds.length() == 1) {
-            diag = diag.with_note(fmt::format(
-                "`%s` is bounded by `%s`, which is not `%s` and does not have it as a supertrait",
-                shown, this.intern.shown(this.ctx.defs.leaf_of(bounds[0])), trait_path));
-        } else {
-            mut listed: string = "";
-            for (mut i: i64 = 0; i < bounds.length(); i++) {
-                const name: string = this.intern.shown(this.ctx.defs.leaf_of(bounds[i]));
-                listed = if (i == 0) { fmt::format("`%s`", name).into_raw() } else { fmt::format("%s, `%s`", listed, name).into_raw() };
-            }
-            diag = diag.with_note(fmt::format(
-                "`%s` is bounded by %s; none of them is `%s` or has it as a supertrait", shown, listed, trait_path));
-        }
-        // An operator's trait takes the right operand's type, when there is
-        // one, then the result's.  What the result is meant to be the use
-        // does not settle, so it is a placeholder for the author.
         const trait_decl: TraitDecl* = this.ctx.generic_registry.lang_trait_decl(map.lang);
-        const arity: i64 = if (trait_decl == null) { -1 } else { trait_decl.generic_params.length() };
-        const right_text: string = if (this.arena.lookup(right) == null) { "" } else {
-            this.ctx.type_resolver.message_display(right) };
-        mut bound: string = trait_path;
-        mut applicability: Applicability = Applicability::MachineApplicable;
-        // A parameter whose default is the right operand's type is left
-        // out, as the use would write it (`T: Eq` is `T: Eq<T>`).
+        const count: i64 = if (trait_decl == null) { 0 } else { trait_decl.generic_params.length() };
         const defaulted: [TypeRef] = this.ctx.type_resolver.trait_arguments_with_defaults(
             lang_def, [], this.binding.peel_all_indirection(ty));
-        const right_by_default: boolean = arity == 1 && defaulted.length() == 1 && right.is_valid()
-            && defaulted[0] == this.binding.peel_all_indirection(right);
-        if (right_by_default) {
-            bound = trait_path;
-        } else if (arity == 2 && right_text != "") {
-            bound = fmt::format("%s<%s, ...>", trait_path, right_text).into_raw();
-            applicability = Applicability::HasPlaceholders;
-        } else if (arity != 0) {
-            bound = fmt::format("%s<...>", trait_path).into_raw();
-            applicability = Applicability::HasPlaceholders;
-        }
-        if (!receives) {
-            diag = diag.help(fmt::format("add the bound: `where %s: %s`", shown, trait_path));
-            this.ctx.emit_diagnostic(diag);
-            return true;
-        }
-        this.ctx.emit_diagnostic(this.binding.with_bound_fix(diag, param, shown, bound, applicability));
+        this.binding.bound_refusals().unlicensed(&UnlicensedOperand {
+            parameter: this.intern.resolve(param.param_name), op: op, operator_trait: lang_def, count: count,
+            bounds: this.binding.param_bound_traits(param),
+            right: if (this.arena.lookup(right) == null) { Option::None } else { Option::Some(right) },
+            is_default: count == 1 && defaulted.length() == 1 && right.is_valid()
+                && defaulted[0] == this.binding.peel_all_indirection(right),
+            receives: receives,
+        }, &this.binding.bound_place(param), span);
         return true;
     }
 
@@ -3636,8 +3593,8 @@ type struct SemaVisitor {
             ExpressionNode::call_of(write).add_argument(read.arguments[i]);
         }
         mut written: mut ExpressionNode* = write;
+        write.generated = true;
         if (viewed == null) {
-            write.generated = true;
             written = ExpressionNode::synthetic_unary(ExpressionNode::unary_of(star).op, write, star.span);
         }
         if (!this.resolve_expr(written).is_valid()) { return star; }
@@ -3686,6 +3643,7 @@ type struct SemaVisitor {
         const callee: mut ExpressionNode* = this.member.lang_method_callee(slice, LangItem::IndexViewMutableViewMutable, span);
         if (callee == null) { return read; }
         mut write: mut ExpressionNode* = ExpressionNode::call_expr(callee, span);
+        write.generated = true;
         ExpressionNode::call_of(write).add_argument(ExpressionNode::call_of(read).arguments[0]);
         if (!this.resolve_expr(write).is_valid()) { return read; }
         return write;

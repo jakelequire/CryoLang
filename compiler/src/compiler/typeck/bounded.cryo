@@ -1,0 +1,404 @@
+/// What the bounds in scope of a body give the values of its type
+/// parameters and of their associated types: a method the bound's trait, or
+/// one it inherits, declares; an operator, `[]` and `*` by the traits of
+/// those; and a call by a callable bound.  In a trait's default `This` has
+/// what the trait declares.
+///
+/// The method is the trait's own declaration, read with `This` the receiver's
+/// type and the trait's parameters what the bound gives them; each copy of
+/// the body finds the implementation.  Two bounds that give one name by
+/// different traits, or by one trait at different arguments, are left to
+/// the copies, and so is a call in a trait's default that does not fit.
+
+namespace compiler::typeck::bounded;
+
+import compiler::ast::declaration::{ ReceiverForm };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::{ HirExpressionId, HirItemKind, HirMethodCall, HirOwner, HirSignature, HirTraitReference, OwnerId };
+import compiler::lex::{ TokenType };
+import compiler::resolver::{ DefId, LangItem, SymbolStr };
+import compiler::typeck::{
+    BodyChecker, BoundPlace, BoundRefusals, CalledFunction, CheckedReceiver, MethodCandidate, NamedMethods, OperatorTraitMap, UnlicensedOperand,
+};
+import compiler::types::{
+    AssocProjectionType, FunctionType, GenericParamType, HeadBound, HeadUnifier, MethodInfo, ResolutionContext, TraitType, TypeArena, TypeKind, TypeRef,
+    TypeSubstitution,
+};
+
+/// A method of a trait, by the trait and the method's own declaration.
+type struct TraitMethod {
+    declared_in: DefId;
+    method:      OwnerId;
+}
+
+implement struct BodyChecker {
+    private bound_refusals(&this) -> BoundRefusals { return BoundRefusals { ctx: this.ctx }; }
+
+    // ---- The bounds in scope ----
+
+    /// Read the bounds that hold in the body: its own where-clause, then
+    /// that of the item it is a member of, whose trait `This` has.
+    read_bounds(mut &this) -> void {
+        this.add_bounds_of(this.owner);
+        match (this.program.holder_of(this.results.owner)) {
+            Option::Some(id) => {
+                const holder: &HirOwner = this.program.owner(id);
+                match (&holder.item.kind) {
+                    HirItemKind::Trait(declared) => {
+                        mut scope: ResolutionContext = ResolutionContext::new("");
+                        this.results.bounds.push(HeadBound {
+                            subject: this.scope.this_type, definition: holder.item.definition,
+                            trait_arguments: this.ctx.type_resolver.bind_written_generics(&declared.generics, &scope), associated: [],
+                            span: SourceSpan::none(), trait_span: SourceSpan::none(),
+                        });
+                    }
+                    _ => { }
+                }
+                this.add_bounds_of(holder);
+            }
+            Option::None => { }
+        }
+    }
+
+    private add_bounds_of(mut &this, writer: &HirOwner) -> void {
+        mut written: [HeadBound] = this.ctx.type_resolver.written_bounds(this.program, writer, &this.scope);
+        while (!written.is_empty()) { this.results.bounds.push(written.remove(0)); }
+        this.callable.append(&this.callable_bounds(writer, &this.scope, &HeadUnifier::selecting(this.ctx.type_arena, &[])));
+    }
+
+    /// Whether `ty` has only what bounds give it: it is a type parameter, or
+    /// an associated type of one.
+    is_bounded_subject(&this, ty: TypeRef) -> boolean {
+        const kind: TypeKind = this.ctx.type_arena.kind_of(ty);
+        return kind == TypeKind::GenericParam || kind == TypeKind::AssocProjection;
+    }
+
+    /// Whether `ty` is a type parameter the program declares: `This` of a
+    /// trait is none.
+    private is_declared_parameter(&this, ty: TypeRef) -> boolean {
+        const parameter: GenericParamType* = this.ctx.type_arena.generic_param_or_null(ty);
+        return parameter != null && !this.ctx.type_arena.is_this_placeholder(parameter);
+    }
+
+    /// Whether some bound on `subject` gives it `asked`, by itself or as a
+    /// trait it inherits.
+    has_bound(&this, subject: TypeRef, asked: DefId) -> boolean {
+        for (mut i: i64 = 0; i < this.results.bounds.length(); i++) {
+            if (this.results.bounds[i].subject == subject && this.traits().recorded_traits_from(this.results.bounds[i].definition).contains(&asked)) { return true; }
+        }
+        return false;
+    }
+
+    /// Whether a bound on `subject` names a trait that was refused, or is on
+    /// another base's associated type of the same name: what those give
+    /// `subject` is not decided here.
+    private may_have_more(&this, subject: TypeRef) -> boolean {
+        const arena: TypeArena* = this.ctx.type_arena;
+        if (this.is_declared_parameter(subject)) { return false; }
+        if (arena.kind_of(subject) != TypeKind::AssocProjection) { return true; }
+        const named: AssocProjectionType* = arena.lookup(subject).as_assoc_projection();
+        for (mut i: i64 = 0; i < this.results.bounds.length(); i++) {
+            if (arena.kind_of(this.results.bounds[i].subject) != TypeKind::AssocProjection) { continue; }
+            const other: AssocProjectionType* = arena.lookup(this.results.bounds[i].subject).as_assoc_projection();
+            if (other.owning_trait == named.owning_trait && other.slot == named.slot) { return true; }
+        }
+        return false;
+    }
+
+    // ---- Associated types ----
+
+    /// `ty` with each associated type an implementation or a bound in scope
+    /// gives replaced by what it gives.  One that names itself through the
+    /// bounds is left where it is seen again.
+    as_bounds_give(&this, ty: TypeRef) -> TypeRef {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        mut reached: TypeRef = this.ctx.type_resolver.reduce_projections(ty, false);
+        mut seen: [TypeRef] = [];
+        while (arena.contains_projection(reached)) {
+            mut named: [TypeRef] = [];
+            arena.projections_in(reached, &named);
+            mut given: TypeSubstitution = TypeSubstitution::empty();
+            for (mut i: i64 = 0; i < named.length(); i++) {
+                if (seen.contains(&named[i])) { continue; }
+                const held: TypeRef = this.associated_by_bound(named[i]);
+                if (!held.is_valid()) { continue; }
+                given.add(named[i], held);
+                seen.push(named[i]);
+            }
+            const next: TypeRef = this.ctx.type_resolver.reduce_projections(given.apply_without_demand(reached, arena), false);
+            if (next == reached) { break; }
+            reached = next;
+        }
+        return reached;
+    }
+
+    /// The type a bound on its base writes for the associated type
+    /// `projection`; invalid where none writes one.
+    private associated_by_bound(&this, projection: TypeRef) -> TypeRef {
+        const named: AssocProjectionType* = this.ctx.type_arena.lookup(projection).as_assoc_projection();
+        const declared_in: DefId = this.ctx.decl_index.def_of(named.owning_trait, this.ctx.type_arena);
+        if (!declared_in.is_valid()) { return TypeRef::invalid(); }
+        const position: i64 = this.ctx.type_resolver.trait_parameter_count(declared_in) + named.slot;
+        for (mut i: i64 = 0; i < this.results.bounds.length(); i++) {
+            const bound: &HeadBound = &this.results.bounds[i];
+            if (bound.subject != named.base) { continue; }
+            mut written: [TypeRef] = [];
+            written.append(&bound.trait_arguments);
+            written.append(&bound.associated);
+            const along: [TypeRef] = this.ctx.type_resolver.recorded_arguments_to(bound.definition, &written, bound.subject, declared_in);
+            if (along.length() <= position || !AssocProjectionType::arguments_agree(&along, &named.trait_args)) { continue; }
+            if (along[position].is_valid() && along[position] != projection) { return along[position]; }
+        }
+        return TypeRef::invalid();
+    }
+
+    // ---- Methods ----
+
+    /// The methods `name` the bounds on `subject` give a value of it, those
+    /// of the trait `required` alone where that is one: for each bound, the
+    /// nearest of its trait and those it inherits that declares the name.
+    bounded_methods(&this, subject: TypeRef, name: SymbolStr, required: DefId) -> NamedMethods {
+        mut named: NamedMethods = NamedMethods { own: [], given: [], has_static: false, is_partial: this.may_have_more(subject) };
+        for (mut i: i64 = 0; i < this.results.bounds.length(); i++) {
+            const bound: &HeadBound = &this.results.bounds[i];
+            if (bound.subject != subject) { continue; }
+            const declared: TraitMethod = match (this.declaring_trait(bound.definition, name, required)) {
+                Option::Some(found) => { found }
+                Option::None        => { continue; }
+            };
+            if (this.is_given_again(&named.given, i, declared.declared_in)) { continue; }
+            match (&this.program.owner(declared.method).item.kind) {
+                HirItemKind::Function(signature) => {
+                    if (signature.receiver == ReceiverForm::NotReceiver) { named.has_static = true; continue; }
+                    match (this.required_method(&declared, &signature, name, subject, i)) {
+                        Option::Some(candidate) => { named.given.push(candidate); }
+                        Option::None            => { named.is_partial = true; }
+                    }
+                }
+                _ => { named.is_partial = true; }
+            }
+        }
+        if (named.given.length() > 1) {
+            // Which is called, each copy says.
+            named.is_partial = true;
+            for (mut i: i64 = 0; i < named.given.length(); i++) { named.given[i].waits = true; }
+        }
+        return named;
+    }
+
+    /// What the bound at `position` gives the parameters of `trait_def`, the
+    /// trait it names or one that inherits.
+    trait_arguments_by(&this, position: i64, trait_def: DefId) -> [TypeRef] {
+        const bound: &HeadBound = &this.results.bounds[position];
+        return this.ctx.type_resolver.recorded_trait_arguments(bound.definition, &bound.trait_arguments, bound.subject, trait_def);
+    }
+
+    /// Whether a bound before the one at `position` gives one of `given` by
+    /// the same `trait_def` at the same arguments.
+    private is_given_again(&this, given: &[MethodCandidate], position: i64, trait_def: DefId) -> boolean {
+        const arguments: [TypeRef] = this.trait_arguments_by(position, trait_def);
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            match (given[i].called) {
+                CalledFunction::Required(_, before) => {
+                    if (given[i].given_by != trait_def) { continue; }
+                    const held: [TypeRef] = this.trait_arguments_by(before, trait_def);
+                    mut is_same: boolean = held.length() == arguments.length();
+                    for (mut k: i64 = 0; is_same && k < arguments.length(); k++) { is_same = held[k] == arguments[k]; }
+                    if (is_same) { return true; }
+                }
+                CalledFunction::Declared(_) => { }
+            }
+        }
+        return false;
+    }
+
+    /// The nearest of `trait_def` and the traits it inherits that declares a
+    /// method `name`, `required` alone where that is one.
+    private declaring_trait(&this, trait_def: DefId, name: SymbolStr, required: DefId) -> Option<TraitMethod> {
+        const reached: [DefId] = this.traits().recorded_traits_from(trait_def);
+        for (mut i: i64 = 0; i < reached.length(); i++) {
+            if (required.is_valid() && reached[i] != required) { continue; }
+            const declared: &HirOwner = match (this.owner_defining(reached[i])) {
+                Option::Some(owner) => { owner }
+                Option::None        => { continue; }
+            };
+            const members: &Slice<OwnerId> = declared.item.members();
+            for (mut k: i64 = 0; k < members.length(); k++) {
+                if (this.program.owner(members[k]).item.name != name) { continue; }
+                return Option::Some(TraitMethod { declared_in: reached[i], method: members[k] });
+            }
+        }
+        return Option::None;
+    }
+
+    /// The method `declared`, written with `signature`, as a value of type
+    /// `subject` has it by the bound at `position`; none where a later stage
+    /// says its type.
+    private required_method(&this, declared: &TraitMethod, signature: &HirSignature, name: SymbolStr, subject: TypeRef,
+                            position: i64) -> Option<MethodCandidate> {
+        const arguments: [TypeRef] = this.trait_arguments_by(position, declared.declared_in);
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const recorded: TraitType* = this.ctx.type_resolver.recorded_trait(declared.declared_in);
+        mut method: MethodInfo* = null;
+        for (mut i: i64 = 0; recorded != null && i < recorded.required_methods.length(); i++) {
+            if (recorded.required_methods[i].name == name) { method = &recorded.required_methods[i]; }
+        }
+        if (method == null) { return Option::None; }
+        mut scope: ResolutionContext = ResolutionContext::new("");
+        const own: [TypeRef] = this.ctx.type_resolver.bind_written_generics(&signature.generics, &scope);
+        mut held: [TypeRef] = [];
+        arena.generic_params_in(subject, &held);
+        for (mut i: i64 = 0; i < arguments.length(); i++) { arena.generic_params_in(arguments[i], &held); }
+        mut waits: boolean = signature.is_async || signature.is_variadic || arguments.contains(&TypeRef::invalid());
+        for (mut i: i64 = 0; i < own.length(); i++) { if (held.contains(&own[i])) { waits = true; } }
+        const seen: HeadUnifier = this.as_required(declared.declared_in, subject, &arguments);
+        const written: FunctionType* = this.signature_rules().function(method.function_type);
+        mut parameters: [TypeRef] = [];
+        for (mut i: i64 = 0; i < written.param_types.length(); i++) { parameters.push(this.as_bounds_give(seen.resolved(written.param_types[i]))); }
+        const is_generic: boolean = !signature.generics.is_empty() || !signature.bounds.is_empty();
+        return Option::Some(MethodCandidate {
+            called: CalledFunction::Required(this.program.owner(declared.method).item.definition, position), given_by: declared.declared_in,
+            signature: arena.get_function(this.as_bounds_give(seen.resolved(written.return_type)), parameters, written.is_variadic),
+            is_generic: is_generic, is_judged: !is_generic && subject != this.scope.this_type, waits: waits,
+        });
+    }
+
+    /// What `This` and the parameters of `trait_def` stand for where a bound
+    /// gives `subject` that trait at `arguments`.
+    as_required(&this, trait_def: DefId, subject: TypeRef, arguments: &[TypeRef]) -> HeadUnifier {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        mut seen: HeadUnifier = HeadUnifier::selecting(arena, &[]);
+        seen.bindings.add(arena.this_placeholder(this.ctx.intern("This")), subject);
+        match (this.owner_defining(trait_def)) {
+            Option::Some(declared) => {
+                mut scope: ResolutionContext = ResolutionContext::new("");
+                const parameters: [TypeRef] = this.ctx.type_resolver.bind_written_generics(declared.item.generics(), &scope);
+                for (mut i: i64 = 0; i < parameters.length() && i < arguments.length(); i++) {
+                    if (arguments[i].is_valid()) { seen.bindings.add(parameters[i], arguments[i]); }
+                }
+            }
+            Option::None => { }
+        }
+        return seen;
+    }
+
+    /// Check `id`, the call `call` on `receiver`, whose type has only what
+    /// bounds give it.
+    call_through_bounds(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, expected: TypeRef) -> TypeRef {
+        const name: SymbolStr = call.method.name;
+        const named: NamedMethods = this.bounded_methods(receiver.value, name, call.required_trait);
+        if (!named.given.is_empty()) { return this.call_of_method(id, call, receiver, &named, expected); }
+        const is_destructor: boolean = call.arguments.is_empty()
+            && this.ctx.generic_registry.names_lang_method(name, LangItem::DropDrop);
+        if (named.is_partial || is_destructor || call.required_trait.is_valid() || this.given_to_every_type(name)) {
+            return this.wait(id, "method call");
+        }
+        // A call with an argument that was refused is that argument's
+        // failure.
+        const waiting: i64 = this.results.waiting.length();
+        const given: [TypeRef] = this.arguments_for(&call.arguments, &[]);
+        if (given.contains(&TypeRef::invalid())) {
+            return if (this.results.waiting.length() > waiting) { this.wait(id, "method call") } else { TypeRef::invalid() };
+        }
+        const span: SourceSpan = this.method_name_span(id, call);
+        if (named.has_static) {
+            this.method_refusals().static_through_value(name, receiver.value, span);
+        } else if (!this.is_declared_parameter(receiver.value)) {
+            this.bound_refusals().no_method_of_associated(name, receiver.value, span);
+        } else {
+            const parameter: string = this.ctx.type_resolver.message_display(receiver.value);
+            const place: BoundPlace = this.bound_place(receiver.value);
+            mut is_bounded: boolean = place.is_refused;
+            for (mut i: i64 = 0; i < this.results.bounds.length(); i++) { if (this.results.bounds[i].subject == receiver.value) { is_bounded = true; } }
+            this.ctx.emit_diagnostic(this.bound_refusals().with_member_fix(
+                this.bound_refusals().no_member(name, parameter, is_bounded, span), name, &place, parameter));
+        }
+        return TypeRef::invalid();
+    }
+
+    /// Where the body's function writes a bound on `parameter`, or could.
+    private bound_place(&this, parameter: TypeRef) -> BoundPlace {
+        mut place: BoundPlace = BoundPlace { clause: SourceSpan::none(), has_clause: false, own: Option::None, is_refused: false };
+        match (&this.owner.item.kind) {
+            HirItemKind::Function(signature) => {
+                place.clause = signature.bounds_anchor;
+                place.has_clause = !signature.bounds.is_empty();
+                for (mut i: i64 = 0; i < signature.bounds.length(); i++) {
+                    if (this.written_type(signature.bounds[i].subject) != parameter) { continue; }
+                    const named: &[HirTraitReference] = &signature.bounds[i].traits;
+                    for (mut k: i64 = 0; k < named.length(); k++) { if (!named[k].definition.is_valid()) { place.is_refused = true; } }
+                    place.own = Option::Some(signature.bounds[i].span);
+                }
+            }
+            _ => { }
+        }
+        return place;
+    }
+
+    // ---- Operators ----
+
+    /// Refuse the operator `op`, whose trait `map` names, where an operand
+    /// is a type parameter whose bounds do not give it that trait: the
+    /// left one, of type `first`, or the other, of type `second`, where there
+    /// is one.  Whether it was refused.
+    refuse_unlicensed(&this, id: HirExpressionId, op: TokenType, map: &OperatorTraitMap, first: TypeRef, second: Option<TypeRef>) -> boolean {
+        const operator_trait: DefId = if (map.valid) { this.ctx.generic_registry.wellknown(map.lang) } else { DefId::invalid() };
+        if (!operator_trait.is_valid()) { return false; }
+        const span: SourceSpan = this.owner.expression(id).span;
+        if (this.refuse_unlicensed_operand(op, operator_trait, first, second, true, span)) { return true; }
+        return match (second) {
+            Option::Some(right) => { this.refuse_unlicensed_operand(op, operator_trait, right, Option::None, false, span) }
+            Option::None        => { false }
+        };
+    }
+
+    private refuse_unlicensed_operand(&this, op: TokenType, operator_trait: DefId, given: TypeRef, right: Option<TypeRef>, receives: boolean,
+                                      span: SourceSpan) -> boolean {
+        const subject: TypeRef = this.behind_references(given);
+        if (!this.is_declared_parameter(subject) || this.has_bound(subject, operator_trait)) { return false; }
+        const count: i64 = this.ctx.type_resolver.trait_parameter_count(operator_trait);
+        const defaulted: [TypeRef] = this.ctx.type_resolver.written_trait_arguments(this.program, operator_trait, [], subject);
+        mut bounds: [DefId] = [];
+        for (mut i: i64 = 0; i < this.results.bounds.length(); i++) {
+            if (this.results.bounds[i].subject == subject) { bounds.push(this.results.bounds[i].definition); }
+        }
+        const is_default: boolean = count == 1 && defaulted.length() == 1 && match (right) {
+            Option::Some(beside) => { defaulted[0] == this.checker.behind_indirections(beside) }
+            Option::None         => { false }
+        };
+        this.bound_refusals().unlicensed(&UnlicensedOperand {
+            parameter: this.ctx.type_resolver.message_display(subject), op: op, operator_trait: operator_trait, count: count, bounds: bounds,
+            right: right, is_default: is_default, receives: receives,
+        }, &this.bound_place(subject), span);
+        return true;
+    }
+
+    // ---- Indexing ----
+
+    /// The type the bounds on `subject` want an index of it as: the one they
+    /// give `IndexView` at; invalid where none does, or two differ.
+    viewed_at(&this, subject: TypeRef) -> TypeRef {
+        const view: DefId = this.ctx.generic_registry.wellknown(LangItem::IndexView);
+        mut at: TypeRef = TypeRef::invalid();
+        if (!view.is_valid()) { return at; }
+        for (mut i: i64 = 0; i < this.results.bounds.length(); i++) {
+            const bound: &HeadBound = &this.results.bounds[i];
+            if (bound.subject != subject || !this.traits().recorded_traits_from(bound.definition).contains(&view)) { continue; }
+            const given: [TypeRef] = this.ctx.type_resolver.recorded_trait_arguments(bound.definition, &bound.trait_arguments, subject, view);
+            if (given.length() != 1 || (at.is_valid() && at != given[0])) { return TypeRef::invalid(); }
+            at = given[0];
+        }
+        return at;
+    }
+
+    // ---- Calls of a value ----
+
+    /// The type a value of type `held` is called as: its own, or the one a
+    /// callable bound gives a type parameter.
+    called_as(&this, held: TypeRef) -> TypeRef {
+        for (mut i: i64 = 0; i < this.callable.length(); i++) {
+            if (this.callable[i].subject == held) { return this.callable[i].signature; }
+        }
+        return held;
+    }
+}

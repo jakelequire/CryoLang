@@ -18,12 +18,13 @@ import compiler::hir::expression::{ HirArray, HirExpressionKind };
 import compiler::hir::ids::{ HirExpressionId, HirTypeId, OwnerId };
 import compiler::hir::item::{ HirBound, HirItemKind, HirSignature, HirTraitReference };
 import compiler::hir::origin::{ HirOrigin };
-import compiler::hir::program::{ HirOwner, HirParameterBound };
+import compiler::hir::program::{ HirOwner };
 import compiler::hir::types::{ HirPath, HirTypeKind };
 import compiler::resolver::decl_index::{ OverloadId };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId };
 import compiler::typeck::bodies::{ BodyChecker };
+import compiler::typeck::results::{ CalledFunction };
 import compiler::typeck::signatures::{ CallRefusals, SignatureRules };
 import compiler::typeck::type_arguments::{ CallInference, GenericUse, InferenceRules, TypeArgumentRefusals, UnmetBound, UnmetCallableBound };
 import compiler::types::{ TypeKind };
@@ -53,7 +54,7 @@ type struct CallableBound {
 /// A function or a method with type parameters or a where-clause of its own,
 /// as one use of it sees it: a method's on the type of its receiver.
 type struct GenericFunction {
-    entry:       OverloadId;
+    called:      CalledFunction;
     definition:  DefId;
     name:        string;
     declared:    SourceSpan;
@@ -119,16 +120,16 @@ implement struct BodyChecker {
                 const seen: HeadUnifier = HeadUnifier::selecting(this.ctx.type_arena, &[]);
                 mut parameters: [TypeRef] = [];
                 parameters.append(&declared.param_types);
-                return Option::Some(this.generic_as_seen(entry, item, &signature, &scope, &seen, parameters, declared.return_type));
+                return Option::Some(this.generic_as_seen(CalledFunction::Declared(entry), item, &signature, &scope, &seen, parameters, declared.return_type));
             }
             _ => { return Option::None; }
         }
     }
 
-    /// The function `entry`, declared by `item` with `signature` in `scope`,
+    /// The function `called`, declared by `item` with `signature` in `scope`,
     /// of `parameters` and `result`; `seen` says what the parameters of the
     /// type a method belongs to stand for.
-    generic_as_seen(&this, entry: OverloadId, item: &HirOwner, signature: &HirSignature, scope: mut &ResolutionContext, seen: &HeadUnifier,
+    generic_as_seen(&this, called: CalledFunction, item: &HirOwner, signature: &HirSignature, scope: mut &ResolutionContext, seen: &HeadUnifier,
                     parameters: [TypeRef], result: TypeRef) -> GenericFunction {
         const variables: [TypeRef] = this.ctx.type_resolver.bind_written_generics(&signature.generics, scope);
         scope.symbolic_no_demand = true;
@@ -154,7 +155,7 @@ implement struct BodyChecker {
         mut is_implicit: boolean = false;
         for (mut i: i64 = 0; i < item.item.directives.length(); i++) { if (item.item.directives[i].is("implicit")) { is_implicit = true; } }
         return GenericFunction {
-            entry: entry, definition: item.item.definition, name: this.ctx.resolve_str(item.item.name), declared: item.item.name_span,
+            called: called, definition: item.item.definition, name: this.ctx.resolve_str(item.item.name), declared: item.item.name_span,
             variables: variables, names: names, required: required, parameters: parameters, result: result, bounds: bounds, owned: owned,
             callable: this.callable_bounds(item, scope, seen), is_method: signature.receiver.is_receiver(), is_implicit: is_implicit,
             waits: signature.is_async || signature.is_variadic || !result.is_valid(),
@@ -632,7 +633,7 @@ implement struct BodyChecker {
         const parameter: GenericParamType* = arena.generic_param_or_null(asked.subject);
         if (parameter != null) {
             if (arena.is_this_placeholder(parameter) || !this.scope.lookup_binding(parameter.param_sym).is_valid()) { return true; }
-            return this.is_given_to_every_type(asked) || this.is_bounded_by(asked, parameter);
+            return this.is_given_to_every_type(asked) || this.is_bounded_by(asked);
         }
         if (arena.kind_of(asked.subject) != TypeKind::InstantiatedType || this.traits().is_structural_marker(asked.definition)) { return true; }
         // A chain of bounds that never ends has no answer, and is reported
@@ -681,41 +682,19 @@ implement struct BodyChecker {
         return false;
     }
 
-    /// Whether a bound in scope gives `parameter` the trait `asked` names, by
-    /// itself or as a trait it inherits.
-    private is_bounded_by(&this, asked: &HeadBound, parameter: GenericParamType*) -> boolean {
-        const bounds: [HirParameterBound] = this.program.bounds_of(parameter.param_sym);
-        for (mut i: i64 = 0; i < bounds.length(); i++) {
-            if (!this.is_in_scope(bounds[i].owner)) { continue; }
-            const given: &HirTraitReference = this.program.bounding_trait(bounds[i]);
-            if (!given.definition.is_valid() || !this.traits().recorded_traits_from(given.definition).contains(&asked.definition)) { continue; }
-            const writer: &HirOwner = this.program.owner(bounds[i].owner);
-            mut written: [TypeRef] = [];
-            for (mut k: i64 = 0; k < given.arguments.length(); k++) {
-                written.push(this.ctx.type_resolver.resolve_written(this.program, writer, given.arguments[k], &this.scope));
-            }
-            const count: i64 = this.ctx.type_resolver.trait_parameter_count(given.definition);
-            mut associated: [TypeRef] = [];
-            for (mut k: i64 = count; k < written.length(); k++) { associated.push(written[k]); }
-            written.truncate(count);
-            const own: [TypeRef] = this.ctx.type_resolver.written_trait_arguments(this.program, given.definition, written, asked.subject);
-            const along: [TypeRef] = this.ctx.type_resolver.recorded_trait_arguments(given.definition, &own, asked.subject, asked.definition);
+    /// Whether a bound in scope gives the subject of `asked` the trait it
+    /// names, by itself or as a trait it inherits.
+    private is_bounded_by(&this, asked: &HeadBound) -> boolean {
+        for (mut i: i64 = 0; i < this.results.bounds.length(); i++) {
+            const given: &HeadBound = &this.results.bounds[i];
+            if (given.subject != asked.subject || !this.traits().recorded_traits_from(given.definition).contains(&asked.definition)) { continue; }
+            const along: [TypeRef] = this.ctx.type_resolver.recorded_trait_arguments(given.definition, &given.trait_arguments, asked.subject, asked.definition);
             if (!BodyChecker::agree(&along, &asked.trait_arguments)) { continue; }
-            if (asked.associated.is_empty() || (given.definition == asked.definition && BodyChecker::agree(&associated, &asked.associated))) {
+            if (asked.associated.is_empty() || (given.definition == asked.definition && BodyChecker::agree(&given.associated, &asked.associated))) {
                 return true;
             }
         }
         return false;
-    }
-
-    /// Whether the where-clause of `writer` holds in the body: the body's
-    /// own, and those of what holds it.
-    private is_in_scope(&this, writer: OwnerId) -> boolean {
-        if (writer == this.results.owner) { return true; }
-        return match (&this.program.owner(writer).item.kind) {
-            HirItemKind::Function(_) | HirItemKind::Intrinsic(_) => { false }
-            _                                                    => { true }
-        };
     }
 
     /// Whether two lists of arguments are the same where both say one.
@@ -779,7 +758,7 @@ implement struct BodyChecker {
         mut passed: [TypeRef] = given;
         this.settle_literals(arguments, &passed, &called.param_types);
         this.give_arguments(arguments, &passed, &called.param_types);
-        this.results.functions.insert(callee.index, function_.entry);
+        this.results.functions.insert(callee.index, function_.called);
         this.results.arguments.insert(callee.index, bound);
         this.results.expressions[callee.index as i64] = signature;
         return called.return_type;
@@ -864,7 +843,9 @@ implement struct BodyChecker {
         mut bound: InferCtx = InferCtx::for_template(arena, variables);
         for (mut i: i64 = 0; i < written.length(); i++) { bound.bind_slot(i, written[i]); }
         if (arena.kind_of(expected) == TypeKind::Function && (this.is_open || !arena.contains_generic_param(expected))) {
-            bound.unify(this.ctx.decl_index.entry_signature(function_.entry), expected);
+            mut parameters: [TypeRef] = [];
+            parameters.append(&function_.parameters);
+            bound.unify(arena.get_function(function_.result, parameters, false), expected);
         }
         for (mut i: i64 = 0; i < bound.bindings.length(); i++) {
             if (bound.bindings[i].is_valid()) { continue; }
@@ -878,7 +859,7 @@ implement struct BodyChecker {
             _                       => { }
         }
         const signature: TypeRef = this.instance_signature(function_, &bound.bindings);
-        this.results.functions.insert(id.index, function_.entry);
+        this.results.functions.insert(id.index, function_.called);
         this.results.arguments.insert(id.index, bound.bindings);
         return signature;
     }

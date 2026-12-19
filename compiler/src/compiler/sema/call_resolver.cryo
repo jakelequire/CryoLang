@@ -390,6 +390,14 @@ type struct CallResolver {
         return this.member.field_of(base_ref, leaf).found();
     }
 
+    /// The parameters of the function the field `leaf` of a value of type
+    /// `receiver` holds; none where it holds none.
+    private held_param_types(&this, receiver: TypeRef, leaf: SymbolStr) -> [TypeRef] {
+        const held: TypeRef = this.member.field_of(receiver, leaf).ty;
+        if (!this.types.is_function_type(held)) { return []; }
+        return sema_copy_type_refs(&this.arena.lookup(held).as_function().param_types);
+    }
+
     /// `lookup_method_param_types` for a receiver of type `obj_type`.
     method_param_types_on(mut &this, visitor: mut SemaVisitor*, call: CallExpr*,
                           member: MemberAccessExpr*, obj_type: TypeRef, arg_count: i64,
@@ -455,8 +463,7 @@ type struct CallResolver {
             // argument of `this.inner.write_from(buf)` under
             // `where S: AsyncTransport` stays `Unclassified` and each consumer
             // guesses its own answer.
-            return this.binding.param_types_through_param_bounds(
-                base_t.as_generic_param(), member.member, arg_count);
+            return this.binding.param_types_through_param_bounds(base_ref, member.member, arg_count);
         } else {
             // A primitive's methods are its `implement` blocks', not a
             // method list.  Left without them, an argument of
@@ -468,7 +475,7 @@ type struct CallResolver {
             return this.agreed_candidate_params(&cands);
         }
 
-        if (found.length() == 0) { return []; }
+        if (found.length() == 0) { return this.held_param_types(base_ref, member.member); }
         if (found.length() == 1) {
             *chosen = found[0].ast_node as DeclarationNode*;
             mut single: [TypeRef] = [];
@@ -766,7 +773,7 @@ type struct CallResolver {
     report_param_receiver_call(mut &this, member_e: ExpressionNode*, member: MemberAccessExpr*,
                                param: GenericParamType*, bounded: boolean, call: CallExpr*) -> void {
         const primary_span: SourceSpan = if (member.member_span.has_location()) { member.member_span } else { member_e.span };
-        mut diag: Diagnostic = this.param_member_miss(member.member, primary_span, param, bounded);
+        mut diag: Diagnostic = this.binding.bound_refusals().no_member(member.member, this.arena.format_generic_param(param), bounded, primary_span);
         if (this.is_explicit_drop_call(call)) {
             diag = diag.help(fmt::format("use `std::core::pointer::drop_in_place(%s)`",
                 this.pointer_to_receiver_text(member.object)));
@@ -781,40 +788,13 @@ type struct CallResolver {
     report_projection_receiver_call(mut &this, member_e: ExpressionNode*, member: MemberAccessExpr*,
                                     receiver: TypeRef) -> void {
         const primary_span: SourceSpan = if (member.member_span.has_location()) { member.member_span } else { member_e.span };
-        const shown: string = this.ctx.type_resolver.message_display(this.binding.peel_all_indirection(receiver));
-        const name: string = this.intern.resolve(member.member);
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
-            fmt::format("no method named `%s` found on type `%s`", name, shown));
-        diag = diag.at(primary_span);
-        diag = diag.help(fmt::format("bound `%s` by a trait that declares `%s` in the `where` clause", shown, name));
-        this.ctx.emit_diagnostic(diag);
+        this.binding.bound_refusals().no_method_of_associated(member.member, this.binding.peel_all_indirection(receiver), primary_span);
     }
 
-    /// The refusal of a member a type parameter's bounds do not give it,
-    /// named on a receiver (`t.missing()`) or through a path
-    /// (`T::missing()`), at `span`; the caller adds the help.
-    param_member_miss(&this, member_name: SymbolStr, span: SourceSpan, param: GenericParamType*,
-                      bounded: boolean) -> Diagnostic {
-        const param_display: string = this.arena.format_generic_param(param);
-        mut diag: Diagnostic = Diagnostic::error(
-            ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
-            fmt::format("no method named `%s` found on type `%s`", this.intern.resolve(member_name), param_display));
-        diag = diag.at(span);
-        if (!bounded) {
-            diag = diag.with_note(fmt::format(
-                "`%s` is a type parameter with no bound, so it has no methods", param_display));
-        }
-        return diag;
-    }
-
-    /// `d`, a `param_member_miss`, with the bound that would give `param` the
-    /// member: one naming a trait that declares it, `Trait` standing in for
-    /// that trait.
-    with_member_bound_fix(&this, d: Diagnostic, member_name: SymbolStr, param: GenericParamType*) -> Diagnostic {
-        const shown: string = this.arena.format_generic_param(param);
-        const helped: Diagnostic = d.help(fmt::format("bound `%s` by a trait that declares `%s`",
-            shown, this.intern.resolve(member_name)));
-        return this.binding.with_bound_fix(helped, param, shown, "Trait", Applicability::HasPlaceholders);
+    /// `refusal`, of the member `name` that the bounds of `param` do not give
+    /// it, with the bound that would.
+    with_member_bound_fix(&this, refusal: Diagnostic, name: SymbolStr, param: GenericParamType*) -> Diagnostic {
+        return this.binding.bound_refusals().with_member_fix(refusal, name, &this.binding.bound_place(param), this.arena.format_generic_param(param));
     }
 
     /// The pointer to a destructor call's receiver, as the writer would spell
@@ -1102,12 +1082,15 @@ type struct CallResolver {
         // The one method a member call can select, when its arity leaves one.
         mut chosen_method: DeclarationNode* = null;
         if (param_types.length() == 0) {
-            const callee_node: ExpressionNode* = call.callee;
-            if (ExpressionNode::member_access_of(callee_node) != null
-                    && !ExpressionNode::member_access_of(callee_node).parenthesized) {
-                param_types = this.lookup_method_param_types(
-                    visitor, call, ExpressionNode::member_access_of(call.callee), call.arguments.length(),
-                    &chosen_method);
+            // `(a.f)(x)` calls the function the field `f` holds, whatever
+            // methods have its name.
+            const member: MemberAccessExpr* = ExpressionNode::member_access_of(call.callee);
+            if (member != null) {
+                param_types = if (member.parenthesized) {
+                    this.held_param_types(visitor.resolve_receiver(member.object), member.member)
+                } else {
+                    this.lookup_method_param_types(visitor, call, member, call.arguments.length(), &chosen_method)
+                };
             }
         }
         if (param_types.length() == 0) {
@@ -2137,17 +2120,24 @@ type struct CallResolver {
         if (call.generic_args.length() == 0) { return out; }
         const ident: IdentifierExpr* = ExpressionNode::identifier_of(callee_node);
         if (ident == null) { return out; }
-        const entry: const TemplateEntry* = this.find_fn_template_for_call(ident, call);
-        if (entry == null || entry.param_types.length() == 0) { return out; }
+        return this.substitute_written_arguments(this.find_fn_template_for_call(ident, call), &call.generic_args, &out, forced);
+    }
 
+    /// `param_types`, those of the generic function `entry`, at the type
+    /// arguments `written` for it; as they are when one is left out or does
+    /// not resolve.
+    private substitute_written_arguments(mut &this, entry: const TemplateEntry*, written: &[mut TypeAnnotation*], param_types: &[TypeRef],
+                                         forced: mut &[boolean]) -> [TypeRef] {
+        mut out: [TypeRef] = sema_copy_type_refs(param_types);
+        if (entry == null || entry.param_types.length() == 0) { return out; }
         mut bindings: [TypeRef] = [];
         for (mut i: i64 = 0; i < entry.param_types.length(); i++) { bindings.push(TypeRef::invalid()); }
         mut rc: ResolutionContext = ResolutionContext::new("");
         this.symbolic.bind_body_scope(&rc);
-        mut n: i64 = call.generic_args.length();
+        mut n: i64 = written.length();
         if (n > bindings.length()) { n = bindings.length(); }
         for (mut i: i64 = 0; i < n; i++) {
-            const tr: TypeRef = this.ctx.type_resolver.resolve(call.generic_args[i], &rc);
+            const tr: TypeRef = this.ctx.type_resolver.resolve(written[i], &rc);
             if (tr.is_valid()) { bindings[i] = tr; }
         }
         for (mut i: i64 = 0; i < bindings.length(); i++) {
@@ -2209,6 +2199,13 @@ type struct CallResolver {
                 if (i < forced.length()) { forced[i] = true; }
             }
             return out;
+        }
+        // A module's generic function takes them as one called by its name
+        // does.
+        const function_: DefId = this.resolve_module_qualified_def(scope);
+        if (function_.is_valid()) {
+            return this.substitute_written_arguments(this.family_template_for_call(function_, call),
+                if (call.generic_args.length() > 0) { &call.generic_args } else { &scope.generic_args }, &out, forced);
         }
         mut owner: FamilyOwner = FamilyOwner::Def(DefId::invalid());
         if (!this.scope_owner(scope, &owner)) { return out; }
@@ -6675,8 +6672,8 @@ type struct CallResolver {
         if (!ret.is_valid() && is_this) {
             this.refuse_param_path(scope, this.path_member_miss(scope, scope.scope_span));
         } else if (!ret.is_valid() && param != null) {
-            mut miss: Diagnostic = this.param_member_miss(scope.member_name, scope.member_span, param,
-                this.binding.param_is_bounded(param));
+            mut miss: Diagnostic = this.binding.bound_refusals().no_member(scope.member_name, this.arena.format_generic_param(param),
+                this.binding.param_is_bounded(param), scope.member_span);
             miss = this.with_member_bound_fix(miss, scope.member_name, param);
             this.refuse_param_path(scope, miss);
         }

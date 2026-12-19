@@ -1,0 +1,157 @@
+/// What is said of a type parameter whose bounds do not give what a body
+/// asks of it, and the edit that adds the bound: worded here from names and
+/// places alone.
+///
+/// Refused here: a method no bound of a parameter, or of an associated type
+/// of one, gives (E0358), and an operator whose trait none gives (E0229).
+
+namespace compiler::typeck::bounds;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Applicability, Suggestion };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::lex::{ TokenType };
+import compiler::resolver::{ DefId, SymbolStr };
+import compiler::types::{ TypeRef };
+import std::fmt;
+
+/// Where the function being checked writes a bound on one of its type
+/// parameters, or could.
+type struct BoundPlace {
+    /// The end of its signature, where a where-clause goes; no location for
+    /// a function with no written signature to edit.
+    clause:     SourceSpan;
+    has_clause: boolean;
+    /// The last bound the clause writes on the parameter itself.
+    own:        Option<SourceSpan>;
+    /// Whether a trait one of those names was refused, so that the bounds
+    /// may lack something only because of that.
+    is_refused: boolean;
+}
+
+/// An operand of a type parameter's type, whose bounds do not give it the
+/// trait of its operator.
+type struct UnlicensedOperand {
+    parameter:      string;
+    op:             TokenType;
+    operator_trait: DefId;
+    /// How many parameters that trait has.
+    count:          i64;
+    /// The traits the parameter is bounded by.
+    bounds:         [DefId];
+    /// The type of the right operand, where this is the left one.
+    right:          Option<TypeRef>;
+    /// Whether the trait's only parameter is the right operand's type by its
+    /// default, so that the bound leaves it out (`T: Eq` is `T: Eq<T>`).
+    is_default:     boolean;
+    /// Whether this is the operand whose type implements the trait.
+    receives:       boolean;
+}
+
+type struct BoundRefusals {
+    ctx: CompilationContext*;
+
+    /// `refusal` with the edit that adds `parameter: bound` at `place`.
+    /// Every use the one bound settles is one report.  Where a bound was
+    /// refused no edit is offered: the note sends the reader to that.
+    with_fix(&this, refusal: Diagnostic, place: &BoundPlace, parameter: string, bound: string, applicability: Applicability) -> Diagnostic {
+        if (!place.clause.has_location()) {
+            return refusal.help(fmt::format("add the bound: `where %s: %s`", parameter, bound));
+        }
+        if (place.is_refused) {
+            return refusal.with_note(f"a trait the bounds of `{parameter}` write was refused above, so they may lack `{parameter}: {bound}` only because of that; fix the refusal first");
+        }
+        mut at: SourceSpan = place.clause;
+        mut text: string = if (place.has_clause) {
+            fmt::format(", %s: %s", parameter, bound).into_raw()
+        } else {
+            fmt::format(" where %s: %s", parameter, bound).into_raw()
+        };
+        match (place.own) {
+            Option::Some(written) => {
+                at = written.end_point();
+                text = fmt::format(" + %s", bound).into_raw();
+            }
+            Option::None => { }
+        }
+        const suggested: Diagnostic = refusal.suggest(Suggestion::single(at, text,
+            fmt::format("add the bound `%s: %s`", parameter, bound), applicability));
+        return suggested.caused_by(fmt::format("bound:%s:%u:%u:%s:%s", at.file, at.start_line, at.start_col, parameter, bound),
+            fmt::format("`%s` is used in ways its bounds do not allow: it needs `%s: %s`", parameter, parameter, bound));
+    }
+
+    /// `refusal`, of the member `name` that the bounds of `parameter` do not
+    /// give it, with the bound that would: one naming a trait that declares
+    /// it, `Trait` standing in for that trait.
+    with_member_fix(&this, refusal: Diagnostic, name: SymbolStr, place: &BoundPlace, parameter: string) -> Diagnostic {
+        const helped: Diagnostic = refusal.help(fmt::format("bound `%s` by a trait that declares `%s`", parameter, this.ctx.resolve_str(name)));
+        return this.with_fix(helped, place, parameter, "Trait", Applicability::HasPlaceholders);
+    }
+
+    /// The refusal (E0358) of the member `name`, written at `span`, which no
+    /// bound of `parameter`, `is_bounded` by some or not, gives it.
+    no_member(&this, name: SymbolStr, parameter: string, is_bounded: boolean, span: SourceSpan) -> Diagnostic {
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
+            fmt::format("no method named `%s` found on type `%s`", this.ctx.resolve_str(name), parameter)).at(span);
+        if (is_bounded) { return refusal; }
+        return refusal.with_note(fmt::format("`%s` is a type parameter with no bound, so it has no methods", parameter));
+    }
+
+    /// Refuse (E0358) the method `name`, called at `span` on a value of type
+    /// `associated`, an associated type of a parameter that no bound written
+    /// on it gives the method.
+    no_method_of_associated(&this, name: SymbolStr, associated: TypeRef, span: SourceSpan) -> void {
+        const shown: string = this.ctx.type_resolver.message_display(associated);
+        const leaf: string = this.ctx.resolve_str(name);
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
+            fmt::format("no method named `%s` found on type `%s`", leaf, shown)).at(span)
+            .help(fmt::format("bound `%s` by a trait that declares `%s` in the `where` clause", shown, leaf)));
+    }
+
+    /// Refuse (E0229) the operator at `span` on `operand`.  The left
+    /// operand's refusal carries the bound that licenses it.
+    unlicensed(&this, operand: &UnlicensedOperand, place: &BoundPlace, span: SourceSpan) -> void {
+        const parameter: string = operand.parameter;
+        const op: string = operand.op.to_string();
+        // The trait is spelled by its path: a bound of the program's own may
+        // share its name.
+        const required: string = this.ctx.intern_table.shown(this.ctx.defs.path_of(operand.operator_trait));
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0229_INVALID_BINARY_OP,
+            fmt::format("the `%s` operator cannot be applied to `%s`: its bounds do not give it `%s`", op, parameter, required));
+        refusal = refusal.at_with_label(span, fmt::format("`%s` needs `%s: %s`", op, parameter, required));
+        mut named: [string] = [];
+        for (mut i: i64 = 0; i < operand.bounds.length(); i++) {
+            named.push(f"`{this.ctx.intern_table.shown(this.ctx.defs.leaf_of(operand.bounds[i]))}`".into_raw());
+        }
+        refusal = refusal.with_note(if (named.is_empty()) {
+            f"`{parameter}` is a type parameter with no bound, so no operator applies to it"
+        } else {
+            if (named.length() == 1) {
+                f"`{parameter}` is bounded by {named[0]}, which is not `{required}` and does not have it as a supertrait"
+            } else {
+                f"`{parameter}` is bounded by {named.join(", ")}; none of them is `{required}` or has it as a supertrait"
+            }
+        });
+        if (!operand.receives) {
+            this.ctx.diagnostics.emit(refusal.help(fmt::format("add the bound: `where %s: %s`", parameter, required)));
+            return;
+        }
+        // An operator's trait takes the right operand's type, when there is
+        // one, then the result's.  What the result is meant to be the use
+        // does not settle, so it is a placeholder for the author.
+        if (operand.is_default || operand.count == 0) {
+            this.ctx.diagnostics.emit(this.with_fix(refusal, place, parameter, required, Applicability::MachineApplicable));
+            return;
+        }
+        mut bound: string = f"{required}<...>".into_raw();
+        match (operand.right) {
+            Option::Some(right) => {
+                if (operand.count == 2) { bound = f"{required}<{this.ctx.type_resolver.message_display(right)}, ...>".into_raw(); }
+            }
+            Option::None => { }
+        }
+        this.ctx.diagnostics.emit(this.with_fix(refusal, place, parameter, bound, Applicability::HasPlaceholders));
+    }
+}
