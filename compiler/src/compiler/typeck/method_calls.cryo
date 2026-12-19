@@ -17,6 +17,7 @@ import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::diag::suggestion::{ Applicability };
+import compiler::declarations::opaque_results::{ OpaqueResult };
 import compiler::hir::expression::{ HirExpressionKind, HirMethodCall };
 import compiler::hir::ids::{ HirExpressionId, OwnerId };
 import compiler::hir::item::{ HirItemKind, HirSignature };
@@ -431,21 +432,67 @@ implement struct BodyChecker {
         });
     }
 
+    private any_number(&this, arguments: &[HirExpressionId]) -> boolean {
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            if (this.constant_of(arguments[i]).is_some()) { return true; }
+        }
+        return false;
+    }
+
+    /// Whether the other front end does not type a number given to `method`
+    /// by its parameter: `method` is a default of a trait, on a declared type
+    /// `value`, whose result is written `implement Trait` or names `This`.
+    private leaves_numbers(&this, value: TypeRef, method: &MethodCandidate) -> boolean {
+        if (!method.given_by.is_valid() || !this.is_declared_type(value)) { return false; }
+        const entry: OverloadId = match (method.called) {
+            CalledFunction::Declared(declared) => { declared }
+            _                                  => { return false; }
+        };
+        const id: OwnerId = match (this.program.owner_of(this.ctx.defs.table_key(this.ctx.decl_index.entry_definition(entry)))) {
+            Option::Some(owner) => { owner }
+            Option::None        => { return false; }
+        };
+        const holder: OwnerId = match (this.program.holder_of(id)) {
+            Option::Some(owner) => { owner }
+            Option::None        => { return false; }
+        };
+        const is_default: boolean = match (&this.program.owner(holder).item.kind) { HirItemKind::Trait(_) => { true } _ => { false } };
+        if (!is_default) { return false; }
+        const owner: &HirOwner = this.program.owner(id);
+        const signature: &HirSignature = match (&owner.item.kind) {
+            HirItemKind::Function(written) => { &written }
+            _                              => { return false; }
+        };
+        if (OpaqueResult::is_written(owner, signature)) { return true; }
+        return match (signature.result) {
+            Option::Some(result) => {
+                const scope: ResolutionContext = BodyChecker::scope_within(this.ctx, this.program, holder);
+                this.ctx.type_arena.mentions_this_outside_projection(this.ctx.type_resolver.resolve_written(this.program, owner, result, &scope))
+            }
+            Option::None         => { false }
+        };
+    }
+
+    /// `arguments_for`, each number left waiting.
+    private arguments_but_numbers(mut &this, arguments: &[HirExpressionId], wanted: &[TypeRef]) -> [TypeRef] {
+        mut given: [TypeRef] = [];
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            if (this.constant_of(arguments[i]).is_some()) {
+                given.push(this.wait(arguments[i], "number for a default"));
+            } else {
+                given.append(&this.arguments_for(&[arguments[i]], &[wanted[i]]));
+            }
+        }
+        return given;
+    }
+
     /// The parameters the implementation that writes the method `entry`
     /// lends it: those only its trait's arguments name, which `seen`, what
     /// the others stand for, leaves open.  A default its trait writes is lent
     /// none.
     private lent_parameters(&this, entry: OverloadId, seen: &HeadUnifier) -> [TypeRef] {
         mut lent: [TypeRef] = [];
-        const holder: Option<OwnerId> = match (this.program.owner_of(this.ctx.defs.table_key(this.ctx.decl_index.entry_definition(entry)))) {
-            Option::Some(id) => { this.program.holder_of(id) }
-            Option::None     => { Option::None }
-        };
-        const is_written_there: boolean = match (holder) {
-            Option::Some(id) => { match (&this.program.owner(id).item.kind) { HirItemKind::Implementation(_) => { true } _ => { false } } }
-            Option::None     => { false }
-        };
-        if (!is_written_there) { return lent; }
+        if (this.written_by(entry).is_none()) { return lent; }
         mut named: [TypeRef] = [];
         const arguments: [TypeRef] = this.head_arguments(entry);
         for (mut i: i64 = 0; i < arguments.length(); i++) { this.ctx.type_arena.generic_params_in(arguments[i], &named); }
@@ -453,6 +500,24 @@ implement struct BodyChecker {
             if (!lent.contains(&named[i]) && !seen.bindings.get(named[i]).is_valid()) { lent.push(named[i]); }
         }
         return lent;
+    }
+
+    /// The implementation that writes the method `entry`; none for one a
+    /// type or a trait writes.
+    private written_by(&this, entry: OverloadId) -> Option<OwnerId> {
+        const holder: OwnerId = match (this.program.owner_of(this.ctx.defs.table_key(this.ctx.decl_index.entry_definition(entry)))) {
+            Option::Some(id) => {
+                match (this.program.holder_of(id)) {
+                    Option::Some(found) => { found }
+                    Option::None        => { return Option::None; }
+                }
+            }
+            Option::None     => { return Option::None; }
+        };
+        return match (&this.program.owner(holder).item.kind) {
+            HirItemKind::Implementation(_) => { Option::Some(holder) }
+            _                              => { Option::None }
+        };
     }
 
     /// The arguments its implementation gives the trait of the method
@@ -483,6 +548,20 @@ implement struct BodyChecker {
         if (!unifier.unify(subject.written_for, value)) { return Option::None; }
         for (mut i: i64 = 0; i < asked.length() && i < arguments.length(); i++) {
             if (!unifier.unify(arguments[i], asked[i])) { return Option::None; }
+        }
+        mut is_open: boolean = false;
+        for (mut i: i64 = 0; i < variables.length(); i++) { if (unifier.is_open(variables[i])) { is_open = true; } }
+        if (is_open) {
+            // `T` of `implement<I, T> trait Peekable<T> for Adapter<I> where
+            // I: Iterator<T>` is what `I` yields.
+            match (this.written_by(entry)) {
+                Option::Some(holder) => {
+                    const scope: ResolutionContext = BodyChecker::scope_within(this.ctx, this.program, holder);
+                    this.ctx.type_resolver.bind_associated_types(
+                        &this.ctx.type_resolver.written_bounds(this.program, this.program.owner(holder), &scope), &unifier);
+                }
+                Option::None         => { }
+            }
         }
         return Option::Some(unifier);
     }
@@ -766,9 +845,12 @@ implement struct BodyChecker {
         }
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         const waiting: i64 = this.results.waiting.length();
+        const leaves_numbers: boolean = is_single && this.any_number(&call.arguments) && this.leaves_numbers(receiver.value, &offered[0]);
+        if (leaves_numbers && alone.is_some()) { return this.wait(id, "method call"); }
         const given: [TypeRef] = match (&alone) {
-            Option::Some(method) => { this.own_arguments(&method, &call.arguments, &hints) }
-            Option::None         => { this.arguments_for(&call.arguments, &hints) }
+            Option::Some(method)           => { this.own_arguments(&method, &call.arguments, &hints) }
+            Option::None if leaves_numbers => { this.arguments_but_numbers(&call.arguments, &hints) }
+            Option::None                   => { this.arguments_for(&call.arguments, &hints) }
         };
         const is_unsettled: boolean = this.is_unsettled(receiver.value);
         const several: [OfferedMethod] = this.traits_giving(&offered);

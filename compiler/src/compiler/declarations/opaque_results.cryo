@@ -1,0 +1,142 @@
+/// What a function whose result is written `implement Trait` returns: the one
+/// type the struct literal its first `return` gives names.  The signature
+/// has it, so a caller sees the type and not the trait.
+///
+/// A literal of a generic struct written without type arguments names no
+/// instance.  Its function's signature waits until the check of the body
+/// has typed the literal, and is registered then, before the body of any
+/// caller in its module is checked.
+
+namespace compiler::declarations::opaque_results;
+
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::expression::{ HirExpressionKind, HirStatementKind };
+import compiler::hir::ids::{ HirExpressionId };
+import compiler::hir::item::{ HirSignature };
+import compiler::hir::program::{ HirOwner, HirProgram };
+import compiler::hir::types::{ HirPath, HirTypeKind };
+import compiler::resolver::res::{ ResBase };
+import compiler::types::generic_registry::{ TemplateEntry };
+import compiler::types::hir_resolver;
+import compiler::types::resolver::{ ResolutionContext };
+import compiler::types::substitution::{ TypeSubstitution };
+import compiler::types::type_ref::{ TypeRef };
+
+type struct OpaqueResult {
+    /// Whether the result of `signature`, of `owner`, is written
+    /// `implement Trait`.
+    static is_written(owner: &HirOwner, signature: &HirSignature) -> boolean {
+        return match (signature.result) {
+            Option::Some(written) => {
+                match (&owner.type_at(written).kind) {
+                    HirTypeKind::ImplementationOf(_) => { true }
+                    _                                => { false }
+                }
+            }
+            Option::None => { false }
+        };
+    }
+
+    /// Whether only the check of `owner`'s body says the type, and has not
+    /// yet.
+    static waits(ctx: CompilationContext*, owner: &HirOwner) -> boolean {
+        if (ctx.decl_index.decided_result(owner.item.definition).is_valid()) { return false; }
+        return match (OpaqueResult::literal(owner)) {
+            Option::Some(path) => {
+                ctx.type_resolver.any_written_by_later_stage(owner, &path.arguments)
+                    || (path.arguments.is_empty() && OpaqueResult::names_template(ctx, path))
+            }
+            Option::None => { true }
+        };
+    }
+
+    /// Whether the body of `owner` is to say the type: the literal leaves
+    /// the arguments of a generic struct out.
+    static is_decided_by_body(ctx: CompilationContext*, owner: &HirOwner, signature: &HirSignature) -> boolean {
+        if (!OpaqueResult::is_written(owner, signature) || signature.is_async) { return false; }
+        return match (OpaqueResult::literal(owner)) {
+            Option::Some(path) => { path.arguments.is_empty() && OpaqueResult::names_template(ctx, path) }
+            Option::None       => { false }
+        };
+    }
+
+    /// The type, read in `scope`; invalid for one that waits.  One the body
+    /// of a trait's default decided is of the trait's parameters and `This`,
+    /// which `scope` says for each type that takes the default.
+    static type_in(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner, scope: &ResolutionContext) -> TypeRef {
+        const decided: TypeRef = ctx.decl_index.decided_result(owner.item.definition);
+        if (!decided.is_valid()) {
+            if (OpaqueResult::waits(ctx, owner)) { return decided; }
+            return match (OpaqueResult::literal(owner)) {
+                Option::Some(path) => { ctx.type_resolver.resolve_written_base(program, owner, path, scope) }
+                Option::None       => { decided }
+            };
+        }
+        const template: const TemplateEntry* = ctx.generic_registry.template_of(ctx.defs.parent_of(owner.item.definition));
+        mut given: TypeSubstitution = TypeSubstitution::empty();
+        if (scope.this_type.is_valid()) { given.add(ctx.type_arena.this_placeholder(ctx.intern("This")), scope.this_type); }
+        if (template != null) {
+            for (mut i: i64 = 0; i < template.param_count; i++) {
+                const argument: TypeRef = scope.lookup_binding(template.param_syms[i]);
+                if (argument.is_valid()) { given.add(template.param_types[i], argument); }
+            }
+        }
+        return ctx.type_resolver.reduce_projections(given.apply(decided, ctx.type_arena), false);
+    }
+
+    private static names_template(ctx: CompilationContext*, path: &HirPath) -> boolean {
+        return match (path.base) {
+            ResBase::Def(definition) => {
+                const named: TypeRef = ctx.type_arena.follow_alias(ctx.decl_index.type_of_def(definition));
+                ctx.generic_registry.template_of_type(named) != null
+            }
+            _ => { false }
+        };
+    }
+
+    /// The struct the literal that the first `return` of `owner`'s body
+    /// gives names; none where it gives something else.
+    private static literal(owner: &HirOwner) -> Option<&HirPath> {
+        match (owner.body) {
+            Option::Some(body) => {
+                match (OpaqueResult::first_returned(owner, body)) {
+                    Option::Some(value) => {
+                        return match (&owner.expression(value).kind) {
+                            HirExpressionKind::Struct(path, _) => { Option::Some(&path) }
+                            _                                  => { Option::None }
+                        };
+                    }
+                    Option::None => { return Option::None; }
+                }
+            }
+            Option::None => { return Option::None; }
+        }
+    }
+
+    /// What the first `return` among the statements of `expression`, its
+    /// blocks and its branches gives.
+    private static first_returned(owner: &HirOwner, expression: HirExpressionId) -> Option<HirExpressionId> {
+        match (&owner.expression(expression).kind) {
+            HirExpressionKind::Return(value) => { return value; }
+            HirExpressionKind::Block(block) => {
+                for (mut i: i64 = 0; i < block.statements.length(); i++) {
+                    const found: Option<HirExpressionId> = match (&owner.statement(block.statements[i]).kind) {
+                        HirStatementKind::Expression(held) => { OpaqueResult::first_returned(owner, held) }
+                        _                                  => { Option::None }
+                    };
+                    if (found.is_some()) { return found; }
+                }
+                return Option::None;
+            }
+            HirExpressionKind::If(_, then_branch, else_branch) => {
+                const found: Option<HirExpressionId> = OpaqueResult::first_returned(owner, then_branch);
+                if (found.is_some()) { return found; }
+                return match (else_branch) {
+                    Option::Some(otherwise) => { OpaqueResult::first_returned(owner, otherwise) }
+                    Option::None            => { Option::None }
+                };
+            }
+            _ => { return Option::None; }
+        }
+    }
+}

@@ -117,6 +117,7 @@ import compiler::types::compound::{ ArrayType, ObjectType, PointerType, Referenc
 import compiler::types::generic::{ AssocProjectionType, GenericParamType, InstantiatedType };
 import compiler::types::generic_registry::{ GenericRegistry, TemplateEntry, TemplateKind };
 import compiler::types::inference::{ InferCtx };
+import compiler::typeck::{ OpaqueItem, OpaqueRefusals };
 import compiler::typeck::{
     AggregateRefusals, BodyRefusals, BoundPlace, CastOperand, CastRefusals, ConstantReading, DecidingBinding, DecidingExpression, GivenTo,
     NamedField, ObjectRefusals, ObjectWanted, OperatorRefusals, OperatorTraitMap, PatternRefusals, PlaceAccess, PlaceRefusals, ReadOnlyCause, TryRefusals,
@@ -6485,39 +6486,36 @@ type struct SemaVisitor {
             const bound_id: DefId = TypeAnnotation::trait_def(imp.bounds[i]);
             if (this.trait_checker().type_satisfies_opaque_bound(
                     concrete, bound_id)) {
-                this.check_opaque_assoc_item(imp.bounds[i], concrete, var_node);
+                match (this.opaque_assoc_item_mismatch(imp.bounds[i], concrete)) {
+                    Option::Some(item) => {
+                        this.opaque_refusals().local_item(var_node.name, &item, annotation_span(var_node.type_annotation));
+                    }
+                    Option::None => { }
+                }
                 continue;
             }
-            const var_name:  string = this.intern.resolve(var_node.name);
-            const trait_str: string = this.intern.resolve(trait_name);
-            const conc_str:  string = this.ctx.type_resolver.message_display(concrete);
-            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
-                fmt::format("`%s` is declared `implement %s`, but its initializer has type `%s`, which does not implement `%s`",
-                       var_name, trait_str, conc_str, trait_str));
-            diag = diag.at_with_label(annotation_span(var_node.type_annotation),
-                "this opaque type requires the initializer to implement the trait");
-            this.ctx.emit_diagnostic(diag);
+            this.opaque_refusals().not_implemented(var_node.name, trait_name, concrete, annotation_span(var_node.type_annotation));
             return;
         }
     }
 
-    opaque_assoc_item_mismatch(mut &this, bound_ann: TypeAnnotation*, concrete: TypeRef,
-                               out_expected: mut TypeRef*, out_actual: mut TypeRef*,
-                               out_trait: mut SymbolStr*, out_item: mut SymbolStr*) -> boolean {
-        if (bound_ann == null) { return false; }
+    /// The associated type the one argument of the bound `bound_ann` says
+    /// and that of `concrete`, where the two are unrelated.
+    opaque_assoc_item_mismatch(mut &this, bound_ann: TypeAnnotation*, concrete: TypeRef) -> Option<OpaqueItem> {
+        if (bound_ann == null) { return Option::None; }
         mut gen: GenericAnnotation* = null;
         match (*bound_ann) {
             TypeAnnotation::Generic(g) => { gen = g; }
-            _ => { return false; }
+            _ => { return Option::None; }
         }
-        if (gen == null || gen.args.length() != 1) { return false; }
+        if (gen == null || gen.args.length() != 1) { return Option::None; }
         const trait_leaf: DefId = TypeAnnotation::trait_def(bound_ann);
-        if (!trait_leaf.is_valid()) { return false; }
+        if (!trait_leaf.is_valid()) { return Option::None; }
         const tdecl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(trait_leaf);
-        if (tdecl == null) { return false; }
-        if (tdecl.generic_params.length() != 0 || tdecl.assoc_types.length() != 1) { return false; }
+        if (tdecl == null) { return Option::None; }
+        if (tdecl.generic_params.length() != 0 || tdecl.assoc_types.length() != 1) { return Option::None; }
         const adecl: AssocTypeDeclNode* = tdecl.assoc_types[0];
-        if (adecl == null) { return false; }
+        if (adecl == null) { return Option::None; }
         // The bound's argument is syntax written where the annotation is, and
         // carries that module's stamp.  An ABSTRACT param is a different
         // question: it needs a binding, which nothing here supplies, so those
@@ -6526,35 +6524,11 @@ type struct SemaVisitor {
         const expected: TypeRef = this.ctx.type_resolver.resolve(gen.args[0], &rc);
         const no_arguments: [TypeRef] = [];
         const actual:   TypeRef = this.ctx.type_resolver.resolve_concrete_member(concrete, 0, tdecl, &no_arguments, &rc);
-        if (!expected.is_valid() || !actual.is_valid()) { return false; }
-        if (expected == actual) { return false; }
-        if (this.checker.check_compatibility(expected, actual) != TypeCompatibility::Incompatible) { return false; }
-        if (this.checker.check_compatibility(actual, expected) != TypeCompatibility::Incompatible) { return false; }
-        *out_expected = expected;
-        *out_actual   = actual;
-        *out_trait    = this.ctx.defs.path_of(trait_leaf).spelling();
-        *out_item     = adecl.name;
-        return true;
+        const item: OpaqueItem = OpaqueItem { declared_in: trait_leaf, item: adecl.name, wanted: expected, given: actual };
+        return if (this.opaque_refusals().differs(&item)) { Option::Some(item) } else { Option::None };
     }
 
-    check_opaque_assoc_item(mut &this, bound_ann: TypeAnnotation*, concrete: TypeRef, var_node: VarDecl*) -> void {
-        mut expected: TypeRef = TypeRef::invalid();
-        mut actual:   TypeRef = TypeRef::invalid();
-        mut trait_sym: SymbolStr = SymbolStr::empty();
-        mut item_sym:  SymbolStr = SymbolStr::empty();
-        if (!this.opaque_assoc_item_mismatch(bound_ann, concrete, &expected, &actual, &trait_sym, &item_sym)) { return; }
-        const var_name:  string = this.intern.resolve(var_node.name);
-        const trait_str: string = this.intern.resolve(trait_sym);
-        const item_str:  string = this.intern.resolve(item_sym);
-        const exp_str:   string = this.ctx.type_resolver.message_display(expected);
-        const act_str:   string = this.ctx.type_resolver.message_display(actual);
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
-            fmt::format("`%s` is declared `implement %s<%s>`, but its initializer's `%s::%s` is `%s`, not `%s`",
-                   var_name, trait_str, exp_str, trait_str, item_str, act_str, exp_str));
-        diag = diag.at_with_label(annotation_span(var_node.type_annotation),
-            "this opaque type's element type does not match the initializer");
-        this.ctx.emit_diagnostic(diag);
-    }
+    opaque_refusals(&this) -> OpaqueRefusals { return OpaqueRefusals { ctx: this.ctx, checker: &this.checker }; }
 
     check_opaque_return_item(mut &this, func_decl: DeclarationNode*) -> void {
         const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
@@ -6567,23 +6541,13 @@ type struct SemaVisitor {
         }
         if (imp == null) { return; }
         for (mut i: i64 = 0; i < imp.bounds.length(); i++) {
-            mut expected: TypeRef = TypeRef::invalid();
-            mut actual:   TypeRef = TypeRef::invalid();
-            mut trait_sym: SymbolStr = SymbolStr::empty();
-            mut item_sym:  SymbolStr = SymbolStr::empty();
-            if (!this.opaque_assoc_item_mismatch(imp.bounds[i], func.resolved_return_type, &expected, &actual, &trait_sym, &item_sym)) { continue; }
-            const fn_name:   string = this.intern.resolve(func.name);
-            const trait_str: string = this.intern.resolve(trait_sym);
-            const item_str:  string = this.intern.resolve(item_sym);
-            const exp_str:   string = this.ctx.type_resolver.message_display(expected);
-            const act_str:   string = this.ctx.type_resolver.message_display(actual);
-            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
-                fmt::format("`%s` is declared to return `implement %s<%s>`, but it returns a type whose `%s::%s` is `%s`, not `%s`",
-                       fn_name, trait_str, exp_str, trait_str, item_str, act_str, exp_str));
-            diag = diag.at_with_label(annotation_span(func.return_type_annotation),
-                "this opaque return type's element type does not match the returned value");
-            this.ctx.emit_diagnostic(diag);
-            return;
+            match (this.opaque_assoc_item_mismatch(imp.bounds[i], func.resolved_return_type)) {
+                Option::Some(item) => {
+                    this.opaque_refusals().returned_item(func.name, &item, annotation_span(func.return_type_annotation));
+                    return;
+                }
+                Option::None => { }
+            }
         }
     }
 }

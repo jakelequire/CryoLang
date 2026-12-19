@@ -339,6 +339,10 @@ type struct DeclarationIndex {
     private layout_effects:   HashMap<DefKey, LayoutEffects, GlobalAllocator, FnvHasher>;
     private global_effects:   HashMap<DefKey, GlobalEffects, GlobalAllocator, FnvHasher>;
 
+    // The type each function whose result is written `implement Trait`
+    // returns, for one only the check of its body says.
+    private decided_results:  HashMap<DefKey, TypeRef, GlobalAllocator, FnvHasher>;
+
     // The functions marked `![test]` or `![test_child]`, in the order their
     // modules are walked and then as written: the order a test program runs
     // them in.
@@ -483,7 +487,7 @@ public:
     /// The method families holding a method whose signature has a part only
     /// a later stage answers, by family slot.  Such a method has no entry
     /// yet, and a use of the name waits with it.
-    private waiting_methods:     HashMap<FamilySlot, boolean, GlobalAllocator, FnvHasher>;
+    private waiting_methods:     HashMap<FamilySlot, i64, GlobalAllocator, FnvHasher>;
 
 private:
     /// This index's tag, distinct from every other index the process made;
@@ -505,6 +509,7 @@ public:
             function_effects:    HashMap::<DefKey, FunctionEffects, GlobalAllocator, FnvHasher>::new(),
             layout_effects:      HashMap::<DefKey, LayoutEffects, GlobalAllocator, FnvHasher>::new(),
             global_effects:      HashMap::<DefKey, GlobalEffects, GlobalAllocator, FnvHasher>::new(),
+            decided_results:     HashMap::<DefKey, TypeRef, GlobalAllocator, FnvHasher>::new(),
             tests:               [],
             implicit_converters: HashMap::<ConversionKey, DefId, GlobalAllocator, FnvHasher>::new(),
             def_globals:              [],
@@ -538,7 +543,7 @@ public:
             yielded_entries:       HashSet::<u32, GlobalAllocator, FnvHasher>::new(),
             prelude_modules:    [],
             refused_methods:    HashMap::<FamilySlot, boolean, GlobalAllocator, FnvHasher>::new(),
-            waiting_methods:    HashMap::<FamilySlot, boolean, GlobalAllocator, FnvHasher>::new(),
+            waiting_methods:    HashMap::<FamilySlot, i64, GlobalAllocator, FnvHasher>::new(),
             overload_tag:       g_overload_index_tags,
         };
     }
@@ -575,6 +580,17 @@ public:
     function_effects(&this, definition: DefId) -> Option<&FunctionEffects> {
         if (!definition.is_valid()) { return Option::None; }
         return this.function_effects.get_reference(&this.defs.table_key(definition));
+    }
+
+    /// Keep the type the check of `definition`'s body found it to return.
+    record_decided_result(mut &this, definition: DefId, result: TypeRef) -> void {
+        this.decided_results.insert(this.defs.table_key(definition), result);
+    }
+
+    /// Invalid for a function no check of a body decided the result of.
+    decided_result(&this, definition: DefId) -> TypeRef {
+        if (!definition.is_valid()) { return TypeRef::invalid(); }
+        return this.decided_results.get(&this.defs.table_key(definition)).unwrap_or(TypeRef::invalid());
     }
 
     /// Keep the layout the directives on the type `definition` ask for; a
@@ -2025,14 +2041,22 @@ public:
     mark_method_signature_waiting(mut &this, owner: TypeRef, method: SymbolStr) -> void {
         const slot: FamilySlot = this.family_slot(FamilyOwner::Type(owner), method);
         if (slot.is_none()) { return; }
-        this.waiting_methods.insert(slot, true);
+        this.waiting_methods.insert(slot, this.waiting_methods.get(&slot).unwrap_or(0) + 1);
+    }
+
+    /// Record that one method of the family `(owner, method)` whose
+    /// signature waited has it now.
+    mark_method_signature_decided(mut &this, owner: TypeRef, method: SymbolStr) -> void {
+        const slot: FamilySlot = this.family_slot(FamilyOwner::Type(owner), method);
+        if (slot.is_none()) { return; }
+        this.waiting_methods.insert(slot, this.waiting_methods.get(&slot).unwrap_or(1) - 1);
     }
 
     /// Whether the family `(owner, method)` holds a method whose signature
     /// a later stage answers.
     method_signature_waits(&this, owner: TypeRef, method: SymbolStr) -> boolean {
         const slot: FamilySlot = this.family_slot(FamilyOwner::Type(owner), method);
-        return !slot.is_none() && this.waiting_methods.contains_key(&slot);
+        return !slot.is_none() && this.waiting_methods.get(&slot).unwrap_or(0) > 0;
     }
 
     /// Whether the family `(owner, method)` holds a method whose signature

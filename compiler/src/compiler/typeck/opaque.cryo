@@ -1,0 +1,178 @@
+/// What is written `implement Trait`: the result of a function and the type
+/// of a local, each standing for the type of the value given.
+///
+/// Refused here (E0200): a local whose value does not implement the trait,
+/// and a value whose associated type is another than the trait's argument
+/// says, `implement Iterator<i32>` for an iterator of `String`.
+
+namespace compiler::typeck::opaque;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::ids::{ HirTypeId };
+import compiler::hir::item::{ HirSignature };
+import compiler::hir::types::{ HirPath, HirTypeKind };
+import compiler::resolver::res::{ DefId, ResBase };
+import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::typeck::{ BodyChecker };
+import compiler::types::{ TypeKind };
+import compiler::types::checker::{ TypeChecker, TypeCompatibility };
+import compiler::types::hir_resolver;
+import compiler::types::recorded_heads::{ AssociatedType };
+import compiler::types::type_ref::{ TypeRef };
+import compiler::types::user_defined::{ TraitType };
+import std::fmt;
+
+/// The associated type `item` of a trait, as `implement Trait<wanted>` says
+/// it is and as the value given has it.
+type struct OpaqueItem {
+    declared_in: DefId;
+    item:        SymbolStr;
+    wanted:      TypeRef;
+    given:       TypeRef;
+}
+
+type struct OpaqueRefusals {
+    ctx:     mut CompilationContext*;
+    checker: &TypeChecker;
+
+    /// Whether the two types of `item` are unrelated: neither is
+    /// compatible with the other.
+    differs(&this, item: &OpaqueItem) -> boolean {
+        return item.wanted.is_valid() && item.given.is_valid() && item.wanted != item.given
+            && this.checker.check_compatibility(item.wanted, item.given) == TypeCompatibility::Incompatible
+            && this.checker.check_compatibility(item.given, item.wanted) == TypeCompatibility::Incompatible;
+    }
+
+    /// The local `name`, declared at `written` to implement the trait
+    /// `trait_name`, is given a value of type `given`, which does not.
+    not_implemented(&this, name: SymbolStr, trait_name: SymbolStr, given: TypeRef, written: SourceSpan) -> void {
+        const shown: string = this.ctx.resolve_str(trait_name);
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
+            fmt::format("`%s` is declared `implement %s`, but its initializer has type `%s`, which does not implement `%s`",
+                this.ctx.resolve_str(name), shown, this.ctx.type_resolver.message_display(given), shown))
+            .at_with_label(written, "this opaque type requires the initializer to implement the trait"));
+    }
+
+    /// The value the local `name` is given has another `item` than its
+    /// type, written at `written`, says.
+    local_item(&this, name: SymbolStr, item: &OpaqueItem, written: SourceSpan) -> void {
+        const declared_in: string = this.ctx.resolve_str(this.ctx.defs.path_of(item.declared_in).spelling());
+        const wanted: string = this.ctx.type_resolver.message_display(item.wanted);
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
+            fmt::format("`%s` is declared `implement %s<%s>`, but its initializer's `%s::%s` is `%s`, not `%s`",
+                this.ctx.resolve_str(name), declared_in, wanted, declared_in, this.ctx.resolve_str(item.item),
+                this.ctx.type_resolver.message_display(item.given), wanted))
+            .at_with_label(written, "this opaque type's element type does not match the initializer"));
+    }
+
+    /// The function `name` returns a type with another `item` than its
+    /// result, written at `written`, says.
+    returned_item(&this, name: SymbolStr, item: &OpaqueItem, written: SourceSpan) -> void {
+        const declared_in: string = this.ctx.resolve_str(this.ctx.defs.path_of(item.declared_in).spelling());
+        const wanted: string = this.ctx.type_resolver.message_display(item.wanted);
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
+            fmt::format("`%s` is declared to return `implement %s<%s>`, but it returns a type whose `%s::%s` is `%s`, not `%s`",
+                this.ctx.resolve_str(name), declared_in, wanted, declared_in, this.ctx.resolve_str(item.item),
+                this.ctx.type_resolver.message_display(item.given), wanted))
+            .at_with_label(written, "this opaque return type's element type does not match the returned value"));
+    }
+}
+
+implement struct BodyChecker {
+    private opaque(&this) -> OpaqueRefusals { return OpaqueRefusals { ctx: this.ctx, checker: this.checker }; }
+
+    /// The traits written at `id` as `implement Trait`; none for any other
+    /// type.
+    opaque_traits(&this, id: Option<HirTypeId>) -> Option<&[HirTypeId]> {
+        return match (id) {
+            Option::Some(written) => {
+                match (&this.owner.type_at(written).kind) {
+                    HirTypeKind::ImplementationOf(traits) => { Option::Some(&traits) }
+                    _                                     => { Option::None }
+                }
+            }
+            Option::None => { Option::None }
+        };
+    }
+
+    /// Refuse the value of type `given` for the local `name`, whose type is
+    /// written at `written` as implementing `traits`, where it does not.
+    opaque_local(mut &this, name: SymbolStr, traits: &[HirTypeId], given: TypeRef, written: SourceSpan) -> void {
+        if (!given.is_valid() || this.is_unsettled(given)) { return; }
+        for (mut i: i64 = 0; i < traits.length(); i++) {
+            const path: &HirPath = match (&this.owner.type_at(traits[i]).kind) {
+                HirTypeKind::Path(named) => { &named }
+                _                        => { continue; }
+            };
+            const asked: DefId = match (path.base) {
+                ResBase::Def(definition) => { definition }
+                _                        => { continue; }
+            };
+            if (!this.implements_somehow(given, asked)) {
+                this.opaque().not_implemented(name, this.ctx.defs.leaf_of(asked).spelling(), given, written);
+                return;
+            }
+            match (this.opaque_item(asked, path, given)) {
+                Option::Some(item) => { this.opaque().local_item(name, &item, written); }
+                Option::None       => { }
+            }
+        }
+    }
+
+    /// Refuse the type the function returns where its result, written
+    /// `implement Trait`, says another associated type.
+    opaque_result(mut &this, signature: &HirSignature) -> void {
+        const traits: &[HirTypeId] = match (this.opaque_traits(signature.result)) {
+            Option::Some(written) => { written }
+            Option::None          => { return; }
+        };
+        if (!this.returned.is_valid() || this.is_open || this.scope.this_type.is_valid()) { return; }
+        for (mut i: i64 = 0; i < traits.length(); i++) {
+            match (&this.owner.type_at(traits[i]).kind) {
+                HirTypeKind::Path(path) => {
+                    match (path.base) {
+                        ResBase::Def(asked) => {
+                            match (this.opaque_item(asked, &path, this.returned)) {
+                                Option::Some(item) => {
+                                    this.opaque().returned_item(this.owner.item.name, &item, this.written_at(signature.result));
+                                    return;
+                                }
+                                Option::None => { }
+                            }
+                        }
+                        _ => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+
+    /// Whether some implementation of the trait `asked` is for the type
+    /// `given`, whatever its bounds ask: a bound it does not meet is
+    /// refused where a method of the trait is called.
+    private implements_somehow(&this, given: TypeRef, asked: DefId) -> boolean {
+        return this.traits().type_implements_trait(given, asked, 0)
+            || this.ctx.generic_registry.has_head_for(asked, given, this.ctx.intern_table);
+    }
+
+    /// The associated type of the trait `asked` that its one argument in
+    /// `path` says and that of `given`, where the two are unrelated.  Only
+    /// a trait with no parameters and one associated type is written so.
+    private opaque_item(&this, asked: DefId, path: &HirPath, given: TypeRef) -> Option<OpaqueItem> {
+        const declared: TraitType* = this.ctx.type_resolver.recorded_trait(asked);
+        if (declared == null || path.arguments.length() != 1 || declared.assoc_type_names.length() != 1
+            || this.ctx.type_resolver.trait_parameter_count(asked) != 0) { return Option::None; }
+        const has: TypeRef = this.ctx.type_resolver.project_recorded(given, AssociatedType { declared_in: asked, slot: 0 }, &[]);
+        const item: OpaqueItem = OpaqueItem {
+            declared_in: asked, item: declared.assoc_type_names[0], wanted: this.written_type(path.arguments[0]), given: has,
+        };
+        if (this.is_unsettled(item.wanted) || this.is_unsettled(has) || this.ctx.type_arena.kind_of(has) == TypeKind::AssocProjection) {
+            return Option::None;
+        }
+        return if (this.opaque().differs(&item)) { Option::Some(item) } else { Option::None };
+    }
+}

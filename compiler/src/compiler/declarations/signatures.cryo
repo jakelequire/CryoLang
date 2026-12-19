@@ -15,14 +15,17 @@
 /// alias the program declares.
 ///
 /// A written type is read by `TypeResolver::resolve_written`; a signature
-/// that holds a part a later stage answers (an opaque result) is left
-/// without an entry and counted, not refused.  An entry's linker symbol is
-/// the one a directive on its declaration writes, where one does.
+/// that holds a part a later stage answers (an `implement Trait` result
+/// whose type only the body says) is left without an entry and counted, not
+/// refused; `decide` gives it one once the body was checked.  An entry's
+/// linker symbol is the one a directive on its declaration writes, where one
+/// does.
 
 namespace compiler::declarations::signatures;
 
 import compiler::ast::declaration::{ ReceiverForm };
 import compiler::declarations::heads::{ ImplementationHead };
+import compiler::declarations::opaque_results::{ OpaqueResult };
 import compiler::diag::{ ErrorCode };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::driver::compilation_context::{ CompilationContext };
@@ -136,6 +139,64 @@ type struct SignatureDeclarations {
             }
         }
         return ctx.diagnostics.errors_since(snapshot) == 0;
+    }
+
+    /// Give the function `id`, an item of its module or a member of the
+    /// item `item`, the signature that waited for `result`, the type the
+    /// check of its body found it to return.  A trait's default has one on
+    /// each type that takes it.
+    static decide(ctx: mut CompilationContext*, program: &HirProgram, item: OwnerId, id: OwnerId, result: TypeRef) -> void {
+        const owner: &HirOwner = program.owner(id);
+        const within: &HirOwner = program.owner(item);
+        const decided: [OwnerId] = [id];
+        mut waiting: i64 = 0;
+        ctx.decl_index.record_decided_result(owner.item.definition, result);
+        match (&within.item.kind) {
+            HirItemKind::Function(signature) => { SignatureDeclarations::function(ctx, program, within, &signature, &waiting); }
+            HirItemKind::Struct(declared) | HirItemKind::Union(declared) => {
+                const methods: MethodOwner = SignatureDeclarations::body_owner(ctx, &within.item, &declared);
+                SignatureDeclarations::decided_methods(ctx, program, &decided, &methods);
+            }
+            HirItemKind::Implementation(declared) => {
+                const read: ImplementationHead = ImplementationHead::read(ctx, program, within, &declared);
+                const methods: MethodOwner = SignatureDeclarations::implementation_owner(ctx, within, &declared, &read);
+                SignatureDeclarations::decided_methods(ctx, program, &decided, &methods);
+            }
+            HirItemKind::Trait(declared) => {
+                SignatureDeclarations::trait_records_of(ctx, program, &within.item, &declared, &decided, &waiting);
+                SignatureDeclarations::decide_for_implementors(ctx, program, within.item.definition, id);
+            }
+            _ => { }
+        }
+    }
+
+    private static decided_methods(ctx: mut CompilationContext*, program: &HirProgram, decided: &[OwnerId], methods: &MethodOwner) -> void {
+        mut waiting: i64 = 0;
+        for (mut i: i64 = 0; i < decided.length(); i++) {
+            ctx.decl_index.mark_method_signature_decided(methods.owner_type, program.owner(decided[i]).item.name);
+        }
+        SignatureDeclarations::methods_of(ctx, program, decided, methods, &waiting);
+    }
+
+    /// Give each type whose implementation of the trait `implemented` takes
+    /// the trait's default `id` the method, with its result decided.
+    private static decide_for_implementors(ctx: mut CompilationContext*, program: &HirProgram, implemented: DefId, id: OwnerId) -> void {
+        const modules: &[HirModule] = program.modules();
+        for (mut i: i64 = 0; i < modules.length(); i++) {
+            for (mut k: i64 = 0; k < modules[i].items.length(); k++) {
+                const owner: &HirOwner = program.owner(modules[i].items[k]);
+                match (&owner.item.kind) {
+                    HirItemKind::Implementation(declared) => {
+                        const read: ImplementationHead = ImplementationHead::read(ctx, program, owner, &declared);
+                        if (read.implemented != implemented || !SignatureDeclarations::takes_default(ctx, program, &declared, &read, id)) { continue; }
+                        const methods: MethodOwner = SignatureDeclarations::implementation_owner(ctx, owner, &declared, &read);
+                        const decided: [OwnerId] = [id];
+                        SignatureDeclarations::decided_methods(ctx, program, &decided, &methods);
+                    }
+                    _ => { }
+                }
+            }
+        }
     }
 
     /// A generic alias is resolved where it is instantiated.
@@ -268,26 +329,26 @@ type struct SignatureDeclarations {
                     SignatureDeclarations::implementation_methods(ctx, program, owner, &declared, waiting);
                 }
                 HirItemKind::Trait(declared) => {
-                    SignatureDeclarations::trait_records(ctx, program, &owner.item, &declared, waiting);
+                    SignatureDeclarations::trait_records_of(ctx, program, &owner.item, &declared, &declared.methods, waiting);
                 }
                 _ => { }
             }
         }
     }
 
-    /// Each method a trait requires, on its arena type, read with `This` the
-    /// placeholder every trait shares and the trait's parameters standing
-    /// for themselves.  An `async` method's result is the future a later
+    /// Each of `methods`, which a trait declares, on its arena type, read
+    /// with `This` the placeholder every trait shares and the trait's
+    /// parameters standing for themselves.  An `async` method's result is the future a later
     /// stage names.
-    private static trait_records(ctx: mut CompilationContext*, program: &HirProgram, item: &HirItem,
-                                 declared: &HirTrait, waiting: mut i64*) -> void {
+    private static trait_records_of(ctx: mut CompilationContext*, program: &HirProgram, item: &HirItem,
+                                    declared: &HirTrait, methods: &[OwnerId], waiting: mut i64*) -> void {
         const trait_type: TypeRef = ctx.decl_index.type_of_def(item.definition);
         if (!trait_type.is_valid()) { return; }
         const recorded: Type* = ctx.type_arena.lookup(trait_type);
         if (recorded.kind != TypeKind::Trait) { return; }
         mut scope: ResolutionContext = ctx.type_resolver.written_trait_scope(&declared.generics);
-        for (mut i: i64 = 0; i < declared.methods.length(); i++) {
-            const owner: &HirOwner = program.owner(declared.methods[i]);
+        for (mut i: i64 = 0; i < methods.length(); i++) {
+            const owner: &HirOwner = program.owner(methods[i]);
             match (&owner.item.kind) {
                 HirItemKind::Function(signature) => {
                     if (signature.is_async || SignatureDeclarations::waits(ctx, owner, &signature)) {
@@ -320,10 +381,15 @@ type struct SignatureDeclarations {
     /// parameters standing for themselves and `This` the type over them.
     private static body_methods(ctx: mut CompilationContext*, program: &HirProgram, item: &HirItem,
                                 declared: &HirStruct, waiting: mut i64*) -> void {
+        if (!ctx.decl_index.type_of_def(item.definition).is_valid()) { return; }
+        const methods: MethodOwner = SignatureDeclarations::body_owner(ctx, item, declared);
+        SignatureDeclarations::methods_of(ctx, program, &declared.members, &methods, waiting);
+    }
+
+    private static body_owner(ctx: mut CompilationContext*, item: &HirItem, declared: &HirStruct) -> MethodOwner {
         const owner_type: TypeRef = ctx.decl_index.type_of_def(item.definition);
-        if (!owner_type.is_valid()) { return; }
         const scope: ResolutionContext = ctx.type_resolver.written_owner_scope(&declared.generics, owner_type);
-        const methods: MethodOwner = MethodOwner {
+        return MethodOwner {
             owner_type: owner_type,
             template:   if (ctx.generic_registry.template_of(item.definition) != null) { item.definition } else { DefId::invalid() },
             scope:      scope,
@@ -333,7 +399,6 @@ type struct SignatureDeclarations {
             trait_arguments: [],
             is_bounded:      false,
         };
-        SignatureDeclarations::methods_of(ctx, program, &declared.members, &methods, waiting);
     }
 
     /// The methods an implementation declares, on the type its head is for,
@@ -346,6 +411,17 @@ type struct SignatureDeclarations {
                                           declared: &HirImplementation, waiting: mut i64*) -> void {
         const read: ImplementationHead = ImplementationHead::read(ctx, program, owner, declared);
         if (!read.owner_type.is_valid()) { return; }
+        mut defaults: [OwnerId] = [];
+        SignatureDeclarations::defaults_taken(ctx, program, declared, &read, &defaults);
+        const methods: MethodOwner = SignatureDeclarations::implementation_owner(ctx, owner, declared, &read);
+        SignatureDeclarations::methods_of(ctx, program, &declared.methods, &methods, waiting);
+        SignatureDeclarations::methods_of(ctx, program, &defaults, &methods, waiting);
+    }
+
+    /// Where the methods of the implementation `declared`, written by
+    /// `owner` with the head `read`, are registered.
+    private static implementation_owner(ctx: mut CompilationContext*, owner: &HirOwner, declared: &HirImplementation,
+                                        read: &ImplementationHead) -> MethodOwner {
         const named: DefId = owner.named_definition(declared.target);
         const template: const TemplateEntry* = ctx.generic_registry.template_of(named);
         mut head: TypeSubstitution = TypeSubstitution::empty();
@@ -354,21 +430,19 @@ type struct SignatureDeclarations {
                 ctx.type_resolver.bind_written_head(owner, read.written[i], template.param_types[i], &declared.generics, &head);
             }
         }
-        mut defaults: [OwnerId] = [];
-        SignatureDeclarations::defaults_taken(ctx, program, declared, &read, &defaults);
         const owner_kind: TypeKind = ctx.type_arena.lookup(read.owner_type).kind;
-        const methods: MethodOwner = MethodOwner {
+        mut trait_arguments: [TypeRef] = [];
+        trait_arguments.append(&read.trait_arguments);
+        return MethodOwner {
             owner_type: read.owner_type,
             template:   if (template != null) { named } else { DefId::invalid() },
-            scope:      read.scope,
+            scope:      read.scope.clone(),
             head:       head,
             recorded:   declared.generics.is_empty() && (owner_kind == TypeKind::Struct || owner_kind == TypeKind::Enum),
             implemented:     read.implemented,
-            trait_arguments: read.trait_arguments,
+            trait_arguments: trait_arguments,
             is_bounded:      !declared.bounds.is_empty(),
         };
-        SignatureDeclarations::methods_of(ctx, program, &declared.methods, &methods, waiting);
-        SignatureDeclarations::methods_of(ctx, program, &defaults, &methods, waiting);
     }
 
     /// The methods the implementation `declared`, whose head is `read`,
@@ -380,16 +454,15 @@ type struct SignatureDeclarations {
     /// on the type; it is counted once, at the trait.
     private static defaults_taken(ctx: mut CompilationContext*, program: &HirProgram, declared: &HirImplementation,
                                   read: &ImplementationHead, taken: mut &[OwnerId]) -> void {
-        if (!read.implemented.is_valid() || !read.gives_every_parameter(ctx)) { return; }
+        if (!read.implemented.is_valid()) { return; }
         match (program.owner_of(ctx.defs.table_key(read.implemented))) {
             Option::Some(id) => {
                 const offered: &Slice<OwnerId> = program.owner(id).item.members();
                 for (mut i: i64 = 0; i < offered.length(); i++) {
+                    if (!SignatureDeclarations::takes_default(ctx, program, declared, read, offered[i])) { continue; }
                     const owner: &HirOwner = program.owner(offered[i]);
-                    if (owner.body.is_none() || program.owner_named(&declared.methods, owner.item.name).is_some()) { continue; }
                     match (&owner.item.kind) {
                         HirItemKind::Function(signature) => {
-                            if (!SignatureDeclarations::member_bounds_hold(ctx, owner, &signature, read)) { continue; }
                             if (SignatureDeclarations::waits(ctx, owner, &signature)) {
                                 ctx.decl_index.mark_method_signature_waiting(read.owner_type, owner.item.name);
                             } else {
@@ -402,6 +475,19 @@ type struct SignatureDeclarations {
             }
             Option::None => { }
         }
+    }
+
+    /// Whether the implementation `declared`, whose head is `read`, takes
+    /// the method `id` of its trait (see `defaults_taken`).
+    private static takes_default(ctx: mut CompilationContext*, program: &HirProgram, declared: &HirImplementation,
+                                 read: &ImplementationHead, id: OwnerId) -> boolean {
+        const owner: &HirOwner = program.owner(id);
+        if (!read.owner_type.is_valid() || !read.gives_every_parameter(ctx) || owner.body.is_none()
+            || program.owner_named(&declared.methods, owner.item.name).is_some()) { return false; }
+        return match (&owner.item.kind) {
+            HirItemKind::Function(signature) => { SignatureDeclarations::member_bounds_hold(ctx, owner, &signature, read) }
+            _                                => { false }
+        };
     }
 
     /// Whether each associated type of its trait that the default `owner`
@@ -554,8 +640,10 @@ type struct SignatureDeclarations {
         mut result: TypeRef = ctx.type_arena.get_void();
         match (signature.result) {
             Option::Some(written) => {
-                result = ctx.type_resolver.resolve_written(program, owner, written, &res_ctx);
-                if (!result.is_valid()) {
+                const is_opaque: boolean = OpaqueResult::is_written(owner, signature);
+                result = if (is_opaque) { OpaqueResult::type_in(ctx, program, owner, &res_ctx) }
+                    else { ctx.type_resolver.resolve_written(program, owner, written, &res_ctx) };
+                if (!result.is_valid() && !is_opaque) {
                     ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE,
                         fmt::format("cannot resolve %s for `%s`", "return type", ctx.resolve_str(item.name)), item.span);
                 }
@@ -593,8 +681,11 @@ type struct SignatureDeclarations {
 
     /// Whether a type of the signature holds a part a later stage answers.
     private static waits(ctx: CompilationContext*, owner: &HirOwner, signature: &HirSignature) -> boolean {
+        const is_opaque: boolean = OpaqueResult::is_written(owner, signature);
+        if (is_opaque && (signature.is_async || OpaqueResult::waits(ctx, owner))) { return true; }
+        // The result is written first.
         const written: [HirTypeId] = signature.written_types();
-        for (mut i: i64 = 0; i < written.length(); i++) {
+        for (mut i: i64 = if (is_opaque) { 1 } else { 0 }; i < written.length(); i++) {
             if (ctx.type_resolver.written_by_later_stage(owner, written[i])) { return true; }
         }
         return false;
