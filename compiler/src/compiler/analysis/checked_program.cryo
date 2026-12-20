@@ -1,0 +1,120 @@
+///! A program in HIR with what the check of its bodies decided, kept for the
+///! questions a tool asks once the compiler has finished.  HIR names no
+///! syntax node, so the node each of its nodes was lowered from is read
+///! backwards here, with the body each local and each field belongs to.
+
+namespace compiler::analysis::checked_program;
+
+import compiler::ast::declaration::{ DeclarationNode, DeclKind };
+import compiler::ast::node_id::{ NodeId };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::{ HirExpressionId, HirItemKind, HirLocalId, HirOwner, HirPatternId, HirProgram, OwnerId };
+import compiler::resolver::{ DefId, SymbolID };
+import compiler::resolver::symbol_id::{ SymbolKey };
+import compiler::typeck::{ TypeckResults };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashmap::{ HashMap };
+import std::core::hash::{ FnvHasher };
+
+type struct PlacedExpression {
+    owner:      OwnerId;
+    expression: HirExpressionId;
+}
+
+type struct PlacedPattern {
+    owner:   OwnerId;
+    pattern: HirPatternId;
+}
+
+type struct PlacedLocal {
+    owner: OwnerId;
+    local: HirLocalId;
+}
+
+/// A field by the struct or union declaring it and its position there.
+type struct PlacedField {
+    definition: DefId;
+    position:   i64;
+}
+
+type struct CheckedProgram {
+private:
+    program:     HirProgram;
+    results:     [TypeckResults];
+    /// The position among `results` of those of each owner that has some.
+    by_owner:    HashMap<u32, i64, GlobalAllocator, FnvHasher>;
+    expressions: HashMap<NodeId, PlacedExpression, GlobalAllocator, FnvHasher>;
+    patterns:    HashMap<NodeId, PlacedPattern, GlobalAllocator, FnvHasher>;
+    fields:      HashMap<NodeId, PlacedField, GlobalAllocator, FnvHasher>;
+    locals:      HashMap<SymbolKey, PlacedLocal, GlobalAllocator, FnvHasher>;
+
+public:
+    static new(ctx: CompilationContext*, program: HirProgram, results: [TypeckResults]) -> CheckedProgram {
+        mut made: CheckedProgram = CheckedProgram {
+            program: program, results: results, by_owner: HashMap::<u32, i64, GlobalAllocator, FnvHasher>::new(),
+            expressions: HashMap::<NodeId, PlacedExpression, GlobalAllocator, FnvHasher>::new(),
+            patterns: HashMap::<NodeId, PlacedPattern, GlobalAllocator, FnvHasher>::new(),
+            fields: HashMap::<NodeId, PlacedField, GlobalAllocator, FnvHasher>::new(),
+            locals: HashMap::<SymbolKey, PlacedLocal, GlobalAllocator, FnvHasher>::new(),
+        };
+        for (mut i: i64 = 0; i < made.results.length(); i++) { made.by_owner.insert(made.results[i].owner.index, i); }
+        for (mut i: i64 = 0; i < made.program.owner_count(); i++) { made.place(ctx, OwnerId { index: i as u32 }); }
+        return made;
+    }
+
+    owner(&this, id: OwnerId) -> &HirOwner { return this.program.owner(id); }
+
+    /// What was decided about the body of `id`; none for an item that has
+    /// no body to check.
+    results_of(&this, id: OwnerId) -> Option<&TypeckResults> {
+        return match (this.by_owner.get(&id.index)) {
+            Option::Some(position) => { Option::Some(&this.results[position]) }
+            Option::None           => { Option::None }
+        };
+    }
+
+    /// The expression the syntax node `node` was lowered to; none for one
+    /// the compiler wrote.
+    expression_of(&this, node: NodeId) -> Option<PlacedExpression> { return this.expressions.get(&node); }
+
+    pattern_of(&this, node: NodeId) -> Option<PlacedPattern> { return this.patterns.get(&node); }
+
+    field_of(&this, node: NodeId) -> Option<PlacedField> { return this.fields.get(&node); }
+
+    local_of(&this, binding: SymbolID) -> Option<PlacedLocal> { return this.locals.get(&binding.table_key()); }
+
+private:
+    place(mut &this, ctx: CompilationContext*, id: OwnerId) -> void {
+        const owner: &HirOwner = this.program.owner(id);
+        for (mut i: i64 = 0; i < owner.written_expressions.length(); i++) {
+            this.expressions.insert(owner.written_expressions[i].node,
+                PlacedExpression { owner: id, expression: owner.written_expressions[i].expression });
+        }
+        for (mut i: i64 = 0; i < owner.written_patterns.length(); i++) {
+            this.patterns.insert(owner.written_patterns[i].node, PlacedPattern { owner: id, pattern: owner.written_patterns[i].pattern });
+        }
+        for (mut i: i64 = 0; i < owner.locals.length(); i++) {
+            if (owner.locals[i].symbol.is_valid()) {
+                this.locals.insert(owner.locals[i].symbol.table_key(), PlacedLocal { owner: id, local: HirLocalId { index: i as u32 } });
+            }
+        }
+        match (&owner.item.kind) {
+            HirItemKind::Struct(_) | HirItemKind::Union(_) => {
+                const declared: DeclarationNode* = ctx.decl_index.declaration_of(owner.item.definition);
+                if (declared == null) { return; }
+                match (declared.kind) {
+                    DeclKind::Struct(n) => { this.place_fields(owner.item.definition, &n.fields); }
+                    DeclKind::Union(n)  => { this.place_fields(owner.item.definition, &n.fields); }
+                    _                   => { }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    place_fields(mut &this, definition: DefId, fields: &[DeclarationNode*]) -> void {
+        for (mut i: i64 = 0; i < fields.length(); i++) {
+            this.fields.insert(fields[i].id, PlacedField { definition: definition, position: i });
+        }
+    }
+}

@@ -1,0 +1,309 @@
+///! The answers the type check of HIR gave: of a syntax node, what was
+///! decided about the HIR node lowered from it, and of a declaration, what
+///! the declaration tables record.  A node the compiler wrote has none, and
+///! neither has any node of a program whose names were refused, which is not
+///! checked.
+
+namespace compiler::analysis::checked_answers;
+
+import compiler::analysis::analysis::{ Analysis };
+import compiler::analysis::checked_program::{ CheckedProgram, PlacedExpression, PlacedLocal };
+import compiler::analysis::target::{ Target };
+import compiler::ast::declaration::{ DeclarationNode, DeclKind };
+import compiler::ast::expression::{ ExpressionNode, ScopeResolutionExpr };
+import compiler::ast::pattern::{ Pattern };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirItemKind, HirLocalId, HirMethodCall, HirOwner };
+import compiler::resolver::{ DeclarationIndex, DefId, OverloadId, SymbolID };
+import compiler::typeck::{ Adjustment, CalledFunction, MemberAnswer, StructShape, TypeckResults };
+import compiler::types::{ Type, TypeKind, TypeRef };
+
+/// An expression of a checked body with what was decided where it is.
+type struct DecidedExpression {
+    owner:      &HirOwner;
+    results:    &TypeckResults;
+    expression: HirExpressionId;
+
+    kind(&this) -> &HirExpressionKind { return &this.owner.expression(this.expression).kind; }
+
+    member(&this, of: HirExpressionId) -> Option<MemberAnswer> { return this.results.members.get(&of.index); }
+
+    called(&this, by: HirExpressionId) -> Option<CalledFunction> { return this.results.functions.get(&by.index); }
+}
+
+type struct CheckedAnswers {
+    analysis: Analysis;
+    checked:  CheckedProgram*;
+
+    type_of(&this, e: ExpressionNode*) -> TypeRef {
+        return match (this.decided(e)) {
+            Option::Some(at) => {
+                match (at.kind()) {
+                    // What is called is the field or the method, and the
+                    // call's type is what that gives.
+                    HirExpressionKind::MethodCall(call) if (ExpressionNode::member_access_of(e) != null) => { this.field_called(&at, call) }
+                    _ => { at.results.type_of(at.expression) }
+                }
+            }
+            Option::None => { TypeRef::invalid() }
+        };
+    }
+
+    path_member(&this, e: ExpressionNode*, path: ScopeResolutionExpr*) -> Target {
+        const at: DecidedExpression = match (this.decided(e)) {
+            Option::Some(found) => { found }
+            Option::None        => { return Target::Nothing; }
+        };
+        match (at.called(at.expression)) {
+            Option::Some(function_) => { return Target::of_def(function_.definition(this.analysis.ctx)); }
+            Option::None            => { }
+        }
+        return match (at.member(at.expression)) {
+            Option::Some(MemberAnswer::Variant(position)) => { Analysis::variant_target(this.analysis.resolved(&path.scope_res).def_id(), position) }
+            Option::Some(MemberAnswer::Constant(constant)) => { Target::of_def(constant) }
+            _                                              => { Target::Nothing }
+        };
+    }
+
+    /// The field a member access reads or calls, or the method `call`, the
+    /// call it is the callee of, calls.
+    accessed_member(&this, e: ExpressionNode*, call: ExpressionNode*) -> Target {
+        const at: DecidedExpression = match (this.decided_member(e, call)) {
+            Option::Some(found) => { found }
+            Option::None        => { return Target::Nothing; }
+        };
+        const object: HirExpressionId = match (at.kind()) {
+            HirExpressionKind::Member(read, _)    => { read }
+            HirExpressionKind::MethodCall(called) => { called.receiver }
+            _                                     => { return Target::Nothing; }
+        };
+        match (at.member(at.expression)) {
+            Option::Some(MemberAnswer::Field(position)) => { return this.analysis.field_target(CheckedAnswers::adjusted_type(&at, object), position); }
+            _                                           => { }
+        }
+        return this.method_called(&at, at.expression);
+    }
+
+    call_target(&this, e: ExpressionNode*) -> Target {
+        return match (this.decided(e)) {
+            Option::Some(at) => {
+                match (at.kind()) {
+                    HirExpressionKind::Call(callee, _) => { this.method_called(&at, callee) }
+                    HirExpressionKind::MethodCall(_)   => { this.method_called(&at, at.expression) }
+                    _                                  => { Target::Nothing }
+                }
+            }
+            Option::None => { Target::Nothing }
+        };
+    }
+
+    /// The field the value at `index` of the struct literal `e` is given to.
+    initialized_field(&this, e: ExpressionNode*, index: i64) -> Target {
+        const at: DecidedExpression = match (this.decided(e)) {
+            Option::Some(found) => { found }
+            Option::None        => { return Target::Nothing; }
+        };
+        const value: HirExpressionId = match (at.kind()) {
+            HirExpressionKind::Struct(_, values) => { values[index].value }
+            _                                    => { return Target::Nothing; }
+        };
+        return match (at.results.given_to.get(&value.index)) {
+            Option::Some(position) => { this.analysis.field_target(at.results.type_of(at.expression), position) }
+            Option::None           => { Target::Nothing }
+        };
+    }
+
+    /// The position of the variant the enum pattern `p` matches.
+    matched_variant(&this, p: Pattern*) -> Option<i64> {
+        if (this.checked == null) { return Option::None; }
+        match (this.checked.pattern_of(p.id)) {
+            Option::Some(at) => {
+                match (this.checked.results_of(at.owner)) {
+                    Option::Some(results) => {
+                        match (CheckedAnswers::deciding_pattern(results, at.pattern.index).patterns.get_reference(&at.pattern.index)) {
+                            Option::Some(answer) => {
+                                match (answer.named) {
+                                    Option::Some(MemberAnswer::Variant(position)) => { return Option::Some(position); }
+                                    _                                             => { }
+                                }
+                            }
+                            Option::None => { }
+                        }
+                    }
+                    Option::None => { }
+                }
+            }
+            Option::None => { }
+        }
+        return Option::None;
+    }
+
+    /// The type of the local, the parameter or the pattern's name `binding`
+    /// is.  A parameter of a function with no body has the one its signature
+    /// gives.
+    binding_type(&this, binding: SymbolID) -> TypeRef {
+        if (this.checked == null) { return TypeRef::invalid(); }
+        const at: PlacedLocal = match (this.checked.local_of(binding)) {
+            Option::Some(found) => { found }
+            Option::None        => { return TypeRef::invalid(); }
+        };
+        return match (this.checked.results_of(at.owner)) {
+            Option::Some(results) => { CheckedAnswers::deciding_local(results, at.local).local_type(at.local) }
+            Option::None          => { this.parameter_type(this.checked.owner(at.owner), at.local) }
+        };
+    }
+
+    declared_type(&this, d: DeclarationNode*) -> TypeRef {
+        return match (d.kind) {
+            DeclKind::Variable(n) if (n.is_global) => { this.analysis.ctx.decl_index.global_entry_of_def(n.def).type_ref }
+            DeclKind::Variable(n)                  => { this.binding_type(n.sym_id) }
+            DeclKind::Field(_)                     => { this.field_type(d) }
+            _                                      => { TypeRef::invalid() }
+        };
+    }
+
+    /// The type the function or the intrinsic `definition` returns: what its
+    /// body decided where the signature leaves that to it.
+    return_type(&this, definition: DefId) -> TypeRef {
+        const signature: Type* = this.analysis.ctx.type_arena.lookup(this.analysis.ctx.decl_index.func_type_of_def(definition));
+        if (signature == null || signature.kind != TypeKind::Function) { return TypeRef::invalid(); }
+        return signature.as_function().return_type;
+    }
+
+    declaration_of(&this, entry: OverloadId) -> DeclarationNode* {
+        const index: DeclarationIndex* = this.analysis.ctx.decl_index;
+        return index.declaration_of(index.entry_definition(entry));
+    }
+
+    trait_implemented_by(&this, definition: DefId) -> DefId {
+        return this.analysis.ctx.decl_index.entry_trait(this.analysis.ctx.decl_index.entry_of_def(definition));
+    }
+
+private:
+    /// The expression `e` was lowered to, where its body was checked.
+    decided(&this, e: ExpressionNode*) -> Option<DecidedExpression> {
+        if (this.checked == null) { return Option::None; }
+        const at: PlacedExpression = match (this.checked.expression_of(e.id)) {
+            Option::Some(found) => { found }
+            Option::None        => { return Option::None; }
+        };
+        return match (this.checked.results_of(at.owner)) {
+            Option::Some(results) => {
+                Option::Some(DecidedExpression {
+                    owner: this.checked.owner(at.owner), results: CheckedAnswers::deciding(results, at.expression), expression: at.expression,
+                })
+            }
+            Option::None => { Option::None }
+        };
+    }
+
+    /// The member access `e`, or the method call it is the callee of, whose
+    /// callee is no expression of its own.
+    decided_member(&this, e: ExpressionNode*, call: ExpressionNode*) -> Option<DecidedExpression> {
+        if (call != null) {
+            match (this.decided(call)) {
+                Option::Some(at) => {
+                    match (at.kind()) {
+                        HirExpressionKind::MethodCall(_) => { return Option::Some(at); }
+                        _                                => { }
+                    }
+                }
+                Option::None => { }
+            }
+        }
+        return this.decided(e);
+    }
+
+    method_called(&this, at: &DecidedExpression, by: HirExpressionId) -> Target {
+        return match (at.called(by)) {
+            Option::Some(function_) => { Target::of_def(function_.definition(this.analysis.ctx)) }
+            Option::None            => { Target::Nothing }
+        };
+    }
+
+    /// The type of the field `call` calls the value of; invalid for the call
+    /// of a method.
+    field_called(&this, at: &DecidedExpression, call: &HirMethodCall) -> TypeRef {
+        return match (at.member(at.expression)) {
+            Option::Some(MemberAnswer::Field(position)) => {
+                const holder: TypeRef = this.analysis.carrier(CheckedAnswers::adjusted_type(at, call.receiver));
+                match (StructShape::of(this.analysis.ctx, holder)) {
+                    Option::Some(shape) => { shape.field_type(this.analysis.ctx, position) }
+                    Option::None        => { TypeRef::invalid() }
+                }
+            }
+            _ => { TypeRef::invalid() }
+        };
+    }
+
+    /// The type `id` has once everything is done to its value that the place
+    /// it is given to asks.
+    static adjusted_type(at: &DecidedExpression, id: HirExpressionId) -> TypeRef {
+        return match (at.results.adjustments.get_reference(&id.index)) {
+            Option::Some(steps) if (steps.length() > 0) => { (*steps)[steps.length() - 1].gives }
+            _                                           => { at.results.type_of(id) }
+        };
+    }
+
+    /// The type the field `d` is declared with.
+    field_type(&this, d: DeclarationNode*) -> TypeRef {
+        if (this.checked == null) { return TypeRef::invalid(); }
+        return match (this.checked.field_of(d.id)) {
+            Option::Some(at) => {
+                match (StructShape::of(this.analysis.ctx, this.analysis.ctx.decl_index.type_of_def(at.definition))) {
+                    Option::Some(shape) => { shape.fields[at.position].field_type }
+                    Option::None        => { TypeRef::invalid() }
+                }
+            }
+            Option::None => { TypeRef::invalid() }
+        };
+    }
+
+    /// The type the signature of `owner` gives the parameter `local`.
+    parameter_type(&this, owner: &HirOwner, local: HirLocalId) -> TypeRef {
+        const signature: Type* = this.analysis.ctx.type_arena.lookup(this.analysis.ctx.decl_index.func_type_of_def(owner.item.definition));
+        if (signature == null || signature.kind != TypeKind::Function) { return TypeRef::invalid(); }
+        match (&owner.item.kind) {
+            HirItemKind::Function(written) | HirItemKind::Intrinsic(written) => {
+                for (mut i: i64 = 0; i < written.parameters.length(); i++) {
+                    if (written.parameters[i].local == local) { return signature.as_function().param_types[i]; }
+                }
+            }
+            _ => { }
+        }
+        return TypeRef::invalid();
+    }
+
+    // What is in an arm of a `static match` that lists types is decided once
+    // for each, in tables of its own, and nothing about it in the body's: the
+    // first of those that type it answers.
+
+    static deciding(results: &TypeckResults, id: HirExpressionId) -> &TypeckResults {
+        if (!results.type_of(id).is_valid()) {
+            for (mut i: i64 = 0; i < results.narrowed.length(); i++) {
+                const inner: &TypeckResults = CheckedAnswers::deciding(&results.narrowed[i].results, id);
+                if (inner.type_of(id).is_valid()) { return inner; }
+            }
+        }
+        return results;
+    }
+
+    static deciding_local(results: &TypeckResults, id: HirLocalId) -> &TypeckResults {
+        if (!results.local_type(id).is_valid()) {
+            for (mut i: i64 = 0; i < results.narrowed.length(); i++) {
+                const inner: &TypeckResults = CheckedAnswers::deciding_local(&results.narrowed[i].results, id);
+                if (inner.local_type(id).is_valid()) { return inner; }
+            }
+        }
+        return results;
+    }
+
+    static deciding_pattern(results: &TypeckResults, index: u32) -> &TypeckResults {
+        if (!results.patterns.contains_key(&index)) {
+            for (mut i: i64 = 0; i < results.narrowed.length(); i++) {
+                const inner: &TypeckResults = CheckedAnswers::deciding_pattern(&results.narrowed[i].results, index);
+                if (inner.patterns.contains_key(&index)) { return inner; }
+            }
+        }
+        return results;
+    }
+}

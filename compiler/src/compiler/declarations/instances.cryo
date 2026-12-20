@@ -1,0 +1,115 @@
+/// The instances of generic types as types of their own.  A type written
+/// `Pair<i32>` is its template and the arguments; one whose values are
+/// stored or measured needs its own fields and its own layout, which are
+/// made here, where it is first asked for, from what the declaration stages
+/// recorded of the template.
+
+namespace compiler::declarations::instances;
+
+import compiler::declarations::effects::{ LayoutEffects };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::passes::type_lowering::{ TypeLoweringPasses };
+import compiler::types::{ Type, TypeArena, TypeKind, TypeRef, TypeSubstitution };
+import compiler::types::generic_registry::{ TemplateEntry, TemplateKind };
+import compiler::types::user_defined::{ EnumType, FieldInfo, StructType };
+
+/// How many types one may hold by value, one inside another, before it is
+/// taken to have no end: each instance of `Nest<T> { inside: Nest<T[2]> }`
+/// holds another.
+const DEEPEST_NESTING: i64 = 128;
+
+type struct InstanceTypes {
+    ctx: mut CompilationContext*;
+
+    /// `ty` as what its values are stored as: an alias's target, and a closed
+    /// instance once it is a type of its own, with its layout computed; null
+    /// for one that names a type parameter.
+    stored(&this, ty: TypeRef) -> Type* {
+        if (!ty.is_valid() || this.ctx.type_arena.contains_generic_param(ty)) { return null; }
+        mut open: [TypeRef] = [];
+        this.lay_out(ty, &open);
+        return this.ctx.type_arena.lookup(this.ctx.type_arena.concrete(ty));
+    }
+
+    /// Make `ty` and every type it holds by value types of their own and
+    /// compute their layouts, a held one before its holder.  `open` are those
+    /// being laid out: one that holds itself is left with no layout.
+    private lay_out(&this, ty: TypeRef, open: mut &[TypeRef]) -> void {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const followed: TypeRef = arena.concrete(ty);
+        if (arena.kind_of(followed) == TypeKind::InstantiatedType) { this.make(followed); }
+        const t: Type* = arena.lookup(followed);
+        if (t == null || TypeLoweringPasses::layout_settled(t)) { return; }
+        if (open.contains(&followed) || open.length() >= DEEPEST_NESTING) { return; }
+        open.push(followed);
+        match (t.kind) {
+            TypeKind::Struct => {
+                for (mut i: i64 = 0; i < t.as_struct().fields.length(); i++) { this.lay_out(t.as_struct().fields[i].field_type, open); }
+            }
+            TypeKind::Enum => {
+                const variants: i64 = t.as_enum().variants.length();
+                for (mut i: i64 = 0; i < variants; i++) {
+                    const payload: &[TypeRef] = &t.as_enum().variants[i].payload_types;
+                    for (mut k: i64 = 0; k < payload.length(); k++) { this.lay_out(payload[k], open); }
+                }
+            }
+            TypeKind::Tuple => {
+                for (mut i: i64 = 0; i < t.as_tuple().elements.length(); i++) { this.lay_out(t.as_tuple().elements[i], open); }
+            }
+            TypeKind::Array    => { this.lay_out(t.as_array().element, open); }
+            TypeKind::Optional => { this.lay_out(t.as_optional().wrapped, open); }
+            _                  => { }
+        }
+        open.pop();
+        TypeLoweringPasses::compute_layout(t, arena);
+    }
+
+    /// Make the instance `instance` the struct, union or enum it stands for:
+    /// its template's, the arguments put in.  An instance of a template of
+    /// another kind stays as it is.
+    private make(&this, instance: TypeRef) -> void {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(arena.inst_generic_base(instance));
+        if (template == null || arena.inst_type_arg_count(instance) != template.param_types.length()) { return; }
+        const kind: TypeKind = match (template.kind) {
+            TemplateKind::Struct | TemplateKind::Union => { TypeKind::Struct }
+            TemplateKind::Enum                         => { TypeKind::Enum }
+            _                                          => { return; }
+        };
+        mut given: [TypeRef] = [];
+        for (mut i: i64 = 0; i < template.param_types.length(); i++) { given.push(arena.inst_type_arg_at(instance, i)); }
+        const bound: TypeSubstitution = TypeSubstitution::from_params(&template.param_types, &given);
+        const is_union: boolean = template.kind == TemplateKind::Union;
+        arena.swap_wrapper_to_concrete(instance, template.qualified_name.spelling(), template.declared_in, kind, is_union,
+            arena.display_of_instantiation(instance));
+        const made: Type* = arena.lookup(instance);
+        if (kind == TypeKind::Enum) {
+            this.variants(made.as_enum(), arena.lookup(template.base_type).as_enum(), &bound);
+        } else {
+            this.fields(made.as_struct(), &template.fields, &bound);
+        }
+        match (this.ctx.decl_index.layout_effects(template.def)) {
+            Option::Some(asked) => { asked.apply(made); }
+            Option::None        => { }
+        }
+    }
+
+    private fields(&this, made: mut StructType*, declared: &[FieldInfo], bound: &TypeSubstitution) -> void {
+        mut fields: [FieldInfo] = [];
+        for (mut i: i64 = 0; i < declared.length(); i++) {
+            fields.push(declared[i].with_type(this.ctx.type_resolver.apply_reduced(bound, declared[i].field_type)));
+        }
+        made.set_fields(fields);
+    }
+
+    private variants(&this, made: mut EnumType*, declared: EnumType*, bound: &TypeSubstitution) -> void {
+        made.set_discriminant_type(declared.discriminant_type);
+        for (mut i: i64 = 0; i < declared.variants.length(); i++) {
+            mut payload: [TypeRef] = [];
+            for (mut k: i64 = 0; k < declared.variants[i].payload_types.length(); k++) {
+                payload.push(this.ctx.type_resolver.apply_reduced(bound, declared.variants[i].payload_types[k]));
+            }
+            made.add_variant(declared.variants[i].with_payloads(payload));
+        }
+    }
+}

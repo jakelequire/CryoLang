@@ -38,6 +38,7 @@ import compiler::ast::expression::{ ExpressionNode };
 import compiler::ast::node::{ ProgramNode, StaticAssertItem };
 import compiler::ast::declaration::{ DeclarationNode, VarDecl };
 import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
 import compiler::diag::snapshot::{ DiagnosticSnapshot };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::type_ref::{ TypeRef };
@@ -73,23 +74,7 @@ type struct TypeLoweringPasses {
                 const sa: StaticAssertItem* = sa_root.static_asserts[si];
                 if (sa == null) { continue; }
                 const ev: ConstEval = ConstEval::new(ctx.const_table, ctx.intern_table, arena);
-                const result: Option<FoldedInteger> = ev.fold(sa.cond);
-                if (result.is_none()) {
-                    mut d1: Diagnostic = Diagnostic::error(
-                        ErrorCode::E0237_STATIC_ASSERT_FAILED,
-                        "static_assert condition is not a compile-time constant (a compile-time constant is an integer or boolean literal, a named constant, an enum variant, `sizeof`/`alignof`, or arithmetic over them)");
-                    d1 = d1.at_with_label(sa.span, "in this static_assert");
-                    ctx.emit_diagnostic(d1);
-                } else if (result.unwrap().is_zero()) {
-                    mut msg: string = "static assertion failed";
-                    if (sa.message != "") {
-                        msg = fmt::format("static assertion failed: %s", sa.message).into_raw();
-                    }
-                    mut d2: Diagnostic = Diagnostic::error(
-                        ErrorCode::E0237_STATIC_ASSERT_FAILED, msg);
-                    d2 = d2.at_with_label(sa.span, "this condition is false");
-                    ctx.emit_diagnostic(d2);
-                }
+                TypeLoweringPasses::judge_static_assert(ctx, ev.fold(sa.cond), sa.message, sa.span);
             }
         }
 
@@ -98,6 +83,27 @@ type struct TypeLoweringPasses {
         }
 
         return PassResult::from_snapshot(ctx.diagnostics, snap);
+    }
+
+    /// Refuse (E0237) the `static_assert` at `span` whose condition folds to
+    /// `condition`, if that is false or no constant.
+    static judge_static_assert(ctx: mut CompilationContext*, condition: Option<FoldedInteger>, message: string, span: SourceSpan) -> void {
+        if (condition.is_none()) {
+            mut not_constant: Diagnostic = Diagnostic::error(
+                ErrorCode::E0237_STATIC_ASSERT_FAILED,
+                "static_assert condition is not a compile-time constant (a compile-time constant is an integer or boolean literal, a named constant, an enum variant, `sizeof`/`alignof`, or arithmetic over them)");
+            not_constant = not_constant.at_with_label(span, "in this static_assert");
+            ctx.emit_diagnostic(not_constant);
+        } else if (condition.unwrap().is_zero()) {
+            mut text: string = "static assertion failed";
+            if (message != "") {
+                text = fmt::format("static assertion failed: %s", message).into_raw();
+            }
+            mut failed: Diagnostic = Diagnostic::error(
+                ErrorCode::E0237_STATIC_ASSERT_FAILED, text);
+            failed = failed.at_with_label(span, "this condition is false");
+            ctx.emit_diagnostic(failed);
+        }
     }
 
     /// The globals of the module `root` whose initializer is a value computed
@@ -129,24 +135,30 @@ type struct TypeLoweringPasses {
         for (mut i: i64 = 0; i < computed.length(); i++) {
             const global: VarDecl* = computed[i];
             if (!global.is_thread_local && !freestanding) { continue; }
-            const name: string = ctx.intern_table.resolve(global.name);
-            mut diagnostic: Diagnostic = if (global.is_thread_local) {
-                Diagnostic::error(ErrorCode::E0646_THREAD_LOCAL_NOT_CONSTANT,
-                    fmt::format("thread-local `%s` is initialized by a value computed at program start", name))
-            } else {
-                Diagnostic::error(ErrorCode::E0648_FREESTANDING_GLOBAL_NOT_CONSTANT,
-                    fmt::format("global `%s` of a freestanding program is initialized by a value computed at program start", name))
-            };
-            diagnostic = diagnostic.at_with_label(global.initializer.span, "not a constant");
-            if (global.is_thread_local) {
-                diagnostic = diagnostic.with_note("every thread's copy of a thread-local starts from its initializer as static data; a computed value would reach the main thread's copy only");
-                diagnostic = diagnostic.help("initialize it with a constant (a number, `null`, a string literal, or array and struct literals of those writing every field) and assign the computed value on each thread that reads it");
-            } else {
-                diagnostic = diagnostic.with_note("a freestanding program's entry calls `main` directly, and nothing computes a global's value before it");
-                diagnostic = diagnostic.help("initialize it with a constant (a number, `null`, a string literal, or array and struct literals of those writing every field) and assign the computed value at the start of `main`");
-            }
-            ctx.emit_diagnostic(diagnostic);
+            TypeLoweringPasses::refuse_computed_global(ctx, ctx.intern_table.resolve(global.name), global.is_thread_local,
+                global.initializer.span);
         }
+    }
+
+    /// Refuse the global `name`, a thread-local or a freestanding program's,
+    /// whose initializer, at `span`, is no static data.
+    static refuse_computed_global(ctx: mut CompilationContext*, name: string, is_thread_local: boolean, span: SourceSpan) -> void {
+        mut diagnostic: Diagnostic = if (is_thread_local) {
+            Diagnostic::error(ErrorCode::E0646_THREAD_LOCAL_NOT_CONSTANT,
+                fmt::format("thread-local `%s` is initialized by a value computed at program start", name))
+        } else {
+            Diagnostic::error(ErrorCode::E0648_FREESTANDING_GLOBAL_NOT_CONSTANT,
+                fmt::format("global `%s` of a freestanding program is initialized by a value computed at program start", name))
+        };
+        diagnostic = diagnostic.at_with_label(span, "not a constant");
+        if (is_thread_local) {
+            diagnostic = diagnostic.with_note("every thread's copy of a thread-local starts from its initializer as static data; a computed value would reach the main thread's copy only");
+            diagnostic = diagnostic.help("initialize it with a constant (a number, `null`, a string literal, or array and struct literals of those writing every field) and assign the computed value on each thread that reads it");
+        } else {
+            diagnostic = diagnostic.with_note("a freestanding program's entry calls `main` directly, and nothing computes a global's value before it");
+            diagnostic = diagnostic.help("initialize it with a constant (a number, `null`, a string literal, or array and struct literals of those writing every field) and assign the computed value at the start of `main`");
+        }
+        ctx.emit_diagnostic(diagnostic);
     }
 
     /// Lay out every type added to the arena since this last ran, then refuse
@@ -192,6 +204,32 @@ type struct TypeLoweringPasses {
             Log::debug(LogArea::Types, f"computed layouts for {computed} of {arena.type_count() - first} types in {passes} passes");
         }
 
+        TypeLoweringPasses::refuse_endless_types(ctx, first);
+
+        // Internal-consistency check.  A `needs_layout` type whose member /
+        // element references no longer resolve in the arena was laid out
+        // above with a silent minimal/zero fallback (e.g. an Optional whose
+        // wrapped type vanished becomes a bare 1-byte tag) - a miscompile.
+        // All types are allocated before this pass, so this only fires on a
+        // genuine internal inconsistency; report it as an ICE rather than
+        // letting the bogus layout flow into codegen.
+        for (mut ui: i64 = first; ui < arena.type_count(); ui++) {
+            const uty: Type* = arena.types[ui];
+            if (uty == null) { continue; }
+            if (!TypeLoweringPasses::needs_layout(uty)) { continue; }
+            if (!TypeLoweringPasses::has_unresolved_layout_child(arena, uty)) { continue; }
+            ctx.emit_diagnostic(Diagnostic::error(
+                ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
+                fmt::format("type lowering: a member type of type #%lld did not resolve in the type arena (internal inconsistency)",
+                       uty.id as i64)));
+        }
+        arena.mark_lowered();
+    }
+
+    /// Refuse (E0236) each struct of the arena from `first` on that contains
+    /// itself by value, whose layout therefore never settled.
+    static refuse_endless_types(ctx: mut CompilationContext*, first: i64) -> void {
+        const arena: TypeArena* = ctx.type_arena;
         // Reject infinitely-sized recursive value types.  Any struct
         // the fixpoint could not settle which contains itself by value
         // (directly or transitively, through non-pointer fields) has no
@@ -218,25 +256,6 @@ type struct TypeLoweringPasses {
                 f"type struct {leaf} {{\n    next: {leaf}*;\n    ...\n}}");
             ctx.emit_diagnostic(diag);
         }
-
-        // Internal-consistency check.  A `needs_layout` type whose member /
-        // element references no longer resolve in the arena was laid out
-        // above with a silent minimal/zero fallback (e.g. an Optional whose
-        // wrapped type vanished becomes a bare 1-byte tag) - a miscompile.
-        // All types are allocated before this pass, so this only fires on a
-        // genuine internal inconsistency; report it as an ICE rather than
-        // letting the bogus layout flow into codegen.
-        for (mut ui: i64 = first; ui < arena.type_count(); ui++) {
-            const uty: Type* = arena.types[ui];
-            if (uty == null) { continue; }
-            if (!TypeLoweringPasses::needs_layout(uty)) { continue; }
-            if (!TypeLoweringPasses::has_unresolved_layout_child(arena, uty)) { continue; }
-            ctx.emit_diagnostic(Diagnostic::error(
-                ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-                fmt::format("type lowering: a member type of type #%lld did not resolve in the type arena (internal inconsistency)",
-                       uty.id as i64)));
-        }
-        arena.mark_lowered();
     }
 
     /// Resolve `ty` past type aliases and instantiated-type wrappers to the

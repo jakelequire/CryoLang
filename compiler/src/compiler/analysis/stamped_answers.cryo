@@ -1,0 +1,129 @@
+///! The answers the type check of the syntax tree gave, read off the nodes
+///! it recorded them on.
+
+namespace compiler::analysis::stamped_answers;
+
+import compiler::analysis::analysis::{ Analysis };
+import compiler::analysis::target::{ Target };
+import compiler::ast::{ MemberPin, PatternBinding };
+import compiler::ast::declaration::{ DeclarationNode, DeclKind, DestructureBinding, FunctionDecl, TraitDecl };
+import compiler::ast::expression::{ CallExpr, CalleePin, ExpressionNode, MemberAccessExpr, ScopeResolutionExpr, StructExpr };
+import compiler::ast::pattern::{ EnumPattern, Pattern, PatternKind };
+import compiler::resolver::{ DefId, OverloadId };
+import compiler::types::{ TypeRef };
+
+type struct StampedAnswers {
+    analysis: Analysis;
+
+    type_of(&this, e: ExpressionNode*) -> TypeRef { return e.resolved_type; }
+
+    path_member(&this, path: ScopeResolutionExpr*, call: ExpressionNode*) -> Target {
+        if (call != null) {
+            const called: Target = this.call_target(call);
+            if (!called.is_nothing()) { return called; }
+        }
+        match (&path.resolved_member) {
+            MemberPin::Variant(ordinal) => {
+                const owner: DefId = this.analysis.resolved(&path.scope_res).def_id();
+                if (owner.is_valid()) { return Analysis::variant_target(owner, ordinal); }
+            }
+            _ => { }
+        }
+        return this.pinned(&path.resolved_callee);
+    }
+
+    accessed_member(&this, access: MemberAccessExpr*, call: ExpressionNode*) -> Target {
+        match (&access.resolved_member) {
+            MemberPin::Field(index) => {
+                if (access.object == null) { return Target::Nothing; }
+                return this.analysis.field_target(access.object.resolved_type, index);
+            }
+            _ => { }
+        }
+        if (call != null) { return this.call_target(call); }
+        return Target::Nothing;
+    }
+
+    call_target(&this, e: ExpressionNode*) -> Target {
+        const call: CallExpr* = ExpressionNode::call_of(e);
+        if (call == null) { return Target::Nothing; }
+        const chosen: Target = this.pinned(&call.resolved_callee);
+        if (!chosen.is_nothing()) { return chosen; }
+        if (call.template_method.is_valid()) { return Target::Def(call.template_method); }
+        const access: MemberAccessExpr* = ExpressionNode::member_access_of(call.callee);
+        if (access == null || !access.resolved_trait.is_valid() || access.resolved_trait_slot < 0) {
+            return Target::Nothing;
+        }
+        const declared: TraitDecl* = DeclarationNode::trait_of(
+            this.analysis.ctx.decl_index.declaration_of(access.resolved_trait));
+        if (declared == null || access.resolved_trait_slot >= declared.methods.length()) { return Target::Nothing; }
+        return Target::of_def(DeclarationNode::fn_of(declared.methods[access.resolved_trait_slot]).def);
+    }
+
+    initialized_field(&this, e: ExpressionNode*, literal: StructExpr*, index: i64) -> Target {
+        return match (&literal.field_inits[index].pin) {
+            MemberPin::Field(field) => { this.analysis.field_target(e.resolved_type, field) }
+            _                       => { Target::Nothing }
+        };
+    }
+
+    /// The position of the variant the enum pattern `n` matches.
+    matched_variant(&this, n: EnumPattern*) -> Option<i64> {
+        return match (&n.resolved_member) {
+            MemberPin::Variant(ordinal) => { Option::Some(ordinal) }
+            _                           => { Option::None }
+        };
+    }
+
+    pattern_type(&this, p: Pattern*) -> TypeRef {
+        return match (p.kind) {
+            PatternKind::Binding(n) => { n.binding_type }
+            _                       => { TypeRef::invalid() }
+        };
+    }
+
+    element_type(&this, element: PatternBinding*) -> TypeRef { return element.resolved_type; }
+
+    destructured_type(&this, part: &DestructureBinding) -> TypeRef { return part.resolved_type; }
+
+    declared_type(&this, d: DeclarationNode*) -> TypeRef {
+        return match (d.kind) {
+            DeclKind::Variable(n) => { n.resolved_type }
+            DeclKind::Field(n)    => { n.resolved_type }
+            _                     => { TypeRef::invalid() }
+        };
+    }
+
+    return_type(&this, d: DeclarationNode*) -> TypeRef {
+        return match (d.kind) {
+            DeclKind::Function(n)  => { n.resolved_return_type }
+            DeclKind::Intrinsic(n) => { n.resolved_return_type }
+            _                      => { TypeRef::invalid() }
+        };
+    }
+
+    declaration_of(&this, entry: OverloadId) -> DeclarationNode* { return this.analysis.ctx.decl_index.entry_decl(entry); }
+
+    trait_implemented_by(&this, function_: FunctionDecl*) -> DefId { return function_.origin_trait; }
+
+private:
+    pinned(&this, pin: &CalleePin) -> Target {
+        return match (pin) {
+            CalleePin::Decl(entry)        => { this.entry_target(entry) }
+            CalleePin::Instance(instance) => { this.entry_target(this.analysis.ctx.decl_index.entry_of_instance(instance)) }
+            CalleePin::None               => { Target::Nothing }
+        };
+    }
+
+    /// The definition an overload was registered for; a copy's is the
+    /// definition it is a copy of.
+    entry_target(&this, entry: OverloadId) -> Target {
+        const d: DeclarationNode* = this.analysis.ctx.decl_index.entry_decl(entry);
+        if (d == null) { return Target::Nothing; }
+        return match (d.kind) {
+            DeclKind::Intrinsic(_) => { this.analysis.declared_target(d) }
+            DeclKind::Method(n)    => { this.analysis.written_function(n.func) }
+            _                      => { this.analysis.written_function(d) }
+        };
+    }
+}

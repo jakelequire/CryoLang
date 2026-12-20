@@ -7,12 +7,13 @@
 /// A constant of a floating type is read as the real number it is, by
 /// `real`.
 ///
-/// What a value is, and the arithmetic on it, is `ConstantValue`'s.  Not
-/// folded here: `sizeof` and `alignof`, whose layouts are computed once
-/// every type's fields are known, and a name whose value is no integer.
+/// What a value is, and the arithmetic on it, is `ConstantValue`'s.  A
+/// `sizeof` or an `alignof` is a constant only to one who has the layouts,
+/// which are computed once every type's fields are known.
 
 namespace compiler::types::hir_constants;
 
+import compiler::declarations::{ InstanceTypes };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::ast::{ LiteralKind };
 import compiler::hir::expression::{ BinaryOperator, HirExpression, HirExpressionKind, HirLocal, HirLocalKind, HirPatternKind, HirStatementKind, UnaryOperator };
@@ -25,6 +26,7 @@ import compiler::resolver::const_table::{ ConstantTable, ConstantValue, FoldedIn
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::res::{ DefId, Res, ResBase };
 import compiler::resolver::symbol_str::{ SymbolStr };
+import compiler::types::{ ResolutionContext, Type };
 import std::fmt;
 
 /// An operation in HIR, as the refusal of its overflow writes it.
@@ -64,15 +66,25 @@ type struct HirConstants {
     intern:      InternTable*;
     /// Whether a name is read as the constant it is.
     reads_names: boolean;
+    /// What a type is stored as, for its size; none before layouts are
+    /// computed.
+    layouts:     Option<InstanceTypes>;
 
     static new(program: &HirProgram, table: mut ConstantTable*, intern: InternTable*) -> HirConstants {
-        return HirConstants { program: program, table: table, intern: intern, reads_names: true };
+        return HirConstants { program: program, table: table, intern: intern, reads_names: true, layouts: Option::None };
+    }
+
+    /// These constants with the size and the alignment of a type among them.
+    with_layouts(&this, layouts: InstanceTypes) -> HirConstants {
+        return HirConstants {
+            program: this.program, table: this.table, intern: this.intern, reads_names: this.reads_names, layouts: Option::Some(layouts),
+        };
     }
 
     /// These constants with no name among them: an expression is one only
     /// when it is made of literals alone.
     of_literals(&this) -> HirConstants {
-        return HirConstants { program: this.program, table: this.table, intern: this.intern, reads_names: false };
+        return HirConstants { program: this.program, table: this.table, intern: this.intern, reads_names: false, layouts: Option::None };
     }
 
     /// The compile-time integer the expression `id`, written in `owner`, is;
@@ -111,8 +123,32 @@ type struct HirConstants {
                     Option::None => { Option::None }
                 };
             }
+            HirExpressionKind::SizeOf(measured) => {
+                const stored: Type* = this.stored(owner, measured);
+                return if (stored == null) { Option::None } else { HirConstants::measure(stored.size_bytes()) };
+            }
+            HirExpressionKind::AlignOf(measured) => {
+                const stored: Type* = this.stored(owner, measured);
+                return if (stored == null) { Option::None } else { HirConstants::measure(stored.alignment()) };
+            }
             _ => { return Option::None; }
         }
+    }
+
+    /// The type `measured`, written in `owner`, as its values are stored;
+    /// null where layouts are not known or it names a type parameter.
+    private stored(&this, owner: &HirOwner, measured: HirTypeId) -> Type* {
+        match (&this.layouts) {
+            Option::Some(layouts) => {
+                const scope: ResolutionContext = ResolutionContext::new("");
+                return layouts.stored(layouts.ctx.type_resolver.resolve_written(this.program, owner, measured, &scope));
+            }
+            Option::None => { return null; }
+        }
+    }
+
+    private static measure(bytes: u64) -> Option<ConstantValue> {
+        return Option::Some(ConstantValue::typed(FoldedInteger::unsigned(bytes as u128), "u64"));
     }
 
     /// The value of the constant `definition`; none for a definition that is

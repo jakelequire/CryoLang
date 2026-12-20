@@ -1,0 +1,210 @@
+/// The layout stage on HIR: every declared type is laid out, one of no end
+/// is refused, and then what a layout decides is judged - each
+/// `static_assert` of a module, and each global that must start from static
+/// data.  It runs once bodies are checked, since what a global's value is
+/// made of is the check's to say.
+
+namespace compiler::declarations::layouts;
+
+import compiler::ast::{ LiteralKind };
+import compiler::declarations::instances::{ InstanceTypes };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::{ HirArray, HirExpressionId, HirExpressionKind, HirFieldValue, HirItemKind, HirModule, HirOwner, HirProgram };
+import compiler::passes::type_lowering::{ TypeLoweringPasses };
+import compiler::resolver::{ DefId };
+import compiler::resolver::const_table::{ ConstantValue, ConstEval, FoldedInteger, StaticForm };
+import compiler::typeck::{ TypeckResults };
+import compiler::types::{ HirConstants, Type, TypeKind, TypeRef };
+import compiler::types::compound::{ ArrayType };
+import compiler::types::user_defined::{ StructType };
+
+type struct LayoutDeclarations {
+    ctx:       mut CompilationContext*;
+    program:   &HirProgram;
+    instances: InstanceTypes;
+    constants: HirConstants;
+
+    static run(ctx: mut CompilationContext*, program: &HirProgram, checked: &[TypeckResults]) -> void {
+        const instances: InstanceTypes = InstanceTypes { ctx: ctx };
+        const stage: LayoutDeclarations = LayoutDeclarations {
+            ctx: ctx, program: program, instances: instances,
+            constants: HirConstants::new(program, ctx.const_table, ctx.intern_table).with_layouts(instances),
+        };
+        const modules: &[HirModule] = program.modules();
+        for (mut i: i64 = 0; i < modules.length(); i++) {
+            for (mut k: i64 = 0; k < modules[i].items.length(); k++) { stage.lay_out(program.owner(modules[i].items[k])); }
+        }
+        TypeLoweringPasses::refuse_endless_types(ctx, 0);
+        for (mut i: i64 = 0; i < modules.length(); i++) {
+            for (mut k: i64 = 0; k < modules[i].items.length(); k++) { stage.assertion(program.owner(modules[i].items[k])); }
+        }
+        for (mut i: i64 = 0; i < checked.length(); i++) { stage.global(&checked[i]); }
+    }
+
+    /// Lay out the type `owner` declares.  A generic one has a layout only as
+    /// its instances.
+    private lay_out(&this, owner: &HirOwner) -> void {
+        const is_type: boolean = match (&owner.item.kind) {
+            HirItemKind::Struct(declared) | HirItemKind::Union(declared) => { declared.generics.is_empty() }
+            HirItemKind::Enum(declared)                                  => { declared.generics.is_empty() }
+            _                                                            => { false }
+        };
+        if (is_type) { this.instances.stored(this.ctx.decl_index.type_of_def(owner.item.definition)); }
+    }
+
+    private assertion(&this, owner: &HirOwner) -> void {
+        match (&owner.item.kind) {
+            HirItemKind::StaticAssertion(condition, message) => {
+                const value: Option<FoldedInteger> = match (this.constants.fold(owner, condition)) {
+                    Option::Some(folded) => { Option::Some(folded.value) }
+                    Option::None         => { Option::None }
+                };
+                TypeLoweringPasses::judge_static_assert(this.ctx, value, message, owner.item.span);
+            }
+            _ => { }
+        }
+    }
+
+    /// Judge the global or the constant `results` is the check of, if it must
+    /// start from static data.
+    private global(&this, results: &TypeckResults) -> void {
+        const owner: &HirOwner = this.program.owner(results.owner);
+        match (&owner.item.kind) {
+            HirItemKind::Global(declared) => {
+                const initializer: HirExpressionId = match (declared.initializer) {
+                    Option::Some(written) => { written }
+                    Option::None          => { return; }
+                };
+                const definition: DefId = owner.item.definition;
+                const is_thread_local: boolean = match (this.ctx.decl_index.global_effects(definition)) {
+                    Option::Some(effects) => { effects.thread_local }
+                    Option::None          => { false }
+                };
+                if (!is_thread_local && !this.ctx.options.freestanding()) { return; }
+                const recorded: TypeRef = this.ctx.decl_index.global_entry_of_def(definition).type_ref;
+                const held: TypeRef = if (recorded.is_valid()) { recorded } else { results.type_of(initializer) };
+                const initial: StaticValue = StaticValue { stage: &this, owner: owner, results: results };
+                if (initial.holds(initializer, held)) { return; }
+                TypeLoweringPasses::refuse_computed_global(this.ctx, this.ctx.resolve_str(owner.item.name), is_thread_local,
+                    owner.expression(initializer).span);
+            }
+            _ => { }
+        }
+    }
+}
+
+/// Whether the value a global starts with is static data, which the program
+/// image carries, rather than one computed when the program starts.
+type struct StaticValue {
+    stage:   &LayoutDeclarations;
+    owner:   &HirOwner;
+    results: &TypeckResults;
+
+    /// Whether the initializer `id` of a global of type `ty` is.  A cast
+    /// around a literal is looked through; then a literal of a matching kind
+    /// is static data, and anything else is what a part may be.
+    holds(&this, id: HirExpressionId, ty: TypeRef) -> boolean {
+        mut value: HirExpressionId = id;
+        match (this.kind(id)) {
+            HirExpressionKind::Cast(inner, _) => {
+                match (this.kind(inner)) {
+                    HirExpressionKind::Literal(_) => { value = inner; }
+                    _                             => { }
+                }
+            }
+            _ => { }
+        }
+        match (this.kind(value)) {
+            HirExpressionKind::Literal(literal) => {
+                const form: StaticForm = this.form_of(ty);
+                if (form == StaticForm::Integer && (literal.kind == LiteralKind::Integer || literal.kind == LiteralKind::Boolean)) { return true; }
+                if (form == StaticForm::Floating && literal.kind == LiteralKind::Float) { return true; }
+            }
+            _ => { }
+        }
+        return this.holds_part(value, ty);
+    }
+
+    private kind(&this, id: HirExpressionId) -> &HirExpressionKind { return &this.owner.expression(id).kind; }
+
+    private shapes(&this) -> ConstEval {
+        const ctx: CompilationContext* = this.stage.ctx;
+        return ConstEval::new(ctx.const_table, ctx.intern_table, ctx.type_arena);
+    }
+
+    private form_of(&this, ty: TypeRef) -> StaticForm {
+        this.stage.instances.stored(ty);
+        return this.shapes().static_form_of(ty);
+    }
+
+    /// Whether `id` is static data for a part of type `ty`: a number the
+    /// constants answer, an address the link fixes, or an array or a struct
+    /// literal whose every part is.
+    private holds_part(&this, id: HirExpressionId, ty: TypeRef) -> boolean {
+        return match (this.form_of(ty)) {
+            StaticForm::Integer  => { this.stage.constants.fold(this.owner, id).is_some() }
+            StaticForm::Floating => { this.stage.constants.real(this.owner, id).is_some() }
+            StaticForm::Pointer  => { this.is_fixed_address(id) }
+            StaticForm::Array    => {
+                match (this.kind(id)) {
+                    HirExpressionKind::Array(written) => { this.holds_array(&written, this.shapes().representation(ty)) }
+                    _                                 => { false }
+                }
+            }
+            StaticForm::Record   => {
+                match (this.kind(id)) {
+                    HirExpressionKind::Struct(_, values) => { this.holds_record(&values, this.shapes().representation(ty)) }
+                    _                                    => { false }
+                }
+            }
+            StaticForm::Other    => { false }
+        };
+    }
+
+    /// Whether `id` is `null`, a string literal or a function's name, one
+    /// cast around it looked through.
+    private is_fixed_address(&this, id: HirExpressionId) -> boolean {
+        const value: HirExpressionId = match (this.kind(id)) {
+            HirExpressionKind::Cast(inner, _) => { inner }
+            _                                 => { id }
+        };
+        return match (this.kind(value)) {
+            HirExpressionKind::Literal(literal) => { literal.kind == LiteralKind::Null || literal.kind == LiteralKind::String }
+            HirExpressionKind::Path(_)          => { this.results.functions.contains_key(&value.index) }
+            _                                   => { false }
+        };
+    }
+
+    /// Whether every field of a struct is written, each static data.  A
+    /// union's storage is one block that no field's value fills.
+    private holds_record(&this, values: &[HirFieldValue], shape: Type*) -> boolean {
+        if (shape == null || shape.kind != TypeKind::Struct) { return false; }
+        const record: StructType* = shape.as_struct();
+        const count: i64 = record.fields.length();
+        if (values.length() != count || (record.is_union && count > 0)) { return false; }
+        for (mut i: i64 = 0; i < count; i++) {
+            const position: i64 = match (this.results.given_to.get(&values[i].value.index)) {
+                Option::Some(field) => { field }
+                Option::None        => { return false; }
+            };
+            if (!this.holds_part(values[i].value, record.fields[position].field_type)) { return false; }
+        }
+        return true;
+    }
+
+    private holds_array(&this, written: &HirArray, shape: Type*) -> boolean {
+        if (shape == null || shape.kind != TypeKind::Array) { return false; }
+        const array: ArrayType* = shape.as_array();
+        if (array.size <= 0) { return false; }
+        match (written) {
+            HirArray::Repeat(value, _)   => { return this.holds_part(value, array.element); }
+            HirArray::Elements(elements) => {
+                if (elements.length() != array.size) { return false; }
+                for (mut i: i64 = 0; i < elements.length(); i++) {
+                    if (!this.holds_part(elements[i], array.element)) { return false; }
+                }
+                return true;
+            }
+        }
+    }
+}
