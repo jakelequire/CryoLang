@@ -10,45 +10,116 @@ import compiler::hir::{
     HirPatternId, HirPatternKind, HirStatement, HirStatementId, HirStatementKind, HirTypeId,
 };
 import compiler::thir::body::{
-    BindingMode, ExpressionId, LocalId, LocalKind, LoopId, PatternId, ScopeId, ScopeKind, ThirPattern, ThirPatternKind, ThirStatement,
-    ThirStatementKind,
+    BindingMode, ExpressionId, LocalId, LocalKind, LoopId, ScopeId, ScopeKind, ThirStatement, ThirStatementKind,
 };
 import compiler::thir::builder::{ ThirBuilder };
 import compiler::thir::expression::{
     AssemblyOperand, AssemblyPiece, ThirAssembly, ThirBlock, ThirExpressionKind, ThirIf, ThirLoop, ThirReturn,
 };
 import compiler::thir::lowering::{ LoweringFailure };
+import compiler::types::{ TypeKind, TypeRef };
 import std::collections::str::{ Str };
 
 implement struct ThirBuilder {
     // ---- Blocks ----
 
     /// `id` as a block that has no value.
-    block_of(mut &this, id: HirExpressionId) -> Result<ExpressionId, LoweringFailure> {
+    block_of(mut &this, id: HirExpressionId) -> Result<ExpressionId, LoweringFailure> { return this.block_value(id, this.arena.get_void()); }
+
+    /// Whether something of type `ty` gives a value.
+    is_valued(&this, ty: TypeRef) -> boolean {
+        const kind: TypeKind = this.arena.kind_of(ty);
+        return kind != TypeKind::Void && kind != TypeKind::Unit;
+    }
+
+    /// `id` as a block whose last expression is its value, of type `wanted`;
+    /// a block of no value where that has none.  An expression that is no
+    /// block is the one expression of one.
+    block_value(mut &this, id: HirExpressionId, wanted: TypeRef) -> Result<ExpressionId, LoweringFailure> {
         const written: &HirExpression = this.owner.expression(id);
-        const block: &HirBlock = match (&written.kind) {
-            HirExpressionKind::Block(block) => { &block }
-            _                               => { return this.unbuilt("body that is no block", written.span); }
+        const block: Option<&HirBlock> = match (&written.kind) {
+            HirExpressionKind::Block(block) => { Option::Some(&block) }
+            _                               => { Option::None }
         };
+        const gives_value: boolean = this.is_valued(wanted);
+        const tail: Option<HirExpressionId> = if (gives_value) { this.owner.value_of(id) } else { Option::None };
         const outer_block: ScopeId = this.block;
         const outer: ScopeId = this.temporaries;
-        const scope: ScopeId = this.body.add_scope(ScopeKind::Block, Option::Some(outer), written.span);
-        this.block = scope;
-        this.temporaries = scope;
-        mut statements: [ThirStatement] = [];
-        for (mut i: i64 = 0; i < block.statements.length(); i++) {
-            const statement: &HirStatement = this.owner.statement(block.statements[i]);
-            if (this.is_left_out(statement)) { continue; }
-            this.enter(ScopeKind::Statement, statement.span);
-            const kind: ThirStatementKind = this.statement(statement)?;
-            statements.push(ThirStatement { kind: kind, scope: this.temporaries, span: statement.span });
-            this.temporaries = scope;
+        mut kept: Option<ScopeId> = Option::None;
+        match (block) {
+            Option::Some(held) if (this.keeps_temporaries(held)) => {
+                this.enter(ScopeKind::BlockTemporaries, written.span);
+                kept = Option::Some(this.temporaries);
+            }
+            _ => { }
         }
+        this.enter(ScopeKind::Block, written.span);
+        const scope: ScopeId = this.temporaries;
+        this.block = scope;
+        mut statements: [ThirStatement] = [];
+        match (block) {
+            Option::Some(held) => {
+                const count: i64 = if (tail.is_some()) { held.statements.length() - 1 } else { held.statements.length() };
+                for (mut i: i64 = 0; i < count; i++) {
+                    const statement: &HirStatement = this.owner.statement(held.statements[i]);
+                    if (this.is_left_out(statement)) { continue; }
+                    match (kept) {
+                        Option::Some(around) if (this.is_loop_iterator(statement)) => { this.temporaries = around; }
+                        _                                                          => { this.enter(ScopeKind::Statement, statement.span); }
+                    }
+                    const kind: ThirStatementKind = this.statement(statement)?;
+                    statements.push(ThirStatement { kind: kind, scope: this.temporaries, span: statement.span });
+                    this.temporaries = scope;
+                }
+            }
+            Option::None if (tail.is_none()) => {
+                this.enter(ScopeKind::Statement, written.span);
+                const only: ExpressionId = this.effect(id)?;
+                statements.push(ThirStatement { kind: ThirStatementKind::Expression(only), scope: this.temporaries, span: written.span });
+            }
+            Option::None => { }
+        }
+        const value: Option<ExpressionId> = match (tail) {
+            Option::Some(last) => {
+                this.temporaries = scope;
+                this.enter(ScopeKind::Statement, this.span_of(last));
+                const given: ExpressionId = this.adjusted(last)?;
+                Option::Some(this.converted(given, wanted, this.span_of(last))?)
+            }
+            Option::None       => { Option::None }
+        };
         this.block = outer_block;
         this.temporaries = outer;
+        const is_unsafe: boolean = match (block) {
+            Option::Some(held) => { held.is_unsafe }
+            Option::None       => { false }
+        };
         return Result::Ok(this.add(ThirExpressionKind::Block(ThirBlock {
-            statements: statements, value: Option::None, scope: scope, kept: Option::None, is_unsafe: block.is_unsafe,
-        }), this.arena.get_void(), written.span));
+            statements: statements, value: value, scope: scope, kept: kept, is_unsafe: is_unsafe,
+        }), if (gives_value && tail.is_none()) { this.arena.get_never() } else { wanted }, written.span));
+    }
+
+    /// Whether a statement of `block` declares what a `for` loop drives.
+    private keeps_temporaries(&this, block: &HirBlock) -> boolean {
+        for (mut i: i64 = 0; i < block.statements.length(); i++) {
+            if (this.is_loop_iterator(this.owner.statement(block.statements[i]))) { return true; }
+        }
+        return false;
+    }
+
+    /// Whether `statement` declares the iterator of a `for` loop, which may
+    /// borrow the temporaries of its initializer: they live until the block
+    /// ends.
+    private is_loop_iterator(&this, statement: &HirStatement) -> boolean {
+        return match (&statement.kind) {
+            HirStatementKind::Let(pattern, _, _) => {
+                match (&this.owner.pattern(pattern).kind) {
+                    HirPatternKind::Binding(_) => { statement.origin == HirOrigin::ForIn }
+                    _                          => { false }
+                }
+            }
+            _ => { false }
+        };
     }
 
     /// Whether `statement` is an `asm` block for another architecture:
@@ -81,6 +152,7 @@ implement struct ThirBuilder {
             HirExpressionKind::Assign(place, value)               => { this.assignment(id, place, value, false) }
             HirExpressionKind::AssignWith(operator, place, value) => { this.compound_assignment(id, operator, place, value, false) }
             HirExpressionKind::Unary(operator, operand) if (operator.is_step()) => { this.step(id, operator, operand, false) }
+            HirExpressionKind::Match(subject, arms) => { this.match_of(subject, &arms, this.arena.get_void(), this.span_of(id)) }
             _ => { this.expression(id) }
         };
     }
@@ -88,42 +160,43 @@ implement struct ThirBuilder {
     private declaration(mut &this, statement: &HirStatement, pattern: HirPatternId, typed_as: Option<HirTypeId>,
                         initializer: Option<HirExpressionId>) -> Result<ThirStatementKind, LoweringFailure> {
         const span: SourceSpan = statement.span;
-        if (statement.origin == HirOrigin::ForIn) { return this.unbuilt("for", span); }
-        const local: HirLocalId = match (&this.owner.pattern(pattern).kind) {
-            HirPatternKind::Binding(local) => { local }
-            _                              => { return this.unbuilt("declaration that takes a value apart", span); }
-        };
         // The value is made before the local is there to hold it.
         const value: Option<ExpressionId> = match (initializer) {
             Option::Some(written) => { Option::Some(this.value(written)?) }
             Option::None          => { Option::None }
         };
-        const declared: LocalId = this.declare(local, LocalKind::Variable, this.results.local_type(local), this.owner.local(local).mutable, span);
+        const local: HirLocalId = match (&this.owner.pattern(pattern).kind) {
+            HirPatternKind::Binding(local) => { local }
+            _                              => {
+                return Result::Ok(ThirStatementKind::Let(this.taken_apart(pattern, this.type_of(value.unwrap()), span)?, value));
+            }
+        };
+        const kind: LocalKind = if (statement.origin == HirOrigin::ForIn) { LocalKind::Synthetic } else { LocalKind::Variable };
+        const declared: LocalId = this.declare(local, kind, this.results.local_type(local), this.owner.local(local).mutable, span);
         match (typed_as) {
             Option::Some(written) if (initializer.is_none()) => {
                 this.body.locals[declared.index as i64].value_point = this.owner.type_at(written).span.end_point();
             }
             _ => { }
         }
-        return Result::Ok(ThirStatementKind::Let(this.binding(declared, span), value));
-    }
-
-    /// The pattern that puts a whole value in `local`.
-    binding(mut &this, local: LocalId, span: SourceSpan) -> PatternId {
-        return this.body.add_pattern(ThirPattern {
-            kind: ThirPatternKind::Binding(local, BindingMode::Value), matched_type: this.body.local(local).local_type, span: span,
-        });
+        return Result::Ok(ThirStatementKind::Let(this.binding(declared, BindingMode::Value, span), value));
     }
 
     // ---- Control ----
 
-    /// An `if` that chooses what runs.  Its condition's temporaries die
-    /// before that does.
+    /// The value of a condition or a guard, whose temporaries die before
+    /// what it chooses runs.
+    condition(mut &this, id: HirExpressionId) -> Result<ExpressionId, LoweringFailure> {
+        const outer: ScopeId = this.enter(ScopeKind::Condition, this.span_of(id));
+        const test: ExpressionId = this.value(id)?;
+        this.temporaries = outer;
+        return Result::Ok(test);
+    }
+
+    /// An `if` that chooses what runs.
     chosen(mut &this, condition: HirExpressionId, then: HirExpressionId, otherwise: Option<HirExpressionId>,
            span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
-        const outer: ScopeId = this.enter(ScopeKind::Condition, this.span_of(condition));
-        const test: ExpressionId = this.value(condition)?;
-        this.temporaries = outer;
+        const test: ExpressionId = this.condition(condition)?;
         const taken: ExpressionId = this.branch(then)?;
         const other: Option<ExpressionId> = match (otherwise) {
             Option::Some(branch) => { Option::Some(this.branch(branch)?) }
@@ -134,14 +207,7 @@ implement struct ThirBuilder {
 
     /// What an `if` or a loop runs: a block, or the `break` that ends a loop.
     private branch(mut &this, id: HirExpressionId) -> Result<ExpressionId, LoweringFailure> {
-        return if (this.is_block(id)) { this.block_of(id) } else { this.expression(id) };
-    }
-
-    is_block(&this, id: HirExpressionId) -> boolean {
-        return match (&this.owner.expression(id).kind) {
-            HirExpressionKind::Block(_) => { true }
-            _                           => { false }
-        };
+        return if (this.owner.is_block(id)) { this.block_of(id) } else { this.expression(id) };
     }
 
     repeated(mut &this, written: &HirLoop, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {

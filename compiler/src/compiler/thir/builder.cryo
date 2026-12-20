@@ -44,6 +44,9 @@ type struct ThirBuilder {
     locals:      [Option<LocalId>];
     /// The loop each of the owner's became.
     loops:       [Option<LoopId>];
+    /// The names patterns gave that were given away so far, whole or by a
+    /// `match` that gives away some of one.
+    given:       [LocalId];
     /// The scope a declaration's locals belong to.
     block:       ScopeId;
     /// The scope the temporaries of what is being built die in.
@@ -85,7 +88,7 @@ type struct ThirBuilder {
         for (mut i: u32 = 0; i < owner.loop_count; i++) { loops.push(Option::None); }
         return ThirBuilder {
             ctx: ctx, arena: ctx.type_arena, program: program, owner: owner, results: results, decided: decided,
-            checker: TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver), body: body, locals: locals, loops: loops,
+            checker: TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver), body: body, locals: locals, loops: loops, given: [],
             block: outermost, temporaries: outermost, inside: ctx.intern_table.shown(ctx.defs.path_of(owner.item.definition)),
             caller_location: Option::None,
         };
@@ -158,8 +161,13 @@ type struct ThirBuilder {
     /// Make the local the owner's `local` is, in the block being built.
     declare(mut &this, local: HirLocalId, kind: LocalKind, local_type: TypeRef, mutable: boolean, span: SourceSpan) -> LocalId {
         const written: &HirLocal = this.owner.local(local);
-        // A receiver that is borrowed is written `&this`, and used as `this`.
-        const name: SymbolStr = if (kind == LocalKind::Receiver) { this.ctx.intern_table.intern("this") } else { written.name };
+        const name: SymbolStr = match (kind) {
+            // One that is borrowed is written `&this`, and used as `this`.
+            LocalKind::Receiver  => { this.ctx.intern_table.intern("this") }
+            LocalKind::Synthetic => { SymbolStr::empty() }
+            LocalKind::Pattern if (written.kind == HirLocalKind::Generated) => { SymbolStr::empty() }
+            _                    => { written.name }
+        };
         const made: LocalId = this.body.add_local(ThirLocal {
             name: name, kind: kind, local_type: this.arena.concrete(local_type), mutable: mutable, scope: this.block, span: span,
             name_span: written.span, value_point: SourceSpan::none(),
@@ -281,7 +289,9 @@ type struct ThirBuilder {
     read(mut &this, held: ExpressionId, span: SourceSpan) -> ExpressionId {
         if (!this.body.expression(held).kind.is_place()) { return held; }
         const value_type: TypeRef = this.type_of(held);
-        return this.add(if (this.ctx.is_copy(value_type)) { ThirExpressionKind::Copy(held) } else { ThirExpressionKind::Move(held) }, value_type, span);
+        if (this.ctx.is_copy(value_type)) { return this.add(ThirExpressionKind::Copy(held), value_type, span); }
+        this.gives_away(held);
+        return this.add(ThirExpressionKind::Move(held), value_type, span);
     }
 
     /// What the pointer or reference `held` points at.  The address is
