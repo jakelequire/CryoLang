@@ -13,7 +13,7 @@ import compiler::thir::builder::{ ThirBuilder };
 import compiler::thir::conversion::{ Conversion };
 import compiler::thir::expression::{ BorrowOrigin, DereferenceOrigin, ThirCall, ThirCallee, ThirExpressionKind, ThirFunctionUse, ThirLiteral, UnaryOperation };
 import compiler::thir::lowering::{ LoweringFailure };
-import compiler::typeck::{ CalledFunction, MemberAnswer, OperatorTraitMap };
+import compiler::typeck::{ CalledFunction, ClosureRefusals, MemberAnswer, OperatorTraitMap, StructShape };
 import compiler::types::{ RefMutability, Type, TypeKind, TypeRef };
 
 implement struct ThirBuilder {
@@ -59,7 +59,7 @@ implement struct ThirBuilder {
         };
         if (is_named) {
             const values: [ExpressionId] = this.values(arguments)?;
-            return this.call_function(this.function_named(callee), values, given, span);
+            return this.call_function(this.copied_for(this.function_named(callee), &values, given), values, given, span);
         }
         match (this.results.members.get(&callee.index)) {
             Option::Some(MemberAnswer::Variant(variant)) => {
@@ -72,13 +72,36 @@ implement struct ThirBuilder {
         return this.call_value(called, this.span_of(callee), arguments, given, span);
     }
 
-    /// A call of the function `called`, written at `callee_span`, is or
-    /// leads to.
+    /// The function a call of `named`, given `arguments`, runs: a copy of it
+    /// where one of them is a closure given for a function, which is taken as
+    /// the closure's own type.
+    private copied_for(&this, named: ThirFunctionUse, arguments: &[ExpressionId], result: TypeRef) -> ThirFunctionUse {
+        const taken: &[TypeRef] = match (named.as_declared()) {
+            Option::Some(entry) => { &this.arena.lookup(this.ctx.decl_index.entry_signature(entry)).as_function().param_types }
+            Option::None        => { return named; }
+        };
+        const closures: ClosureRefusals = ClosureRefusals { ctx: this.ctx };
+        for (mut i: i64 = 0; i < taken.length(); i++) {
+            if (this.arena.kind_of(taken[i]) == TypeKind::Function && closures.is_closure(this.type_of(arguments[i]))) {
+                return ThirFunctionUse { called: named.called, owner: named.owner, arguments: [], signature: this.signature_of(arguments, result) };
+            }
+        }
+        return named;
+    }
+
+    /// A call of the function or the closure `called`, written at
+    /// `callee_span`, is or leads to.
     private call_value(mut &this, called: ExpressionId, callee_span: SourceSpan, arguments: &[HirExpressionId], given: TypeRef,
                        span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
         mut held: ExpressionId = called;
         while (this.arena.pointee_of(this.type_of(held)).is_valid()) { held = this.followed(held, DereferenceOrigin::Implied, callee_span)?; }
-        if (this.kind_of(held) != TypeKind::Function) { return this.unbuilt("call of a closure", span); }
+        if (this.kind_of(held) != TypeKind::Function) {
+            const closure: TypeRef = this.type_of(held);
+            const lent: TypeRef = this.arena.get_reference_to(closure, RefMutability::Immutable);
+            mut passed: [ExpressionId] = [this.add(ThirExpressionKind::Borrow(held, BorrowOrigin::Receiver), lent, callee_span)];
+            passed.append(&this.values(arguments)?);
+            return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Closure(closure), arguments: passed }), given, span));
+        }
         const function_: ExpressionId = this.read(held, callee_span);
         const values: [ExpressionId] = this.values(arguments)?;
         return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Value(function_), arguments: values }), given, span));
@@ -89,7 +112,7 @@ implement struct ThirBuilder {
         match (this.results.members.get(&id.index)) {
             Option::Some(MemberAnswer::Field(position)) => {
                 const owner: ExpressionId = this.adjusted(call.receiver)?;
-                const held: TypeRef = this.arena.part_type(this.arena.lookup(this.type_of(owner)), position);
+                const held: TypeRef = StructShape::of(this.ctx, this.type_of(owner)).unwrap().field_type(this.ctx, position);
                 return this.call_value(this.add(ThirExpressionKind::Field(owner, position), held, span), span, &call.arguments, given, span);
             }
             _ => { }

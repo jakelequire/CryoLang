@@ -1,0 +1,108 @@
+/// Building lambdas, and the closures of those that capture.
+///
+/// A lambda that captures nothing is a function, written in the body it is
+/// made in.  One that captures is a struct of what it holds, a value or a
+/// reference for each local it names from outside, and a body that is given
+/// that struct's address before the lambda's own parameters.
+
+namespace compiler::thir::build_closures;
+
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::{ HirExpressionId, HirLambda, HirParameter };
+import compiler::thir::body::{ BindingMode, BodyOwner, ExpressionId, LocalId, LocalKind, NestedId, ScopeId, ScopeKind, ThirBody, ThirLocal, ThirStatement, ThirStatementKind };
+import compiler::thir::builder::{ ThirBuilder };
+import compiler::thir::expression::{ BorrowOrigin, DereferenceOrigin, ThirExpressionKind };
+import compiler::thir::lowering::{ LoweringFailure };
+import compiler::typeck::{ Capture };
+import compiler::types::{ FunctionType, RefMutability, TypeRef };
+
+implement struct ThirBuilder {
+    /// The value of the lambda `id`.
+    lambda(mut &this, id: HirExpressionId, written: &HirLambda, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const made: TypeRef = this.checked_type(id);
+        const captures: &[Capture] = match (this.results.captures.get_reference(&id.index)) {
+            Option::Some(captures) => { captures }
+            Option::None           => {
+                const function_: ThirBody = this.lambda_body(BodyOwner::Lambda, written, made, &[])?;
+                const held: NestedId = this.body.add_nested(function_);
+                return Result::Ok(this.add(ThirExpressionKind::Lambda(held), made, span));
+            }
+        };
+        mut values: [ExpressionId] = [];
+        for (mut i: i64 = 0; i < captures.length(); i++) {
+            values.push(this.captured(&captures[i], this.arena.part_type(this.arena.lookup(made), i))?);
+        }
+        const called: ThirBody = this.lambda_body(BodyOwner::Closure(made), written, this.ctx.type_resolver.call_signature_of(made), captures)?;
+        this.body.add_nested(called);
+        return Result::Ok(this.add(ThirExpressionKind::Closure(values), made, span));
+    }
+
+    /// What a closure holds of the local `capture` names: its value, or a
+    /// reference to it of type `held`.
+    private captured(mut &this, capture: &Capture, held: TypeRef) -> Result<ExpressionId, LoweringFailure> {
+        const place: ExpressionId = this.local_use(capture.local, this.results.local_type(capture.local), capture.named)?;
+        return Result::Ok(if (capture.is_borrowed) {
+            this.add(ThirExpressionKind::Borrow(place, BorrowOrigin::Argument), held, capture.named)
+        } else {
+            this.read(place, capture.named)
+        });
+    }
+
+    /// The body `of` the lambda `written`, a function of the type
+    /// `signature`, which captures `captures`.
+    private lambda_body(&this, of: BodyOwner, written: &HirLambda, signature: TypeRef, captures: &[Capture]) -> Result<ThirBody, LoweringFailure> {
+        const function_: FunctionType* = this.arena.lookup(signature).as_function();
+        const span: SourceSpan = this.span_of(written.body);
+        mut builder: ThirBuilder = ThirBuilder::new(this.ctx, this.program, this.decided, this.owner, this.results, of, function_.return_type, span);
+        match (of) {
+            BodyOwner::Closure(made) => {
+                const closure: LocalId = builder.body.add_local(ThirLocal {
+                    name: this.ctx.intern_table.intern("this"), kind: LocalKind::Receiver, local_type: this.arena.get_reference_to(made, RefMutability::Immutable),
+                    mutable: false, scope: builder.block, span: span, name_span: SourceSpan::none(), value_point: SourceSpan::none(),
+                });
+                builder.body.parameters.push(closure);
+            }
+            _ => { }
+        }
+        for (mut i: i64 = 0; i < written.parameters.length(); i++) {
+            const parameter: &HirParameter = &written.parameters[i];
+            builder.body.parameters.push(builder.declare(parameter.local, LocalKind::Parameter, function_.param_types[i],
+                this.owner.local(parameter.local).mutable, this.owner.local(parameter.local).span));
+        }
+        builder.body.value = builder.block_naming(captures, written.body, this.arena.get_void())?;
+        return Result::Ok(builder.body);
+    }
+
+    /// Give each of `captures` its name in the body of the closure that
+    /// holds them.
+    captures_named(mut &this, captures: &[Capture]) -> Result<[ThirStatement], LoweringFailure> {
+        const outer: ScopeId = this.temporaries;
+        mut statements: [ThirStatement] = [];
+        for (mut i: i64 = 0; i < captures.length(); i++) {
+            const span: SourceSpan = captures[i].named;
+            this.enter(ScopeKind::Statement, span);
+            const kind: ThirStatementKind = this.capture_named(&captures[i], i, span)?;
+            statements.push(ThirStatement { kind: kind, scope: this.temporaries, span: span });
+            this.temporaries = outer;
+        }
+        return Result::Ok(statements);
+    }
+
+    /// Give `capture`, which the closure holds in its field `position`, its
+    /// name.  What is not `Copy` stays the closure's, or its owner's where
+    /// the closure borrows it: the name is another for that place.
+    private capture_named(mut &this, capture: &Capture, position: i64, span: SourceSpan) -> Result<ThirStatementKind, LoweringFailure> {
+        const address: ExpressionId = this.local_place(this.body.parameters[0], span);
+        const closure: ExpressionId = this.followed(address, DereferenceOrigin::Implied, span)?;
+        const held: TypeRef = this.arena.part_type(this.arena.lookup(this.type_of(closure)), position);
+        mut place: ExpressionId = this.add(ThirExpressionKind::Field(closure, position), held, span);
+        if (capture.is_borrowed) { place = this.followed(place, DereferenceOrigin::Implied, span)?; }
+        const value_type: TypeRef = this.type_of(place);
+        if (!this.ctx.is_copy(value_type)) {
+            return Result::Ok(ThirStatementKind::Alias(this.declare(capture.local, LocalKind::Alias, value_type, false, span), place));
+        }
+        const value: ExpressionId = this.read(place, span);
+        const copied: LocalId = this.declare(capture.local, LocalKind::Variable, value_type, false, span);
+        return Result::Ok(ThirStatementKind::Let(this.binding(copied, BindingMode::Value, span), Option::Some(value)));
+    }
+}
