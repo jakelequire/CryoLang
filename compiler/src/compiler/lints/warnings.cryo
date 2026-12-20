@@ -1,0 +1,95 @@
+/// What is said of a name nothing reads, a function nothing calls and code
+/// that never runs: asked by the lints of both front ends.
+
+namespace compiler::lints::warnings;
+
+import compiler::diag::{ ErrorCode };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::diag::suggestion::{ Applicability, Suggestion, SuggestionPart };
+import compiler::driver::compilation_context::{ CompilationContext };
+import std::collections::str::{ Str };
+import std::fmt;
+
+/// How a declaration that takes a value apart writes a name.
+type enum BoundPart {
+    /// An element of a tuple, `_` where it is not wanted.
+    Element;
+    /// `field: name`.
+    Renamed;
+    /// `field`, which names the local too.
+    Shorthand;
+}
+
+type struct LintWarnings {
+    ctx: mut CompilationContext*;
+
+    /// Whether `name` is one to warn of when nothing reads it: a leading
+    /// underscore marks one that is not meant to be.
+    static is_watched(name: string) -> boolean { return name != "" && !Str::new(name).starts_with("_"); }
+
+    /// Warn (W0001) of the local `name`, declared at `declared` and written
+    /// at `written`, which nothing reads.
+    unused_local(&this, name: string, declared: SourceSpan, written: SourceSpan) -> void {
+        mut diag: Diagnostic = LintWarnings::unused(name).at_with_label(declared, "declared here and never used");
+        if (written.has_location()) {
+            diag = diag.suggest(Suggestion::machine_applicable(written.start_point(), "_", fmt::format("rename it `_%s`", name)));
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Warn (W0001) of the local `name`, written at `written` in the part at
+    /// `part` of a declaration that takes a value apart, which nothing reads.
+    unused_part(&this, name: string, written: SourceSpan, part: SourceSpan, form: BoundPart) -> void {
+        const fix: Suggestion = match (form) {
+            BoundPart::Element   => { Suggestion::machine_applicable(part, "_", "discard the element with `_`") }
+            BoundPart::Renamed   => { Suggestion::machine_applicable(written.start_point(), "_", fmt::format("rename it `_%s`", name)) }
+            BoundPart::Shorthand => {
+                Suggestion::machine_applicable(written.end_point(), fmt::format(": _%s", name).into_raw(), fmt::format("bind the field to `_%s`", name))
+            }
+        };
+        this.ctx.emit_diagnostic(LintWarnings::unused(name).at_with_label(written, "bound here and never used").suggest(fix));
+    }
+
+    /// Warn (W0001) of the name `name` that an arm's pattern binds and
+    /// nothing reads, at each of `places`: one in every alternative.  After a
+    /// `mut` (`is_mut`, by place) a `_` is written before it, and elsewhere
+    /// in its place.
+    unused_pattern_name(&this, name: string, places: &[SourceSpan], is_mut: &[boolean]) -> void {
+        mut parts: [SuggestionPart] = [];
+        for (mut i: i64 = 0; i < places.length(); i++) {
+            parts.push(SuggestionPart::new(if (is_mut[i]) { places[i].start_point() } else { places[i] }, "_"));
+        }
+        const message: String = if (is_mut[0]) { fmt::format("rename it `_%s`", name) } else { String::from("discard it with `_`") };
+        this.ctx.emit_diagnostic(LintWarnings::unused(name).at_with_label(places[0], "bound here and never used")
+            .suggest(Suggestion::multipart(parts, message, Applicability::MachineApplicable)));
+    }
+
+    /// Warn (W0009) of the statement at `span`, which control never reaches.
+    unreachable_statement(&this, span: SourceSpan) -> void {
+        if (!span.has_location()) { return; }
+        this.ctx.emit_diagnostic(Diagnostic::warning(ErrorCode::W0009_DEAD_CODE,
+            "unreachable statement: the preceding statement always diverges, so this can never be reached").at(span));
+    }
+
+    /// Warn (W0009) of the arm at `span`, which the one at `taken`, before
+    /// it, leaves no value.
+    unreachable_arm(&this, span: SourceSpan, taken: SourceSpan) -> void {
+        if (!span.has_location()) { return; }
+        this.ctx.emit_diagnostic(Diagnostic::warning(ErrorCode::W0009_DEAD_CODE,
+            "unreachable match arm: an earlier arm matches every value, so this arm can never be chosen")
+            .at(span).also_at(taken, "this arm matches every value"));
+    }
+
+    /// Warn (W0002) of the private function or method `name`, at `span`,
+    /// which nothing names.
+    uncalled(&this, name: string, is_method: boolean, span: SourceSpan) -> void {
+        this.ctx.emit_diagnostic(Diagnostic::warning(ErrorCode::W0002_UNUSED_FUNCTION,
+            fmt::format("%s `%s` is never used", if (is_method) { "method" } else { "function" }, name)).at(span));
+    }
+
+    private static unused(name: string) -> Diagnostic {
+        return Diagnostic::warning(ErrorCode::W0001_UNUSED_VARIABLE,
+            fmt::format("unused variable `%s`; prefix it with `_` to silence this warning", name));
+    }
+}

@@ -1,0 +1,81 @@
+/// The lints of the package being built, and the one that reads every body:
+/// a private function or method that nothing names (W0002).
+///
+/// Only its module reaches a private function, so a public or an internal
+/// one nothing calls is never warned of: it is there for others.  Nor is one
+/// with type parameters of its own, a static method, a method of a trait's
+/// implementation, or one a directive makes the linker or the test runner
+/// find.
+
+namespace compiler::lints::uncalled;
+
+import compiler::ast::{ Visibility };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::{ HirItemKind, HirModule, HirOrigin, HirOwner, HirProgram, OwnerId };
+import compiler::lints::{ LintWarnings, WrittenBodies };
+import compiler::modules::module_graph::{ ModuleOrigin };
+import compiler::resolver::{ DefId, DefKey };
+import compiler::typeck::{ TypeckResults };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashset::{ HashSet };
+import std::core::hash::{ FnvHasher };
+
+type struct UncalledFunctions {
+    ctx:     mut CompilationContext*;
+    program: &HirProgram;
+    /// Every function something `checked` holds calls, by its definition.
+    called:  HashSet<DefKey, GlobalAllocator, FnvHasher>;
+
+    /// Warn of what the modules of the package hold; `checked` is the check
+    /// of every body.  The bodies of another package are warned of by its own
+    /// build.
+    static run(ctx: mut CompilationContext*, program: &HirProgram, checked: &[TypeckResults]) -> void {
+        mut lint: UncalledFunctions = UncalledFunctions { ctx: ctx, program: program, called: HashSet::<DefKey, GlobalAllocator, FnvHasher>::new() };
+        for (mut i: i64 = 0; i < checked.length(); i++) { lint.collect(&checked[i]); }
+        const modules: &[HirModule] = program.modules();
+        for (mut i: i64 = 0; i < modules.length(); i++) {
+            if (ctx.module_graph.get_module(modules[i].index as i64).origin != ModuleOrigin::Local) { continue; }
+            for (mut k: i64 = 0; k < modules[i].items.length(); k++) { lint.item(modules[i].items[k]); }
+        }
+    }
+
+    private collect(mut &this, results: &TypeckResults) -> void {
+        for (function_ in results.functions.values()) { this.called.insert(this.ctx.defs.table_key(function_.definition(this.ctx))); }
+        for (mut i: i64 = 0; i < results.narrowed.length(); i++) { this.collect(&results.narrowed[i].results); }
+    }
+
+    private item(&this, id: OwnerId) -> void {
+        const owner: &HirOwner = this.program.owner(id);
+        WrittenBodies::check(this.ctx, owner);
+        const members: &Slice<OwnerId> = owner.item.members();
+        for (mut i: i64 = 0; i < members.length(); i++) { WrittenBodies::check(this.ctx, this.program.owner(members[i])); }
+        match (&owner.item.kind) {
+            HirItemKind::Function(_) => { this.function(owner, false); }
+            HirItemKind::Struct(_) | HirItemKind::Union(_) => { this.methods(members); }
+            HirItemKind::Implementation(made) if (made.implemented.is_none()) => { this.methods(members); }
+            _ => { }
+        }
+    }
+
+    private methods(&this, members: &Slice<OwnerId>) -> void {
+        for (mut i: i64 = 0; i < members.length(); i++) { this.function(this.program.owner(members[i]), true); }
+    }
+
+    private function(&this, owner: &HirOwner, is_method: boolean) -> void {
+        match (&owner.item.kind) {
+            HirItemKind::Function(signature) => {
+                if (signature.visibility != Visibility::Private || !signature.generics.is_empty() || (is_method && signature.is_static)) { return; }
+            }
+            _ => { return; }
+        }
+        const definition: DefId = owner.item.definition;
+        if (owner.body.is_none() || owner.origin == HirOrigin::Generated || !owner.item.span.has_location() || definition == this.ctx.entry_fn) { return; }
+        // A name says which function it is, and which method only by a type.
+        const is_named: boolean = if (is_method) { this.called.contains(&this.ctx.defs.table_key(definition)) }
+            else { this.ctx.get_resolver().definition_used(definition) };
+        if (is_named) { return; }
+        const found: [string] = ["symbol", "no_mangle", "entry", "test", "ignore", "should_panic", "test_child"];
+        for (mut i: i64 = 0; i < found.length(); i++) { if (owner.item.has_directive(found[i])) { return; } }
+        LintWarnings { ctx: this.ctx }.uncalled(this.ctx.resolve_str(owner.item.name), is_method, owner.item.span);
+    }
+}

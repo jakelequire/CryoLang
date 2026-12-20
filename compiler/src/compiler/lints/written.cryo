@@ -1,0 +1,183 @@
+/// The lints of each body as it is written: a name nothing reads (W0001), a
+/// statement after one that never gives control on and an arm after one that
+/// takes every value (W0009).
+///
+/// A statement diverges by its form alone: `return`, `break`, `continue`, or
+/// an `if` or a `match` of which every branch does.  A call that never
+/// returns is not one, so no warning rests on what a type says.  What an
+/// `unsafe` block holds, and a block that is part of a value, are not
+/// scanned for either lint.
+
+namespace compiler::lints::written;
+
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::{
+    HirArm, HirBlock, HirExpressionId, HirExpressionKind, HirLocal, HirLocalId, HirLocalKind, HirOrigin, HirOwner, HirPattern, HirPatternId,
+    HirPatternKind, HirStatement, HirStatementId, HirStatementKind,
+};
+import compiler::lints::{ BoundPart, LintWarnings };
+import compiler::resolver::resolver::{ Resolver };
+
+type struct WrittenBodies {
+    ctx:   mut CompilationContext*;
+    owner: &HirOwner;
+    uses:  Resolver*;
+
+    /// Warn of what is in the bodies of `owner`, its own and those of the
+    /// lambdas written in it.
+    static check(ctx: mut CompilationContext*, owner: &HirOwner) -> void {
+        const body: HirExpressionId = match (owner.body) {
+            Option::Some(written) if (owner.origin != HirOrigin::Generated) => { written }
+            _                                                               => { return; }
+        };
+        const lint: WrittenBodies = WrittenBodies { ctx: ctx, owner: owner, uses: ctx.get_resolver() };
+        lint.scan(body);
+        for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
+            match (&owner.expressions[i].kind) {
+                HirExpressionKind::Lambda(lambda)  => { lint.scan(lambda.body); }
+                HirExpressionKind::Match(_, arms) => { lint.arms(&arms); }
+                _                                 => { }
+            }
+        }
+        lint.pattern_names();
+    }
+
+    private warnings(&this) -> LintWarnings { return LintWarnings { ctx: this.ctx }; }
+
+    // ---- Statements ----
+
+    /// Scan what the statement `id` holds that runs as statements.
+    private scan(&this, id: HirExpressionId) -> void {
+        match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Block(block) if (!block.is_unsafe) => { this.block(&block); }
+            HirExpressionKind::If(_, then, otherwise) => {
+                this.scan(then);
+                match (otherwise) {
+                    Option::Some(other) => { this.scan(other); }
+                    Option::None        => { }
+                }
+            }
+            HirExpressionKind::Loop(repeated)      => { this.scan(repeated.body); }
+            HirExpressionKind::Match(_, arms)      => { for (mut i: i64 = 0; i < arms.length(); i++) { this.scan(arms[i].body); } }
+            HirExpressionKind::StaticMatch(choice) => { for (mut i: i64 = 0; i < choice.arms.length(); i++) { this.scan(choice.arms[i].body); } }
+            _ => { }
+        }
+    }
+
+    /// Warn of the names the statements of `block` declare that nothing
+    /// reads, as far as control comes, and of the first it does not reach.
+    private block(&this, block: &HirBlock) -> void {
+        for (mut i: i64 = 0; i < block.statements.length(); i++) {
+            const statement: &HirStatement = this.owner.statement(block.statements[i]);
+            match (&statement.kind) {
+                HirStatementKind::Let(pattern, _, _) => { if (statement.origin != HirOrigin::Generated) { this.declared(pattern, statement.span); } }
+                HirStatementKind::Expression(expression) => { this.scan(expression); }
+            }
+            if (!this.diverges(block.statements[i])) { continue; }
+            if (i + 1 < block.statements.length()) {
+                this.warnings().unreachable_statement(this.owner.statement(block.statements[i + 1]).span);
+            }
+            return;
+        }
+    }
+
+    private diverges(&this, id: HirStatementId) -> boolean {
+        return match (&this.owner.statement(id).kind) {
+            HirStatementKind::Expression(expression) => { this.leaves(expression) }
+            _                                        => { false }
+        };
+    }
+
+    /// Whether control never comes out of the statement `id` is.
+    private leaves(&this, id: HirExpressionId) -> boolean {
+        match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Return(_) | HirExpressionKind::Break(_) | HirExpressionKind::Continue(_) => { return true; }
+            HirExpressionKind::Block(block) if (!block.is_unsafe) => {
+                for (mut i: i64 = 0; i < block.statements.length(); i++) { if (this.diverges(block.statements[i])) { return true; } }
+                return false;
+            }
+            HirExpressionKind::If(_, then, Option::Some(otherwise)) => { return this.leaves(then) && this.leaves(otherwise); }
+            HirExpressionKind::Match(_, arms) => {
+                for (mut i: i64 = 0; i < arms.length(); i++) { if (!this.leaves(arms[i].body)) { return false; } }
+                return !arms.is_empty();
+            }
+            _ => { return false; }
+        }
+    }
+
+    // ---- Names ----
+
+    /// Whether `local` is named by what the program writes and nothing reads
+    /// it.
+    private is_unread(&this, local: &HirLocal) -> boolean {
+        return LintWarnings::is_watched(this.ctx.resolve_str(local.name)) && !this.uses.symbol_used(local.symbol);
+    }
+
+    /// Warn of each name that `pattern`, of the declaration at `span`, binds
+    /// and nothing reads.
+    private declared(&this, pattern: HirPatternId, span: SourceSpan) -> void {
+        match (&this.owner.pattern(pattern).kind) {
+            HirPatternKind::Binding(id) => {
+                const local: &HirLocal = this.owner.local(id);
+                if (local.kind != HirLocalKind::Variable || !span.has_location() || !this.is_unread(local)) { return; }
+                this.warnings().unused_local(this.ctx.resolve_str(local.name), span, local.span);
+            }
+            HirPatternKind::Fields(fields) => {
+                for (mut i: i64 = 0; i < fields.length(); i++) {
+                    this.part(fields[i].pattern, if (fields[i].is_renamed) { BoundPart::Renamed } else { BoundPart::Shorthand });
+                }
+            }
+            HirPatternKind::Tuple(elements) => { for (mut i: i64 = 0; i < elements.length(); i++) { this.part(elements[i], BoundPart::Element); } }
+            _ => { }
+        }
+    }
+
+    /// Warn of the name the part `pattern` of a value taken apart binds where
+    /// nothing reads it, or of those a tuple inside it does.
+    private part(&this, pattern: HirPatternId, form: BoundPart) -> void {
+        const written: &HirPattern = this.owner.pattern(pattern);
+        match (&written.kind) {
+            HirPatternKind::Binding(id) => {
+                const local: &HirLocal = this.owner.local(id);
+                if (local.kind != HirLocalKind::Variable || !local.span.has_location() || !this.is_unread(local)) { return; }
+                this.warnings().unused_part(this.ctx.resolve_str(local.name), local.span, written.span, form);
+            }
+            HirPatternKind::Tuple(elements) => { for (mut i: i64 = 0; i < elements.length(); i++) { this.part(elements[i], BoundPart::Element); } }
+            _ => { }
+        }
+    }
+
+    /// Warn of each name the arms' patterns bind that nothing reads.  The
+    /// alternatives of an arm bind one name, which is judged where the first
+    /// writes it.
+    private pattern_names(&this) -> void {
+        for (mut i: i64 = 0; i < this.owner.locals.length(); i++) {
+            const local: &HirLocal = &this.owner.locals[i];
+            if (local.kind != HirLocalKind::Pattern || !local.span.has_location() || !this.is_unread(local)) { continue; }
+            mut places: [SourceSpan] = [];
+            mut is_mut: [boolean] = [];
+            for (mut k: i64 = 0; k < this.owner.locals.length(); k++) {
+                if (this.owner.locals[k].symbol != local.symbol) { continue; }
+                if (k < i) { break; }
+                places.push(this.owner.locals[k].span);
+                is_mut.push(this.owner.locals[k].mutable);
+            }
+            if (!places.is_empty()) { this.warnings().unused_pattern_name(this.ctx.resolve_str(local.name), &places, &is_mut); }
+        }
+    }
+
+    // ---- Arms ----
+
+    /// Warn of the first of `arms` after one that takes every value.
+    private arms(&this, arms: &[HirArm]) -> void {
+        for (mut i: i64 = 0; i + 1 < arms.length(); i++) {
+            if (arms[i].guard.is_some()) { continue; }
+            for (mut k: i64 = 0; k < arms[i].patterns.length(); k++) {
+                if (!this.owner.takes_every_value(arms[i].patterns[k])) { continue; }
+                this.warnings().unreachable_arm(arms[i + 1].span, arms[i].span);
+                return;
+            }
+        }
+    }
+}

@@ -21,7 +21,7 @@ import compiler::ast::{
     expression, LiteralKind, MemberPin, node, pattern, PatternBinding,
     PatternElement, statement
 };
-import compiler::diag::{ diagnostic, ErrorCode, source_span, suggestion };
+import compiler::diag::{ source_span };
 import compiler::diag::edit_distance;
 import compiler::lex;
 import compiler::driver::compilation_context::{ CompilationContext };
@@ -34,9 +34,7 @@ import compiler::ast::pattern::{
 };
 import compiler::types::compound::{ TupleType };
 import compiler::ast::statement::{ Stmt, StmtKind };
-import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::diag::suggestion::{ Applicability, Suggestion };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::resolver::symbol_id::{ SymbolID };
@@ -461,9 +459,6 @@ type struct PatternResolver {
 
     // -- Exhaustiveness --
 
-    /// The most missing patterns one check reports.
-    const MISSING_LIMIT: i64 = 16;
-
     /// The enum a value of `value_type` is, through references, pointers
     /// and instantiations, or null.  An instantiation not yet monomorphized
     /// answers with its template, whose variants are the instance's.
@@ -482,7 +477,7 @@ type struct PatternResolver {
     /// The patterns no unguarded arm of `arms` matches, for a subject of
     /// `subject_type`, each written as an arm would write it, `_` standing
     /// for any value; empty when the arms cover every value.  At most
-    /// `MISSING_LIMIT` of them.
+    /// `PatternRefusals::MISSING_LIMIT` of them.
     missing_patterns(mut &this, subject_type: TypeRef, arms: &[mut MatchArmNode*]) -> [string] {
         mut rows: [[CoverageCell]] = [];
         for (mut i: i64 = 0; i < arms.length(); i++) {
@@ -573,7 +568,7 @@ type struct PatternResolver {
 
         mut accepting_missing: [[string]] = [];
         mut accepting_checked: boolean = false;
-        for (mut c: i64 = 0; c < constructors && found.length() < PatternResolver::MISSING_LIMIT; c++) {
+        for (mut c: i64 = 0; c < constructors && found.length() < PatternRefusals::MISSING_LIMIT; c++) {
             mut written: Pattern* = null;
             mut taken: [[CoverageCell]] = [];
             mut arity: i64 = 0;
@@ -751,51 +746,11 @@ type struct PatternResolver {
         const missing: [string] = this.missing_patterns(subject_type, arms);
         if (missing.length() == 0) { return; }
 
-        const shown: i64 = if (missing.length() < 4) { missing.length() } else { 4 };
-        mut listed: string = "";
-        for (mut i: i64 = 0; i < shown; i++) {
-            if (i == 0) { listed = fmt::format("`%s`", missing[i]).into_raw(); }
-            else if (i == missing.length() - 1) { listed = fmt::format("%s and `%s`", listed, missing[i]).into_raw(); }
-            else { listed = fmt::format("%s, `%s`", listed, missing[i]).into_raw(); }
-        }
-        if (missing.length() >= PatternResolver::MISSING_LIMIT) {
-            listed = fmt::format("%s and more", listed).into_raw();
-        } else if (missing.length() > shown) {
-            listed = fmt::format("%s and %lld more", listed, missing.length() - shown).into_raw();
-        }
-        mut diag: Diagnostic = Diagnostic::error(
-            ErrorCode::E0405_NON_EXHAUSTIVE_MATCH,
-            fmt::format("non-exhaustive match: %s %s not covered", listed,
-                if (missing.length() == 1) { "is" } else { "are" }));
-        diag = diag.at(match_span);
-        if (subject != null) {
-            diag = diag.also_at(subject.span, fmt::format("no arm below matches every value of `%s`",
-                this.ctx.type_resolver.message_display(subject_type)));
-        }
-        diag = diag.with_note("add an arm for each missing pattern, or `_ => { ... }` to catch the rest");
-
-        mut last_arm: MatchArmNode* = null;
+        mut last: SourceSpan = SourceSpan::none();
         for (mut k: i64 = arms.length() - 1; k >= 0; k -= 1) {
-            if (arms[k] != null && arms[k].span.has_location()) { last_arm = arms[k]; break; }
+            if (arms[k] != null && arms[k].span.has_location()) { last = arms[k].span; break; }
         }
-        if (last_arm != null) {
-            const anchor: SourceSpan = SourceSpan::new(
-                last_arm.span.file,
-                last_arm.span.end_line, last_arm.span.end_col,
-                last_arm.span.end_line, last_arm.span.end_col);
-            mut arms_text: string = "";
-            for (mut i: i64 = 0; i < missing.length(); i++) {
-                arms_text = fmt::format("%s\n%s => { }", arms_text, missing[i]).into_raw();
-            }
-            const message: string = if (missing.length() == 1) {
-                "add an arm for the missing pattern"
-            } else {
-                "add arms for the missing patterns"
-            };
-            diag = diag.suggest(Suggestion::single(anchor, arms_text, message, Applicability::HasPlaceholders));
-        }
-
-        this.ctx.diagnostics.emit(diag);
+        this.refusals().not_covered(&missing, match_span, subject.span, subject_type, last);
     }
 
     /// A match may have at most one unconditional wildcard arm; a second is dead

@@ -14,10 +14,8 @@ import compiler::ast::{ LiteralKind };
 import compiler::ast::pattern::{ BoundName };
 import compiler::diag::{ ErrorCode };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::hir::{ HirExpressionId, HirExpressionKind };
-import compiler::hir::expression::{ HirArm, HirBlock, HirFieldPattern, HirLiteral, HirLocal, HirPattern, HirPatternKind };
-import compiler::hir::ids::{ HirPatternId };
-import compiler::hir::types::{ HirPath };
+import compiler::hir::{ HirArm, HirBlock, HirExpressionId, HirExpressionKind, HirLiteral, HirLocal, HirOrigin, HirPath, HirPattern, HirPatternId, HirPatternKind };
+import compiler::hir::expression::{ HirFieldPattern };
 import compiler::lex::{ TokenType };
 import compiler::resolver::{ DefId, OverloadId };
 import compiler::resolver::res::{ ResBase };
@@ -42,14 +40,6 @@ type struct ArmValues {
     valueless: [SourceSpan];
     /// Whether a value has no type.
     untyped:   boolean;
-}
-
-/// Whether the arms of a `match` leave a value none of them takes.
-type enum Coverage {
-    /// None, or a value whose absence is refused.
-    Whole;
-    Partial;
-    Waits;
 }
 
 implement struct BodyChecker {
@@ -143,7 +133,7 @@ implement struct BodyChecker {
 
     /// The enum a value of type `value` is of, the template of a generic
     /// one; null for a value of any other type.
-    private enum_matched(&this, value: TypeRef) -> EnumType* {
+    enum_matched(&this, value: TypeRef) -> EnumType* {
         const declared: TypeRef = this.template_or_own(value);
         return if (this.ctx.type_arena.kind_of(declared) == TypeKind::Enum) { this.ctx.type_arena.lookup(declared).as_enum() } else { null };
     }
@@ -408,7 +398,7 @@ implement struct BodyChecker {
     }
 
     /// The type of the value `pattern` tests; invalid where it tests none.
-    private tested_by(&this, pattern: HirPatternId) -> TypeRef {
+    tested_by(&this, pattern: HirPatternId) -> TypeRef {
         return match (this.results.patterns.get(&pattern.index)) {
             Option::Some(answer) => { answer.value }
             Option::None         => { TypeRef::invalid() }
@@ -453,48 +443,23 @@ implement struct BodyChecker {
         }
         this.refuse_second_default(arms);
         this.check_tests(id, subject, arms, tested);
-        if (completes) { return this.completed(true); }
-        return match (this.coverage(arms, tested)) {
-            Coverage::Whole   => { this.completed(false) }
-            Coverage::Partial => { this.completed(true) }
-            Coverage::Waits   => { this.wait(id, "match") }
-        };
+        return this.completed(!this.covers(id, subject, arms, tested) || completes);
     }
 
-    /// Whether `arms` leave a value of type `tested` to none of them.  An
-    /// enum's is refused where they do.
-    private coverage(&this, arms: &[HirArm], tested: TypeRef) -> Coverage {
-        if (!tested.is_valid()) { return Coverage::Whole; }
-        mut tests_true: boolean = false;
-        mut tests_false: boolean = false;
-        for (mut i: i64 = 0; i < arms.length(); i++) {
-            if (arms[i].guard.is_some()) { continue; }
-            for (mut k: i64 = 0; k < arms[i].patterns.length(); k++) {
-                if (this.takes_every_value(arms[i].patterns[k])) { return Coverage::Whole; }
-                match (&this.owner.pattern(arms[i].patterns[k]).kind) {
-                    HirPatternKind::Literal(literal) => {
-                        if (literal.kind == LiteralKind::Boolean) {
-                            if (literal.text == "true") { tests_true = true; } else { tests_false = true; }
-                        }
-                    }
-                    _ => { }
-                }
-            }
+    /// Whether `arms`, of the `match` `id`, take every value of type `tested`
+    /// that `subject` gives, as far as their patterns are decided.  A `match`
+    /// the program writes on an enum is refused where they do not; one an
+    /// operator stands for takes every value unless its patterns are refused.
+    private covers(&this, id: HirExpressionId, subject: HirExpressionId, arms: &[HirArm], tested: TypeRef) -> boolean {
+        if (!tested.is_valid() || this.results.waits_for(id).is_some()) { return true; }
+        const missing: [string] = this.missing_patterns(arms);
+        if (missing.is_empty()) { return true; }
+        const matched: EnumType* = this.enum_matched(this.checker.behind_indirections(tested));
+        if (matched != null && !matched.variants.is_empty() && this.owner.expression(id).origin == HirOrigin::Written) {
+            const last: SourceSpan = if (arms.is_empty()) { SourceSpan::none() } else { arms[arms.length() - 1].span };
+            this.patterns().not_covered(&missing, this.owner.expression(id).span, this.owner.expression(subject).span, tested, last);
         }
-        if (this.enum_matched(this.checker.behind_indirections(tested)) != null || (tests_true && tests_false)) { return Coverage::Whole; }
-        return if (this.ctx.type_arena.kind_of(tested) == TypeKind::Tuple) { Coverage::Waits } else { Coverage::Partial };
-    }
-
-    /// Whether `pattern` takes any value of its type.
-    private takes_every_value(&this, pattern: HirPatternId) -> boolean {
-        match (&this.owner.pattern(pattern).kind) {
-            HirPatternKind::Wildcard | HirPatternKind::Binding(_) => { return true; }
-            HirPatternKind::Tuple(elements) => {
-                for (mut i: i64 = 0; i < elements.length(); i++) { if (!this.takes_every_value(elements[i])) { return false; } }
-                return true;
-            }
-            _ => { return false; }
-        }
+        return false;
     }
 
     // ---- As a value ----
@@ -541,6 +506,7 @@ implement struct BodyChecker {
             }
         }
         const agreed: TypeRef = this.agreed_type(id, &made);
+        this.covers(id, subject, arms, tested);
         this.check_tests(id, subject, arms, tested);
         return agreed;
     }

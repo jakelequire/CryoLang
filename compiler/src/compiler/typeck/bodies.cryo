@@ -21,6 +21,7 @@ import compiler::hir::ids::{ HirExpressionId, HirLocalId, HirPatternId, HirState
 import compiler::hir::item::{ HirItemKind, HirSignature };
 import compiler::hir::origin::{ HirOrigin };
 import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
+import compiler::resolver::{ DefId };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::typeck::{ BodyRefusals, CallableBound, DeclaredType, DeclaredValue, GivenTo, LiteralRules, ReceiverUse, TypeckResults, WaitingExpression };
 import compiler::types::{ TypeKind };
@@ -352,13 +353,51 @@ type struct BodyChecker {
                 return match (&this.owner.expression(expression).kind) {
                     HirExpressionKind::Match(subject, arms) => { this.match_statement(expression, subject, &arms) }
                     HirExpressionKind::StaticMatch(choice)  => { this.static_statement(expression, &choice) }
-                    _                                       => { this.expression(expression, TypeRef::invalid()) }
+                    _                                       => {
+                        const dropped: TypeRef = this.expression(expression, TypeRef::invalid());
+                        this.warn_discarded(expression, dropped);
+                        dropped
+                    }
                 };
             }
             HirStatementKind::Let(pattern, annotation, initializer) => {
                 return this.let_statement(written.span, written.origin, pattern, annotation, initializer);
             }
         }
+    }
+
+    /// Warn of the statement `id`, which drops a value of type `dropped`,
+    /// where its type or the function it calls is marked `![must_use]`.
+    private warn_discarded(&this, id: HirExpressionId, dropped: TypeRef) -> void {
+        const written: &HirExpression = this.owner.expression(id);
+        if (!dropped.is_valid() || written.origin == HirOrigin::Generated || this.owner.origin == HirOrigin::Generated) { return; }
+        const callee: HirExpressionId = match (&written.kind) {
+            // What an assignment stores, the place holds.
+            HirExpressionKind::Assign(_, _) | HirExpressionKind::AssignWith(_, _, _) => { return; }
+            HirExpressionKind::Call(called, _) => { called }
+            _                                  => { id }
+        };
+        if (this.must_be_used(this.ctx.decl_index.def_of(dropped, this.ctx.type_arena))) {
+            this.refusals.discarded(dropped, Option::None, written.span);
+            return;
+        }
+        match (this.results.functions.get(&callee.index)) {
+            Option::Some(called) => {
+                const definition: DefId = called.definition(this.ctx);
+                if (!this.must_be_used(definition)) { return; }
+                this.refusals.discarded(dropped, Option::Some(this.ctx.intern_table.shown(this.ctx.defs.leaf_of(definition))), written.span);
+            }
+            Option::None => { }
+        }
+    }
+
+    /// Whether `definition` is marked `![must_use]`.
+    private must_be_used(&this, definition: DefId) -> boolean {
+        if (!definition.is_valid()) { return false; }
+        return match (this.program.owner_of(this.ctx.defs.table_key(definition))) {
+            Option::Some(owner) => { this.program.owner(owner).item.has_directive("must_use") }
+            Option::None        => { false }
+        };
     }
 
     /// Check the declaration at `span`, the type of the value it binds

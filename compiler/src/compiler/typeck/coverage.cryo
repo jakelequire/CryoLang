@@ -1,0 +1,193 @@
+/// Which values the arms of a `match` leave to none of them.
+///
+/// The answer decides two things: whether a `match` on an enum is refused,
+/// and whether control comes out of one past its arms.  It is asked of the
+/// patterns as they are written and of what the check recorded of each, so
+/// it is asked once every arm's patterns are checked.
+
+namespace compiler::typeck::coverage;
+
+import compiler::ast::{ LiteralKind };
+import compiler::hir::{ HirArm, HirPatternId, HirPatternKind };
+import compiler::typeck::{ BodyChecker, MemberAnswer, PatternRefusals };
+import compiler::types::user_defined::{ EnumType };
+
+/// What one position of a pattern asks of the value there.
+type enum CoverageCell {
+    /// Any value: `_` or a name.
+    Anything;
+    /// A value made by the constructor at this position of those its type
+    /// has: a variant, the one shape of a tuple, `true` or `false`.
+    Made(HirPatternId, i64);
+    /// Only some values of an open set, or none.
+    Tested;
+}
+
+/// One of the ways a value is made.
+type struct ValueConstructor {
+    /// What a pattern writes before its parts.
+    written:  string;
+    /// How many parts it has.
+    parts:    i64;
+    is_tuple: boolean;
+
+    /// The pattern of it whose parts are `parts`.
+    pattern(&this, parts: &[string]) -> string {
+        if (parts.is_empty() && !this.is_tuple) { return this.written; }
+        return f"{this.written}({parts.join(", ")})".into_raw();
+    }
+}
+
+implement struct BodyChecker {
+    /// The patterns that no arm of `arms` without a guard matches, each as
+    /// an arm would write it, `_` standing for any value; none where the
+    /// arms take every value, and `PatternRefusals::MISSING_LIMIT` or a few
+    /// more at most.
+    missing_patterns(&this, arms: &[HirArm]) -> [string] {
+        mut rows: [[CoverageCell]] = [];
+        for (mut i: i64 = 0; i < arms.length(); i++) {
+            if (arms[i].guard.is_some()) { continue; }
+            for (mut k: i64 = 0; k < arms[i].patterns.length(); k++) { rows.push([this.cell(arms[i].patterns[k])]); }
+        }
+        const missing: [[string]] = this.uncovered(&rows, 1);
+        mut patterns: [string] = [];
+        for (mut i: i64 = 0; i < missing.length(); i++) { patterns.push(missing[i][0]); }
+        return patterns;
+    }
+
+    private cell(&this, pattern: HirPatternId) -> CoverageCell {
+        return match (&this.owner.pattern(pattern).kind) {
+            HirPatternKind::Wildcard | HirPatternKind::Binding(_) => { CoverageCell::Anything }
+            HirPatternKind::Tuple(_) => { CoverageCell::Made(pattern, 0) }
+            HirPatternKind::Literal(literal) if (literal.kind == LiteralKind::Boolean) => {
+                CoverageCell::Made(pattern, if (literal.text == "true") { 0 } else { 1 })
+            }
+            _ => {
+                match (this.results.patterns.get(&pattern.index)) {
+                    Option::Some(answer) => {
+                        match (answer.named) {
+                            Option::Some(MemberAnswer::Variant(position)) => { CoverageCell::Made(pattern, position) }
+                            _                                             => { CoverageCell::Tested }
+                        }
+                    }
+                    Option::None => { CoverageCell::Tested }
+                }
+            }
+        };
+    }
+
+    /// The patterns inside `pattern`.
+    private parts_of(&this, pattern: HirPatternId) -> [HirPatternId] {
+        mut parts: [HirPatternId] = [];
+        match (&this.owner.pattern(pattern).kind) {
+            HirPatternKind::Variant(_, elements) | HirPatternKind::Tuple(elements) => { parts.append(&elements); }
+            _ => { }
+        }
+        return parts;
+    }
+
+    /// Every way a value that `pattern` is one way of making is made.
+    private constructors(&this, pattern: HirPatternId) -> [ValueConstructor] {
+        mut made: [ValueConstructor] = [];
+        match (&this.owner.pattern(pattern).kind) {
+            HirPatternKind::Tuple(elements) => { made.push(ValueConstructor { written: "", parts: elements.length(), is_tuple: true }); }
+            HirPatternKind::Variant(path, _) | HirPatternKind::Constant(path) => {
+                const matched: EnumType* = this.enum_matched(this.checker.behind_indirections(this.tested_by(pattern)));
+                for (mut i: i64 = 0; i < matched.variants.length(); i++) {
+                    made.push(ValueConstructor {
+                        written: f"{this.ctx.resolve_str(path.name)}::{matched.variants[i].display_name(this.ctx.intern_table)}".into_raw(),
+                        parts: matched.variants[i].payload_types.length(), is_tuple: false,
+                    });
+                }
+            }
+            _ => {
+                made.push(ValueConstructor { written: "true", parts: 0, is_tuple: false });
+                made.push(ValueConstructor { written: "false", parts: 0, is_tuple: false });
+            }
+        }
+        return made;
+    }
+
+    /// The values that no row of `rows` matches, each a pattern for every one
+    /// of the `columns` positions a row has.  A row matches a value when each
+    /// of its cells matches the value's part there.
+    ///
+    /// The first column is taken apart by the constructors of its type, read
+    /// from the first cell that writes one: the rows of one constructor, with
+    /// those that take any value, are asked again with its parts as columns
+    /// of their own.  What no cell writes a constructor of is covered only by
+    /// the rows that take any value.  So the depth is that of the patterns,
+    /// whatever the types.
+    private uncovered(&this, rows: &[[CoverageCell]], columns: i64) -> [[string]] {
+        mut found: [[string]] = [];
+        if (columns == 0) {
+            if (rows.is_empty()) { found.push([]); }
+            return found;
+        }
+        mut accepting: [[CoverageCell]] = [];
+        mut constructors: [ValueConstructor] = [];
+        mut written: [i64] = [];
+        for (mut i: i64 = 0; i < rows.length(); i++) {
+            match (rows[i][0]) {
+                CoverageCell::Anything => { accepting.push(BodyChecker::taken_apart([], 0, &rows[i])); }
+                CoverageCell::Made(head, position) => {
+                    if (constructors.is_empty()) { constructors = this.constructors(head); }
+                    if (!written.contains(&position)) { written.push(position); }
+                }
+                CoverageCell::Tested => { }
+            }
+        }
+        // What the rows that take any value leave of the other columns.
+        mut others: [[string]] = [];
+        if (constructors.is_empty() || written.length() < constructors.length()) { others = this.uncovered(&accepting, columns - 1); }
+        if (constructors.is_empty()) {
+            for (mut i: i64 = 0; i < others.length(); i++) { found.push(BodyChecker::beside("_", &others[i], 0)); }
+            return found;
+        }
+        for (mut c: i64 = 0; c < constructors.length() && found.length() < PatternRefusals::MISSING_LIMIT; c++) {
+            const made: &ValueConstructor = &constructors[c];
+            if (!written.contains(&c)) {
+                mut parts: [string] = [];
+                for (mut k: i64 = 0; k < made.parts; k++) { parts.push("_"); }
+                for (mut i: i64 = 0; i < others.length(); i++) { found.push(BodyChecker::beside(made.pattern(&parts), &others[i], 0)); }
+                continue;
+            }
+            mut taken: [[CoverageCell]] = [];
+            for (mut i: i64 = 0; i < rows.length(); i++) {
+                match (rows[i][0]) {
+                    CoverageCell::Anything => { taken.push(BodyChecker::taken_apart([], made.parts, &rows[i])); }
+                    CoverageCell::Made(pattern, position) => {
+                        if (position != c) { continue; }
+                        const parts: [HirPatternId] = this.parts_of(pattern);
+                        mut cells: [CoverageCell] = [];
+                        for (mut k: i64 = 0; k < parts.length() && k < made.parts; k++) { cells.push(this.cell(parts[k])); }
+                        taken.push(BodyChecker::taken_apart(cells, made.parts, &rows[i]));
+                    }
+                    CoverageCell::Tested => { }
+                }
+            }
+            const missing: [[string]] = this.uncovered(&taken, made.parts + columns - 1);
+            for (mut i: i64 = 0; i < missing.length(); i++) {
+                mut parts: [string] = [];
+                for (mut k: i64 = 0; k < made.parts; k++) { parts.push(missing[i][k]); }
+                found.push(BodyChecker::beside(made.pattern(&parts), &missing[i], made.parts));
+            }
+        }
+        return found;
+    }
+
+    /// `row` with its first cell replaced by the `count` cells of its parts:
+    /// `cells`, and any value for each it leaves out.
+    private static taken_apart(mut cells: [CoverageCell], count: i64, row: &[CoverageCell]) -> [CoverageCell] {
+        while (cells.length() < count) { cells.push(CoverageCell::Anything); }
+        for (mut k: i64 = 1; k < row.length(); k++) { cells.push(row[k]); }
+        return cells;
+    }
+
+    /// `first`, then those of `patterns` from `start` on.
+    private static beside(first: string, patterns: &[string], start: i64) -> [string] {
+        mut row: [string] = [first];
+        for (mut k: i64 = start; k < patterns.length(); k++) { row.push(patterns[k]); }
+        return row;
+    }
+}

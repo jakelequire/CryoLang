@@ -59,7 +59,7 @@
 
 namespace compiler::passes::dead_code;
 
-import compiler::diag::{ diagnostic, ErrorCode, source_span };
+import compiler::diag::{ source_span };
 import compiler::ast::{
     declaration, expression, node, pattern, statement, Visibility
 };
@@ -67,7 +67,6 @@ import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::passes::pass_id::{ PassResult };
 import compiler::resolver::{ resolver, symbol, symbol_str };
 import std::collections::hashmap::{ HashMap };
-import std::fmt;
 import compiler::ast::declaration::{
     DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, FunctionDecl, ImplBlock,
     MethodDecl, StructDecl, UnionDecl, VarDecl
@@ -82,9 +81,8 @@ import compiler::ast::node::{ ProgramNode };
 import compiler::ast::pattern::{ MatchArmNode, Pattern, PatternKind, StaticMatchArmNode };
 import compiler::ast::{ PatternBinding };
 import compiler::ast::statement::{ BlockStmt, DeclStmt, MatchStmt, Stmt, StmtKind };
-import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::diag::suggestion::{ Applicability, Suggestion, SuggestionPart };
+import compiler::lints::{ BoundPart, LintWarnings };
 import compiler::ast::node_id::{ NodeId };
 import compiler::resolver::res::{ DefId };
 import compiler::resolver::symbol_id::{ SymbolID };
@@ -130,13 +128,7 @@ type struct UnreachableArms {
             const arm: MatchArmNode* = arms[i];
             if (arm == null || arm.generated) { continue; }
             if (catch_all != null) {
-                if (!arm.span.has_location()) { return; }
-                mut diag: Diagnostic = Diagnostic::warning(
-                    ErrorCode::W0009_DEAD_CODE,
-                    "unreachable match arm: an earlier arm matches every value, so this arm can never be chosen");
-                diag = diag.at(arm.span);
-                diag = diag.also_at(catch_all.span, "this arm matches every value");
-                this.ctx.emit_diagnostic(diag);
+                LintWarnings { ctx: this.ctx }.unreachable_arm(arm.span, catch_all.span);
                 return;
             }
             if (arm.guard != null) { continue; }
@@ -238,27 +230,15 @@ type struct UnusedPatternNames {
         const first: ArmName = this.names[n];
         if (!first.binding.is_valid() || !first.span.has_location()) { return; }
         const bound: string = this.ctx.resolve_str(first.name);
-        if (bound == "" || Str::new(bound).starts_with("_")) { return; }
-        if (this.uses.symbol_used(first.binding)) { return; }
-        mut parts: [SuggestionPart] = [];
+        if (!LintWarnings::is_watched(bound) || this.uses.symbol_used(first.binding)) { return; }
+        mut places: [SourceSpan] = [];
+        mut is_mut: [boolean] = [];
         for (mut k: i64 = n; k < this.names.length(); k++) {
-            const at: ArmName = this.names[k];
-            if (at.binding.key() != first.binding.key()) { continue; }
-            if (at.written_mut) {
-                parts.push(SuggestionPart::new(SourceSpan::new(at.span.file, at.span.start_line, at.span.start_col,
-                                                               at.span.start_line, at.span.start_col), "_"));
-            } else {
-                parts.push(SuggestionPart::new(at.span, "_"));
-            }
+            if (this.names[k].binding.key() != first.binding.key()) { continue; }
+            places.push(this.names[k].span);
+            is_mut.push(this.names[k].written_mut);
         }
-        mut diag: Diagnostic = Diagnostic::warning(
-            ErrorCode::W0001_UNUSED_VARIABLE,
-            fmt::format("unused variable `%s`; prefix it with `_` to silence this warning", bound));
-        diag = diag.at_with_label(first.span, "bound here and never used");
-        const message: String = if (first.written_mut) { fmt::format("rename it `_%s`", bound) }
-                                else { String::from("discard it with `_`") };
-        diag = diag.suggest(Suggestion::multipart(parts, message, Applicability::MachineApplicable));
-        this.ctx.emit_diagnostic(diag);
+        LintWarnings { ctx: this.ctx }.unused_pattern_name(bound, &places, &is_mut);
     }
 }
 
@@ -430,14 +410,7 @@ type struct DeadCodeChecker {
                     j = j + 1;
                 }
                 if (j < block.statements.length()) {
-                    const span: SourceSpan = this.report_span(block.statements[j]);
-                    if (span.has_location()) {
-                        mut diag: Diagnostic = Diagnostic::warning(
-                            ErrorCode::W0009_DEAD_CODE,
-                            "unreachable statement: the preceding statement always diverges, so this can never be reached");
-                        diag = diag.at(span);
-                        this.ctx.emit_diagnostic(diag);
-                    }
+                    LintWarnings { ctx: this.ctx }.unreachable_statement(this.report_span(block.statements[j]));
                 }
                 return;
             }
@@ -478,29 +451,11 @@ type struct DeadCodeChecker {
                 const binding: DestructureBinding = destructure.bindings[i];
                 if (binding.discards || !binding.name_span.has_location()) { continue; }
                 const bound: string = this.ctx.resolve_str(binding.local_name);
-                if (bound == "" || Str::new(bound).starts_with("_")) { continue; }
+                if (!LintWarnings::is_watched(bound)) { continue; }
                 if (this.is_referenced(binding.sym_id)) { continue; }
-                mut diag: Diagnostic = Diagnostic::warning(
-                    ErrorCode::W0001_UNUSED_VARIABLE,
-                    fmt::format("unused variable `%s`; prefix it with `_` to silence this warning", bound));
-                diag = diag.at_with_label(binding.name_span, "bound here and never used");
-                if (binding.tuple >= 0) {
-                    diag = diag.suggest(Suggestion::machine_applicable(binding.span, "_",
-                        "discard the element with `_`"));
-                } else if (binding.renamed) {
-                    const before_name: SourceSpan = SourceSpan::new(binding.name_span.file,
-                        binding.name_span.start_line, binding.name_span.start_col,
-                        binding.name_span.start_line, binding.name_span.start_col);
-                    diag = diag.suggest(Suggestion::machine_applicable(before_name, "_",
-                        fmt::format("rename it `_%s`", bound)));
-                } else {
-                    const after_field: SourceSpan = SourceSpan::new(binding.name_span.file,
-                        binding.name_span.end_line, binding.name_span.end_col,
-                        binding.name_span.end_line, binding.name_span.end_col);
-                    diag = diag.suggest(Suggestion::machine_applicable(after_field,
-                        fmt::format(": _%s", bound).into_raw(), fmt::format("bind the field to `_%s`", bound)));
-                }
-                this.ctx.emit_diagnostic(diag);
+                const field: BoundPart = if (binding.renamed) { BoundPart::Renamed } else { BoundPart::Shorthand };
+                const form: BoundPart = if (binding.tuple >= 0) { BoundPart::Element } else { field };
+                LintWarnings { ctx: this.ctx }.unused_part(bound, binding.name_span, binding.span, form);
             }
             return;
         }
@@ -511,22 +466,9 @@ type struct DeadCodeChecker {
         if (!span.has_location()) { return; }
 
         const name: string = this.ctx.resolve_str(vd.name);
-        if (name == "" || Str::new(name).starts_with("_")) { return; }
+        if (!LintWarnings::is_watched(name) || this.is_referenced(vd.sym_id)) { return; }
 
-        if (this.is_referenced(vd.sym_id)) { return; }
-
-        mut diag: Diagnostic = Diagnostic::warning(
-            ErrorCode::W0001_UNUSED_VARIABLE,
-            fmt::format("unused variable `%s`; prefix it with `_` to silence this warning", name));
-        diag = diag.at_with_label(span, "declared here and never used");
-        const name_at: SourceSpan = ds.declaration.name_span;
-        if (name_at.has_location()) {
-            const before_name: SourceSpan = SourceSpan::new(name_at.file, name_at.start_line, name_at.start_col,
-                                                            name_at.start_line, name_at.start_col);
-            diag = diag.suggest(Suggestion::machine_applicable(before_name, "_",
-                fmt::format("rename it `_%s`", name)));
-        }
-        this.ctx.emit_diagnostic(diag);
+        LintWarnings { ctx: this.ctx }.unused_local(name, span, ds.declaration.name_span);
     }
 
     /// Recurse into a statement's nested blocks so code inside an `if` arm,
@@ -900,11 +842,7 @@ type struct DeadCodeChecker {
         const name: string = this.ctx.resolve_str(func.name);
         if (name == "" || (func.def.is_valid() && func.def == this.ctx.entry_fn)) { return; }
 
-        mut diag: Diagnostic = Diagnostic::warning(
-            ErrorCode::W0002_UNUSED_FUNCTION,
-            fmt::format("function `%s` is never used", name));
-        diag = diag.at(func_decl.span);
-        this.ctx.emit_diagnostic(diag);
+        LintWarnings { ctx: this.ctx }.uncalled(name, false, func_decl.span);
     }
 
     report_method(mut &this, m_decl: DeclarationNode*) -> void {
@@ -933,11 +871,7 @@ type struct DeadCodeChecker {
         const name: string = this.ctx.resolve_str(f.name);
         if (name == "") { return; }
 
-        mut diag: Diagnostic = Diagnostic::warning(
-            ErrorCode::W0002_UNUSED_FUNCTION,
-            fmt::format("method `%s` is never used", name));
-        diag = diag.at(f_decl.span);
-        this.ctx.emit_diagnostic(diag);
+        LintWarnings { ctx: this.ctx }.uncalled(name, true, f_decl.span);
     }
 
     /// Always-live directives/link-names: entry points, tests, and functions
