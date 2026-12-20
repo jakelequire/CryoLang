@@ -15,10 +15,11 @@ import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::ids::{ HirExpressionId, HirLocalId, OwnerId };
 import compiler::hir::program::{ HirOwner };
-import compiler::resolver::{ DefId, OverloadId };
+import compiler::resolver::{ DefId, LangItem, OverloadId, SymbolID };
 import compiler::thir::conversion::{ Conversion };
 import compiler::thir::expression::{ BorrowOrigin };
-import compiler::types::{ HeadBound, TypeRef };
+import compiler::types::{ GenericParamType, HeadBound, OwnershipQuery, TypeArena, TypeKind, TypeRef };
+import compiler::types::trait_checker::{ TraitChecker };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
@@ -136,6 +137,7 @@ type struct WaitingExpression {
 /// matched on one of the types the arm lists.
 type struct NarrowedArm {
     body:    HirExpressionId;
+    listed:  TypeRef;
     /// What was decided in it, the locals before it as they are typed there.
     results: TypeckResults;
 }
@@ -145,6 +147,12 @@ type struct TypeckResults {
     /// Whether the body names a type parameter, its own or the item's it is
     /// a member of: what runs is its copies.
     is_open:     boolean;
+    /// The type a `return` of the body gives: of an `async` function, what
+    /// its future yields.  Invalid where the body is no function's.
+    returned:    TypeRef;
+    /// The type the body is passed its receiver as; invalid for one with
+    /// none.
+    receiver:    TypeRef;
     expressions: [TypeRef];
     locals:      [TypeRef];
     waiting:     [WaitingExpression];
@@ -158,8 +166,9 @@ type struct TypeckResults {
     /// one from the start, since it may be of storage that holds no value
     /// yet, which no reference is taken of.
     raw_borrows: HashSet<u32, GlobalAllocator, FnvHasher>;
-    /// The type each `sizeof` and `alignof` measures, by the number of the
-    /// type written in it.
+    /// The type each `sizeof` and `alignof` measures, and the one each
+    /// `static match` is on and those its arms list, by the number of the
+    /// type as it is written.
     written:     HashMap<u32, TypeRef, GlobalAllocator, FnvHasher>;
     /// The field or the tuple's element each `.` or `[]` reads, the field a
     /// method call calls, and the variant a path names or a `new` places, by
@@ -200,7 +209,7 @@ type struct TypeckResults {
         mut locals: [TypeRef] = [];
         for (mut i: i64 = 0; i < owner.locals.length(); i++) { locals.push(TypeRef::invalid()); }
         return TypeckResults {
-            owner: id, is_open: false, expressions: expressions, locals: locals, waiting: [], bounds: [],
+            owner: id, is_open: false, returned: TypeRef::invalid(), receiver: TypeRef::invalid(), expressions: expressions, locals: locals, waiting: [], bounds: [],
             adjustments: HashMap::<u32, [Adjustment], GlobalAllocator, FnvHasher>::new(),
             raw_borrows: HashSet::<u32, GlobalAllocator, FnvHasher>::new(),
             written: HashMap::<u32, TypeRef, GlobalAllocator, FnvHasher>::new(),
@@ -219,6 +228,48 @@ type struct TypeckResults {
     type_of(&this, expression: HirExpressionId) -> TypeRef { return this.expressions[expression.index as i64]; }
 
     local_type(&this, local: HirLocalId) -> TypeRef { return this.locals[local.index as i64]; }
+
+    /// The check of the arm whose body is `body` for the type `listed`, where
+    /// it has one of its own.
+    narrowed_for(&this, body: HirExpressionId, listed: TypeRef) -> Option<&NarrowedArm> {
+        for (mut i: i64 = 0; i < this.narrowed.length(); i++) {
+            if (this.narrowed[i].body == body && this.narrowed[i].listed == listed) { return Option::Some(&this.narrowed[i]); }
+        }
+        return Option::None;
+    }
+
+    /// Whether some bound on `subject` gives it `asked`, by itself or as a
+    /// trait it inherits.
+    has_bound(&this, ctx: mut CompilationContext*, subject: TypeRef, asked: DefId) -> boolean {
+        const traits: TraitChecker = TraitChecker::new(ctx.type_arena, ctx.generic_registry, ctx.intern_table, ctx.diagnostics, ctx.type_resolver);
+        for (mut i: i64 = 0; i < this.bounds.length(); i++) {
+            if (this.bounds[i].subject == subject && traits.recorded_traits_from(this.bounds[i].definition).contains(&asked)) { return true; }
+        }
+        return false;
+    }
+
+    /// Whether a value of type `ty` is `Copy` in every copy of the body: by
+    /// itself, or by the bounds on the parameters it names.
+    is_copied(&this, ctx: mut CompilationContext*, ty: TypeRef) -> boolean {
+        if (!this.is_open) { return ctx.is_copy(ty); }
+        const arena: mut TypeArena* = ctx.type_arena;
+        const copied: DefId = ctx.generic_registry.wellknown(LangItem::Copy);
+        if (arena.kind_of(ty) == TypeKind::AssocProjection) { return this.has_bound(ctx, ty, copied); }
+        mut parameters: [SymbolID] = [];
+        for (mut i: i64 = 0; i < this.bounds.length(); i++) {
+            const subject: TypeRef = this.bounds[i].subject;
+            const parameter: GenericParamType* = arena.generic_param_or_null(subject);
+            if (parameter != null && this.has_bound(ctx, subject, copied)) { parameters.push(parameter.param_sym); }
+        }
+        return OwnershipQuery::is_copy_given(arena, ctx.generic_registry, ctx.intern_table, ty, &parameters);
+    }
+
+    /// What the bound at `position` gives the parameters of `trait_def`, the
+    /// trait it names or one that inherits.
+    trait_arguments_by(&this, ctx: CompilationContext*, position: i64, trait_def: DefId) -> [TypeRef] {
+        const bound: &HeadBound = &this.bounds[position];
+        return ctx.type_resolver.recorded_trait_arguments(bound.definition, &bound.trait_arguments, bound.subject, trait_def);
+    }
 
     /// The construct `expression` waits for; none where it waits for none
     /// of its own.

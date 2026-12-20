@@ -5,7 +5,7 @@ namespace compiler::thir::build_calls;
 
 import compiler::ast::declaration::{ ReceiverForm };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::hir::{ HirExpressionId, HirExpressionKind, HirItemKind, HirMethodCall, OwnerId };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirItemKind, HirMethodCall, HirOwner };
 import compiler::resolver::{ DeclarationIndex, DefId, FamilyOwner, LangItem, OverloadId };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
 import compiler::thir::body::{ ExpressionId, LocalId };
@@ -22,7 +22,7 @@ implement struct ThirBuilder {
     /// The function the path `id` names.
     function_named(&this, id: HirExpressionId) -> ThirFunctionUse {
         const owner: TypeRef = match (this.results.owners.get(&id.index)) {
-            Option::Some(named) => { this.arena.concrete(named) }
+            Option::Some(named) => { this.decided_type(named) }
             Option::None        => { TypeRef::invalid() }
         };
         return this.function_used(this.results.functions.get(&id.index).unwrap(), owner, this.arguments_of(id), this.checked_type(id));
@@ -32,20 +32,33 @@ implement struct ThirBuilder {
     private arguments_of(&this, id: HirExpressionId) -> [TypeRef] {
         mut arguments: [TypeRef] = [];
         match (this.results.arguments.get_reference(&id.index)) {
-            Option::Some(bound) => { for (mut i: i64 = 0; i < bound.length(); i++) { arguments.push(this.arena.concrete(bound[i])); } }
+            Option::Some(bound) => { for (mut i: i64 = 0; i < bound.length(); i++) { arguments.push(this.decided_type(bound[i])); } }
             Option::None        => { }
         }
         return arguments;
     }
 
-    /// `called` on the type `owner` at `arguments`, its type there
-    /// `signature`.
-    private function_used(&this, called: CalledFunction, owner: TypeRef, arguments: [TypeRef], signature: TypeRef) -> ThirFunctionUse {
+    /// `called` on the type `owner` at `bound`, the arguments of its own type
+    /// parameters and after them of those its implementation lends it, its
+    /// type there `signature`.
+    private function_used(&this, called: CalledFunction, owner: TypeRef, bound: [TypeRef], signature: TypeRef) -> ThirFunctionUse {
         match (called) {
-            CalledFunction::Declared(entry) if (arguments.is_empty() && !this.ctx.decl_index.is_of_generic(entry, this.arena)) => { return ThirFunctionUse::of(entry); }
+            CalledFunction::Declared(entry) if (bound.is_empty() && !this.ctx.decl_index.is_of_generic(entry, this.arena)) => { return ThirFunctionUse::of(entry); }
             _ => { }
         }
-        return ThirFunctionUse { called: called, owner: owner, arguments: arguments, signature: signature };
+        const written: i64 = this.definition_of(&called).item.generics().length();
+        mut arguments: [TypeRef] = [];
+        mut lent: [TypeRef] = [];
+        for (mut i: i64 = 0; i < bound.length(); i++) { if (i < written) { arguments.push(bound[i]); } else { lent.push(bound[i]); } }
+        mut given: [TypeRef] = [];
+        match (called) {
+            CalledFunction::Required(_, position) => {
+                const by_bound: [TypeRef] = this.results.trait_arguments_by(this.ctx, position, called.given_by(this.ctx));
+                for (mut i: i64 = 0; i < by_bound.length(); i++) { given.push(this.decided_type(by_bound[i])); }
+            }
+            _ => { }
+        }
+        return ThirFunctionUse { called: called, owner: owner, arguments: arguments, lent: lent, trait_arguments: given, signature: signature };
     }
 
     // ---- Calls ----
@@ -83,7 +96,7 @@ implement struct ThirBuilder {
         const closures: ClosureRefusals = ClosureRefusals { ctx: this.ctx };
         for (mut i: i64 = 0; i < taken.length(); i++) {
             if (this.arena.kind_of(taken[i]) == TypeKind::Function && closures.is_closure(this.type_of(arguments[i]))) {
-                return ThirFunctionUse { called: named.called, owner: named.owner, arguments: [], signature: this.signature_of(arguments, result) };
+                return ThirFunctionUse { called: named.called, owner: named.owner, arguments: [], lent: [], trait_arguments: [], signature: this.signature_of(arguments, result) };
             }
         }
         return named;
@@ -295,10 +308,14 @@ implement struct ThirBuilder {
 
     /// Whether `called` is a method called on a value.
     private takes_receiver(&this, called: &CalledFunction) -> boolean {
-        const declared: OwnerId = this.program.owner_of(this.ctx.defs.table_key(called.definition(this.ctx))).unwrap();
-        return match (&this.program.owner(declared).item.kind) {
+        return match (&this.definition_of(called).item.kind) {
             HirItemKind::Function(signature) => { signature.receiver != ReceiverForm::NotReceiver }
             _                                => { false }
         };
+    }
+
+    /// The HIR of the function or the method `called` is.
+    private definition_of(&this, called: &CalledFunction) -> &HirOwner {
+        return this.program.owner(this.program.owner_of(this.ctx.defs.table_key(called.definition(this.ctx))).unwrap());
     }
 }

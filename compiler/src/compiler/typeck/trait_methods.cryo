@@ -16,7 +16,7 @@ import compiler::lex::{ TokenType };
 import compiler::resolver::{ DefId, LangItem, SymbolStr };
 import compiler::thir::expression::{ BorrowOrigin };
 import compiler::typeck::{
-    Adjustment, AdjustmentStep, BodyChecker, CallInference, CheckedReceiver, Coercion, MethodCandidate, MethodChoice, NamedMethods, OperatorTraitMap,
+    Adjustment, AdjustmentStep, BodyChecker, CalledFunction, CallInference, CheckedReceiver, Coercion, MethodCandidate, MethodChoice, NamedMethods, OperatorTraitMap,
     WithheldMethod,
 };
 import compiler::types::{ RefMutability, TypeArena, TypeCheckResult, TypeKind, TypeRef };
@@ -196,10 +196,18 @@ implement struct BodyChecker {
         }
     }
 
-    /// Record that `id` calls `method` on `receiver`; what it gives.
-    call_by(mut &this, id: HirExpressionId, receiver: &CheckedReceiver, method: &MethodCandidate) -> TypeRef {
+    /// Record that `id` calls `method` on `receiver`, its trait at the
+    /// arguments `asked`; what it gives.
+    call_by(mut &this, id: HirExpressionId, receiver: &CheckedReceiver, method: &MethodCandidate, asked: &[TypeRef]) -> TypeRef {
         this.receive(receiver, &method.called, this.owner.expression(id).span);
         this.results.functions.insert(id.index, method.called);
+        match (method.called) {
+            CalledFunction::Declared(entry) if (!asked.is_empty()) => {
+                const lent: [TypeRef] = this.lent_at(entry, receiver.value, asked);
+                if (!lent.is_empty()) { this.results.arguments.insert(id.index, lent); }
+            }
+            _ => { }
+        }
         return this.signature_rules().function(method.signature).return_type;
     }
 
@@ -265,7 +273,7 @@ implement struct BodyChecker {
     private operator_call(mut &this, id: HirExpressionId, map: &OperatorTraitMap, receiver: &CheckedReceiver, right: HirExpressionId,
                           second: TypeRef, method: &MethodCandidate) -> TypeRef {
         const arena: mut TypeArena* = this.ctx.type_arena;
-        const given: TypeRef = this.call_by(id, receiver, method);
+        const given: TypeRef = this.call_by(id, receiver, method, &[this.behind_references(second)]);
         const wanted: TypeRef = this.signature_rules().function(method.signature).param_types[0];
         // A literal is a number of the type the method takes, where that
         // holds it.
@@ -322,7 +330,7 @@ implement struct BodyChecker {
             const operator_trait: DefId = this.ctx.generic_registry.wellknown(map.lang);
             match (this.trait_method(operator_trait, this.ctx.intern(map.method), value, &[], &[], &[])) {
                 TraitAnswer::Method(method) => {
-                    const made: TypeRef = this.call_by(id, &this.receiver_of(operand, given, value), &method);
+                    const made: TypeRef = this.call_by(id, &this.receiver_of(operand, given, value), &method, &[]);
                     return if (map.deref_wrap) { this.checker.peel_indirection(made) } else { made };
                 }
                 TraitAnswer::Waits | TraitAnswer::Unfit(_) => { return this.wait(id, "operator method"); }
@@ -361,7 +369,7 @@ implement struct BodyChecker {
             };
             match (answer) {
                 TraitAnswer::Method(method) => {
-                    const made: TypeRef = this.call_by(id, &receiver, &method);
+                    const made: TypeRef = this.call_by(id, &receiver, &method, &[at]);
                     this.give_arguments(&[index], &[at], &this.signature_rules().function(method.signature).param_types);
                     return if (is_view) { made } else { this.checker.peel_indirection(made) };
                 }
@@ -422,12 +430,12 @@ implement struct BodyChecker {
         const writer: DefId = this.ctx.generic_registry.wellknown(LangItem::IndexViewMutable);
         mut read: LangItem = LangItem::IndexIndex;
         if (is_view) {
-            const is_written: boolean = writer.is_valid() && this.has_bound(value, writer) && this.access_within(array).is_writable();
+            const is_written: boolean = writer.is_valid() && this.results.has_bound(this.ctx, value, writer) && this.access_within(array).is_writable();
             read = if (is_written) { LangItem::IndexViewMutableViewMutable } else { LangItem::IndexViewView };
         }
         match (this.method_of_item(read, value, &[at], &[index], &[at])) {
             TraitAnswer::Method(method) => {
-                const made: TypeRef = this.call_by(id, &this.receiver_of(array, given, value), &method);
+                const made: TypeRef = this.call_by(id, &this.receiver_of(array, given, value), &method, &[at]);
                 this.give_arguments(&[index], &[at], &this.signature_rules().function(method.signature).param_types);
                 return if (is_view) { made } else { this.checker.peel_indirection(made) };
             }
@@ -518,7 +526,7 @@ implement struct BodyChecker {
         for (mut i: i64 = 0; i < arguments.length(); i++) { types.push(this.results.type_of(arguments[i])); }
         match (this.method_of_item(writer, value, &types, arguments, &types)) {
             TraitAnswer::Method(method) => {
-                const made: TypeRef = this.call_by(id, &receiver, &method);
+                const made: TypeRef = this.call_by(id, &receiver, &method, &types);
                 // A view made writable is a value of another type.
                 if (this.viewed_by(id).is_some()) { this.results.expressions[id.index as i64] = made; }
             }

@@ -6,7 +6,7 @@ namespace compiler::thir::build_patterns;
 import compiler::ast::{ LiteralKind };
 import compiler::ast::pattern::{ LiteralPattern };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::hir::{ HirArm, HirExpressionId, HirLiteral, HirLocal, HirLocalId, HirPath, HirPattern, HirPatternId, HirPatternKind };
+import compiler::hir::{ HirArm, HirExpressionId, HirLiteral, HirLocal, HirLocalId, HirPath, HirPattern, HirPatternId, HirPatternKind, HirStaticMatch };
 import compiler::lex::lexer::{ Lexer };
 import compiler::resolver::{ DefId, ResBase };
 import compiler::thir::body::{
@@ -14,9 +14,11 @@ import compiler::thir::body::{
     ThirStatement, ThirStatementKind,
 };
 import compiler::thir::builder::{ ThirBuilder };
-import compiler::thir::expression::{ BorrowOrigin, DereferenceOrigin, ThirArm, ThirBlock, ThirExpressionKind, ThirLiteral, ThirMatch, ThirReturn };
+import compiler::thir::expression::{
+    BorrowOrigin, DereferenceOrigin, ThirArm, ThirBlock, ThirExpressionKind, ThirLiteral, ThirMatch, ThirReturn, ThirStaticArm, ThirStaticMatch,
+};
 import compiler::thir::lowering::{ LoweringFailure };
-import compiler::typeck::{ CalledFunction, ConvertedText, EarlyReturn, MemberAnswer, PatternAnswer };
+import compiler::typeck::{ CalledFunction, ConvertedText, EarlyReturn, MemberAnswer, NarrowedArm, PatternAnswer, TypeckResults };
 import compiler::types::{ RefMutability, TypeKind, TypeRef };
 
 /// The value a pattern tests.
@@ -87,6 +89,47 @@ implement struct ThirBuilder {
         return false;
     }
 
+    /// The `static match` `written`, whose arms give values of type
+    /// `result`.  An arm the check read once for each type it lists is one
+    /// for each; a body with no type parameters has its one arm's block.
+    static_match(mut &this, written: &HirStaticMatch, result: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        if (!this.results.is_open) { return this.block_value(written.arms[0].body, result); }
+        const subject: TypeRef = this.written_type(written.subject);
+        mut arms: [ThirStaticArm] = [];
+        for (mut i: i64 = 0; i < written.arms.length(); i++) {
+            const body: HirExpressionId = written.arms[i].body;
+            mut others: [TypeRef] = [];
+            for (mut k: i64 = 0; k < written.arms[i].types.length(); k++) {
+                const listed: TypeRef = this.written_type(written.arms[i].types[k]);
+                const narrowed: &NarrowedArm = match (this.results.narrowed_for(body, listed)) {
+                    Option::Some(found) => { found }
+                    Option::None        => {
+                        others.push(listed);
+                        continue;
+                    }
+                };
+                arms.push(ThirStaticArm { types: [listed], body: this.narrowed_arm(narrowed, subject, result)?, span: written.arms[i].span });
+            }
+            if (!others.is_empty() || written.arms[i].types.is_empty()) {
+                arms.push(ThirStaticArm { types: others, body: this.block_value(body, result)?, span: written.arms[i].span });
+            }
+        }
+        return Result::Ok(this.add(ThirExpressionKind::StaticMatch(ThirStaticMatch { subject: subject, arms: arms }), result, span));
+    }
+
+    /// The body of `arm`, of a `static match` on the parameter `subject`
+    /// that gives values of type `result`.
+    private narrowed_arm(mut &this, arm: &NarrowedArm, subject: TypeRef, result: TypeRef) -> Result<ExpressionId, LoweringFailure> {
+        const results: &TypeckResults = this.results;
+        this.results = &arm.results;
+        this.matched.add(subject, arm.listed);
+        const body: Result<ExpressionId, LoweringFailure> = this.block_value(arm.body, this.matched_type(result));
+        this.matched.params.pop();
+        this.matched.replacements.pop();
+        this.results = results;
+        return body;
+    }
+
     // ---- Patterns ----
 
     private add_pattern(mut &this, kind: ThirPatternKind, matched_type: TypeRef, span: SourceSpan) -> PatternId {
@@ -148,7 +191,7 @@ implement struct ThirBuilder {
     private parts_tested(mut &this, parts: &[HirPatternId], borrowed: boolean, bound: mut &[HirLocalId]) -> Result<[PatternId], LoweringFailure> {
         mut made: [PatternId] = [];
         for (mut i: i64 = 0; i < parts.length(); i++) {
-            const part: TestedValue = TestedValue { value_type: this.arena.concrete(this.answer_of(parts[i]).value), borrowed: borrowed };
+            const part: TestedValue = TestedValue { value_type: this.decided_type(this.answer_of(parts[i]).value), borrowed: borrowed };
             made.push(this.pattern(parts[i], &part, bound)?);
         }
         return Result::Ok(made);
@@ -175,7 +218,7 @@ implement struct ThirBuilder {
     /// that is `Copy` and a name not written `mut`, is copied; any other is
     /// named where it lies.
     private binding_mode(&this, tested: &TestedValue, mutable: boolean) -> BindingMode {
-        return if (!tested.borrowed && !mutable && this.ctx.is_copy(tested.value_type)) { BindingMode::Value } else { BindingMode::InPlace };
+        return if (!tested.borrowed && !mutable && this.is_copied(tested.value_type)) { BindingMode::Value } else { BindingMode::InPlace };
     }
 
     /// The test that a value of type `matched_type` equals the text
@@ -237,7 +280,7 @@ implement struct ThirBuilder {
     attempt(mut &this, id: HirExpressionId, operand: HirExpressionId, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
         const early: EarlyReturn = this.results.early_returns.get(&id.index).unwrap();
         const goes_on: TypeRef = this.checked_type(id);
-        const split_into: TypeRef = this.arena.concrete(early.split_into);
+        const split_into: TypeRef = this.decided_type(early.split_into);
         const receiver: ExpressionId = this.value(operand)?;
         const split: ExpressionId = this.call_method(id, receiver, [], split_into, span)?;
         const kept: ThirArm = this.split_arm(split_into, "Continue", 1, Option::None, goes_on, span)?;
@@ -271,7 +314,7 @@ implement struct ThirBuilder {
         mut only: ExpressionId = named;
         match (returned_by) {
             Option::Some(called) => {
-                const made: ExpressionId = this.converted_by(called, named, this.body.result, span)?;
+                const made: ExpressionId = this.converted_by(called, named, this.matched_type(this.body.result), span)?;
                 only = this.add(ThirExpressionKind::Return(ThirReturn { value: Option::Some(made), after: Option::None }), this.arena.get_never(), span);
             }
             Option::None         => { if (gives_value) { only = this.read(named, span); } }
@@ -308,7 +351,7 @@ implement struct ThirBuilder {
         const written: &HirPattern = this.owner.pattern(id);
         match (&written.kind) {
             HirPatternKind::Binding(local) => {
-                this.declare(local, LocalKind::Variable, this.results.local_type(local), this.owner.local(local).mutable, written.span);
+                this.declare(local, LocalKind::Variable, this.decided_type(this.results.local_type(local)), this.owner.local(local).mutable, written.span);
             }
             HirPatternKind::Tuple(parts)   => { for (mut i: i64 = 0; i < parts.length(); i++) { this.declare_parts(parts[i]); } }
             HirPatternKind::Fields(parts)  => { for (mut i: i64 = 0; i < parts.length(); i++) { this.declare_parts(parts[i].pattern); } }
@@ -338,7 +381,7 @@ implement struct ThirBuilder {
                     match (&element.kind) {
                         HirPatternKind::Binding(_) => { }
                         _                          => {
-                            const held: TypeRef = this.arena.concrete(this.answer_of(parts[i]).value);
+                            const held: TypeRef = this.decided_type(this.answer_of(parts[i]).value);
                             fields.push(FieldPattern { field: i, pattern: this.parts_of(parts[i], held, element.span)? });
                         }
                     }
