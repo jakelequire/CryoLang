@@ -9,15 +9,22 @@ import compiler::hir::{ BinaryOperator, HirExpressionId, HirExpressionKind, Unar
 import compiler::thir::body::{ ExpressionId, LocalId, LocalKind, ScopeId, ScopeKind, ThirStatement, ThirStatementKind };
 import compiler::thir::builder::{ ThirBuilder };
 import compiler::thir::conversion::{ Conversion };
-import compiler::thir::expression::{ BinaryOperation, ThirBlock, ThirExpressionKind, ThirIf, ThirLiteral, UnaryOperation };
+import compiler::thir::expression::{ BinaryOperation, BorrowOrigin, ThirFunctionUse, ThirBlock, ThirExpressionKind, ThirIf, ThirLiteral, UnaryOperation };
 import compiler::thir::lowering::{ LoweringFailure };
-import compiler::types::{ TypeKind, TypeRef };
+import compiler::resolver::{ LangItem, OverloadId };
+import compiler::typeck::{ OperatorTraitMap };
+import compiler::types::{ RefMutability, TypeKind, TypeRef };
 
 implement struct ThirBuilder {
     binary(mut &this, id: HirExpressionId, operator: BinaryOperator, left: HirExpressionId, right: HirExpressionId) -> Result<ExpressionId, LoweringFailure> {
         const span: SourceSpan = this.span_of(id);
         const given: TypeRef = this.checked_type(id);
-        if (this.results.functions.contains_key(&id.index)) { return this.unbuilt("operator by a method", span); }
+        if (this.results.functions.contains_key(&id.index)) {
+            const receiver: ExpressionId = this.value(left)?;
+            const other: ExpressionId = this.value(right)?;
+            const map: OperatorTraitMap = OperatorTraitMap::for_binary(operator.token());
+            return if (map.compares()) { this.compared_by_method(id, &map, receiver, other, given, span) } else { this.call_method(id, receiver, [other], given, span) };
+        }
         match (this.computed_number(id, left)) {
             Option::Some(number) => { return Result::Ok(number); }
             Option::None         => { }
@@ -35,7 +42,7 @@ implement struct ThirBuilder {
     /// what `first` is the value of.
     private arithmetic(mut &this, operation: BinaryOperation, first: ExpressionId, left: HirExpressionId, right: HirExpressionId, result: TypeRef,
                        span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
-        if (this.arena.kind_of(result) == TypeKind::String) { return this.unbuilt("+ of two strings", span); }
+        if (this.arena.kind_of(result) == TypeKind::String && this.arena.kind_of(this.checked_type(right)) == TypeKind::String) { return this.appended(first, left, right, result, span); }
         if (Conversion::is_address(this.kind_of(first))) {
             const address: ExpressionId = this.read(first, this.span_of(left));
             const count: ExpressionId = this.value(right)?;
@@ -49,6 +56,18 @@ implement struct ThirBuilder {
         const other: ExpressionId = this.adjusted(right)?;
         const second: ExpressionId = if (operation.is_shift()) { this.read(other, this.span_of(right)) } else { this.converted(other, result, this.span_of(right))? };
         return Result::Ok(this.add(ThirExpressionKind::Binary(operation, operand, second), result, span));
+    }
+
+    /// The text `first`, the value of `left`, with `right` after it, by the
+    /// method that joins two strings.
+    private appended(mut &this, first: ExpressionId, left: HirExpressionId, right: HirExpressionId, result: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const joining: OverloadId = this.ctx.decl_index.entry_of_def(this.ctx.generic_registry.wellknown(LangItem::StringAppend));
+        if (!joining.is_valid()) { return this.unbuilt("+ of two strings", span); }
+        const text: ExpressionId = this.converted(first, result, this.span_of(left))?;
+        const receiver: ExpressionId = this.add(ThirExpressionKind::Borrow(text, BorrowOrigin::Receiver), this.arena.get_reference_to(result, RefMutability::Immutable), this.span_of(left));
+        const held: ExpressionId = this.adjusted(right)?;
+        const added: ExpressionId = this.converted(held, result, this.span_of(right))?;
+        return this.call_function(ThirFunctionUse::of(joining), [receiver, added], result, span);
     }
 
     /// `first`, the value of `left`, compared with `right`.  Two integers
@@ -107,7 +126,10 @@ implement struct ThirBuilder {
     unary(mut &this, id: HirExpressionId, operator: UnaryOperator, operand: HirExpressionId) -> Result<ExpressionId, LoweringFailure> {
         const span: SourceSpan = this.span_of(id);
         const given: TypeRef = this.checked_type(id);
-        if (this.results.functions.contains_key(&id.index)) { return this.unbuilt("operator by a method", span); }
+        if (this.results.functions.contains_key(&id.index)) {
+            const receiver: ExpressionId = this.value(operand)?;
+            return this.call_method(id, receiver, [], given, span);
+        }
         if (operator.is_step()) { return this.step(id, operator, operand, true); }
         if (operator == UnaryOperator::Negate) {
             match (&this.owner.expression(operand).kind) {
@@ -153,9 +175,22 @@ implement struct ThirBuilder {
     compound_assignment(mut &this, id: HirExpressionId, operator: BinaryOperator, place: HirExpressionId, value: HirExpressionId,
                         wanted: boolean) -> Result<ExpressionId, LoweringFailure> {
         const span: SourceSpan = this.span_of(id);
-        if (this.results.functions.contains_key(&id.index)) { return this.unbuilt("operator by a method", span); }
         mut statements: [ThirStatement] = [];
         const outer: ScopeId = this.begin_block(span);
+        if (this.results.functions.contains_key(&id.index)) {
+            // The steps recorded for the place make it the method's receiver.
+            const named: ExpressionId = this.expression(place)?;
+            const stored: LocalId = this.alias_of(named, this.span_of(place), &statements);
+            mut receiver: ExpressionId = this.local_place(stored, this.span_of(place));
+            match (this.results.adjustments.get_reference(&place.index)) {
+                Option::Some(steps) => { receiver = this.stepped(receiver, steps, this.span_of(place))?; }
+                Option::None        => { }
+            }
+            const other: ExpressionId = this.value(value)?;
+            const made: ExpressionId = this.call_method(id, this.read(receiver, this.span_of(place)), [other], this.body.local(stored).local_type, span)?;
+            this.store(stored, made, span, &statements);
+            return Result::Ok(this.written(outer, statements, stored, wanted, span));
+        }
         const target: LocalId = this.alias(place, &statements)?;
         const held: ExpressionId = this.local_place(target, this.span_of(place));
         const operation: BinaryOperation = BinaryOperation::written_by(operator.token()).unwrap();
@@ -205,11 +240,14 @@ implement struct ThirBuilder {
 
     /// A new local that is another name for the place `id` names.
     private alias(mut &this, id: HirExpressionId, statements: mut &[ThirStatement]) -> Result<LocalId, LoweringFailure> {
-        const span: SourceSpan = this.span_of(id);
         const place: ExpressionId = this.adjusted(id)?;
+        return Result::Ok(this.alias_of(place, this.span_of(id), statements));
+    }
+
+    private alias_of(mut &this, place: ExpressionId, span: SourceSpan, statements: mut &[ThirStatement]) -> LocalId {
         const local: LocalId = this.declare_synthetic(LocalKind::Alias, this.type_of(place), span);
         statements.push(ThirStatement { kind: ThirStatementKind::Alias(local, place), scope: this.temporaries, span: span });
-        return Result::Ok(local);
+        return local;
     }
 
     /// Store `value` in the place the local `target` names.

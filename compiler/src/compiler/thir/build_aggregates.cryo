@@ -1,0 +1,81 @@
+/// Building what is made of fields: struct literals and `new`.
+
+namespace compiler::thir::build_aggregates;
+
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirFieldValue, HirItemKind, HirNew, HirNewContent, HirOwner };
+import compiler::resolver::{ DefId };
+import compiler::thir::body::{ ExpressionId };
+import compiler::thir::builder::{ ThirBuilder };
+import compiler::thir::expression::{ FieldValue, NewContent, ThirExpressionKind, ThirNew };
+import compiler::thir::lowering::{ LoweringFailure };
+import compiler::typeck::{ MemberAnswer, TypeckResults };
+import compiler::types::{ TypeRef };
+
+implement struct ThirBuilder {
+    /// The fields of the struct literal `id`: the `values` it writes, then
+    /// the defaults of those it leaves out.
+    field_values(mut &this, id: HirExpressionId, values: &[HirFieldValue]) -> Result<[FieldValue], LoweringFailure> {
+        mut fields: [FieldValue] = [];
+        for (mut i: i64 = 0; i < values.length(); i++) {
+            const position: i64 = this.results.given_to.get(&values[i].value.index).unwrap();
+            const value: ExpressionId = this.value(values[i].value)?;
+            fields.push(FieldValue { field: position, value: value });
+        }
+        match (this.results.defaulted.get_reference(&id.index)) {
+            Option::Some(left) => {
+                const positions: &[i64] = left;
+                for (mut i: i64 = 0; i < positions.length(); i++) {
+                    const value: ExpressionId = this.default_value(this.checked_type(id), positions[i], this.span_of(id))?;
+                    fields.push(FieldValue { field: positions[i], value: value });
+                }
+            }
+            Option::None       => { }
+        }
+        return Result::Ok(fields);
+    }
+
+    /// The default of field `position` of the struct `built`, which the
+    /// literal at `span` leaves out.  It is built of the HIR of the struct,
+    /// by what was decided there.
+    private default_value(mut &this, built: TypeRef, position: i64, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const base: TypeRef = this.arena.inst_generic_base(built);
+        const declared: DefId = this.ctx.decl_index.registered_def(if (base.is_valid()) { base } else { built });
+        const owner: &HirOwner = this.program.owner(this.program.owner_of(this.ctx.defs.table_key(declared)).unwrap());
+        const default_of: HirExpressionId = match (&owner.item.kind) {
+            HirItemKind::Struct(written) => { written.fields[position].default_value.unwrap() }
+            _                            => { return this.unbuilt("default of no struct", span); }
+        };
+        const decided: &TypeckResults = this.decided.get(&owner.id.index).unwrap();
+        if (decided.is_open) { return this.unbuilt("default of a field of a generic type", span); }
+        const within: &HirOwner = this.owner;
+        const results: &TypeckResults = this.results;
+        this.owner = owner;
+        this.results = decided;
+        const value: Result<ExpressionId, LoweringFailure> = this.value(default_of);
+        this.owner = within;
+        this.results = results;
+        return value;
+    }
+
+    allocation(mut &this, id: HirExpressionId, made: &HirNew, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const given: TypeRef = this.checked_type(id);
+        const allocated: TypeRef = this.arena.pointee_of(given);
+        const content: NewContent = match (made.content) {
+            HirNewContent::Elements(count) => { NewContent::Elements(this.value(count)?) }
+            HirNewContent::Value(value)    => {
+                match (&this.owner.expression(value).kind) {
+                    HirExpressionKind::Struct(_, fields) => { NewContent::Fields(this.field_values(value, &fields)?) }
+                    _                                    => { NewContent::Value(this.value(value)?) }
+                }
+            }
+            HirNewContent::Default         => {
+                match (this.results.members.get(&id.index)) {
+                    Option::Some(MemberAnswer::Variant(variant)) => { NewContent::Value(this.add(ThirExpressionKind::Variant(variant, []), allocated, span)) }
+                    _                                            => { NewContent::Fields([]) }
+                }
+            }
+        };
+        return Result::Ok(this.add(ThirExpressionKind::New(ThirNew { allocated: allocated, content: content }), given, span));
+    }
+}

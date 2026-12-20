@@ -24,6 +24,9 @@ import compiler::thir::expression::{ BorrowOrigin, DereferenceOrigin, ThirExpres
 import compiler::thir::lowering::{ LoweringFailure };
 import compiler::typeck::{ Adjustment, AdjustmentStep, TypeckResults };
 import compiler::types::{ FunctionType, TypeArena, TypeChecker, TypeKind, TypeRef };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashmap::{ HashMap };
+import std::core::hash::{ FnvHasher };
 
 type struct ThirBuilder {
     ctx:         mut CompilationContext*;
@@ -31,6 +34,9 @@ type struct ThirBuilder {
     program:     &HirProgram;
     owner:       &HirOwner;
     results:     &TypeckResults;
+    /// What was decided about every owner with a body or a value, by its
+    /// number.
+    decided:     &HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>;
     checker:     TypeChecker;
     body:        ThirBody;
     /// The local each of the owner's became, by its number there; none for
@@ -49,7 +55,8 @@ type struct ThirBuilder {
     caller_location: Option<LocalId>;
 
     /// The THIR of the body or the value `results` is the check of.
-    static build(ctx: mut CompilationContext*, program: &HirProgram, results: &TypeckResults) -> Result<ThirBody, LoweringFailure> {
+    static build(ctx: mut CompilationContext*, program: &HirProgram, decided: &HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>,
+                 results: &TypeckResults) -> Result<ThirBody, LoweringFailure> {
         const owner: &HirOwner = program.owner(results.owner);
         const span: SourceSpan = owner.item.span;
         if (results.is_open) { return Result::Err(LoweringFailure::of("generic body", span)); }
@@ -58,18 +65,18 @@ type struct ThirBuilder {
             HirItemKind::Global(declared) => {
                 const initializer: HirExpressionId = declared.initializer.unwrap();
                 const held: TypeRef = ctx.decl_index.global_entry_of_def(owner.item.definition).type_ref;
-                mut builder: ThirBuilder = ThirBuilder::new(ctx, program, owner, results, BodyOwner::Global(owner.item.definition), held,
+                mut builder: ThirBuilder = ThirBuilder::new(ctx, program, decided, owner, results, BodyOwner::Global(owner.item.definition), held,
                     owner.expression(initializer).span);
                 builder.body.value = builder.value(initializer)?;
                 Result::Ok(builder.body)
             }
-            HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => { ThirBuilder::function(ctx, program, owner, results, &signature) }
+            HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => { ThirBuilder::function(ctx, program, decided, owner, results, &signature) }
             _ => { Result::Err(LoweringFailure::of("default value of a field", span)) }
         };
     }
 
-    private static new(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner, results: &TypeckResults, of: BodyOwner,
-                       result: TypeRef, span: SourceSpan) -> ThirBuilder {
+    private static new(ctx: mut CompilationContext*, program: &HirProgram, decided: &HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>,
+                       owner: &HirOwner, results: &TypeckResults, of: BodyOwner, result: TypeRef, span: SourceSpan) -> ThirBuilder {
         mut body: ThirBody = ThirBody::new(of, ctx.type_arena.concrete(result));
         const outermost: ScopeId = body.add_scope(ScopeKind::Body, Option::None, span);
         mut locals: [Option<LocalId>] = [];
@@ -77,22 +84,22 @@ type struct ThirBuilder {
         mut loops: [Option<LoopId>] = [];
         for (mut i: u32 = 0; i < owner.loop_count; i++) { loops.push(Option::None); }
         return ThirBuilder {
-            ctx: ctx, arena: ctx.type_arena, program: program, owner: owner, results: results,
+            ctx: ctx, arena: ctx.type_arena, program: program, owner: owner, results: results, decided: decided,
             checker: TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver), body: body, locals: locals, loops: loops,
             block: outermost, temporaries: outermost, inside: ctx.intern_table.shown(ctx.defs.path_of(owner.item.definition)),
             caller_location: Option::None,
         };
     }
 
-    private static function(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner, results: &TypeckResults,
-                            signature: &HirSignature) -> Result<ThirBody, LoweringFailure> {
+    private static function(ctx: mut CompilationContext*, program: &HirProgram, decided: &HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>,
+                            owner: &HirOwner, results: &TypeckResults, signature: &HirSignature) -> Result<ThirBody, LoweringFailure> {
         const entry: OverloadId = ctx.decl_index.entry_of_def(owner.item.definition);
         if (signature.is_async) { return Result::Err(LoweringFailure::of("async function", owner.item.span)); }
         if (!entry.is_valid()) { return Result::Err(LoweringFailure::of("function of no entry", owner.item.span)); }
         const taken: FunctionType* = ctx.type_arena.lookup(ctx.decl_index.entry_signature(entry)).as_function();
         const whole: HirExpressionId = owner.body.unwrap();
         const span: SourceSpan = owner.expression(whole).span;
-        mut builder: ThirBuilder = ThirBuilder::new(ctx, program, owner, results, BodyOwner::Function(entry), taken.return_type, span);
+        mut builder: ThirBuilder = ThirBuilder::new(ctx, program, decided, owner, results, BodyOwner::Function(entry), taken.return_type, span);
         for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
             const local: HirLocalId = signature.parameters[i].local;
             const written: &HirLocal = owner.local(local);
@@ -200,7 +207,8 @@ type struct ThirBuilder {
         };
     }
 
-    private stepped(mut &this, natural: ExpressionId, steps: &[Adjustment], span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+    /// `natural` with each of `steps`.
+    stepped(mut &this, natural: ExpressionId, steps: &[Adjustment], span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
         mut held: ExpressionId = natural;
         for (mut i: i64 = 0; i < steps.length(); i++) {
             const gives: TypeRef = this.arena.concrete(steps[i].gives);
@@ -208,8 +216,8 @@ type struct ThirBuilder {
                 AdjustmentStep::Dereference         => { this.followed(held, DereferenceOrigin::Implied, span)? }
                 AdjustmentStep::Borrow(origin)      => { this.add(ThirExpressionKind::Borrow(held, origin), gives, span) }
                 AdjustmentStep::Convert(conversion) => { this.convert(held, conversion, gives, span) }
-                AdjustmentStep::Call(_)             => { return this.unbuilt("conversion by a call", span); }
-                AdjustmentStep::Slice               => { return this.unbuilt("slice of an array", span); }
+                AdjustmentStep::Call(called)        => { this.converted_by(called, held, gives, span)? }
+                AdjustmentStep::Slice               => { this.array_as_slice(held, gives, span)? }
                 AdjustmentStep::Object              => { return this.unbuilt("trait object", span); }
             };
         }

@@ -1,0 +1,259 @@
+/// Building calls: of a function a path names, of a method, of the method an
+/// operator or a conversion stands for, and of a function a value is.
+
+namespace compiler::thir::build_calls;
+
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirMethodCall };
+import compiler::resolver::{ DeclarationIndex, DefId, FamilyOwner, LangItem, OverloadId };
+import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
+import compiler::thir::body::{ ExpressionId, LocalId };
+import compiler::thir::builder::{ ThirBuilder };
+import compiler::thir::conversion::{ Conversion };
+import compiler::thir::expression::{ BorrowOrigin, DereferenceOrigin, ThirCall, ThirCallee, ThirExpressionKind, ThirFunctionUse, ThirLiteral, UnaryOperation };
+import compiler::thir::lowering::{ LoweringFailure };
+import compiler::typeck::{ CalledFunction, MemberAnswer, OperatorTraitMap };
+import compiler::types::{ RefMutability, Type, TypeKind, TypeRef };
+
+implement struct ThirBuilder {
+    // ---- What is called ----
+
+    /// The function the path `id` names.
+    function_named(&this, id: HirExpressionId) -> ThirFunctionUse {
+        const owner: TypeRef = match (this.results.owners.get(&id.index)) {
+            Option::Some(named) => { this.arena.concrete(named) }
+            Option::None        => { TypeRef::invalid() }
+        };
+        return this.function_used(this.results.functions.get(&id.index).unwrap(), owner, this.arguments_of(id), this.checked_type(id));
+    }
+
+    /// The type arguments recorded for `id`.
+    private arguments_of(&this, id: HirExpressionId) -> [TypeRef] {
+        mut arguments: [TypeRef] = [];
+        match (this.results.arguments.get_reference(&id.index)) {
+            Option::Some(bound) => { for (mut i: i64 = 0; i < bound.length(); i++) { arguments.push(this.arena.concrete(bound[i])); } }
+            Option::None        => { }
+        }
+        return arguments;
+    }
+
+    /// `called` on the type `owner` at `arguments`, its type there
+    /// `signature`.
+    private function_used(&this, called: CalledFunction, owner: TypeRef, arguments: [TypeRef], signature: TypeRef) -> ThirFunctionUse {
+        match (called) {
+            CalledFunction::Declared(entry) if (arguments.is_empty() && !this.ctx.decl_index.is_of_generic(entry, this.arena)) => { return ThirFunctionUse::of(entry); }
+            _ => { }
+        }
+        return ThirFunctionUse { called: called, owner: owner, arguments: arguments, signature: signature };
+    }
+
+    // ---- Calls ----
+
+    call(mut &this, id: HirExpressionId, callee: HirExpressionId, arguments: &[HirExpressionId], span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const given: TypeRef = this.checked_type(id);
+        // A callee that is an expression may call a method itself.
+        const is_named: boolean = match (&this.owner.expression(callee).kind) {
+            HirExpressionKind::Path(_) | HirExpressionKind::QualifiedPath(_, _) => { this.results.functions.contains_key(&callee.index) }
+            _                                                                   => { false }
+        };
+        if (is_named) {
+            const values: [ExpressionId] = this.values(arguments)?;
+            return this.call_function(this.function_named(callee), values, given, span);
+        }
+        match (this.results.members.get(&callee.index)) {
+            Option::Some(MemberAnswer::Variant(variant)) => {
+                const payload: [ExpressionId] = this.values(arguments)?;
+                return Result::Ok(this.add(ThirExpressionKind::Variant(variant, payload), given, span));
+            }
+            _ => { }
+        }
+        const called: ExpressionId = this.adjusted(callee)?;
+        return this.call_value(called, this.span_of(callee), arguments, given, span);
+    }
+
+    /// A call of the function `called`, written at `callee_span`, is or
+    /// leads to.
+    private call_value(mut &this, called: ExpressionId, callee_span: SourceSpan, arguments: &[HirExpressionId], given: TypeRef,
+                       span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        mut held: ExpressionId = called;
+        while (this.arena.pointee_of(this.type_of(held)).is_valid()) { held = this.followed(held, DereferenceOrigin::Implied, callee_span)?; }
+        if (this.kind_of(held) != TypeKind::Function) { return this.unbuilt("call of a closure", span); }
+        const function_: ExpressionId = this.read(held, callee_span);
+        const values: [ExpressionId] = this.values(arguments)?;
+        return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Value(function_), arguments: values }), given, span));
+    }
+
+    method_call(mut &this, id: HirExpressionId, call: &HirMethodCall, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const given: TypeRef = this.checked_type(id);
+        match (this.results.members.get(&id.index)) {
+            Option::Some(MemberAnswer::Field(position)) => {
+                const owner: ExpressionId = this.adjusted(call.receiver)?;
+                const held: TypeRef = this.arena.part_type(this.arena.lookup(this.type_of(owner)), position);
+                return this.call_value(this.add(ThirExpressionKind::Field(owner, position), held, span), span, &call.arguments, given, span);
+            }
+            _ => { }
+        }
+        if (!this.results.functions.contains_key(&id.index)) { return this.unbuilt("method call", span); }
+        const receiver: ExpressionId = this.value(call.receiver)?;
+        const values: [ExpressionId] = this.values(&call.arguments)?;
+        return this.call_method(id, receiver, values, given, span);
+    }
+
+    /// A call of the method recorded for `id` on `receiver`, as the method
+    /// takes it, given `arguments`.  The release of a value is no call.
+    call_method(mut &this, id: HirExpressionId, receiver: ExpressionId, arguments: [ExpressionId], given: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const called: CalledFunction = this.results.functions.get(&id.index).unwrap();
+        match (called) {
+            CalledFunction::OfArray(_)      => { return Result::Ok(receiver); }
+            CalledFunction::Declared(entry) => {
+                const destructor: DefId = this.ctx.generic_registry.wellknown(LangItem::DropDrop);
+                if (destructor.is_valid() && this.ctx.decl_index.entry_trait(entry) == this.ctx.defs.parent_of(destructor)) {
+                    return Result::Ok(this.add(ThirExpressionKind::Release(this.lent_place(receiver).unwrap()), this.arena.get_void(), span));
+                }
+            }
+            _ => { }
+        }
+        const owner: TypeRef = match (this.lent_place(receiver)) {
+            Option::Some(place) => { this.type_of(place) }
+            Option::None        => { this.type_of(receiver) }
+        };
+        mut passed: [ExpressionId] = [receiver];
+        passed.append(&arguments);
+        return this.call_function(this.function_used(called, owner, this.arguments_of(id), this.signature_of(&passed, given)), passed, given, span);
+    }
+
+    /// The place `receiver` is the address of, taken for a method.
+    private lent_place(&this, receiver: ExpressionId) -> Option<ExpressionId> {
+        return match (&this.body.expression(receiver).kind) {
+            ThirExpressionKind::Borrow(place, BorrowOrigin::Receiver) => { Option::Some(place) }
+            _                                                         => { Option::None }
+        };
+    }
+
+    /// The type of a function that takes what `arguments` are and gives a
+    /// `result`.
+    private signature_of(&this, arguments: &[ExpressionId], result: TypeRef) -> TypeRef {
+        mut taken: [TypeRef] = [];
+        for (mut i: i64 = 0; i < arguments.length(); i++) { taken.push(this.type_of(arguments[i])); }
+        return this.arena.get_function(result, taken, false);
+    }
+
+    /// A call of `used`, given `arguments` and, when it reports its caller's
+    /// location, the one written at `span`.
+    call_function(mut &this, used: ThirFunctionUse, arguments: [ExpressionId], given: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        mut passed: [ExpressionId] = arguments;
+        match (used.called) {
+            CalledFunction::Declared(entry) => {
+                const kind: IntrinsicKind = this.ctx.decl_index.entry_intrinsic_kind(entry);
+                if (kind == IntrinsicKind::Location) {
+                    const address: ExpressionId = this.location(this.arena.get_pointer_to(given), true, span);
+                    const place: ExpressionId = this.followed(address, DereferenceOrigin::Implied, span)?;
+                    return Result::Ok(this.read(place, span));
+                }
+                if (kind != IntrinsicKind::Call) {
+                    return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Intrinsic(kind, used), arguments: passed }), given, span));
+                }
+                if (this.ctx.decl_index.takes_location(entry)) {
+                    const is_read: boolean = this.ctx.generic_registry.wellknown(LangItem::Location).is_valid();
+                    passed.push(this.location(DeclarationIndex::caller_location_type(this.arena), is_read, span));
+                }
+            }
+            CalledFunction::ThroughObject(method) => {
+                const declaring: DefId = this.ctx.defs.parent_of(method);
+                const slot: i64 = this.ctx.generic_registry.trait_item_slot(declaring, this.ctx.defs.leaf_of(method).spelling());
+                return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Object(declaring, slot), arguments: passed }), given, span));
+            }
+            _ => { }
+        }
+        return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Function(used), arguments: passed }), given, span));
+    }
+
+    /// The address, as a `wanted`, of the `Location` a call at `span` makes
+    /// or passes: its own place, or inside a `![caller_location]` function
+    /// the one its caller passed, so that a chain of them reports the first
+    /// call outside the chain.  Null when it is not read: the program
+    /// declares no `Location` to read it as.
+    private location(mut &this, wanted: TypeRef, is_read: boolean, span: SourceSpan) -> ExpressionId {
+        match (this.caller_location) {
+            Option::Some(caller) => {
+                const address: ExpressionId = this.read(this.local_place(caller, span), span);
+                return if (this.type_of(address) == wanted) { address } else { this.add(ThirExpressionKind::Convert(address, Conversion::Address), wanted, span) };
+            }
+            Option::None => { }
+        }
+        const literal: ThirLiteral = if (is_read) { ThirLiteral::Location(span, this.inside) } else { ThirLiteral::Null };
+        return this.add(ThirExpressionKind::Literal(literal), wanted, span);
+    }
+
+    // ---- Operators and conversions that call ----
+
+    /// `receiver`, an operand as the method recorded for `id` takes it,
+    /// compared with `other` by that method, as `map` says.
+    compared_by_method(mut &this, id: HirExpressionId, map: &OperatorTraitMap, receiver: ExpressionId, other: ExpressionId, given: TypeRef,
+                       span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        mut answer: ExpressionId = receiver;
+        if (map.lang == LangItem::Ord) {
+            const ordering: TypeRef = this.ctx.decl_index.type_of_def(this.ctx.generic_registry.wellknown(LangItem::Ordering));
+            const order: ExpressionId = this.call_method(id, receiver, [other], ordering, span)?;
+            const asked: OverloadId = this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(ordering), this.ctx.intern(map.ord_pred))[0];
+            const lent: ExpressionId = this.add(ThirExpressionKind::Borrow(order, BorrowOrigin::Receiver), this.arena.get_reference_to(ordering, RefMutability::Immutable), span);
+            answer = this.call_function(ThirFunctionUse::of(asked), [lent], given, span)?;
+        } else {
+            answer = this.call_method(id, receiver, [other], given, span)?;
+        }
+        return Result::Ok(if (map.negate) { this.add(ThirExpressionKind::Unary(UnaryOperation::Not, answer), given, span) } else { answer });
+    }
+
+    /// The trait whose method `id` calls.
+    private trait_called(&this, id: HirExpressionId) -> DefId { return this.results.functions.get(&id.index).unwrap().given_by(this.ctx); }
+
+    /// The reference to a value of the type of `id` that the method recorded
+    /// for it lends: one that writes it where the method is of a trait that
+    /// does.
+    lent_by_method(mut &this, id: HirExpressionId, receiver: ExpressionId, arguments: [ExpressionId], span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const lending: DefId = this.trait_called(id);
+        const is_writable: boolean = lending == this.ctx.generic_registry.wellknown(LangItem::IndexMutable)
+            || lending == this.ctx.generic_registry.wellknown(LangItem::DerefMutable);
+        const mutability: RefMutability = if (is_writable) { RefMutability::Mutable } else { RefMutability::Immutable };
+        return this.call_method(id, receiver, arguments, this.arena.get_reference_to(this.checked_type(id), mutability), span);
+    }
+
+    /// `array[index]` by a method: the element it lends, or the view it
+    /// gives.
+    element_by_method(mut &this, id: HirExpressionId, array: HirExpressionId, index: HirExpressionId, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const receiver: ExpressionId = this.value(array)?;
+        const at: ExpressionId = this.value(index)?;
+        const viewing: DefId = this.trait_called(id);
+        if (viewing == this.ctx.generic_registry.wellknown(LangItem::IndexView) || viewing == this.ctx.generic_registry.wellknown(LangItem::IndexViewMutable)) {
+            return this.call_method(id, receiver, [at], this.checked_type(id), span);
+        }
+        const lent: ExpressionId = this.lent_by_method(id, receiver, [at], span)?;
+        return this.followed(lent, DereferenceOrigin::Element, span);
+    }
+
+    /// The slice `gives` of the elements of the array that `held`, a
+    /// reference to it, leads to: the slice item's own, made of the address
+    /// of the first element and the array's length.
+    array_as_slice(mut &this, held: ExpressionId, gives: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const reference: ExpressionId = this.read(held, span);
+        const array: Type* = this.arena.lookup(this.arena.pointee_of(this.type_of(reference)));
+        const is_writable: boolean = this.arena.lookup(gives).as_reference().is_mutable();
+        const first: ExpressionId = this.add(ThirExpressionKind::Convert(reference, Conversion::Address), this.arena.get_pointer_to_q(array.as_array().element, !is_writable), span);
+        const length: ExpressionId = this.add(ThirExpressionKind::Literal(ThirLiteral::Integer(array.as_array().size as u128, false)), this.arena.get_i64(), span);
+        const item: TypeRef = this.ctx.decl_index.type_of_def(this.ctx.generic_registry.wellknown(LangItem::Slice));
+        const constructor: string = if (is_writable) { "from_raw_mutable" } else { "from_raw" };
+        const made_by: OverloadId = this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(item), this.ctx.intern(constructor))[0];
+        const signature: TypeRef = this.signature_of(&[first, length], gives);
+        const used: ThirFunctionUse = this.function_used(CalledFunction::Declared(made_by), this.arena.pointee_of(gives), [], signature);
+        return this.call_function(used, [first, length], gives, span);
+    }
+
+    /// `held` given to `called`, which makes a `gives` of it: a method of
+    /// what it leads to, or a function of the type it makes.
+    converted_by(mut &this, called: CalledFunction, held: ExpressionId, gives: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
+        const value: ExpressionId = this.read(held, span);
+        const led_to: TypeRef = this.arena.pointee_of(this.type_of(value));
+        const signature: TypeRef = this.signature_of(&[value], gives);
+        return this.call_function(this.function_used(called, if (led_to.is_valid()) { led_to } else { gives }, [], signature), [value], gives, span);
+    }
+}
