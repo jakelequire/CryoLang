@@ -18,6 +18,7 @@ import compiler::resolver::decl_index::{ OverloadId };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId };
+import compiler::types::compound::{ FunctionType };
 import compiler::types::type_ref::{ TypeRef };
 
 /// A value read from where it was: an instruction's operands are all read
@@ -206,7 +207,7 @@ type struct MirInterpreter {
     release(mut &this, place: Address, t: TypeRef, span: SourceSpan) -> Result<(), Stop> {
         const body: MirBody* = this.machine.ctx.mir_bodies.release_body(t);
         if (body == null) { return Result::Err(Machine::violation("a release of a type with nothing to release", span)); }
-        if (this.machine.ctx.destructor_of(t) != null) { this.machine.trace_release(t, span); }
+        if (this.machine.ctx.destructor_of(t).is_some()) { this.machine.trace_release(t, span); }
         const value: MirArgument = MirArgument {
             value: MirValue::One(Scalar::Pointer(place)), argument_type: body.local(MirLocalId { index: 1 }).local_type,
         };
@@ -221,12 +222,14 @@ type struct MirInterpreter {
     release_held(mut &this, place: Address, t: TypeRef, span: SourceSpan) -> Result<(), Stop> {
         const cells: i64 = this.machine.layout.cells(t);
         if (!this.machine.ctx.needs_release(t) || !this.machine.memory.holds_any(place, cells)) { return Result::Ok(()); }
-        const destructor: FunctionDecl* = this.machine.ctx.destructor_of(t);
-        if (destructor != null && this.machine.holds_whole(place, t, span)?) {
-            this.machine.trace_release(t, span);
-            const receiver: TypeRef = DeclarationNode::var_of(destructor.parameters[0]).resolved_type;
-            const value: MirArgument = MirArgument { value: MirValue::One(Scalar::Pointer(place)), argument_type: receiver };
-            this.call_function(destructor.overload_entry, [value], destructor.resolved_return_type, span)?;
+        match (this.machine.ctx.destructor_of(t)) {
+            Option::Some(destructor) if (this.machine.holds_whole(place, t, span)?) => {
+                this.machine.trace_release(t, span);
+                const called: FunctionType* = this.machine.ctx.type_arena.lookup(destructor.type_in(this.machine.ctx)).as_function();
+                const value: MirArgument = MirArgument { value: MirValue::One(Scalar::Pointer(place)), argument_type: called.param_types[0] };
+                this.call_function(destructor.as_declared().unwrap(), [value], called.return_type, span)?;
+            }
+            _ => { }
         }
         const parts: [Located] = this.machine.parts(place, t, span)?;
         for (mut i: i64 = 0; i < parts.length(); i++) { this.release_held(parts[i].address, parts[i].held, span)?; }

@@ -10,6 +10,7 @@ import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::{ HirItemKind, HirProgram, OwnerId };
 import compiler::resolver::{ DefId, OverloadId };
 import compiler::resolver::decl_index::{ MethodSubject };
+import compiler::thir::expression::{ ThirFunctionUse };
 import compiler::typeck::{ CalledFunction, MethodHeads };
 import compiler::types::{ TypeRef, TypeSubstitution };
 import compiler::types::generic_registry::{ GenericRegistry, HeadTerms };
@@ -22,6 +23,15 @@ type struct FunctionInstance {
     bindings:  TypeSubstitution;
     /// What its own type parameters stand for, in the order written.
     arguments: [TypeRef];
+}
+
+/// The implementation of a trait that is a type's, by its head's position
+/// among those of one type or those for every type, and what its trait's
+/// parameters are for the type.
+type struct ChosenImplementation {
+    for_every_type:  boolean;
+    position:        i64;
+    trait_arguments: [TypeRef];
 }
 
 type struct FunctionInstances {
@@ -44,7 +54,10 @@ type struct FunctionInstances {
             CalledFunction::Required(method, _)            => { this.implementing(method, owner, trait_arguments, arguments) }
             CalledFunction::ForEveryType(method, position) => {
                 match (this.methods.arguments_for_every_type(position, owner, trait_arguments)) {
-                    Option::Some(given) => { this.given_by(true, position, method, owner, &given, arguments) }
+                    Option::Some(given) => {
+                        const by: ChosenImplementation = ChosenImplementation { for_every_type: true, position: position, trait_arguments: given };
+                        this.given_by(&by, method, owner, arguments)
+                    }
                     Option::None        => { Option::None }
                 }
             }
@@ -52,6 +65,32 @@ type struct FunctionInstances {
             // receiver.
             CalledFunction::ThroughObject(_) | CalledFunction::OfArray(_) => { Option::None }
         };
+    }
+
+    /// The method `method`, of a trait with no parameters, as `owner`
+    /// implements it; none where it does not.
+    given_to(&this, method: DefId, owner: TypeRef) -> Option<ThirFunctionUse> {
+        const by: ChosenImplementation = this.implementation_of(this.ctx.defs.parent_of(method), owner, &[])?;
+        const found: FunctionInstance = this.given_by(&by, method, owner, &[])?;
+        const definition: DefId = this.program.owner(found.function).item.definition;
+        if (by.for_every_type) {
+            const declared: TypeRef = this.ctx.decl_index.entry_signature(this.ctx.decl_index.entry_of_def(definition));
+            return Option::Some(ThirFunctionUse {
+                called: CalledFunction::ForEveryType(method, by.position), owner: owner, arguments: [], lent: [], trait_arguments: [],
+                signature: this.ctx.type_resolver.apply_reduced(&found.bindings, declared),
+            });
+        }
+        // The trait's own is copied for the type the implementation is for.
+        const entry: OverloadId = if (this.trait_declaring(found.function).is_some()) {
+            this.ctx.decl_index.method_entry_on(this.ctx.generic_registry.trait_heads[by.position].target, definition)
+        } else {
+            this.ctx.decl_index.entry_of_def(definition)
+        };
+        if (!this.ctx.decl_index.is_of_generic(entry, this.ctx.type_arena)) { return Option::Some(ThirFunctionUse::of(entry)); }
+        return Option::Some(ThirFunctionUse {
+            called: CalledFunction::Declared(entry), owner: owner, arguments: [], lent: [], trait_arguments: [],
+            signature: this.ctx.type_resolver.apply_reduced(&found.bindings, this.ctx.decl_index.entry_signature(entry)),
+        });
     }
 
     /// The function `definition` with no type arguments.
@@ -91,13 +130,20 @@ type struct FunctionInstances {
 
     /// The method that gives `method`, which a trait declares, to `owner`.
     implementing(&this, method: DefId, owner: TypeRef, trait_arguments: &[TypeRef], arguments: &[TypeRef]) -> Option<FunctionInstance> {
+        const by: ChosenImplementation = this.implementation_of(this.ctx.defs.parent_of(method), owner, trait_arguments)?;
+        return this.given_by(&by, method, owner, arguments);
+    }
+
+    /// The implementation of the trait `declaring` for `owner`.
+    private implementation_of(&this, declaring: DefId, owner: TypeRef, trait_arguments: &[TypeRef]) -> Option<ChosenImplementation> {
         const registry: GenericRegistry* = this.ctx.generic_registry;
-        const declaring: DefId = this.ctx.defs.parent_of(method);
         const filed: [i64] = registry.head_positions(declaring, registry.impl_target_of(owner));
         for (mut i: i64 = 0; i < filed.length(); i++) {
             match (&registry.trait_heads[filed[i]].terms) {
                 Option::Some(terms) if (this.methods.traits.recorded_head_applies(&terms, trait_arguments, &[], owner, 0)) => {
-                    return this.given_by(false, filed[i], method, owner, trait_arguments, arguments);
+                    mut given: [TypeRef] = [];
+                    given.append(trait_arguments);
+                    return Option::Some(ChosenImplementation { for_every_type: false, position: filed[i], trait_arguments: given });
                 }
                 _ => { }
             }
@@ -105,28 +151,27 @@ type struct FunctionInstances {
         for (mut i: i64 = 0; i < registry.blanket_heads.length(); i++) {
             if (registry.blanket_heads[i].trait_id != declaring) { continue; }
             match (this.methods.arguments_for_every_type(i, owner, trait_arguments)) {
-                Option::Some(given) => { return this.given_by(true, i, method, owner, &given, arguments); }
+                Option::Some(given) => { return Option::Some(ChosenImplementation { for_every_type: true, position: i, trait_arguments: given }); }
                 Option::None        => { }
             }
         }
         return Option::None;
     }
 
-    /// The method named as `method` is that the implementation whose head is
-    /// at `position` gives `owner`: one it writes, else its trait's own.
-    private given_by(&this, for_every_type: boolean, position: i64, method: DefId, owner: TypeRef, trait_arguments: &[TypeRef],
-                     arguments: &[TypeRef]) -> Option<FunctionInstance> {
+    /// The method named as `method` is that the implementation `by` gives
+    /// `owner`: one it writes, else its trait's own.
+    private given_by(&this, by: &ChosenImplementation, method: DefId, owner: TypeRef, arguments: &[TypeRef]) -> Option<FunctionInstance> {
         const registry: GenericRegistry* = this.ctx.generic_registry;
-        const declaring: DefId = if (for_every_type) { registry.blanket_heads[position].trait_id } else { registry.trait_heads[position].trait_id };
-        const terms: &HeadTerms = match (if (for_every_type) { &registry.blanket_heads[position].terms } else { &registry.trait_heads[position].terms }) {
+        const declaring: DefId = if (by.for_every_type) { registry.blanket_heads[by.position].trait_id } else { registry.trait_heads[by.position].trait_id };
+        const terms: &HeadTerms = match (if (by.for_every_type) { &registry.blanket_heads[by.position].terms } else { &registry.trait_heads[by.position].terms }) {
             Option::Some(recorded) => { &recorded }
             Option::None           => { return Option::None; }
         };
-        const seen: HeadUnifier = match (this.ctx.type_resolver.head_bound_to(terms, owner, trait_arguments)) {
+        const seen: HeadUnifier = match (this.ctx.type_resolver.head_bound_to(terms, owner, &by.trait_arguments)) {
             Option::Some(bound) => { bound }
             Option::None        => { return Option::None; }
         };
-        const implementation: OwnerId = match (this.recorded_at(for_every_type, position)) {
+        const implementation: OwnerId = match (this.recorded_at(by.for_every_type, by.position)) {
             Option::Some(id) => { id }
             Option::None     => { return Option::None; }
         };

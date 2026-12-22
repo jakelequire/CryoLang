@@ -1,0 +1,170 @@
+/// From a body's THIR to its MIR with its ownership decided, and the stage
+/// that does it for a program checked on HIR, writing the text when the build
+/// was asked for it.
+///
+/// A body with no MIR yet is written as one line, `unbuilt` with what it is
+/// the body of and what leaves it, so that what is left to build is counted
+/// and never mistaken for a body that is not there.
+
+namespace compiler::mir::building;
+
+import compiler::ast::node_arena::{ cryo_alloc_arena_set_active };
+import compiler::declarations::{ InstanceTypes };
+import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::driver::compile_mode::{ EmittedForm };
+import compiler::hir::{ HirModule };
+import compiler::mir::body::{ MirBody };
+import compiler::mir::builder::{ MirBuilder };
+import compiler::mir::elaboration::{ DropElaboration };
+import compiler::mir::initialization::{ InitializationWalk, MoveEffects };
+import compiler::mir::move_paths::{ MovePaths };
+import compiler::mir::ownership_check::{ OwnershipCheck };
+import compiler::mir::printer::{ MirPrinter };
+import compiler::mir::verifier::{ MirVerifier };
+import compiler::resolver::{ DefId };
+import compiler::thir::{ ItemBody, ThirProgram };
+import compiler::thir::body::{ ThirBody };
+import compiler::thir::expression::{ ThirExpressionKind };
+import compiler::thir::names::{ ProgramNames };
+import compiler::types::{ TypeRef };
+import std::collections::string::{ String };
+
+type struct MirBuilding {
+    ctx:  mut CompilationContext*;
+    /// The text of the module being built, where it is written.
+    text: String;
+
+    /// Build the MIR of every body of the program whose THIR `ctx` keeps.
+    static run(ctx: mut CompilationContext*) -> void {
+        mut building: MirBuilding = MirBuilding { ctx: ctx, text: String::new() };
+        const program: ThirProgram* = ctx.thir_program;
+        const modules: &[HirModule] = program.program.modules();
+        const bodies: &[ItemBody] = &program.bodies;
+        // A body is let go as soon as it is written, which the arena would
+        // not give back before the target ends.
+        cryo_alloc_arena_set_active(false);
+        mut next: i64 = 0;
+        for (mut i: i64 = 0; i < modules.length(); i++) {
+            building.text = String::new();
+            while (next < bodies.length() && bodies[next].module_index == modules[i].index) {
+                building.body(&bodies[next]);
+                next++;
+            }
+            match (ctx.options.emitted_form) {
+                EmittedForm::Mir => { ctx.write_module_text(modules[i].index as i64, "mir", &building.text); }
+                _                => { }
+            }
+        }
+        cryo_alloc_arena_set_active(true);
+    }
+
+    private body(mut &this, item: &ItemBody) -> void {
+        if (item.is_open) { this.leave(&item.body, "type parameters"); return; }
+        if (item.body.is_async || this.holds_future(&item.body)) { this.leave(&item.body, "a future"); return; }
+        if (MirBuilding::matches_statically(&item.body)) { this.leave(&item.body, "a static match"); return; }
+        this.lay_out(&item.body);
+        match (MirBuilding::lower(this.ctx, &item.body)) {
+            Option::Some(built) => {
+                match (this.ctx.options.emitted_form) {
+                    EmittedForm::Mir => { this.text.append(MirPrinter::print(this.ctx, &built)); }
+                    _                => { }
+                }
+            }
+            Option::None        => { }
+        }
+    }
+
+    private leave(mut &this, source: ThirBody*, reason: string) -> void {
+        const names: ProgramNames = ProgramNames { ctx: this.ctx };
+        this.text.append(f"unbuilt {names.body_name(source.owner)}: {reason}\n\n");
+    }
+
+    /// Whether `source` or a lambda in it has a value of a type that names a
+    /// future: until the future's fields are made, nothing knows what
+    /// releases one or whether it is copied.
+    private holds_future(&this, source: ThirBody*) -> boolean {
+        for (mut i: i64 = 0; i < source.locals.length(); i++) { if (this.names_future(source.locals[i].local_type)) { return true; } }
+        for (mut i: i64 = 0; i < source.expressions.length(); i++) { if (this.names_future(source.expressions[i].value_type)) { return true; } }
+        for (mut i: i64 = 0; i < source.nested.length(); i++) { if (this.holds_future(&source.nested[i])) { return true; } }
+        return false;
+    }
+
+    /// Whether `source` or a lambda in it holds a `static match`.
+    private static matches_statically(source: ThirBody*) -> boolean {
+        for (mut i: i64 = 0; i < source.expressions.length(); i++) {
+            match (&source.expressions[i].kind) {
+                ThirExpressionKind::StaticMatch(_) => { return true; }
+                _                                  => { }
+            }
+        }
+        for (mut i: i64 = 0; i < source.nested.length(); i++) { if (MirBuilding::matches_statically(&source.nested[i])) { return true; } }
+        return false;
+    }
+
+    private names_future(&this, named: TypeRef) -> boolean {
+        const template: TypeRef = this.ctx.type_arena.inst_generic_base(named);
+        const made: DefId = this.ctx.decl_index.registered_def(if (template.is_valid()) { template } else { named });
+        if (made.is_valid() && this.ctx.generic_registry.futures.is_future(this.ctx.defs.table_key(made))) { return true; }
+        for (mut i: i64 = 0; i < this.ctx.type_arena.part_count(named); i++) {
+            if (this.names_future(this.ctx.type_arena.part_at(named, i))) { return true; }
+        }
+        return false;
+    }
+
+    /// Lay out every type a value of `source` has, and each one its addresses
+    /// lead to: what is built reads their parts.
+    private lay_out(&this, source: ThirBody*) -> void {
+        this.settle(source.result);
+        for (mut i: i64 = 0; i < source.locals.length(); i++) { this.settle(source.locals[i].local_type); }
+        for (mut i: i64 = 0; i < source.expressions.length(); i++) { this.settle(source.expressions[i].value_type); }
+        for (mut i: i64 = 0; i < source.patterns.length(); i++) { this.settle(source.patterns[i].matched_type); }
+        for (mut i: i64 = 0; i < source.nested.length(); i++) { this.lay_out(&source.nested[i]); }
+    }
+
+    private settle(&this, held: TypeRef) -> void {
+        const types: InstanceTypes = InstanceTypes { ctx: this.ctx };
+        mut reached: TypeRef = held;
+        while (reached.is_valid()) {
+            types.stored(reached);
+            reached = this.ctx.type_arena.pointee_of(reached);
+        }
+    }
+
+    /// The MIR of `source`, checked, with its releases decided unless they
+    /// are to stay conditional; none where ownership refuses something in it,
+    /// which is reported.
+    static lower(ctx: mut CompilationContext*, source: ThirBody*) -> Option<MirBody> {
+        mut body: MirBody = MirBuilder::build(ctx, source);
+        MirVerifier::check(ctx, &body);
+        if (!MirBuilding::settle_ownership(ctx, source, &body)) { return Option::None; }
+        if (!ctx.options.leaves_drops_conditional()) { MirVerifier::check(ctx, &body); }
+        return Option::Some(body);
+    }
+
+    /// Report what ownership refuses in `body` and in the lambdas written in
+    /// it, and decide the releases of each that has nothing refused, unless
+    /// they are to stay conditional; whether nothing was refused.
+    private static settle_ownership(ctx: mut CompilationContext*, source: ThirBody*, body: mut MirBody*) -> boolean {
+        mut refused: [Diagnostic] = [];
+        {
+            const paths: MovePaths = MovePaths::of(ctx, body);
+            const effects: MoveEffects = MoveEffects::of(body, &paths);
+            const walk: InitializationWalk = InitializationWalk::over(body, &paths, &effects);
+            OwnershipCheck::run(ctx, source, body, &walk, &refused);
+            if (refused.is_empty() && !ctx.options.leaves_drops_conditional()) { DropElaboration::run(ctx, body, &walk); }
+        }
+        mut accepted: boolean = refused.is_empty();
+        refused.reverse();
+        loop {
+            match (refused.pop()) {
+                Option::Some(diagnostic) => { ctx.diagnostics.emit(diagnostic); }
+                Option::None             => { break; }
+            }
+        }
+        for (mut i: i64 = 0; i < body.nested.length(); i++) {
+            accepted = MirBuilding::settle_ownership(ctx, &source.nested[i], &body.nested[i]) && accepted;
+        }
+        return accepted;
+    }
+}

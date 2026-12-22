@@ -95,6 +95,7 @@ import compiler::driver::compilation_context::{
     Runtime, SourceOverride, YieldHook
 };
 import compiler::driver::compile_mode::{ CompileMode, EmittedForm, FrontEnd };
+import compiler::mir::{ MirBuilding };
 import compiler::mir::body::{ MirPhase };
 import compiler::diag::{ ErrorCode };
 import compiler::modules::module_graph::{ ModuleInfo, ModuleOrigin, ModulePackage, PackageLibrary, PackageRoots };
@@ -1757,16 +1758,22 @@ type struct CompilerInstance {
                         CompilerInstance::end_target(ast_buf);
                         return CompilationResult::ok(PathBuf::new());
                     }
+                    _ => { }
+                }
+                if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx, ast_buf); }
+                const started: [DefId] = LayoutDeclarations::started(ctx, &program, &checked);
+                ctx.thir_program = new ThirProgram::new(ctx, program, heads, bodies, started);
+                match (ctx.options.mode) {
                     // The interpreter runs the program from its THIR.
                     CompileMode::Interpret => {
-                        if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx, ast_buf); }
-                        const started: [DefId] = LayoutDeclarations::started(ctx, &program, &checked);
-                        ctx.thir_program = new ThirProgram::new(ctx, program, heads, bodies, started);
                         CompilerInstance::print_diagnostics(ctx);
                         CompilerInstance::end_target(ast_buf);
                         return CompilationResult::ok(PathBuf::new());
                     }
-                    _ => { return this.project_failure_release(ctx, ast_buf); }
+                    _ => {
+                        CompilerInstance::build_mir(ctx);
+                        return this.project_failure_release(ctx, ast_buf);
+                    }
                 }
             }
             FrontEnd::Legacy => { }
@@ -2874,9 +2881,8 @@ type struct CompilerInstance {
 
     /// The check of bodies on HIR, as far as it is built, then the types it
     /// decided written if asked, and the THIR of each body that can be built;
-    /// what was decided.  A build stops here: the next stage reads the THIR of
-    /// every body, and some have none yet.  `bodies` takes the THIR where the
-    /// program is run from it.
+    /// what was decided.  `bodies` takes the THIR where a stage comes after.
+    /// The interpreter needs that of every body.
     static check_from_hir(ctx: mut CompilationContext*, program: &HirProgram, bodies: mut &[ItemBody]) -> [TypeckResults] {
         mut stage_start: i64 = TimeTrace::now();
         TypeBounds::of(ctx, program).bodies();
@@ -2897,15 +2903,25 @@ type struct CompilerInstance {
         LayoutDeclarations::run(ctx, program, &checked);
         TimeTrace::span("stage", Str::new("lay out types from HIR"), Str::new(""), stage_start);
         match (ctx.options.mode) {
-            CompileMode::Lsp => { }
-            CompileMode::Interpret if (unbuilt == 0) => { }
-            _ => {
+            CompileMode::Interpret if (unbuilt > 0) => {
                 ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR, fmt::format(
-                    "the HIR front end builds the THIR of some bodies so far (%d hold a construct left for a later stage); it stops before MIR",
-                    unbuilt));
+                    "the HIR front end builds the THIR of some bodies so far: %d hold a construct left for a later stage", unbuilt));
             }
+            _ => { }
         }
         return checked;
+    }
+
+    /// The MIR of the bodies of the program whose THIR `ctx` keeps, as far as
+    /// it is built.  A build stops here: code is generated from the MIR of
+    /// every body, and some have none yet.
+    static build_mir(ctx: mut CompilationContext*) -> void {
+        const stage_start: i64 = TimeTrace::now();
+        MirBuilding::run(ctx);
+        TimeTrace::span("stage", Str::new("build MIR from HIR"), Str::new(""), stage_start);
+        if (ctx.diagnostics.has_errors()) { return; }
+        ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
+            "the HIR front end builds the MIR of some bodies so far; it stops before code is generated");
     }
 
     /// Give the old front end the tree it reads: every answer the name layer

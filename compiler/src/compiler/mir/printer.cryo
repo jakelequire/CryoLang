@@ -17,13 +17,13 @@ namespace compiler::mir::printer;
 
 import compiler::ast::statement::{ AsmConstraintKind, AsmDialect };
 import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::thir::body::{ BodyOwner };
+import compiler::thir::body::{ NestedId };
 import compiler::thir::expression::{ AssemblyPiece, UnaryOperation };
 import compiler::thir::names::{ ProgramNames };
 import compiler::lex::lexer::{ Lexer };
 import compiler::mir::body::{ MirBlock, MirBlockId, MirBody, MirLocal, MirLocalId, MirLocalKind };
 import compiler::mir::instruction::{
-    MirAggregateKind, MirAssembly, MirAssemblyValue, MirCallee, MirCheck, MirConstant, MirConstantValue, MirOperand,
+    MirAggregateKind, MirAssembly, MirAssemblyValue, MirCallee, MirCheck, MirConstant, MirConstantValue, MirFunction, MirOperand,
     MirPlace, MirProjection, MirRvalue, MirStatementKind, MirTerminatorKind, MirUnwind
 };
 import compiler::types::{ TypeKind };
@@ -48,19 +48,22 @@ type struct MirPrinter {
         };
         printer.whole();
         printer.out.append("\n\n");
+        printer.out.append(MirPrinter::closures(ctx, body));
         return printer.out;
     }
 
-    private whole(mut &this) -> void {
-        this.out.append(f"{this.body.phase.spelling()} ");
-        match (this.body.owner) {
-            BodyOwner::Global(definition) => { this.out.append(f"global {this.names.definition(definition)}"); }
-            BodyOwner::Function(entry)    => { this.out.append(f"function {this.names.function_name(entry)}"); }
-            BodyOwner::TraitDefault(definition) => { this.out.append(f"function {this.names.definition(definition)}"); }
-            BodyOwner::Lambda             => { this.out.append("lambda "); }
-            BodyOwner::Closure(called)    => { this.out.append(f"function {this.names.closure_call(called)}"); }
-            BodyOwner::Release(released)  => { this.out.append(f"release {this.names.type_name(released)}"); }
+    /// The text of what calls of the closures made in `body` run, each
+    /// written as a function.
+    private static closures(ctx: CompilationContext*, body: MirBody*) -> String {
+        mut text: String = String::new();
+        for (mut i: i64 = 0; i < body.nested.length(); i++) {
+            text.append(if (body.nested[i].owner.is_closure()) { MirPrinter::print(ctx, &body.nested[i]) } else { MirPrinter::closures(ctx, &body.nested[i]) });
         }
+        return text;
+    }
+
+    private whole(mut &this) -> void {
+        this.out.append(f"{this.body.phase.spelling()} {this.names.body_name(this.body.owner)}");
         this.out.append("(");
         const arguments: i64 = this.body.argument_count as i64;
         for (mut i: i64 = 1; i <= arguments; i++) {
@@ -91,6 +94,7 @@ type struct MirPrinter {
             this.out.append(";");
         }
         for (mut i: i64 = 0; i < this.body.nested.length(); i++) {
+            if (this.body.nested[i].owner.is_closure()) { continue; }
             this.line();
             mut inner: MirPrinter = MirPrinter {
                 names: this.names, ctx: this.ctx, arena: this.arena, body: &this.body.nested[i], out: String::new(), depth: this.depth,
@@ -217,11 +221,21 @@ type struct MirPrinter {
             MirConstantValue::String(text, length) => { this.out.append(ProgramNames::text(text, length)); }
             MirConstantValue::Null                 => { this.out.append(f"(null: {held})"); }
             MirConstantValue::Unit                 => { this.out.append(if (this.ctx.type_arena.kind_of(constant.constant_type) == TypeKind::Void) { "void" } else { "unit" }); }
-            MirConstantValue::Function(entry)      => { this.out.append(f"(function {this.names.function_name(entry)}: {held})"); }
-            MirConstantValue::Lambda(nested)       => { this.out.append(f"(lambda {nested.index}: {held})"); }
+            MirConstantValue::Function(named)      => { this.out.append(f"(function {this.function_named(named)}: {held})"); }
+            MirConstantValue::Lambda(nested)       => { this.out.append(f"(lambda {this.lambda_number(nested)}: {held})"); }
             MirConstantValue::Global(definition)   => { this.out.append(f"(global {this.names.definition(definition)}: {held})"); }
             MirConstantValue::Location(at)         => { this.out.append(f"({this.names.location(at.span(), at.inside)}: {held})"); }
         }
+    }
+
+    /// The position of the lambda `nested` among those the body is written
+    /// with, a closure's being no part of it.
+    private lambda_number(&this, nested: NestedId) -> i64 {
+        mut number: i64 = 0;
+        for (mut i: i64 = 0; i < nested.index as i64; i++) {
+            if (!this.body.nested[i].owner.is_closure()) { number++; }
+        }
+        return number;
     }
 
     /// An integer's bits, read by its type's sign.
@@ -280,8 +294,8 @@ type struct MirPrinter {
             MirRvalue::SizeOf(measured)        => { this.out.append(f"sizeof({this.names.type_name(measured)})"); }
             MirRvalue::AlignOf(measured)       => { this.out.append(f"alignof({this.names.type_name(measured)})"); }
             MirRvalue::StorageSizeOf(measured) => { this.out.append(f"storage_sizeof({this.names.type_name(measured)})"); }
-            MirRvalue::Intrinsic(_, entry, operands) => {
-                this.out.append(f"intrinsic {this.names.function_name(entry)}");
+            MirRvalue::Intrinsic(_, called, operands) => {
+                this.out.append(f"intrinsic {this.function_named(called)}");
                 this.between(&operands, "(", ")");
             }
         }
@@ -413,10 +427,18 @@ type struct MirPrinter {
         }
     }
 
+    private function_named(&this, named: MirFunction) -> String {
+        return match (named) {
+            MirFunction::Declared(entry) => { this.names.function_name(entry) }
+            MirFunction::At(position)    => { this.names.used(&this.body.uses[position as i64]) }
+            MirFunction::Closure(called) => { this.names.closure_call(called) }
+        };
+    }
+
     private callee(mut &this, callee: &MirCallee) -> void {
         match (callee) {
-            MirCallee::Function(entry)         => { this.out.append(f"function {this.names.function_name(entry)}"); }
-            MirCallee::Intrinsic(_, entry)     => { this.out.append(f"intrinsic {this.names.function_name(entry)}"); }
+            MirCallee::Function(called)        => { this.out.append(f"function {this.function_named(called)}"); }
+            MirCallee::Intrinsic(_, called)    => { this.out.append(f"intrinsic {this.function_named(called)}"); }
             MirCallee::Object(declaring, slot) => { this.out.append(f"virtual {this.names.trait_method(declaring, slot)}"); }
             MirCallee::Value(value)            => {
                 this.out.append("(");
