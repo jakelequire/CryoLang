@@ -8,8 +8,9 @@ import compiler::mir::body::{ MirBlock, MirBody, MirLocalId };
 import compiler::mir::dataflow::{ Flow, FlowAnalysis, FlowJoin };
 import compiler::mir::instance::{ MirInstance };
 import compiler::mir::instruction::{
-    MirAssemblyValue, MirOperand, MirOperands, MirPlace, MirProjection, MirRvalue, MirStatementKind, MirTerminatorKind
+    MirAssemblyValue, MirPlace, MirProjection, MirRvalue, MirStatementKind, MirTerminatorKind
 };
+import compiler::mir::place_visitor::{ PlaceVisitor };
 import compiler::utils::bit_set::{ BitSet };
 
 type struct ValueLocals {
@@ -114,73 +115,46 @@ type struct ValueLocals {
         const given: GivenLocals = GivenLocals { body: this.body, locals: &this };
         const flow: Flow = Flow::solve(this.body, &given);
         mut held: BitSet = given.entry();
+        mut reads: ReadLocals = ReadLocals { held: &held, chosen: &this.chosen };
         for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
             if (!this.instance.runs(b) || !flow.start(b, &held)) { continue; }
             const block: &MirBlock = &this.body.blocks[b];
             for (mut s: i64 = 0; s < block.statements.length(); s++) {
-                this.read_all(&held, block.statements[s].kind.operands());
-                match (&block.statements[s].kind) {
-                    MirStatementKind::Assign(place, value) => {
-                        this.reach(&held, &place);
-                        match (&value) {
-                            MirRvalue::AddressOf(read) | MirRvalue::Discriminant(read) => { this.read(&held, &read); }
-                            _                                                          => { }
-                        }
-                    }
-                    MirStatementKind::Displace(_, place) => { this.read(&held, &place); }
-                    MirStatementKind::Assembly(assembly) => {
-                        for (mut i: i64 = 0; i < assembly.operands.length(); i++) {
-                            match (&assembly.operands[i].value) {
-                                MirAssemblyValue::Read(_) => { }
-                                MirAssemblyValue::Write(place) | MirAssemblyValue::ReadWrite(place) => { this.read(&held, &place); }
-                            }
-                        }
-                    }
-                    _ => { }
-                }
+                reads.visit_statement(&block.statements[s].kind);
                 given.statement(&held, b, s);
             }
-            this.read_all(&held, block.terminator.kind.operands());
-            match (&block.terminator.kind) {
-                MirTerminatorKind::Call(call) => { this.reach(&held, &call.destination); }
-                MirTerminatorKind::Drop(drop) => { this.read(&held, &drop.place); }
-                MirTerminatorKind::Return     => { this.read_local(&held, MirLocalId::result()); }
-                _                             => { }
-            }
+            reads.visit_terminator(&block.terminator.kind);
         }
     }
+}
 
-    private read_all(mut &this, held: &BitSet, operands: MirOperands) -> void {
-        for (mut i: i64 = 0; i < operands.length(); i++) {
-            match (operands.at(i).place()) {
-                Option::Some(place) => { this.read(held, &place); }
-                Option::None        => { }
-            }
-        }
+/// Takes out of `chosen` the locals read where `held` has no value for them.
+type struct ReadLocals {
+    held:   BitSet*;
+    chosen: mut BitSet*;
+
+    private read_local(mut &this, local: MirLocalId) -> void {
+        if (!this.held.contains(local.index as i64)) { this.chosen.remove(local.index as i64); }
     }
+}
 
-    private read(mut &this, held: &BitSet, place: &MirPlace) -> void {
-        this.read_local(held, place.local);
-        this.read_indexes(held, place);
-    }
-
-    /// Finding the place a value is written to reads its local only when the
-    /// place is more than the local.
-    private reach(mut &this, held: &BitSet, place: &MirPlace) -> void {
-        if (!place.is_local()) { this.read(held, place); }
-    }
-
-    private read_indexes(mut &this, held: &BitSet, place: &MirPlace) -> void {
+implement trait PlaceVisitor for ReadLocals {
+    read(mut &this, place: &MirPlace) -> void {
+        this.read_local(place.local);
         for (mut i: i64 = 0; i < place.projections.length(); i++) {
             match (place.projections[i]) {
-                MirProjection::Index(index) => { this.read_local(held, index); }
+                MirProjection::Index(index) => { this.read_local(index); }
                 _                           => { }
             }
         }
     }
 
-    private read_local(mut &this, held: &BitSet, local: MirLocalId) -> void {
-        if (!held.contains(local.index as i64)) { this.chosen.remove(local.index as i64); }
+    addressed(mut &this, place: &MirPlace) -> void { this.read(place); }
+
+    /// Finding the place a value is written to reads its local only when the
+    /// place is more than the local.
+    given(mut &this, place: &MirPlace) -> void {
+        if (!place.is_local()) { this.read(place); }
     }
 }
 
