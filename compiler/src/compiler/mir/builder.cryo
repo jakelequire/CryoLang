@@ -8,6 +8,7 @@
 
 namespace compiler::mir::builder;
 
+import compiler::declarations::{ InstanceTypes };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::thir::body::{ BodyOwner, ExpressionId, ThirBody, ThirLocal, LocalId, LocalKind, ScopeId };
@@ -21,7 +22,7 @@ import compiler::mir::instruction::{
     MirTerminator, MirTerminatorKind
 };
 import compiler::mir::scopes::{ BuildScope, ScheduledKind };
-import compiler::types::{ TypeKind };
+import compiler::types::{ TypeKind, TypeSubstitution };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::type_ref::{ TypeRef };
 import std::core::intrinsics;
@@ -57,6 +58,9 @@ type struct MirBuilder {
     resume:  Option<MirBlockId>;
     /// Where the result of what has none goes, once one is needed.
     nothing: Option<MirLocalId>;
+    /// What the arms being built of `static match`es take type parameters
+    /// for.
+    known:   TypeSubstitution;
 
     /// The MIR of `source` and of the lambdas written in it.
     static build(ctx: mut CompilationContext*, source: ThirBody*) -> MirBody {
@@ -65,7 +69,11 @@ type struct MirBuilder {
             current: MirBlockId { index: 0 },
             origin: MirOrigin { span: source.scopes[0].span, scope: MirScopeId { index: 0 } },
             places: [], effects: [], scopes: [], loops: [], taken: [], resume: Option::None, nothing: Option::None,
+            known: TypeSubstitution::empty(),
         };
+        builder.body.is_open = source.is_open;
+        builder.body.copied.append(&source.copied);
+        for (mut i: i64 = 0; i < source.bounds.length(); i++) { builder.body.bounds.push(source.bounds[i].same()); }
         builder.whole();
         for (mut i: i64 = 0; i < source.nested.length(); i++) {
             builder.body.nested.push(MirBuilder::build(ctx, &source.nested[i]));
@@ -83,18 +91,18 @@ type struct MirBuilder {
         this.current = this.new_block(false);
         const outermost: ScopeId = ScopeId { index: 0 };
         const result: MirLocalId = this.body.add_local(MirLocal {
-            kind: MirLocalKind::Result, local_type: this.source.result, mutable: true, span: this.origin.span,
+            kind: MirLocalKind::Result, local_type: this.arena.concrete(this.source.result), mutable: true, span: this.origin.span,
         });
         for (mut i: i64 = 0; i < this.source.parameters.length(); i++) {
             this.add_named(this.source.parameters[i], MirLocalKind::Argument);
         }
         this.body.argument_count = this.source.parameters.length() as u32;
         this.enter(outermost);
-        if (this.ctx.needs_release(this.source.result)) { this.schedule(outermost, ScheduledKind::ReleaseOnUnwind(result)); }
+        if (this.needs_release(this.source.result)) { this.schedule(outermost, ScheduledKind::ReleaseOnUnwind(result)); }
         for (mut i: i64 = 0; i < this.source.parameters.length(); i++) {
             const argument: MirLocalId = MirLocalId { index: (i + 1) as u32 };
             this.name(this.source.parameters[i], MirPlace::of(argument));
-            if (this.ctx.needs_release(this.body.local(argument).local_type)) { this.schedule(outermost, ScheduledKind::Release(MirPlace::of(argument))); }
+            if (this.needs_release(this.body.local(argument).local_type)) { this.schedule(outermost, ScheduledKind::Release(MirPlace::of(argument))); }
         }
         for (mut i: i64 = 0; i < this.source.locals.length(); i++) {
             if (this.source.locals[i].kind != LocalKind::Arguments) { continue; }
@@ -165,17 +173,31 @@ type struct MirBuilder {
 
     expression(&this, id: ExpressionId) -> &ThirExpression { return this.source.expression(id); }
 
-    type_of(&this, id: ExpressionId) -> TypeRef { return this.source.expression(id).value_type; }
+    type_of(&this, id: ExpressionId) -> TypeRef { return this.arena.concrete(this.source.expression(id).value_type); }
 
     /// The place the THIR local `id` names.
     place_of(&this, id: LocalId) -> MirPlace {
         return match (&this.places[id.index as i64]) {
-            Option::Some(place) => { place.same() }
+            Option::Some(place) => { this.seen(place.same()) }
             Option::None        => { panic("a THIR local is used before it is declared", intrinsics::location()) }
         };
     }
 
+    /// `place` as the arm of a `static match` being built has it.
+    seen(&this, place: MirPlace) -> MirPlace {
+        if (this.known.params.is_empty()) { return place; }
+        const declared: TypeRef = this.body.local(place.local).local_type;
+        const known: TypeRef = this.ctx.type_resolver.apply_reduced(&this.known, declared);
+        if (known == declared) { return place; }
+        InstanceTypes { ctx: this.ctx }.settle(known);
+        mut found: MirPlace = place.same();
+        found.seen_as = this.arena.concrete(known);
+        return found;
+    }
+
     // ---- Types ----
+
+    needs_release(&this, t: TypeRef) -> boolean { return this.ctx.needs_release_given(&this.body.copied, t); }
 
     /// Whether an expression of type `t` gives a value at all.
     has_value(&this, t: TypeRef) -> boolean {
@@ -236,7 +258,7 @@ type struct MirBuilder {
     private add_named(mut &this, id: LocalId, kind: MirLocalKind) -> MirLocalId {
         const source: &ThirLocal = this.source.local(id);
         return this.body.add_local(MirLocal {
-            kind: kind, local_type: source.local_type, mutable: source.mutable, span: source.span,
+            kind: kind, local_type: this.arena.concrete(source.local_type), mutable: source.mutable, span: source.span,
         });
     }
 
@@ -263,7 +285,7 @@ type struct MirBuilder {
     /// A temporary no scope looks after.
     unscheduled(mut &this, held: TypeRef) -> MirLocalId {
         return this.body.add_local(MirLocal {
-            kind: MirLocalKind::Temporary, local_type: held, mutable: false, span: this.origin.span,
+            kind: MirLocalKind::Temporary, local_type: this.arena.concrete(held), mutable: false, span: this.origin.span,
         });
     }
 

@@ -88,18 +88,25 @@ type struct ThirBuilder {
     static new(ctx: mut CompilationContext*, program: &HirProgram, decided: &HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>,
                owner: &HirOwner, results: &TypeckResults, of: BodyOwner, result: TypeRef, span: SourceSpan) -> ThirBuilder {
         mut body: ThirBody = ThirBody::new(of, ctx.type_arena.concrete(result));
+        body.is_open = results.is_open;
+        if (results.is_open) {
+            body.copied = results.copied(ctx);
+            for (mut i: i64 = 0; i < results.bounds.length(); i++) { body.bounds.push(results.bounds[i].same()); }
+        }
         const outermost: ScopeId = body.add_scope(ScopeKind::Body, Option::None, span);
         mut locals: [Option<LocalId>] = [];
         for (mut i: i64 = 0; i < owner.locals.length(); i++) { locals.push(Option::None); }
         mut loops: [Option<LoopId>] = [];
         for (mut i: u32 = 0; i < owner.loop_count; i++) { loops.push(Option::None); }
-        return ThirBuilder {
+        mut builder: ThirBuilder = ThirBuilder {
             ctx: ctx, arena: ctx.type_arena, program: program, owner: owner, results: results, decided: decided,
             holding: results, defaulted: TypeRef::invalid(), matched: TypeSubstitution::empty(),
             checker: TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver), body: body, locals: locals, loops: loops, given: [],
             block: outermost, temporaries: outermost, inside: ctx.intern_table.shown(ctx.defs.path_of(owner.item.definition)),
             caller_location: Option::None,
         };
+        builder.body.result = builder.standing_type(result);
+        return builder;
     }
 
     private static function(ctx: mut CompilationContext*, program: &HirProgram, decided: &HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>,
@@ -147,7 +154,7 @@ type struct ThirBuilder {
     /// Add the expression `kind`, written at `span`.
     add(mut &this, kind: ThirExpressionKind, value_type: TypeRef, span: SourceSpan) -> ExpressionId {
         return this.body.add_expression(ThirExpression {
-            kind: kind, value_type: this.arena.concrete(value_type), span: span, scope: this.temporaries,
+            kind: kind, value_type: this.standing_type(value_type), span: span, scope: this.temporaries,
         });
     }
 
@@ -160,15 +167,15 @@ type struct ThirBuilder {
     /// `ty`, which the tables say, as it is where the code being built
     /// stands.
     decided_type(&this, ty: TypeRef) -> TypeRef {
-        if (!this.defaulted.is_valid()) { return this.arena.concrete(ty); }
-        return this.arena.concrete(StructShape::of(this.ctx, this.defaulted).unwrap().as_given(this.ctx, ty));
+        if (!this.defaulted.is_valid()) { return this.standing_type(ty); }
+        return this.standing_type(StructShape::of(this.ctx, this.defaulted).unwrap().as_given(this.ctx, ty));
     }
 
-    /// `ty`, of something declared outside the arms of each `static match`
-    /// being built, as it is in them.
-    matched_type(&this, ty: TypeRef) -> TypeRef {
-        if (this.matched.params.is_empty()) { return ty; }
-        return this.arena.concrete(this.ctx.type_resolver.apply_reduced(&this.matched, ty));
+    /// `ty` as the bounds of the body and the arms of each `static match`
+    /// being built say it is.
+    standing_type(&this, ty: TypeRef) -> TypeRef {
+        const given: TypeRef = if (this.body.bounds.is_empty()) { ty } else { this.ctx.type_resolver.as_bounds_give(&this.body.bounds, ty) };
+        return this.arena.concrete(if (this.matched.params.is_empty()) { given } else { this.ctx.type_resolver.apply_reduced(&this.matched, given) });
     }
 
     /// The type the check gave `id`.
@@ -192,7 +199,7 @@ type struct ThirBuilder {
             _                    => { written.name }
         };
         const made: LocalId = this.body.add_local(ThirLocal {
-            name: name, kind: kind, local_type: this.arena.concrete(local_type), mutable: mutable, scope: this.block, span: span,
+            name: name, kind: kind, local_type: this.standing_type(local_type), mutable: mutable, scope: this.block, span: span,
             name_span: written.span, value_point: SourceSpan::none(),
         });
         this.locals[local.index as i64] = Option::Some(made);
@@ -208,7 +215,7 @@ type struct ThirBuilder {
     }
 
     local_place(mut &this, local: LocalId, span: SourceSpan) -> ExpressionId {
-        return this.add(ThirExpressionKind::Local(local), this.matched_type(this.body.local(local).local_type), span);
+        return this.add(ThirExpressionKind::Local(local), this.body.local(local).local_type, span);
     }
 
     /// Start a scope for temporaries inside the current one; the one to go
@@ -278,14 +285,11 @@ type struct ThirBuilder {
         return if (this.type_of(value) == gives) { value } else { this.add(ThirExpressionKind::Convert(value, conversion), gives, span) };
     }
 
-    /// Whether a type of this kind is one that only an argument says.
-    private is_unknown(&this, kind: TypeKind) -> boolean { return kind == TypeKind::GenericParam || kind == TypeKind::AssocProjection; }
-
     /// `held`, an operand or a value written `as` a `wanted`, read and
     /// converted to one.
     converted(mut &this, held: ExpressionId, wanted: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
         const from: TypeRef = this.type_of(held);
-        const to: TypeRef = this.arena.concrete(wanted);
+        const to: TypeRef = this.standing_type(wanted);
         const source: TypeKind = this.arena.kind_of(from);
         const target: TypeKind = this.arena.kind_of(to);
         if (from == to || source == TypeKind::Never || target == TypeKind::Void || target == TypeKind::Unit) { return Result::Ok(this.read(held, span)); }
@@ -306,7 +310,12 @@ type struct ThirBuilder {
         }
         return match (Conversion::between(this.arena, from, to)) {
             Option::Some(conversion) => { Result::Ok(this.convert(held, conversion, to, span)) }
-            Option::None if (this.is_unknown(source) || this.is_unknown(target)) => { Result::Ok(this.convert(held, Conversion::OfParameter, to, span)) }
+            // What is converted is a number or an address, whatever the
+            // parameter stands for.
+            Option::None if (Conversion::is_of_argument(source) || Conversion::is_of_argument(target)) => {
+                const value: ExpressionId = if (this.body.expression(held).kind.is_place()) { this.add(ThirExpressionKind::Copy(held), from, span) } else { held };
+                Result::Ok(this.add(ThirExpressionKind::Convert(value, Conversion::OfParameter), to, span))
+            }
             Option::None             => { this.unbuilt("conversion", span) }
         };
     }

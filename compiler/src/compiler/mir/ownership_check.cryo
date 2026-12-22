@@ -98,14 +98,14 @@ type struct OwnershipCheck {
         const block: &MirBlock = &this.body.blocks[index];
         this.walk.start(index, held);
         for (mut s: i64 = 0; s < block.statements.length(); s++) {
-            this.statement(&block.statements[s].kind, held, MirPoint { block: index, position: s });
+            this.statement(&block.statements[s].kind, held, index, s);
             this.walk.statement(held, index, s);
         }
-        this.terminator(&block.terminator.kind, held, MirPoint { block: index, position: block.statements.length() });
+        this.terminator(&block.terminator.kind, held, index, block.statements.length());
     }
 
-    private statement(mut &this, statement: &MirStatementKind, held: mut &Held, at: MirPoint) -> void {
-        this.operands(statement.operands(), held, at);
+    private statement(mut &this, statement: &MirStatementKind, held: mut &Held, block: i64, position: i64) -> void {
+        const at: MirPoint = this.operands(statement.operands(), held, block, position);
         match (statement) {
             MirStatementKind::Assign(place, value) => {
                 match (&value) {
@@ -128,22 +128,24 @@ type struct OwnershipCheck {
         }
     }
 
-    private terminator(mut &this, terminator: &MirTerminatorKind, held: mut &Held, at: MirPoint) -> void {
-        this.operands(terminator.operands(), held, at);
+    private terminator(mut &this, terminator: &MirTerminatorKind, held: mut &Held, block: i64, position: i64) -> void {
+        const at: MirPoint = this.operands(terminator.operands(), held, block, position);
         match (terminator) {
             MirTerminatorKind::Call(call) => { this.written(&call.destination, held, at); }
             _ => { }
         }
     }
 
-    private type_of(&this, place: &MirPlace) -> TypeRef { return this.body.type_of_place(this.ctx.type_arena, place); }
+    private type_of(&this, place: &MirPlace) -> TypeRef { return this.body.type_of_place(this.ctx, place); }
 
     // ---- Uses ----
 
-    /// Each of an instruction's operands is read after the ones before it
-    /// are moved.
-    private operands(mut &this, operands: MirOperands, held: mut &Held, at: MirPoint) -> void {
+    /// Each of the operands of the instruction at `position` of `block` is
+    /// read after the ones before it are moved.  Where it has read them all
+    /// is returned.
+    private operands(mut &this, operands: MirOperands, held: mut &Held, block: i64, position: i64) -> MirPoint {
         for (mut i: i64 = 0; i < operands.length(); i++) {
+            const at: MirPoint = MirPoint { block: block, position: position, operand: i };
             match (operands.at(i)) {
                 MirOperand::Copy(place) | MirOperand::Take(place) => { this.used(&place, PlaceUse::Read, held, at); }
                 MirOperand::Move(place) => {
@@ -154,6 +156,7 @@ type struct OwnershipCheck {
                 MirOperand::Constant(_) => { }
             }
         }
+        return MirPoint { block: block, position: position, operand: operands.length() };
     }
 
     /// The path that says whether the storage `place` starts in, as far as
@@ -230,6 +233,10 @@ type struct OwnershipCheck {
     }
 
     private search(&this, missing: MovePathId, at: MirPoint, around: boolean) -> Option<Absence> {
+        match (this.taken_by_operand(missing, this.operands_at(at.block, at.position), at.operand, around)) {
+            Option::Some(found) => { return Option::Some(found); }
+            Option::None        => { }
+        }
         mut seen: BitSet = BitSet::empty(this.body.blocks.length());
         mut pending: [MirPoint] = [at];
         for (mut next: i64 = 0; next < pending.length(); next++) {
@@ -248,7 +255,7 @@ type struct OwnershipCheck {
                 // only a loop goes back.
                 if ((b >= from.block && !around) || seen.contains(b) || !this.leads(b, from.block, missing)) { continue; }
                 seen.insert(b);
-                pending.push(MirPoint { block: b, position: this.body.blocks[b].statements.length() + 1 });
+                pending.push(MirPoint { block: b, position: this.body.blocks[b].statements.length() + 1, operand: 0 });
             }
         }
         return Option::None;
@@ -278,13 +285,30 @@ type struct OwnershipCheck {
 
     /// What the instruction there takes `missing` away by, if it does.
     private taken_by(&this, missing: MovePathId, block: i64, position: i64, around: boolean) -> Option<Absence> {
-        const ends: boolean = position == this.body.blocks[block].statements.length();
-        const operands: MirOperands = if (ends) {
-            this.body.blocks[block].terminator.kind.operands()
-        } else {
-            this.body.blocks[block].statements[position].kind.operands()
+        const operands: MirOperands = this.operands_at(block, position);
+        match (this.taken_by_operand(missing, operands, operands.length(), around)) {
+            Option::Some(found) => { return Option::Some(found); }
+            Option::None        => { }
+        }
+        if (position == this.body.blocks[block].statements.length()) { return Option::None; }
+        return match (&this.body.blocks[block].statements[position].kind) {
+            MirStatementKind::StorageLive(local) if (this.paths.covers(MovePaths::of_local(local), missing)) => {
+                Option::Some(Absence::Unset(local))
+            }
+            _ => { Option::None }
         };
-        for (mut i: i64 = operands.length() - 1; i >= 0; i--) {
+    }
+
+    /// The operands of the instruction at `position` of `block`.
+    private operands_at(&this, block: i64, position: i64) -> MirOperands {
+        const within: &MirBlock = &this.body.blocks[block];
+        return if (position == within.statements.length()) { within.terminator.kind.operands() } else { within.statements[position].kind.operands() };
+    }
+
+    /// The last of the first `count` of `operands` that takes `missing`
+    /// away, if one does.
+    private taken_by_operand(&this, missing: MovePathId, operands: MirOperands, count: i64, around: boolean) -> Option<Absence> {
+        for (mut i: i64 = count - 1; i >= 0; i--) {
             const taken: [MoveEffect] = this.paths.effects_of_operand(operands.at(i));
             for (mut e: i64 = 0; e < taken.length(); e++) {
                 const takes: boolean = match (taken[e]) {
@@ -295,13 +319,7 @@ type struct OwnershipCheck {
                 if (takes) { return Option::Some(Absence::Moved(operands.at(i).place().unwrap(), around)); }
             }
         }
-        if (ends) { return Option::None; }
-        return match (&this.body.blocks[block].statements[position].kind) {
-            MirStatementKind::StorageLive(local) if (this.paths.covers(MovePaths::of_local(local), missing)) => {
-                Option::Some(Absence::Unset(local))
-            }
-            _ => { Option::None }
-        };
+        return Option::None;
     }
 
     // ---- Names ----
@@ -346,7 +364,7 @@ type struct OwnershipCheck {
 
     private field_name(&this, place: &MirPlace) -> String {
         const last: i64 = place.projections.length() - 1;
-        const owner: Type* = this.ctx.type_arena.lookup(this.body.type_at(this.ctx.type_arena, place, last));
+        const owner: Type* = this.ctx.type_arena.lookup(this.body.type_at(this.ctx, place, last));
         return match (place.projections[last]) {
             MirProjection::Field(field) if (owner != null && owner.kind == TypeKind::Struct) => {
                 String::from(this.ctx.intern_table.shown(owner.as_struct().fields[field].decl_name()))
@@ -418,7 +436,7 @@ type struct OwnershipCheck {
             diagnostic = diagnostic.suggest(Suggestion::single(declared.value_point, " = <value>",
                 "give it a value where it is declared", Applicability::HasPlaceholders));
         }
-        const copied: boolean = this.ctx.is_copy(declared.local_type);
+        const copied: boolean = this.ctx.is_copy_given(&this.body.copied, declared.local_type);
         diagnostic = diagnostic.help(if (borrowed) {
             "a reference always names a value; give the variable one on every path first, or pass a raw pointer (`T*`) to a function that fills it"
         } else { if (copied) {

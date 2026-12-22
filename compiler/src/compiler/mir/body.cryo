@@ -9,7 +9,8 @@ import compiler::thir::body::{ BodyOwner };
 import compiler::thir::expression::{ ThirFunctionUse };
 import compiler::mir::instruction::{ MirFunction, MirOperand, MirPlace, MirProjection, MirStatement, MirTerminator, MirTerminatorKind };
 import compiler::resolver::symbol_str::{ SymbolStr };
-import compiler::types::{ TypeKind };
+import compiler::types::{ HeadBound, TypeKind };
+import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
@@ -159,6 +160,13 @@ type struct MirBody {
     blocks:         [MirBlock];
     source_scopes:  [MirSourceScope];
     variables:      [MirVariable];
+    /// Whether its types name type parameters.
+    is_open:        boolean;
+    /// The type parameters and associated types that are `Copy` in every
+    /// copy of it, by the bounds in scope.
+    copied:         [TypeRef];
+    /// The bounds on what a body over type parameters names.
+    bounds:         [HeadBound];
     /// The functions it uses at types, one for each use.
     uses:           [ThirFunctionUse];
     /// The lambdas written in it that capture nothing.
@@ -167,7 +175,7 @@ type struct MirBody {
     static new(owner: BodyOwner) -> MirBody {
         return MirBody {
             owner: owner, phase: MirPhase::Built, locals: [], argument_count: 0, variadic: Option::None,
-            blocks: [], source_scopes: [], variables: [], uses: [], nested: [],
+            blocks: [], source_scopes: [], variables: [], is_open: false, copied: [], bounds: [], uses: [], nested: [],
         };
     }
 
@@ -209,8 +217,9 @@ type struct MirBody {
 
     /// The type of what the first `steps` steps of `place` lead to.  Invalid
     /// where a step is one its place has no such part for.
-    type_at(&this, arena: TypeArena*, place: &MirPlace, steps: i64) -> TypeRef {
-        mut held: TypeRef = this.local(place.local).local_type;
+    type_at(&this, ctx: mut CompilationContext*, place: &MirPlace, steps: i64) -> TypeRef {
+        const arena: mut TypeArena* = ctx.type_arena;
+        mut held: TypeRef = if (place.seen_as.is_valid()) { place.seen_as } else { this.local(place.local).local_type };
         mut variant: Option<i64> = Option::None;
         for (mut i: i64 = 0; i < steps; i++) {
             const owner: Type* = arena.lookup(held);
@@ -227,23 +236,24 @@ type struct MirBody {
                     if (owner.kind != TypeKind::Enum || chosen < 0 || chosen >= owner.as_enum().variants.length()) { return TypeRef::invalid(); }
                     variant = Option::Some(chosen);
                 }
-                MirProjection::Dereference      => { held = arena.pointee_of(held); }
+                MirProjection::Dereference      => { held = arena.concrete(arena.pointee_of(held)); }
                 MirProjection::Index(_) | MirProjection::ConstantIndex(_) => {
                     if (owner.kind != TypeKind::Array) { return TypeRef::invalid(); }
                     held = arena.concrete(owner.as_array().element);
                 }
             }
+            if (!this.bounds.is_empty()) { held = arena.concrete(ctx.type_resolver.as_bounds_give(&this.bounds, held)); }
         }
         return held;
     }
 
-    type_of_place(&this, arena: TypeArena*, place: &MirPlace) -> TypeRef {
-        return this.type_at(arena, place, place.projections.length());
+    type_of_place(&this, ctx: mut CompilationContext*, place: &MirPlace) -> TypeRef {
+        return this.type_at(ctx, place, place.projections.length());
     }
 
-    type_of_operand(&this, arena: TypeArena*, operand: &MirOperand) -> TypeRef {
+    type_of_operand(&this, ctx: mut CompilationContext*, operand: &MirOperand) -> TypeRef {
         return match (operand) {
-            MirOperand::Copy(place) | MirOperand::Move(place) | MirOperand::Take(place) => { this.type_of_place(arena, &place) }
+            MirOperand::Copy(place) | MirOperand::Move(place) | MirOperand::Take(place) => { this.type_of_place(ctx, &place) }
             MirOperand::Constant(constant) => { constant.constant_type }
         };
     }

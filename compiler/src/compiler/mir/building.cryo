@@ -25,9 +25,8 @@ import compiler::mir::verifier::{ MirVerifier };
 import compiler::resolver::{ DefId };
 import compiler::thir::{ ItemBody, ThirProgram };
 import compiler::thir::body::{ ThirBody };
-import compiler::thir::expression::{ ThirExpressionKind };
 import compiler::thir::names::{ ProgramNames };
-import compiler::types::{ TypeRef };
+import compiler::types::{ TypeArena, TypeRef };
 import std::collections::string::{ String };
 
 type struct MirBuilding {
@@ -60,11 +59,15 @@ type struct MirBuilding {
     }
 
     private body(mut &this, item: &ItemBody) -> void {
-        if (item.is_open) { this.leave(&item.body, "type parameters"); return; }
         if (item.body.is_async || this.holds_future(&item.body)) { this.leave(&item.body, "a future"); return; }
-        if (MirBuilding::matches_statically(&item.body)) { this.leave(&item.body, "a static match"); return; }
+        // No copy of a generic body is made here, nor asked for.
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const was_open: boolean = arena.symbolic_no_demand_active;
+        arena.set_symbolic_no_demand(item.body.is_open);
         this.lay_out(&item.body);
-        match (MirBuilding::lower(this.ctx, &item.body)) {
+        const lowered: Option<MirBody> = MirBuilding::lower(this.ctx, &item.body);
+        arena.set_symbolic_no_demand(was_open);
+        match (lowered) {
             Option::Some(built) => {
                 match (this.ctx.options.emitted_form) {
                     EmittedForm::Mir => { this.text.append(MirPrinter::print(this.ctx, &built)); }
@@ -90,18 +93,6 @@ type struct MirBuilding {
         return false;
     }
 
-    /// Whether `source` or a lambda in it holds a `static match`.
-    private static matches_statically(source: ThirBody*) -> boolean {
-        for (mut i: i64 = 0; i < source.expressions.length(); i++) {
-            match (&source.expressions[i].kind) {
-                ThirExpressionKind::StaticMatch(_) => { return true; }
-                _                                  => { }
-            }
-        }
-        for (mut i: i64 = 0; i < source.nested.length(); i++) { if (MirBuilding::matches_statically(&source.nested[i])) { return true; } }
-        return false;
-    }
-
     private names_future(&this, named: TypeRef) -> boolean {
         const template: TypeRef = this.ctx.type_arena.inst_generic_base(named);
         const made: DefId = this.ctx.decl_index.registered_def(if (template.is_valid()) { template } else { named });
@@ -112,23 +103,15 @@ type struct MirBuilding {
         return false;
     }
 
-    /// Lay out every type a value of `source` has, and each one its addresses
-    /// lead to: what is built reads their parts.
+    /// Settle every type a value of `source` has: what is built reads their
+    /// parts.
     private lay_out(&this, source: ThirBody*) -> void {
-        this.settle(source.result);
-        for (mut i: i64 = 0; i < source.locals.length(); i++) { this.settle(source.locals[i].local_type); }
-        for (mut i: i64 = 0; i < source.expressions.length(); i++) { this.settle(source.expressions[i].value_type); }
-        for (mut i: i64 = 0; i < source.patterns.length(); i++) { this.settle(source.patterns[i].matched_type); }
-        for (mut i: i64 = 0; i < source.nested.length(); i++) { this.lay_out(&source.nested[i]); }
-    }
-
-    private settle(&this, held: TypeRef) -> void {
         const types: InstanceTypes = InstanceTypes { ctx: this.ctx };
-        mut reached: TypeRef = held;
-        while (reached.is_valid()) {
-            types.stored(reached);
-            reached = this.ctx.type_arena.pointee_of(reached);
-        }
+        types.settle(source.result);
+        for (mut i: i64 = 0; i < source.locals.length(); i++) { types.settle(source.locals[i].local_type); }
+        for (mut i: i64 = 0; i < source.expressions.length(); i++) { types.settle(source.expressions[i].value_type); }
+        for (mut i: i64 = 0; i < source.patterns.length(); i++) { types.settle(source.patterns[i].matched_type); }
+        for (mut i: i64 = 0; i < source.nested.length(); i++) { this.lay_out(&source.nested[i]); }
     }
 
     /// The MIR of `source`, checked, with its releases decided unless they

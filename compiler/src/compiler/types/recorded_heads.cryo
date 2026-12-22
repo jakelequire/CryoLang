@@ -11,6 +11,7 @@ import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::types::{ TypeKind };
 import compiler::types::compound::{ ObjectType };
 import compiler::ast::declaration::{ DeclarationNode };
+import compiler::types::generic::{ AssocProjectionType };
 import compiler::types::generic_registry::{ HeadBound, HeadTerms, TemplateEntry, TraitImplHead };
 import compiler::types::head_unifier::{ HeadUnifier };
 import compiler::types::resolver::{ TypeResolver };
@@ -64,6 +65,50 @@ implement struct TypeResolver {
             if (found.is_some()) { return found; }
         }
         return Option::None;
+    }
+
+    /// `ty` with each associated type an implementation or one of `bounds`
+    /// gives replaced by what it gives.  One that names itself through the
+    /// bounds is left where it is seen again.
+    as_bounds_give(&this, bounds: &[HeadBound], ty: TypeRef) -> TypeRef {
+        mut reached: TypeRef = this.reduce_projections(ty, false);
+        mut seen: [TypeRef] = [];
+        while (this.arena.contains_projection(reached)) {
+            mut named: [TypeRef] = [];
+            this.arena.projections_in(reached, &named);
+            mut given: TypeSubstitution = TypeSubstitution::empty();
+            for (mut i: i64 = 0; i < named.length(); i++) {
+                if (seen.contains(&named[i])) { continue; }
+                const held: TypeRef = this.associated_by_bound(bounds, named[i]);
+                if (!held.is_valid()) { continue; }
+                given.add(named[i], held);
+                seen.push(named[i]);
+            }
+            const next: TypeRef = this.reduce_projections(given.apply_without_demand(reached, this.arena), false);
+            if (next == reached) { break; }
+            reached = next;
+        }
+        return reached;
+    }
+
+    /// The type one of `bounds` on its base writes for the associated type
+    /// `projection`; invalid where none writes one.
+    private associated_by_bound(&this, bounds: &[HeadBound], projection: TypeRef) -> TypeRef {
+        const named: AssocProjectionType* = this.arena.lookup(projection).as_assoc_projection();
+        const declared_in: DefId = this.decl_index.def_of(named.owning_trait, this.arena);
+        if (!declared_in.is_valid()) { return TypeRef::invalid(); }
+        const position: i64 = this.trait_parameter_count(declared_in) + named.slot;
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            const bound: &HeadBound = &bounds[i];
+            if (bound.subject != named.base) { continue; }
+            mut written: [TypeRef] = [];
+            written.append(&bound.trait_arguments);
+            written.append(&bound.associated);
+            const along: [TypeRef] = this.recorded_arguments_to(bound.definition, &written, bound.subject, declared_in);
+            if (along.length() <= position || !AssocProjectionType::arguments_agree(&along, &named.trait_args)) { continue; }
+            if (along[position].is_valid() && along[position] != projection) { return along[position]; }
+        }
+        return TypeRef::invalid();
     }
 
     /// The arguments the trait `trait_def`, given `arguments` for its own

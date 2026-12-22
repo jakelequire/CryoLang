@@ -64,7 +64,8 @@ implement struct MirBuilder {
             ThirExpressionKind::Copy(place)        => { this.place(place, false); }
             ThirExpressionKind::Move(place)        => { this.place(place, false); }
             ThirExpressionKind::Convert(value, _)  => { this.effect(value); }
-            ThirExpressionKind::StaticMatch(_) | ThirExpressionKind::Await(_) => { this.left_to_copies(); }
+            ThirExpressionKind::StaticMatch(choice) => { this.static_choice(&choice, &Option::<MirPlace>::None); }
+            ThirExpressionKind::Await(_)           => { this.left_to_futures(); }
             _ => { }
         }
     }
@@ -88,6 +89,7 @@ implement struct MirBuilder {
             ThirExpressionKind::Block(block)  => { this.block(&block, &Option::Some(place)); }
             ThirExpressionKind::If(choice)    => { this.choose(&choice, &Option::Some(place)); }
             ThirExpressionKind::Match(choice) => { this.match_of(&choice, &Option::Some(place)); }
+            ThirExpressionKind::StaticMatch(choice) => { this.static_choice(&choice, &Option::Some(place)); }
             ThirExpressionKind::Call(call)    => { this.call(&call, node.value_type, place); }
             _ => {
                 const value: MirRvalue = this.rvalue(id);
@@ -98,7 +100,7 @@ implement struct MirBuilder {
 
     /// Give `local` the value of `id`, to be released with `scope`.
     give(mut &this, local: MirLocalId, id: ExpressionId, scope: ScopeId) -> void {
-        if (!this.ctx.needs_release(this.body.local(local).local_type)) {
+        if (!this.needs_release(this.body.local(local).local_type)) {
             this.into(MirPlace::of(local), id);
             return;
         }
@@ -106,7 +108,8 @@ implement struct MirBuilder {
         // being whole, and a panic there releases it too.
         const node: &ThirExpression = this.expression(id);
         const ends_scopes: boolean = !this.is_open(node.scope) || match (&node.kind) {
-            ThirExpressionKind::Block(_) | ThirExpressionKind::If(_) | ThirExpressionKind::Match(_) => { true }
+            ThirExpressionKind::Block(_) | ThirExpressionKind::If(_) | ThirExpressionKind::Match(_)
+            | ThirExpressionKind::StaticMatch(_) => { true }
             _ => { false }
         };
         if (ends_scopes) { this.schedule(scope, ScheduledKind::ReleaseOnUnwind(local)); }
@@ -132,7 +135,7 @@ implement struct MirBuilder {
     /// What `place` holds, read: copied when its type is `Copy`, else moved
     /// out.
     read(&this, place: MirPlace, held: TypeRef) -> MirOperand {
-        return if (this.ctx.is_copy(held)) { MirOperand::Copy(place) } else { MirOperand::Move(place) };
+        return if (this.ctx.is_copy_given(&this.body.copied, held)) { MirOperand::Copy(place) } else { MirOperand::Move(place) };
     }
 
     /// What stands for a value of type `held`, which has none or only `()`.
@@ -192,7 +195,7 @@ implement struct MirBuilder {
         const scope: ScopeId = this.expression(id).scope;
         const made: MirLocalId = this.temporary(held, scope);
         this.assign(MirPlace::of(made), MirRvalue::Use(value));
-        if (this.ctx.needs_release(held)) { this.schedule(scope, ScheduledKind::Release(MirPlace::of(made))); }
+        if (this.needs_release(held)) { this.schedule(scope, ScheduledKind::Release(MirPlace::of(made))); }
         return this.read(MirPlace::of(made), held);
     }
 
@@ -240,21 +243,20 @@ implement struct MirBuilder {
                 }
             }
             ThirExpressionKind::New(made)             => { this.allocation(&made, node.value_type) }
-            ThirExpressionKind::StaticMatch(_) | ThirExpressionKind::Await(_) => { this.left_to_copies() }
+            ThirExpressionKind::Await(_)              => { this.left_to_futures() }
             _                                        => { MirRvalue::Use(this.operand(id, false)) }
         };
     }
 
-    /// A body with type parameters, or one that runs as a future, has no MIR
-    /// as it is written.
-    private left_to_copies(&this) -> never { panic("a `static match` or an `await` reached MIR", intrinsics::location()); }
+    /// A body that runs as a future has no MIR as it is written.
+    private left_to_futures(&this) -> never { panic("an `await` reached MIR", intrinsics::location()); }
 
     /// A struct from its fields' values, evaluated in the order written.
     private struct_value(mut &this, fields: &[FieldValue], struct_type: TypeRef) -> MirRvalue {
         mut written: [ExpressionId] = [];
         for (mut i: i64 = 0; i < fields.length(); i++) { written.push(fields[i].value); }
         const values: [MirOperand] = this.operands(&written, false);
-        const owner: Type* = this.arena.lookup(struct_type);
+        const owner: Type* = this.arena.lookup(this.arena.concrete(struct_type));
         if (owner.kind == TypeKind::Struct && owner.as_struct().is_union && fields.length() == 1) {
             return MirRvalue::Aggregate(MirAggregateKind::UnionField(fields[0].field), values);
         }
@@ -314,7 +316,7 @@ implement struct MirBuilder {
     /// wait for, and a pointer to it is good until the block ends.
     private last_scope(&this, id: ExpressionId) -> ScopeId {
         const scope: ScopeId = this.expression(id).scope;
-        if (this.ctx.needs_release(this.type_of(id))) { return scope; }
+        if (this.needs_release(this.type_of(id))) { return scope; }
         const written: &ThirScope = this.source.scope(scope);
         return match (written.kind) {
             ScopeKind::Statement => { written.parent.unwrap_or(scope) }
