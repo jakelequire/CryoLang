@@ -24,6 +24,7 @@ import compiler::mir::instance::{ MirInstance };
 import compiler::mir::instances::{ InstanceOfWritten, InstanceSource, MirInstances, WaitingInstance };
 import compiler::mir::move_paths::{ MovePaths };
 import compiler::mir::ownership_check::{ OwnershipCheck };
+import compiler::mir::optimization::{ MirOptimization };
 import compiler::mir::printer::{ MirPrinter };
 import compiler::mir::used_types;
 import compiler::mir::uses;
@@ -113,20 +114,26 @@ type struct MirBuilding {
             written = Option::Some(found);
         }
         mut accepted: boolean = true;
-        for (mut i: i64 = 0; i < sources.length(); i++) { accepted = MirBuilding::settle(this.ctx, sources[i], bodies[i]) && accepted; }
-        arena.set_symbolic_no_demand(was_open);
-        if (!accepted) {
-            for (mut i: i64 = 0; i < sources.length(); i++) { this.ctx.mir_bodies.drop_written(sources[i]); }
-            return;
-        }
-        for (mut i: i64 = 0; i < bodies.length(); i++) { this.write(bodies[i]); }
-        match (written) {
-            Option::Some(instance) => {
-                if (this.instances.judge_types(&instance)) { this.instances.ask_for_uses(&instance); }
-                this.keep(source, instance);
+        for (mut i: i64 = 0; i < sources.length(); i++) { accepted = MirBuilding::settle_ownership(this.ctx, sources[i], bodies[i]) && accepted; }
+        if (accepted) {
+            // A type is refused wherever a body has a local of it, so they
+            // are judged before a pass takes out the ones nothing reads.
+            match (&written) {
+                Option::Some(instance) if (this.instances.judge_types(&instance)) => { this.instances.ask_for_uses(&instance); }
+                _                                                                 => { }
             }
-            Option::None           => { }
+            for (mut i: i64 = 0; i < bodies.length(); i++) {
+                MirBuilding::finish(this.ctx, bodies[i]);
+                this.write(bodies[i]);
+            }
+            match (written) {
+                Option::Some(instance) => { this.keep(source, instance); }
+                Option::None           => { }
+            }
+        } else {
+            for (mut i: i64 = 0; i < sources.length(); i++) { this.ctx.mir_bodies.drop_written(sources[i]); }
         }
+        arena.set_symbolic_no_demand(was_open);
     }
 
     /// The body built from `source`, held for its instances.
@@ -251,15 +258,16 @@ type struct MirBuilding {
     static lower(ctx: mut CompilationContext*, source: ThirBody*) -> Option<MirBody> {
         mut body: MirBody = MirBuilder::build(ctx, source);
         MirVerifier::check(ctx, &body);
-        return if (MirBuilding::settle(ctx, source, &body)) { Option::Some(body) } else { Option::None };
+        if (!MirBuilding::settle_ownership(ctx, source, &body)) { return Option::None; }
+        MirBuilding::finish(ctx, &body);
+        return Option::Some(body);
     }
 
-    /// Decide the releases of `body`, built from `source`, unless they are to
-    /// stay conditional; whether ownership refuses nothing in it.
-    private static settle(ctx: mut CompilationContext*, source: ThirBody*, body: mut MirBody*) -> boolean {
-        if (!MirBuilding::settle_ownership(ctx, source, body)) { return false; }
+    /// Run the passes the build asks for over `body`, whose ownership is
+    /// settled, and check what it has become.
+    private static finish(ctx: mut CompilationContext*, body: mut MirBody*) -> void {
+        if (ctx.options.optimizes_mir()) { MirOptimization::run(ctx, body); }
         if (!ctx.options.leaves_drops_conditional()) { MirVerifier::check(ctx, body); }
-        return true;
     }
 
     /// Report what ownership refuses in `body` and in the lambdas written in
