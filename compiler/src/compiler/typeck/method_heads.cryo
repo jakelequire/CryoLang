@@ -1,0 +1,183 @@
+/// What the type parameters of a method's declaration stand for on the type
+/// of the value it is called on: those of the implementation that writes it,
+/// and those of the trait that does, with `This`.
+///
+/// Each answer is read off what the declaration stages recorded of the
+/// method's entry and of the implementation's head.  The check of a call asks
+/// them of types that may name parameters of the body, and whoever runs a body
+/// asks them of the types it is run at.
+
+namespace compiler::typeck::method_heads;
+
+import compiler::declarations::{ ItemScope };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::ids::{ OwnerId };
+import compiler::hir::item::{ HirItemKind };
+import compiler::hir::program::{ HirOwner, HirProgram };
+import compiler::resolver::decl_index::{ MethodSubject, OverloadId };
+import compiler::resolver::res::{ DefId };
+import compiler::types::{ TypeKind };
+import compiler::types::arena::{ TypeArena };
+import compiler::types::generic_registry::{ HeadBound };
+import compiler::types::head_unifier::{ HeadUnifier };
+import compiler::types::resolver::{ ResolutionContext };
+import compiler::types::trait_checker::{ TraitChecker };
+import compiler::types::type_ref::{ TypeRef };
+
+type struct MethodHeads {
+    ctx:     mut CompilationContext*;
+    program: &HirProgram;
+    traits:  TraitChecker;
+
+    static new(ctx: mut CompilationContext*, program: &HirProgram) -> MethodHeads {
+        return MethodHeads {
+            ctx: ctx, program: program,
+            traits: TraitChecker::new(ctx.type_arena, ctx.generic_registry, ctx.intern_table, ctx.diagnostics, ctx.type_resolver),
+        };
+    }
+
+    /// The item `definition` is of; none where it is of none.
+    owner_defining(&this, definition: DefId) -> Option<&HirOwner> {
+        if (!definition.is_valid()) { return Option::None; }
+        return match (this.program.owner_of(this.ctx.defs.table_key(definition))) {
+            Option::Some(id) => { Option::Some(this.program.owner(id)) }
+            Option::None     => { Option::None }
+        };
+    }
+
+    /// The implementation that writes the method `entry`; none for one a
+    /// type or a trait writes.
+    written_by(&this, entry: OverloadId) -> Option<OwnerId> {
+        const holder: OwnerId = match (this.program.owner_of(this.ctx.defs.table_key(this.ctx.decl_index.entry_definition(entry)))) {
+            Option::Some(id) => {
+                match (this.program.holder_of(id)) {
+                    Option::Some(found) => { found }
+                    Option::None        => { return Option::None; }
+                }
+            }
+            Option::None     => { return Option::None; }
+        };
+        return match (&this.program.owner(holder).item.kind) {
+            HirItemKind::Implementation(_) => { Option::Some(holder) }
+            _                              => { Option::None }
+        };
+    }
+
+    /// The arguments its implementation gives the trait of the method
+    /// `entry`; none for a method of no trait.
+    head_arguments(&this, entry: OverloadId) -> [TypeRef] {
+        mut arguments: [TypeRef] = [];
+        match (this.ctx.decl_index.entry_trait_arguments(entry)) {
+            Option::Some(given) => { arguments.append(given); }
+            Option::None        => { }
+        }
+        return arguments;
+    }
+
+    /// What the parameters of what declares the method `entry` stand for on
+    /// a value of type `value`, its trait at the arguments `asked`; none
+    /// where it is not written for those.
+    head_of(&this, entry: OverloadId, value: TypeRef, asked: &[TypeRef]) -> Option<HeadUnifier> {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const subject: &MethodSubject = match (this.ctx.decl_index.method_subject(entry)) {
+            Option::Some(recorded) => { recorded }
+            Option::None           => { return Option::None; }
+        };
+        const arguments: [TypeRef] = this.head_arguments(entry);
+        mut variables: [TypeRef] = [];
+        arena.generic_params_in(subject.written_for, &variables);
+        for (mut i: i64 = 0; i < arguments.length(); i++) { arena.generic_params_in(arguments[i], &variables); }
+        // `T` of `implement<I, T> trait Iterator<T> for Adapter<I> where
+        // I: Iterator<T>` is what `I` yields.
+        const bounds: [HeadBound] = this.holder_bounds(entry);
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            for (mut k: i64 = 0; k < bounds[i].associated.length(); k++) { arena.generic_params_in(bounds[i].associated[k], &variables); }
+        }
+        mut unifier: HeadUnifier = HeadUnifier::selecting(arena, &variables);
+        if (!unifier.unify(subject.written_for, value)) { return Option::None; }
+        for (mut i: i64 = 0; i < asked.length() && i < arguments.length(); i++) {
+            if (!unifier.unify(arguments[i], asked[i])) { return Option::None; }
+        }
+        mut is_open: boolean = false;
+        for (mut i: i64 = 0; i < variables.length(); i++) { if (unifier.is_open(variables[i])) { is_open = true; } }
+        if (is_open) { this.ctx.type_resolver.bind_associated_types(&bounds, &unifier); }
+        return Option::Some(unifier);
+    }
+
+    /// The where-clause of the implementation that writes the method `entry`;
+    /// empty for one a trait writes.
+    holder_bounds(&this, entry: OverloadId) -> [HeadBound] {
+        return match (this.written_by(entry)) {
+            Option::Some(holder) => {
+                const scope: ResolutionContext = ItemScope::within(this.ctx, this.program, holder);
+                this.ctx.type_resolver.written_bounds(this.program, this.program.owner(holder), &scope)
+            }
+            Option::None         => { [] }
+        };
+    }
+
+    /// The parameters the implementation that writes the method `entry`
+    /// lends it: those only its trait's arguments name, which `seen`, what
+    /// the others stand for, leaves open.  A default its trait writes is lent
+    /// none.
+    lent_parameters(&this, entry: OverloadId, seen: &HeadUnifier) -> [TypeRef] {
+        mut lent: [TypeRef] = [];
+        if (this.written_by(entry).is_none()) { return lent; }
+        mut named: [TypeRef] = [];
+        const arguments: [TypeRef] = this.head_arguments(entry);
+        for (mut i: i64 = 0; i < arguments.length(); i++) { this.ctx.type_arena.generic_params_in(arguments[i], &named); }
+        for (mut i: i64 = 0; i < named.length(); i++) {
+            if (!lent.contains(&named[i]) && !seen.bindings.get(named[i]).is_valid()) { lent.push(named[i]); }
+        }
+        return lent;
+    }
+
+    /// What the parameters lent to the method `entry` on a value of type
+    /// `value` stand for where its trait is at the arguments `asked`.
+    lent_at(&this, entry: OverloadId, value: TypeRef, asked: &[TypeRef]) -> [TypeRef] {
+        return match (this.head_of(entry, value, asked)) {
+            Option::Some(seen) => {
+                this.ctx.type_resolver.settled(&this.lent_parameters(entry, &this.head_of(entry, value, &[]).unwrap()), &seen)
+            }
+            Option::None       => { [] }
+        };
+    }
+
+    /// What `This` and the parameters of `trait_def` stand for where a bound
+    /// gives `subject` that trait at `arguments`.
+    as_required(&this, trait_def: DefId, subject: TypeRef, arguments: &[TypeRef]) -> HeadUnifier {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        mut seen: HeadUnifier = HeadUnifier::selecting(arena, &[]);
+        seen.bindings.add(arena.this_placeholder(this.ctx.intern("This")), subject);
+        match (this.owner_defining(trait_def)) {
+            Option::Some(declared) => {
+                mut scope: ResolutionContext = ResolutionContext::new("");
+                const parameters: [TypeRef] = this.ctx.type_resolver.bind_written_generics(declared.item.generics(), &scope);
+                for (mut i: i64 = 0; i < parameters.length() && i < arguments.length(); i++) {
+                    if (arguments[i].is_valid()) { seen.bindings.add(parameters[i], arguments[i]); }
+                }
+            }
+            Option::None => { }
+        }
+        return seen;
+    }
+
+    /// The arguments of its trait at which the implementation at `position`
+    /// of those for every type is one for `value`, those `asked` first; none
+    /// where it is not for it.
+    arguments_for_every_type(&this, position: i64, value: TypeRef, asked: &[TypeRef]) -> Option<[TypeRef]> {
+        const arena: TypeArena* = this.ctx.type_arena;
+        match (&this.ctx.generic_registry.blanket_heads[position].terms) {
+            Option::Some(terms) => {
+                // One for every type gives a reference what it refers to has.
+                if ((arena.kind_of(terms.subject) == TypeKind::Reference) != (arena.kind_of(value) == TypeKind::Reference)) { return Option::None; }
+                if (!this.traits.recorded_head_applies(&terms, asked, &[], value, 0)) { return Option::None; }
+                return match (this.ctx.type_resolver.head_bound_to(&terms, value, asked)) {
+                    Option::Some(unifier) => { Option::Some(this.ctx.type_resolver.settled(&terms.trait_arguments, &unifier)) }
+                    Option::None          => { Option::None }
+                };
+            }
+            Option::None => { return Option::None; }
+        }
+    }
+}

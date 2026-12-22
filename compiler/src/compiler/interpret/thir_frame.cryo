@@ -1,0 +1,631 @@
+/// One running THIR body: the storage of its locals, the scopes open in it
+/// and what each will do when it ends, and its statements and control.
+///
+/// A scope ends when what is inside it is done, however that ends: what it
+/// was given to do is done newest first - a release, the end of a
+/// temporary's storage, a store a statement left until its temporaries were
+/// gone.  A panic that unwinds does the releases and nothing else; a panic
+/// raised by one of them while another unwinds ends the program.
+
+namespace compiler::interpret::thir_frame;
+
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::interpret::machine::{ Located, Machine, MachineArgument, Operand };
+import compiler::interpret::memory::{ AccessFault, Address, AllocationKind, Scalar };
+import compiler::interpret::outcome::{ Stop, StopKind };
+import compiler::interpret::thir_interpreter::{ ThirArgument, ThirInstance, ThirInterpreter };
+import compiler::thir::body::{
+    BodyOwner, ExpressionId, LocalId, LocalKind, PatternId, ScopeId, ScopeKind, ThirBody, ThirPatternKind, ThirScope, ThirStatement,
+    ThirStatementKind
+};
+import compiler::thir::expression::{ ThirBlock, ThirExpression, ThirExpressionKind, ThirIf, ThirLoop, ThirReturn };
+import compiler::types::{ TypeKind, TypeRef };
+
+/// What a scope does when it ends.
+type enum Scheduled {
+    Release(Located);
+    /// A release only a panic unwinding does.
+    ReleaseOnUnwind(Located);
+    /// The storage of a temporary ends, by its allocation.
+    StorageEnd(i64);
+    /// The arguments a variadic call passed past the parameters are read no
+    /// more.
+    EndArguments(Address);
+    /// A value made for a place is stored there.
+    Store(Stored);
+}
+
+/// A store left until a statement's temporaries are gone: the value made,
+/// where it goes, and whether that releases what is there.
+type struct Stored {
+    value:     Address;
+    target:    Located;
+    displaces: boolean;
+}
+
+type struct OpenScope {
+    scope: ScopeId;
+    work:  [Scheduled];
+}
+
+type struct ThirFrame {
+    interpreter: mut ThirInterpreter*;
+    machine:     mut Machine*;
+    instance:    mut ThirInstance*;
+    body:        ThirBody*;
+    /// Where each local is, and none for one with no storage yet.
+    locals:      [Option<Address>];
+    open:        [OpenScope];
+    /// Where the result goes.
+    result:      Located;
+    /// What runs once a `return` has left every scope.
+    after:       Option<ExpressionId>;
+    /// The locals a value was taken from behind: a later store behind them
+    /// releases nothing it finds.
+    taken:       [LocalId];
+
+    static enter(interpreter: mut ThirInterpreter*, instance: mut ThirInstance*) -> ThirFrame {
+        mut locals: [Option<Address>] = [];
+        for (mut i: i64 = 0; i < instance.body.locals.length(); i++) { locals.push(Option::None); }
+        return ThirFrame {
+            interpreter: interpreter, machine: &interpreter.machine, instance: instance, body: instance.body, locals: locals,
+            open: [], result: Located { address: Address::null(), held: TypeRef::invalid() }, after: Option::None, taken: [],
+        };
+    }
+
+    /// Run the body, its parameters given `arguments`: its result where it
+    /// is a scalar, else written to `destination`.
+    run(mut &this, arguments: &[ThirArgument], destination: Option<Located>, span: SourceSpan) -> Result<Operand, Stop> {
+        const result_type: TypeRef = this.interpreter.settled(this.instance, this.body.result);
+        const cells: i64 = this.machine.layout.cells(result_type);
+        mut own: Option<i64> = Option::None;
+        this.result = match (destination) {
+            Option::Some(place) => { place }
+            Option::None        => {
+                const made: Address = this.machine.allocate(result_type, AllocationKind::Stack);
+                own = Option::Some(made.allocation);
+                Located { address: made, held: result_type }
+            }
+        };
+        const whole: ScopeId = ScopeId { index: 0 };
+        const at: SourceSpan = this.body.scopes[0].span;
+        this.open.push(OpenScope { scope: whole, work: [] });
+        if (this.machine.ctx.needs_release(result_type)) { this.schedule(whole, Scheduled::ReleaseOnUnwind(this.result)); }
+        mut parameters: [i64] = [];
+        mut started: Result<Operand, Stop> = this.bind(arguments, &parameters, span);
+        if (started.is_ok()) {
+            started = match (this.body.owner) {
+                BodyOwner::Global(_) => { this.into(this.result, this.body.value) }
+                _                    => { this.effect(this.body.value) }
+            };
+        }
+        mut returned: boolean = false;
+        const ended: Result<Operand, Stop> = match (this.close(started, at)) {
+            Result::Ok(value) => { Result::Ok(value) }
+            Result::Err(stop) => {
+                returned = stop.is_return();
+                const next: Result<Operand, Stop> = if (returned) { this.after_return(result_type, at) } else { Result::Err(stop) };
+                next
+            }
+        };
+        for (mut i: i64 = 0; i < parameters.length(); i++) { this.machine.memory.end(parameters[i]); }
+        ended?;
+        const is_global: boolean = match (this.body.owner) { BodyOwner::Global(_) => { true } _ => { false } };
+        if (cells > 0 && !returned && !is_global) {
+            return Result::Err(Machine::violation("a function returning a value ended without a `return`", span));
+        }
+        return match (own) {
+            Option::Some(allocation) => {
+                const value: Operand = if (cells == 0) { Operand::Nothing } else { Operand::Value(this.machine.load(this.result.address, span)?) };
+                this.machine.memory.end(allocation);
+                Result::Ok(value)
+            }
+            Option::None => { Result::Ok(Operand::Nothing) }
+        };
+    }
+
+    /// What runs once a `return` has made the result and left every scope,
+    /// with only the result to release should it panic.
+    private after_return(mut &this, result_type: TypeRef, at: SourceSpan) -> Result<Operand, Stop> {
+        const deferred: ExpressionId = match (this.after) {
+            Option::Some(found) => { found }
+            Option::None        => { return Result::Ok(Operand::Nothing); }
+        };
+        const whole: ScopeId = ScopeId { index: 0 };
+        this.open.push(OpenScope { scope: whole, work: [] });
+        if (this.machine.ctx.needs_release(result_type)) { this.schedule(whole, Scheduled::ReleaseOnUnwind(this.result)); }
+        const done: Result<Operand, Stop> = this.effect(deferred);
+        return this.close(done, at);
+    }
+
+    /// Give each parameter its argument: its own storage, released with
+    /// the body.  The arguments past the parameters are a variadic
+    /// function's list.
+    private bind(mut &this, arguments: &[ThirArgument], parameters: mut &[i64], span: SourceSpan) -> Result<Operand, Stop> {
+        const whole: ScopeId = ScopeId { index: 0 };
+        const declared: i64 = this.body.parameters.length();
+        for (mut i: i64 = 0; i < declared; i++) {
+            const local: LocalId = this.body.parameters[i];
+            const taken: TypeRef = this.interpreter.local_type(this.instance, local);
+            const place: Address = this.machine.allocate(taken, AllocationKind::Stack);
+            parameters.push(place.allocation);
+            this.locals[local.index as i64] = Option::Some(place);
+            this.write(Located { address: place, held: taken }, arguments[i].value, span)?;
+            if (this.machine.ctx.needs_release(taken)) { this.schedule(whole, Scheduled::Release(Located { address: place, held: taken })); }
+        }
+        for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
+            if (this.body.locals[i].kind != LocalKind::Arguments) { continue; }
+            mut rest: [MachineArgument] = [];
+            for (mut k: i64 = declared; k < arguments.length(); k++) {
+                match (arguments[k].value) {
+                    Operand::Value(value) => { rest.push(MachineArgument { value: value, argument_type: arguments[k].held }); }
+                    _ => { return Result::Err(Machine::violation("a variadic argument that is neither a number nor an address", span)); }
+                }
+            }
+            const list: Address = this.machine.allocate(this.machine.ctx.type_arena.get_va_list(), AllocationKind::Stack);
+            parameters.push(list.allocation);
+            this.locals[i] = Option::Some(list);
+            this.machine.begin_arguments(list, rest, span)?;
+            this.schedule(whole, Scheduled::EndArguments(list));
+        }
+        return Result::Ok(Operand::Nothing);
+    }
+
+    // ---- Nodes ----
+
+    node(&this, id: ExpressionId) -> &ThirExpression { return this.body.expression(id); }
+
+    /// The type of what `id` gives, at the instance's types.
+    type_of(&this, id: ExpressionId) -> TypeRef { return this.interpreter.expression_type(this.instance, id); }
+
+    // ---- Scopes ----
+
+    private is_open(&this, scope: ScopeId) -> boolean {
+        for (mut i: i64 = this.open.length() - 1; i >= 0; i--) {
+            if (this.open[i].scope == scope) { return true; }
+        }
+        return false;
+    }
+
+    /// Open `scope` unless it is open: whether it was opened.
+    open_unless_open(mut &this, scope: ScopeId) -> boolean {
+        if (this.is_open(scope)) { return false; }
+        this.open.push(OpenScope { scope: scope, work: [] });
+        return true;
+    }
+
+    /// Open `scope`.
+    enter(mut &this, scope: ScopeId) -> void { this.open.push(OpenScope { scope: scope, work: [] }); }
+
+    /// Where among the open scopes `scope` is: a scope no one opened ends
+    /// with the one around it.
+    private position_of(&this, scope: ScopeId) -> i64 {
+        for (mut i: i64 = this.open.length() - 1; i >= 0; i--) {
+            if (this.open[i].scope == scope) { return i; }
+        }
+        return match (this.body.scope(scope).parent) {
+            Option::Some(parent) => { this.position_of(parent) }
+            Option::None         => { 0 }
+        };
+    }
+
+    /// Have `scope` do `work` when it ends, before everything it holds.
+    schedule(mut &this, scope: ScopeId, work: Scheduled) -> void { this.open[this.position_of(scope)].work.push(work); }
+
+    /// Have `scope` do `work` when it ends, after everything it holds.
+    schedule_last(mut &this, scope: ScopeId, work: Scheduled) -> void { this.open[this.position_of(scope)].work.insert(0, work); }
+
+    /// The release of the value at `address` is someone else's from here on.
+    unschedule(mut &this, address: Address) -> void {
+        for (mut s: i64 = this.open.length() - 1; s >= 0; s--) {
+            for (mut w: i64 = this.open[s].work.length() - 1; w >= 0; w--) {
+                const found: boolean = match (&this.open[s].work[w]) {
+                    Scheduled::Release(place) => { place.address == address }
+                    _                         => { false }
+                };
+                if (found) {
+                    this.open[s].work.remove(w);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// End the innermost scope, `ended` being how what was inside it ended,
+    /// at `span`: how the scope ends.
+    close(mut &this, ended: Result<Operand, Stop>, span: SourceSpan) -> Result<Operand, Stop> {
+        const left: OpenScope = this.open.pop().unwrap();
+        mut made: Operand = Operand::Nothing;
+        mut stopped: Option<Stop> = Option::None;
+        mut unwinding: boolean = false;
+        match (ended) {
+            Result::Ok(value) => { made = value; }
+            Result::Err(stop) => {
+                unwinding = stop.unwinds();
+                if (unwinding) {
+                    if (!this.machine.ctx.options.unwinds()) { return Result::Err(stop.aborting()); }
+                } else if (!stop.is_jump()) {
+                    return Result::Err(stop);
+                }
+                stopped = Option::Some(stop);
+            }
+        }
+        for (mut w: i64 = left.work.length() - 1; w >= 0; w--) {
+            match (this.perform(&left.work[w], unwinding, span)) {
+                Result::Ok(_)     => { }
+                Result::Err(stop) => {
+                    if (!stop.unwinds()) { return Result::Err(stop); }
+                    if (unwinding || !this.machine.ctx.options.unwinds()) { return Result::Err(stop.aborting()); }
+                    unwinding = true;
+                    stopped = Option::Some(stop);
+                }
+            }
+        }
+        return match (stopped) {
+            Option::Some(stop) => { Result::Err(stop) }
+            Option::None       => { Result::Ok(made) }
+        };
+    }
+
+    /// Do what a scope was given to do.  Unwinding does only releases: a
+    /// store not made releases the value made for it.
+    private perform(mut &this, work: &Scheduled, unwinding: boolean, span: SourceSpan) -> Result<(), Stop> {
+        match (work) {
+            Scheduled::Release(place)         => { return this.interpreter.release(place.address, place.held, span); }
+            Scheduled::ReleaseOnUnwind(place) => {
+                if (unwinding) { return this.interpreter.release(place.address, place.held, span); }
+            }
+            Scheduled::StorageEnd(allocation) => { if (!unwinding) { this.machine.memory.end(allocation); } }
+            Scheduled::EndArguments(list)     => { if (!unwinding) { this.machine.memory.mark_moved(list, 1); } }
+            Scheduled::Store(stored) => {
+                if (unwinding) { return this.interpreter.release(stored.value, stored.target.held, span); }
+                return this.store(&stored, span);
+            }
+        }
+        return Result::Ok(());
+    }
+
+    /// Make the store `stored`: what the place held, where it is released,
+    /// is released after the new value is there.
+    private store(mut &this, stored: &Stored, span: SourceSpan) -> Result<(), Stop> {
+        const target: Located = stored.target;
+        const cells: i64 = this.machine.layout.cells(target.held);
+        if (!stored.displaces || !this.machine.memory.holds_any(target.address, cells)) {
+            return this.moved_in(target, stored.value, span);
+        }
+        const displaced: Address = this.machine.allocate(target.held, AllocationKind::Stack);
+        this.copied(displaced, target.address, cells, span)?;
+        this.machine.memory.mark_moved(target.address, cells);
+        this.moved_in(target, stored.value, span)?;
+        const released: Result<(), Stop> = this.interpreter.release(displaced, target.held, span);
+        this.machine.memory.end(displaced.allocation);
+        return released;
+    }
+
+    // ---- Storage ----
+
+    /// Copy `cells` cells from `source` to `target`.
+    copied(mut &this, target: Address, source: Address, cells: i64, span: SourceSpan) -> Result<(), Stop> {
+        if (cells == 0) { return Result::Ok(()); }
+        const fault: AccessFault = this.machine.memory.copy(target, source, cells);
+        if (!fault.is_none()) { return Result::Err(Machine::fault(fault, span)); }
+        return Result::Ok(());
+    }
+
+    /// Move the value at `source` into `target`: unless it is `Copy`,
+    /// `source` holds nothing afterwards.
+    moved_in(mut &this, target: Located, source: Address, span: SourceSpan) -> Result<(), Stop> {
+        const cells: i64 = this.machine.layout.cells(target.held);
+        this.copied(target.address, source, cells, span)?;
+        if (!this.machine.ctx.is_copy(target.held)) { this.machine.memory.mark_moved(source, cells); }
+        return Result::Ok(());
+    }
+
+    /// Put `value` in `target`: a scalar stored, an aggregate moved in from
+    /// where it was made.
+    write(mut &this, target: Located, value: Operand, span: SourceSpan) -> Result<Operand, Stop> {
+        match (value) {
+            Operand::Value(scalar) => {
+                if (this.machine.layout.cells(target.held) > 0) { this.machine.store(target.address, scalar, span)?; }
+            }
+            Operand::Place(source) => { this.moved_in(target, source, span)?; }
+            Operand::Nothing       => { }
+        }
+        return Result::Ok(Operand::Nothing);
+    }
+
+    /// Storage for a value of type `held` that `id` makes, released and
+    /// ended with its scope.
+    adopted(mut &this, id: ExpressionId, held: TypeRef) -> Located {
+        const made: Located = this.storage_for(id, held);
+        this.owned(id, made);
+        return made;
+    }
+
+    /// Storage for a value of type `held` that `id` makes, ended with its
+    /// scope.
+    storage_for(mut &this, id: ExpressionId, held: TypeRef) -> Located { return this.storage_until(this.node(id).scope, held); }
+
+    /// Storage for a value of type `held`, ended with `last`.
+    storage_until(mut &this, last: ScopeId, held: TypeRef) -> Located {
+        const place: Address = this.machine.allocate(held, AllocationKind::Stack);
+        this.schedule(last, Scheduled::StorageEnd(place.allocation));
+        return Located { address: place, held: held };
+    }
+
+    /// The scope that ends the storage of a temporary holding `id`'s value
+    /// for a place.  One that owns nothing has no release for its statement
+    /// to wait for, and a pointer to it is good until the block ends.
+    last_scope(&this, id: ExpressionId) -> ScopeId {
+        const scope: ScopeId = this.node(id).scope;
+        if (this.machine.ctx.needs_release(this.type_of(id))) { return scope; }
+        const written: &ThirScope = this.body.scope(scope);
+        return match (written.kind) {
+            ScopeKind::Statement => { written.parent.unwrap_or(scope) }
+            _                    => { scope }
+        };
+    }
+
+    /// The value `id` made at `made` is complete: released with its scope,
+    /// after the temporaries made before it are.
+    owned(mut &this, id: ExpressionId, made: Located) -> void {
+        if (this.machine.ctx.needs_release(made.held)) { this.schedule(this.node(id).scope, Scheduled::Release(made)); }
+    }
+
+    /// Storage for the local `local`, ended with its scope.
+    declare(mut &this, local: LocalId) -> Located {
+        const held: TypeRef = this.interpreter.local_type(this.instance, local);
+        const place: Address = this.machine.allocate(held, AllocationKind::Stack);
+        this.locals[local.index as i64] = Option::Some(place);
+        this.schedule(this.body.local(local).scope, Scheduled::StorageEnd(place.allocation));
+        return Located { address: place, held: held };
+    }
+
+    // ---- Statements and blocks ----
+
+    /// Evaluate `id` for what it does.
+    effect(mut &this, id: ExpressionId) -> Result<Operand, Stop> {
+        const opened: boolean = this.open_unless_open(this.node(id).scope);
+        mut done: Result<Operand, Stop> = Result::Ok(Operand::Nothing);
+        if (this.node(id).kind.is_place()) {
+            match (this.place(id)) {
+                Result::Ok(_)     => { }
+                Result::Err(stop) => { done = Result::Err(stop); }
+            }
+        } else {
+            done = this.value(id);
+        }
+        if (opened) { done = this.close(done, this.node(id).span); }
+        return match (done) {
+            Result::Ok(_)     => { Result::Ok(Operand::Nothing) }
+            Result::Err(stop) => { Result::Err(stop) }
+        };
+    }
+
+    private statement(mut &this, statement: &ThirStatement) -> Result<Operand, Stop> {
+        const opened: boolean = this.open_unless_open(statement.scope);
+        mut done: Result<Operand, Stop> = match (statement.kind) {
+            ThirStatementKind::Expression(expression) => { this.effect(expression) }
+            ThirStatementKind::Alias(name, source) => {
+                match (this.place(source)) {
+                    Result::Ok(place) => {
+                        this.locals[name.index as i64] = Option::Some(place.address);
+                        Result::Ok(Operand::Nothing)
+                    }
+                    Result::Err(stop) => { Result::Err(stop) }
+                }
+            }
+            ThirStatementKind::Let(pattern, initializer) => { this.declaration(pattern, initializer) }
+        };
+        if (opened) { done = this.close(done, statement.span); }
+        return done;
+    }
+
+    private declaration(mut &this, pattern: PatternId, initializer: Option<ExpressionId>) -> Result<Operand, Stop> {
+        match (&this.body.pattern(pattern).kind) {
+            ThirPatternKind::Binding(name, _) => {
+                const declared: Located = this.declare(name);
+                match (initializer) {
+                    Option::Some(value) => { this.into(declared, value)?; }
+                    Option::None        => { }
+                }
+                if (this.machine.ctx.needs_release(declared.held)) { this.schedule(this.body.local(name).scope, Scheduled::Release(declared)); }
+            }
+            _ => {
+                match (initializer) {
+                    Option::Some(value) => {
+                        const whole: Located = this.held_place(value)?;
+                        this.take_apart(pattern, whole)?;
+                    }
+                    Option::None => { }
+                }
+            }
+        }
+        return Result::Ok(Operand::Nothing);
+    }
+
+    /// Put the parts of `whole` in the locals `pattern` declares.  A struct
+    /// taken apart gives every field away, and its own destructor does not
+    /// run; a tuple releases what `_` leaves.
+    private take_apart(mut &this, pattern: PatternId, whole: Located) -> Result<(), Stop> {
+        const span: SourceSpan = this.body.pattern(pattern).span;
+        match (&this.body.pattern(pattern).kind) {
+            ThirPatternKind::Binding(name, _) => {
+                const declared: Located = this.declare(name);
+                const cells: i64 = this.machine.layout.cells(declared.held);
+                this.copied(declared.address, whole.address, cells, span)?;
+                if (!this.machine.ctx.is_copy(declared.held)) { this.machine.memory.mark_moved(whole.address, cells); }
+                if (this.machine.ctx.needs_release(declared.held)) { this.schedule(this.body.local(name).scope, Scheduled::Release(declared)); }
+            }
+            ThirPatternKind::Fields(parts) => {
+                for (mut i: i64 = 0; i < parts.length(); i++) {
+                    const part: Located = Located {
+                        address: whole.address + this.machine.layout.field_offset(whole.held, parts[i].field),
+                        held: this.machine.layout.field_type(whole.held, parts[i].field),
+                    };
+                    this.take_apart(parts[i].pattern, part)?;
+                }
+                if (this.machine.layout.kind_of(whole.held) == TypeKind::Struct) { this.unschedule(whole.address); }
+            }
+            _ => { }
+        }
+        return Result::Ok(());
+    }
+
+    /// A block, its value written to `destination` where it is wanted
+    /// there.
+    block(mut &this, block: &ThirBlock, destination: Option<Located>, span: SourceSpan) -> Result<Operand, Stop> {
+        match (block.kept) {
+            Option::Some(kept) => { this.enter(kept); }
+            Option::None       => { }
+        }
+        this.enter(block.scope);
+        mut done: Result<Operand, Stop> = Result::Ok(Operand::Nothing);
+        for (mut i: i64 = 0; i < block.statements.length() && done.is_ok(); i++) { done = this.statement(&block.statements[i]); }
+        if (done.is_ok()) {
+            match (block.value) {
+                Option::Some(value) => { done = this.branch(value, destination); }
+                Option::None        => { }
+            }
+        }
+        done = this.close(done, span);
+        if (block.kept.is_some()) { done = this.close(done, span); }
+        return done;
+    }
+
+    /// `id` as what a block, a branch or an arm gives.
+    branch(mut &this, id: ExpressionId, destination: Option<Located>) -> Result<Operand, Stop> {
+        return match (destination) {
+            Option::Some(place) => { this.into(place, id) }
+            Option::None        => { this.value(id) }
+        };
+    }
+
+    // ---- Control ----
+
+    /// Whether the condition `id` holds.  What it borrowed is released
+    /// before the branch it chooses.
+    condition(mut &this, id: ExpressionId) -> Result<boolean, Stop> {
+        const span: SourceSpan = this.node(id).span;
+        const opened: boolean = this.open_unless_open(this.node(id).scope);
+        mut done: Result<Operand, Stop> = this.value(id);
+        if (opened) { done = this.close(done, span); }
+        return match (done?) {
+            Operand::Value(Scalar::Boolean(holds)) => { Result::Ok(holds) }
+            _ => { Result::Err(Machine::violation("a condition that is no boolean", span)) }
+        };
+    }
+
+    choose(mut &this, choice: &ThirIf, destination: Option<Located>) -> Result<Operand, Stop> {
+        if (this.condition(choice.condition)?) { return this.branch(choice.then, destination); }
+        return match (choice.otherwise) {
+            Option::Some(other) => { this.branch(other, destination) }
+            Option::None        => { Result::Ok(Operand::Nothing) }
+        };
+    }
+
+    repeat(mut &this, repeated: &ThirLoop) -> Result<Operand, Stop> {
+        while (true) {
+            match (this.effect(repeated.body)) {
+                Result::Ok(_) => { }
+                Result::Err(stop) => {
+                    match (stop.kind) {
+                        StopKind::Break(left) if (left == repeated.id.index)    => { return Result::Ok(Operand::Nothing); }
+                        StopKind::Continue(left) if (left == repeated.id.index) => { }
+                        _                                                       => { return Result::Err(stop); }
+                    }
+                }
+            }
+            match (repeated.next) {
+                Option::Some(step) => { this.effect(step)?; }
+                Option::None       => { }
+            }
+        }
+        return Result::Ok(Operand::Nothing);
+    }
+
+    return_with(mut &this, leaving: &ThirReturn, span: SourceSpan) -> Result<Operand, Stop> {
+        match (leaving.value) {
+            Option::Some(result) => {
+                if (this.machine.layout.cells(this.result.held) > 0) { this.into(this.result, result)?; } else { this.effect(result)?; }
+            }
+            Option::None => { }
+        }
+        this.after = leaving.after;
+        return Result::Err(Stop::returning(span));
+    }
+
+    // ---- Assignment ----
+
+    /// `target = value`.  A value that displaces one to release is stored
+    /// once the statement's temporaries are gone, and the one it displaced
+    /// released after that.
+    assign(mut &this, id: ExpressionId, target: ExpressionId, value: ExpressionId) -> Result<Operand, Stop> {
+        const held: TypeRef = this.type_of(target);
+        const place: Located = this.place(target)?;
+        if (!this.machine.ctx.needs_release(held)) {
+            const made: Operand = this.value(value)?;
+            return this.write(place, made, this.node(id).span);
+        }
+        const scope: ScopeId = this.node(id).scope;
+        const staged: Located = Located { address: this.machine.allocate(held, AllocationKind::Stack), held: held };
+        this.into(staged, value)?;
+        const displaces: boolean = this.displaces(target) && !this.is_taken(target);
+        this.schedule_last(scope, Scheduled::Store(Stored { value: staged.address, target: place, displaces: displaces }));
+        this.schedule_last(scope, Scheduled::StorageEnd(staged.address.allocation));
+        return Result::Ok(Operand::Nothing);
+    }
+
+    /// Whether a store in the place `id` releases what was there: in a
+    /// local or a part of one, or through a reference.  What a pointer
+    /// reaches, a global and an element at a computed index are the
+    /// program's to look after.
+    private displaces(mut &this, id: ExpressionId) -> boolean {
+        return match (&this.node(id).kind) {
+            ThirExpressionKind::Index(_, _) | ThirExpressionKind::Global(_) => { false }
+            ThirExpressionKind::Field(whole, _)                             => { this.displaces(whole) }
+            ThirExpressionKind::Dereference(address, _)                     => { this.machine.layout.kind_of(this.type_of(address)) == TypeKind::Reference }
+            _                                                               => { true }
+        };
+    }
+
+    /// Note that the value at the place `id`, of type `held`, has another
+    /// owner.  Where that is behind a reference the bits stay, so no later
+    /// store behind the same local releases what it finds there.
+    note_taken(mut &this, id: ExpressionId, held: TypeRef) -> void {
+        if (!this.is_behind(id) || !this.machine.ctx.needs_release(held)) { return; }
+        match (this.root_of(id)) {
+            Option::Some(root) => { this.taken.push(root); }
+            Option::None       => { }
+        }
+    }
+
+    /// Whether the place `id` is reached through an address.
+    private is_behind(&this, id: ExpressionId) -> boolean {
+        return match (&this.node(id).kind) {
+            ThirExpressionKind::Dereference(_, _)                                     => { true }
+            ThirExpressionKind::Field(whole, _) | ThirExpressionKind::Index(whole, _) => { this.is_behind(whole) }
+            _                                                                         => { false }
+        };
+    }
+
+    private is_taken(&this, id: ExpressionId) -> boolean {
+        return match (this.root_of(id)) {
+            Option::Some(root) => { this.taken.contains(&root) }
+            Option::None       => { false }
+        };
+    }
+
+    /// The local `id` leads from: through the reference a method returns,
+    /// the one the method is called on.
+    root_of(&this, id: ExpressionId) -> Option<LocalId> {
+        return match (&this.node(id).kind) {
+            ThirExpressionKind::Local(root) => { Option::Some(root) }
+            ThirExpressionKind::Field(whole, _) | ThirExpressionKind::Index(whole, _) => { this.root_of(whole) }
+            ThirExpressionKind::Dereference(read, _) | ThirExpressionKind::Copy(read) | ThirExpressionKind::Move(read)
+            | ThirExpressionKind::Borrow(read, _) | ThirExpressionKind::Convert(read, _) => { this.root_of(read) }
+            ThirExpressionKind::Call(call) if (!call.arguments.is_empty()) => { this.root_of(call.arguments[0]) }
+            _ => { Option::None }
+        };
+    }
+}

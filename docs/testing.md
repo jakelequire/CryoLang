@@ -515,7 +515,8 @@ row, printed whatever the count.
   exit and its streams, as `run`'s judge the program's.  The interpreter's
   own tests are these: what a program prints when interpreted, and the
   line and exit code of each ending it reports (a violation, a construct
-  not covered, a panic).
+  not covered, a panic).  `arguments` carries the interpreter's options
+  too, before the file: `--front-end=hir` runs the program from its THIR.
 
   ```json
   { "outcome": "interpret", "arguments": ["main.cryo"], "expect": { "exit_code": 70 } }

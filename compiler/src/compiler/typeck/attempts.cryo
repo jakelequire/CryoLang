@@ -10,8 +10,8 @@ namespace compiler::typeck::attempts;
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::hir::ids::{ HirExpressionId };
 import compiler::resolver::{ DefId, FamilyOwner, LangItem, OverloadId };
-import compiler::typeck::{ BodyChecker, BoundPlace, CalledFunction, CheckedReceiver, EarlyReturn, MethodCandidate, TraitAnswer, TryRefusals };
-import compiler::types::{ TraitImplHead, TypeArena, TypeRef };
+import compiler::typeck::{ BodyChecker, BoundPlace, CalledFunction, CheckedReceiver, EarlyReturn, MethodCandidate, MethodHeads, TraitAnswer, TryRefusals };
+import compiler::types::{ HeadUnifier, TraitImplHead, TypeArena, TypeRef };
 
 /// What builds a function's return type from what a `?` stops with.
 type enum ResidualMethod {
@@ -56,7 +56,9 @@ implement struct BodyChecker {
         match (this.residual_method(residual)) {
             ResidualMethod::By(method) => {
                 if (!this.is_early_return_held(method, value, residual, span)) { return TypeRef::invalid(); }
-                this.results.early_returns.insert(id.index, EarlyReturn { split_into: flow, returned_by: CalledFunction::Declared(method) });
+                this.results.early_returns.insert(id.index, EarlyReturn {
+                    split_into: flow, returned_by: CalledFunction::Declared(method), lent: this.residual_lent(method, residual),
+                });
             }
             ResidualMethod::Waits => { return this.wait(id, "try"); }
             ResidualMethod::None  => {
@@ -66,6 +68,25 @@ implement struct BodyChecker {
         }
         this.call_by(id, &this.receiver_of(operand, given, value), &branch, &[]);
         return goes_on;
+    }
+
+    /// What `residual` gives the parameters of the implementation of
+    /// `method` that the type the body's function returns does not fix, in
+    /// the order of the parameters lent to the method.
+    private residual_lent(&this, method: OverloadId, residual: TypeRef) -> [TypeRef] {
+        mut lent: [TypeRef] = [];
+        const heads: MethodHeads = this.heads();
+        const alone: HeadUnifier = match (heads.head_of(method, this.returned, &[])) {
+            Option::Some(seen) => { seen }
+            Option::None       => { return lent; }
+        };
+        const given: HeadUnifier = match (heads.head_of(method, this.returned, &[residual])) {
+            Option::Some(seen) => { seen }
+            Option::None       => { return lent; }
+        };
+        const parameters: [TypeRef] = heads.lent_parameters(method, &alone);
+        for (mut i: i64 = 0; i < parameters.length(); i++) { lent.push(given.bindings.get(parameters[i])); }
+        return lent;
     }
 
     /// What builds the type the body's function returns from `residual`.
@@ -87,7 +108,7 @@ implement struct BodyChecker {
         if (!owner.is_valid()) { return ResidualMethod::Waits; }
         const entries: [OverloadId] = this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(owner), this.ctx.defs.leaf_of(method).spelling());
         for (mut i: i64 = 0; i < entries.length(); i++) {
-            if (this.ctx.decl_index.entry_trait(entries[i]) == builds && this.head_of(entries[i], this.returned, &[residual]).is_some()) {
+            if (this.ctx.decl_index.entry_trait(entries[i]) == builds && this.heads().head_of(entries[i], this.returned, &[residual]).is_some()) {
                 return ResidualMethod::By(entries[i]);
             }
         }

@@ -6,6 +6,7 @@
 namespace compiler::driver::compilation_context;
 
 import compiler::analysis::checked_program::{ CheckedProgram };
+import compiler::thir::{ ThirProgram };
 import compiler::diag;
 import compiler::driver::{ compile_mode, artifacts };
 import compiler::project::{ project_config };
@@ -34,7 +35,9 @@ import compiler::utils::log::{ Log, LogArea, LogLevel };
 import std::ffi::libc;
 import std::sys;
 import std::core::mem;
-import std::core::hash::{ Hasher };
+import std::core::hash::{ FnvHasher, Hasher };
+import std::collections::hashmap::{ HashMap };
+import std::alloc::allocator::{ GlobalAllocator };
 import compiler::diag::source_span::{ ProgramFileNames, SourceSpan };
 import std::fmt;
 import std::fmt::display::{ Display };
@@ -49,7 +52,7 @@ import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::renderer::{ DiagRenderer, RenderConfig };
 import compiler::diag::severity::{ Severity };
 import compiler::diag::sink::{ DiagnosticSink };
-import compiler::modules::module_graph::{ ModuleGraph, ModuleInfo, ModuleSpellingMatch };
+import compiler::modules::module_graph::{ ModuleGraph, ModuleInfo, ModuleKey, ModuleSpellingMatch };
 import compiler::project::build_manifest::{ Manifest };
 import compiler::project::project_config::{ ProjectConfig };
 import compiler::resolver::intern_table::{ InternTable };
@@ -432,8 +435,9 @@ public:
     /// specialization placed from another module, that template's module.
     /// None for a unit declaring no namespace.
     unit_module:       ModulePath;
-    /// How many closures the check on HIR has given a definition.
-    closure_count:     u32;
+    /// How many closures the check on HIR has given a definition, in each
+    /// module: a closure is numbered within its module.
+    closure_counts:    HashMap<ModuleKey, u32, GlobalAllocator, FnvHasher>;
 
     artifacts: mut PhaseArtifacts*;
 
@@ -458,6 +462,10 @@ public:
     /// the language server's questions; null in any other compilation, and
     /// where the names were refused.
     checked_program: mut CheckedProgram*;
+
+    /// The program with the THIR of its bodies, kept for the interpreter;
+    /// null in any other compilation.
+    thir_program: mut ThirProgram*;
 
     /// Every function body of the program, listed once monomorphization has
     /// placed each instance in its module; empty until then.
@@ -585,7 +593,7 @@ public:
             imported_headers:  [],
             entry_fn:          DefId::invalid(),
             unit_module:       ModulePath::none(),
-            closure_count:     0,
+            closure_counts:    HashMap::<ModuleKey, u32, GlobalAllocator, FnvHasher>::new(),
 
             artifacts:     artifacts,
             diagnostics:   diagnostics,
@@ -597,6 +605,7 @@ public:
             decl_index:    decls,
             resolutions:   new Resolutions::new(),
             checked_program: null,
+            thir_program:    null,
             bodies:        ProgramBodies::none(),
             ownership:     new OwnershipAnswers::new(arena, registry, intern),
             mir_bodies:    MirBodies::new(defs, decls),
@@ -1087,8 +1096,9 @@ public:
     /// Register the closure written at `span`, in the module being compiled,
     /// as a type no program names.
     register_closure(mut &this, span: SourceSpan) -> DefId {
-        const leaf: SymbolStr = this.intern(f"__Closure_{this.closure_count}".as_str());
-        this.closure_count += 1;
+        const count: mut &u32 = this.closure_counts.get_or_insert(this.unit_module.table_key(), 0);
+        const leaf: SymbolStr = this.intern(f"__Closure_{*count}".as_str());
+        *count += 1;
         return this.register_in_module(this.unit_module, leaf, DefKind::Type, span);
     }
 
@@ -1496,6 +1506,7 @@ implement trait Drop for struct CompilationContext {
         delete this.const_table;
         delete this.decl_index;
         if (this.checked_program != null) { delete this.checked_program; }
+        if (this.thir_program != null) { delete this.thir_program; }
         delete this.resolutions;
         delete this.module_graph;
         delete this.defs;

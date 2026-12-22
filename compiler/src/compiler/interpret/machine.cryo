@@ -22,12 +22,14 @@ import compiler::interpret::integer::{ IntegerKind, IntegerOperation, TrueValue 
 import compiler::interpret::layout::{ Layout };
 import compiler::interpret::memory::{ AccessFault, Address, AllocationKind, CellState, Element, Memory, Scalar };
 import compiler::interpret::outcome::{ Stop };
+import compiler::interpret::shared_handles::{ HandleCount, Release };
 import compiler::modules::module_graph::{ ModuleGraph };
 import compiler::passes::type_lowering::{ TypeLoweringPasses };
 import compiler::resolver::decl_index::{ OverloadId };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId, DefKey };
+import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::types::{ FloatKind, TypeKind };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::type_base::{ Type };
@@ -41,6 +43,14 @@ import std::core::hash::{ Hash };
 type struct Located {
     address: Address;
     held:    TypeRef;
+}
+
+/// What an expression evaluated to: a scalar, the place an aggregate value
+/// is in, or nothing (a `void` or unit expression).
+type enum Operand {
+    Value(Scalar);
+    Place(Address);
+    Nothing;
 }
 
 /// A place in the source and the function it is in, by where the compiler
@@ -90,6 +100,10 @@ type struct Machine {
     lists:        [ArgumentList];
     /// The last panic a call caught, for the runtime's accessors.
     caught:       Option<Stop>;
+    /// The live `Rc` handles pointing at each block (`shared_handles.cryo`).
+    handle_counts: [HandleCount];
+    /// The releases of an `Rc` handle running, the newest last.
+    releases:     [Release];
 
     /// A machine for the program analysed in `ctx`, stopping after
     /// `step_limit` steps.
@@ -101,7 +115,7 @@ type struct Machine {
             trace: ReleaseTrace { ctx: ctx }, output: String::new(), errors: String::new(), error_stream: Address::null(),
             steps: 0, step_limit: step_limit, random_state: 0,
             literals: HashMap::<u64, i64>::new(), locations: HashMap::<LocationKey, i64>::new(), globals: HashMap::<DefKey, i64>::new(),
-            lists: [], caught: Option::None,
+            lists: [], caught: Option::None, handle_counts: [], releases: [],
         };
     }
 
@@ -299,6 +313,21 @@ type struct Machine {
         };
     }
 
+    /// Make the growable array of type `t` at `place` one over the block
+    /// at `block`, holding `count` elements and no room for more: the
+    /// address, the length and the capacity are its first three members.
+    array_over(mut &this, place: Address, t: TypeRef, block: Address, count: i64, span: SourceSpan) -> Result<(), Stop> {
+        if (!this.layout.is_address(this.layout.field_type(t, 0)) || this.layout.cells(t) != 3) {
+            return Result::Err(Machine::not_covered("a growable array not laid out as its address, length and capacity", span));
+        }
+        this.store(place + this.layout.field_offset(t, 0), Scalar::Pointer(block), span)?;
+        for (mut member: i64 = 1; member <= 2; member++) {
+            const kind: IntegerKind = this.integer_of(this.layout.field_type(t, member), span)?;
+            this.store(place + this.layout.field_offset(t, member), Scalar::Integer(kind.reduce(count as u128), kind), span)?;
+        }
+        return Result::Ok(());
+    }
+
     // ---- Ownership ----
 
     /// Trace the destructor of a value of type `t` running for a release
@@ -307,9 +336,9 @@ type struct Machine {
         if (this.trace.covers(span)) { this.errors.append(this.trace.released(t).as_str()); }
     }
 
-    /// Trace entering `function_`.
-    trace_entry(mut &this, function_: FunctionDecl*) -> void {
-        if (this.trace.covers(function_.body.span)) { this.errors.append(this.trace.entered(function_).as_str()); }
+    /// Trace entering the function named `name`, whose body is at `body`.
+    trace_entry(mut &this, name: SymbolStr, body: SourceSpan) -> void {
+        if (this.trace.covers(body)) { this.errors.append(this.trace.entered(name, body).as_str()); }
     }
 
     /// Whether every part of the value of type `t` at `place` is there.

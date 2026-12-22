@@ -9,7 +9,7 @@ namespace compiler::declarations::layouts;
 import compiler::ast::{ LiteralKind };
 import compiler::declarations::instances::{ InstanceTypes };
 import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::hir::{ HirArray, HirExpressionId, HirExpressionKind, HirFieldValue, HirItemKind, HirModule, HirOwner, HirProgram };
+import compiler::hir::{ HirArray, HirExpressionId, HirExpressionKind, HirFieldValue, HirItemKind, HirModule, HirOwner, HirProgram, OwnerId };
 import compiler::passes::type_lowering::{ TypeLoweringPasses };
 import compiler::resolver::{ DefId };
 import compiler::resolver::const_table::{ ConstantValue, ConstEval, FoldedInteger, StaticForm };
@@ -17,6 +17,7 @@ import compiler::typeck::{ TypeckResults };
 import compiler::types::{ HirConstants, Type, TypeKind, TypeRef };
 import compiler::types::compound::{ ArrayType };
 import compiler::types::user_defined::{ StructType };
+import std::collections::hashmap::{ HashMap };
 
 type struct LayoutDeclarations {
     ctx:       mut CompilationContext*;
@@ -25,11 +26,7 @@ type struct LayoutDeclarations {
     constants: HirConstants;
 
     static run(ctx: mut CompilationContext*, program: &HirProgram, checked: &[TypeckResults]) -> void {
-        const instances: InstanceTypes = InstanceTypes { ctx: ctx };
-        const stage: LayoutDeclarations = LayoutDeclarations {
-            ctx: ctx, program: program, instances: instances,
-            constants: HirConstants::new(program, ctx.const_table, ctx.intern_table).with_layouts(instances),
-        };
+        const stage: LayoutDeclarations = LayoutDeclarations::of(ctx, program);
         const modules: &[HirModule] = program.modules();
         for (mut i: i64 = 0; i < modules.length(); i++) {
             for (mut k: i64 = 0; k < modules[i].items.length(); k++) { stage.lay_out(program.owner(modules[i].items[k])); }
@@ -39,6 +36,54 @@ type struct LayoutDeclarations {
             for (mut k: i64 = 0; k < modules[i].items.length(); k++) { stage.assertion(program.owner(modules[i].items[k])); }
         }
         for (mut i: i64 = 0; i < checked.length(); i++) { stage.global(&checked[i]); }
+    }
+
+    private static of(ctx: mut CompilationContext*, program: &HirProgram) -> LayoutDeclarations {
+        const instances: InstanceTypes = InstanceTypes { ctx: ctx };
+        return LayoutDeclarations {
+            ctx: ctx, program: program, instances: instances,
+            constants: HirConstants::new(program, ctx.const_table, ctx.intern_table).with_layouts(instances),
+        };
+    }
+
+    /// The globals whose values are computed before `main`, in the order
+    /// they are: a module's after those of the modules it depends on, and
+    /// each module's as declared.  A standard library one's is computed when
+    /// it is first reached: nothing a program sees tells the two apart.
+    static started(ctx: mut CompilationContext*, program: &HirProgram, checked: &[TypeckResults]) -> [DefId] {
+        const stage: LayoutDeclarations = LayoutDeclarations::of(ctx, program);
+        mut by_owner: HashMap<u32, i64> = HashMap::<u32, i64>::new();
+        for (mut i: i64 = 0; i < checked.length(); i++) { by_owner.insert(checked[i].owner.index, i); }
+        mut started: [DefId] = [];
+        const order: &[u32] = &ctx.module_graph.topo_order;
+        for (mut i: i64 = 0; i < order.length(); i++) {
+            if (ctx.module_graph.in_standard_library(ctx.module_graph.modules[order[i]].path())) { continue; }
+            const items: &[OwnerId] = match (program.module_at(order[i])) {
+                Option::Some(module_) => { &module_.items }
+                Option::None          => { continue; }
+            };
+            for (mut k: i64 = 0; k < items.length(); k++) {
+                match (by_owner.get(&items[k].index)) {
+                    Option::Some(position) if (!stage.starts_static(&checked[position])) => { started.push(program.owner(items[k]).item.definition); }
+                    _                                                                    => { }
+                }
+            }
+        }
+        return started;
+    }
+
+    /// Whether the global `results` is the check of starts from static data;
+    /// so does an item that is no global.
+    private starts_static(&this, results: &TypeckResults) -> boolean {
+        const owner: &HirOwner = this.program.owner(results.owner);
+        const initializer: HirExpressionId = match (&owner.item.kind) {
+            HirItemKind::Global(declared) if (declared.initializer.is_some()) => { declared.initializer.unwrap() }
+            _                                                                 => { return true; }
+        };
+        const recorded: TypeRef = this.ctx.decl_index.global_entry_of_def(owner.item.definition).type_ref;
+        const held: TypeRef = if (recorded.is_valid()) { recorded } else { results.type_of(initializer) };
+        const initial: StaticValue = StaticValue { stage: &this, owner: owner, results: results };
+        return initial.holds(initializer, held);
     }
 
     /// Lay out the type `owner` declares.  A generic one has a layout only as
@@ -80,11 +125,7 @@ type struct LayoutDeclarations {
                     Option::Some(effects) => { effects.thread_local }
                     Option::None          => { false }
                 };
-                if (!is_thread_local && !this.ctx.options.freestanding()) { return; }
-                const recorded: TypeRef = this.ctx.decl_index.global_entry_of_def(definition).type_ref;
-                const held: TypeRef = if (recorded.is_valid()) { recorded } else { results.type_of(initializer) };
-                const initial: StaticValue = StaticValue { stage: &this, owner: owner, results: results };
-                if (initial.holds(initializer, held)) { return; }
+                if ((!is_thread_local && !this.ctx.options.freestanding()) || this.starts_static(results)) { return; }
                 TypeLoweringPasses::refuse_computed_global(this.ctx, this.ctx.resolve_str(owner.item.name), is_thread_local,
                     owner.expression(initializer).span);
             }

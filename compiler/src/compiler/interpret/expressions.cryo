@@ -17,8 +17,8 @@ import compiler::diag::source_span::{ SourceSpan };
 import compiler::thir::expression::{ BinaryOperation, UnaryOperation };
 import compiler::interpret::float::{ FloatValue };
 import compiler::interpret::integer::{ IntegerKind, TrueValue };
-import compiler::interpret::interpreter::{ Flow, Interpreter, Operand };
-import compiler::interpret::machine::{ Machine };
+import compiler::interpret::interpreter::{ Flow, Interpreter };
+import compiler::interpret::machine::{ Machine, Operand };
 import compiler::interpret::memory::{ AccessFault, Address, AllocationKind, Scalar };
 import compiler::interpret::operations::{ Computed };
 import compiler::interpret::outcome::{ Stop };
@@ -450,7 +450,7 @@ implement struct Interpreter {
         const operation: BinaryOperation = this.operation_of(binary, op, span)?;
         const left: Operand = this.evaluate(binary.left)?;
         const right: Operand = this.evaluate(binary.right)?;
-        return Result::Ok(Operand::Value(this.binary_value(operation, left, binary.left.resolved_type, right, expression.resolved_type, span)?));
+        return Result::Ok(Operand::Value(this.machine.binary_value(operation, left, binary.left.resolved_type, right, expression.resolved_type, span)?));
     }
 
     /// The operation `operator` is between `binary`'s operands: an address
@@ -471,44 +471,6 @@ implement struct Interpreter {
             && this.machine.layout.kind_of(binary.right.resolved_type) == TypeKind::String
             && !ExpressionNode::is_null_literal(binary.left) && !ExpressionNode::is_null_literal(binary.right);
         return Result::Ok(if (strings) { operation.between_strings() } else { operation });
-    }
-
-    /// `left operation right`, both evaluated, `result` the expression's
-    /// type.
-    binary_value(mut &this, operation: BinaryOperation, left: Operand, left_type: TypeRef, right: Operand,
-                 result: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
-        match (left) {
-            Operand::Value(a) => {
-                return match (right) {
-                    Operand::Value(b) => { this.settled(this.machine.binary(operation, a, left_type, b, result, span)?, result, span) }
-                    _ => { Result::Err(Machine::violation("an operator whose right operand is no scalar", span)) }
-                };
-            }
-            Operand::Place(a) if (this.machine.layout.kind_of(left_type) == TypeKind::Enum
-                    && (operation == BinaryOperation::Equal || operation == BinaryOperation::NotEqual)) => {
-                // Two enum values compare by their variant numbers.
-                match (right) {
-                    Operand::Place(b) => {
-                        const same: boolean = this.machine.variant_of(a, span)? == this.machine.variant_of(b, span)?;
-                        return Result::Ok(Scalar::Boolean(same == (operation == BinaryOperation::Equal)));
-                    }
-                    _ => { }
-                }
-            }
-            _ => { }
-        }
-        return Result::Err(Machine::not_covered("an operator on aggregate values", span));
-    }
-
-    /// What an operator at type `t` gave; a true result that does not fit an
-    /// integer type panics where the build checks for it.
-    settled(&this, computed: Computed, t: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
-        return match (computed.overflow) {
-            Option::Some(message) if (this.machine.ctx.options.overflow_checks && this.machine.layout.kind_of(t) == TypeKind::Int) => {
-                Result::Err(Machine::panic(message, span))
-            }
-            _ => { Result::Ok(computed.value) }
-        };
     }
 
     /// `left = right`: the place first, then the value.  When the store
@@ -553,7 +515,7 @@ implement struct Interpreter {
         const place: Address = this.place_of(binary.left)?;
         const old: Scalar = this.machine.load(place, span)?;
         const right: Operand = this.evaluate(binary.right)?;
-        const value: Scalar = this.binary_value(this.operation_of(binary, base, span)?, Operand::Value(old), t, right, t, span)?;
+        const value: Scalar = this.machine.binary_value(this.operation_of(binary, base, span)?, Operand::Value(old), t, right, t, span)?;
         this.machine.store(place, value, span)?;
         return this.written(place, t, span);
     }
@@ -637,7 +599,7 @@ implement struct Interpreter {
                 Scalar::Float(_, kind) => { one = Scalar::Float(1.0, kind); }
                 _ => { }
             }
-            const updated: Scalar = this.settled(this.machine.binary(step, old, held, one, held, span)?, held, span)?;
+            const updated: Scalar = this.machine.settled(this.machine.binary(step, old, held, one, held, span)?, held, span)?;
             this.machine.store(place, updated, span)?;
             return Result::Ok(Operand::Value(if (unary.is_postfix) { old } else { updated }));
         }
@@ -652,7 +614,7 @@ implement struct Interpreter {
         // A negated literal (`-128` as an `i8`) is one literal, whose range
         // sema checked whole: no negation in it overflows.
         if (is_negative_numeric_literal_expr(expression)) { return Result::Ok(Operand::Value(computed.value)); }
-        return Result::Ok(Operand::Value(this.settled(computed, expression.resolved_type, span)?));
+        return Result::Ok(Operand::Value(this.machine.settled(computed, expression.resolved_type, span)?));
     }
 
     /// `value as T`.  Between integers: the value's two's-complement bits
@@ -700,7 +662,7 @@ implement struct Interpreter {
             this.initialize(place + this.machine.layout.field_offset(t, index), this.machine.layout.field_type(t, index), literal.field_inits[i].value)?;
         }
         this.complete_temporary(place);
-        this.count_made_handle(place, t, expression.span)?;
+        this.machine.count_made_handle(place, t, expression.span)?;
         return Result::Ok(Operand::Place(place));
     }
 
@@ -767,12 +729,6 @@ implement struct Interpreter {
                             element: TypeRef) -> Result<Operand, Stop> {
         const span: SourceSpan = expression.span;
         const t: TypeRef = expression.resolved_type;
-        if (!this.machine.layout.is_address(this.machine.layout.field_type(t, 0))
-                || !this.machine.layout.integer_kind(this.machine.layout.field_type(t, 1)).is_some()
-                || !this.machine.layout.integer_kind(this.machine.layout.field_type(t, 2)).is_some()
-                || this.machine.layout.cells(t) != 3) {
-            return Result::Err(Machine::not_covered("a growable array not laid out as its address, length and capacity", span));
-        }
         const cells: i64 = this.machine.layout.cells(element);
         const repeated: boolean = array.repeat_count_expr != null || array.repeat_count > 0;
         if (repeated && array.elements.length() != 1) {
@@ -807,11 +763,7 @@ implement struct Interpreter {
             }
         }
         const place: Address = this.temporary(t);
-        const length_kind: IntegerKind = this.machine.layout.integer_kind(this.machine.layout.field_type(t, 1)).unwrap();
-        const capacity_kind: IntegerKind = this.machine.layout.integer_kind(this.machine.layout.field_type(t, 2)).unwrap();
-        this.machine.store(place + this.machine.layout.field_offset(t, 0), Scalar::Pointer(block), span)?;
-        this.machine.store(place + this.machine.layout.field_offset(t, 1), Scalar::Integer(length_kind.reduce(count as u64), length_kind), span)?;
-        this.machine.store(place + this.machine.layout.field_offset(t, 2), Scalar::Integer(capacity_kind.reduce(count as u64), capacity_kind), span)?;
+        this.machine.array_over(place, t, block, count, span)?;
         return Result::Ok(Operand::Place(place));
     }
 

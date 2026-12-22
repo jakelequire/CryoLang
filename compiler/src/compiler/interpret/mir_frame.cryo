@@ -23,7 +23,6 @@ import compiler::mir::instruction::{
 };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
 import compiler::types::{ TypeKind };
-import compiler::types::user_defined::{ EnumType };
 import compiler::types::type_ref::{ TypeRef };
 import std::collections::string::{ String };
 import std::core::mem;
@@ -233,28 +232,14 @@ type struct MirFrame {
 
     /// The value of the integer `operand`.
     private number(mut &this, operand: &MirOperand, span: SourceSpan) -> Result<TrueValue, Stop> {
-        return MirFrame::true_value(this.scalar(operand, span)?, span);
-    }
-
-    private static true_value(number: Scalar, span: SourceSpan) -> Result<TrueValue, Stop> {
-        return match (number) {
-            Scalar::Integer(bits, kind) => { Result::Ok(TrueValue::of(kind, bits)) }
-            _                           => { Result::Err(Machine::no_integer_bits(number, "a number that is no integer", span)) }
-        };
-    }
-
-    private integer_of(&this, t: TypeRef, span: SourceSpan) -> Result<IntegerKind, Stop> {
-        return match (this.machine.layout.integer_kind(t)) {
-            Option::Some(kind) => { Result::Ok(kind) }
-            Option::None       => { Result::Err(Machine::violation("a number whose type is no integer", span)) }
-        };
+        return Machine::true_value(this.scalar(operand, span)?, span);
     }
 
     private constant(mut &this, constant: MirConstant, span: SourceSpan) -> Result<MirValue, Stop> {
         const held: TypeRef = constant.constant_type;
         const value: Scalar = match (constant.value) {
             MirConstantValue::Integer(number) => {
-                const kind: IntegerKind = this.integer_of(held, span)?;
+                const kind: IntegerKind = this.machine.integer_of(held, span)?;
                 Scalar::Integer(kind.reduce(number.bits()), kind)
             }
             MirConstantValue::Float(number) => {
@@ -264,7 +249,7 @@ type struct MirFrame {
                 }
             }
             MirConstantValue::Boolean(truth)       => { Scalar::Boolean(truth) }
-            MirConstantValue::Character(code)      => { Scalar::Integer(code as u128, this.integer_of(held, span)?) }
+            MirConstantValue::Character(code)      => { Scalar::Integer(code as u128, this.machine.integer_of(held, span)?) }
             MirConstantValue::String(text, length) => { Scalar::Pointer(this.machine.literal(text, length)) }
             MirConstantValue::Null                 => { Scalar::Pointer(Address::null()) }
             MirConstantValue::Unit                 => { return Result::Ok(MirValue::Nothing); }
@@ -302,7 +287,7 @@ type struct MirFrame {
             }
             MirRvalue::Discriminant(place) => {
                 const owner: Located = this.place(&place, span)?;
-                return Result::Ok(MirValue::One(this.tag(this.machine.variant_of(owner.address, span)?, owner.held, held, span)?));
+                return Result::Ok(MirValue::One(this.machine.tag(this.machine.variant_of(owner.address, span)?, owner.held, held, span)?));
             }
             MirRvalue::Aggregate(kind, operands) => { return this.aggregate(kind, &operands, held, span); }
             MirRvalue::Repeat(operand) => {
@@ -324,7 +309,7 @@ type struct MirFrame {
     }
 
     private count(&this, number: i64, held: TypeRef, span: SourceSpan) -> Result<MirValue, Stop> {
-        const kind: IntegerKind = this.integer_of(held, span)?;
+        const kind: IntegerKind = this.machine.integer_of(held, span)?;
         return Result::Ok(MirValue::One(Scalar::Integer(kind.reduce(number as u128), kind)));
     }
 
@@ -334,15 +319,6 @@ type struct MirFrame {
         const first: Scalar = this.scalar(left, span)?;
         const second: Scalar = this.scalar(right, span)?;
         return this.machine.binary(operation, first, left_type, second, result, span);
-    }
-
-    /// The tag the variant `variant` of the enum type `owner` declares, as a
-    /// number of type `held`.
-    private tag(&this, variant: i64, owner: TypeRef, held: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
-        const kind: IntegerKind = this.integer_of(held, span)?;
-        const declared: EnumType* = this.machine.layout.type_of(owner).as_enum();
-        const signed: IntegerKind = IntegerKind::new(64, true);
-        return Result::Ok(Scalar::Integer(kind.converted(signed, signed.reduce(declared.variants[variant].tag_value as u128)), kind));
     }
 
     private converted(mut &this, value: MirValue, from: TypeRef, conversion: Conversion, to: TypeRef, span: SourceSpan) -> Result<MirValue, Stop> {
@@ -358,13 +334,13 @@ type struct MirFrame {
                             _ => { Result::Err(Machine::violation("a trait object's address asked of a value that is none", span)) }
                         }
                     }
-                    Conversion::IntegerToEnum => { this.variant_tagged(scalar, to, span) }
+                    Conversion::IntegerToEnum => { Result::Ok(MirValue::Run([MirFrame::variant_cell(this.machine.variant_tagged(scalar, to, span)?)])) }
                     Conversion::Address       => {
                         const layout: &Layout = &this.machine.layout;
                         if (layout.kind_of(layout.pointee(from)) == TypeKind::Object && layout.kind_of(layout.pointee(to)) == TypeKind::Pointer) {
                             return Result::Err(Machine::not_covered("a trait object read as the two words it is made of", span));
                         }
-                        this.forget_pointee(scalar, from, to);
+                        this.machine.forget_pointee(scalar, from, to);
                         Result::Ok(MirValue::One(this.machine.cast(scalar, from, to, span)?))
                     }
                     _ => { Result::Ok(MirValue::One(this.machine.cast(scalar, from, to, span)?)) }
@@ -374,7 +350,7 @@ type struct MirFrame {
                 match (conversion) {
                     Conversion::EnumToInteger => {
                         return match (cells[0].value) {
-                            Scalar::Integer(variant, _) => { Result::Ok(MirValue::One(this.tag(variant as i64, from, to, span)?)) }
+                            Scalar::Integer(variant, _) => { Result::Ok(MirValue::One(this.machine.tag(variant as i64, from, to, span)?)) }
                             _ => { Result::Err(Machine::violation("an enum value whose variant cell holds no variant number", span)) }
                         };
                     }
@@ -389,22 +365,6 @@ type struct MirFrame {
         return Result::Ok(value);
     }
 
-    /// Before an address is handed on as one of nothing in particular, the
-    /// block it is in learns what is kept there.  A byte says nothing: it is
-    /// what a block no one has used yet is spelled as.
-    private forget_pointee(mut &this, address: Scalar, from: TypeRef, to: TypeRef) -> void {
-        if (this.machine.layout.kind_of(this.machine.layout.pointee(to)) != TypeKind::Void) { return; }
-        const kept: TypeRef = this.machine.layout.pointee(from);
-        match (this.machine.layout.integer_kind(kept)) {
-            Option::Some(kind) if (kind.width == 8) => { return; }
-            _ => { }
-        }
-        match (address) {
-            Scalar::Pointer(target) if (!target.is_null() && this.machine.layout.kind_of(kept) != TypeKind::Void) => { this.machine.shape_as_pointed(target, from); }
-            _ => { }
-        }
-    }
-
     /// The trait object of type `to` made of the address of a value of type
     /// `referent`.
     private object(&this, address: Scalar, referent: TypeRef, to: TypeRef, span: SourceSpan) -> Result<MirValue, Stop> {
@@ -416,19 +376,8 @@ type struct MirFrame {
         };
     }
 
-    /// The variant of the enum type `t` whose tag is `number`.
-    private variant_tagged(&this, number: Scalar, t: TypeRef, span: SourceSpan) -> Result<MirValue, Stop> {
-        const declared: EnumType* = this.machine.layout.type_of(t).as_enum();
-        const wanted: TrueValue = MirFrame::true_value(number, span)?;
-        for (mut i: i64 = 0; i < declared.variants.length(); i++) {
-            const tag: TrueValue = MirFrame::true_value(this.tag(i, t, this.machine.layout.arena.enum_tag_type(declared), span)?, span)?;
-            if (tag == wanted) { return Result::Ok(MirValue::Run([MirFrame::variant_cell(i)])); }
-        }
-        return Result::Err(Machine::violation("an enum made of a number no variant has for its tag", span));
-    }
-
     private static variant_cell(variant: i64) -> Cell {
-        return Cell::holding(Scalar::Integer(variant as u128, IntegerKind::new(64, false)));
+        return Cell::holding(Machine::variant_number(variant));
     }
 
     private static append(cells: mut &[Cell], value: &MirValue) -> void {

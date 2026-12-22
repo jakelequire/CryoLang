@@ -7,11 +7,12 @@ import compiler::diag::source_span::{ SourceSpan };
 import compiler::thir::expression::{ BinaryOperation, UnaryOperation };
 import compiler::interpret::float::{ FloatOperation, FloatValue };
 import compiler::interpret::integer::{ IntegerKind, IntegerOperation, IntegerResult, TrueValue };
-import compiler::interpret::machine::{ Machine };
+import compiler::interpret::machine::{ Machine, Operand };
 import compiler::interpret::memory::{ Address, Element, Provenance, Scalar };
 import compiler::interpret::outcome::{ Stop };
 import compiler::types::{ FloatKind, TypeKind };
 import compiler::types::type_ref::{ TypeRef };
+import compiler::types::user_defined::{ EnumType };
 import std::collections::string::{ String };
 
 /// What an operator gave.
@@ -27,6 +28,132 @@ type struct Computed {
 }
 
 implement struct Machine {
+    // ---- Values ----
+
+    /// `left operation right`, both evaluated, `result` the expression's
+    /// type.
+    binary_value(mut &this, operation: BinaryOperation, left: Operand, left_type: TypeRef, right: Operand,
+                 result: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
+        match (left) {
+            Operand::Value(a) => {
+                return match (right) {
+                    Operand::Value(b) => { this.settled(this.binary(operation, a, left_type, b, result, span)?, result, span) }
+                    _ => { Result::Err(Machine::violation("an operator whose right operand is no scalar", span)) }
+                };
+            }
+            Operand::Place(a) if (this.layout.kind_of(left_type) == TypeKind::Enum
+                    && (operation == BinaryOperation::Equal || operation == BinaryOperation::NotEqual)) => {
+                // Two enum values compare by their variant numbers.
+                match (right) {
+                    Operand::Place(b) => {
+                        const same: boolean = this.variant_of(a, span)? == this.variant_of(b, span)?;
+                        return Result::Ok(Scalar::Boolean(same == (operation == BinaryOperation::Equal)));
+                    }
+                    _ => { }
+                }
+            }
+            _ => { }
+        }
+        return Result::Err(Machine::not_covered("an operator on aggregate values", span));
+    }
+
+    /// What an operator at type `t` gave: a true result that does not fit an
+    /// integer type panics where the build checks for it.
+    settled(&this, computed: Computed, t: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
+        return match (computed.overflow) {
+            Option::Some(message) if (this.ctx.options.overflow_checks && this.layout.kind_of(t) == TypeKind::Int) => {
+                Result::Err(Machine::panic(message, span))
+            }
+            _ => { Result::Ok(computed.value) }
+        };
+    }
+
+    /// Whether `value` is the integer whose two's-complement bits are `bits`,
+    /// taken at the value's own width as the compiled comparison takes it.
+    integer_equals(&this, value: Scalar, bits: u128, span: SourceSpan) -> Result<boolean, Stop> {
+        return match (value) {
+            Scalar::Integer(held, kind) => { Result::Ok(kind.reduce(bits) == held) }
+            _ => { Result::Err(Machine::no_integer_bits(value, "an integer pattern tested against a value that is no integer", span)) }
+        };
+    }
+
+    /// Whether `value` equals the constant `wanted`: a float as `==` compares
+    /// it, a string by content, and every other value by what it holds.
+    equals_constant(&this, value: Scalar, wanted: Scalar, span: SourceSpan) -> Result<boolean, Stop> {
+        return match (value) {
+            Scalar::Integer(held, _) => { this.integer_equals(wanted, held, span) }
+            Scalar::Float(held, _) => {
+                match (wanted) {
+                    Scalar::Float(other, _) => { Result::Ok(held == other) }
+                    _ => { Result::Err(Machine::violation("a float constant pattern whose constant is no float", span)) }
+                }
+            }
+            Scalar::Boolean(held) => { Result::Ok(match (wanted) { Scalar::Boolean(other) => { held == other } _ => { false } }) }
+            Scalar::Pointer(address) => {
+                match (wanted) {
+                    Scalar::Pointer(other) => { Result::Ok(this.c_string(address, span)? == this.c_string(other, span)?) }
+                    _ => { Result::Err(Machine::violation("a string constant pattern whose constant is no string", span)) }
+                }
+            }
+            _ => { Result::Err(Machine::not_covered("a constant pattern over a value that is no integer, float, boolean or string", span)) }
+        };
+    }
+
+    /// The value of the integer `number`.
+    static true_value(number: Scalar, span: SourceSpan) -> Result<TrueValue, Stop> {
+        return match (number) {
+            Scalar::Integer(bits, kind) => { Result::Ok(TrueValue::of(kind, bits)) }
+            _                           => { Result::Err(Machine::no_integer_bits(number, "a number that is no integer", span)) }
+        };
+    }
+
+    /// The kind of the integer type `t`.
+    integer_of(&this, t: TypeRef, span: SourceSpan) -> Result<IntegerKind, Stop> {
+        return match (this.layout.integer_kind(t)) {
+            Option::Some(kind) => { Result::Ok(kind) }
+            Option::None       => { Result::Err(Machine::violation("a number whose type is no integer", span)) }
+        };
+    }
+
+    /// The tag the variant `variant` of the enum type `owner` declares, as a
+    /// number of type `held`.
+    tag(&this, variant: i64, owner: TypeRef, held: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
+        const kind: IntegerKind = this.integer_of(held, span)?;
+        const declared: EnumType* = this.layout.type_of(owner).as_enum();
+        const signed: IntegerKind = IntegerKind::new(64, true);
+        return Result::Ok(Scalar::Integer(kind.converted(signed, signed.reduce(declared.variants[variant].tag_value as u128)), kind));
+    }
+
+    /// The variant of the enum type `t` whose tag is `number`.
+    variant_tagged(&this, number: Scalar, t: TypeRef, span: SourceSpan) -> Result<i64, Stop> {
+        const declared: EnumType* = this.layout.type_of(t).as_enum();
+        const wanted: TrueValue = Machine::true_value(number, span)?;
+        for (mut i: i64 = 0; i < declared.variants.length(); i++) {
+            const tag: TrueValue = Machine::true_value(this.tag(i, t, this.layout.arena.enum_tag_type(declared), span)?, span)?;
+            if (tag == wanted) { return Result::Ok(i); }
+        }
+        return Result::Err(Machine::violation("an enum made of a number no variant has for its tag", span));
+    }
+
+    /// The scalar an enum value of the variant `variant` holds first.
+    static variant_number(variant: i64) -> Scalar { return Scalar::Integer(variant as u128, IntegerKind::new(64, false)); }
+
+    /// Before an address is handed on as one of nothing in particular, the
+    /// block it is in learns what is kept there.  A byte says nothing: it is
+    /// what a block no one has used yet is spelled as.
+    forget_pointee(mut &this, address: Scalar, from: TypeRef, to: TypeRef) -> void {
+        if (this.layout.kind_of(this.layout.pointee(to)) != TypeKind::Void) { return; }
+        const kept: TypeRef = this.layout.pointee(from);
+        match (this.layout.integer_kind(kept)) {
+            Option::Some(kind) if (kind.width == 8) => { return; }
+            _ => { }
+        }
+        match (address) {
+            Scalar::Pointer(target) if (!target.is_null() && this.layout.kind_of(kept) != TypeKind::Void) => { this.shape_as_pointed(target, from); }
+            _ => { }
+        }
+    }
+
     // ---- Operators ----
 
     /// `left operation right`, `left` of type `left_type`, computed at the
@@ -77,6 +204,13 @@ implement struct Machine {
                 match (right) {
                     Scalar::Function(second) if (operation == BinaryOperation::Equal)    => { return Result::Ok(Computed::truth(first == second)); }
                     Scalar::Function(second) if (operation == BinaryOperation::NotEqual) => { return Result::Ok(Computed::truth(first != second)); }
+                    _ => { return Result::Err(Machine::not_covered("this operator on functions", span)); }
+                }
+            }
+            Scalar::Instance(first) => {
+                match (right) {
+                    Scalar::Instance(second) if (operation == BinaryOperation::Equal)    => { return Result::Ok(Computed::truth(first == second)); }
+                    Scalar::Instance(second) if (operation == BinaryOperation::NotEqual) => { return Result::Ok(Computed::truth(first != second)); }
                     _ => { return Result::Err(Machine::not_covered("this operator on functions", span)); }
                 }
             }

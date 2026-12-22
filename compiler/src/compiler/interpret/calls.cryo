@@ -12,8 +12,8 @@ import compiler::ast::statement::{ BlockStmt, Stmt };
 import compiler::resolver::decl_index::{ OverloadId };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::interpret::integer::{ IntegerKind };
-import compiler::interpret::machine::{ Located, Machine, MachineArgument };
-import compiler::interpret::interpreter::{ Binding, Flow, Frame, Interpreter, Operand };
+import compiler::interpret::machine::{ Located, Machine, MachineArgument, Operand };
+import compiler::interpret::interpreter::{ Binding, Flow, Frame, Interpreter };
 import compiler::interpret::memory::{ Address, AllocationKind, Scalar };
 import compiler::interpret::outcome::{ Stop };
 import compiler::interpret::shared_handles::{ CountedCall };
@@ -144,10 +144,10 @@ implement struct Interpreter {
             staged.push(this.bind_rest(DeclarationNode::var_of(routine.parameters[fixed]), rest, span)?);
         }
         mut counted: Option<CountedCall> = Option::None;
-        if (received) { counted = this.begin_counted(routine, staged[0], span)?; }
+        if (received) { counted = this.counted_call(routine, staged[0], span)?; }
         const returned: Operand = this.call_body(routine, routine.body, staged, this.result_slot(result), result, span)?;
         match (counted) {
-            Option::Some(call) => { this.end_counted(call, returned, span)?; }
+            Option::Some(call) => { this.machine.end_counted(call, returned, span)?; }
             Option::None => { }
         }
         return Result::Ok(returned);
@@ -349,7 +349,7 @@ implement struct Interpreter {
         };
         this.frames.push(frame);
         for (mut i: i64 = 0; i < staged.length(); i++) { this.bindings.push(staged[i]); }
-        if (function_ != null) { this.machine.trace_entry(function_); }
+        if (function_ != null) { this.machine.trace_entry(function_.name, function_.body.span); }
         mut returned: boolean = false;
         match (this.execute(body)) {
             Result::Ok(flow) => {
@@ -444,6 +444,34 @@ implement struct Interpreter {
 
     // ---- Drops ----
 
+    /// Which count-keeping item `routine` is, called on a handle of type
+    /// `owner`: the item whose claimed definition `owner`'s entry is
+    /// `routine` - the definition itself, or the copy of it `owner`'s
+    /// instance holds.  None for any other routine.
+    counted_item(&this, routine: FunctionDecl*, owner: TypeRef) -> Option<LangItem> {
+        if (!this.machine.shared_value_type(owner).is_valid()) { return Option::None; }
+        const items: [LangItem] = [LangItem::RcClone, LangItem::RcStrongCount, LangItem::RcRelease];
+        for (mut i: i64 = 0; i < items.length(); i++) {
+            const d: DefId = this.machine.ctx.generic_registry.wellknown(items[i]);
+            if (!d.is_valid()) { continue; }
+            const method: MethodDecl* = DeclarationNode::method_of(
+                this.machine.ctx.decl_index.entry_method(this.machine.ctx.decl_index.method_entry_on(owner, d)));
+            if (method != null && DeclarationNode::fn_of(method.func) == routine) { return Option::Some(items[i]); }
+        }
+        return Option::None;
+    }
+
+    /// Begin a call of `routine` whose receiver is `receiver`, when it is a
+    /// count-keeping item.
+    counted_call(mut &this, routine: FunctionDecl*, receiver: Binding, span: SourceSpan) -> Result<Option<CountedCall>, Stop> {
+        return match (this.counted_item(routine, receiver.binding_type)) {
+            Option::Some(item) => {
+                Result::Ok(Option::Some(this.machine.begin_counted(item, Address::at(receiver.allocation, receiver.offset), receiver.binding_type, span)?))
+            }
+            Option::None       => { Result::Ok(Option::None) }
+        };
+    }
+
     /// Drop the value of type `t` at `place`, if it still holds one: its
     /// type's destructor first, where every part is there, then its members'
     /// glue, each member that still holds a value (docs/cryo.md section
@@ -452,7 +480,7 @@ implement struct Interpreter {
         if (place.is_null() || !this.machine.ctx.needs_release(t)) { return Result::Ok(()); }
         const cells: i64 = this.machine.layout.cells(t);
         if (cells == 0 || !this.machine.memory.holds_any(place, cells)) { return Result::Ok(()); }
-        this.note_shared_drop(place, t);
+        this.machine.note_shared_drop(place, t);
         const destructor: FunctionDecl* = this.machine.ctx.destructor_of(t);
         if (destructor != null && this.machine.holds_whole(place, t, span)?) {
             this.machine.trace_release(t, span);
@@ -460,7 +488,7 @@ implement struct Interpreter {
             const binding: Binding = Interpreter::receiver_in_place(receiver, place, t);
             mut staged: [Binding] = [];
             staged.push(binding);
-            const counted: Option<CountedCall> = this.begin_counted(destructor, binding, span)?;
+            const counted: Option<CountedCall> = this.counted_call(destructor, binding, span)?;
             // A drop runs while a `return`'s value may be on its way out of
             // the scope being left; the destructor's own calls leave it as
             // it was.
@@ -468,7 +496,7 @@ implement struct Interpreter {
             this.call_body(destructor, destructor.body, staged, Address::null(), destructor.resolved_return_type, span)?;
             this.returned = pending;
             match (counted) {
-                Option::Some(call) => { this.end_counted(call, Operand::Nothing, span)?; }
+                Option::Some(call) => { this.machine.end_counted(call, Operand::Nothing, span)?; }
                 Option::None => { }
             }
         }

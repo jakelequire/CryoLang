@@ -56,7 +56,8 @@ import compiler::declarations::traits::{ TraitDeclarations };
 import compiler::declarations::templates::{ TemplateDeclarations };
 import compiler::declarations::types::{ TypeDeclarations };
 import compiler::lints::{ UncalledFunctions };
-import compiler::thir::{ ThirBuilding };
+import compiler::resolver::{ DefId };
+import compiler::thir::{ ItemBody, ThirBuilding, ThirProgram };
 import compiler::typeck::bodies::{ BodyChecker };
 import compiler::typeck::expressions;
 import compiler::typeck::printer::{ TypesPrinter };
@@ -1743,14 +1744,25 @@ type struct CompilerInstance {
         TimeTrace::span("stage", Str::new("resolve names"), Str::new(config.project_name), stage_start);
         match (ctx.options.front_end) {
             FrontEnd::Hir => {
-                if (!CompilerInstance::declare_from_hir(ctx, &program)) { return this.project_failure_release(ctx, ast_buf); }
-                const checked: [TypeckResults] = CompilerInstance::check_from_hir(ctx, &program);
+                mut heads: [RecordedHead] = [];
+                if (!CompilerInstance::declare_from_hir(ctx, &program, &heads)) { return this.project_failure_release(ctx, ast_buf); }
+                mut bodies: [ItemBody] = [];
+                const checked: [TypeckResults] = CompilerInstance::check_from_hir(ctx, &program, &bodies);
                 match (ctx.options.mode) {
                     // The language server asks about the checked program, and
                     // needs nothing after it.
                     CompileMode::Lsp => {
                         ctx.checked_program = new CheckedProgram::new(ctx, program, checked);
                         if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx, ast_buf); }
+                        CompilerInstance::end_target(ast_buf);
+                        return CompilationResult::ok(PathBuf::new());
+                    }
+                    // The interpreter runs the program from its THIR.
+                    CompileMode::Interpret => {
+                        if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx, ast_buf); }
+                        const started: [DefId] = LayoutDeclarations::started(ctx, &program, &checked);
+                        ctx.thir_program = new ThirProgram::new(ctx, program, heads, bodies, started);
+                        CompilerInstance::print_diagnostics(ctx);
                         CompilerInstance::end_target(ast_buf);
                         return CompilationResult::ok(PathBuf::new());
                     }
@@ -2502,16 +2514,7 @@ type struct CompilerInstance {
             CompileMode::Lsp => { true }
             _                => { false }
         };
-        if (!skip_flush
-                && (ctx.diagnostics.has_errors()
-                    || ctx.diagnostics.has_warnings())) {
-            ctx.diagnostics.flush();
-            if (ctx.diag_renderer != null) {
-                ctx.diag_renderer.print_summary(
-                    ctx.diagnostics.error_count, ctx.diagnostics.warning_count,
-                    ctx.diagnostics.error_report_count());
-            }
-        }
+        if (!skip_flush) { CompilerInstance::print_diagnostics(ctx); }
 
         // -- Per-target arena: DEACTIVATE (success path) -----------------
         // Frontend -> codegen -> linking are done.  Turn routing off so the
@@ -2807,8 +2810,9 @@ type struct CompilerInstance {
 
     /// The declaration stages that read HIR, then the declarations written
     /// if asked; whether every declaration is recorded.  A program whose
-    /// names were refused has no HIR and stops with those refusals.
-    static declare_from_hir(ctx: mut CompilationContext*, program: &HirProgram) -> boolean {
+    /// names were refused has no HIR and stops with those refusals.  `heads`
+    /// takes where the head of each implementation of a trait is recorded.
+    static declare_from_hir(ctx: mut CompilationContext*, program: &HirProgram, heads: mut &[RecordedHead]) -> boolean {
         if (ctx.diagnostics.has_errors()) { return false; }
         mut stage_start: i64 = TimeTrace::now();
         const declared: boolean = TypeDeclarations::run(ctx, program);
@@ -2828,8 +2832,7 @@ type struct CompilerInstance {
         TimeTrace::span("stage", Str::new("declare futures from HIR"), Str::new(""), stage_start);
         if (!given) { return false; }
         stage_start = TimeTrace::now();
-        mut heads: [RecordedHead] = [];
-        const headed: boolean = HeadDeclarations::run(ctx, program, &waiting, &heads);
+        const headed: boolean = HeadDeclarations::run(ctx, program, &waiting, heads);
         TimeTrace::span("stage", Str::new("record implementation heads from HIR"), Str::new(""), stage_start);
         if (!headed) { return false; }
         stage_start = TimeTrace::now();
@@ -2843,7 +2846,7 @@ type struct CompilerInstance {
         if (!recorded) { return false; }
         stage_start = TimeTrace::now();
         const written: boolean = DeclarationChecks::run(ctx, program);
-        const agreed: boolean = CoherenceChecks::run(ctx, program, &heads) && written;
+        const agreed: boolean = CoherenceChecks::run(ctx, program, heads) && written;
         TimeTrace::span("stage", Str::new("check declarations from HIR"), Str::new(""), stage_start);
         if (!agreed) { return false; }
         stage_start = TimeTrace::now();
@@ -2851,7 +2854,7 @@ type struct CompilerInstance {
             && LinkNames::settle_written(ctx, program);
         TimeTrace::span("stage", Str::new("apply directives from HIR"), Str::new(""), stage_start);
         if (!directed) { return false; }
-        CoherenceChecks::requirements(ctx, program, &heads);
+        CoherenceChecks::requirements(ctx, program, heads);
         CompilerInstance::write_declarations(ctx);
         Log::debug(LogArea::Driver, f"declarations from HIR: {waiting} written types left for a later stage");
         return true;
@@ -2860,8 +2863,9 @@ type struct CompilerInstance {
     /// The check of bodies on HIR, as far as it is built, then the types it
     /// decided written if asked, and the THIR of each body that can be built;
     /// what was decided.  A build stops here: the next stage reads the THIR of
-    /// every body, and some have none yet.
-    static check_from_hir(ctx: mut CompilationContext*, program: &HirProgram) -> [TypeckResults] {
+    /// every body, and some have none yet.  `bodies` takes the THIR where the
+    /// program is run from it.
+    static check_from_hir(ctx: mut CompilationContext*, program: &HirProgram, bodies: mut &[ItemBody]) -> [TypeckResults] {
         mut stage_start: i64 = TimeTrace::now();
         TypeBounds::of(ctx, program).bodies();
         const checked: [TypeckResults] = BodyChecker::run(ctx, program);
@@ -2872,7 +2876,7 @@ type struct CompilerInstance {
         }
         if (ctx.diagnostics.has_errors()) { return checked; }
         stage_start = TimeTrace::now();
-        const unbuilt: i64 = ThirBuilding::run(ctx, program, &checked);
+        const unbuilt: i64 = ThirBuilding::run(ctx, program, &checked, bodies);
         TimeTrace::span("stage", Str::new("build THIR from HIR"), Str::new(""), stage_start);
         stage_start = TimeTrace::now();
         UncalledFunctions::run(ctx, program, &checked);
@@ -2882,6 +2886,7 @@ type struct CompilerInstance {
         TimeTrace::span("stage", Str::new("lay out types from HIR"), Str::new(""), stage_start);
         match (ctx.options.mode) {
             CompileMode::Lsp => { }
+            CompileMode::Interpret if (unbuilt == 0) => { }
             _ => {
                 ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR, fmt::format(
                     "the HIR front end builds the THIR of some bodies so far (%d hold a construct left for a later stage); it stops before MIR",
@@ -3289,6 +3294,15 @@ type struct CompilerInstance {
             -> CompilationResult {
         CompilerInstance::end_target(ast_buf);
         return this.project_failure(ctx);
+    }
+
+    /// Print the diagnostics the build reported, and their summary.
+    static print_diagnostics(ctx: mut CompilationContext*) -> void {
+        if (!ctx.diagnostics.has_errors() && !ctx.diagnostics.has_warnings()) { return; }
+        ctx.diagnostics.flush();
+        if (ctx.diag_renderer != null) {
+            ctx.diag_renderer.print_summary(ctx.diagnostics.error_count, ctx.diagnostics.warning_count, ctx.diagnostics.error_report_count());
+        }
     }
 
     /// Let go of what `run_project` holds for the target it stops early on.

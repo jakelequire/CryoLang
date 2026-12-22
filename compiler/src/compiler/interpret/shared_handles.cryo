@@ -14,10 +14,8 @@
 
 namespace compiler::interpret::shared_handles;
 
-import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, MethodDecl };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::interpret::interpreter::{ Binding, HandleCount, Interpreter, Operand, Release };
-import compiler::interpret::machine::{ Machine };
+import compiler::interpret::machine::{ Machine, Operand };
 import compiler::interpret::memory::{ Address, Scalar };
 import compiler::interpret::outcome::{ Stop };
 import compiler::resolver::lang_item::{ LangItem };
@@ -34,24 +32,39 @@ type struct CountedCall {
     handle_type: TypeRef;
 }
 
-implement struct Interpreter {
+/// How many live `Rc` handles point at one block.
+type struct HandleCount {
+    block:   i64;
+    handles: i64;
+}
+
+/// An `rc_release` running: the block its handle pointed at, the type of
+/// the value the block shares, and whether that value has been dropped
+/// since the release began.
+type struct Release {
+    block:      i64;
+    value_type: TypeRef;
+    dropped:    boolean;
+}
+
+implement struct Machine {
     /// The type of the value a handle of type `t` shares - the first
     /// argument of the type the `rc` item claims - or an invalid type when
     /// `t` is no handle.
     shared_value_type(&this, t: TypeRef) -> TypeRef {
-        const rc: DefId = this.machine.ctx.generic_registry.wellknown(LangItem::Rc);
+        const rc: DefId = this.ctx.generic_registry.wellknown(LangItem::Rc);
         if (!rc.is_valid() || !t.is_valid()) { return TypeRef::invalid(); }
-        if (this.machine.ctx.decl_index.def_of(t, this.machine.ctx.type_arena) != rc) { return TypeRef::invalid(); }
-        return this.machine.ctx.type_arena.inst_type_arg_at(t, 0);
+        if (this.ctx.decl_index.def_of(t, this.ctx.type_arena) != rc) { return TypeRef::invalid(); }
+        return this.ctx.type_arena.inst_type_arg_at(t, 0);
     }
 
     /// The block the handle of type `t` at `place` points at, or -1 when
     /// its address is null (a handle `rc_release` has already run on).
     handle_block(&this, place: Address, t: TypeRef, span: SourceSpan) -> Result<i64, Stop> {
-        if (this.machine.layout.cells(t) != 1) {
+        if (this.layout.cells(t) != 1) {
             return Result::Err(Machine::not_covered("an `Rc` handle that is not one address", span));
         }
-        return match (this.machine.load(place, span)?) {
+        return match (this.load(place, span)?) {
             Scalar::Pointer(address) => { Result::Ok(if (address.is_null()) { -1 } else { address.allocation }) }
             _ => { Result::Err(Machine::violation("an `Rc` handle that holds no address", span)) }
         };
@@ -85,34 +98,12 @@ implement struct Interpreter {
         return Result::Ok(());
     }
 
-    /// Which count-keeping item `routine` is, called on a handle of type
-    /// `owner`: the item whose claimed definition `owner`'s entry is
-    /// `routine` - the definition itself, or the copy of it `owner`'s
-    /// instance holds.  None for any other routine.
-    counted_item(&this, routine: FunctionDecl*, owner: TypeRef) -> Option<LangItem> {
-        if (!this.shared_value_type(owner).is_valid()) { return Option::None; }
-        const items: [LangItem] = [LangItem::RcClone, LangItem::RcStrongCount, LangItem::RcRelease];
-        for (mut i: i64 = 0; i < items.length(); i++) {
-            const d: DefId = this.machine.ctx.generic_registry.wellknown(items[i]);
-            if (!d.is_valid()) { continue; }
-            const method: MethodDecl* = DeclarationNode::method_of(
-                this.machine.ctx.decl_index.entry_method(this.machine.ctx.decl_index.method_entry_on(owner, d)));
-            if (method != null && DeclarationNode::fn_of(method.func) == routine) { return Option::Some(items[i]); }
-        }
-        return Option::None;
-    }
-
-    /// Begin a call of `routine` whose receiver is `receiver`: when it is
-    /// a count-keeping item, check what holds before it runs and record
-    /// what its end is checked against.  A release of a live handle ends
-    /// that handle here.
-    begin_counted(mut &this, routine: FunctionDecl*, receiver: Binding, span: SourceSpan) -> Result<Option<CountedCall>, Stop> {
-        const owner: TypeRef = receiver.binding_type;
-        const item: LangItem = match (this.counted_item(routine, owner)) {
-            Option::Some(found) => { found }
-            Option::None        => { return Result::Ok(Option::None); }
-        };
-        const block: i64 = this.handle_block(Address::at(receiver.allocation, receiver.offset), owner, span)?;
+    /// Begin a call of the count-keeping `item` on the handle of type
+    /// `owner` at `place`: check what holds before it runs and record what
+    /// its end is checked against.  A release of a live handle ends that
+    /// handle here.
+    begin_counted(mut &this, item: LangItem, place: Address, owner: TypeRef, span: SourceSpan) -> Result<CountedCall, Stop> {
+        const block: i64 = this.handle_block(place, owner, span)?;
         match (item) {
             LangItem::RcRelease => {
                 if (block >= 0) {
@@ -129,7 +120,7 @@ implement struct Interpreter {
                 }
             }
         }
-        return Result::Ok(Option::Some(CountedCall { item: item, block: block, before: this.handles_at(block), handle_type: owner }));
+        return Result::Ok(CountedCall { item: item, block: block, before: this.handles_at(block), handle_type: owner });
     }
 
     /// End the counted call `call`, which gave `result`: `rc_clone` made
@@ -168,13 +159,13 @@ implement struct Interpreter {
                     Option::None => { return Result::Err(Machine::violation("an `Rc` release ended that never began", span)); }
                 };
                 const dropped: boolean = release.dropped;
-                if (now == 0 && !dropped && this.machine.ctx.needs_release(release.value_type)) {
+                if (now == 0 && !dropped && this.ctx.needs_release(release.value_type)) {
                     return Result::Err(Machine::violation("the last `Rc` handle was released without dropping the value it shared", span));
                 }
                 if (now > 0 && dropped) {
                     return Result::Err(Stop::violation(f"an `Rc` handle's release dropped the shared value while {now} handles still point at it", span));
                 }
-                if (now > 0 && !this.machine.memory.is_live(call.block)) {
+                if (now > 0 && !this.memory.is_live(call.block)) {
                     return Result::Err(Stop::violation(f"an `Rc` handle's release freed the block while {now} handles still point at it", span));
                 }
             }
@@ -187,7 +178,7 @@ implement struct Interpreter {
     note_shared_drop(mut &this, place: Address, t: TypeRef) -> void {
         for (mut i: i64 = 0; i < this.releases.length(); i++) {
             if (this.releases[i].block == place.allocation
-                    && this.machine.layout.arena.concrete(this.releases[i].value_type) == this.machine.layout.arena.concrete(t)) {
+                    && this.layout.arena.concrete(this.releases[i].value_type) == this.layout.arena.concrete(t)) {
                 this.releases[i].dropped = true;
             }
         }

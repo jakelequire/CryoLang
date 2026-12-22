@@ -1,0 +1,198 @@
+/// Which function a use of one runs where every type it is used at is known,
+/// and what the type parameters its body names stand for there.  A use in a
+/// generic body names a trait's method or a declared one at types written in
+/// the body's parameters; the answer is for one set of arguments.
+
+namespace compiler::thir::instances;
+
+import compiler::declarations::{ RecordedHead };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::{ HirItemKind, HirProgram, OwnerId };
+import compiler::resolver::{ DefId, OverloadId };
+import compiler::resolver::decl_index::{ MethodSubject };
+import compiler::typeck::{ CalledFunction, MethodHeads };
+import compiler::types::{ TypeRef, TypeSubstitution };
+import compiler::types::generic_registry::{ GenericRegistry, HeadTerms };
+import compiler::types::head_unifier::{ HeadUnifier };
+import compiler::types::resolver::{ ResolutionContext };
+
+/// An item's function, and what the parameters its body names stand for.
+type struct FunctionInstance {
+    function:  OwnerId;
+    bindings:  TypeSubstitution;
+    /// What its own type parameters stand for, in the order written.
+    arguments: [TypeRef];
+}
+
+type struct FunctionInstances {
+    ctx:     mut CompilationContext*;
+    program: &HirProgram;
+    heads:   &[RecordedHead];
+    methods: MethodHeads;
+
+    static new(ctx: mut CompilationContext*, program: &HirProgram, heads: &[RecordedHead]) -> FunctionInstances {
+        return FunctionInstances { ctx: ctx, program: program, heads: heads, methods: MethodHeads::new(ctx, program) };
+    }
+
+    /// The function `called` is on a value of type `owner`, its trait at
+    /// `trait_arguments`, its own parameters at `arguments` and those its
+    /// implementation lends it at `lent`; none where nothing gives it.
+    chosen(&this, called: CalledFunction, owner: TypeRef, trait_arguments: &[TypeRef], arguments: &[TypeRef],
+           lent: &[TypeRef]) -> Option<FunctionInstance> {
+        return match (called) {
+            CalledFunction::Declared(entry)                => { this.declared(entry, owner, arguments, lent) }
+            CalledFunction::Required(method, _)            => { this.implementing(method, owner, trait_arguments, arguments) }
+            CalledFunction::ForEveryType(method, position) => {
+                match (this.methods.arguments_for_every_type(position, owner, trait_arguments)) {
+                    Option::Some(given) => { this.given_by(true, position, method, owner, &given, arguments) }
+                    Option::None        => { Option::None }
+                }
+            }
+            // A trait object says which it is, and an array's own is its
+            // receiver.
+            CalledFunction::ThroughObject(_) | CalledFunction::OfArray(_) => { Option::None }
+        };
+    }
+
+    /// The function `definition` with no type arguments.
+    defined(&this, definition: DefId) -> Option<FunctionInstance> {
+        return match (this.program.owner_of(this.ctx.defs.table_key(definition))) {
+            Option::Some(id) => { Option::Some(FunctionInstance { function: id, bindings: TypeSubstitution::empty(), arguments: [] }) }
+            Option::None     => { Option::None }
+        };
+    }
+
+    private declared(&this, entry: OverloadId, owner: TypeRef, arguments: &[TypeRef], lent: &[TypeRef]) -> Option<FunctionInstance> {
+        const function_: OwnerId = match (this.program.owner_of(this.ctx.defs.table_key(this.ctx.decl_index.entry_definition(entry)))) {
+            Option::Some(id) => { id }
+            Option::None     => { return Option::None; }
+        };
+        const subject: &MethodSubject = match (this.ctx.decl_index.method_subject(entry)) {
+            Option::Some(recorded) => { recorded }
+            Option::None           => { return this.at(function_, &TypeSubstitution::empty(), arguments); }
+        };
+        const value: TypeRef = if (owner.is_valid()) { owner } else { subject.written_for };
+        mut seen: HeadUnifier = match (this.methods.head_of(entry, value, &[])) {
+            Option::Some(bound) => { bound }
+            Option::None        => { return Option::None; }
+        };
+        match (this.trait_declaring(function_)) {
+            Option::Some(declaring) => {
+                const given: [TypeRef] = this.ctx.type_resolver.settled(&this.methods.head_arguments(entry), &seen);
+                seen = this.methods.as_required(declaring, value, &given);
+            }
+            Option::None            => {
+                const parameters: [TypeRef] = this.methods.lent_parameters(entry, &seen);
+                for (mut i: i64 = 0; i < parameters.length() && i < lent.length(); i++) { seen.bindings.add(parameters[i], lent[i]); }
+            }
+        }
+        return this.at(function_, &seen.bindings, arguments);
+    }
+
+    /// The method that gives `method`, which a trait declares, to `owner`.
+    implementing(&this, method: DefId, owner: TypeRef, trait_arguments: &[TypeRef], arguments: &[TypeRef]) -> Option<FunctionInstance> {
+        const registry: GenericRegistry* = this.ctx.generic_registry;
+        const declaring: DefId = this.ctx.defs.parent_of(method);
+        const filed: [i64] = registry.head_positions(declaring, registry.impl_target_of(owner));
+        for (mut i: i64 = 0; i < filed.length(); i++) {
+            match (&registry.trait_heads[filed[i]].terms) {
+                Option::Some(terms) if (this.methods.traits.recorded_head_applies(&terms, trait_arguments, &[], owner, 0)) => {
+                    return this.given_by(false, filed[i], method, owner, trait_arguments, arguments);
+                }
+                _ => { }
+            }
+        }
+        for (mut i: i64 = 0; i < registry.blanket_heads.length(); i++) {
+            if (registry.blanket_heads[i].trait_id != declaring) { continue; }
+            match (this.methods.arguments_for_every_type(i, owner, trait_arguments)) {
+                Option::Some(given) => { return this.given_by(true, i, method, owner, &given, arguments); }
+                Option::None        => { }
+            }
+        }
+        return Option::None;
+    }
+
+    /// The method named as `method` is that the implementation whose head is
+    /// at `position` gives `owner`: one it writes, else its trait's own.
+    private given_by(&this, for_every_type: boolean, position: i64, method: DefId, owner: TypeRef, trait_arguments: &[TypeRef],
+                     arguments: &[TypeRef]) -> Option<FunctionInstance> {
+        const registry: GenericRegistry* = this.ctx.generic_registry;
+        const declaring: DefId = if (for_every_type) { registry.blanket_heads[position].trait_id } else { registry.trait_heads[position].trait_id };
+        const terms: &HeadTerms = match (if (for_every_type) { &registry.blanket_heads[position].terms } else { &registry.trait_heads[position].terms }) {
+            Option::Some(recorded) => { &recorded }
+            Option::None           => { return Option::None; }
+        };
+        const seen: HeadUnifier = match (this.ctx.type_resolver.head_bound_to(terms, owner, trait_arguments)) {
+            Option::Some(bound) => { bound }
+            Option::None        => { return Option::None; }
+        };
+        const implementation: OwnerId = match (this.recorded_at(for_every_type, position)) {
+            Option::Some(id) => { id }
+            Option::None     => { return Option::None; }
+        };
+        const written: Option<OwnerId> = match (&this.program.owner(implementation).item.kind) {
+            HirItemKind::Implementation(declared) => {
+                this.program.owner_named(&declared.methods, this.ctx.defs.leaf_of(method).spelling())
+            }
+            _                                     => { Option::None }
+        };
+        match (written) {
+            Option::Some(id) => { return this.at(id, &seen.bindings, arguments); }
+            Option::None     => { }
+        }
+        const given: [TypeRef] = this.ctx.type_resolver.settled(&terms.trait_arguments, &seen);
+        return match (this.default_named(declaring, method)) {
+            Option::Some(id) => { this.at(id, &this.methods.as_required(declaring, owner, &given).bindings, arguments) }
+            Option::None     => { Option::None }
+        };
+    }
+
+    /// The method `declaring`, a trait, declares under the name of `method`.
+    private default_named(&this, declaring: DefId, method: DefId) -> Option<OwnerId> {
+        return match (this.methods.owner_defining(declaring)) {
+            Option::Some(owner) => {
+                match (&owner.item.kind) {
+                    HirItemKind::Trait(declared) => { this.program.owner_named(&declared.methods, this.ctx.defs.leaf_of(method).spelling()) }
+                    _                            => { Option::None }
+                }
+            }
+            Option::None        => { Option::None }
+        };
+    }
+
+    /// The implementation whose head is recorded at `position`.
+    private recorded_at(&this, for_every_type: boolean, position: i64) -> Option<OwnerId> {
+        for (mut i: i64 = 0; i < this.heads.length(); i++) {
+            if (this.heads[i].for_every_type == for_every_type && this.heads[i].position == position) { return Option::Some(this.heads[i].implementation); }
+        }
+        return Option::None;
+    }
+
+    /// The trait that declares the method `function_`; none for any other
+    /// function.
+    private trait_declaring(&this, function_: OwnerId) -> Option<DefId> {
+        const holder: OwnerId = match (this.program.holder_of(function_)) {
+            Option::Some(found) => { found }
+            Option::None        => { return Option::None; }
+        };
+        return match (&this.program.owner(holder).item.kind) {
+            HirItemKind::Trait(_) => { Option::Some(this.program.owner(holder).item.definition) }
+            _                     => { Option::None }
+        };
+    }
+
+    /// `function_` with what its holder's parameters stand for, `outer`, and
+    /// its own parameters at `arguments`.
+    private at(&this, function_: OwnerId, outer: &TypeSubstitution, arguments: &[TypeRef]) -> Option<FunctionInstance> {
+        mut bindings: TypeSubstitution = TypeSubstitution::empty();
+        for (mut i: i64 = 0; i < outer.params.length(); i++) { bindings.add(outer.params[i], outer.replacements[i]); }
+        mut scope: ResolutionContext = ResolutionContext::new("");
+        const own: [TypeRef] = this.ctx.type_resolver.bind_written_generics(this.program.owner(function_).item.generics(), &scope);
+        mut given: [TypeRef] = [];
+        for (mut i: i64 = 0; i < own.length() && i < arguments.length(); i++) {
+            bindings.add(own[i], arguments[i]);
+            given.push(arguments[i]);
+        }
+        return Option::Some(FunctionInstance { function: function_, bindings: bindings, arguments: given });
+    }
+}

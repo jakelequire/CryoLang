@@ -75,10 +75,36 @@ nothing more. A program built without the standard library allocates with
 its own `__cryo_alloc` and `__cryo_dealloc` where it defines them. `Rc`'s
 handles are not counted again (section 6).
 
+### 1.2 The interpreter of THIR
+
+`cryo interpret --front-end=hir <file>` checks the program on HIR and runs
+the THIR of its bodies (`interpret/thir_interpreter.cryo`, with
+`thir_frame.cryo`, `thir_values.cryo` and `thir_matches.cryo`), on the same
+machine. It is the reference interpreter of the HIR front end: it reads no
+MIR and shares nothing with the MIR builder, and it keeps its own account of
+moves and releases by the rules of section 5. Where the program has a body
+whose THIR the HIR front end cannot build yet, the command refuses it with
+E0900, as a build does.
+
+A generic body is not copied. It runs at the types a use of it gives: each
+set of them is an instance of its own, the type of every expression in it
+settled through what its parameters stand for, and the function a call in
+it runs found from those types (`thir/instances.cryo`), by the
+implementation the types select. A function with type parameters of its own
+is named in the release trace as a compiled program names its copy: with
+what they stand for. A closure given where a function is declared runs as
+its own copy of the function, named by the closure too.
+
+What it does not run yet: an `async` function (reported as not covered, as
+the tree interpreter reports `await`). A program whose move the move check
+refuses is not refused before it runs: that check runs on MIR, which this
+front end does not build yet, so the interpreter reports the read of the
+moved value itself (exit 70).
+
 The command line:
 
 ```
-cryo interpret <file> [--mir-phase=built|elaborated] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N]
+cryo interpret <file> [--front-end=hir] [--mir-phase=built|elaborated] [--stdlib PATH] [--no-std] [--target TRIPLE] [--step-limit N]
 ```
 
 What the program writes to standard output is written there. The exit code
