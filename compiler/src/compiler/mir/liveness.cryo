@@ -1,0 +1,119 @@
+/// Which locals hold a value something still reads.  A local is live at a
+/// point when some way on from there reads it, or a part of it, before it is
+/// given a whole new value or its storage starts or ends.
+///
+/// Only what names the local counts.  One whose address is taken may be read
+/// through the address where it is not live.
+
+namespace compiler::mir::liveness;
+
+import compiler::mir::body::{ MirBlockId, MirBody };
+import compiler::mir::instruction::{ MirPlace, MirProjection, MirStatementKind, MirTerminatorKind };
+import compiler::mir::place_visitor::{ PlaceVisitor };
+import compiler::utils::bit_set::{ BitSet, BitSets };
+
+type struct Liveness {
+    private body:   MirBody*;
+    /// What is live where each block starts.
+    private starts: BitSets;
+
+    static of(body: MirBody*) -> Liveness {
+        mut liveness: Liveness = Liveness { body: body, starts: BitSets::empty(body.blocks.length(), body.locals.length()) };
+        mut held: BitSet = BitSet::empty(body.locals.length());
+        const loops: boolean = Liveness::goes_back(body);
+        // The blocks stand in the order control reaches them, so one sweep
+        // from the last settles all but what a loop brings back.
+        mut changed: boolean = true;
+        while (changed) {
+            changed = false;
+            for (mut block: i64 = body.blocks.length() - 1; block >= 0; block--) {
+                liveness.end(block, &held);
+                liveness.before_terminator(block, &held);
+                for (mut s: i64 = body.blocks[block].statements.length() - 1; s >= 0; s--) { liveness.before_statement(block, s, &held); }
+                changed = liveness.starts.unite(block, &held) || changed;
+            }
+            changed = changed && loops;
+        }
+        return liveness;
+    }
+
+    /// Whether a block goes to one that stands no later.
+    private static goes_back(body: MirBody*) -> boolean {
+        for (mut block: i64 = 0; block < body.blocks.length(); block++) {
+            const terminator: &MirTerminatorKind = &body.blocks[block].terminator.kind;
+            for (mut i: i64 = 0; i < terminator.successor_count(); i++) {
+                if (terminator.successor(i).index as i64 <= block) { return true; }
+            }
+        }
+        return false;
+    }
+
+    /// Have `held` hold what is live where `block` starts.
+    start(&this, block: i64, held: mut &BitSet) -> void { this.starts.copy_to(block, held); }
+
+    /// Have `held` hold what is live once `block` has ended, whichever way it
+    /// goes.
+    end(&this, block: i64, held: mut &BitSet) -> void {
+        held.clear();
+        const terminator: &MirTerminatorKind = &this.body.blocks[block].terminator.kind;
+        for (mut i: i64 = 0; i < terminator.successor_count(); i++) { this.starts.add_to(terminator.successor(i).index as i64, held); }
+    }
+
+    /// From what is live once `block` has ended to what is live just before
+    /// its terminator.
+    before_terminator(&this, block: i64, held: mut &BitSet) -> void {
+        const terminator: &MirTerminatorKind = &this.body.blocks[block].terminator.kind;
+        mut uses: LiveUses = LiveUses { held: held };
+        uses.visit_terminator(terminator);
+        // A call that unwinds gives its destination nothing.
+        match (terminator) {
+            MirTerminatorKind::Call(call) => {
+                const given: i64 = call.destination.local.index as i64;
+                match (terminator.cleanup()) {
+                    Option::Some(cleanup) if (this.starts.contains(cleanup.index as i64, given)) => { held.insert(given); }
+                    _                                                                            => { }
+                }
+            }
+            _                             => { }
+        }
+    }
+
+    /// From what is live just after the statement at `position` of `block` to
+    /// what is live just before it.
+    before_statement(&this, block: i64, position: i64, held: mut &BitSet) -> void {
+        const statement: &MirStatementKind = &this.body.blocks[block].statements[position].kind;
+        match (statement) {
+            MirStatementKind::StorageLive(local) | MirStatementKind::StorageDead(local) => { held.remove(local.index as i64); }
+            _                                                                           => {
+                mut uses: LiveUses = LiveUses { held: held };
+                uses.visit_statement(statement);
+            }
+        }
+    }
+}
+
+/// Goes from what is live after an instruction to what is before it.
+type struct LiveUses {
+    held: mut &BitSet;
+
+    private use_of(mut &this, place: &MirPlace) -> void {
+        this.held.insert(place.local.index as i64);
+        for (mut i: i64 = 0; i < place.projections.length(); i++) {
+            match (place.projections[i]) {
+                MirProjection::Index(index) => { this.held.insert(index.index as i64); }
+                _                           => { }
+            }
+        }
+    }
+}
+
+implement trait PlaceVisitor for LiveUses {
+    read(mut &this, place: &MirPlace) -> void { this.use_of(place); }
+
+    addressed(mut &this, place: &MirPlace) -> void { this.use_of(place); }
+
+    /// A part given a value leaves the rest as it was.
+    given(mut &this, place: &MirPlace) -> void {
+        if (place.is_local()) { this.held.remove(place.local.index as i64); } else { this.use_of(place); }
+    }
+}
