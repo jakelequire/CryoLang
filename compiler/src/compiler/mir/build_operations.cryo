@@ -5,17 +5,26 @@ namespace compiler::mir::build_operations;
 
 import compiler::thir::body::{ ExpressionId };
 import compiler::thir::conversion::{ Conversion };
-import compiler::thir::expression::{ BinaryOperation, ThirCall, ThirCallee, ThirExpressionKind, UnaryOperation };
+import compiler::thir::expression::{ BinaryOperation, ThirBoundedOperator, ThirCall, ThirCallee, ThirExpressionKind, UnaryOperation };
 import compiler::mir::body::{ MirBlockId };
-import compiler::mir::builder::{ MirBuilder };
+import compiler::mir::builder::{ EvaluatedPlace, MirBuilder };
 import compiler::mir::instruction::{
-    MirAssert, MirCall, MirCallee, MirCheck, MirConstantValue, MirFunction, MirOperand, MirPlace, MirRvalue, MirTerminatorKind,
-    MirUnwind
+    MirAssert, MirCall, MirCallee, MirCheck, MirConstant, MirConstantValue, MirFunction, MirInteger, MirOperand, MirPlace, MirRvalue,
+    MirStaticTest, MirTerminatorKind, MirUnwind
 };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
-import compiler::types::{ IntegerKind, RefMutability, TypeKind };
+import compiler::types::{ IntegerKind, TypeKind };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
+
+/// What the checks before an operator go by.
+type enum OperandKind {
+    SignedInteger;
+    /// An integer with no sign, or whose sign the operator's checks do not
+    /// ask for.
+    Integer;
+    Other;
+}
 
 implement struct MirBuilder {
     // ---- Checks ----
@@ -35,33 +44,48 @@ implement struct MirBuilder {
         return this.computed(this.arena.get_bool(), MirRvalue::Binary(operation, left, right));
     }
 
+    /// The kind of the integer type `t`; none for a type parameter, which
+    /// has one only where it stands for an integer.
     private integer_kind(&this, t: TypeRef) -> Option<IntegerKind> {
         const held: Type* = this.arena.lookup(t);
         return if (held.kind == TypeKind::Int) { Option::Some(held.int_kind()) } else { Option::None };
     }
 
-    /// The bits of the least integer of a signed type.
-    private static least(kind: IntegerKind) -> u128 {
-        const one: u128 = 1;
-        return (one << (kind.bit_width() - 1)).wrapping_negate();
+    private kind_of_operand(&this, t: TypeRef) -> OperandKind {
+        return match (this.integer_kind(t)) {
+            Option::Some(kind) if (kind.is_signed()) => { OperandKind::SignedInteger }
+            Option::Some(_)                          => { OperandKind::Integer }
+            Option::None                             => { OperandKind::Other }
+        };
+    }
+
+    /// The least integer of the signed type `held`.
+    private least(&this, held: TypeRef) -> MirOperand {
+        return this.constant(match (this.integer_kind(held)) {
+            Option::Some(kind) => { MirConstantValue::Integer(MirInteger::least(kind)) }
+            Option::None       => { MirConstantValue::Least }
+        }, held);
     }
 
     // ---- Operators ----
 
     unary(mut &this, operation: UnaryOperation, id: ExpressionId) -> MirRvalue {
         const held: TypeRef = this.type_of(id);
-        const operand: MirOperand = this.operand(id, false);
+        return this.unary_of(operation, this.operand(id, false), this.kind_of_operand(held), held);
+    }
+
+    /// `operation` on `operand`, of type `held` and of kind `kind`.
+    private unary_of(mut &this, operation: UnaryOperation, operand: MirOperand, kind: OperandKind, held: TypeRef) -> MirRvalue {
         match (operation) {
             UnaryOperation::Negate if (this.ctx.options.overflow_checks) => {
-                match (this.integer_kind(held)) {
-                    Option::Some(kind) if (kind.is_signed()) => {
-                        const least: MirOperand = this.integer(MirBuilder::least(kind), held);
-                        this.check(this.compared(BinaryOperation::Equal, operand.same(), least), false, MirCheck::NegationOverflow);
+                match (kind) {
+                    OperandKind::SignedInteger => {
+                        this.check(this.compared(BinaryOperation::Equal, operand.same(), this.least(held)), false, MirCheck::NegationOverflow);
                     }
-                    Option::Some(_) => {
+                    OperandKind::Integer => {
                         this.check(this.compared(BinaryOperation::Equal, operand.same(), this.integer(0, held)), true, MirCheck::NegationOverflow);
                     }
-                    Option::None => { }
+                    OperandKind::Other => { }
                 }
             }
             _ => { }
@@ -69,23 +93,125 @@ implement struct MirBuilder {
         return MirRvalue::Unary(operation, operand);
     }
 
-    binary(mut &this, operation: BinaryOperation, first: ExpressionId, second: ExpressionId, result: TypeRef) -> MirRvalue {
+    binary(mut &this, operation: BinaryOperation, first: ExpressionId, second: ExpressionId) -> MirRvalue {
         const left: MirOperand = this.operand(first, this.has_effect(second));
         const right: MirOperand = this.operand(second, false);
-        match (this.integer_kind(this.type_of(first))) {
-            Option::Some(kind) => {
-                match (operation) {
-                    BinaryOperation::Divide | BinaryOperation::Remainder => { this.check_division(&left, &right, kind, result); }
-                    BinaryOperation::ShiftLeft | BinaryOperation::ShiftRight => { this.check_shift(&right, this.type_of(second), kind); }
-                    BinaryOperation::Add | BinaryOperation::Subtract | BinaryOperation::Multiply if (this.ctx.options.overflow_checks) => {
-                        return MirRvalue::Use(this.checked(operation, left, right, result));
-                    }
-                    _ => { }
-                }
+        const held: TypeRef = this.type_of(first);
+        return this.binary_of(operation, left, right, this.kind_of_operand(held), held, this.type_of(second));
+    }
+
+    /// `left operation right`, `left` being of type `held` and of kind
+    /// `kind`, and `right` of type `other`.
+    private binary_of(mut &this, operation: BinaryOperation, left: MirOperand, right: MirOperand, kind: OperandKind, held: TypeRef,
+                      other: TypeRef) -> MirRvalue {
+        const is_integer: boolean = match (kind) {
+            OperandKind::SignedInteger | OperandKind::Integer => { true }
+            OperandKind::Other                                => { false }
+        };
+        match (operation) {
+            BinaryOperation::Divide | BinaryOperation::Remainder if (is_integer) => { this.check_division(&left, &right, kind, held); }
+            BinaryOperation::ShiftLeft | BinaryOperation::ShiftRight if (is_integer) => { this.check_shift(&right, other, held); }
+            BinaryOperation::Add | BinaryOperation::Subtract | BinaryOperation::Multiply if (is_integer && this.ctx.options.overflow_checks) => {
+                return MirRvalue::Use(this.checked(operation, left, right, held));
             }
-            Option::None => { }
+            _ => { }
         }
         return MirRvalue::Binary(operation, left, right);
+    }
+
+    /// Put the value of `operator` in `destination`: what the operator is of
+    /// the types it is built in for, and what a bound's method gives of every
+    /// other.  Each operand is evaluated once, before the choice.
+    bounded(mut &this, operator: &ThirBoundedOperator, destination: MirPlace) -> void {
+        const before: i64 = this.ahead.length();
+        const held: TypeRef = operator.operand;
+        const after: MirBlockId = this.new_block(false);
+        match (&this.expression(operator.built_in).kind) {
+            ThirExpressionKind::Unary(operation, operand) => {
+                const value: MirPlace = this.evaluated_ahead(operand, false);
+                const has_checks: boolean = operation == UnaryOperation::Negate && this.ctx.options.overflow_checks;
+                const kinds: [OperandKind] = if (has_checks) { [OperandKind::SignedInteger, OperandKind::Integer, OperandKind::Other] } else { [OperandKind::Other] };
+                const arms: [MirBlockId] = this.told_by_kind(operator, &kinds, &destination, after);
+                for (mut i: i64 = 0; i < kinds.length(); i++) {
+                    this.fill(arms[i + 1]);
+                    this.give_built_in(this.unary_of(operation, MirOperand::Take(value.same()), kinds[i], held), held, &destination);
+                    this.terminate(MirTerminatorKind::Goto(after));
+                }
+            }
+            ThirExpressionKind::Binary(operation, left, right) => {
+                const first: MirPlace = this.evaluated_ahead(left, this.has_effect(right));
+                // The method borrows the left operand, and sees what the
+                // right one does to it; the operator reads it first.
+                mut read: MirPlace = first.same();
+                if (this.has_effect(right) && !this.is_fixed(&first)) {
+                    read = MirPlace::of(this.unscheduled(held));
+                    this.assign(read.same(), MirRvalue::Use(MirOperand::Take(first)));
+                }
+                const second: MirPlace = this.evaluated_ahead(right, false);
+                const kinds: [OperandKind] = match (operation) {
+                    BinaryOperation::Divide | BinaryOperation::Remainder     => { [OperandKind::SignedInteger, OperandKind::Integer, OperandKind::Other] }
+                    BinaryOperation::ShiftLeft | BinaryOperation::ShiftRight => { [OperandKind::Integer, OperandKind::Other] }
+                    BinaryOperation::Add | BinaryOperation::Subtract | BinaryOperation::Multiply if (this.ctx.options.overflow_checks) => {
+                        [OperandKind::Integer, OperandKind::Other]
+                    }
+                    _                                                        => { [OperandKind::Other] }
+                };
+                const given: TypeRef = if (operation.is_comparison()) { this.arena.get_bool() } else { held };
+                const arms: [MirBlockId] = this.told_by_kind(operator, &kinds, &destination, after);
+                for (mut i: i64 = 0; i < kinds.length(); i++) {
+                    this.fill(arms[i + 1]);
+                    const value: MirRvalue = this.binary_of(operation, MirOperand::Take(read.same()), MirOperand::Take(second.same()), kinds[i], held, this.type_of(right));
+                    this.give_built_in(value, given, &destination);
+                    this.terminate(MirTerminatorKind::Goto(after));
+                }
+            }
+            _ => { }
+        }
+        this.ahead.truncate(before);
+        this.fill(after);
+    }
+
+    /// The place of `id`, an operand of an operator a bound gives, which
+    /// each form of the operator finds there.
+    private evaluated_ahead(mut &this, id: ExpressionId, stable: boolean) -> MirPlace {
+        const source: ExpressionId = match (&this.expression(id).kind) {
+            ThirExpressionKind::Copy(place) => { place }
+            _                               => { id }
+        };
+        const place: MirPlace = this.place(source, stable);
+        this.ahead.push(EvaluatedPlace { expression: source, place: place.same() });
+        return place;
+    }
+
+    /// Choose by the type `operator` works on: its method, built here into
+    /// `destination` and going on to `after`, then the operator on each of
+    /// `kinds`, the last of them any type left.  The block of each, in order.
+    private told_by_kind(mut &this, operator: &ThirBoundedOperator, kinds: &[OperandKind], destination: &MirPlace, after: MirBlockId) -> [MirBlockId] {
+        mut tests: [MirStaticTest] = [MirStaticTest::ByMethod];
+        for (mut i: i64 = 0; i < kinds.length(); i++) {
+            tests.push(match (kinds[i]) {
+                OperandKind::SignedInteger => { MirStaticTest::SignedInteger }
+                OperandKind::Integer       => { MirStaticTest::Integer }
+                OperandKind::Other         => { MirStaticTest::Otherwise }
+            });
+        }
+        const arms: [MirBlockId] = this.told_apart(operator.operand, tests);
+        this.fill(arms[0]);
+        this.into(destination.same(), operator.by_method);
+        this.terminate(MirTerminatorKind::Goto(after));
+        return arms;
+    }
+
+    /// Put `value`, of type `given`, in `destination`, whose type is what the
+    /// method's bound says the operator gives.
+    private give_built_in(mut &this, value: MirRvalue, given: TypeRef, destination: &MirPlace) -> void {
+        if (this.arena.concrete(this.body.type_of_place(this.ctx, destination)) == this.arena.concrete(given)) {
+            this.assign(destination.same(), value);
+            return;
+        }
+        const made: MirPlace = MirPlace::of(this.unscheduled(given));
+        this.assign(made.same(), value);
+        this.assign(destination.same(), MirRvalue::Convert(MirOperand::Take(made), Conversion::OfParameter));
     }
 
     /// `left operation right` at the type `held`, which must hold it.
@@ -94,13 +220,16 @@ implement struct MirBuilder {
         const both: MirPlace = MirPlace::of(this.unscheduled(pair));
         this.assign(both.same(), MirRvalue::CheckedBinary(operation, left, right));
         this.check(MirOperand::Copy(both.field(1)), false, MirCheck::Overflow(operation));
-        return MirOperand::Copy(both.field(0));
+        return if (this.is_copied(held)) { MirOperand::Copy(both.field(0)) } else { MirOperand::Take(both.field(0)) };
     }
 
-    private check_division(mut &this, left: &MirOperand, right: &MirOperand, kind: IntegerKind, held: TypeRef) -> void {
+    private check_division(mut &this, left: &MirOperand, right: &MirOperand, kind: OperandKind, held: TypeRef) -> void {
         const minus_one: u128 = u128::MAX;
         mut may_be_zero: boolean = true;
-        mut may_be_minus_one: boolean = kind.is_signed();
+        mut may_be_minus_one: boolean = match (kind) {
+            OperandKind::SignedInteger => { true }
+            _                          => { false }
+        };
         match (right) {
             MirOperand::Constant(constant) => {
                 match (constant.value) {
@@ -117,7 +246,7 @@ implement struct MirBuilder {
             this.check(this.compared(BinaryOperation::Equal, right.same(), this.integer(0, held)), false, MirCheck::DivisionByZero);
         }
         if (may_be_minus_one) {
-            const least: MirOperand = this.compared(BinaryOperation::Equal, left.same(), this.integer(MirBuilder::least(kind), held));
+            const least: MirOperand = this.compared(BinaryOperation::Equal, left.same(), this.least(held));
             const negates: MirOperand = this.compared(BinaryOperation::Equal, right.same(), this.integer(minus_one, held));
             const overflows: MirOperand = this.computed(this.arena.get_bool(), MirRvalue::Binary(BinaryOperation::And, least, negates));
             this.check(overflows, false, MirCheck::DivisionOverflow);
@@ -125,23 +254,33 @@ implement struct MirBuilder {
     }
 
     /// A shift's amount, of type `held`, must be below the width of the
-    /// integer shifted; one below zero reads as one far above it.
-    private check_shift(mut &this, amount: &MirOperand, held: TypeRef, kind: IntegerKind) -> void {
-        const width: u64 = kind.bit_width();
+    /// integer shifted, of type `shifted`; one below zero reads as one far
+    /// above it.
+    private check_shift(mut &this, amount: &MirOperand, held: TypeRef, shifted: TypeRef) -> void {
+        const known: Option<IntegerKind> = this.integer_kind(shifted);
         match (amount) {
             MirOperand::Constant(constant) => {
                 match (constant.value) {
-                    MirConstantValue::Integer(number) if (number.bits() < width as u128) => { return; }
+                    MirConstantValue::Integer(number) if (known.is_some() && number.bits() < known.unwrap().bit_width() as u128) => { return; }
                     _ => { }
                 }
             }
             _ => { }
         }
-        const own: TypeRef = this.arena.unsigned_of(held);
+        // The widest holds what a type parameter's integer does.
+        const is_of_parameter: boolean = Conversion::is_of_argument(this.arena.kind_of(held));
+        const own: TypeRef = if (is_of_parameter) { this.arena.get_u128() } else { this.arena.unsigned_of(held) };
         const bits: MirOperand = if (own == held) { amount.same() } else {
-            this.computed(own, MirRvalue::Convert(amount.same(), Conversion::Integer))
+            this.computed(own, MirRvalue::Convert(amount.same(), if (is_of_parameter) { Conversion::OfParameter } else { Conversion::Integer }))
         };
-        const fits: MirOperand = this.compared(BinaryOperation::Less, bits, this.integer(width as u128, own));
+        const width: MirConstant = MirConstant {
+            value: match (known) {
+                Option::Some(kind) => { MirConstantValue::Integer(MirInteger::of(kind.bit_width() as u128)) }
+                Option::None       => { MirConstantValue::Width(shifted) }
+            },
+            constant_type: own,
+        };
+        const fits: MirOperand = this.compared(BinaryOperation::Less, bits, MirOperand::Constant(width));
         this.check(fits, true, MirCheck::ShiftAmount(amount.same(), width));
     }
 
@@ -151,55 +290,25 @@ implement struct MirBuilder {
     /// `destination`.
     call(mut &this, call: &ThirCall, result: TypeRef, destination: MirPlace) -> void {
         match (&call.callee) {
-            ThirCallee::Function(used) if (this.types.is_open() || this.instances == null) => {
-                this.call_with(MirCallee::Function(this.function_of(&used)), this.operands(&call.arguments, false), result, destination);
-            }
             ThirCallee::Function(used) => {
-                match (this.instances.called(this.types, &used, &call.arguments, this.origin.span)) {
-                    MirCallee::Object(declaring, slot) => {
-                        mut others: [ExpressionId] = [];
-                        for (mut i: i64 = 1; i < call.arguments.length(); i++) { others.push(call.arguments[i]); }
-                        const object: MirOperand = this.object_lent(call.arguments[0], this.any_effect(&others, 0));
-                        mut given: [MirOperand] = [object];
-                        for (value in this.operands(&others, false)) { given.push(value); }
-                        this.call_with(MirCallee::Object(declaring, slot), given, result, destination);
-                    }
-                    callee => {
-                        mut given: [MirOperand] = this.operands(&call.arguments, false);
-                        match (call.location) {
-                            Option::Some(location) if (this.takes_location(&callee)) => { given.push(this.operand(location, false)); }
-                            _                                                        => { }
-                        }
-                        this.call_with(callee, given, result, destination);
-                    }
-                }
+                const callee: MirCallee = MirCallee::Function(this.function_of(&used));
+                const given: [MirOperand] = this.operands(&call.arguments, false);
+                const location: Option<MirOperand> = match (call.location) {
+                    Option::Some(written) => { Option::Some(this.operand(written, false)) }
+                    Option::None          => { Option::None }
+                };
+                this.call_at(callee, given, location, result, destination);
             }
             ThirCallee::Object(declaring, slot) => {
                 this.call_with(MirCallee::Object(declaring, slot), this.operands(&call.arguments, false), result, destination);
             }
-            ThirCallee::Value(value) if (!this.types.is_open() && this.arena.kind_of(this.type_of(value)) == TypeKind::Struct) => {
-                // A parameter declared a function holds the closure it is given.
-                const held: TypeRef = this.type_of(value);
-                const receiver: MirOperand = this.computed(this.arena.get_reference_to(held, RefMutability::Immutable), MirRvalue::AddressOf(this.place(this.read_from(value), false)));
-                mut given: [MirOperand] = [receiver];
-                for (value in this.operands(&call.arguments, false)) { given.push(value); }
-                this.call_with(MirCallee::Function(MirFunction::Closure(held)), given, result, destination);
-            }
+
             ThirCallee::Value(value) => {
                 const callee: MirOperand = this.operand(value, this.any_effect(&call.arguments, 0));
                 this.call_with(MirCallee::Value(callee), this.operands(&call.arguments, false), result, destination);
             }
             ThirCallee::Closure(called) => {
-                const held: TypeRef = this.types.settled(called);
-                if (this.arena.kind_of(held) == TypeKind::Function) {
-                    // A type parameter that is called stands for a function.
-                    const callee: MirOperand = MirOperand::Copy(this.pointed_at(call.arguments[0]));
-                    mut others: [ExpressionId] = [];
-                    for (mut i: i64 = 1; i < call.arguments.length(); i++) { others.push(call.arguments[i]); }
-                    this.call_with(MirCallee::Value(callee), this.operands(&others, false), result, destination);
-                    return;
-                }
-                this.call_with(MirCallee::Function(MirFunction::Closure(held)), this.operands(&call.arguments, false), result, destination);
+                this.call_with(MirCallee::Function(MirFunction::Closure(called)), this.operands(&call.arguments, false), result, destination);
             }
             ThirCallee::Intrinsic(kind, used) => {
                 match (kind) {
@@ -228,38 +337,19 @@ implement struct MirBuilder {
         }
     }
 
-    /// The place the value `id` is read from; itself where it is made here.
-    private read_from(&this, id: ExpressionId) -> ExpressionId {
-        return match (&this.expression(id).kind) {
-            ThirExpressionKind::Copy(source) | ThirExpressionKind::Move(source) => { source }
-            _                                                                   => { id }
-        };
-    }
-
-    /// The trait object the receiver `id` is or is the address of, read
-    /// before what follows it where that `is_changed` by it.
-    private object_lent(mut &this, id: ExpressionId, is_changed: boolean) -> MirOperand {
-        if (this.arena.kind_of(this.type_of(id)) == TypeKind::Object) { return this.operand(id, is_changed); }
-        const object: MirOperand = MirOperand::Copy(this.pointed_at(id));
-        if (!is_changed) { return object; }
-        return this.computed(this.arena.pointee_of(this.type_of(id)), MirRvalue::Use(object));
-    }
-
-    private takes_location(&this, callee: &MirCallee) -> boolean {
-        return match (callee) {
-            MirCallee::Function(MirFunction::Declared(entry)) => { this.ctx.decl_index.takes_location(entry) }
-            _                                                 => { false }
-        };
-    }
-
     /// Call `callee`, which owns what it is given from here on.
     call_with(mut &this, callee: MirCallee, arguments: [MirOperand], result: TypeRef, destination: MirPlace) -> void {
+        this.call_at(callee, arguments, Option::None, result, destination);
+    }
+
+    /// Call `callee` from `location`, for one that turns out to ask for it.
+    private call_at(mut &this, callee: MirCallee, arguments: [MirOperand], location: Option<MirOperand>, result: TypeRef, destination: MirPlace) -> void {
         for (mut i: i64 = 0; i < arguments.length(); i++) { this.consume(&arguments[i]); }
         const returns: boolean = this.arena.kind_of(result) != TypeKind::Never;
         const after: MirBlockId = this.new_block(false);
         const unwind: MirUnwind = this.unwind();
         this.terminate(MirTerminatorKind::Call(MirCall {
-            callee: callee, arguments: arguments, destination: destination,
+            callee: callee, arguments: arguments, location: location, destination: destination,
             target: if (returns) { Option::Some(after) } else { Option::None }, unwind: unwind,
         }));
         if (returns) { this.fill(after); }

@@ -1,0 +1,408 @@
+/// A body in MIR at the types it runs at.  A generic function has one body,
+/// and is an instance of its own for each set of types its parameters stand
+/// for: whoever generates code from a body or runs it asks here for the type
+/// of everything in it, and for what the body leaves to those types.
+
+namespace compiler::mir::instance;
+
+import compiler::declarations::{ InstanceTypes };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::mir::body::{ MirBlock, MirBlockId, MirBody, MirLocalId, MirLocalKind };
+import compiler::mir::instruction::{
+    MirCallee, MirConstant, MirConstantValue, MirFunction, MirInteger, MirOperand, MirPlace, MirStatementKind, MirStaticSwitch, MirStaticTest, MirTerminatorKind, MirUnwind
+};
+import compiler::resolver::{ DefId, OverloadId };
+import compiler::thir::body::{ BodyOwner };
+import compiler::thir::conversion::{ Conversion };
+import compiler::thir::expression::{ BinaryOperation, ThirBoundedOperator };
+import compiler::types::{ IntegerKind, TypeKind, TypeRef, TypeSubstitution };
+import compiler::utils::bit_set::{ BitSet };
+import std::core::intrinsics;
+import std::core::panic::{ panic };
+
+/// What a function a body uses is at the types of an instance.
+type enum UsedCallee {
+    Entry(OverloadId);
+    /// The method at a position of a trait, found through the table of the
+    /// trait object it is called on.
+    OfTable(DefId, i64);
+}
+
+/// One step of a conversion, and the type it gives.
+type struct ConversionStep {
+    conversion: Conversion;
+    gives:      TypeRef;
+}
+
+type struct MirInstance {
+    ctx:   mut CompilationContext*;
+    body:  MirBody*;
+    /// What it is the body of, at its types.
+    owner: BodyOwner;
+private:
+    /// Whether everything in it is as the body has it.
+    is_written: boolean;
+    bindings:   TypeSubstitution;
+    /// For each parameter declared a function that is given a closure, the
+    /// closure's type, which the parameter holds; invalid for any other.
+    /// Empty where none is given one.
+    closures:   [TypeRef];
+    /// The lambdas written in the body, at the same types.
+    nested:     [MirInstance];
+    /// What each of the functions the body uses at types is, by its position
+    /// there; none until it is found.
+    callees:    [Option<UsedCallee>];
+    /// The type of each local.
+    locals:     [TypeRef];
+    /// The blocks control can come to at these types.
+    reached:    BitSet;
+    /// The cleanup blocks that release nothing at these types and only go on
+    /// unwinding.
+    idle:       BitSet;
+
+public:
+    /// `body` with its types as they are written.
+    static as_written(ctx: mut CompilationContext*, body: MirBody*) -> MirInstance {
+        mut made: MirInstance = MirInstance::over(ctx, body, body.owner, true);
+        for (mut i: i64 = 0; i < body.nested.length(); i++) { made.nested.push(MirInstance::as_written(ctx, &body.nested[i])); }
+        return made;
+    }
+
+    /// `body` as what `owner` is runs it: as it is written where `bindings`
+    /// and `closures` are empty.
+    static of(ctx: mut CompilationContext*, body: MirBody*, owner: BodyOwner, bindings: &TypeSubstitution, closures: &[TypeRef]) -> MirInstance {
+        if (!bindings.params.is_empty() || !closures.is_empty()) { return MirInstance::at(ctx, body, owner, bindings, closures); }
+        mut made: MirInstance = MirInstance::as_written(ctx, body);
+        made.owner = owner;
+        return made;
+    }
+
+    /// `body`, of what is `owner` there, where its type parameters stand for
+    /// what `bindings` says and its function parameters are given `closures`.
+    private static at(ctx: mut CompilationContext*, body: MirBody*, owner: BodyOwner, bindings: &TypeSubstitution, closures: &[TypeRef]) -> MirInstance {
+        mut made: MirInstance = MirInstance::over(ctx, body, owner, false);
+        made.bindings = TypeSubstitution::from_params(&bindings.params, &bindings.replacements);
+        made.closures.append(closures);
+        for (mut i: i64 = 0; i < body.locals.length(); i++) { made.locals.push(ctx.type_arena.concrete(made.settled(body.locals[i].local_type))); }
+        for (mut i: i64 = 0; i < closures.length(); i++) { if (closures[i].is_valid()) { made.locals[i + 1] = closures[i]; } }
+        for (mut i: i64 = 0; i < body.nested.length(); i++) {
+            const written: MirBody* = &body.nested[i];
+            const inner: BodyOwner = match (written.owner) {
+                BodyOwner::Closure(closure) => { BodyOwner::Closure(made.settled(closure)) }
+                _                           => { written.owner }
+            };
+            made.nested.push(MirInstance::at(ctx, written, inner, bindings, &[]));
+        }
+        made.find_idle();
+        made.find_reached();
+        return made;
+    }
+
+    private static over(ctx: mut CompilationContext*, body: MirBody*, owner: BodyOwner, is_written: boolean) -> MirInstance {
+        mut made: MirInstance = MirInstance {
+            ctx: ctx, body: body, owner: owner, is_written: is_written, bindings: TypeSubstitution::empty(), closures: [], nested: [],
+            callees: [], locals: [], reached: BitSet::empty(0), idle: BitSet::empty(0),
+        };
+        for (mut i: i64 = 0; i < body.uses.length(); i++) { made.callees.push(Option::None); }
+        return made;
+    }
+
+    // ---- Types ----
+
+    /// `t`, written in the body, at its types: a type of its own where its
+    /// values are stored, as are those an address of it leads to.
+    settled(&this, t: TypeRef) -> TypeRef {
+        return if (this.is_written) { t } else { InstanceTypes { ctx: this.ctx }.settled(&this.bindings, t) };
+    }
+
+    all_settled(&this, written: &[TypeRef]) -> [TypeRef] {
+        mut made: [TypeRef] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) { made.push(this.settled(written[i])); }
+        return made;
+    }
+
+    /// The type of the local `id`: for a parameter given a closure, the
+    /// closure's.
+    local_type(&this, id: MirLocalId) -> TypeRef {
+        return if (this.is_written) { this.body.local(id).local_type } else { this.locals[id.index as i64] };
+    }
+
+    /// The type of what the first `steps` steps of `place` lead to.
+    type_at(&this, place: &MirPlace, steps: i64) -> TypeRef {
+        if (this.is_written) { return this.body.type_at(this.ctx, place, steps); }
+        const from: TypeRef = if (place.seen_as.is_valid()) { this.ctx.type_arena.concrete(this.settled(place.seen_as)) } else { this.local_type(place.local) };
+        return MirBody::type_led_to(this.ctx, &[], from, place, steps);
+    }
+
+    type_of_place(&this, place: &MirPlace) -> TypeRef { return this.type_at(place, place.projections.length()); }
+
+    type_of_operand(&this, operand: &MirOperand) -> TypeRef {
+        return match (operand) {
+            MirOperand::Copy(place) | MirOperand::Move(place) | MirOperand::Take(place) => { this.type_of_place(&place) }
+            MirOperand::Constant(constant) => { this.settled(constant.constant_type) }
+        };
+    }
+
+    /// The bits of `constant`, an integer.
+    integer_bits(&this, constant: &MirConstant) -> u128 {
+        return match (constant.value) {
+            MirConstantValue::Integer(number) => { number.bits() }
+            MirConstantValue::Least           => { MirInteger::least(this.integer_kind(constant.constant_type)).bits() }
+            MirConstantValue::Width(measured) => { this.integer_kind(measured).bit_width() as u128 }
+            _                                 => { panic("a constant that is no integer is read as one", intrinsics::location()) }
+        };
+    }
+
+    private integer_kind(&this, written: TypeRef) -> IntegerKind {
+        return this.ctx.type_arena.lookup(this.ctx.type_arena.concrete(this.settled(written))).int_kind();
+    }
+
+    /// The locals given a value or storage of their own in the blocks that
+    /// run.
+    locals_used(&this) -> BitSet {
+        mut used: BitSet = BitSet::empty(this.body.locals.length());
+        for (mut i: i64 = 0; i <= this.body.argument_count as i64; i++) { used.insert(i); }
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            if (!this.runs(b)) { continue; }
+            const block: &MirBlock = &this.body.blocks[b];
+            for (mut s: i64 = 0; s < block.statements.length(); s++) {
+                match (&block.statements[s].kind) {
+                    MirStatementKind::Assign(place, _)                                        => { used.insert(place.local.index as i64); }
+                    MirStatementKind::Displace(local, _) | MirStatementKind::StorageLive(local) => { used.insert(local.index as i64); }
+                    _                                                                         => { }
+                }
+            }
+            match (&block.terminator.kind) {
+                MirTerminatorKind::Call(call) => { used.insert(call.destination.local.index as i64); }
+                _                             => { }
+            }
+        }
+        return used;
+    }
+
+    // ---- What it uses ----
+
+    /// The lambda at `position` of those written in the body, at the same
+    /// types.
+    lambda(&this, position: i64) -> MirInstance* { return &this.nested[position]; }
+
+    lambda_count(&this) -> i64 { return this.nested.length(); }
+
+    /// The lambda at `position`, for what it uses to be found.
+    lambda_mutable(mut &this, position: i64) -> mut MirInstance* { return &this.nested[position]; }
+
+    /// Keep `found` as what the use at `position` is.
+    set_callee(mut &this, position: u32, found: UsedCallee) -> void { this.callees[position as i64] = Option::Some(found); }
+
+    /// What the function `named` is.
+    callee(&this, named: MirFunction) -> UsedCallee {
+        return match (named) {
+            MirFunction::Declared(entry) => { UsedCallee::Entry(entry) }
+            MirFunction::At(position)    => { this.callees[position as i64].expect("a function is used that was never found at the types of its instance") }
+            MirFunction::Closure(_)      => { panic("what a closure runs is used as a function", intrinsics::location()) }
+        };
+    }
+
+    /// The entry of the function `named`, which is no method of a table.
+    entry(&this, named: MirFunction) -> OverloadId {
+        return match (this.callee(named)) {
+            UsedCallee::Entry(entry)  => { entry }
+            UsedCallee::OfTable(_, _) => { panic("a method of a trait object's table is used as a function", intrinsics::location()) }
+        };
+    }
+
+    /// Whether it makes a closure or a lambda, calls a closure or is given
+    /// one.
+    has_closures(&this) -> boolean {
+        if (!this.closures.is_empty() || !this.nested.is_empty()) { return true; }
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            if (!this.runs(b)) { continue; }
+            match (&this.body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Call(call) => {
+                    match (&call.callee) {
+                        // A type parameter that is called may stand for a
+                        // function.
+                        MirCallee::Function(MirFunction::Closure(called)) if (this.ctx.type_arena.kind_of(this.settled(called)) != TypeKind::Function) => { return true; }
+                        _ => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+        return false;
+    }
+
+    // ---- What the body leaves to its types ----
+
+    /// Whether the value `place` holds owns something to release.
+    needs_release(&this, place: &MirPlace) -> boolean { return this.ctx.needs_release(this.type_of_place(place)); }
+
+    /// How a value of type `from` is made one of type `to` where the body
+    /// says `written`: each conversion on the way, and none where the two are
+    /// one type.  An enum gives a float by way of its tag.
+    conversions(&this, written: Conversion, from: TypeRef, to: TypeRef) -> [ConversionStep] {
+        if (written != Conversion::OfParameter) { return [ConversionStep { conversion: written, gives: to }]; }
+        const source: TypeRef = this.ctx.type_arena.concrete(from);
+        const target: TypeRef = this.ctx.type_arena.concrete(to);
+        if (source == target) { return []; }
+        if (this.ctx.type_arena.kind_of(source) == TypeKind::Enum && this.ctx.type_arena.kind_of(target) == TypeKind::Float) {
+            const tag: TypeRef = this.ctx.type_arena.enum_tag_type(this.ctx.type_arena.lookup(source).as_enum());
+            return [
+                ConversionStep { conversion: Conversion::EnumToInteger, gives: tag },
+                ConversionStep { conversion: Conversion::IntegerToFloat, gives: to },
+            ];
+        }
+        return match (Conversion::between(this.ctx.type_arena, source, target)) {
+            Option::Some(found) => { [ConversionStep { conversion: found, gives: to }] }
+            Option::None        => { panic("a conversion no types of an instance have", intrinsics::location()) }
+        };
+    }
+
+    /// What `operation` is between two operands of type `held`: two strings
+    /// are compared by their text.
+    operation_between(&this, operation: BinaryOperation, held: TypeRef) -> BinaryOperation {
+        if (this.is_written || this.ctx.type_arena.kind_of(this.ctx.type_arena.concrete(held)) != TypeKind::String) { return operation; }
+        return operation.between_strings();
+    }
+
+    /// The target of `choice` that takes what its subject is; none where no
+    /// one does, or more than one lists it.
+    target_taken(&this, choice: &MirStaticSwitch) -> Option<MirBlockId> {
+        if (this.is_ambiguous(choice)) { return Option::None; }
+        const subject: TypeRef = this.settled(choice.subject);
+        for (mut i: i64 = 0; i < choice.targets.length(); i++) {
+            if (this.passes(&choice.targets[i].test, subject)) { return Option::Some(choice.targets[i].block); }
+        }
+        return Option::None;
+    }
+
+    /// Whether more than one target of `choice` lists what its subject is.
+    is_ambiguous(&this, choice: &MirStaticSwitch) -> boolean {
+        const subject: TypeRef = this.settled(choice.subject);
+        mut listing: i64 = 0;
+        for (mut i: i64 = 0; i < choice.targets.length(); i++) {
+            match (&choice.targets[i].test) {
+                MirStaticTest::Listed(_) if (this.passes(&choice.targets[i].test, subject)) => { listing++; }
+                _                                                                           => { }
+            }
+        }
+        return listing > 1;
+    }
+
+    private passes(&this, test: &MirStaticTest, subject: TypeRef) -> boolean {
+        const held: TypeRef = this.ctx.type_arena.concrete(subject);
+        const kind: TypeKind = this.ctx.type_arena.kind_of(held);
+        return match (test) {
+            MirStaticTest::Listed(types)     => { this.all_settled(&types).contains(&subject) }
+            MirStaticTest::SignedInteger     => { kind == TypeKind::Int && this.ctx.type_arena.lookup(held).int_kind().is_signed() }
+            MirStaticTest::Integer           => { kind == TypeKind::Int }
+            MirStaticTest::ByMethod          => { !ThirBoundedOperator::is_built_in(kind) }
+            MirStaticTest::GivenBy(method)   => { kind == TypeKind::Struct && this.ctx.method_given_to(method, held).is_some() }
+            MirStaticTest::Otherwise         => { true }
+        };
+    }
+
+    // ---- The blocks that run ----
+
+    /// Whether control can come to `block`.
+    runs(&this, block: i64) -> boolean { return this.is_written || this.reached.contains(block); }
+
+    /// What a panic does where the body says `unwind`: a cleanup that
+    /// releases nothing is left out.
+    unwinding(&this, unwind: MirUnwind) -> MirUnwind {
+        return match (unwind) {
+            MirUnwind::Cleanup(block) if (this.is_idle(block)) => { MirUnwind::Continue }
+            _                                                  => { unwind }
+        };
+    }
+
+    private is_idle(&this, block: MirBlockId) -> boolean { return !this.is_written && this.idle.contains(block.index as i64); }
+
+    /// Fill `idle`: the cleanup blocks that do nothing, less those that go on
+    /// to one that does something, until none is left to take out.
+    private find_idle(mut &this) -> void {
+        const count: i64 = this.body.blocks.length();
+        this.idle = BitSet::empty(count);
+        for (mut b: i64 = 0; b < count; b++) { if (this.body.blocks[b].cleanup && this.only_unwinds(&this.body.blocks[b])) { this.idle.insert(b); } }
+        mut changed: boolean = true;
+        while (changed) {
+            changed = false;
+            for (mut b: i64 = count - 1; b >= 0; b--) {
+                if (!this.idle.contains(b)) { continue; }
+                const next: [MirBlockId] = this.following(b);
+                for (mut i: i64 = 0; i < next.length(); i++) {
+                    if (this.idle.contains(next[i].index as i64)) { continue; }
+                    this.idle.remove(b);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Whether `block` changes nothing but which releases are still to be
+    /// made.
+    private only_unwinds(&this, block: &MirBlock) -> boolean {
+        for (mut s: i64 = 0; s < block.statements.length(); s++) {
+            const does_nothing: boolean = match (&block.statements[s].kind) {
+                MirStatementKind::Nop | MirStatementKind::StorageLive(_) | MirStatementKind::StorageDead(_) => { true }
+                MirStatementKind::Assign(place, _) => { place.is_local() && this.is_flag(place.local) }
+                _                                  => { false }
+            };
+            if (!does_nothing) { return false; }
+        }
+        return match (&block.terminator.kind) {
+            MirTerminatorKind::Goto(_) | MirTerminatorKind::Switch(_) | MirTerminatorKind::StaticSwitch(_) | MirTerminatorKind::Resume => { true }
+            MirTerminatorKind::Drop(drop) => { !this.needs_release(&drop.place) }
+            _                             => { false }
+        };
+    }
+
+    private is_flag(&this, local: MirLocalId) -> boolean {
+        return match (this.body.local(local).kind) {
+            MirLocalKind::DropFlag => { true }
+            _                      => { false }
+        };
+    }
+
+    /// Fill `reached`.
+    private find_reached(mut &this) -> void {
+        this.reached = BitSet::empty(this.body.blocks.length());
+        this.reached.insert(0);
+        mut pending: [MirBlockId] = [MirBlockId { index: 0 }];
+        loop {
+            const from: MirBlockId = match (pending.pop()) {
+                Option::Some(next) => { next }
+                Option::None       => { return; }
+            };
+            const next: [MirBlockId] = this.following(from.index as i64);
+            for (mut i: i64 = 0; i < next.length(); i++) {
+                const to: i64 = next[i].index as i64;
+                if (this.reached.contains(to)) { continue; }
+                this.reached.insert(to);
+                pending.push(next[i]);
+            }
+        }
+    }
+
+    /// The blocks control can go to from the one at `block`.
+    private following(&this, block: i64) -> [MirBlockId] {
+        const terminator: &MirTerminatorKind = &this.body.blocks[block].terminator.kind;
+        match (terminator) {
+            MirTerminatorKind::StaticSwitch(choice) => {
+                return match (this.target_taken(&choice)) {
+                    Option::Some(taken) => { [taken] }
+                    Option::None        => { [] }
+                };
+            }
+            MirTerminatorKind::Drop(drop) if (!this.needs_release(&drop.place)) => { return [drop.target]; }
+            _ => { }
+        }
+        mut next: [MirBlockId] = [];
+        for (mut i: i64 = 0; i < terminator.successor_count(); i++) {
+            const to: MirBlockId = terminator.successor(i);
+            if (!terminator.unwinds_to(to) || !this.is_idle(to)) { next.push(to); }
+        }
+        return next;
+    }
+}

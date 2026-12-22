@@ -22,9 +22,10 @@ import compiler::thir::expression::{ AssemblyPiece, UnaryOperation };
 import compiler::thir::names::{ ProgramNames };
 import compiler::lex::lexer::{ Lexer };
 import compiler::mir::body::{ MirBlock, MirBlockId, MirBody, MirLocal, MirLocalId, MirLocalKind };
+import compiler::mir::instance::{ MirInstance };
 import compiler::mir::instruction::{
     MirAggregateKind, MirAssembly, MirAssemblyValue, MirCallee, MirCheck, MirConstant, MirConstantValue, MirFunction, MirOperand,
-    MirPlace, MirProjection, MirRvalue, MirStatementKind, MirTerminatorKind, MirUnwind
+    MirPlace, MirProjection, MirRvalue, MirStatementKind, MirStaticTest, MirTerminatorKind, MirUnwind
 };
 import compiler::types::{ TypeKind };
 import compiler::types::arena::{ TypeArena };
@@ -40,6 +41,12 @@ type struct MirPrinter {
     out:   String;
     /// How many blocks the line being written stands in.
     depth: i64;
+
+    /// The line that says the function of `instance` runs its body at types.
+    static instance(ctx: mut CompilationContext*, instance: MirInstance*) -> String {
+        const names: ProgramNames = ProgramNames { ctx: ctx };
+        return f"instance {names.body_name(instance.owner)} of {names.body_name(instance.body.owner)}\n\n";
+    }
 
     /// The text of `body`, ending in an empty line.
     static print(ctx: mut CompilationContext*, body: MirBody*) -> String {
@@ -216,6 +223,8 @@ type struct MirPrinter {
         const held: string = this.names.type_name(constant.constant_type);
         match (constant.value) {
             MirConstantValue::Integer(number)      => { this.out.append(f"{this.bits(number.bits(), constant.constant_type)}{held}"); }
+            MirConstantValue::Least                => { this.out.append(f"(least: {held})"); }
+            MirConstantValue::Width(measured)      => { this.out.append(f"(width {this.names.type_name(measured)}: {held})"); }
             MirConstantValue::Float(number)        => { this.out.append(f"{number}{held}"); }
             MirConstantValue::Boolean(value)       => { this.out.append(value); }
             MirConstantValue::Character(value)     => { this.out.append(ProgramNames::character(value)); }
@@ -403,11 +412,8 @@ type struct MirPrinter {
                 this.out.append(f"static switch {this.names.type_name(choice.subject)} [");
                 for (mut i: i64 = 0; i < choice.targets.length(); i++) {
                     if (i > 0) { this.out.append(", "); }
-                    for (mut k: i64 = 0; k < choice.targets[i].types.length(); k++) {
-                        if (k > 0) { this.out.append(" | "); }
-                        this.out.append(this.names.type_name(choice.targets[i].types[k]));
-                    }
-                    this.out.append(f"{if (choice.targets[i].types.is_empty()) { "else" } else { "" }}: bb{choice.targets[i].block.index}");
+                    this.static_test(&choice.targets[i].test);
+                    this.out.append(f": bb{choice.targets[i].block.index}");
                 }
                 this.out.append("]");
             }
@@ -419,6 +425,13 @@ type struct MirPrinter {
                 this.out.append(" = call ");
                 this.callee(&call.callee);
                 this.between(&call.arguments, "(", ")");
+                match (&call.location) {
+                    Option::Some(location) => {
+                        this.out.append(" at ");
+                        this.operand(&location);
+                    }
+                    Option::None           => { }
+                }
                 match (call.target) {
                     Option::Some(block) => { this.out.append(f" -> bb{block.index}"); }
                     Option::None        => { this.out.append(" -> never"); }
@@ -440,10 +453,26 @@ type struct MirPrinter {
         }
     }
 
+    private static_test(mut &this, test: &MirStaticTest) -> void {
+        match (test) {
+            MirStaticTest::Listed(types)   => {
+                for (mut i: i64 = 0; i < types.length(); i++) {
+                    if (i > 0) { this.out.append(" | "); }
+                    this.out.append(this.names.type_name(types[i]));
+                }
+            }
+            MirStaticTest::SignedInteger   => { this.out.append("signed"); }
+            MirStaticTest::Integer         => { this.out.append("integer"); }
+            MirStaticTest::ByMethod        => { this.out.append("by_method"); }
+            MirStaticTest::GivenBy(method) => { this.out.append(f"given {this.names.definition(method)}"); }
+            MirStaticTest::Otherwise       => { this.out.append("else"); }
+        }
+    }
+
     private function_named(&this, named: MirFunction) -> String {
         return match (named) {
             MirFunction::Declared(entry) => { this.names.function_name(entry) }
-            MirFunction::At(position)    => { this.names.used(&this.body.uses[position as i64]) }
+            MirFunction::At(position)    => { this.names.used(&this.body.uses[position as i64].used) }
             MirFunction::Closure(called) => { this.names.closure_call(called) }
         };
     }
@@ -477,7 +506,12 @@ type struct MirPrinter {
             MirCheck::ShiftAmount(amount, width) => {
                 this.out.append("shift_amount(");
                 this.operand(&amount);
-                this.out.append(f", {width})");
+                this.out.append(", ");
+                match (width.value) {
+                    MirConstantValue::Integer(number) => { this.out.append(number.bits()); }
+                    _                                 => { this.constant(width); }
+                }
+                this.out.append(")");
             }
             MirCheck::Overflow(operation) => { this.out.append(f"overflow({operation.spelling()})"); }
             MirCheck::NegationOverflow    => { this.out.append("negation_overflow"); }

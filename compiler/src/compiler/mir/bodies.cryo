@@ -1,24 +1,45 @@
-/// The MIR of a program: every body built, found by what it computes.
+/// The MIR of a program: every body built, and its instances found by what
+/// each computes.
 
 namespace compiler::mir::bodies;
 
+import compiler::hir::{ OwnerId };
 import compiler::thir::body::{ BodyOwner };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::mir::body::{ MirBody };
 import compiler::mir::drop_glue::{ DropGlue };
+import compiler::mir::instance::{ MirInstance };
 import compiler::mir::instruction::{ MirTerminatorKind };
 import compiler::mir::verifier::{ MirVerifier };
 import compiler::resolver::decl_index::{ DeclarationIndex, OverloadId };
 import compiler::resolver::res::{ DefId, DefKey, DefTable };
 import compiler::resolver::symbol_str::{ SymbolStr };
-import compiler::types::arena::{ TypeArena };
 import compiler::types::type_ref::{ TypeKey, TypeRef };
+import std::alloc::box::{ Box };
 import std::collections::hashmap::{ HashMap };
+
+/// A body, and how many of the instances kept are of it.
+type struct HeldBody {
+    body:      Box<MirBody>;
+    instances: i64;
+}
+
+/// An instance, and the position of the body it is of.
+type struct KeptInstance {
+    instance: Box<MirInstance>;
+    held:     i64;
+}
 
 type struct MirBodies {
     private defs:      DefTable*;
     private index:     mut DeclarationIndex*;
-    private bodies:    [MirBody];
+    /// None where the instance was let go.
+    private kept:      [Option<KeptInstance>];
+    /// None where the last instance of the body was let go.
+    private held:      [Option<HeldBody>];
+    /// The bodies the program's items are written with, by the number of
+    /// the item, while instances of them are being made.
+    private written:   HashMap<u32, i64>;
     /// The functions by the symbol each is linked under, which is what a
     /// call reaches: a declaration finds the definition another module
     /// gives it, and a `![weak]` one gives way to another's.  Filled once
@@ -30,29 +51,104 @@ type struct MirBodies {
 
     static new(defs: DefTable*, index: mut DeclarationIndex*) -> MirBodies {
         return MirBodies {
-            defs: defs, index: index, bodies: [],
+            defs: defs, index: index, kept: [], held: [], written: HashMap::<u32, i64>::new(),
             functions: HashMap::<u32, i64>::new(), globals: HashMap::<DefKey, i64>::new(),
             releases: HashMap::<TypeKey, i64>::new(),
         };
     }
 
-    /// Keep `body`, which is a function's or a global's: a lambda's is kept
-    /// within the body it is written in.
-    add(mut &this, body: MirBody) -> void {
-        const position: i64 = this.bodies.length();
-        match (body.owner) {
+    /// Keep `body`, which is a function's or a global's, as it is written: a
+    /// lambda's is kept within the body it is written in.
+    add(mut &this, ctx: mut CompilationContext*, body: MirBody) -> mut MirInstance* {
+        const held: i64 = this.hold(body);
+        return this.keep(MirInstance::as_written(ctx, this.body_at(held)), held);
+    }
+
+    private hold(mut &this, body: MirBody) -> i64 {
+        this.held.push(Option::Some(HeldBody { body: Box::new(body), instances: 0 }));
+        return this.held.length() - 1;
+    }
+
+    private body_at(mut &this, held: i64) -> mut MirBody* {
+        return match (&this.held[held]) {
+            Option::Some(whole) => { whole.body.get_mutable() }
+            Option::None        => { null }
+        };
+    }
+
+    /// Hold `body`, which `item` is written with, for its instances.
+    hold_written(mut &this, item: OwnerId, body: MirBody) -> mut MirBody* {
+        const held: i64 = this.hold(body);
+        this.written.insert(item.index, held);
+        return this.body_at(held);
+    }
+
+    /// The body `item` is written with; null for one with none.
+    written_body(mut &this, item: OwnerId) -> MirBody* {
+        return match (this.written.get(&item.index)) {
+            Option::Some(held) => { this.body_at(held) }
+            Option::None       => { null }
+        };
+    }
+
+    /// Let go of the body `item` is written with, which has no instances.
+    drop_written(mut &this, item: OwnerId) -> void {
+        match (this.written.remove(&item.index)) {
+            Option::Some(held) => { this.held[held] = Option::None; }
+            Option::None       => { }
+        }
+    }
+
+    /// Keep `instance`, one of those of the body `item` is written with.
+    add_instance(mut &this, item: OwnerId, instance: MirInstance) -> void { this.keep(instance, this.written.get(&item.index).unwrap()); }
+
+    /// Let go of the bodies no instance is of, now that every one is made.
+    end_instances(mut &this) -> void {
+        this.written.clear();
+        for (mut i: i64 = 0; i < this.held.length(); i++) {
+            match (&this.held[i]) {
+                Option::Some(whole) if (whole.instances == 0) => { }
+                _                                             => { continue; }
+            }
+            this.held[i] = Option::None;
+        }
+    }
+
+    private keep(mut &this, instance: MirInstance, held: i64) -> mut MirInstance* {
+        const position: i64 = this.kept.length();
+        match (instance.owner) {
             BodyOwner::Global(definition) => { this.globals.insert(this.defs.table_key(definition), position); }
             BodyOwner::Release(released) => { this.releases.insert(released.table_key(), position); }
             BodyOwner::Function(_) | BodyOwner::TraitDefault(_) | BodyOwner::Lambda | BodyOwner::Closure(_) => { }
         }
-        this.bodies.push(body);
+        mut whole: KeptInstance = KeptInstance { instance: Box::new(instance), held: held };
+        const at: mut MirInstance* = whole.instance.get_mutable();
+        this.kept.push(Option::Some(whole));
+        this.count(held, 1);
+        return at;
+    }
+
+    /// Add `change` to how many instances are of the body at `held`, which is
+    /// let go with the last.
+    private count(mut &this, held: i64, change: i64) -> void {
+        mut left: i64 = 0;
+        match (&this.held[held]) {
+            Option::Some(whole) => {
+                whole.instances += change;
+                left = whole.instances;
+            }
+            Option::None        => { }
+        }
+        if (left == 0) { this.held[held] = Option::None; }
     }
 
     /// Find each function by the symbol it is linked under, now that every
     /// body of the program is here.
     link(mut &this) -> void {
-        for (mut i: i64 = 0; i < this.bodies.length(); i++) {
-            match (this.bodies[i].owner) {
+        for (mut i: i64 = 0; i < this.kept.length(); i++) {
+            const instance: MirInstance* = this.at(i);
+            if (instance == null) { continue; }
+            match (instance.owner) {
                 BodyOwner::Function(entry) => {
                     const symbol: u32 = this.index.entry_symbol(entry).spelling().id;
                     if (!this.functions.contains_key(&symbol) || !this.index.is_weak(entry)) { this.functions.insert(symbol, i); }
@@ -65,9 +161,11 @@ type struct MirBodies {
     /// Make the body that releases each type some body releases.  One made
     /// here releases the types of its parts in turn.
     add_releases(mut &this, ctx: mut CompilationContext*) -> void {
-        for (mut i: i64 = 0; i < this.bodies.length(); i++) {
+        for (mut i: i64 = 0; i < this.kept.length(); i++) {
+            const instance: MirInstance* = this.at(i);
+            if (instance == null) { continue; }
             mut released: [TypeRef] = [];
-            MirBodies::find_released(ctx, &this.bodies[i], &released);
+            MirBodies::find_released(instance, &released);
             for (t in released) {
                 if (ctx.needs_release(t)) { this.releasing(ctx, t); }
             }
@@ -75,47 +173,52 @@ type struct MirBodies {
     }
 
     /// The body that releases a value of type `released`, which owns
-    /// something, made here when no body has needed it yet.  Good until
-    /// another body is kept.
-    releasing(mut &this, ctx: mut CompilationContext*, released: TypeRef) -> MirBody* {
-        const known: MirBody* = this.release_body(released);
+    /// something, made here when no body has needed it yet.
+    releasing(mut &this, ctx: mut CompilationContext*, released: TypeRef) -> MirInstance* {
+        const known: MirInstance* = this.release_body(released);
         if (known != null) { return known; }
-        this.add(DropGlue::of(ctx, released, null));
-        MirVerifier::check(ctx, this.release_body(released));
-        return this.release_body(released);
+        const made: MirInstance* = this.add(ctx, DropGlue::of(ctx, released));
+        MirVerifier::check(ctx, made.body);
+        return made;
     }
 
-    /// Add the types `body` and the lambdas written in it release.
-    private static find_released(ctx: mut CompilationContext*, body: &MirBody, released: mut &[TypeRef]) -> void {
-        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
-            match (&body.blocks[b].terminator.kind) {
-                MirTerminatorKind::Drop(drop) => { released.push(body.type_of_place(ctx, &drop.place)); }
-                _                             => { }
+    /// Add the types `instance` and the lambdas written in it release.
+    private static find_released(instance: MirInstance*, released: mut &[TypeRef]) -> void {
+        for (mut b: i64 = 0; b < instance.body.blocks.length(); b++) {
+            match (&instance.body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Drop(drop) if (instance.runs(b)) => { released.push(instance.type_of_place(&drop.place)); }
+                _                                                   => { }
             }
         }
-        for (mut i: i64 = 0; i < body.nested.length(); i++) { MirBodies::find_released(ctx, &body.nested[i], released); }
+        for (mut i: i64 = 0; i < instance.lambda_count(); i++) { MirBodies::find_released(instance.lambda(i), released); }
+    }
+
+    /// The instance at `position`, or null for one that was let go.
+    private at(&this, position: i64) -> MirInstance* {
+        return match (&this.kept[position]) {
+            Option::Some(whole) => { whole.instance.as_pointer() }
+            Option::None        => { null }
+        };
     }
 
     /// The body that releases a value of type `released`, or null for one
-    /// no body releases.  Good until another body is kept.
-    release_body(&this, released: TypeRef) -> MirBody* {
+    /// no body releases.
+    release_body(&this, released: TypeRef) -> MirInstance* {
         match (this.releases.get(&released.table_key())) {
-            Option::Some(position) => { return &this.bodies[position]; }
+            Option::Some(position) => { return this.at(position); }
             Option::None           => { return null; }
         }
     }
 
     /// The body a call of `entry` runs, or null for a function with none.
-    /// Good until another body is kept.
-    function_body(&this, entry: OverloadId) -> MirBody* {
+    function_body(&this, entry: OverloadId) -> MirInstance* {
         return this.linked_body(this.index.entry_symbol(entry).spelling());
     }
 
     /// The body of the function linked under `symbol`, or null for none.
-    /// Good until another body is kept.
-    linked_body(&this, symbol: SymbolStr) -> MirBody* {
+    linked_body(&this, symbol: SymbolStr) -> MirInstance* {
         match (this.functions.get(&symbol.id)) {
-            Option::Some(position) => { return &this.bodies[position]; }
+            Option::Some(position) => { return this.at(position); }
             Option::None           => { return null; }
         }
     }
@@ -123,17 +226,23 @@ type struct MirBodies {
     /// Let go of the body of `entry`, which nothing asks for again.
     finish(mut &this, entry: OverloadId) -> void {
         match (this.functions.remove(&this.index.entry_symbol(entry).spelling().id)) {
-            Option::Some(position) => { this.bodies[position] = MirBody::new(this.bodies[position].owner); }
+            Option::Some(position) => {
+                const held: i64 = match (&this.kept[position]) {
+                    Option::Some(whole) => { whole.held }
+                    Option::None        => { return; }
+                };
+                this.kept[position] = Option::None;
+                this.count(held, -1);
+            }
             Option::None           => { }
         }
     }
 
     /// The body giving the global `definition` the value it starts with, or
-    /// null for one written without a value.  Good until another body is
-    /// kept.
-    global_body(&this, definition: DefId) -> MirBody* {
+    /// null for one written without a value.
+    global_body(&this, definition: DefId) -> MirInstance* {
         match (this.globals.get(&this.defs.table_key(definition))) {
-            Option::Some(position) => { return &this.bodies[position]; }
+            Option::Some(position) => { return this.at(position); }
             Option::None           => { return null; }
         }
     }

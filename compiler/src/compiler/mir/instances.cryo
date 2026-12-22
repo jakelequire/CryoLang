@@ -14,7 +14,7 @@ import compiler::hir::{ HirItem, HirItemKind, HirProgram, HirSignature, OwnerId 
 import compiler::hir::directive::{ HirDirective };
 import compiler::mir::array_methods::{ ArrayMethod };
 import compiler::mir::instance_refusals::{ InstanceRefusals };
-import compiler::mir::instruction::{ MirCallee, MirFunction };
+import compiler::mir::instance::{ MirInstance, UsedCallee };
 import compiler::mir::whole_instances::{ MetInstance };
 import compiler::modules::module_graph::{ ModulePath };
 import compiler::mono::state::{ INSTANTIATION_DEPTH_LIMIT, MonoState };
@@ -25,7 +25,7 @@ import compiler::resolver::decl_index::{ EntryCopy, MethodRegistration };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::mangled_name::{ ReceiverKind };
 import compiler::thir::{ BodyInstance, FunctionInstance, FunctionInstances, GivenImplementation, ThirBuilder, ThirProgram, UsedFunction };
-import compiler::thir::body::{ BodyOwner, ExpressionId, ThirBody };
+import compiler::thir::body::{ ThirBody };
 import compiler::thir::expression::{ ThirFunctionUse };
 import compiler::typeck::{ CalledFunction };
 import compiler::types::{ RefMutability, TypeArena, TypeKind, TypeRef, TypeSubstitution };
@@ -33,14 +33,24 @@ import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
 import std::core::intrinsics;
 
-/// What the body of an instance is built from.
+/// The function `entry`: the body `function` is written with, where its type
+/// parameters stand for what `bindings` says and its function parameters are
+/// given `closures`.
+type struct InstanceOfWritten {
+    entry:    OverloadId;
+    function: OwnerId;
+    bindings: TypeSubstitution;
+    closures: [TypeRef];
+}
+
+/// What the body of an instance is.
 type enum InstanceSource {
-    Written(BodyInstance);
+    Written(InstanceOfWritten);
     /// A method of a fixed array, which no source writes.
     OfArray(ArrayMethod);
 }
 
-type struct MirInstance {
+type struct WaitingInstance {
     source:     InstanceSource;
     emitted_in: ModulePath;
     /// How many instances asked for one another before it.
@@ -93,7 +103,7 @@ type struct MirInstances {
 private:
     /// The entry of each instance, by its function and the types it is at.
     entries:   HashMap<u64, OverloadId>;
-    waiting:   [MirInstance];
+    waiting:   [WaitingInstance];
     /// The instances whose types do not meet a where-clause.
     unmet:     HashSet<u64>;
     refused:   boolean;
@@ -113,24 +123,12 @@ public:
     }
 
     /// An instance not built yet; none once every one asked for is.
-    next(mut &this) -> Option<MirInstance> { return this.waiting.pop(); }
+    next(mut &this) -> Option<WaitingInstance> { return this.waiting.pop(); }
 
     /// Refuse each name written for a function that more than one is linked
     /// under, the copies made among them.
     settle_names(&this) -> void {
         if (!this.named.is_empty()) { LinkNames::settle_copies(this.ctx, &this.program.program, &this.named); }
-    }
-
-    /// The entry of the function `used`, in the body `types` at `span`, as a
-    /// value.
-    function_of(mut &this, types: mut &BodyInstance, used: &ThirFunctionUse, span: SourceSpan) -> OverloadId {
-        return match (this.called(types, used, &[], span)) {
-            MirCallee::Function(MirFunction::Declared(entry)) => { entry }
-            _ => {
-                this.ctx.ice_at("a method of a trait object's table is used as a value", span);
-                OverloadId::invalid()
-            }
-        };
     }
 
     /// The entry of the function `used`, at types known where it is written.
@@ -148,18 +146,20 @@ public:
     /// Whether `asked` is asked about for the first time.
     is_first(mut &this, asked: TypeRef) -> boolean { return this.asked.insert(this.ctx.type_arena.concrete(asked).key()); }
 
-    /// What a call of `used` with `arguments`, in the body `types` at `span`,
-    /// runs.
-    called(mut &this, types: mut &BodyInstance, used: &ThirFunctionUse, arguments: &[ExpressionId], span: SourceSpan) -> MirCallee {
-        const closures: [TypeRef] = types.closures_given(this.program, used, arguments);
+    /// What `used`, named at `span` in `instance`, is there; where it is
+    /// called, `arguments` are the types of what it is given.
+    found_in(mut &this, instance: &MirInstance, used: &ThirFunctionUse, arguments: &[TypeRef], span: SourceSpan) -> UsedCallee {
+        const closures: [TypeRef] = BodyInstance::closures_among(this.ctx, this.program, used, arguments);
         if (closures.is_empty()) {
             match (used.as_declared()) {
-                Option::Some(entry) if (!this.is_made_where_used(entry)) => { return MirCallee::Function(MirFunction::Declared(entry)); }
+                Option::Some(entry) if (!this.is_made_where_used(entry)) => { return UsedCallee::Entry(entry); }
                 _                                                        => { }
             }
         }
-        const entry: OverloadId = match (this.functions.used_in(types, used)) {
-            Option::Some(UsedFunction::OfTable(declaring, slot)) => { return MirCallee::Object(declaring, slot); }
+        const chosen: Option<UsedFunction> = this.functions.chosen(used.called, instance.settled(used.owner), &instance.all_settled(&used.trait_arguments),
+            &instance.all_settled(&used.arguments), &instance.all_settled(&used.lent));
+        return UsedCallee::Entry(match (chosen) {
+            Option::Some(UsedFunction::OfTable(declaring, slot)) => { return UsedCallee::OfTable(declaring, slot); }
             Option::Some(UsedFunction::Function(found))          => {
                 this.judge_bounds(&found, &closures, span);
                 this.entry_of(&found, &closures)
@@ -169,8 +169,7 @@ public:
                 this.ctx.ice_at("a function nothing gives at the types it is used at", span);
                 OverloadId::invalid()
             }
-        };
-        return MirCallee::Function(MirFunction::Declared(entry));
+        });
     }
 
     /// Whether the function `entry` is defined by what uses it: a method of
@@ -221,12 +220,16 @@ public:
         mut types: BodyInstance = BodyInstance::at(this.ctx, body, &found.bindings, closures);
         const entry: OverloadId = if (given.is_valid()) { given } else { this.register(found, closures, &MirInstances::signature_of(&types, this.ctx.decl_index.is_caller_located(definition))) };
         this.entries.insert(key, entry);
-        types.owner = BodyOwner::Function(entry);
         // A method of a type that is refused has nothing to run on, and the
         // body of one refused itself relies on what its types do not have.
         if (this.unmet.contains(&key) || (found.owner.is_valid() && !this.judge_type(found.owner))) { return entry; }
         this.place(found, entry, is_shared);
-        this.wait(InstanceSource::Written(types), this.module_of(found), definition);
+        mut given_closures: [TypeRef] = [];
+        given_closures.append(closures);
+        const waiting: InstanceOfWritten = InstanceOfWritten {
+            entry: entry, function: found.function, bindings: TypeSubstitution::from_params(&found.bindings.params, &found.bindings.replacements), closures: given_closures,
+        };
+        this.wait(InstanceSource::Written(waiting), this.module_of(found), definition);
         return entry;
     }
 
@@ -316,7 +319,7 @@ private:
     /// asking for the next that is taken to have no end.
     wait(mut &this, source: InstanceSource, emitted_in: ModulePath, definition: DefId) -> void {
         if (this.depth < INSTANTIATION_DEPTH_LIMIT) {
-            this.waiting.push(MirInstance { source: source, emitted_in: emitted_in, depth: this.depth + 1 });
+            this.waiting.push(WaitingInstance { source: source, emitted_in: emitted_in, depth: this.depth + 1 });
             return;
         }
         this.refuse_endless_chain(definition, definition);

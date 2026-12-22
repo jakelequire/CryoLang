@@ -11,7 +11,6 @@ namespace compiler::mir::builder;
 import compiler::declarations::{ InstanceTypes };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::thir::{ BodyInstance };
 import compiler::thir::body::{ BodyOwner, ExpressionId, ThirBody, ThirLocal, LocalId, LocalKind, ScopeId };
 import compiler::thir::expression::{ ThirExpression, ThirExpressionKind, NewContent, RepeatCount, ThirFunctionUse };
 import compiler::mir::body::{
@@ -22,7 +21,6 @@ import compiler::mir::instruction::{
     MirConstant, MirConstantValue, MirFunction, MirInteger, MirOperand, MirPlace, MirRvalue, MirStatement, MirStatementKind,
     MirTerminator, MirTerminatorKind
 };
-import compiler::mir::instances::{ MirInstances };
 import compiler::mir::scopes::{ BuildScope, ScheduledKind };
 import compiler::types::{ TypeKind, TypeSubstitution };
 import compiler::types::arena::{ TypeArena };
@@ -38,15 +36,16 @@ type struct BuildLoop {
     depth: i64;
 }
 
+/// The place of an expression evaluated ahead of what it is part of.
+type struct EvaluatedPlace {
+    expression: ExpressionId;
+    place:      MirPlace;
+}
+
 type struct MirBuilder {
     ctx:     mut CompilationContext*;
     arena:   mut TypeArena*;
     source:  ThirBody*;
-    /// The types `source` is built at.
-    types:   mut BodyInstance*;
-    /// Where the functions it uses at types are found; null for a program
-    /// whose instances are made before its bodies.
-    instances: mut MirInstances*;
     body:    MirBody;
     /// The block being filled.
     current: MirBlockId;
@@ -68,27 +67,26 @@ type struct MirBuilder {
     /// What the arms being built of `static match`es take type parameters
     /// for.
     known:   TypeSubstitution;
+    /// The operands, evaluated already, of the operators a bound gives that
+    /// are being built.
+    ahead:   [EvaluatedPlace];
 
-    /// The MIR of `types` and of the lambdas written in it.
-    static build(ctx: mut CompilationContext*, types: mut BodyInstance*, instances: mut MirInstances*) -> MirBody {
-        const source: ThirBody* = types.body;
+    /// The MIR of `source` and of the lambdas written in it.
+    static build(ctx: mut CompilationContext*, source: ThirBody*) -> MirBody {
         mut builder: MirBuilder = MirBuilder {
-            ctx: ctx, arena: ctx.type_arena, source: source, types: types, instances: instances, body: MirBody::new(types.owner),
+            ctx: ctx, arena: ctx.type_arena, source: source, body: MirBody::new(source.owner),
             current: MirBlockId { index: 0 },
             origin: MirOrigin { span: source.scopes[0].span, scope: MirScopeId { index: 0 } },
             places: [], effects: [], scopes: [], loops: [], taken: [], resume: Option::None, nothing: Option::None,
-            known: TypeSubstitution::empty(),
+            known: TypeSubstitution::empty(), ahead: [],
         };
-        if (types.is_open()) {
+        if (source.is_open) {
             builder.body.is_open = true;
             builder.body.copied.append(&source.copied);
             for (mut i: i64 = 0; i < source.bounds.length(); i++) { builder.body.bounds.push(source.bounds[i].same()); }
         }
         builder.whole();
-        for (mut i: i64 = 0; i < source.nested.length(); i++) {
-            mut nested: BodyInstance = types.lambda(i);
-            builder.body.nested.push(MirBuilder::build(ctx, &nested, instances));
-        }
+        for (mut i: i64 = 0; i < source.nested.length(); i++) { builder.body.nested.push(MirBuilder::build(ctx, &source.nested[i])); }
         MirCleanup::run(&builder.body);
         return builder.body;
     }
@@ -102,14 +100,14 @@ type struct MirBuilder {
         this.current = this.new_block(false);
         const outermost: ScopeId = ScopeId { index: 0 };
         const result: MirLocalId = this.body.add_local(MirLocal {
-            kind: MirLocalKind::Result, local_type: this.arena.concrete(this.types.result()), mutable: true, span: this.origin.span,
+            kind: MirLocalKind::Result, local_type: this.arena.concrete(this.source.result), mutable: true, span: this.origin.span,
         });
         for (mut i: i64 = 0; i < this.source.parameters.length(); i++) {
             this.add_named(this.source.parameters[i], MirLocalKind::Argument);
         }
         this.body.argument_count = this.source.parameters.length() as u32;
         this.enter(outermost);
-        if (this.needs_release(this.types.result())) { this.schedule(outermost, ScheduledKind::ReleaseOnUnwind(result)); }
+        if (this.needs_release(this.source.result)) { this.schedule(outermost, ScheduledKind::ReleaseOnUnwind(result)); }
         for (mut i: i64 = 0; i < this.source.parameters.length(); i++) {
             const argument: MirLocalId = MirLocalId { index: (i + 1) as u32 };
             this.name(this.source.parameters[i], MirPlace::of(argument));
@@ -136,7 +134,7 @@ type struct MirBuilder {
                 this.leave();
                 // A body that has a result leaves by a `return` on every
                 // path, so nothing falls off its end.
-                this.terminate(if (this.has_value(this.types.result())) { MirTerminatorKind::Unreachable } else { MirTerminatorKind::Return });
+                this.terminate(if (this.has_value(this.source.result)) { MirTerminatorKind::Unreachable } else { MirTerminatorKind::Return });
             }
         }
     }
@@ -166,7 +164,6 @@ type struct MirBuilder {
                     this.has_effect(choice.condition) || this.has_effect(choice.then)
                         || match (choice.otherwise) { Option::Some(otherwise) => { this.has_effect(otherwise) } Option::None => { false } }
                 }
-                ThirExpressionKind::BoundedOperator(operator) => { this.has_effect(this.types.operator_taken(&operator)) }
                 _ => { true }
             };
             this.effects.push(effect);
@@ -183,22 +180,18 @@ type struct MirBuilder {
         return false;
     }
 
-    expression(&this, id: ExpressionId) -> &ThirExpression { return this.types.expression(id); }
+    expression(&this, id: ExpressionId) -> &ThirExpression { return this.source.expression(id); }
 
-    type_of(&this, id: ExpressionId) -> TypeRef { return this.arena.concrete(this.types.expression_type(id)); }
+    type_of(&this, id: ExpressionId) -> TypeRef { return this.arena.concrete(this.value_type(id)); }
 
     /// Whether a value of type `held` is `Copy` in every copy of the body.
     is_copied(&this, held: TypeRef) -> boolean { return this.ctx.is_copy_given(&this.body.copied, held); }
 
-    /// What a use of `used` in the body names.  An open body names it as it
-    /// is written, for each instance to find.
-    function_of(mut &this, used: &ThirFunctionUse) -> MirFunction {
-        if (this.types.is_open() || this.instances == null) { return this.body.function_used(used.same()); }
-        return MirFunction::Declared(this.instances.function_of(this.types, used, this.origin.span));
-    }
+    /// What a use of `used` in the body names.
+    function_of(mut &this, used: &ThirFunctionUse) -> MirFunction { return this.body.function_used(this.ctx, used.same(), this.origin.span); }
 
     /// The type of the value `id` gives, as it is written there.
-    value_type(&this, id: ExpressionId) -> TypeRef { return this.types.expression_type(id); }
+    value_type(&this, id: ExpressionId) -> TypeRef { return this.source.expression(id).value_type; }
 
     /// The place the THIR local `id` names.
     place_of(&this, id: LocalId) -> MirPlace {
@@ -283,7 +276,7 @@ type struct MirBuilder {
     private add_named(mut &this, id: LocalId, kind: MirLocalKind) -> MirLocalId {
         const source: &ThirLocal = this.source.local(id);
         return this.body.add_local(MirLocal {
-            kind: kind, local_type: this.arena.concrete(this.types.local_type(id)), mutable: source.mutable, span: source.span,
+            kind: kind, local_type: this.arena.concrete(source.local_type), mutable: source.mutable, span: source.span,
         });
     }
 

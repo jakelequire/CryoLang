@@ -11,6 +11,7 @@ import compiler::codegen::ops::expr_ops::{ OverflowOperation };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::thir::conversion::{ Conversion };
 import compiler::thir::expression::{ BinaryOperation, UnaryOperation };
+import compiler::mir::instance::{ ConversionStep };
 import compiler::mir::instruction::{
     MirAggregateKind, MirAssembly, MirAssemblyOperand, MirAssemblyValue, MirOperand, MirPlace, MirRvalue
 };
@@ -29,6 +30,10 @@ implement struct BodyEmitter {
             MirRvalue::Repeat(operand)           => { this.repeat(place, held, &operand); }
             MirRvalue::CheckedBinary(operation, left, right) => { this.checked(place, held, operation, &left, &right); }
             MirRvalue::Use(operand)              => { this.assign(place, this.operand(&operand)); }
+            MirRvalue::Convert(operand, conversion) => {
+                const steps: [ConversionStep] = this.instance.conversions(conversion, this.type_of_operand(&operand), held);
+                this.assign(place, if (steps.is_empty()) { this.operand(&operand) } else { Held::Value(this.converted(&operand, &steps)) });
+            }
             _ => {
                 const made: LValue = this.computed(value, held, span);
                 this.assign(place, if (made.is_valid()) { Held::Value(made) } else { Held::Nothing });
@@ -43,11 +48,11 @@ implement struct BodyEmitter {
             MirRvalue::AddressOf(place)               => { this.borrowed(&place, held) }
             MirRvalue::Unary(operation, operand)      => { this.unary(operation, &operand) }
             MirRvalue::Binary(operation, left, right) => { this.binary(operation, &left, &right) }
-            MirRvalue::Convert(operand, conversion)   => { this.converted(&operand, conversion, held) }
+
             MirRvalue::Discriminant(place)            => { this.discriminant(&place) }
-            MirRvalue::SizeOf(measured)               => { this.size(this.cg.expr_ops.codegen_sizeof(measured), held) }
-            MirRvalue::AlignOf(measured)              => { this.size(this.cg.expr_ops.codegen_alignof(measured), held) }
-            MirRvalue::StorageSizeOf(measured)        => { this.storage_size(measured, held) }
+            MirRvalue::SizeOf(measured)               => { this.size(this.cg.expr_ops.codegen_sizeof(this.instance.settled(measured)), held) }
+            MirRvalue::AlignOf(measured)              => { this.size(this.cg.expr_ops.codegen_alignof(this.instance.settled(measured)), held) }
+            MirRvalue::StorageSizeOf(measured)        => { this.storage_size(this.instance.settled(measured), held) }
             MirRvalue::Intrinsic(kind, _, operands)   => { this.intrinsic(kind, &operands, held, span) }
             _ => { LValue::null() }
         };
@@ -73,8 +78,9 @@ implement struct BodyEmitter {
         };
     }
 
-    private binary(mut &this, operation: BinaryOperation, left: &MirOperand, right: &MirOperand) -> LValue {
+    private binary(mut &this, written: BinaryOperation, left: &MirOperand, right: &MirOperand) -> LValue {
         const held: TypeRef = this.type_of_operand(left);
+        const operation: BinaryOperation = this.instance.operation_between(written, held);
         const x: LValue = this.scalar(left);
         const y: LValue = this.scalar(right);
         match (operation) {
@@ -193,10 +199,19 @@ implement struct BodyEmitter {
 
     // ---- Conversions ----
 
-    private converted(mut &this, operand: &MirOperand, conversion: Conversion, wanted: TypeRef) -> LValue {
-        const from: TypeRef = this.arena.concrete(this.type_of_operand(operand));
-        const to: TypeRef = this.arena.concrete(wanted);
-        const value: LValue = this.scalar(operand);
+    /// `operand` converted by each of `steps` in turn.
+    private converted(mut &this, operand: &MirOperand, steps: &[ConversionStep]) -> LValue {
+        mut held: TypeRef = this.arena.concrete(this.type_of_operand(operand));
+        mut value: LValue = this.scalar(operand);
+        for (mut i: i64 = 0; i < steps.length(); i++) {
+            const to: TypeRef = this.arena.concrete(steps[i].gives);
+            value = this.converted_once(value, held, steps[i].conversion, to);
+            held = to;
+        }
+        return value;
+    }
+
+    private converted_once(mut &this, value: LValue, from: TypeRef, conversion: Conversion, to: TypeRef) -> LValue {
         return match (conversion) {
             Conversion::Address          => { value }
             Conversion::IntegerToBoolean => {

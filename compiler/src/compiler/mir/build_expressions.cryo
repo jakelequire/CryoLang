@@ -63,10 +63,7 @@ implement struct MirBuilder {
             }
             ThirExpressionKind::Copy(place)        => { this.place(place, false); }
             ThirExpressionKind::Move(place)        => { this.place(place, false); }
-            ThirExpressionKind::Convert(value, conversion) => {
-                this.check_cast(value, conversion, id);
-                this.effect(value);
-            }
+            ThirExpressionKind::Convert(value, _)  => { this.effect(value); }
             ThirExpressionKind::StaticMatch(choice) => { this.static_choice(&choice, &Option::<MirPlace>::None); }
             ThirExpressionKind::Await(_)           => { this.left_to_futures(); }
             _ => { }
@@ -94,6 +91,7 @@ implement struct MirBuilder {
             ThirExpressionKind::Match(choice) => { this.match_of(&choice, &Option::Some(place)); }
             ThirExpressionKind::StaticMatch(choice) => { this.static_choice(&choice, &Option::Some(place)); }
             ThirExpressionKind::Call(call)    => { this.call(&call, this.value_type(id), place); }
+            ThirExpressionKind::BoundedOperator(operator) => { this.bounded(&operator, place); }
             _ => {
                 const value: MirRvalue = this.rvalue(id);
                 this.assign(place, value);
@@ -220,16 +218,13 @@ implement struct MirBuilder {
         return match (&node.kind) {
             ThirExpressionKind::Borrow(source, _)     => { MirRvalue::AddressOf(this.place(source, false)) }
             ThirExpressionKind::Discriminant(source)  => { this.tag_number(source, this.value_type(id)) }
-            ThirExpressionKind::SizeOf(measured)      => { MirRvalue::SizeOf(this.types.settled(measured)) }
-            ThirExpressionKind::AlignOf(measured)     => { MirRvalue::AlignOf(this.types.settled(measured)) }
+            ThirExpressionKind::SizeOf(measured)      => { MirRvalue::SizeOf(measured) }
+            ThirExpressionKind::AlignOf(measured)     => { MirRvalue::AlignOf(measured) }
             ThirExpressionKind::Unary(operation, operand)      => { this.unary(operation, operand) }
             ThirExpressionKind::Binary(operation, left, right) => {
-                this.binary(this.types.binary_operation(operation, left), left, right, this.value_type(id))
+                this.binary(if (this.arena.kind_of(this.value_type(left)) == TypeKind::String) { operation.between_strings() } else { operation }, left, right)
             }
-            ThirExpressionKind::Convert(value, conversion)     => {
-                this.check_cast(value, conversion, id);
-                this.converted(this.operand(value, false), conversion, this.type_of(value), this.type_of(id))
-            }
+            ThirExpressionKind::Convert(value, conversion)     => { MirRvalue::Convert(this.operand(value, false), conversion) }
             ThirExpressionKind::Tuple(values)         => { MirRvalue::Aggregate(MirAggregateKind::Whole, this.operands(&values, false)) }
             ThirExpressionKind::Array(values)         => { MirRvalue::Aggregate(MirAggregateKind::Whole, this.operands(&values, false)) }
             ThirExpressionKind::Closure(values)       => { MirRvalue::Aggregate(MirAggregateKind::Whole, this.operands(&values, false)) }
@@ -258,24 +253,6 @@ implement struct MirBuilder {
             ThirExpressionKind::Await(_)              => { this.left_to_futures() }
             _                                        => { MirRvalue::Use(this.operand(id, false)) }
         };
-    }
-
-    /// How a value of type `from` is made one of type `to`: `written`,
-    /// unless that leaves it to what a type parameter stands for.
-    private conversion_at(&this, written: Conversion, from: TypeRef, to: TypeRef) -> Conversion {
-        if (written != Conversion::OfParameter || this.types.is_open()) { return written; }
-        return Conversion::between(this.arena, from, to).unwrap_or(written);
-    }
-
-    /// `value`, of type `from`, as a `to`.  A cast of a type parameter's
-    /// value that turns out an enum's gives a float by way of its tag.
-    private converted(mut &this, value: MirOperand, written: Conversion, from: TypeRef, to: TypeRef) -> MirRvalue {
-        if (written == Conversion::OfParameter && this.arena.kind_of(from) == TypeKind::Enum && this.arena.kind_of(to) == TypeKind::Float) {
-            const tag: TypeRef = this.arena.enum_tag_type(this.arena.lookup(this.arena.concrete(from)).as_enum());
-            const number: MirOperand = this.computed(tag, MirRvalue::Convert(value, this.conversion_at(written, from, tag)));
-            return MirRvalue::Convert(number, this.conversion_at(written, tag, to));
-        }
-        return MirRvalue::Convert(value, this.conversion_at(written, from, to));
     }
 
     /// A body that runs as a future has no MIR as it is written.
@@ -355,6 +332,9 @@ implement struct MirBuilder {
     }
 
     private located(mut &this, id: ExpressionId, stable: boolean) -> MirPlace {
+        for (mut i: i64 = 0; i < this.ahead.length(); i++) {
+            if (this.ahead[i].expression == id) { return this.ahead[i].place.same(); }
+        }
         const node: &ThirExpression = this.expression(id);
         this.at(node.span);
         return match (&node.kind) {
@@ -416,7 +396,7 @@ implement struct MirBuilder {
 
     /// Whether nothing evaluated later can change what `place` holds or
     /// where it is.
-    private is_fixed(&this, place: &MirPlace) -> boolean {
+    is_fixed(&this, place: &MirPlace) -> boolean {
         if (this.body.local(place.local).mutable) { return false; }
         for (mut i: i64 = 0; i < place.projections.length(); i++) {
             match (place.projections[i]) {

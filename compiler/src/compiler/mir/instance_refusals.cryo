@@ -9,11 +9,9 @@ import compiler::declarations::{ UnmetClause };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::{ HirItem };
-import compiler::mir::builder::{ MirBuilder };
-import compiler::mir::instruction::{ MirTerminatorKind };
-import compiler::thir::body::{ ExpressionId };
-import compiler::thir::conversion::{ Conversion };
-import compiler::thir::expression::{ ThirExpressionKind, ThirStaticMatch };
+import compiler::mir::instance::{ MirInstance };
+import compiler::mir::instruction::{ MirOperand, MirPlace, MirStaticSwitch, MirStaticTest };
+import compiler::thir::body::{ ExpressionId, ThirBody };
 import compiler::typeck::{ CastOperand, CastRefusals, TypeArgumentRefusals, UnmetBound, UnmetCallableBound };
 import compiler::types::{ TypeChecker, TypeRef };
 import compiler::types::trait_checker::{ TraitChecker };
@@ -37,40 +35,42 @@ type struct InstanceRefusals {
             }
         }
     }
-}
 
-implement struct MirBuilder {
-    /// Whether exactly one arm of `choice` takes its subject's type, which
-    /// is refused otherwise (E0645): nothing after it is reached then.
-    has_one_arm(mut &this, choice: &ThirStaticMatch) -> boolean {
-        const is_ambiguous: boolean = this.types.is_ambiguous(choice);
-        if (!is_ambiguous && this.types.arm_taken(choice).is_some()) { return true; }
+    /// Refuse (E0645) `choice`, written at `span`, unless exactly one arm of
+    /// it takes the type its subject is in `instance`.
+    static_choice(&this, instance: MirInstance*, choice: &MirStaticSwitch, span: SourceSpan) -> void {
+        if (instance.target_taken(choice).is_some()) { return; }
         const checker: TraitChecker = TraitChecker::new(this.ctx.type_arena, this.ctx.generic_registry, this.ctx.intern_table, this.ctx.diagnostics, this.ctx.type_resolver);
-        const subject: TypeRef = this.types.settled(choice.subject);
-        if (is_ambiguous) {
-            this.ctx.emit_diagnostic(checker.several_arms_for(subject, this.origin.span));
-        } else {
-            mut listed: [TypeRef] = [];
-            for (mut i: i64 = 0; i < choice.arms.length(); i++) { listed.append(&this.types.all_settled(&choice.arms[i].types)); }
-            this.ctx.emit_diagnostic(checker.no_arm_for(subject, &listed, this.origin.span));
+        const subject: TypeRef = instance.settled(choice.subject);
+        if (instance.is_ambiguous(choice)) {
+            this.ctx.emit_diagnostic(checker.several_arms_for(subject, span));
+            return;
         }
-        this.terminate(MirTerminatorKind::Unreachable);
-        this.fill(this.new_block(false));
-        return false;
+        mut listed: [TypeRef] = [];
+        for (mut i: i64 = 0; i < choice.targets.length(); i++) {
+            match (&choice.targets[i].test) {
+                MirStaticTest::Listed(types) => { listed.append(&instance.all_settled(&types)); }
+                _                            => { }
+            }
+        }
+        this.ctx.emit_diagnostic(checker.no_arm_for(subject, &listed, span));
     }
 
-    /// Refuse (E0208) `id`, the conversion of `value` that a cast to or from
-    /// a type parameter writes, where these types have none.
-    check_cast(mut &this, value: ExpressionId, conversion: Conversion, id: ExpressionId) -> void {
-        if (conversion != Conversion::OfParameter || this.types.is_open()) { return; }
-        const read: ExpressionId = match (&this.source.expression(value).kind) {
-            ThirExpressionKind::Copy(place) | ThirExpressionKind::Move(place) => { place }
-            _                                                                 => { value }
+    /// Refuse (E0208) the cast at `span` of `value` into `place`, to or from
+    /// a type parameter, where the types of `instance`, whose body is built
+    /// from `source`, have no conversion.
+    cast(&this, instance: MirInstance*, source: ThirBody*, value: &MirOperand, place: &MirPlace, span: SourceSpan) -> void {
+        const read: Option<ExpressionId> = match (value) {
+            MirOperand::Copy(from) | MirOperand::Move(from) | MirOperand::Take(from) => { from.expression }
+            MirOperand::Constant(_)                                                  => { Option::None }
         };
         const checker: TypeChecker = TypeChecker::new(this.ctx.type_arena, this.ctx.decl_index, this.ctx.type_resolver);
         CastRefusals { ctx: this.ctx, checker: &checker }.check(&CastOperand {
-            value_type: this.type_of(value), span: this.source.expression(value).span, is_address: false,
-            is_place: this.source.expression(read).kind.is_place(), is_settled: true,
-        }, this.type_of(id), this.source.expression(id).span);
+            value_type: instance.type_of_operand(value), is_address: false, is_place: read.is_some(), is_settled: true,
+            span: match (read) {
+                Option::Some(written) => { source.expression(written).span }
+                Option::None          => { span }
+            },
+        }, instance.type_of_place(place), span);
     }
 }

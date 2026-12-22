@@ -1,6 +1,7 @@
-/// What a built body uses that no instruction of it names: a trait object
-/// points at every method its trait lets it be called by, and the release of
-/// a value runs its type's destructor and its parts'.  And what is defined
+/// What an instance uses: the functions its instructions name, and what no
+/// instruction does, since a trait object points at every method its trait
+/// lets it be called by, and the release of a value runs its type's
+/// destructor and its parts'.  And what is defined
 /// whether or not anything uses it: the methods a type with no type
 /// parameters takes from its traits as they are written.
 
@@ -8,10 +9,14 @@ namespace compiler::mir::uses;
 
 import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, TraitDecl };
 import compiler::hir::{ OwnerId };
-import compiler::mir::body::{ MirBody };
+import compiler::mir::body::{ MirBlock, MirBody };
 import compiler::mir::drop_glue::{ DropGlue };
+import compiler::mir::instance::{ MirInstance };
+import compiler::mir::instance_refusals::{ InstanceRefusals };
 import compiler::mir::instances::{ MirInstances };
-import compiler::mir::instruction::{ MirRvalue, MirStatementKind, MirTerminatorKind };
+import compiler::mir::instruction::{
+    MirCallee, MirConstantValue, MirFunction, MirOperand, MirOperands, MirRvalue, MirStatementKind, MirTerminatorKind
+};
 import compiler::mir::verifier::{ MirVerifier };
 import compiler::codegen::module_contents::{ ObjectTable };
 import compiler::resolver::{ DefId, OverloadId };
@@ -65,24 +70,102 @@ implement struct MirInstances {
         return !arena.is_self_growing_instantiation(signature.return_type, template, false);
     }
 
-    /// Ask for the instances `body` and the lambdas written in it use that
-    /// no instruction names.
-    ask_for_uses(mut &this, body: &MirBody) -> void {
+    /// Find what each function that `instance` and the lambdas written in it
+    /// use is at its types, and refuse what these types do not have.
+    /// `source` is what the body is built from, null for one no source
+    /// writes.
+    find_uses(mut &this, instance: mut MirInstance*, source: ThirBody*) -> void {
+        const body: MirBody* = instance.body;
+        const refusals: InstanceRefusals = InstanceRefusals { ctx: this.ctx };
+        // The types given to each function used in a block that runs, none
+        // where it is not called.
+        mut given: [Option<[TypeRef]>] = [];
+        for (mut i: i64 = 0; i < body.uses.length(); i++) { given.push(Option::None); }
         for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            if (!instance.runs(b)) { continue; }
+            const block: &MirBlock = &body.blocks[b];
+            for (mut s: i64 = 0; s < block.statements.length(); s++) {
+                MirInstances::note_functions(&block.statements[s].kind.operands(), &given);
+                match (&block.statements[s].kind) {
+                    MirStatementKind::Assign(_, MirRvalue::Intrinsic(_, named, _))                             => { MirInstances::note_function(named, [], &given); }
+                    MirStatementKind::Assign(place, MirRvalue::Convert(value, Conversion::OfParameter)) => {
+                        refusals.cast(instance, source, &value, &place, block.statements[s].origin.span);
+                    }
+                    _                                                                                   => { }
+                }
+            }
+            MirInstances::note_functions(&block.terminator.kind.operands(), &given);
+            match (&block.terminator.kind) {
+                MirTerminatorKind::Call(call) => {
+                    match (&call.callee) {
+                        MirCallee::Function(named) | MirCallee::Intrinsic(_, named) => {
+                            mut taken: [TypeRef] = [];
+                            for (mut i: i64 = 0; i < call.arguments.length(); i++) { taken.push(instance.type_of_operand(&call.arguments[i])); }
+                            MirInstances::note_function(named, taken, &given);
+                        }
+                        _ => { }
+                    }
+                }
+                MirTerminatorKind::StaticSwitch(choice) => { refusals.static_choice(instance, &choice, block.terminator.origin.span); }
+                _                                       => { }
+            }
+        }
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            match (&given[i]) {
+                Option::Some(taken) => { instance.set_callee(i as u32, this.found_in(instance, &body.uses[i].used, &taken, body.uses[i].span)); }
+                Option::None        => { }
+            }
+        }
+        // Only a body the source writes has lambdas.
+        for (mut i: i64 = 0; i < instance.lambda_count(); i++) { this.find_uses(instance.lambda_mutable(i), &source.nested[i]); }
+    }
+
+    /// Note each function that is a value among `read`.
+    private static note_functions(read: &MirOperands, given: mut &[Option<[TypeRef]>]) -> void {
+        for (mut i: i64 = 0; i < read.length(); i++) {
+            match (read.at(i)) {
+                MirOperand::Constant(constant) => {
+                    match (constant.value) {
+                        MirConstantValue::Function(named) => { MirInstances::note_function(named, [], given); }
+                        _                                 => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+
+    private static note_function(named: MirFunction, taken: [TypeRef], given: mut &[Option<[TypeRef]>]) -> void {
+        match (named) {
+            MirFunction::At(position) => { given[position as i64] = Option::Some(taken); }
+            _                         => { }
+        }
+    }
+
+    /// Ask for the instances `instance` and the lambdas written in it use that
+    /// no instruction names.
+    ask_for_uses(mut &this, instance: MirInstance*) -> void {
+        const body: MirBody* = instance.body;
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            if (!instance.runs(b)) { continue; }
             for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) {
                 match (&body.blocks[b].statements[s].kind) {
-                    MirStatementKind::Assign(place, MirRvalue::Convert(value, Conversion::Object)) => {
-                        this.ask_for_table(this.ctx.type_arena.pointee_of(body.type_of_operand(this.ctx, &value)), body.type_of_place(this.ctx, &place));
+                    MirStatementKind::Assign(place, MirRvalue::Convert(value, written)) => {
+                        mut from: TypeRef = instance.type_of_operand(&value);
+                        for (step in instance.conversions(written, from, instance.type_of_place(&place))) {
+                            if (step.conversion == Conversion::Object) { this.ask_for_table(this.ctx.type_arena.pointee_of(from), step.gives); }
+                            from = step.gives;
+                        }
                     }
                     _ => { }
                 }
             }
             match (&body.blocks[b].terminator.kind) {
-                MirTerminatorKind::Drop(drop) => { this.ask_for_release(body.type_of_place(this.ctx, &drop.place)); }
+                MirTerminatorKind::Drop(drop) => { this.ask_for_release(instance.type_of_place(&drop.place)); }
                 _                             => { }
             }
         }
-        for (mut i: i64 = 0; i < body.nested.length(); i++) { this.ask_for_uses(&body.nested[i]); }
+        for (mut i: i64 = 0; i < instance.lambda_count(); i++) { this.ask_for_uses(instance.lambda(i)); }
     }
 
     /// Ask for what the table of a value of type `value` behind an object of
@@ -120,9 +203,9 @@ implement struct MirInstances {
     /// Ask for what the release of a value of type `released` runs.
     private ask_for_release(mut &this, released: TypeRef) -> void {
         if (!this.ctx.needs_release(released) || !this.is_first(released)) { return; }
-        const glue: MirBody = DropGlue::of(this.ctx, released, &this);
-        MirVerifier::check(this.ctx, &glue);
-        this.ask_for_uses(&glue);
-        this.ctx.mir_bodies.add(glue);
+        const glue: mut MirInstance* = this.ctx.mir_bodies.add(this.ctx, DropGlue::of(this.ctx, released));
+        MirVerifier::check(this.ctx, glue.body);
+        this.find_uses(glue, null);
+        this.ask_for_uses(glue);
     }
 }

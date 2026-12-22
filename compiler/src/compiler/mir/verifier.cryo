@@ -15,6 +15,7 @@ import compiler::mir::instruction::{
     MirPlace, MirProjection, MirRvalue, MirStatementKind, MirTerminatorKind, MirUnwind
 };
 import compiler::mir::printer::{ MirPrinter };
+import compiler::resolver::{ DeclarationIndex };
 import compiler::types::{ RefMutability, TypeKind };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::compound::{ FunctionType };
@@ -291,7 +292,9 @@ type struct MirVerifier {
     private constant(mut &this, constant: MirConstant) -> void {
         const held: TypeKind = this.arena.kind_of(constant.constant_type);
         const agrees: boolean = match (constant.value) {
-            MirConstantValue::Integer(_)   => { held == TypeKind::Int }
+            MirConstantValue::Integer(_)   => { held == TypeKind::Int || Conversion::is_of_argument(held) }
+            MirConstantValue::Least        => { Conversion::is_of_argument(held) }
+            MirConstantValue::Width(of)    => { held == TypeKind::Int && Conversion::is_of_argument(this.arena.kind_of(of)) }
             MirConstantValue::Float(_)     => { held == TypeKind::Float }
             MirConstantValue::Boolean(_)   => { held == TypeKind::Bool }
             MirConstantValue::Character(_) => { held == TypeKind::Char }
@@ -337,7 +340,7 @@ type struct MirVerifier {
             MirRvalue::Unary(operation, operand) => {
                 this.expect(this.operand(&operand), held, "the operand");
                 const kind: TypeKind = this.arena.kind_of(held);
-                const holds: boolean = match (operation) {
+                const holds: boolean = Conversion::is_of_argument(kind) || match (operation) {
                     UnaryOperation::Negate     => { kind.is_numeric() }
                     UnaryOperation::Not        => { kind == TypeKind::Bool }
                     UnaryOperation::Complement => { kind == TypeKind::Int }
@@ -397,10 +400,13 @@ type struct MirVerifier {
         const integers: boolean = Conversion::is_integer(kind) && Conversion::is_integer(this.arena.kind_of(right));
         const alike: boolean = this.same(left, right);
         const result: TypeRef = if (operation.is_comparison()) { this.arena.get_bool() } else { left };
-        const holds: boolean = match (operation) {
+        // What a type parameter stands for where the operator is built in is
+        // known only there.
+        const of_parameter: boolean = Conversion::is_of_argument(kind);
+        const holds: boolean = of_parameter && alike || match (operation) {
             BinaryOperation::StringEqual | BinaryOperation::StringNotEqual => { alike && kind == TypeKind::String }
             BinaryOperation::Advance | BinaryOperation::Retreat => { Conversion::is_address(kind) && this.arena.kind_of(right) == TypeKind::Int }
-            BinaryOperation::ShiftLeft | BinaryOperation::ShiftRight => { integers }
+            BinaryOperation::ShiftLeft | BinaryOperation::ShiftRight => { integers || of_parameter }
             BinaryOperation::And | BinaryOperation::Or | BinaryOperation::Xor => { alike && (kind == TypeKind::Int || kind == TypeKind::Bool) }
             BinaryOperation::Add | BinaryOperation::Subtract | BinaryOperation::Multiply
             | BinaryOperation::Divide | BinaryOperation::Remainder => { alike && kind.is_numeric() }
@@ -521,7 +527,10 @@ type struct MirVerifier {
                         this.expect(this.operand(&index), this.arena.get_u64(), "the index reported");
                         this.expect(this.operand(&length), this.arena.get_u64(), "the length reported");
                     }
-                    MirCheck::ShiftAmount(amount, _) => { this.operand(&amount); }
+                    MirCheck::ShiftAmount(amount, width) => {
+                        this.operand(&amount);
+                        this.constant(width);
+                    }
                     _ => { }
                 }
             }
@@ -538,6 +547,10 @@ type struct MirVerifier {
             Option::Some(held) => { held }
             Option::None       => { return; }
         };
+        match (&call.location) {
+            Option::Some(location) => { this.expect(this.operand(&location), DeclarationIndex::caller_location_type(this.arena), "the caller's location"); }
+            Option::None           => { }
+        }
         match (&call.callee) {
             MirCallee::Function(MirFunction::Closure(held)) if (this.arena.generic_param_or_null(held) != null) => { this.bounded_call(&call.arguments, held); }
             MirCallee::Function(called) | MirCallee::Intrinsic(_, called) => { this.arguments(&call.arguments, this.signature_of(called), result); }
@@ -589,7 +602,7 @@ type struct MirVerifier {
     private signature_of(&this, called: MirFunction) -> TypeRef {
         return match (called) {
             MirFunction::Declared(entry) => { this.ctx.decl_index.call_signature(entry, this.arena) }
-            MirFunction::At(position)    => { this.body.uses[position as i64].type_called(this.ctx) }
+            MirFunction::At(position)    => { this.body.uses[position as i64].used.type_called(this.ctx) }
             MirFunction::Closure(held)   => { this.closure_signature(held) }
         };
     }

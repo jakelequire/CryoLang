@@ -7,14 +7,13 @@ import compiler::ast::statement::{ AsmConstraintKind, AsmDialect };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::thir::body::{ ExpressionId, NestedId };
 import compiler::thir::conversion::{ Conversion };
-import compiler::thir::expression::{ AssemblyPiece, BinaryOperation, UnaryOperation };
+import compiler::thir::expression::{ AssemblyPiece, BinaryOperation, ThirFunctionUse, UnaryOperation };
 import compiler::mir::body::{ MirBlockId, MirLocalId, MirOrigin };
 import compiler::resolver::decl_index::{ OverloadId };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
 import compiler::resolver::res::{ DefId };
+import compiler::types::{ IntegerKind };
 import compiler::types::type_ref::{ TypeRef };
-import std::core::intrinsics;
-import std::core::panic::{ panic };
 
 // ---- Places ----
 
@@ -189,6 +188,12 @@ type struct MirInteger {
     static of(bits: u128) -> MirInteger { return MirInteger { low: bits as u64, high: (bits >> 64) as u64 }; }
 
     bits(&this) -> u128 { return (this.high as u128) << 64 | this.low as u128; }
+
+    /// The least integer of the signed kind `kind`.
+    static least(kind: IntegerKind) -> MirInteger {
+        const one: u128 = 1;
+        return MirInteger::of((one << (kind.bit_width() - 1)).wrapping_negate());
+    }
 }
 
 /// What a `Location` says: a place in the source, and the function its code
@@ -216,19 +221,20 @@ type enum MirFunction {
     Closure(TypeRef);
 }
 
-implement enum MirFunction {
-    /// The entry it is, in a body made for the types it runs at: there every
-    /// function is one that is declared.
-    declared(&this) -> OverloadId {
-        return match (this) {
-            MirFunction::Declared(entry) => { entry }
-            _                            => { panic("a function at type arguments is given code", intrinsics::location()) }
-        };
-    }
+/// A function used at types, and where the source names it.
+type struct MirFunctionUse {
+    used: ThirFunctionUse;
+    span: SourceSpan;
 }
 
 type enum MirConstantValue {
     Integer(MirInteger);
+    /// The least integer of the constant's type, one a type parameter stands
+    /// for.
+    Least;
+    /// How many bits an integer of the type has, one a type parameter stands
+    /// for.
+    Width(TypeRef);
     Float(f64);
     Boolean(boolean);
     Character(u32);
@@ -419,11 +425,16 @@ implement enum MirTerminatorKind {
         return match (this) {
             MirTerminatorKind::Switch(choice) => { MirOperands::one(&choice.value) }
             MirTerminatorKind::Call(call)     => {
-                const given: MirOperands = MirOperands::list(&call.arguments);
+                mut given: MirOperands = MirOperands::list(&call.arguments);
                 match (&call.callee) {
-                    MirCallee::Value(callee) => { given.and(&callee) }
-                    _                        => { given }
+                    MirCallee::Value(callee) => { given = given.and(&callee); }
+                    _                        => { }
                 }
+                match (&call.location) {
+                    Option::Some(location) => { given = given.and(&location); }
+                    Option::None           => { }
+                }
+                given
             }
             MirTerminatorKind::Assert(made)   => {
                 const asked: MirOperands = MirOperands::one(&made.condition);
@@ -534,17 +545,30 @@ implement enum MirTerminatorKind {
     }
 }
 
-/// Each copy of the body goes to the first target that lists what `subject` is
-/// there.
+/// Each instance of the body goes to the first target that takes what
+/// `subject` is there.
 type struct MirStaticSwitch {
     subject: TypeRef;
     targets: [MirStaticTarget];
 }
 
 type struct MirStaticTarget {
-    /// None for whatever type is left.
-    types: [TypeRef];
+    test:  MirStaticTest;
     block: MirBlockId;
+}
+
+/// Which types a target takes.
+type enum MirStaticTest {
+    /// Those a `static match` lists.
+    Listed([TypeRef]);
+    SignedInteger;
+    Integer;
+    /// Those an operator is a method of: every type it is not built in for.
+    ByMethod;
+    /// The structs with an implementation of the trait that declares the
+    /// method.
+    GivenBy(DefId);
+    Otherwise;
 }
 
 type struct MirSwitch {
@@ -563,6 +587,9 @@ type struct MirCall {
     callee:      MirCallee;
     /// In the order of the parameters, the receiver first.
     arguments:   [MirOperand];
+    /// What the caller's location is where the function called turns out to
+    /// report it, and is then given after the arguments.
+    location:    Option<MirOperand>;
     /// Where the result goes.
     destination: MirPlace;
     /// Where a return goes on; none for a call that never returns.
@@ -608,7 +635,7 @@ type enum MirCheck {
     DivisionByZero;
     DivisionOverflow;
     /// A shift's amount, and the width it is not below.
-    ShiftAmount(MirOperand, u64);
+    ShiftAmount(MirOperand, MirConstant);
     /// Arithmetic whose result does not fit.
     Overflow(BinaryOperation);
     NegationOverflow;

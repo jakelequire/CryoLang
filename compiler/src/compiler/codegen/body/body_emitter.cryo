@@ -11,6 +11,7 @@ import compiler::codegen::context::{ CodegenContext };
 import compiler::codegen::llvm_types::{ LBasicBlock, LContext, LType, LTypeKind, LValue };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::mir::body::{ MirBody, MirLocalId, MirOrigin, MirScopeId, MirSourceScope };
+import compiler::mir::instance::{ MirInstance };
 import compiler::mir::instruction::{
     MirConstant, MirConstantValue, MirOperand, MirPlace, MirProjection, MirStatement, MirStatementKind
 };
@@ -43,6 +44,7 @@ type struct BodyEmitter {
     cg:        mut CodegenContext*;
     arena:     mut TypeArena*;
     pending:   mut PendingFunctions*;
+    instance:  MirInstance*;
     body:      MirBody*;
     function_: LValue;
     /// How the function's result and arguments travel.
@@ -67,15 +69,16 @@ type struct BodyEmitter {
     /// written in it.
     scopes:    [mut void*];
 
-    /// An emitter of `body` as `function_`, which is called as `plan` says,
-    /// its result put at `result_at` where that is an address, and the
+    /// An emitter of `instance` as `function_`, which is called as `plan`
+    /// says, its result put at `result_at` where that is an address, and the
     /// builder at the function's start.
-    static new(cg: mut CodegenContext*, pending: mut PendingFunctions*, body: MirBody*, function_: LValue,
+    static new(cg: mut CodegenContext*, pending: mut PendingFunctions*, instance: MirInstance*, function_: LValue,
                plan: SignaturePlan, result_at: LValue) -> BodyEmitter {
+        const body: MirBody* = instance.body;
         mut emitter: BodyEmitter = BodyEmitter {
-            cg: cg, arena: cg.ctx.type_arena, pending: pending, body: body, function_: function_,
+            cg: cg, arena: cg.ctx.type_arena, pending: pending, instance: instance, body: body, function_: function_,
             result_at: if (plan.sret_slot) { function_.get_param(0) } else { result_at }, plan: plan,
-            uses: ValueLocals::of(body, BitSet::empty(body.locals.length())), locals: [], blocks: [], pads: [],
+            uses: ValueLocals::of(instance, BitSet::empty(body.locals.length())), locals: [], blocks: [], pads: [],
             unwinding: LValue::null(), lambdas: [], unwinds: cg.ctx.options.unwinds() && !cg.ctx.options.freestanding(), scopes: [],
         };
         for (mut i: i64 = 0; i < body.nested.length(); i++) { emitter.lambdas.push(LValue::null()); }
@@ -87,7 +90,7 @@ type struct BodyEmitter {
     /// Write the body, from where the builder is.
     write(mut &this) -> void {
         for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
-            const written: boolean = this.unwinds || !this.body.blocks[b].cleanup;
+            const written: boolean = (this.unwinds || !this.body.blocks[b].cleanup) && this.instance.runs(b);
             this.blocks.push(if (written) { LBasicBlock::append(this.function_, "bb") } else { LBasicBlock::null() });
             this.pads.push(LBasicBlock::null());
         }
@@ -117,9 +120,12 @@ type struct BodyEmitter {
 
     kind_of(&this, held: TypeRef) -> TypeKind { return this.arena.kind_of(this.arena.concrete(held)); }
 
-    type_of(&this, place: &MirPlace) -> TypeRef { return this.body.type_of_place(this.cg.ctx, place); }
+    type_of(&this, place: &MirPlace) -> TypeRef { return this.instance.type_of_place(place); }
 
-    type_of_operand(&this, operand: &MirOperand) -> TypeRef { return this.body.type_of_operand(this.cg.ctx, operand); }
+    type_of_operand(&this, operand: &MirOperand) -> TypeRef { return this.instance.type_of_operand(operand); }
+
+    /// The type of the local at `position`.
+    local_type(&this, position: i64) -> TypeRef { return this.instance.local_type(MirLocalId { index: position as u32 }); }
 
     form_of(mut &this, held: TypeRef) -> ValueForm {
         const t: Type* = this.arena.lookup(this.arena.concrete(held));
@@ -150,15 +156,15 @@ type struct BodyEmitter {
     private place_locals(mut &this) -> void {
         mut direct: BitSet = BitSet::empty(this.body.locals.length());
         for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
-            match (this.form_of(this.body.locals[i].local_type)) {
+            match (this.form_of(this.local_type(i))) {
                 ValueForm::Direct => { direct.insert(i); }
                 _                 => { }
             }
         }
         if (this.result_at.is_valid()) { direct.remove(0); }
-        this.uses = ValueLocals::of(this.body, direct);
+        this.uses = ValueLocals::of(this.instance, direct);
         for (mut i: i64 = 0; i < this.body.locals.length(); i++) {
-            const held: TypeRef = this.body.locals[i].local_type;
+            const held: TypeRef = this.local_type(i);
             const form: ValueForm = this.form_of(held);
             if (this.uses.needs_none(i) || form.takes_no_room()) {
                 this.locals.push(Held::Nothing);
@@ -174,7 +180,7 @@ type struct BodyEmitter {
         mut slot: u32 = if (this.plan.sret_slot) { 1 } else { 0 };
         for (mut i: i64 = 0; i < this.body.argument_count as i64; i++) {
             const local: i64 = i + 1;
-            const held: TypeRef = this.body.locals[local].local_type;
+            const held: TypeRef = this.local_type(local);
             const plan: &ParamPlan = &this.plan.param_plans[i];
             mut given: [LValue] = [];
             for (mut s: i64 = 0; s < plan.llvm_slots.length(); s++) {
@@ -320,7 +326,7 @@ type struct BodyEmitter {
         mut at: Held = this.locals[place.local.index as i64];
         mut variant: Option<i64> = Option::None;
         for (mut i: i64 = 0; i < place.projections.length(); i++) {
-            const held: TypeRef = this.body.type_at(this.cg.ctx, place, i);
+            const held: TypeRef = this.instance.type_at(place, i);
             const owner: Type* = this.arena.lookup(held);
             match (place.projections[i]) {
                 MirProjection::Dereference => {
@@ -336,7 +342,7 @@ type struct BodyEmitter {
                     variant = Option::None;
                 }
                 MirProjection::Index(index) => {
-                    at = Held::At(this.element_at(this.address_of(at, held), held, this.loaded(this.locals[index.index as i64], this.body.local(index).local_type)));
+                    at = Held::At(this.element_at(this.address_of(at, held), held, this.loaded(this.locals[index.index as i64], this.instance.local_type(index))));
                 }
                 MirProjection::ConstantIndex(index) => {
                     at = Held::At(this.element_at(this.address_of(at, held), held, LType::const_int(LType::i64(), index, false)));
@@ -403,7 +409,7 @@ type struct BodyEmitter {
     /// Put `value` in the whole of `local`.
     private give(mut &this, local: MirLocalId, value: Held) -> void {
         const position: i64 = local.index as i64;
-        const held: TypeRef = this.body.local(local).local_type;
+        const held: TypeRef = this.instance.local_type(local);
         if (this.uses.needs_none(position)) {
             this.locals[position] = Held::Value(this.loaded(value, held));
             return;
@@ -440,16 +446,18 @@ type struct BodyEmitter {
     }
 
     private constant(mut &this, written: &MirConstant) -> Held {
-        const held: TypeRef = written.constant_type;
+        const held: TypeRef = this.instance.settled(written.constant_type);
         return match (written.value) {
             MirConstantValue::Unit                   => { Held::Nothing }
-            MirConstantValue::Integer(number)        => { Held::Value(this.integer(this.mapped(held), number.bits())) }
+            MirConstantValue::Integer(_) | MirConstantValue::Least | MirConstantValue::Width(_) => {
+                Held::Value(this.integer(this.mapped(held), this.instance.integer_bits(written)))
+            }
             MirConstantValue::Float(value)           => { Held::Value(LType::const_real(this.mapped(held), value)) }
             MirConstantValue::Boolean(value)         => { Held::Value(LType::const_int(LType::i1(), if (value) { 1 } else { 0 }, false)) }
             MirConstantValue::Character(point)       => { Held::Value(LType::const_int(this.mapped(held), point as u64, false)) }
             MirConstantValue::String(text, length)   => { Held::Value(this.cg.str_cache.get_or_create(text, length, &this.cg.llvm_module)) }
             MirConstantValue::Null                   => { Held::Value(LType::const_null(this.mapped(held))) }
-            MirConstantValue::Function(named)        => { Held::Value(this.cg.resolver.resolve_decl(named.declared())) }
+            MirConstantValue::Function(named)        => { Held::Value(this.cg.resolver.resolve_decl(this.instance.entry(named))) }
             MirConstantValue::Lambda(position)       => { Held::Value(this.lambda(position.index as i64)) }
             MirConstantValue::Global(definition)     => { Held::Value(this.cg.resolver.resolve_global_of_def(definition)) }
             MirConstantValue::Location(at)           => { Held::Value(this.location(at.span(), at.inside)) }
@@ -472,7 +480,7 @@ type struct BodyEmitter {
     /// The function of the lambda at `position` of those written here.
     private lambda(mut &this, position: i64) -> LValue {
         if (!this.lambdas[position].is_valid()) {
-            const written: MirBody* = &this.body.nested[position];
+            const written: MirInstance* = this.instance.lambda(position);
             const plan: SignaturePlan = BodyEmitter::plan_of(this.cg, written);
             this.lambdas[position] = this.pending.lambda(written, &plan,
                 this.cg.intrinsics.function_name, this.cg.release_tracer.covering);
@@ -480,11 +488,12 @@ type struct BodyEmitter {
         return this.lambdas[position];
     }
 
-    /// How `body` is called, by the types of its result and its arguments.
-    static plan_of(cg: mut CodegenContext*, body: MirBody*) -> SignaturePlan {
+    /// How `instance` is called, by the types of its result and its
+    /// arguments.
+    static plan_of(cg: mut CodegenContext*, instance: MirInstance*) -> SignaturePlan {
         mut taken: [TypeRef] = [];
-        for (mut i: i64 = 1; i <= body.argument_count as i64; i++) { taken.push(body.locals[i].local_type); }
-        return cg.abi.classify_signature(&taken, body.locals[0].local_type, body.variadic.is_some());
+        for (mut i: u32 = 1; i <= instance.body.argument_count; i++) { taken.push(instance.local_type(MirLocalId { index: i })); }
+        return cg.abi.classify_signature(&taken, instance.local_type(MirLocalId::result()), instance.body.variadic.is_some());
     }
 
     // ---- Blocks ----
@@ -548,7 +557,7 @@ type struct BodyEmitter {
         if (this.cg.ctx.options.opt_level == 0) { return; }
         match (this.locals[local.index as i64]) {
             Held::At(storage) if (!this.uses.needs_none(local.index as i64)) => {
-                const size: u64 = this.cg.llvm_module.abi_size_of(this.mapped(this.body.local(local).local_type));
+                const size: u64 = this.cg.llvm_module.abi_size_of(this.mapped(this.instance.local_type(local)));
                 this.cg.intrinsics.mark_storage(storage, size, begins);
             }
             _ => { }
@@ -557,7 +566,7 @@ type struct BodyEmitter {
 
     /// Call `operation` on the buffer that is `list`.
     private argument_list(mut &this, operation: LValue, list: MirLocalId) -> void {
-        const given: [LValue] = [this.address_of(this.locals[list.index as i64], this.body.local(list).local_type)];
+        const given: [LValue] = [this.address_of(this.locals[list.index as i64], this.instance.local_type(list))];
         this.cg.builder.build_call(LType { raw: llvm::LLVMGlobalGetValueType(operation.raw) }, operation, given.as_pointer() as mut void*, 1, "");
     }
 }

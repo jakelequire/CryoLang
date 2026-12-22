@@ -13,8 +13,9 @@ import compiler::codegen::ops::expr_ops::{ ExprOps, OverflowOperation };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::thir::expression::{ BinaryOperation };
 import compiler::mir::body::{ MirBlockId, MirLocalId };
+import compiler::mir::instance::{ UsedCallee };
 import compiler::mir::instruction::{
-    MirAssert, MirCall, MirCallee, MirCheck, MirDrop, MirOperand, MirPlace, MirSwitch, MirTerminator, MirTerminatorKind,
+    MirAssert, MirCall, MirCallee, MirCheck, MirDrop, MirFunction, MirOperand, MirPlace, MirSwitch, MirTerminator, MirTerminatorKind,
     MirUnwind
 };
 import compiler::resolver::decl_index::{ OverloadId };
@@ -23,15 +24,32 @@ import compiler::resolver::mangled_name::{ MangledName };
 import compiler::resolver::res::{ DefId };
 import compiler::types::{ TypeKind };
 import compiler::types::type_ref::{ TypeRef };
-import std::core::intrinsics;
-import std::core::panic::{ panic };
+
+/// A call of `function_` as `plan` says.
+type struct CallMade {
+    function_: LValue;
+    plan:      SignaturePlan*;
+    /// What it is given before the arguments written, of which the first
+    /// `passed` are not given.
+    given:     [LValue];
+    passed:    i64;
+    /// Whether it takes the caller's location.
+    located:   boolean;
+    /// Whether it is a function with no body here, which takes an argument
+    /// list by value where the target's convention does.
+    foreign:   boolean;
+
+    static of(function_: LValue, plan: SignaturePlan*) -> CallMade {
+        return CallMade { function_: function_, plan: plan, given: [], passed: 0, located: false, foreign: false };
+    }
+}
 
 implement struct BodyEmitter {
     terminator(mut &this, written: &MirTerminator) -> void {
         match (&written.kind) {
             MirTerminatorKind::Goto(block)    => { this.go_to(block); }
             MirTerminatorKind::Switch(choice) => { this.switch_to(&choice); }
-            MirTerminatorKind::StaticSwitch(_) => { panic("a `static match` is left in a copy", intrinsics::location()); }
+            MirTerminatorKind::StaticSwitch(choice) => { this.go_to(this.instance.target_taken(&choice).expect("no arm of a `static match` takes what its subject is")); }
             MirTerminatorKind::Return         => { this.give_back(); }
             MirTerminatorKind::Unreachable    => { this.cg.builder.build_unreachable(); }
             MirTerminatorKind::Call(call)     => { this.call(&call, written.origin.span); }
@@ -53,7 +71,7 @@ implement struct BodyEmitter {
 
     /// Return what the result local holds.
     private give_back(mut &this) -> void {
-        const held: TypeRef = this.body.locals[0].local_type;
+        const held: TypeRef = this.instance.local_type(MirLocalId::result());
         if (this.result_at.is_valid() || this.form_of(held).takes_no_room()) {
             this.cg.expr_ops.build_valueless_return(this.function_);
             return;
@@ -73,11 +91,16 @@ implement struct BodyEmitter {
 
     private call(mut &this, call: &MirCall, span: SourceSpan) -> void {
         match (&call.callee) {
-            MirCallee::Function(called)           => { this.call_function(call, called.declared()); }
+            MirCallee::Function(MirFunction::Closure(_)) => { this.call_pointed_at(call); }
+            MirCallee::Function(called)           => {
+                match (this.instance.callee(called)) {
+                    UsedCallee::Entry(entry)             => { this.call_function(call, entry); }
+                    UsedCallee::OfTable(declaring, slot) => { this.call_object(call, declaring, slot, span); }
+                }
+            }
             MirCallee::Value(callee)              => {
-                const plan: SignaturePlan = this.cg.resolver.build_function_plan(
-                    this.arena.lookup(this.arena.concrete(this.type_of_operand(&callee))).as_function());
-                this.call_as(call, this.scalar(&callee), &plan, [], false);
+                const plan: SignaturePlan = this.plan_for(this.type_of_operand(&callee));
+                this.call_as(call, &CallMade::of(this.scalar(&callee), &plan));
             }
             MirCallee::Object(declaring, slot)    => { this.call_object(call, declaring, slot, span); }
             MirCallee::Allocate                   => { this.call_runtime(call, this.cg.intrinsics.get_or_decl_cryo_alloc()); }
@@ -93,24 +116,62 @@ implement struct BodyEmitter {
     }
 
     private call_function(mut &this, call: &MirCall, entry: OverloadId) -> void {
-        const plan: SignaturePlan = this.cg.resolver.build_function_plan(
-            this.arena.lookup(this.cg.ctx.decl_index.call_signature(entry, this.arena)).as_function());
-        this.call_as(call, this.cg.resolver.resolve_decl(entry), &plan, [], !this.cg.ctx.has_body(entry));
+        const plan: SignaturePlan = this.plan_for(this.cg.ctx.decl_index.call_signature(entry, this.arena));
+        mut made: CallMade = CallMade::of(this.cg.resolver.resolve_decl(entry), &plan);
+        made.located = this.cg.ctx.decl_index.takes_location(entry);
+        made.foreign = !this.cg.ctx.has_body(entry);
+        this.call_as(call, &made);
+    }
+
+    /// How a function of type `held` is called.
+    private plan_for(mut &this, held: TypeRef) -> SignaturePlan {
+        return this.cg.resolver.build_function_plan(this.arena.lookup(this.arena.concrete(held)).as_function());
+    }
+
+    /// Call the function whose address the first argument points at: what a
+    /// type parameter that is called stands for.
+    private call_pointed_at(mut &this, call: &MirCall) -> void {
+        const held: TypeRef = this.arena.concrete(this.arena.pointee_of(this.type_of_operand(&call.arguments[0])));
+        const address: LValue = this.scalar(&call.arguments[0]);
+        const plan: SignaturePlan = this.plan_for(held);
+        mut made: CallMade = CallMade::of(this.loaded(this.read(address, held), held), &plan);
+        made.passed = 1;
+        this.call_as(call, &made);
     }
 
     private call_object(mut &this, call: &MirCall, declaring: DefId, slot: i64, span: SourceSpan) -> void {
-        const object: LValue = this.scalar(&call.arguments[0]);
-        const held: TypeRef = this.arena.concrete(this.type_of_operand(&call.arguments[0]));
+        mut object: LValue = this.scalar(&call.arguments[0]);
+        mut held: TypeRef = this.arena.concrete(this.type_of_operand(&call.arguments[0]));
+        if (this.arena.kind_of(held) != TypeKind::Object) {
+            // The receiver is the object, or where it is.
+            held = this.arena.concrete(this.arena.pointee_of(held));
+            object = this.loaded(this.read(object, held), held);
+        }
         match (this.cg.decl.object_method(object, this.arena.lookup(held).as_object(), declaring, slot)) {
-            Option::Some(method) => { this.call_as(call, method.function_, &method.plan, [method.data], false); }
+            Option::Some(method) => {
+                mut made: CallMade = CallMade::of(method.function_, &method.plan);
+                made.given.push(method.data);
+                made.passed = 1;
+                this.call_as(call, &made);
+            }
             Option::None         => { this.cg.ctx.ice_at("a trait object's table has no such method", span); }
         }
     }
 
-    /// Call `function_` as `plan` says, its first arguments `given` and the
-    /// rest those of `call` from there on.  A `foreign` function takes an
-    /// argument list by value where the target's convention does.
-    private call_as(mut &this, call: &MirCall, function_: LValue, plan: &SignaturePlan, given: [LValue], foreign: boolean) -> void {
+    /// The arguments of `call` that are read to make `target`.
+    private arguments_read(&this, call: &MirCall, target: &CallMade) -> [MirOperand*] {
+        mut read: [MirOperand*] = [];
+        for (mut i: i64 = target.passed; i < call.arguments.length(); i++) { read.push(&call.arguments[i]); }
+        match (&call.location) {
+            Option::Some(location) if (target.located) => { read.push(&location); }
+            _                                          => { }
+        }
+        return read;
+    }
+
+    /// Make the call `call` of `target`.
+    private call_as(mut &this, call: &MirCall, target: &CallMade) -> void {
+        const plan: SignaturePlan* = target.plan;
         const held: TypeRef = this.type_of(&call.destination);
         mut slots: [LValue] = [];
         mut returned_at: LValue = LValue::null();
@@ -119,19 +180,21 @@ implement struct BodyEmitter {
             returned_at = if (in_place.is_valid()) { in_place } else { this.storage(held, "returned") };
             slots.push(returned_at);
         }
-        for (mut i: i64 = 0; i < given.length(); i++) { slots.push(given[i]); }
-        for (mut i: i64 = given.length(); i < call.arguments.length(); i++) {
-            const argument: TypeRef = this.type_of_operand(&call.arguments[i]);
-            const value: Held = this.operand(&call.arguments[i]);
-            if (i >= plan.param_plans.length()) {
+        for (mut i: i64 = 0; i < target.given.length(); i++) { slots.push(target.given[i]); }
+        const read: [MirOperand*] = this.arguments_read(call, target);
+        for (mut i: i64 = 0; i < read.length(); i++) {
+            const argument: TypeRef = this.type_of_operand(read[i]);
+            const value: Held = this.operand(read[i]);
+            const position: i64 = target.given.length() + i;
+            if (position >= plan.param_plans.length()) {
                 this.spread_extra(value, argument, &slots);
-            } else if (foreign && this.kind_of(argument) == TypeKind::VaList) {
+            } else if (target.foreign && this.kind_of(argument) == TypeKind::VaList) {
                 slots.push(this.cg.abi.forward_va_list(&this.cg.builder, this.loaded(value, argument)));
             } else {
-                this.spread(&plan.param_plans[i], value, argument, &slots);
+                this.spread(&plan.param_plans[position], value, argument, &slots);
             }
         }
-        const made: LValue = this.invoke(plan.llvm_fn_type, function_, &slots, call.unwind);
+        const made: LValue = this.invoke(plan.llvm_fn_type, target.function_, &slots, call.unwind);
         this.cg.abi.apply_call_site_attrs_from_plan(made, plan);
         if (plan.sret_slot) {
             if (!in_place.is_valid()) { this.assign(&call.destination, this.read(returned_at, held)); }
@@ -213,7 +276,7 @@ implement struct BodyEmitter {
     private invoke(mut &this, signature: LType, function_: LValue, slots: &[LValue], unwind: MirUnwind) -> LValue {
         const given: mut void* = slots.as_pointer() as mut void*;
         const count: u32 = slots.length() as u32;
-        match (unwind) {
+        match (this.instance.unwinding(unwind)) {
             MirUnwind::Cleanup(block) if (this.unwinds) => {
                 const pad: LBasicBlock = this.pad(block);
                 const returned: LBasicBlock = LBasicBlock::append(this.function_, "returned");
@@ -259,8 +322,8 @@ implement struct BodyEmitter {
     // ---- Releases ----
 
     private release(mut &this, drop: &MirDrop) -> void {
-        const held: TypeRef = this.type_of(&drop.place);
-        if (this.cg.ctx.needs_release(held)) {
+        if (this.instance.needs_release(&drop.place)) {
+            const held: TypeRef = this.type_of(&drop.place);
             const given: [LValue] = [this.address_of(this.reach(&drop.place), held)];
             const function_: LValue = this.pending.release(held, this.cg.release_tracer.covering);
             this.invoke(LType { raw: llvm::LLVMGlobalGetValueType(function_.raw) }, function_, &given, drop.unwind);
@@ -287,7 +350,7 @@ implement struct BodyEmitter {
             MirCheck::DivisionByZero             => { this.fail("__cryo_panic_div_zero", [], made.unwind, span); }
             MirCheck::DivisionOverflow           => { this.fail("__cryo_panic_div_overflow", [], made.unwind, span); }
             MirCheck::ShiftAmount(amount, width) => {
-                const reported: [LValue] = this.cg.expr_ops.shift_report(this.scalar(&amount), this.is_signed(this.type_of_operand(&amount)), width);
+                const reported: [LValue] = this.cg.expr_ops.shift_report(this.scalar(&amount), this.is_signed(this.type_of_operand(&amount)), this.instance.integer_bits(&width) as u64);
                 this.fail("__cryo_panic_shift", reported, made.unwind, span);
             }
             MirCheck::Overflow(operation)        => { this.fail_overflow(BodyEmitter::overflow_of(operation), made.unwind, span); }

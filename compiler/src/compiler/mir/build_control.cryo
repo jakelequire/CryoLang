@@ -15,7 +15,7 @@ import compiler::mir::body::{ MirBlockId, MirLocalId };
 import compiler::mir::builder::{ BuildLoop, MirBuilder };
 import compiler::mir::instruction::{
     MirAssembly, MirAssemblyOperand, MirAssemblyValue, MirOperand, MirPlace, MirProjection, MirRvalue, MirStatementKind,
-    MirStaticSwitch, MirStaticTarget, MirSwitch, MirSwitchTarget, MirTerminatorKind
+    MirStaticSwitch, MirStaticTarget, MirStaticTest, MirSwitch, MirSwitchTarget, MirTerminatorKind
 };
 import compiler::mir::scopes::{ ScheduledKind };
 import compiler::types::{ TypeKind };
@@ -58,12 +58,7 @@ implement struct MirBuilder {
             ThirStatementKind::Expression(expression) => { this.effect(expression); }
             ThirStatementKind::Alias(name, source)    => {
                 const place: MirPlace = this.place(source, true);
-                if (!this.types.is_copied_capture(name, source)) {
-                    this.name(name, place);
-                } else {
-                    const declared: MirLocalId = this.declare(name);
-                    this.assign(MirPlace::of(declared), MirRvalue::Use(MirOperand::Copy(place)));
-                }
+                this.name(name, place);
             }
             ThirStatementKind::Let(pattern, initializer) => { this.declaration(pattern, initializer); }
         }
@@ -97,7 +92,7 @@ implement struct MirBuilder {
         match (&taken.kind) {
             ThirPatternKind::Binding(name, _) => {
                 const declared: MirLocalId = this.declare(name);
-                const held: TypeRef = this.types.settled(taken.matched_type);
+                const held: TypeRef = taken.matched_type;
                 this.assign(MirPlace::of(declared), MirRvalue::Use(this.read(whole, held)));
                 if (this.needs_release(held)) { this.schedule(this.source.local(name).scope, ScheduledKind::Release(MirPlace::of(declared))); }
             }
@@ -105,7 +100,7 @@ implement struct MirBuilder {
                 for (mut i: i64 = 0; i < parts.length(); i++) { this.take_apart(parts[i].pattern, whole.field(parts[i].field)); }
                 // A struct taken apart gives every field away, and its own
                 // `Drop` does not run; a tuple releases what `_` leaves.
-                if (this.arena.kind_of(this.arena.concrete(this.types.settled(taken.matched_type))) == TypeKind::Struct) { this.unschedule(whole.local); }
+                if (this.arena.kind_of(this.arena.concrete(taken.matched_type)) == TypeKind::Struct) { this.unschedule(whole.local); }
             }
             _ => { }
         }
@@ -237,22 +232,19 @@ implement struct MirBuilder {
 
     /// A `static match`, whose arms give their values to `result`.
     static_choice(mut &this, choice: &ThirStaticMatch, result: &Option<MirPlace>) -> void {
-        if (!this.types.is_open()) {
-            if (this.has_one_arm(choice)) { this.branch_value(this.types.arm_taken(choice).unwrap(), result); }
-            return;
-        }
         const after: MirBlockId = this.new_block(false);
-        mut targets: [MirStaticTarget] = [];
+        mut tests: [MirStaticTest] = [];
         for (mut i: i64 = 0; i < choice.arms.length(); i++) {
+            // Nothing is left for the arms after one that lists no types.
+            if (choice.arms[i].types.is_empty()) {
+                tests.push(MirStaticTest::Otherwise);
+                break;
+            }
             mut types: [TypeRef] = [];
             types.append(&choice.arms[i].types);
-            targets.push(MirStaticTarget { types: types, block: this.new_block(false) });
-            // Nothing is left for the arms after it.
-            if (choice.arms[i].types.is_empty()) { break; }
+            tests.push(MirStaticTest::Listed(types));
         }
-        mut arms: [MirBlockId] = [];
-        for (mut i: i64 = 0; i < targets.length(); i++) { arms.push(targets[i].block); }
-        this.terminate(MirTerminatorKind::StaticSwitch(MirStaticSwitch { subject: choice.subject, targets: targets }));
+        const arms: [MirBlockId] = this.told_apart(choice.subject, tests);
         for (mut i: i64 = 0; i < arms.length(); i++) {
             const arm: &ThirStaticArm = &choice.arms[i];
             this.fill(arms[i]);
@@ -268,6 +260,20 @@ implement struct MirBuilder {
             this.terminate(MirTerminatorKind::Goto(after));
         }
         this.fill(after);
+    }
+
+    /// Go to the block of the first of `tests` that takes what `subject` is
+    /// in a copy of the body: the block of each, in order.
+    told_apart(mut &this, subject: TypeRef, tests: [MirStaticTest]) -> [MirBlockId] {
+        mut blocks: [MirBlockId] = [];
+        mut targets: [MirStaticTarget] = [];
+        for (test in tests) {
+            const block: MirBlockId = this.new_block(false);
+            blocks.push(block);
+            targets.push(MirStaticTarget { test: test, block: block });
+        }
+        this.terminate(MirTerminatorKind::StaticSwitch(MirStaticSwitch { subject: subject, targets: targets }));
+        return blocks;
     }
 
     /// Go to `then` when `id` holds, else to `otherwise`.
@@ -357,7 +363,7 @@ implement struct MirBuilder {
     return_with(mut &this, leaving: &ThirReturn) -> void {
         match (leaving.value) {
             Option::Some(result) => {
-                if (this.has_value(this.types.result())) { this.into(this.seen(MirPlace::of(MirLocalId::result())), result); } else { this.effect(result); }
+                if (this.has_value(this.source.result)) { this.into(this.seen(MirPlace::of(MirLocalId::result())), result); } else { this.effect(result); }
             }
             Option::None => { }
         }

@@ -7,7 +7,7 @@ namespace compiler::mir::body;
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::thir::body::{ BodyOwner };
 import compiler::thir::expression::{ ThirFunctionUse };
-import compiler::mir::instruction::{ MirCallee, MirFunction, MirOperand, MirPlace, MirProjection, MirRvalue, MirStatement, MirStatementKind, MirTerminator, MirTerminatorKind };
+import compiler::mir::instruction::{ MirFunction, MirFunctionUse, MirOperand, MirPlace, MirProjection, MirRvalue, MirStatement, MirStatementKind, MirTerminator, MirTerminatorKind };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::types::{ HeadBound, TypeKind };
 import compiler::driver::compilation_context::{ CompilationContext };
@@ -171,7 +171,7 @@ type struct MirBody {
     /// The bounds on what a body over type parameters names.
     bounds:         [HeadBound];
     /// The functions it uses at types, one for each use.
-    uses:           [ThirFunctionUse];
+    uses:           [MirFunctionUse];
     /// The lambdas written in it that capture nothing.
     nested:         [MirBody];
 
@@ -182,31 +182,16 @@ type struct MirBody {
         };
     }
 
-    /// `used` as an instruction of the body names it.
-    function_used(mut &this, used: ThirFunctionUse) -> MirFunction {
+    /// `used`, named at `span`, as an instruction of the body names it.  In a
+    /// program whose instances are made before its bodies, one with no types
+    /// is the function itself.
+    function_used(mut &this, ctx: CompilationContext*, used: ThirFunctionUse, span: SourceSpan) -> MirFunction {
         match (used.as_declared()) {
-            Option::Some(entry) => { return MirFunction::Declared(entry); }
-            Option::None        => { }
+            Option::Some(entry) if (!ctx.generic_registry.heads_from_hir) => { return MirFunction::Declared(entry); }
+            _                                                             => { }
         }
-        this.uses.push(used);
+        this.uses.push(MirFunctionUse { used: used, span: span });
         return MirFunction::At((this.uses.length() - 1) as u32);
-    }
-
-    /// Whether it makes a closure or a lambda, or calls a closure.
-    has_closures(&this) -> boolean {
-        if (!this.nested.is_empty()) { return true; }
-        for (mut b: i64 = 0; b < this.blocks.length(); b++) {
-            match (&this.blocks[b].terminator.kind) {
-                MirTerminatorKind::Call(call) => {
-                    match (&call.callee) {
-                        MirCallee::Function(MirFunction::Closure(_)) => { return true; }
-                        _                                            => { }
-                    }
-                }
-                _ => { }
-            }
-        }
-        return false;
     }
 
     // ---- A body no source writes ----
@@ -252,8 +237,14 @@ type struct MirBody {
     /// The type of what the first `steps` steps of `place` lead to.  Invalid
     /// where a step is one its place has no such part for.
     type_at(&this, ctx: mut CompilationContext*, place: &MirPlace, steps: i64) -> TypeRef {
+        return MirBody::type_led_to(ctx, &this.bounds, if (place.seen_as.is_valid()) { place.seen_as } else { this.local(place.local).local_type }, place, steps);
+    }
+
+    /// The type of what the first `steps` steps of `place` lead to from a
+    /// value of type `from`, where `bounds` hold.
+    static type_led_to(ctx: mut CompilationContext*, bounds: &[HeadBound], from: TypeRef, place: &MirPlace, steps: i64) -> TypeRef {
         const arena: mut TypeArena* = ctx.type_arena;
-        mut held: TypeRef = if (place.seen_as.is_valid()) { place.seen_as } else { this.local(place.local).local_type };
+        mut held: TypeRef = from;
         mut variant: Option<i64> = Option::None;
         for (mut i: i64 = 0; i < steps; i++) {
             const owner: Type* = arena.lookup(held);
@@ -276,7 +267,7 @@ type struct MirBody {
                     held = arena.concrete(owner.as_array().element);
                 }
             }
-            if (!this.bounds.is_empty()) { held = arena.concrete(ctx.type_resolver.as_bounds_give(&this.bounds, held)); }
+            if (!bounds.is_empty()) { held = arena.concrete(ctx.type_resolver.as_bounds_give(bounds, held)); }
         }
         return held;
     }
