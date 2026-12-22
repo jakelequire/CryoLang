@@ -9,7 +9,7 @@ import compiler::hir::{ BinaryOperator, HirExpressionId, HirExpressionKind, Unar
 import compiler::thir::body::{ BindingMode, ExpressionId, LocalId, LocalKind, ScopeId, ScopeKind, ThirStatement, ThirStatementKind };
 import compiler::thir::builder::{ ThirBuilder };
 import compiler::thir::conversion::{ Conversion };
-import compiler::thir::expression::{ BinaryOperation, BorrowOrigin, ThirFunctionUse, ThirBlock, ThirExpressionKind, ThirIf, ThirLiteral, UnaryOperation };
+import compiler::thir::expression::{ BinaryOperation, BorrowOrigin, ThirBoundedOperator, ThirFunctionUse, ThirBlock, ThirExpressionKind, ThirIf, ThirLiteral, UnaryOperation };
 import compiler::thir::lowering::{ LoweringFailure };
 import compiler::resolver::{ LangItem, OverloadId };
 import compiler::typeck::{ OperatorTraitMap };
@@ -23,7 +23,8 @@ implement struct ThirBuilder {
             const receiver: ExpressionId = this.value(left)?;
             const other: ExpressionId = this.value(right)?;
             const map: OperatorTraitMap = OperatorTraitMap::for_binary(operator.token());
-            return if (map.compares()) { this.compared_by_method(id, &map, receiver, other, given, span) } else { this.call_method(id, receiver, [other], given, span) };
+            const called: ExpressionId = if (map.compares()) { this.compared_by_method(id, &map, receiver, other, given, span)? } else { this.call_method(id, receiver, [other], given, span)? };
+            return Result::Ok(this.of_parameter(operator, this.checked_type(left), receiver, other, called, given, span));
         }
         match (this.computed_number(id, left)) {
             Option::Some(number) => { return Result::Ok(number); }
@@ -128,7 +129,20 @@ implement struct ThirBuilder {
         const given: TypeRef = this.checked_type(id);
         if (this.results.functions.contains_key(&id.index)) {
             const receiver: ExpressionId = this.value(operand)?;
-            return this.call_method(id, receiver, [], given, span);
+            const called: ExpressionId = this.call_method(id, receiver, [], given, span)?;
+            if (this.arena.kind_of(this.checked_type(operand)) != TypeKind::GenericParam) { return Result::Ok(called); }
+            return Result::Ok(match (this.lent_value(receiver)) {
+                Option::Some(value) => {
+                    const operation: UnaryOperation = match (operator) {
+                        UnaryOperator::Negate => { UnaryOperation::Negate }
+                        UnaryOperator::Not    => { UnaryOperation::Not }
+                        _                     => { UnaryOperation::Complement }
+                    };
+                    const applied: ExpressionId = this.add(ThirExpressionKind::Unary(operation, value), given, span);
+                    this.add(ThirExpressionKind::BoundedOperator(ThirBoundedOperator { operand: this.checked_type(operand), built_in: applied, by_method: called }), given, span)
+                }
+                Option::None        => { called }
+            });
         }
         if (operator.is_step()) { return this.step(id, operator, operand, true); }
         if (operator == UnaryOperator::Negate) {
@@ -149,6 +163,35 @@ implement struct ThirBuilder {
         const value: ExpressionId = this.read(held, this.span_of(operand));
         const operation: UnaryOperation = if (this.kind_of(value) == TypeKind::Bool) { UnaryOperation::Not } else { UnaryOperation::Complement };
         return Result::Ok(this.add(ThirExpressionKind::Unary(operation, value), given, span));
+    }
+
+    /// `called`, the call an operator makes on `receiver` and `other`, or for
+    /// a `receiver` of type `held`, a type parameter, that and the operator
+    /// itself.
+    private of_parameter(mut &this, operator: BinaryOperator, held: TypeRef, receiver: ExpressionId, other: ExpressionId, called: ExpressionId,
+                         given: TypeRef, span: SourceSpan) -> ExpressionId {
+        if (this.arena.kind_of(held) != TypeKind::GenericParam) { return called; }
+        const left: ExpressionId = match (this.lent_value(receiver)) {
+            Option::Some(value) => { value }
+            Option::None        => { return called; }
+        };
+        const right: ExpressionId = match (this.lent_value(other)) {
+            Option::Some(value) => { value }
+            Option::None        => { return called; }
+        };
+        const applied: ExpressionId = this.add(ThirExpressionKind::Binary(BinaryOperation::written_by(operator.token()).unwrap(), left, right), given, span);
+        return this.add(ThirExpressionKind::BoundedOperator(ThirBoundedOperator { operand: held, built_in: applied, by_method: called }), given, span);
+    }
+
+    /// The value that `lent`, made for a method, is the address of; none
+    /// where it was an address as it was written.
+    private lent_value(mut &this, lent: ExpressionId) -> Option<ExpressionId> {
+        const value: ExpressionId = match (&this.body.expression(lent).kind) {
+            ThirExpressionKind::Borrow(borrowed, _) => { borrowed }
+            _                                       => { return Option::None; }
+        };
+        if (!this.body.expression(value).kind.is_place()) { return Option::Some(value); }
+        return Option::Some(this.add(ThirExpressionKind::Copy(value), this.type_of(value), this.body.expression(value).span));
     }
 
     // ---- Operators that write their operand ----
@@ -187,7 +230,10 @@ implement struct ThirBuilder {
                 Option::None        => { }
             }
             const other: ExpressionId = this.value(value)?;
-            const made: ExpressionId = this.call_method(id, this.read(receiver, this.span_of(place)), [other], this.body.local(stored).local_type, span)?;
+            const held: TypeRef = this.body.local(stored).local_type;
+            const lent: ExpressionId = this.read(receiver, this.span_of(place));
+            const called: ExpressionId = this.call_method(id, lent, [other], held, span)?;
+            const made: ExpressionId = this.of_parameter(operator, held, lent, other, called, held, span);
             this.store(stored, made, span, &statements);
             return Result::Ok(this.written(outer, statements, stored, wanted, span));
         }

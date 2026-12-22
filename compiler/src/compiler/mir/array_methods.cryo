@@ -1,0 +1,69 @@
+/// The method a fixed array has of a trait its elements have, as a body: no
+/// implementation can name the array's length, so it calls the method of the
+/// slice over the elements.
+
+namespace compiler::mir::array_methods;
+
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::mir::body::{ MirBlockId, MirBody, MirLocalId, MirLocalKind, MirPhase, MirSourceScope };
+import compiler::mir::instruction::{
+    MirCall, MirCallee, MirConstant, MirConstantValue, MirFunction, MirInteger, MirOperand, MirPlace, MirRvalue,
+    MirTerminatorKind, MirUnwind
+};
+import compiler::resolver::{ OverloadId };
+import compiler::thir::body::{ BodyOwner };
+import compiler::thir::conversion::{ Conversion };
+import compiler::types::{ ArrayType, FunctionType, TypeArena, TypeRef };
+
+type struct ArrayMethod {
+    /// The array's method, and the slice's that it calls.
+    entry:    OverloadId;
+    of_slice: OverloadId;
+    /// What makes the slice of an address and a length.
+    lending:  OverloadId;
+    array:    TypeRef;
+
+    body(&this, ctx: mut CompilationContext*) -> MirBody {
+        const arena: mut TypeArena* = ctx.type_arena;
+        const taken: &[TypeRef] = &arena.lookup(ctx.decl_index.entry_signature(this.entry)).as_function().param_types;
+        const called: FunctionType* = arena.lookup(ctx.decl_index.entry_signature(this.of_slice)).as_function();
+        const written: ArrayType* = arena.lookup(this.array).as_array();
+        mut body: MirBody = MirBody::new(BodyOwner::Function(this.entry));
+        body.phase = MirPhase::Elaborated;
+        body.source_scopes.push(MirSourceScope { parent: Option::None, span: SourceSpan::none() });
+        const result: MirLocalId = body.add_made_local(MirLocalKind::Result, called.return_type);
+        mut arguments: [MirLocalId] = [];
+        for (mut i: i64 = 0; i < taken.length(); i++) { arguments.push(body.add_made_local(MirLocalKind::Argument, taken[i])); }
+        body.argument_count = taken.length() as u32;
+        mut given: [MirOperand] = [];
+        for (mut i: i64 = 0; i < taken.length(); i++) {
+            if (taken[i] == called.param_types[i]) {
+                given.push(MirOperand::Copy(MirPlace::of(arguments[i])));
+                continue;
+            }
+            // Each slice is made in a block of its own, which goes on to the
+            // next one added.
+            const address: MirLocalId = body.add_made_local(MirLocalKind::Temporary, arena.get_pointer_to_q(written.element, true));
+            const slice: MirLocalId = body.add_made_local(MirLocalKind::Temporary, called.param_types[i]);
+            const length: MirOperand = MirOperand::Constant(MirConstant {
+                value: MirConstantValue::Integer(MirInteger::of(written.size as u128)), constant_type: arena.get_i64(),
+            });
+            const next: MirBlockId = MirBlockId { index: body.blocks.length() as u32 + 1 };
+            const block: MirBlockId = body.add_made_block(ArrayMethod::calling(this.lending, [MirOperand::Copy(MirPlace::of(address)), length], slice, next));
+            body.assign_made(block, address, MirRvalue::Convert(MirOperand::Copy(MirPlace::of(arguments[i])), Conversion::Address));
+            given.push(MirOperand::Copy(MirPlace::of(slice)));
+        }
+        const end: MirBlockId = MirBlockId { index: body.blocks.length() as u32 + 1 };
+        body.add_made_block(ArrayMethod::calling(this.of_slice, given, result, end));
+        body.add_made_block(MirTerminatorKind::Return);
+        return body;
+    }
+
+    private static calling(entry: OverloadId, arguments: [MirOperand], destination: MirLocalId, then: MirBlockId) -> MirTerminatorKind {
+        return MirTerminatorKind::Call(MirCall {
+            destination: MirPlace::of(destination), callee: MirCallee::Function(MirFunction::Declared(entry)), arguments: arguments,
+            target: Option::Some(then), unwind: MirUnwind::Continue,
+        });
+    }
+}

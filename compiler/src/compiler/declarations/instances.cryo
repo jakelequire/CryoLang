@@ -9,8 +9,10 @@ namespace compiler::declarations::instances;
 import compiler::declarations::effects::{ LayoutEffects };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::passes::type_lowering::{ TypeLoweringPasses };
-import compiler::resolver::{ SymbolStr };
+import compiler::resolver::{ DefId, MangledName, QualifiedName, SymbolStr };
 import compiler::resolver::decl_name::{ DeclName };
+import compiler::resolver::mangled_name::{ MangleContext };
+import compiler::resolver::res::{ DefKind, DefTable, NameOrigin };
 import compiler::types::{ Type, TypeArena, TypeKind, TypeRef, TypeSubstitution };
 import compiler::types::generic_registry::{ TemplateEntry, TemplateKind };
 import compiler::types::user_defined::{ EnumType, FieldInfo, StructType };
@@ -19,6 +21,15 @@ import compiler::types::user_defined::{ EnumType, FieldInfo, StructType };
 /// taken to have no end: each instance of `Nest<T> { inside: Nest<T[2]> }`
 /// holds another.
 const DEEPEST_NESTING: i64 = 128;
+
+/// The name an instance's methods are linked under.
+type struct InstanceName {
+    parent:        DefId;
+    leaf:          SymbolStr;
+    origin:        NameOrigin;
+    /// The declaration whose module and place are its own.
+    declared_with: DefId;
+}
 
 type struct InstanceTypes {
     ctx: mut CompilationContext*;
@@ -31,6 +42,46 @@ type struct InstanceTypes {
         mut open: [TypeRef] = [];
         this.lay_out(ty, &open);
         return this.ctx.type_arena.lookup(this.ctx.type_arena.concrete(ty));
+    }
+
+    /// The definition whose path the methods of `owner` are linked under.
+    definition_of(&this, owner: TypeRef, implemented: DefId) -> DefId {
+        const defs: mut DefTable* = this.ctx.defs;
+        const known: DefId = this.ctx.decl_index.registered_def(owner);
+        if (known.is_valid()) { return known; }
+        const named: InstanceName = this.name_of(owner, implemented);
+        const made: DefId = defs.append(named.parent, defs.module_of(named.declared_with), named.leaf, DefKind::Instance, defs.span_of(named.declared_with), named.origin);
+        this.ctx.decl_index.register_type_reverse_only(made, owner);
+        return made;
+    }
+
+    /// The path the methods of `owner`, an instance of a declared type, are
+    /// linked under.
+    linked_under(&this, owner: TypeRef) -> SymbolStr {
+        const named: InstanceName = this.name_of(owner, DefId::invalid());
+        return this.ctx.defs.path_in(named.parent, named.leaf, named.origin);
+    }
+
+    /// An instance of a type is beside its template; a type no declaration
+    /// names is under the trait it is given, `implemented`.
+    private name_of(&this, owner: TypeRef, implemented: DefId) -> InstanceName {
+        const ctx: mut CompilationContext* = this.ctx;
+        const arena: mut TypeArena* = ctx.type_arena;
+        const template: DefId = ctx.decl_index.registered_def(arena.inst_generic_base(owner));
+        if (!template.is_valid()) {
+            mut mangling: MangleContext = MangleContext::new(ctx.intern_table, arena);
+            return InstanceName {
+                parent: implemented, declared_with: implemented, origin: NameOrigin::Generated,
+                leaf: ctx.intern(mangling.encode_type_ref(owner, "the methods of a type no declaration names")),
+            };
+        }
+        mut arguments: [TypeRef] = [];
+        for (mut i: i64 = 0; i < arena.inst_type_arg_count(owner); i++) { arguments.push(arena.inst_type_arg_at(owner, i)); }
+        return InstanceName {
+            parent: ctx.defs.parent_of(template), declared_with: template, origin: ctx.defs.origin_of(template),
+            leaf: MangledName::specialized_identifier(
+                ctx.intern_table, arena, QualifiedName::from_symbol(ctx.defs.leaf_of(template).spelling()), &arguments),
+        };
     }
 
     /// Make every type a value of type `ty` is, holds by value or leads to by

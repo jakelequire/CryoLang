@@ -25,9 +25,9 @@ import compiler::interpret::thir_frame::{ ThirFrame };
 import compiler::resolver::decl_index::{ OverloadId };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
 import compiler::resolver::lang_item::{ LangItem };
-import compiler::resolver::{ DefId, MangledName, QualifiedName };
+import compiler::resolver::{ DeclarationIndex, DefId, MangledName, QualifiedName };
 import compiler::resolver::symbol_str::{ SymbolStr };
-import compiler::thir::{ FunctionInstance, FunctionInstances, ThirProgram };
+import compiler::thir::{ BodyInstance, FunctionInstance, FunctionInstances, ThirProgram, UsedFunction };
 import compiler::thir::body::{ BodyOwner, ExpressionId, LocalId, LocalKind, ThirBody };
 import compiler::thir::expression::{ ThirExpressionKind, ThirFunctionUse };
 import compiler::typeck::{ CalledFunction };
@@ -43,25 +43,19 @@ import std::core::hash::{ FnvHasher };
 type enum Called {
     Body(mut ThirInstance*);
     Foreign(OverloadId, IntrinsicKind);
+    /// The method at a position of a trait, by the table of the trait object
+    /// it is called on.
+    OfTable(DefId, i64);
 }
 
 /// A body at the types one use of it gives.
 type struct ThirInstance {
-    body:     ThirBody*;
-    bindings: TypeSubstitution;
+    types:    BodyInstance;
     /// The function's name, for the release trace; none for a lambda, a
     /// closure or a global's first value.
     name:     SymbolStr;
     /// Which of the functions keeping `Rc`'s strong count it is.
     counted:  Option<LangItem>;
-    /// For each parameter declared a function that the use gives a closure,
-    /// the closure's type, which the parameter holds; invalid for any other.
-    /// Empty where the use gives none.
-    closures: [TypeRef];
-    /// The type of each expression and local, settled when first asked;
-    /// invalid until then.
-    expression_types: [TypeRef];
-    local_types:      [TypeRef];
     /// What each call or function use in it runs, found when first asked.
     callees:  HashMap<u32, Called, GlobalAllocator, FnvHasher>;
 }
@@ -102,14 +96,14 @@ type struct ThirInterpreter {
             Option::None        => { null }
         };
         if (main == null) { return Result::Err(Machine::not_covered("a program with no `main`", SourceSpan::none())); }
-        const span: SourceSpan = main.body.scopes[0].span;
+        const span: SourceSpan = main.types.body.scopes[0].span;
         const given: [MachineArgument] = this.machine.entry_arguments(span)?;
         if (!this.machine.ctx.options.freestanding()) {
             this.publish(LangItem::SetArgs, [given[0], given[1]], span)?;
             this.publish(LangItem::SetEnv, [given[2]], span)?;
         }
         for (mut i: i64 = 0; i < this.program.started.length(); i++) { this.global(this.program.started[i], span)?; }
-        const code: i32 = match (this.call_body(main, ThirInterpreter::passed(&given, main.body.parameters.length()), Option::None, span)?) {
+        const code: i32 = match (this.call_body(main, ThirInterpreter::passed(&given, main.types.body.parameters.length()), Option::None, span)?) {
             Operand::Value(Scalar::Integer(bits, _)) => { bits as i32 }
             Operand::Value(value)                    => { return Result::Err(Machine::no_integer_bits(value, "an exit code that is no integer", span)); }
             _                                        => { 0 }
@@ -159,7 +153,7 @@ type struct ThirInterpreter {
         const name: SymbolStr = if (named_by.is_empty()) { item.name } else {
             MangledName::specialized_identifier(ctx.intern_table, ctx.type_arena, QualifiedName::from_symbol(item.name), &named_by)
         };
-        return this.instance_of(body, &found.bindings, closures, name, this.counted_item(item.definition));
+        return this.instance_of(BodyInstance::at(ctx, body, &found.bindings, closures), name, this.counted_item(item.definition));
     }
 
     /// Which of the functions keeping `Rc`'s strong count `definition` is.
@@ -172,169 +166,50 @@ type struct ThirInterpreter {
         return Option::None;
     }
 
-    /// The instance of `body` at `bindings`, made the first time it is
-    /// asked for.
-    instance_of(mut &this, body: ThirBody*, bindings: &TypeSubstitution, closures: &[TypeRef], name: SymbolStr,
-                counted: Option<LangItem>) -> mut ThirInstance* {
-        mut settled: TypeSubstitution = TypeSubstitution::empty();
-        for (mut i: i64 = 0; i < bindings.params.length(); i++) {
-            settled.add(bindings.params[i], bindings.replacements[i]);
-        }
+    /// The instance that runs `types`, made the first time it is asked for.
+    instance_of(mut &this, types: BodyInstance, name: SymbolStr, counted: Option<LangItem>) -> mut ThirInstance* {
         for (mut i: i64 = 0; i < this.made.length(); i++) {
-            if (this.made[i].body == body && ThirInterpreter::same_bindings(&this.made[i].bindings, &settled)
-                && ThirInterpreter::same_types(&this.made[i].closures, closures)) {
-                return this.made[i];
-            }
+            if (this.made[i].types.is_same(&types)) { return this.made[i]; }
         }
-        mut expression_types: [TypeRef] = [];
-        expression_types.resize(body.expressions.length(), TypeRef::invalid());
-        mut local_types: [TypeRef] = [];
-        local_types.resize(body.locals.length(), TypeRef::invalid());
         const made: mut ThirInstance* = new ThirInstance {
-            body: body, bindings: settled, name: name, counted: counted, closures: ThirInterpreter::copied(closures),
-            expression_types: expression_types, local_types: local_types,
-            callees: HashMap::<u32, Called, GlobalAllocator, FnvHasher>::new(),
+            types: types, name: name, counted: counted, callees: HashMap::<u32, Called, GlobalAllocator, FnvHasher>::new(),
         };
         this.made.push(made);
         return made;
     }
 
-    private static same_bindings(first: &TypeSubstitution, second: &TypeSubstitution) -> boolean {
-        return ThirInterpreter::same_types(&first.params, &second.params) && ThirInterpreter::same_types(&first.replacements, &second.replacements);
-    }
-
-    private static same_types(first: &[TypeRef], second: &[TypeRef]) -> boolean {
-        if (first.length() != second.length()) { return false; }
-        for (mut i: i64 = 0; i < first.length(); i++) {
-            if (first[i] != second[i]) { return false; }
-        }
-        return true;
-    }
-
-    private static copied(types: &[TypeRef]) -> [TypeRef] {
-        mut made: [TypeRef] = [];
-        made.append(types);
-        return made;
-    }
-
     /// The lambda `nested` of `outer`'s body, at `outer`'s types.
     lambda_instance(mut &this, outer: mut ThirInstance*, nested: i64) -> mut ThirInstance* {
-        return this.instance_of(&outer.body.nested[nested], &outer.bindings, &[], SymbolStr::empty(), Option::None);
+        return this.instance_of(outer.types.lambda(nested), SymbolStr::empty(), Option::None);
     }
 
-    /// The body a call of a closure of type `closure` runs, at the types its
-    /// struct is given; null for a type that is no closure's.
+    /// The body a call of a closure of type `closure` runs; null for a type
+    /// that is no closure's.
     closure_instance(mut &this, closure: TypeRef) -> mut ThirInstance* {
-        const body: ThirBody* = this.program.closure_body(closure);
-        if (body == null) { return null; }
-        const declared: TypeRef = match (body.owner) {
-            BodyOwner::Closure(made) => { made }
-            _                        => { return null; }
+        return match (BodyInstance::of_closure(this.machine.ctx, this.program, closure)) {
+            Option::Some(types) => { this.instance_of(types, this.machine.ctx.intern("__call__"), Option::None) }
+            Option::None        => { null }
         };
-        const arena: mut TypeArena* = this.machine.ctx.type_arena;
-        mut bindings: TypeSubstitution = TypeSubstitution::empty();
-        for (mut i: i64 = 0; i < arena.inst_type_arg_count(declared) && i < arena.inst_type_arg_count(closure); i++) {
-            bindings.add(arena.inst_type_arg_at(declared, i), arena.inst_type_arg_at(closure, i));
-        }
-        return this.instance_of(body, &bindings, &[], this.machine.ctx.intern("__call__"), Option::None);
-    }
-
-    // ---- Types ----
-
-    /// `t`, written in `instance`'s body, at its types: laid out, as are
-    /// the values an address of it leads to.
-    settled(&this, instance: mut ThirInstance*, t: TypeRef) -> TypeRef { return this.settled_by(&instance.bindings, t); }
-
-    /// `t` with what `bindings` says its type parameters stand for, laid
-    /// out.
-    private settled_by(&this, bindings: &TypeSubstitution, t: TypeRef) -> TypeRef {
-        if (!t.is_valid()) { return t; }
-        const ctx: mut CompilationContext* = this.machine.ctx;
-        const given: TypeRef = if (bindings.params.is_empty()) { t } else { ctx.type_resolver.apply_reduced(bindings, t) };
-        const made: TypeRef = ctx.type_arena.concrete(given);
-        const types: InstanceTypes = InstanceTypes { ctx: ctx };
-        types.stored(made);
-        const kind: TypeKind = ctx.type_arena.kind_of(made);
-        if (kind == TypeKind::Pointer || kind == TypeKind::Reference) { types.stored(ctx.type_arena.pointee_of(made)); }
-        return given;
-    }
-
-    /// The type of `id` in `instance`: a local's, or a read of one's, is
-    /// what the local holds.
-    expression_type(&this, instance: mut ThirInstance*, id: ExpressionId) -> TypeRef {
-        match (&instance.body.expression(id).kind) {
-            ThirExpressionKind::Local(local)                                => { return this.local_type(instance, local); }
-            ThirExpressionKind::Copy(read) | ThirExpressionKind::Move(read) => { return this.expression_type(instance, read); }
-            _                                                               => { }
-        }
-        const at: i64 = id.index as i64;
-        if (!instance.expression_types[at].is_valid()) {
-            instance.expression_types[at] = this.settled(instance, instance.body.expressions[at].value_type);
-        }
-        return instance.expression_types[at];
-    }
-
-    /// The type of `id` in `instance`: for a parameter given a closure, the
-    /// closure's.
-    local_type(&this, instance: mut ThirInstance*, id: LocalId) -> TypeRef {
-        const at: i64 = id.index as i64;
-        if (!instance.local_types[at].is_valid()) {
-            mut held: TypeRef = TypeRef::invalid();
-            for (mut i: i64 = 0; i < instance.closures.length(); i++) {
-                if (instance.body.parameters[i] == id) { held = instance.closures[i]; }
-            }
-            instance.local_types[at] = if (held.is_valid()) { held } else { this.settled(instance, instance.body.locals[at].local_type) };
-        }
-        return instance.local_types[at];
     }
 
     // ---- Calls ----
 
-    /// What the function `used` at `id` in `instance` runs.
-    called(mut &this, instance: mut ThirInstance*, id: ExpressionId, used: &ThirFunctionUse, span: SourceSpan) -> Result<Called, Stop> {
+    /// What the function `used` at `id` in `instance` runs, given
+    /// `arguments` where it is called.
+    called(mut &this, instance: mut ThirInstance*, id: ExpressionId, used: &ThirFunctionUse, arguments: &[ExpressionId], span: SourceSpan) -> Result<Called, Stop> {
         match (instance.callees.get(&id.index)) {
             Option::Some(found) => { return Result::Ok(found); }
             Option::None        => { }
         }
-        const owner: TypeRef = this.settled(instance, used.owner);
-        const trait_arguments: [TypeRef] = this.all_settled(instance, &used.trait_arguments);
-        const arguments: [TypeRef] = this.all_settled(instance, &used.arguments);
-        const lent: [TypeRef] = this.all_settled(instance, &used.lent);
-        const closures: [TypeRef] = this.closures_given(instance, used);
-        const found: Called = match (this.instances.chosen(used.called, owner, &trait_arguments, &arguments, &lent)) {
-            Option::Some(function_) => { this.called_function(function_, &closures) }
+        const closures: [TypeRef] = instance.types.closures_given(this.program, used, arguments);
+        const found: Called = match (this.instances.used_in(&instance.types, used)) {
+            Option::Some(UsedFunction::Function(function_))    => { this.called_function(function_, &closures) }
+            Option::Some(UsedFunction::OfTable(declaring, slot)) => { Called::OfTable(declaring, slot) }
+            Option::Some(UsedFunction::OfElements(_, _))       => { return Result::Err(Machine::not_covered("a method of a trait on a fixed array in a generic body", span)); }
             Option::None => { return Result::Err(Machine::violation("a call of a function nothing gives at the types it is used at", span)); }
         };
         instance.callees.insert(id.index, found);
         return Result::Ok(found);
-    }
-
-    private all_settled(&this, instance: mut ThirInstance*, written: &[TypeRef]) -> [TypeRef] {
-        mut made: [TypeRef] = [];
-        for (mut i: i64 = 0; i < written.length(); i++) { made.push(this.settled(instance, written[i])); }
-        return made;
-    }
-
-    /// For each parameter of the function `used` names that is declared a
-    /// function and that this use gives a closure, the closure's type, and
-    /// invalid for any other; empty where it gives none.
-    private closures_given(&this, instance: mut ThirInstance*, used: &ThirFunctionUse) -> [TypeRef] {
-        const declared: OverloadId = match (used.called) {
-            CalledFunction::Declared(entry) if (used.signature.is_valid()) => { entry }
-            _                                                               => { return []; }
-        };
-        const arena: mut TypeArena* = this.machine.ctx.type_arena;
-        const written: &[TypeRef] = &arena.lookup(this.machine.ctx.decl_index.entry_signature(declared)).as_function().param_types;
-        const given: TypeRef = this.settled(instance, used.signature);
-        const taken: &[TypeRef] = &arena.lookup(given).as_function().param_types;
-        mut closures: [TypeRef] = [];
-        mut any: boolean = false;
-        for (mut i: i64 = 0; i < written.length() && i < taken.length(); i++) {
-            const is_closure: boolean = arena.kind_of(written[i]) == TypeKind::Function && this.program.closure_body(taken[i]) != null;
-            closures.push(if (is_closure) { taken[i] } else { TypeRef::invalid() });
-            any = any || is_closure;
-        }
-        return if (any) { closures } else { [] };
     }
 
     /// What a call of the found function runs, its function parameters given
@@ -344,6 +219,22 @@ type struct ThirInterpreter {
         if (instance != null) { return Called::Body(instance); }
         const entry: OverloadId = this.machine.ctx.decl_index.entry_of_def(this.program.program.owner(found.function).item.definition);
         return Called::Foreign(entry, this.machine.ctx.decl_index.entry_intrinsic_kind(entry));
+    }
+
+    /// Whether `called` takes the place it is called from after its arguments.
+    takes_location(&this, called: &Called) -> boolean {
+        const index: DeclarationIndex* = this.machine.ctx.decl_index;
+        return match (called) {
+            Called::Body(instance)    => {
+                match (instance.types.body.owner) {
+                    BodyOwner::Function(entry)          => { index.takes_location(entry) }
+                    BodyOwner::TraitDefault(definition) => { index.is_caller_located(definition) }
+                    _                                   => { false }
+                }
+            }
+            Called::Foreign(entry, _) => { index.takes_location(entry) }
+            Called::OfTable(_, _)     => { false }
+        };
     }
 
     /// The function a trait object holding a value of type `referent` runs
@@ -371,7 +262,7 @@ type struct ThirInterpreter {
         if (this.depth >= Machine::DEEPEST_CALL) {
             return Result::Err(Machine::violation("calls nested deeper than the interpreter's limit", span));
         }
-        const body: ThirBody* = instance.body;
+        const body: ThirBody* = instance.types.body;
         if (body.is_async) { return Result::Err(Machine::not_covered("a call of an `async` function", span)); }
         const declared: i64 = body.parameters.length();
         if (arguments.length() < declared || (arguments.length() > declared && !ThirInterpreter::is_variadic(body))) {
@@ -427,6 +318,7 @@ type struct ThirInterpreter {
         return match (called) {
             Called::Body(instance)       => { this.call_body(instance, arguments, destination, span) }
             Called::Foreign(entry, kind) => { this.call_machine(kind, entry, &arguments, result, span) }
+            Called::OfTable(_, _)        => { Result::Err(Machine::violation("a method of a trait object's table called with no object", span)) }
         };
     }
 
@@ -470,13 +362,13 @@ type struct ThirInterpreter {
                 Option::None        => { null }
             }
         };
-        if (allocator == null || allocator.body.parameters.length() != 2) {
+        if (allocator == null || allocator.types.body.parameters.length() != 2) {
             return Result::Err(Machine::not_covered("an allocation with no function claiming the `alloc` language item", span));
         }
         const values: [i64] = [bytes, alignment];
         mut arguments: [ThirArgument] = [];
         for (mut i: i64 = 0; i < 2; i++) {
-            const taken: TypeRef = this.local_type(allocator, allocator.body.parameters[i]);
+            const taken: TypeRef = allocator.types.local_type(allocator.types.body.parameters[i]);
             const kind: IntegerKind = match (this.machine.layout.integer_kind(taken)) {
                 Option::Some(found) => { found }
                 Option::None => { return Result::Err(Machine::violation("the `alloc` language item's function takes no integer size", span)); }
@@ -504,8 +396,11 @@ type struct ThirInterpreter {
             Option::Some(id) => { this.program.body_of(id) }
             Option::None     => { null }
         };
-        const instance: mut ThirInstance* = if (body == null) { null } else { this.instance_of(body, &TypeSubstitution::empty(), &[], SymbolStr::empty(), Option::None) };
-        const held: TypeRef = this.settled_by(&TypeSubstitution::empty(), ctx.decl_index.global_entry_of_def(definition).type_ref);
+        const instance: mut ThirInstance* = if (body == null) { null } else {
+            this.instance_of(BodyInstance::at(ctx, body, &TypeSubstitution::empty(), &[]), SymbolStr::empty(), Option::None)
+        };
+        const held: TypeRef = ctx.decl_index.global_entry_of_def(definition).type_ref;
+        InstanceTypes { ctx: ctx }.settle(held);
         const place: Address = this.machine.add_global(definition, held);
         if (instance == null) {
             this.machine.zero(place, held, span)?;
@@ -535,7 +430,7 @@ type struct ThirInterpreter {
         if (destructor != null && this.machine.holds_whole(place, t, span)?) {
             this.machine.trace_release(t, span);
             const receiver: ThirArgument = ThirArgument {
-                value: Operand::Value(Scalar::Pointer(place)), held: this.local_type(destructor, destructor.body.parameters[0]),
+                value: Operand::Value(Scalar::Pointer(place)), held: destructor.types.local_type(destructor.types.body.parameters[0]),
             };
             match (this.call_body(destructor, [receiver], Option::None, span)) {
                 Result::Ok(_)     => { }

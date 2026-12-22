@@ -5,6 +5,7 @@ namespace compiler::thir::build_calls;
 
 import compiler::ast::declaration::{ ReceiverForm };
 import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::{ HirExpressionId, HirExpressionKind, HirItemKind, HirMethodCall, HirOwner };
 import compiler::resolver::{ DeclarationIndex, DefId, FamilyOwner, LangItem, OverloadId };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
@@ -113,11 +114,11 @@ implement struct ThirBuilder {
             const lent: TypeRef = this.arena.get_reference_to(closure, RefMutability::Immutable);
             mut passed: [ExpressionId] = [this.add(ThirExpressionKind::Borrow(held, BorrowOrigin::Receiver), lent, callee_span)];
             passed.append(&this.values(arguments)?);
-            return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Closure(closure), arguments: passed }), given, span));
+            return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Closure(closure), arguments: passed, location: Option::None }), given, span));
         }
         const function_: ExpressionId = this.read(held, callee_span);
         const values: [ExpressionId] = this.values(arguments)?;
-        return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Value(function_), arguments: values }), given, span));
+        return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Value(function_), arguments: values, location: Option::None }), given, span));
     }
 
     method_call(mut &this, id: HirExpressionId, call: &HirMethodCall, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
@@ -185,6 +186,7 @@ implement struct ThirBuilder {
     /// location, the one written at `span`.
     call_function(mut &this, used: ThirFunctionUse, arguments: [ExpressionId], given: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
         mut passed: [ExpressionId] = arguments;
+        mut location: Option<ExpressionId> = Option::None;
         match (used.called) {
             CalledFunction::Declared(entry) => {
                 const kind: IntrinsicKind = this.ctx.decl_index.entry_intrinsic_kind(entry);
@@ -194,21 +196,25 @@ implement struct ThirBuilder {
                     return Result::Ok(this.read(place, span));
                 }
                 if (kind != IntrinsicKind::Call) {
-                    return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Intrinsic(kind, used), arguments: passed }), given, span));
+                    return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Intrinsic(kind, used), arguments: passed, location: Option::None }), given, span));
                 }
-                if (this.ctx.decl_index.takes_location(entry)) {
-                    const is_read: boolean = this.ctx.generic_registry.wellknown(LangItem::Location).is_valid();
-                    passed.push(this.location(DeclarationIndex::caller_location_type(this.arena), is_read, span));
-                }
+                if (this.ctx.decl_index.takes_location(entry)) { passed.push(this.call_location(span)); }
             }
             CalledFunction::ThroughObject(method) => {
                 const declaring: DefId = this.ctx.defs.parent_of(method);
                 const slot: i64 = this.ctx.generic_registry.trait_item_slot(declaring, this.ctx.defs.leaf_of(method).spelling());
-                return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Object(declaring, slot), arguments: passed }), given, span));
+                return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Object(declaring, slot), arguments: passed, location: Option::None }), given, span));
             }
-            _ => { }
+            CalledFunction::Required(_, _) | CalledFunction::ForEveryType(_, _) => { location = Option::Some(this.call_location(span)); }
+            CalledFunction::OfArray(_)                                          => { }
         }
-        return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Function(used), arguments: passed }), given, span));
+        return Result::Ok(this.add(ThirExpressionKind::Call(ThirCall { callee: ThirCallee::Function(used), arguments: passed, location: location }), given, span));
+    }
+
+    /// The location a call at `span` passes a function that reports it.
+    private call_location(mut &this, span: SourceSpan) -> ExpressionId {
+        const is_read: boolean = this.ctx.generic_registry.wellknown(LangItem::Location).is_valid();
+        return this.location(DeclarationIndex::caller_location_type(this.arena), is_read, span);
     }
 
     /// The address, as a `wanted`, of the `Location` a call at `span` makes
@@ -274,6 +280,13 @@ implement struct ThirBuilder {
         return this.followed(lent, DereferenceOrigin::Element, span);
     }
 
+    /// The slice item's own that makes one of an address and a length.
+    static slice_constructor(ctx: mut CompilationContext*, is_writable: boolean) -> OverloadId {
+        const item: TypeRef = ctx.decl_index.type_of_def(ctx.generic_registry.wellknown(LangItem::Slice));
+        const name: string = if (is_writable) { "from_raw_mutable" } else { "from_raw" };
+        return ctx.decl_index.lookup_family_entries(FamilyOwner::Type(item), ctx.intern(name))[0];
+    }
+
     /// The slice `gives` of the elements of the array that `held`, a
     /// reference to it, leads to: the slice item's own, made of the address
     /// of the first element and the array's length.
@@ -283,9 +296,7 @@ implement struct ThirBuilder {
         const is_writable: boolean = this.arena.lookup(gives).as_reference().is_mutable();
         const first: ExpressionId = this.add(ThirExpressionKind::Convert(reference, Conversion::Address), this.arena.get_pointer_to_q(array.as_array().element, !is_writable), span);
         const length: ExpressionId = this.add(ThirExpressionKind::Literal(ThirLiteral::Integer(array.as_array().size as u128, false)), this.arena.get_i64(), span);
-        const item: TypeRef = this.ctx.decl_index.type_of_def(this.ctx.generic_registry.wellknown(LangItem::Slice));
-        const constructor: string = if (is_writable) { "from_raw_mutable" } else { "from_raw" };
-        const made_by: OverloadId = this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(item), this.ctx.intern(constructor))[0];
+        const made_by: OverloadId = ThirBuilder::slice_constructor(this.ctx, is_writable);
         const signature: TypeRef = this.signature_of(&[first, length], gives);
         const used: ThirFunctionUse = this.function_used(CalledFunction::Declared(made_by), this.arena.pointee_of(gives), [], signature);
         return this.call_function(used, [first, length], gives, span);

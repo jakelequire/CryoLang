@@ -195,19 +195,8 @@ implement struct TypeResolver {
 
     /// The type `base`'s recorded implementation of the trait at
     /// `trait_arguments` (an invalid one fixes nothing) binds `named` to;
-    /// invalid when none does.  An object binds its trait's associated types
-    /// in its own arguments.
+    /// invalid when none does.
     recorded_member(&this, base: TypeRef, named: AssociatedType, trait_arguments: &[TypeRef]) -> TypeRef {
-        const base_type: Type* = this.arena.lookup(base);
-        if (base_type == null) { return TypeRef::invalid(); }
-        if (base_type.kind == TypeKind::Object) {
-            mut open: [DefId] = [];
-            mut along: [TypeRef] = [];
-            this.recorded_arguments_along(base_type.as_object().trait_def, &base_type.as_object().args,
-                this.arena.this_placeholder(this.intern_table.intern("This")), named.declared_in, &open, &along);
-            const at: i64 = this.trait_parameter_count(named.declared_in) + named.slot;
-            return if (at < along.length()) { along[at] } else { TypeRef::invalid() };
-        }
         match (this.selected_head(base, named.declared_in, trait_arguments)) {
             Option::Some(selected) => {
                 return if (named.slot < selected.associated.length()) { selected.associated[named.slot] } else { TypeRef::invalid() };
@@ -221,8 +210,9 @@ implement struct TypeResolver {
     /// none when no head filed under `base`'s declaration is, and when the
     /// question may not be asked (`GenericRegistry::open_question`).  A type
     /// parameter has no implementation: its associated types are its
-    /// projections and its trait's arguments are not known.
-    private selected_head(&this, base: TypeRef, trait_def: DefId, trait_arguments: &[TypeRef]) -> Option<SelectedHead> {
+    /// projections and its trait's arguments are not known.  An object's own
+    /// arguments say both.
+    selected_head(&this, base: TypeRef, trait_def: DefId, trait_arguments: &[TypeRef]) -> Option<SelectedHead> {
         if (this.arena.kind_of(base) == TypeKind::GenericParam || this.arena.kind_of(base) == TypeKind::AssocProjection) {
             const declared: TraitType* = this.recorded_trait(trait_def);
             if (declared == null) { return Option::None; }
@@ -232,6 +222,18 @@ implement struct TypeResolver {
                 symbolic.associated.push(this.project_recorded(base, AssociatedType { declared_in: trait_def, slot: i }, trait_arguments));
             }
             return Option::Some(symbolic);
+        }
+        if (this.arena.kind_of(base) == TypeKind::Object) {
+            const object: ObjectType* = this.arena.lookup(base).as_object();
+            const along: [TypeRef] = this.recorded_arguments_to(object.trait_def, &object.args,
+                this.arena.this_placeholder(this.intern_table.intern("This")), trait_def);
+            if (along.is_empty()) { return Option::None; }
+            const parameters: i64 = this.trait_parameter_count(trait_def);
+            mut given: SelectedHead = SelectedHead { trait_arguments: [], associated: [] };
+            for (mut i: i64 = 0; i < along.length(); i++) {
+                if (i < parameters) { given.trait_arguments.push(along[i]); } else { given.associated.push(along[i]); }
+            }
+            return Option::Some(given);
         }
         if (!this.generic_registry.open_question(base, trait_def, trait_arguments, BOUND_STEP_BUDGET)) { return Option::None; }
         mut selected: Option<SelectedHead> = Option::None;
@@ -357,6 +359,16 @@ implement struct TraitChecker {
     /// where-clause holding.  `depth` is `type_implements_trait`'s.
     recorded_implementation(&this, trait_def: DefId, trait_arguments: &[TypeRef], associated: &[TypeRef], subject: TypeRef,
                             depth: i32) -> boolean {
+        const held: Type* = this.arena.lookup(subject);
+        if (held.kind == TypeKind::Object) {
+            if (!this.object_has_recorded(held.as_object(), trait_def)) { return false; }
+            return match (this.type_resolver.selected_head(subject, trait_def, trait_arguments)) {
+                Option::Some(given) => {
+                    TraitChecker::may_agree(trait_arguments, &given.trait_arguments) && TraitChecker::may_agree(associated, &given.associated)
+                }
+                Option::None        => { trait_arguments.is_empty() && associated.is_empty() }
+            };
+        }
         const candidates: [const TraitImplHead*] = this.generic_registry.recorded_candidates(trait_def, subject);
         for (mut i: i64 = 0; i < candidates.length(); i++) {
             match (&candidates[i].terms) {
@@ -367,6 +379,15 @@ implement struct TraitChecker {
             }
         }
         return false;
+    }
+
+    /// Whether nothing asked is known to be another type than what is given;
+    /// an invalid type is not known.
+    private static may_agree(asked: &[TypeRef], given: &[TypeRef]) -> boolean {
+        for (mut i: i64 = 0; i < asked.length() && i < given.length(); i++) {
+            if (asked[i].is_valid() && given[i].is_valid() && asked[i] != given[i]) { return false; }
+        }
+        return true;
     }
 
     /// Whether an implementation of `trait_def` is written for `subject`,
@@ -397,9 +418,7 @@ implement struct TraitChecker {
         match (this.type_resolver.head_bound_to(terms, subject, trait_arguments)) {
             Option::Some(unifier) => {
                 const given: [TypeRef] = this.type_resolver.settled(&terms.associated, &unifier);
-                for (mut i: i64 = 0; i < associated.length() && i < given.length(); i++) {
-                    if (associated[i].is_valid() && given[i].is_valid() && associated[i] != given[i]) { return false; }
-                }
+                if (!TraitChecker::may_agree(associated, &given)) { return false; }
                 for (mut i: i64 = 0; i < terms.bounds.length(); i++) {
                     if (!this.recorded_bound_holds(&terms.bounds[i], &unifier, subject, depth)) { return false; }
                 }

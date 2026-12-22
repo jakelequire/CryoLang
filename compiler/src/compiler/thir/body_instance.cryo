@@ -1,0 +1,244 @@
+/// A body at the types it runs at.  A generic body is written once and is an
+/// instance of its own for each set of types its parameters stand for, and
+/// whoever runs or builds one asks here for the type of everything in it.
+
+namespace compiler::thir::body_instance;
+
+import compiler::declarations::instances::{ InstanceTypes };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::resolver::{ OverloadId };
+import compiler::thir::body::{ BindingMode, BodyOwner, ExpressionId, LocalId, LocalKind, ThirBody, ThirLocal };
+import compiler::thir::expression::{ BinaryOperation, ThirArm, ThirBoundedOperator, ThirExpression, ThirExpressionKind, ThirFunctionUse, ThirStaticMatch };
+import compiler::thir::program::{ ThirProgram };
+import compiler::typeck::{ CalledFunction };
+import compiler::types::{ TypeArena, TypeKind, TypeRef, TypeSubstitution };
+
+type struct BodyInstance {
+    ctx:      mut CompilationContext*;
+    body:     ThirBody*;
+    /// What it is the body of, at its types.
+    owner:    BodyOwner;
+    /// Whether its types are left as they are written.
+    written:  boolean;
+    bindings: TypeSubstitution;
+    /// For each parameter declared a function that is given a closure, the
+    /// closure's type, which the parameter holds; invalid for any other.
+    /// Empty where none is given one.
+    closures: [TypeRef];
+private:
+    /// The type of each expression and local, settled when first asked;
+    /// invalid until then.
+    expression_types: [TypeRef];
+    local_types:      [TypeRef];
+
+public:
+    /// `body` with its types as they are written.
+    static as_written(ctx: mut CompilationContext*, body: ThirBody*) -> BodyInstance {
+        return BodyInstance {
+            ctx: ctx, body: body, owner: body.owner, written: true, bindings: TypeSubstitution::empty(), closures: [], expression_types: [], local_types: [],
+        };
+    }
+
+    /// `body` where its type parameters stand for what `bindings` says and
+    /// its function parameters are given `closures`.
+    static at(ctx: mut CompilationContext*, body: ThirBody*, bindings: &TypeSubstitution, closures: &[TypeRef]) -> BodyInstance {
+        mut made: BodyInstance = BodyInstance {
+            ctx: ctx, body: body, owner: body.owner, written: false, bindings: TypeSubstitution::from_params(&bindings.params, &bindings.replacements),
+            closures: [], expression_types: [], local_types: [],
+        };
+        made.closures.append(closures);
+        made.expression_types.resize(body.expressions.length(), TypeRef::invalid());
+        made.local_types.resize(body.locals.length(), TypeRef::invalid());
+        return made;
+    }
+
+    /// The lambda at position `nested` of the body, at the same types.
+    lambda(&this, nested: i64) -> BodyInstance {
+        const body: ThirBody* = &this.body.nested[nested];
+        if (this.written) { return BodyInstance::as_written(this.ctx, body); }
+        mut made: BodyInstance = BodyInstance::at(this.ctx, body, &this.bindings, &[]);
+        match (body.owner) {
+            BodyOwner::Closure(closure) => { made.owner = BodyOwner::Closure(made.settled(closure)); }
+            _                           => { }
+        }
+        return made;
+    }
+
+    /// The body a call of a closure of type `closure` runs, at the types its
+    /// struct is given; none for a type that is no closure's.
+    static of_closure(ctx: mut CompilationContext*, program: ThirProgram*, closure: TypeRef) -> Option<BodyInstance> {
+        const body: ThirBody* = program.closure_body(closure);
+        if (body == null) { return Option::None; }
+        const declared: TypeRef = match (body.owner) {
+            BodyOwner::Closure(made) => { made }
+            _                        => { return Option::None; }
+        };
+        const arena: TypeArena* = ctx.type_arena;
+        mut bindings: TypeSubstitution = TypeSubstitution::empty();
+        for (mut i: i64 = 0; i < arena.inst_type_arg_count(declared) && i < arena.inst_type_arg_count(closure); i++) {
+            bindings.add(arena.inst_type_arg_at(declared, i), arena.inst_type_arg_at(closure, i));
+        }
+        return Option::Some(BodyInstance::at(ctx, body, &bindings, &[]));
+    }
+
+    /// Whether it is the same body at the same types as `other`.
+    is_same(&this, other: &BodyInstance) -> boolean {
+        return this.body == other.body && BodyInstance::same_types(&this.bindings.params, &other.bindings.params)
+            && BodyInstance::same_types(&this.bindings.replacements, &other.bindings.replacements)
+            && BodyInstance::same_types(&this.closures, &other.closures);
+    }
+
+    private static same_types(first: &[TypeRef], second: &[TypeRef]) -> boolean {
+        if (first.length() != second.length()) { return false; }
+        for (mut i: i64 = 0; i < first.length(); i++) {
+            if (first[i] != second[i]) { return false; }
+        }
+        return true;
+    }
+
+    /// Whether its types name type parameters.
+    is_open(&this) -> boolean { return this.written && this.body.is_open; }
+
+    // ---- Types ----
+
+    /// `t`, written in the body, at its types: a type of its own where its
+    /// values are stored, as are those an address of it leads to.
+    settled(&this, t: TypeRef) -> TypeRef {
+        if (this.written || !t.is_valid()) { return t; }
+        const given: TypeRef = if (this.bindings.params.is_empty()) { t } else { this.ctx.type_resolver.apply_reduced(&this.bindings, t) };
+        InstanceTypes { ctx: this.ctx }.settle(given);
+        return given;
+    }
+
+    all_settled(&this, written: &[TypeRef]) -> [TypeRef] {
+        mut made: [TypeRef] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) { made.push(this.settled(written[i])); }
+        return made;
+    }
+
+    /// The type of the value the body computes.
+    result(&this) -> TypeRef { return this.settled(this.body.result); }
+
+    /// The type of `id`: a local's, or a read of one's, is what the local
+    /// holds where a closure is given for a function.
+    expression_type(mut &this, id: ExpressionId) -> TypeRef {
+        const at: i64 = id.index as i64;
+        if (this.written) { return this.body.expressions[at].value_type; }
+        if (!this.closures.is_empty()) {
+            match (&this.body.expressions[at].kind) {
+                ThirExpressionKind::Local(local)                                => { return this.local_type(local); }
+                ThirExpressionKind::Copy(read) | ThirExpressionKind::Move(read) => { return this.expression_type(read); }
+                _                                                               => { }
+            }
+        }
+        if (!this.expression_types[at].is_valid()) { this.expression_types[at] = this.settled(this.body.expressions[at].value_type); }
+        return this.expression_types[at];
+    }
+
+    /// The expression `id`: for an operator a bound gives, the form of it
+    /// that these types take, and for a conversion that leaves its value the
+    /// type it had, that value.
+    expression(mut &this, id: ExpressionId) -> &ThirExpression {
+        const written: &ThirExpression = this.body.expression(id);
+        if (this.written && !this.body.is_open) { return written; }
+        return match (&written.kind) {
+            ThirExpressionKind::BoundedOperator(operator) => { this.expression(this.operator_taken(&operator)) }
+            ThirExpressionKind::Convert(value, _) if (!this.written && this.expression_type(value) == this.expression_type(id)) => { this.expression(value) }
+            _                                             => { written }
+        };
+    }
+
+    /// The form of `operator` that these types take.
+    operator_taken(&this, operator: &ThirBoundedOperator) -> ExpressionId {
+        return match (this.ctx.type_arena.kind_of(this.settled(operator.operand))) {
+            TypeKind::GenericParam | TypeKind::Struct | TypeKind::Enum | TypeKind::InstantiatedType | TypeKind::Array
+            | TypeKind::Reference => { operator.by_method }
+            _ => { operator.built_in }
+        };
+    }
+
+    /// What `operation` is between two operands of the type of `left`: two
+    /// strings are compared by their text.
+    binary_operation(mut &this, operation: BinaryOperation, left: ExpressionId) -> BinaryOperation {
+        return if (this.ctx.type_arena.kind_of(this.expression_type(left)) == TypeKind::String) { operation.between_strings() } else { operation };
+    }
+
+    /// The type of the local `id`: for a parameter given a closure, the
+    /// closure's.
+    local_type(mut &this, id: LocalId) -> TypeRef {
+        const at: i64 = id.index as i64;
+        if (this.written) { return this.body.locals[at].local_type; }
+        if (!this.local_types[at].is_valid()) {
+            mut held: TypeRef = TypeRef::invalid();
+            for (mut i: i64 = 0; i < this.closures.length(); i++) {
+                if (this.body.parameters[i] == id) { held = this.closures[i]; }
+            }
+            this.local_types[at] = if (held.is_valid()) { held } else { this.settled(this.body.locals[at].local_type) };
+        }
+        return this.local_types[at];
+    }
+
+    /// How a name bound by `mode` to a part of type `held` is given.
+    binding_mode(&this, mode: BindingMode, held: TypeRef) -> BindingMode {
+        if (mode != BindingMode::ByType) { return mode; }
+        return if (!this.written && this.ctx.is_copy(this.settled(held))) { BindingMode::Value } else { BindingMode::InPlace };
+    }
+
+    /// Whether `name`, given to `source`, which a closure holds, is a copy of
+    /// it.  What the closure borrows stays its owner's.
+    is_copied_capture(mut &this, name: LocalId, source: ExpressionId) -> boolean {
+        const local: &ThirLocal = this.body.local(name);
+        if (this.written || local.kind != LocalKind::Alias || !local.name.is_valid()) { return false; }
+        return match (&this.body.expression(source).kind) {
+            ThirExpressionKind::Field(_, _) => { this.ctx.is_copy(this.local_type(name)) }
+            _                               => { false }
+        };
+    }
+
+    /// Whether `arm` gives away some of what its pattern reaches.  What is
+    /// `Copy` is still there once read.
+    takes(mut &this, arm: &ThirArm) -> boolean {
+        if (this.written) { return !arm.given.is_empty(); }
+        for (mut i: i64 = 0; i < arm.given.length(); i++) {
+            if (!this.ctx.is_copy(this.local_type(arm.given[i]))) { return true; }
+        }
+        return false;
+    }
+
+    /// What the arm of `choice` that the subject's type is listed in
+    /// computes; none where no arm takes it.
+    arm_taken(&this, choice: &ThirStaticMatch) -> Option<ExpressionId> {
+        const subject: TypeRef = this.settled(choice.subject);
+        for (mut i: i64 = 0; i < choice.arms.length(); i++) {
+            const listed: &[TypeRef] = &choice.arms[i].types;
+            if (listed.is_empty()) { return Option::Some(choice.arms[i].body); }
+            for (mut t: i64 = 0; t < listed.length(); t++) {
+                if (this.settled(listed[t]) == subject) { return Option::Some(choice.arms[i].body); }
+            }
+        }
+        return Option::None;
+    }
+
+    // ---- What it uses ----
+
+    /// For each parameter of the function `used` names that is declared a
+    /// function and that a call with `arguments` gives a closure, the
+    /// closure's type, and invalid for any other; empty where it gives none.
+    closures_given(mut &this, program: ThirProgram*, used: &ThirFunctionUse, arguments: &[ExpressionId]) -> [TypeRef] {
+        const declared: OverloadId = match (used.called) {
+            CalledFunction::Declared(entry) => { entry }
+            _                               => { return []; }
+        };
+        const arena: TypeArena* = this.ctx.type_arena;
+        const written: &[TypeRef] = &arena.lookup(this.ctx.decl_index.entry_signature(declared)).as_function().param_types;
+        mut closures: [TypeRef] = [];
+        mut any: boolean = false;
+        for (mut i: i64 = 0; i < written.length() && i < arguments.length(); i++) {
+            const taken: TypeRef = this.expression_type(arguments[i]);
+            const is_closure: boolean = arena.kind_of(written[i]) == TypeKind::Function && program.closure_body(taken) != null;
+            closures.push(if (is_closure) { taken } else { TypeRef::invalid() });
+            any = any || is_closure;
+        }
+        return if (any) { closures } else { [] };
+    }
+}

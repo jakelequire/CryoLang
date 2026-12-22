@@ -41,7 +41,7 @@ implement struct MirBuilder {
             this.place(id, false);
             return;
         }
-        if (this.has_value(node.value_type)) {
+        if (this.has_value(this.value_type(id))) {
             this.held(id);
             return;
         }
@@ -58,8 +58,8 @@ implement struct MirBuilder {
             ThirExpressionKind::Release(place)     => { this.release_at(place); }
             ThirExpressionKind::Assembly(assembly) => { this.assembly(&assembly); }
             ThirExpressionKind::Call(call)         => {
-                const ignored: MirPlace = this.no_result(node.value_type);
-                this.call(&call, node.value_type, ignored);
+                const ignored: MirPlace = this.no_result(this.value_type(id));
+                this.call(&call, this.value_type(id), ignored);
             }
             ThirExpressionKind::Copy(place)        => { this.place(place, false); }
             ThirExpressionKind::Move(place)        => { this.place(place, false); }
@@ -79,9 +79,9 @@ implement struct MirBuilder {
             this.leave();
             return;
         }
-        if (!this.has_value(node.value_type)) {
+        if (!this.has_value(this.value_type(id))) {
             this.effect(id);
-            if (this.arena.kind_of(node.value_type) == TypeKind::Unit) { this.assign(place, MirRvalue::Use(this.no_value(node.value_type))); }
+            if (this.arena.kind_of(this.value_type(id)) == TypeKind::Unit) { this.assign(place, MirRvalue::Use(this.no_value(this.value_type(id)))); }
             return;
         }
         this.at(node.span);
@@ -90,7 +90,7 @@ implement struct MirBuilder {
             ThirExpressionKind::If(choice)    => { this.choose(&choice, &Option::Some(place)); }
             ThirExpressionKind::Match(choice) => { this.match_of(&choice, &Option::Some(place)); }
             ThirExpressionKind::StaticMatch(choice) => { this.static_choice(&choice, &Option::Some(place)); }
-            ThirExpressionKind::Call(call)    => { this.call(&call, node.value_type, place); }
+            ThirExpressionKind::Call(call)    => { this.call(&call, this.value_type(id), place); }
             _ => {
                 const value: MirRvalue = this.rvalue(id);
                 this.assign(place, value);
@@ -135,7 +135,7 @@ implement struct MirBuilder {
     /// What `place` holds, read: copied when its type is `Copy`, else moved
     /// out.
     read(&this, place: MirPlace, held: TypeRef) -> MirOperand {
-        return if (this.ctx.is_copy_given(&this.body.copied, held)) { MirOperand::Copy(place) } else { MirOperand::Move(place) };
+        return if (this.is_copied(held)) { MirOperand::Copy(place) } else { MirOperand::Move(place) };
     }
 
     /// What stands for a value of type `held`, which has none or only `()`.
@@ -155,22 +155,26 @@ implement struct MirBuilder {
 
     private evaluated(mut &this, id: ExpressionId, stable: boolean) -> MirOperand {
         const node: &ThirExpression = this.expression(id);
-        if (!this.has_value(node.value_type)) {
+        if (!this.has_value(this.value_type(id))) {
             this.effect(id);
-            return this.no_value(node.value_type);
+            return this.no_value(this.value_type(id));
         }
         if (this.is_open(node.scope)) {
             this.at(node.span);
             match (&node.kind) {
-                ThirExpressionKind::Literal(literal) => { return this.literal(&literal, node.value_type); }
-                ThirExpressionKind::Function(used)   => { return this.constant(MirConstantValue::Function(this.body.function_used(used.same())), node.value_type); }
-                ThirExpressionKind::Lambda(nested)   => { return this.constant(MirConstantValue::Lambda(nested), node.value_type); }
+                ThirExpressionKind::Literal(literal) => { return this.literal(&literal, this.value_type(id)); }
+                ThirExpressionKind::Function(used)   => { return this.constant(MirConstantValue::Function(this.function_of(&used)), this.value_type(id)); }
+                ThirExpressionKind::Lambda(nested)   => { return this.constant(MirConstantValue::Lambda(nested), this.value_type(id)); }
                 ThirExpressionKind::Copy(source) => {
                     const place: MirPlace = this.place(source, false);
                     return if (stable && !this.is_fixed(&place)) { this.read_now(MirOperand::Copy(place), id) } else { MirOperand::Copy(place) };
                 }
                 ThirExpressionKind::Move(source) => {
                     const place: MirPlace = this.place(source, false);
+                    // What a type parameter stands for may be copied.
+                    if (this.is_copied(this.value_type(id))) {
+                        return if (stable && !this.is_fixed(&place)) { this.read_now(MirOperand::Copy(place), id) } else { MirOperand::Copy(place) };
+                    }
                     this.note_taken(source, &place);
                     return if (stable) { this.read_now(MirOperand::Move(place), id) } else { MirOperand::Move(place) };
                 }
@@ -186,7 +190,7 @@ implement struct MirBuilder {
                 _ => { }
             }
         }
-        return this.read(MirPlace::of(this.held(id)), node.value_type);
+        return this.read(MirPlace::of(this.held(id)), this.value_type(id));
     }
 
     /// `value`, which `id` evaluates to, read into a temporary here.
@@ -212,40 +216,51 @@ implement struct MirBuilder {
         const node: &ThirExpression = this.expression(id);
         return match (&node.kind) {
             ThirExpressionKind::Borrow(source, _)     => { MirRvalue::AddressOf(this.place(source, false)) }
-            ThirExpressionKind::Discriminant(source)  => { this.tag_number(source, node.value_type) }
-            ThirExpressionKind::SizeOf(measured)      => { MirRvalue::SizeOf(measured) }
-            ThirExpressionKind::AlignOf(measured)     => { MirRvalue::AlignOf(measured) }
+            ThirExpressionKind::Discriminant(source)  => { this.tag_number(source, this.value_type(id)) }
+            ThirExpressionKind::SizeOf(measured)      => { MirRvalue::SizeOf(this.types.settled(measured)) }
+            ThirExpressionKind::AlignOf(measured)     => { MirRvalue::AlignOf(this.types.settled(measured)) }
             ThirExpressionKind::Unary(operation, operand)      => { this.unary(operation, operand) }
-            ThirExpressionKind::Binary(operation, left, right) => { this.binary(operation, left, right, node.value_type) }
-            ThirExpressionKind::Convert(value, conversion)     => { MirRvalue::Convert(this.operand(value, false), conversion) }
+            ThirExpressionKind::Binary(operation, left, right) => {
+                this.binary(this.types.binary_operation(operation, left), left, right, this.value_type(id))
+            }
+            ThirExpressionKind::Convert(value, conversion)     => {
+                MirRvalue::Convert(this.operand(value, false), this.conversion_at(conversion, this.type_of(value), this.type_of(id)))
+            }
             ThirExpressionKind::Tuple(values)         => { MirRvalue::Aggregate(MirAggregateKind::Whole, this.operands(&values, false)) }
             ThirExpressionKind::Array(values)         => { MirRvalue::Aggregate(MirAggregateKind::Whole, this.operands(&values, false)) }
             ThirExpressionKind::Closure(values)       => { MirRvalue::Aggregate(MirAggregateKind::Whole, this.operands(&values, false)) }
             ThirExpressionKind::Variant(variant, values) => {
                 MirRvalue::Aggregate(MirAggregateKind::Variant(variant), this.operands(&values, false))
             }
-            ThirExpressionKind::Struct(fields)        => { this.struct_value(&fields, node.value_type) }
-            ThirExpressionKind::GrowableArray(values) => { this.growable_array(&values, node.value_type) }
+            ThirExpressionKind::Struct(fields)        => { this.struct_value(&fields, this.value_type(id)) }
+            ThirExpressionKind::GrowableArray(values) => { this.growable_array(&values, this.value_type(id)) }
             ThirExpressionKind::Repeat(repeat)        => {
                 match (repeat.count) {
-                    RepeatCount::Fixed(_) if (this.arena.kind_of(node.value_type) == TypeKind::Array) => {
+                    RepeatCount::Fixed(_) if (this.arena.kind_of(this.value_type(id)) == TypeKind::Array) => {
                         MirRvalue::Repeat(this.operand(repeat.value, false))
                     }
                     RepeatCount::Fixed(count)    => {
                         const value: MirOperand = this.operand(repeat.value, false);
-                        this.repeated_array(value, this.integer(count as u128, this.arena.get_u64()), node.value_type)
+                        this.repeated_array(value, this.integer(count as u128, this.arena.get_u64()), this.value_type(id))
                     }
                     RepeatCount::Computed(count) => {
                         const value: MirOperand = this.operand(repeat.value, this.has_effect(count));
                         const times: MirOperand = this.operand(count, false);
-                        this.repeated_array(value, this.unsigned(times, this.type_of(count)), node.value_type)
+                        this.repeated_array(value, this.unsigned(times, this.type_of(count)), this.value_type(id))
                     }
                 }
             }
-            ThirExpressionKind::New(made)             => { this.allocation(&made, node.value_type) }
+            ThirExpressionKind::New(made)             => { this.allocation(&made, this.value_type(id)) }
             ThirExpressionKind::Await(_)              => { this.left_to_futures() }
             _                                        => { MirRvalue::Use(this.operand(id, false)) }
         };
+    }
+
+    /// How a value of type `from` is made one of type `to`: `written`,
+    /// unless that leaves it to what a type parameter stands for.
+    private conversion_at(&this, written: Conversion, from: TypeRef, to: TypeRef) -> Conversion {
+        if (written != Conversion::OfParameter || this.types.is_open()) { return written; }
+        return Conversion::between(this.arena, from, to).unwrap_or(written);
     }
 
     /// A body that runs as a future has no MIR as it is written.
@@ -330,7 +345,7 @@ implement struct MirBuilder {
         return match (&node.kind) {
             ThirExpressionKind::Local(local)        => { this.place_of(local) }
             ThirExpressionKind::Global(definition)  => {
-                const address: TypeRef = this.arena.get_pointer_to(node.value_type);
+                const address: TypeRef = this.arena.get_pointer_to(this.value_type(id));
                 this.reached(this.computed(address, MirRvalue::Use(this.constant(MirConstantValue::Global(definition), address))), address)
             }
             ThirExpressionKind::Field(owner, field) => { this.place(owner, stable).field(field) }

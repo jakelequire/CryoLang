@@ -5,7 +5,7 @@ namespace compiler::mir::build_operations;
 
 import compiler::thir::body::{ ExpressionId };
 import compiler::thir::conversion::{ Conversion };
-import compiler::thir::expression::{ BinaryOperation, ThirCall, ThirCallee, UnaryOperation };
+import compiler::thir::expression::{ BinaryOperation, ThirCall, ThirCallee, ThirExpressionKind, UnaryOperation };
 import compiler::mir::body::{ MirBlockId };
 import compiler::mir::builder::{ MirBuilder };
 import compiler::mir::instruction::{
@@ -13,7 +13,7 @@ import compiler::mir::instruction::{
     MirUnwind
 };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
-import compiler::types::{ IntegerKind, TypeKind };
+import compiler::types::{ IntegerKind, RefMutability, TypeKind };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
 
@@ -151,23 +151,60 @@ implement struct MirBuilder {
     /// `destination`.
     call(mut &this, call: &ThirCall, result: TypeRef, destination: MirPlace) -> void {
         match (&call.callee) {
+            ThirCallee::Function(used) if (this.types.is_open() || this.instances == null) => {
+                this.call_with(MirCallee::Function(this.function_of(&used)), this.operands(&call.arguments, false), result, destination);
+            }
             ThirCallee::Function(used) => {
-                this.call_with(MirCallee::Function(this.body.function_used(used.same())), this.operands(&call.arguments, false), result, destination);
+                match (this.instances.called(this.types, &used, &call.arguments, this.origin.span)) {
+                    MirCallee::Object(declaring, slot) => {
+                        mut others: [ExpressionId] = [];
+                        for (mut i: i64 = 1; i < call.arguments.length(); i++) { others.push(call.arguments[i]); }
+                        const object: MirOperand = this.object_lent(call.arguments[0], this.any_effect(&others, 0));
+                        mut given: [MirOperand] = [object];
+                        for (value in this.operands(&others, false)) { given.push(value); }
+                        this.call_with(MirCallee::Object(declaring, slot), given, result, destination);
+                    }
+                    callee => {
+                        mut given: [MirOperand] = this.operands(&call.arguments, false);
+                        match (call.location) {
+                            Option::Some(location) if (this.takes_location(&callee)) => { given.push(this.operand(location, false)); }
+                            _                                                        => { }
+                        }
+                        this.call_with(callee, given, result, destination);
+                    }
+                }
             }
             ThirCallee::Object(declaring, slot) => {
                 this.call_with(MirCallee::Object(declaring, slot), this.operands(&call.arguments, false), result, destination);
+            }
+            ThirCallee::Value(value) if (!this.types.is_open() && this.arena.kind_of(this.type_of(value)) == TypeKind::Struct) => {
+                // A parameter declared a function holds the closure it is given.
+                const held: TypeRef = this.type_of(value);
+                const receiver: MirOperand = this.computed(this.arena.get_reference_to(held, RefMutability::Immutable), MirRvalue::AddressOf(this.place(this.read_from(value), false)));
+                mut given: [MirOperand] = [receiver];
+                for (value in this.operands(&call.arguments, false)) { given.push(value); }
+                this.call_with(MirCallee::Function(MirFunction::Closure(held)), given, result, destination);
             }
             ThirCallee::Value(value) => {
                 const callee: MirOperand = this.operand(value, this.any_effect(&call.arguments, 0));
                 this.call_with(MirCallee::Value(callee), this.operands(&call.arguments, false), result, destination);
             }
             ThirCallee::Closure(called) => {
-                this.call_with(MirCallee::Function(MirFunction::Closure(called)), this.operands(&call.arguments, false), result, destination);
+                const held: TypeRef = this.types.settled(called);
+                if (this.arena.kind_of(held) == TypeKind::Function) {
+                    // A type parameter that is called stands for a function.
+                    const callee: MirOperand = MirOperand::Copy(this.pointed_at(call.arguments[0]));
+                    mut others: [ExpressionId] = [];
+                    for (mut i: i64 = 1; i < call.arguments.length(); i++) { others.push(call.arguments[i]); }
+                    this.call_with(MirCallee::Value(callee), this.operands(&others, false), result, destination);
+                    return;
+                }
+                this.call_with(MirCallee::Function(MirFunction::Closure(held)), this.operands(&call.arguments, false), result, destination);
             }
             ThirCallee::Intrinsic(kind, used) => {
                 match (kind) {
                     IntrinsicKind::Panic | IntrinsicKind::Trap | IntrinsicKind::TryCatch => {
-                        this.call_with(MirCallee::Intrinsic(kind, this.body.function_used(used.same())), this.operands(&call.arguments, false), result, destination);
+                        this.call_with(MirCallee::Intrinsic(kind, this.function_of(&used)), this.operands(&call.arguments, false), result, destination);
                     }
                     IntrinsicKind::PointerRead => {
                         const source: MirPlace = this.taken_from(call.arguments[0]);
@@ -183,12 +220,36 @@ implement struct MirBuilder {
                         if (this.needs_release(this.arena.pointee_of(this.type_of(call.arguments[0])))) { this.release(place, this.unwind()); }
                     }
                     _ => {
-                        const written: MirFunction = this.body.function_used(used.same());
+                        const written: MirFunction = this.function_of(&used);
                         this.assign(destination, MirRvalue::Intrinsic(kind, written, this.operands(&call.arguments, false)));
                     }
                 }
             }
         }
+    }
+
+    /// The place the value `id` is read from; itself where it is made here.
+    private read_from(&this, id: ExpressionId) -> ExpressionId {
+        return match (&this.expression(id).kind) {
+            ThirExpressionKind::Copy(source) | ThirExpressionKind::Move(source) => { source }
+            _                                                                   => { id }
+        };
+    }
+
+    /// The trait object the receiver `id` is or is the address of, read
+    /// before what follows it where that `is_changed` by it.
+    private object_lent(mut &this, id: ExpressionId, is_changed: boolean) -> MirOperand {
+        if (this.arena.kind_of(this.type_of(id)) == TypeKind::Object) { return this.operand(id, is_changed); }
+        const object: MirOperand = MirOperand::Copy(this.pointed_at(id));
+        if (!is_changed) { return object; }
+        return this.computed(this.arena.pointee_of(this.type_of(id)), MirRvalue::Use(object));
+    }
+
+    private takes_location(&this, callee: &MirCallee) -> boolean {
+        return match (callee) {
+            MirCallee::Function(MirFunction::Declared(entry)) => { this.ctx.decl_index.takes_location(entry) }
+            _                                                 => { false }
+        };
     }
 
     /// Call `callee`, which owns what it is given from here on.

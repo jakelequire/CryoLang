@@ -1,0 +1,97 @@
+/// What a built body uses that no instruction of it names: a trait object
+/// points at every method its trait lets it be called by, and the release of
+/// a value runs its type's destructor and its parts'.  And what is defined
+/// whether or not anything uses it: the methods a type with no type
+/// parameters takes from its traits as they are written.
+
+namespace compiler::mir::uses;
+
+import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, TraitDecl };
+import compiler::mir::body::{ MirBody };
+import compiler::mir::drop_glue::{ DropGlue };
+import compiler::mir::instances::{ MirInstances };
+import compiler::mir::instruction::{ MirRvalue, MirStatementKind, MirTerminatorKind };
+import compiler::mir::verifier::{ MirVerifier };
+import compiler::resolver::{ DefId };
+import compiler::thir::body::{ ThirBody };
+import compiler::thir::conversion::{ Conversion };
+import compiler::types::{ HeadTerms, ObjectType, TraitImplHead, TypeRef };
+
+implement struct MirInstances {
+    /// Ask for the methods each type with no type parameters takes from the
+    /// traits it implements.  One whose result holds the type itself, as an
+    /// adapter over it does, is made where it is used.
+    ask_for_defaults(mut &this) -> void {
+        const heads: &[TraitImplHead] = &this.ctx.generic_registry.trait_heads;
+        for (mut i: i64 = 0; i < heads.length(); i++) {
+            const terms: &HeadTerms = match (&heads[i].terms) {
+                Option::Some(recorded) if (recorded.parameters.is_empty()) => { &recorded }
+                _                                                          => { continue; }
+            };
+            const declared: TraitDecl* = this.ctx.generic_registry.get_trait_decl(heads[i].trait_id);
+            for (mut m: i64 = 0; m < declared.methods.length(); m++) {
+                const method: FunctionDecl* = DeclarationNode::fn_of(declared.methods[m]);
+                if (method.body == null || !method.generic_params.is_empty()) { continue; }
+                match (this.functions.implementing(method.def, terms.subject, &terms.trait_arguments, &[])) {
+                    // A type has none that its own types do not meet the
+                    // bounds of, and one refused where it is written has no
+                    // body.
+                    Option::Some(found) if (this.copy_on(&found, method.def).is_valid()) => {
+                        const body: ThirBody* = this.program.body_of(found.function);
+                        if (body != null && !this.ctx.type_arena.mentions_this_outside_projection(body.result)) { this.entry_of(&found, &[]); }
+                    }
+                    _ => { }
+                }
+            }
+        }
+    }
+
+    /// Ask for the instances `body` and the lambdas written in it use that
+    /// no instruction names.
+    ask_for_uses(mut &this, body: &MirBody) -> void {
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) {
+                match (&body.blocks[b].statements[s].kind) {
+                    MirStatementKind::Assign(place, MirRvalue::Convert(value, Conversion::Object)) => {
+                        this.ask_for_table(this.ctx.type_arena.pointee_of(body.type_of_operand(this.ctx, &value)), body.type_of_place(this.ctx, &place));
+                    }
+                    _ => { }
+                }
+            }
+            match (&body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Drop(drop) => { this.ask_for_release(body.type_of_place(this.ctx, &drop.place)); }
+                _                             => { }
+            }
+        }
+        for (mut i: i64 = 0; i < body.nested.length(); i++) { this.ask_for_uses(&body.nested[i]); }
+    }
+
+    /// Ask for what the table of a value of type `value` behind an object of
+    /// type `object` points at.
+    private ask_for_table(mut &this, value: TypeRef, object: TypeRef) -> void {
+        if (!this.is_first(this.ctx.type_arena.get_tuple([value, object]))) { return; }
+        const held: ObjectType* = this.ctx.type_arena.lookup(object).as_object();
+        const traits: [DefId] = this.ctx.generic_registry.object_table_traits(held.trait_def);
+        for (mut t: i64 = 0; t < traits.length(); t++) {
+            const arguments: [TypeRef] = this.ctx.type_resolver.recorded_arguments_to(held.trait_def, &held.args, value, traits[t]);
+            const declared: TraitDecl* = this.ctx.generic_registry.get_trait_decl(traits[t]);
+            for (mut m: i64 = 0; m < declared.methods.length(); m++) {
+                const method: FunctionDecl* = DeclarationNode::fn_of(declared.methods[m]);
+                if (this.ctx.type_resolver.recorded_trait(traits[t]).outside_tables.contains(&method.name)) { continue; }
+                match (this.functions.implementing(method.def, value, &arguments, &[])) {
+                    Option::Some(found) => { this.entry_of(&found, &[]); }
+                    Option::None        => { this.ctx.ice_at("a trait object's value has no method its table is to hold", this.ctx.defs.span_of(method.def)); }
+                }
+            }
+        }
+        this.ask_for_release(value);
+    }
+
+    /// Ask for what the release of a value of type `released` runs.
+    private ask_for_release(mut &this, released: TypeRef) -> void {
+        if (!this.ctx.needs_release(released) || !this.is_first(released)) { return; }
+        const glue: MirBody = DropGlue::of(this.ctx, released, &this);
+        MirVerifier::check(this.ctx, &glue);
+        this.ask_for_uses(&glue);
+    }
+}

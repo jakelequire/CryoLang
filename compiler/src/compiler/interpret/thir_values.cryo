@@ -16,6 +16,7 @@ import compiler::interpret::outcome::{ Stop };
 import compiler::interpret::thir_frame::{ ThirFrame };
 import compiler::interpret::thir_interpreter::{ Called, ThirArgument, ThirInstance };
 import compiler::resolver::intrinsic_kind::{ IntrinsicKind };
+import compiler::resolver::{ DefId };
 import compiler::thir::body::{ ExpressionId };
 import compiler::thir::conversion::{ Conversion };
 import compiler::thir::expression::{
@@ -59,19 +60,20 @@ implement struct ThirFrame {
             }
             ThirExpressionKind::Literal(literal)      => { return this.literal(literal, held, span); }
             ThirExpressionKind::Function(used) => {
-                return match (this.interpreter.called(this.instance, id, &used, span)?) {
+                return match (this.interpreter.called(this.instance, id, &used, &[], span)?) {
                     Called::Body(instance)  => { Result::Ok(Operand::Value(Scalar::Instance(instance))) }
                     Called::Foreign(entry, _) => { Result::Ok(Operand::Value(Scalar::Function(entry))) }
+                    Called::OfTable(_, _)   => { Result::Err(Machine::violation("a method of a trait object's table used as a value", span)) }
                 };
             }
             ThirExpressionKind::Lambda(nested) => {
                 return Result::Ok(Operand::Value(Scalar::Instance(this.interpreter.lambda_instance(this.instance, nested.index as i64))));
             }
             ThirExpressionKind::SizeOf(measured) => {
-                return this.count(this.machine.layout.bytes(this.interpreter.settled(this.instance, measured)), held, span);
+                return this.count(this.machine.layout.bytes(this.instance.types.settled(measured)), held, span);
             }
             ThirExpressionKind::AlignOf(measured) => {
-                return this.count(this.machine.layout.alignment(this.interpreter.settled(this.instance, measured)), held, span);
+                return this.count(this.machine.layout.alignment(this.instance.types.settled(measured)), held, span);
             }
             ThirExpressionKind::Unary(operation, operand) => {
                 const value: Scalar = this.scalar(operand)?;
@@ -81,7 +83,7 @@ implement struct ThirFrame {
                 const left_type: TypeRef = this.type_of(left);
                 const first: Operand = this.value(left)?;
                 const second: Operand = this.value(right)?;
-                return Result::Ok(Operand::Value(this.machine.binary_value(operation, first, left_type, second, held, span)?));
+                return Result::Ok(Operand::Value(this.machine.binary_value(this.instance.types.binary_operation(operation, left), first, left_type, second, held, span)?));
             }
             ThirExpressionKind::Convert(converted, conversion) => {
                 const from: TypeRef = this.type_of(converted);
@@ -441,8 +443,17 @@ implement struct ThirFrame {
         const result: TypeRef = this.type_of(id);
         const made: Operand = match (&call.callee) {
             ThirCallee::Function(used) => {
-                const called: Called = this.interpreter.called(this.instance, id, &used, span)?;
-                this.interpreter.call(called, this.arguments(&call.arguments)?, result, destination, span)?
+                match (this.interpreter.called(this.instance, id, &used, &call.arguments, span)?) {
+                    Called::OfTable(declaring, slot) => { this.call_of_object(declaring, slot, &call.arguments, result, destination, span)? }
+                    called => {
+                        mut given: [ThirArgument] = this.arguments(&call.arguments)?;
+                        match (call.location) {
+                            Option::Some(location) if (this.interpreter.takes_location(&called)) => { given.append(&this.arguments(&[location])?); }
+                            _                                                                    => { }
+                        }
+                        this.interpreter.call(called, given, result, destination, span)?
+                    }
+                }
             }
             ThirCallee::Intrinsic(kind, used) => {
                 match (kind) {
@@ -450,36 +461,13 @@ implement struct ThirFrame {
                         this.intrinsic(id, kind, &call.arguments, destination, span)?
                     }
                     _ => {
-                        const called: Called = this.interpreter.called(this.instance, id, &used, span)?;
+                        const called: Called = this.interpreter.called(this.instance, id, &used, &call.arguments, span)?;
                         this.interpreter.call(called, this.arguments(&call.arguments)?, result, destination, span)?
                     }
                 }
             }
             ThirCallee::Object(declaring, slot) => {
-                mut given: [ThirArgument] = this.arguments(&call.arguments)?;
-                mut object_type: TypeRef = given[0].held;
-                mut object: Scalar = match (given[0].value) {
-                    Operand::Value(value) => { value }
-                    _ => { return Result::Err(Machine::violation("a trait method called on a value that is no trait object", span)); }
-                };
-                // The receiver may be the address of the object.
-                match (object) {
-                    Scalar::Pointer(address) if (this.machine.layout.kind_of(this.machine.layout.pointee(object_type)) == TypeKind::Object) => {
-                        object_type = this.machine.layout.pointee(object_type);
-                        object = this.machine.load(address, span)?;
-                    }
-                    _ => { }
-                }
-                match (object) {
-                    Scalar::ObjectOf(address, referent) => {
-                        const called: Called = this.interpreter.object_method(object_type, referent, declaring, slot, span)?;
-                        given[0] = ThirArgument {
-                            value: Operand::Value(Scalar::Pointer(address)), held: this.machine.ctx.type_arena.get_pointer_to(referent),
-                        };
-                        this.interpreter.call(called, given, result, destination, span)?
-                    }
-                    _ => { return Result::Err(Machine::violation("a trait method called on a value that is no trait object", span)); }
-                }
+                this.call_of_object(declaring, slot, &call.arguments, result, destination, span)?
             }
             ThirCallee::Value(callee) => { this.call_of_value(callee, &call.arguments, result, destination, span)? }
             ThirCallee::Closure(written) => { this.call_of_closure(written, &call.arguments, result, destination, span)? }
@@ -490,11 +478,41 @@ implement struct ThirFrame {
         };
     }
 
+    /// A call of the method at `slot` of the trait `declaring` on the trait
+    /// object that the first of `ids` is or is the address of.
+    private call_of_object(mut &this, declaring: DefId, slot: i64, ids: &[ExpressionId], result: TypeRef, destination: Option<Located>,
+                           span: SourceSpan) -> Result<Operand, Stop> {
+        mut given: [ThirArgument] = this.arguments(ids)?;
+        mut object_type: TypeRef = given[0].held;
+        mut object: Scalar = match (given[0].value) {
+            Operand::Value(value) => { value }
+            _ => { return Result::Err(Machine::violation("a trait method called on a value that is no trait object", span)); }
+        };
+        // The receiver may be the address of the object.
+        match (object) {
+            Scalar::Pointer(address) if (this.machine.layout.kind_of(this.machine.layout.pointee(object_type)) == TypeKind::Object) => {
+                object_type = this.machine.layout.pointee(object_type);
+                object = this.machine.load(address, span)?;
+            }
+            _ => { }
+        }
+        return match (object) {
+            Scalar::ObjectOf(address, referent) => {
+                const called: Called = this.interpreter.object_method(object_type, referent, declaring, slot, span)?;
+                given[0] = ThirArgument {
+                    value: Operand::Value(Scalar::Pointer(address)), held: this.machine.ctx.type_arena.get_pointer_to(referent),
+                };
+                this.interpreter.call(called, given, result, destination, span)
+            }
+            _ => { return Result::Err(Machine::violation("a trait method called on a value that is no trait object", span)); }
+        };
+    }
+
     /// A call of the closure of type `written`, whose address is the first
     /// of `ids`.  A function a type parameter stands for is called as itself.
     private call_of_closure(mut &this, written: TypeRef, ids: &[ExpressionId], result: TypeRef, destination: Option<Located>,
                             span: SourceSpan) -> Result<Operand, Stop> {
-        const closure: TypeRef = this.interpreter.settled(this.instance, written);
+        const closure: TypeRef = this.instance.types.settled(written);
         const instance: mut ThirInstance* = this.interpreter.closure_instance(closure);
         if (instance != null) { return this.interpreter.call_body(instance, this.arguments(ids)?, destination, span); }
         if (this.machine.ctx.type_arena.kind_of(closure) != TypeKind::Function) {

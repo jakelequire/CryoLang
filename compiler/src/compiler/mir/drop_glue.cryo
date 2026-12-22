@@ -9,11 +9,12 @@ import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::thir::body::{ BodyOwner };
 import compiler::thir::expression::{ BinaryOperation, ThirFunctionUse };
 import compiler::mir::body::{
-    MirBlock, MirBlockId, MirBody, MirLocal, MirLocalId, MirLocalKind, MirOrigin, MirPhase, MirScopeId, MirSourceScope
+    MirBlockId, MirBody, MirLocalId, MirLocalKind, MirPhase, MirSourceScope
 };
+import compiler::mir::instances::{ MirInstances };
 import compiler::mir::instruction::{
-    MirCall, MirCallee, MirConstant, MirConstantValue, MirDrop, MirInteger, MirOperand, MirPlace, MirProjection,
-    MirRvalue, MirStatement, MirStatementKind, MirSwitch, MirSwitchTarget, MirTerminator, MirTerminatorKind,
+    MirCall, MirCallee, MirConstant, MirConstantValue, MirDrop, MirFunction, MirInteger, MirOperand, MirPlace, MirProjection,
+    MirRvalue, MirSwitch, MirSwitchTarget, MirTerminatorKind,
     MirUnwind
 };
 import compiler::types::{ RefMutability, TypeKind };
@@ -25,15 +26,17 @@ type struct DropGlue {
     ctx:      mut CompilationContext*;
     arena:    mut TypeArena*;
     released: TypeRef;
+    instances: mut MirInstances*;
     body:     MirBody;
     /// Where the value's last part is gone.
     end:      MirBlockId;
 
     /// The body that releases a value of type `released`, which owns
-    /// something.
-    static of(ctx: mut CompilationContext*, released: TypeRef) -> MirBody {
+    /// something; its destructor is one of `instances`, null where every
+    /// instance is made already.
+    static of(ctx: mut CompilationContext*, released: TypeRef, instances: mut MirInstances*) -> MirBody {
         mut glue: DropGlue = DropGlue {
-            ctx: ctx, arena: ctx.type_arena, released: released, body: MirBody::new(BodyOwner::Release(released)),
+            ctx: ctx, arena: ctx.type_arena, released: released, instances: instances, body: MirBody::new(BodyOwner::Release(released)),
             end: MirBlockId { index: 1 },
         };
         glue.whole();
@@ -43,12 +46,12 @@ type struct DropGlue {
     private whole(mut &this) -> void {
         this.body.phase = MirPhase::Elaborated;
         this.body.source_scopes.push(MirSourceScope { parent: Option::None, span: SourceSpan::none() });
-        this.local(MirLocalKind::Result, this.arena.get_void());
-        this.local(MirLocalKind::Argument, this.arena.get_reference_to(this.released, RefMutability::Mutable));
+        this.body.add_made_local(MirLocalKind::Result, this.arena.get_void());
+        this.body.add_made_local(MirLocalKind::Argument, this.arena.get_reference_to(this.released, RefMutability::Mutable));
         this.body.argument_count = 1;
         // The first block's end is known once the rest is there.
-        this.block(MirTerminatorKind::Unreachable);
-        this.block(MirTerminatorKind::Return);
+        this.body.add_made_block(MirTerminatorKind::Unreachable);
+        this.body.add_made_block(MirTerminatorKind::Return);
         const parts: MirBlockId = this.release_parts();
         this.body.block_mutable(MirBlockId { index: 0 }).terminator.kind = this.destroy(parts);
     }
@@ -59,9 +62,10 @@ type struct DropGlue {
             Option::Some(own) => { own }
             Option::None      => { return MirTerminatorKind::Goto(then); }
         };
-        const ignored: MirLocalId = this.local(MirLocalKind::Temporary, this.arena.lookup(destructor.type_in(this.ctx)).as_function().return_type);
+        const ignored: MirLocalId = this.body.add_made_local(MirLocalKind::Temporary, this.arena.lookup(destructor.type_in(this.ctx)).as_function().return_type);
+        const called: MirFunction = if (this.instances == null) { this.body.function_used(destructor) } else { MirFunction::Declared(this.instances.entry_at(&destructor)) };
         return MirTerminatorKind::Call(MirCall {
-            destination: MirPlace::of(ignored), callee: MirCallee::Function(this.body.function_used(destructor)),
+            destination: MirPlace::of(ignored), callee: MirCallee::Function(called),
             arguments: [MirOperand::Copy(MirPlace::of(DropGlue::value()))], target: Option::Some(then), unwind: MirUnwind::Continue,
         });
     }
@@ -90,7 +94,7 @@ type struct DropGlue {
     private release_each(mut &this, whole: &MirPlace, fields: &[TypeRef]) -> MirBlockId {
         mut next: MirBlockId = this.end;
         for (mut i: i64 = fields.length() - 1; i >= 0; i--) {
-            if (this.ctx.needs_release(this.arena.concrete(fields[i]))) { next = this.block(this.release(whole.field(i), next)); }
+            if (this.ctx.needs_release(this.arena.concrete(fields[i]))) { next = this.body.add_made_block(this.release(whole.field(i), next)); }
         }
         return next;
     }
@@ -110,11 +114,11 @@ type struct DropGlue {
             targets.push(MirSwitchTarget { value: tag as i64 as u128, block: first });
         }
         if (targets.is_empty()) { return this.end; }
-        const tag: MirLocalId = this.local(MirLocalKind::Temporary, this.arena.enum_tag_type(this.arena.lookup(this.released).as_enum()));
-        const chosen: MirBlockId = this.block(MirTerminatorKind::Switch(MirSwitch {
+        const tag: MirLocalId = this.body.add_made_local(MirLocalKind::Temporary, this.arena.enum_tag_type(this.arena.lookup(this.released).as_enum()));
+        const chosen: MirBlockId = this.body.add_made_block(MirTerminatorKind::Switch(MirSwitch {
             value: MirOperand::Copy(MirPlace::of(tag)), targets: targets, otherwise: this.end,
         }));
-        this.assign(chosen, tag, MirRvalue::Discriminant(whole.same()));
+        this.body.assign_made(chosen, tag, MirRvalue::Discriminant(whole.same()));
         return chosen;
     }
 
@@ -122,18 +126,18 @@ type struct DropGlue {
     /// first on.
     private release_elements(mut &this, whole: &MirPlace, element: TypeRef, count: i64) -> MirBlockId {
         if (count == 0 || !this.ctx.needs_release(this.arena.concrete(element))) { return this.end; }
-        const at: MirLocalId = this.local(MirLocalKind::Temporary, this.arena.get_u64());
-        const more: MirLocalId = this.local(MirLocalKind::Temporary, this.arena.get_bool());
-        const test: MirBlockId = this.block(MirTerminatorKind::Unreachable);
-        const next: MirBlockId = this.block(MirTerminatorKind::Goto(test));
-        const body: MirBlockId = this.block(this.release(whole.then(MirProjection::Index(at)), next));
-        this.assign(test, more, MirRvalue::Binary(BinaryOperation::Less, MirOperand::Copy(MirPlace::of(at)), this.number(count)));
+        const at: MirLocalId = this.body.add_made_local(MirLocalKind::Temporary, this.arena.get_u64());
+        const more: MirLocalId = this.body.add_made_local(MirLocalKind::Temporary, this.arena.get_bool());
+        const test: MirBlockId = this.body.add_made_block(MirTerminatorKind::Unreachable);
+        const next: MirBlockId = this.body.add_made_block(MirTerminatorKind::Goto(test));
+        const body: MirBlockId = this.body.add_made_block(this.release(whole.then(MirProjection::Index(at)), next));
+        this.body.assign_made(test, more, MirRvalue::Binary(BinaryOperation::Less, MirOperand::Copy(MirPlace::of(at)), this.number(count)));
         this.body.block_mutable(test).terminator.kind = MirTerminatorKind::Switch(MirSwitch {
             value: MirOperand::Copy(MirPlace::of(more)), targets: [MirSwitchTarget { value: 0, block: this.end }], otherwise: body,
         });
-        this.assign(next, at, MirRvalue::Binary(BinaryOperation::Add, MirOperand::Copy(MirPlace::of(at)), this.number(1)));
-        const first: MirBlockId = this.block(MirTerminatorKind::Goto(test));
-        this.assign(first, at, MirRvalue::Use(this.number(0)));
+        this.body.assign_made(next, at, MirRvalue::Binary(BinaryOperation::Add, MirOperand::Copy(MirPlace::of(at)), this.number(1)));
+        const first: MirBlockId = this.body.add_made_block(MirTerminatorKind::Goto(test));
+        this.body.assign_made(first, at, MirRvalue::Use(this.number(0)));
         return first;
     }
 
@@ -145,21 +149,4 @@ type struct DropGlue {
     private number(&this, value: i64) -> MirOperand {
         return MirOperand::Constant(MirConstant { value: MirConstantValue::Integer(MirInteger::of(value as u128)), constant_type: this.arena.get_u64() });
     }
-
-    private local(mut &this, kind: MirLocalKind, held: TypeRef) -> MirLocalId {
-        return this.body.add_local(MirLocal { kind: kind, local_type: held, mutable: false, span: SourceSpan::none() });
-    }
-
-    private block(mut &this, end: MirTerminatorKind) -> MirBlockId {
-        return this.body.add_block(MirBlock { statements: [], terminator: MirTerminator { kind: end, origin: DropGlue::origin() }, cleanup: false });
-    }
-
-    private assign(mut &this, block: MirBlockId, local: MirLocalId, value: MirRvalue) -> void {
-        this.body.block_mutable(block).statements.push(MirStatement {
-            kind: MirStatementKind::Assign(MirPlace::of(local), value), origin: DropGlue::origin(),
-        });
-    }
-
-    /// Nothing of the source is written here.
-    private static origin() -> MirOrigin { return MirOrigin { span: SourceSpan::none(), scope: MirScopeId { index: 0 } }; }
 }
