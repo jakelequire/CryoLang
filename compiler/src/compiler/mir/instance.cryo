@@ -26,6 +26,8 @@ type enum UsedCallee {
     /// The method at a position of a trait, found through the table of the
     /// trait object it is called on.
     OfTable(DefId, i64);
+    /// The function the first argument is the address of.
+    Pointed;
 }
 
 /// One step of a conversion, and the type it gives.
@@ -47,7 +49,8 @@ private:
     /// closure's type, which the parameter holds; invalid for any other.
     /// Empty where none is given one.
     closures:   [TypeRef];
-    /// The lambdas written in the body, at the same types.
+    /// The lambdas written in the body that capture nothing, at the same
+    /// types.
     nested:     [MirInstance];
     /// What each of the functions the body uses at types is, by its position
     /// there; none until it is found.
@@ -85,14 +88,7 @@ public:
         made.closures.append(closures);
         for (mut i: i64 = 0; i < body.locals.length(); i++) { made.locals.push(ctx.type_arena.concrete(made.settled(body.locals[i].local_type))); }
         for (mut i: i64 = 0; i < closures.length(); i++) { if (closures[i].is_valid()) { made.locals[i + 1] = closures[i]; } }
-        for (mut i: i64 = 0; i < body.nested.length(); i++) {
-            const written: MirBody* = &body.nested[i];
-            const inner: BodyOwner = match (written.owner) {
-                BodyOwner::Closure(closure) => { BodyOwner::Closure(made.settled(closure)) }
-                _                           => { written.owner }
-            };
-            made.nested.push(MirInstance::at(ctx, written, inner, bindings, &[]));
-        }
+        for (mut i: i64 = 0; i < body.nested.length(); i++) { made.nested.push(MirInstance::at(ctx, &body.nested[i], body.nested[i].owner, bindings, &[])); }
         made.find_idle();
         made.find_reached();
         return made;
@@ -199,38 +195,24 @@ public:
         return match (named) {
             MirFunction::Declared(entry) => { UsedCallee::Entry(entry) }
             MirFunction::At(position)    => { this.callees[position as i64].expect("a function is used that was never found at the types of its instance") }
-            MirFunction::Closure(_)      => { panic("what a closure runs is used as a function", intrinsics::location()) }
+            MirFunction::Closure(called) => {
+                const held: TypeRef = this.ctx.type_arena.concrete(this.settled(called));
+                // A type parameter that is called may stand for a function.
+                return if (this.ctx.type_arena.kind_of(held) == TypeKind::Function) { UsedCallee::Pointed } else { UsedCallee::Entry(this.ctx.closure_call(held)) };
+            }
         };
     }
 
     /// The entry of the function `named`, which is no method of a table.
     entry(&this, named: MirFunction) -> OverloadId {
         return match (this.callee(named)) {
-            UsedCallee::Entry(entry)  => { entry }
-            UsedCallee::OfTable(_, _) => { panic("a method of a trait object's table is used as a function", intrinsics::location()) }
+            UsedCallee::Entry(entry)                       => { entry }
+            UsedCallee::OfTable(_, _) | UsedCallee::Pointed => { panic("what only a call finds is used as a function", intrinsics::location()) }
         };
     }
 
-    /// Whether it makes a closure or a lambda, calls a closure or is given
-    /// one.
-    has_closures(&this) -> boolean {
-        if (!this.closures.is_empty() || !this.nested.is_empty()) { return true; }
-        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
-            if (!this.runs(b)) { continue; }
-            match (&this.body.blocks[b].terminator.kind) {
-                MirTerminatorKind::Call(call) => {
-                    match (&call.callee) {
-                        // A type parameter that is called may stand for a
-                        // function.
-                        MirCallee::Function(MirFunction::Closure(called)) if (this.ctx.type_arena.kind_of(this.settled(called)) != TypeKind::Function) => { return true; }
-                        _ => { }
-                    }
-                }
-                _ => { }
-            }
-        }
-        return false;
-    }
+    /// Whether a parameter declared a function is given a closure.
+    is_given_closures(&this) -> boolean { return !this.closures.is_empty(); }
 
     // ---- What the body leaves to its types ----
 

@@ -13,7 +13,7 @@ import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::{ HirAssembly, HirGlobal, HirItemKind, HirModule, HirOwner, HirProgram, HirSignature, OwnerId };
 import compiler::mir::{ GlobalValues };
 import compiler::mir::instance::{ MirInstance };
-import compiler::mir::instances::{ MirInstances, PlacedFunction, PlacedTable };
+import compiler::mir::instances::{ MirInstances, PlacedBody, PlacedFunction, PlacedTable };
 import compiler::resolver::{ DeclarationIndex, DefId, OverloadId, SymbolStr };
 import compiler::resolver::const_table::{ StaticData };
 import compiler::thir::expression::{ AssemblyPiece };
@@ -49,10 +49,13 @@ type struct ProgramContents {
         }
         for (mut i: i64 = 0; i < instances.placed.length(); i++) {
             const function_: PlacedFunction = instances.placed[i];
-            if (function_.is_shared) { placed[function_.module_index].push(function_); continue; }
-            match (reading.copied.get_mutable(&function_.given_by.index)) {
+            const given_by: OwnerId = match (function_.written) {
+                PlacedBody::Function(_, implementation) if (!function_.is_shared) => { implementation }
+                _ => { placed[function_.module_index].push(function_); continue; }
+            };
+            match (reading.copied.get_mutable(&given_by.index)) {
                 Option::Some(copies) => { copies.push(function_); }
-                Option::None         => { reading.copied.insert(function_.given_by.index, [function_]); }
+                Option::None         => { reading.copied.insert(given_by.index, [function_]); }
             }
         }
         const modules: &[HirModule] = program.modules();
@@ -128,28 +131,41 @@ type struct ProgramContents {
     }
 
     private instance(mut &this, placed: &PlacedFunction) -> void {
-        this.add(this.program.owner(placed.function), placed.entry, DefId::invalid(), if (placed.is_shared) { FunctionForm::Instance } else { FunctionForm::Written });
+        const form: FunctionForm = if (placed.is_shared) { FunctionForm::Instance } else { FunctionForm::Written };
+        match (placed.written) {
+            PlacedBody::Function(function_, _) => { this.add(this.program.owner(function_), placed.entry, DefId::invalid(), form); }
+            PlacedBody::Lambda(made_in, span)  => {
+                this.add_defined(ModuleFunction {
+                    entry: placed.entry, definition: DefId::invalid(), written_in: this.program.owner(made_in).item.definition,
+                    name: this.ctx.closure_call_name(), form: form, effects: FunctionEffects::none(), span: span, body_span: span,
+                });
+            }
+        }
     }
 
     /// Whether code is generated from `instance`.
-    private static has_code(instance: MirInstance*) -> boolean { return instance != null && !instance.has_closures(); }
+    private static has_code(instance: MirInstance*) -> boolean { return instance != null && !instance.is_given_closures(); }
 
-    /// Add the function `entry`, written as `owner`.  One no code is
-    /// generated for is left to the library archive that defines it.
+    /// Add the function `entry`, written as `owner`.
     private add(mut &this, owner: &HirOwner, entry: OverloadId, definition: DefId, form: FunctionForm) -> void {
         const effects: FunctionEffects = match (this.ctx.decl_index.function_effects(owner.item.definition)) {
             Option::Some(asked) => { *asked }
             Option::None        => { FunctionEffects::none() }
         };
-        const function_: ModuleFunction = ModuleFunction {
+        this.add_defined(ModuleFunction {
             entry: entry, definition: definition, written_in: owner.item.definition, name: owner.item.name, form: form, effects: effects, span: owner.item.span,
             body_span: match (owner.body) {
                 Option::Some(body) => { owner.expression(body).span }
                 Option::None       => { SourceSpan::none() }
             },
-        };
-        if (function_.is_defined() && !ProgramContents::has_code(this.ctx.mir_bodies.function_body(entry))) {
-            this.leave(this.ctx.decl_index.entry_symbol(entry).spelling(), owner.item.span);
+        });
+    }
+
+    /// Add `function_`.  One no code is generated for is left to the library
+    /// archive that defines it.
+    private add_defined(mut &this, function_: ModuleFunction) -> void {
+        if (function_.is_defined() && !ProgramContents::has_code(this.ctx.mir_bodies.function_body(function_.entry))) {
+            this.leave(this.ctx.decl_index.entry_symbol(function_.entry).spelling(), function_.span);
             return;
         }
         this.contents().add_function(this.ctx, this.module_index, function_);

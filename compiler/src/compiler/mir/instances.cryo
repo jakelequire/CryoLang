@@ -24,21 +24,22 @@ import compiler::resolver::{ DeclarationIndex, DefId, MangledName, OverloadId, Q
 import compiler::resolver::decl_index::{ EntryCopy, MethodRegistration };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::mangled_name::{ ReceiverKind };
+import compiler::resolver::res::{ DefKind };
 import compiler::thir::{ BodyInstance, FunctionInstance, FunctionInstances, GivenImplementation, ThirBuilder, ThirProgram, UsedFunction };
 import compiler::thir::body::{ ThirBody };
 import compiler::thir::expression::{ ThirFunctionUse };
 import compiler::typeck::{ CalledFunction };
 import compiler::types::{ RefMutability, TypeArena, TypeKind, TypeRef, TypeSubstitution };
+import compiler::types::type_ref::{ TypeKey };
 import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
 import std::core::intrinsics;
 
-/// The function `entry`: the body `function` is written with, where its type
-/// parameters stand for what `bindings` says and its function parameters are
-/// given `closures`.
+/// The function `entry`: the body `source`, where its type parameters stand
+/// for what `bindings` says and its function parameters are given `closures`.
 type struct InstanceOfWritten {
     entry:    OverloadId;
-    function: OwnerId;
+    source:   ThirBody*;
     bindings: TypeSubstitution;
     closures: [TypeRef];
 }
@@ -61,13 +62,21 @@ type struct WaitingInstance {
 /// it.
 type struct PlacedFunction {
     entry:        OverloadId;
-    /// The function it is written as, and the implementation giving it.
-    function:     OwnerId;
-    given_by:     OwnerId;
+    /// What it is written as.
+    written:      PlacedBody;
     module_index: i64;
     /// Whether another program may define it too: any but one copied for a
-    /// type with no type parameters from a trait it implements.
+    /// type with no type parameters from a trait it implements, and the call
+    /// of a closure made in a body with none.
     is_shared:    boolean;
+}
+
+/// What a function made for the types it is used at is written as.
+type enum PlacedBody {
+    /// The function, and the implementation giving it.
+    Function(OwnerId, OwnerId);
+    /// The lambda there, in the body of the item.
+    Lambda(OwnerId, SourceSpan);
 }
 
 /// A table of trait objects, and the module that defines it.
@@ -107,6 +116,9 @@ private:
     /// The instances whose types do not meet a where-clause.
     unmet:     HashSet<u64>;
     refused:   boolean;
+    /// The definition of what a call of each closure runs, by the type
+    /// declaring what the closure holds.
+    calls:     HashMap<TypeKey, DefId>;
     /// The types released and the trait objects made so far.
     asked:     HashSet<u64>;
     /// The copies linked under a name written for them.
@@ -117,7 +129,7 @@ public:
         const program: ThirProgram* = ctx.thir_program;
         return MirInstances {
             ctx: ctx, program: program, functions: FunctionInstances::new(ctx, &program.program, &program.heads), depth: 0,
-            entries: HashMap::<u64, OverloadId>::new(), waiting: [], unmet: HashSet::<u64>::new(), refused: false, asked: HashSet::<u64>::new(),
+            entries: HashMap::<u64, OverloadId>::new(), waiting: [], unmet: HashSet::<u64>::new(), refused: false, calls: HashMap::<TypeKey, DefId>::new(), asked: HashSet::<u64>::new(),
             judged: HashSet::<u64>::new(), unusable: HashSet::<u64>::new(), met: [], completed: 0, placed: [], tables: [], named: [],
         };
     }
@@ -227,10 +239,70 @@ public:
         mut given_closures: [TypeRef] = [];
         given_closures.append(closures);
         const waiting: InstanceOfWritten = InstanceOfWritten {
-            entry: entry, function: found.function, bindings: TypeSubstitution::from_params(&found.bindings.params, &found.bindings.replacements), closures: given_closures,
+            entry: entry, source: body, bindings: TypeSubstitution::from_params(&found.bindings.params, &found.bindings.replacements), closures: given_closures,
         };
         this.wait(InstanceSource::Written(waiting), this.module_of(found), definition);
         return entry;
+    }
+
+    /// The entry of what a call of the closure `closure` runs, a method of
+    /// its type: made, with its body left to build, the first time.
+    entry_of_closure(mut &this, closure: TypeRef) -> OverloadId {
+        const ctx: mut CompilationContext* = this.ctx;
+        const owner: TypeRef = ctx.type_arena.concrete(closure);
+        const known: OverloadId = ctx.closure_call(owner);
+        if (known.is_valid()) { return known; }
+        mut types: BodyInstance = BodyInstance::of_closure(ctx, this.program, owner).unwrap();
+        const definition: DefId = this.definition_of_call(owner);
+        const span: SourceSpan = types.body.scopes[0].span;
+        const is_instance: boolean = ctx.type_arena.is_whole_instance(owner);
+        const signature: InstanceSignature = MirInstances::signature_of(&types, false);
+        mut taken: [TypeRef] = [];
+        for (mut i: i64 = 1; i < signature.parameters.length(); i++) { taken.push(signature.parameters[i]); }
+        const entry: OverloadId = ctx.decl_index.register_method(owner, ctx.defs.path_of(InstanceTypes { ctx: ctx }.definition_of(owner, DefId::invalid())).spelling(), MethodRegistration {
+            definition:   if (is_instance) { DefId::invalid() } else { definition },
+            copy_of:      if (is_instance) { definition } else { DefId::invalid() },
+            name:         ctx.defs.leaf_of(definition).spelling(),
+            signature:    ctx.type_arena.get_function(signature.result, signature.parameters, false),
+            returned:     signature.result,
+            owner_return: signature.result,
+            receiver:     ReceiverKind::ImmutRef,
+            parameters:   taken,
+            is_variadic:  false,
+            origin_trait: DefId::invalid(),
+            link_symbol:  "",
+            spec_args:    [],
+            span:         span,
+            declaration:  null,
+        }, &[], ctx.intern_table, ctx.type_arena);
+        mut among: InstanceOwner = InstanceOwner::new();
+        for (mut i: i64 = 0; i < ctx.type_arena.inst_type_arg_count(owner); i++) { among.consider_type(ctx, ctx.type_arena.inst_type_arg_at(owner, i), 0); }
+        among.consider(ctx.module_graph, ctx.declaring_module(definition));
+        const emitted_in: ModulePath = among.chosen(ctx.module_graph);
+        this.placed.push(PlacedFunction {
+            entry: entry, written: PlacedBody::Lambda(this.program.closure_made_in(owner).unwrap(), span),
+            module_index: ctx.module_graph.find_module_index(emitted_in), is_shared: is_instance,
+        });
+        // It is built at the depth of the body that makes the closure, which
+        // it is a part of.
+        this.waiting.push(WaitingInstance {
+            source: InstanceSource::Written(InstanceOfWritten { entry: entry, source: types.body, bindings: types.bindings, closures: [] }),
+            emitted_in: emitted_in, depth: this.depth,
+        });
+        return entry;
+    }
+
+    /// The definition of what a call of a closure of type `closure` runs.
+    private definition_of_call(mut &this, closure: TypeRef) -> DefId {
+        const declaring: TypeRef = this.program.declaring(closure);
+        match (this.calls.get(&declaring.table_key())) {
+            Option::Some(known) => { return known; }
+            Option::None        => { }
+        }
+        const of_type: DefId = this.ctx.decl_index.registered_def(declaring);
+        const made: DefId = this.ctx.defs.register(of_type, this.ctx.defs.module_of(of_type), this.ctx.closure_call_name(), DefKind::Method, this.ctx.defs.span_of(of_type));
+        this.calls.insert(declaring.table_key(), made);
+        return made;
     }
 
     /// The entry of the method `found` of the slice over the elements of
@@ -310,7 +382,7 @@ public:
 private:
     place(mut &this, found: &FunctionInstance, entry: OverloadId, is_shared: boolean) -> void {
         this.placed.push(PlacedFunction {
-            entry: entry, function: found.function, given_by: found.given_by,
+            entry: entry, written: PlacedBody::Function(found.function, found.given_by),
             module_index: this.ctx.module_graph.find_module_index(this.module_of(found)), is_shared: is_shared,
         });
     }
