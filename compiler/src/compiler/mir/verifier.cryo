@@ -185,12 +185,61 @@ type struct MirVerifier {
             this.block = b;
             this.require(reached[b], "nothing leads to the block");
         }
+        this.cancellation();
+    }
+
+    /// A future that is given up only releases what its body holds: what
+    /// runs then neither suspends nor gives a result, and nothing else ends
+    /// as it does.
+    private cancellation(mut &this) -> void {
+        mut given_up: [i64] = [];
+        mut ends: boolean = false;
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            match (&this.body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Suspend(left) => { given_up.push(left.cancel.index as i64); }
+                MirTerminatorKind::Cancelled     => { ends = true; }
+                _                                => { }
+            }
+        }
+        if (given_up.is_empty() && !ends) { return; }
+        this.side([0], false);
+        this.side(given_up, true);
+    }
+
+    /// Check how each block ends that control comes to from those `open`,
+    /// where the future is `given_up` or goes on.
+    private side(mut &this, open: [i64], given_up: boolean) -> void {
+        mut left: [i64] = open;
+        mut seen: BitSet = BitSet::empty(this.body.blocks.length());
+        loop {
+            this.block = match (left.pop()) {
+                Option::Some(next) => { next }
+                Option::None       => { return; }
+            };
+            if (seen.contains(this.block)) { continue; }
+            seen.insert(this.block);
+            this.origin = this.body.blocks[this.block].terminator.origin;
+            const kind: &MirTerminatorKind = &this.body.blocks[this.block].terminator.kind;
+            match (kind) {
+                MirTerminatorKind::Cancelled if (!given_up)  => { this.refuse("a future that goes on ends as one given up"); }
+                MirTerminatorKind::Return if (given_up)      => { this.refuse("a future that is given up returns"); }
+                MirTerminatorKind::Suspend(_) if (given_up)  => { this.refuse("a future that is given up suspends"); }
+                MirTerminatorKind::Suspend(suspended)        => {
+                    left.push(suspended.resume.index as i64);
+                    continue;
+                }
+                _                                            => { }
+            }
+            for (mut i: i64 = 0; i < kind.successor_count(); i++) { left.push(kind.successor(i).index as i64); }
+        }
     }
 
     /// A cleanup block never returns, and a panic in one ends the program.
     private cleanup_end(mut &this, kind: &MirTerminatorKind) -> void {
         match (kind) {
-            MirTerminatorKind::Return => { this.refuse("a cleanup block returns"); }
+            MirTerminatorKind::Return     => { this.refuse("a cleanup block returns"); }
+            MirTerminatorKind::Suspend(_) => { this.refuse("a cleanup block suspends"); }
+            MirTerminatorKind::Cancelled  => { this.refuse("a cleanup block ends a future that is given up"); }
             _ => { }
         }
         match (kind.unwind()) {
@@ -538,7 +587,23 @@ type struct MirVerifier {
                 if (!this.arena.contains_generic_param(choice.subject)) { this.refuse(f"a static switch is on `{this.spelled(choice.subject)}`, which every copy has"); }
                 if (choice.targets.is_empty()) { this.refuse("a static switch goes nowhere"); }
             }
+            MirTerminatorKind::Suspend(left) => {
+                match (this.place(&left.context)) {
+                    Option::Some(held) => { if (this.arena.kind_of(held) != TypeKind::Pointer) { this.refuse(f"a suspension gives a `{this.spelled(held)}`, which is no address"); } }
+                    Option::None       => { }
+                }
+                this.suspends();
+            }
+            MirTerminatorKind::Cancelled => { this.suspends(); }
             MirTerminatorKind::Goto(_) | MirTerminatorKind::Return | MirTerminatorKind::Unreachable | MirTerminatorKind::Resume => { }
+        }
+    }
+
+    /// The body must be of a phase that may suspend.
+    private suspends(mut &this) -> void {
+        match (this.body.phase) {
+            MirPhase::Lowered | MirPhase::Optimized => { this.refuse(f"a suspension is left in a {this.body.phase.spelling()} body"); }
+            _                                       => { }
         }
     }
 

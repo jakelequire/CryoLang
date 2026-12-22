@@ -15,9 +15,11 @@ import compiler::thir::body::{
 import compiler::thir::expression::{ ThirBlock, ThirCall, ThirCallee, ThirExpression, ThirExpressionKind };
 import compiler::mir::body::{ MirBody, MirLocal, MirLocalId };
 import compiler::mir::dataflow::{ Flow, FlowAnalysis, FlowJoin };
-import compiler::mir::instruction::{ MirOperand, MirOperands, MirPlace, MirProjection, MirRvalue, MirStatement, MirStatementKind, MirTerminatorKind };
+import compiler::mir::instruction::{ MirCallee, MirFunction, MirOperand, MirOperands, MirPlace, MirProjection, MirRvalue, MirStatement, MirStatementKind, MirTerminatorKind };
+import compiler::mir::liveness::{ Liveness };
 import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId };
+import compiler::typeck::{ ClosureRefusals };
 import compiler::types::{ TypeKind };
 import compiler::types::ownership::{ OwnershipQuery };
 import compiler::types::trait_checker::{ TraitChecker };
@@ -199,6 +201,7 @@ type struct BorrowCheck {
         check.kept_temporaries();
         check.returned_references();
         check.pinned_moves();
+        check.held_across_suspensions();
     }
 
     private type_of(&this, id: ExpressionId) -> TypeRef { return this.ctx.type_arena.concrete(this.source.expression(id).value_type); }
@@ -531,6 +534,106 @@ type struct BorrowCheck {
             }
         }
         return false;
+    }
+
+    // ---- What a suspended body holds ----
+
+    /// E0455: a body that is left holds a reference it goes on to use, or a
+    /// closure that borrows: a suspended future may outlive what either
+    /// points at.  One it was given is its caller's to keep right.
+    private held_across_suspensions(mut &this) -> void {
+        if (!this.source.is_async()) { return; }
+        const liveness: Liveness = Liveness::of(this.body);
+        mut kept: BitSet = BitSet::empty(this.body.locals.length());
+        mut held: BitSet = BitSet::empty(this.body.locals.length());
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            match (&this.body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Suspend(left) => {
+                    liveness.start(left.resume.index as i64, &held);
+                    for (mut i: i64 = 0; i < this.body.locals.length(); i++) { if (held.contains(i)) { kept.insert(i); } }
+                }
+                _                                => { }
+            }
+        }
+        this.keep_sources(&kept);
+        for (mut i: i64 = 1; i <= this.body.argument_count as i64; i++) { kept.remove(i); }
+        for (mut i: i64 = 0; i < this.body.variables.length(); i++) {
+            const place: &MirPlace = &this.body.variables[i].place;
+            if (place.is_local() && kept.contains(place.local.index as i64)) { this.refuse_held(this.body.local(place.local)); }
+        }
+        for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+            match (&this.body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Call(call) if (call.destination.is_local() && kept.contains(call.destination.local.index as i64)) => {
+                    const given: &MirLocal = this.body.local(call.destination.local);
+                    if (given.is_temporary() && this.ctx.type_arena.kind_of(given.local_type) == TypeKind::Reference && !this.lends_an_element(&call.callee)) {
+                        this.refuse_held_reference(this.body.blocks[b].terminator.origin.span);
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+
+    /// Add to the locals `kept` those a reference among them leads to, or was
+    /// made of.
+    private keep_sources(&this, kept: mut &BitSet) -> void {
+        mut grown: boolean = true;
+        while (grown) {
+            grown = false;
+            for (mut b: i64 = 0; b < this.body.blocks.length(); b++) {
+                const statements: &[MirStatement] = &this.body.blocks[b].statements;
+                for (mut s: i64 = 0; s < statements.length(); s++) {
+                    match (&statements[s].kind) {
+                        MirStatementKind::Assign(place, value) if (place.is_local() && kept.contains(place.local.index as i64)
+                                && this.ctx.type_arena.kind_of(this.body.local(place.local).local_type) == TypeKind::Reference) => {
+                            const source: Option<MirLocalId> = match (&value) {
+                                MirRvalue::AddressOf(borrowed) => { Option::Some(borrowed.local) }
+                                _                              => { ReferenceFlow::source_of(&value) }
+                            };
+                            match (source) {
+                                Option::Some(found) if (!kept.contains(found.index as i64)) => {
+                                    kept.insert(found.index as i64);
+                                    grown = true;
+                                }
+                                _                                                          => { }
+                            }
+                        }
+                        _ => { }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether `callee` is what `[]` or `*` calls, whose result is used as the
+    /// place it leads to.
+    private lends_an_element(&this, callee: &MirCallee) -> boolean {
+        const given_by: DefId = match (callee) {
+            MirCallee::Function(MirFunction::At(position))    => { this.body.uses[position as i64].used.called.given_by(this.ctx) }
+            MirCallee::Function(MirFunction::Declared(entry)) => { this.ctx.decl_index.trait_implemented_by(entry) }
+            _                                                 => { DefId::invalid() }
+        };
+        if (!given_by.is_valid()) { return false; }
+        for (item in [LangItem::Index, LangItem::IndexMutable, LangItem::Deref, LangItem::DerefMutable]) {
+            if (this.ctx.generic_registry.wellknown(item) == given_by) { return true; }
+        }
+        return false;
+    }
+
+    private refuse_held(mut &this, local: &MirLocal) -> void {
+        if (this.ctx.type_arena.kind_of(local.local_type) == TypeKind::Reference) { this.refuse_held_reference(local.span); return; }
+        mut borrowing: [TypeRef] = [];
+        this.ctx.type_arena.frame_borrowing_closures(local.local_type, &borrowing);
+        if (borrowing.is_empty()) { return; }
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0455_DANGLING_POINTER,
+            "async: a closure that borrows local values cannot be held live across an `await`; a suspended future may outlive what it borrows")
+            .at_with_label(local.span, "this binding holds a closure that borrows");
+        this.refused.push(ClosureRefusals { ctx: this.ctx }.with_own_captures(refusal, local.local_type));
+    }
+
+    private refuse_held_reference(mut &this, at: SourceSpan) -> void {
+        this.refused.push(Diagnostic::error(ErrorCode::E0455_DANGLING_POINTER,
+            "async: a reference cannot be held live across an `await` (owned values only); a suspended future may outlive the referent").at(at));
     }
 
     // ---- Borrows of temporaries ----
