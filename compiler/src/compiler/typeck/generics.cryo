@@ -12,6 +12,7 @@
 namespace compiler::typeck::generics;
 
 import compiler::ast::{ LiteralKind };
+import compiler::declarations::{ TypeBounds };
 import compiler::diag::{ ErrorCode };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::hir::expression::{ HirArray, HirExpressionKind };
@@ -97,6 +98,13 @@ type enum BoundsAnswer {
     Lacking(string, UnmetBound);
     /// One is on neither a parameter of the function nor one of its type.
     Undecided;
+}
+
+/// An argument for a parameter that is a type parameter, and what a bound on
+/// that asks of its type.
+type struct BoundedArgument {
+    argument: HirExpressionId;
+    asked:    HeadBound;
 }
 
 implement struct BodyChecker {
@@ -561,6 +569,12 @@ implement struct BodyChecker {
         this.type_arguments().ungiven_bound(function_.name, function_.declared, unmet, &this.bound_place(unmet.subject), span);
     }
 
+    /// Refuse the use at `span` of `function_`, a method of a generic type,
+    /// that the type has only where `parameter` of its own meets `unmet`.
+    refuse_unavailable(&this, function_: &GenericFunction, parameter: string, unmet: &UnmetBound, span: SourceSpan) -> void {
+        this.ctx.emit_diagnostic(this.method_refusals().unavailable(this.ctx.intern(function_.name), parameter, unmet.subject, unmet.trait_def, span, &this.traits()));
+    }
+
     /// What the bound at `at` of `function_`, which is `asked` where its type
     /// arguments are what `known` says and which no bound of the body gives,
     /// leaves the use.
@@ -668,11 +682,7 @@ implement struct BodyChecker {
     private has_trait(&this, function_: &GenericFunction, bound: &HeadBound, asked: &HeadBound) -> boolean {
         const traits: TraitChecker = this.traits();
         const subject: TypeRef = asked.subject;
-        // What a thread a scope spawned borrows outlives it.
-        const scope: DefId = this.ctx.generic_registry.wellknown(LangItem::ThreadScope);
-        if (scope.is_valid() && this.ctx.defs.parent_of(function_.definition) == scope && traits.is_thread_safety_trait(asked.definition)) {
-            return traits.thread_safe_structurally(subject);
-        }
+        if (TypeBounds::admits_borrows(this.ctx, function_.definition, asked.definition)) { return traits.thread_safe_structurally(subject); }
         if (asked.associated.is_empty() && traits.judged_by_type(subject, asked.definition, &asked.trait_arguments, null)) {
             return traits.type_implements_trait(subject, asked.definition, 0);
         }
@@ -815,30 +825,37 @@ implement struct BodyChecker {
             TypeArguments::Waits        => { return this.wait(id, "call"); }
             TypeArguments::Refused      => { this.arguments_for(arguments, &[]); return TypeRef::invalid(); }
         }
-        const given: [TypeRef] = this.own_arguments(function_, arguments, &this.expected_of(function_, &written));
+        const given: [TypeRef] = this.own_arguments(function_, Option::None, arguments, &this.expected_of(function_, &written));
         return this.call_at_arguments(id, callee, &path.arguments, function_, &written, arguments, given, expected);
     }
 
     /// Check each of `arguments` of a call of `function_` where the types
-    /// `wanted` are expected; their types.
-    own_arguments(mut &this, function_: &GenericFunction, arguments: &[HirExpressionId], wanted: &[TypeRef]) -> [TypeRef] {
+    /// `wanted` are expected, but for a first one checked before, of type
+    /// `receiver`; their types.
+    own_arguments(mut &this, function_: &GenericFunction, receiver: Option<TypeRef>, arguments: &[HirExpressionId], wanted: &[TypeRef]) -> [TypeRef] {
         for (mut i: i64 = 0; i < arguments.length(); i++) {
-            if (!wanted[i].is_valid() && this.is_bounded_at_arguments(function_, function_.parameters[i])) { this.decided_elsewhere.push(arguments[i]); }
+            if (wanted[i].is_valid()) { continue; }
+            const asked: Option<HeadBound> = this.asked_at_arguments(function_, function_.parameters[i]);
+            if (asked.is_none()) { continue; }
+            this.decided_elsewhere.push(arguments[i]);
+            this.bounded_arguments.push(BoundedArgument { argument: arguments[i], asked: asked.unwrap() });
         }
-        mut given: [TypeRef] = this.arguments_for(arguments, wanted);
+        mut given: [TypeRef] = this.arguments_after(receiver, arguments, wanted);
         for (mut i: i64 = 0; i < arguments.length(); i++) {
             if (given[i].is_valid() && !wanted[i].is_valid()) { given[i] = this.as_growable(arguments[i], given[i], function_.parameters[i]); }
         }
         return given;
     }
 
-    /// Whether the where-clause of `function_` bounds `parameter` by a trait
-    /// with arguments.
-    private is_bounded_at_arguments(&this, function_: &GenericFunction, parameter: TypeRef) -> boolean {
+    /// The first bound of the where-clause of `function_` on `parameter` that
+    /// names a trait with arguments.
+    private asked_at_arguments(&this, function_: &GenericFunction, parameter: TypeRef) -> Option<HeadBound> {
         for (mut i: i64 = 0; i < function_.bounds.length(); i++) {
-            if (function_.bounds[i].subject == parameter && !function_.bounds[i].trait_arguments.is_empty()) { return true; }
+            if (function_.bounds[i].subject == parameter && !function_.bounds[i].trait_arguments.is_empty()) {
+                return Option::Some(this.bound_at(&function_.bounds[i], &HeadUnifier::selecting(this.ctx.type_arena, &function_.variables)));
+            }
         }
-        return false;
+        return Option::None;
     }
 
     /// Check the call `id` by `callee` of `function_`, its `arguments` of the
@@ -857,12 +874,9 @@ implement struct BodyChecker {
         // same, so a use of its value is not refused for it.
         this.refuse_unmet(function_, &bound, span);
         match (this.meets_bounds(function_, &bound)) {
-            BoundsAnswer::Undecided | BoundsAnswer::Lacking(_, _) => { return this.wait(id, "bound"); }
-            BoundsAnswer::Ungiven(unmet) => {
-                // The other front end judges it on no method of a generic type.
-                if (function_.is_method) { return this.wait(id, "bound"); }
-                this.refuse_ungiven(function_, &unmet, span);
-            }
+            BoundsAnswer::Unavailable(parameter, unmet) => { this.refuse_unavailable(function_, parameter, &unmet, span); }
+            // Of a method of a generic type, each copy of the body is asked.
+            BoundsAnswer::Ungiven(unmet) if (!function_.is_method) => { this.refuse_ungiven(function_, &unmet, span); }
             _ => { }
         }
         const signature: TypeRef = this.instance_signature(function_, &bound);
@@ -1024,9 +1038,8 @@ implement struct BodyChecker {
         }
         this.refuse_unmet(function_, &bound.bindings, span);
         match (this.meets_bounds(function_, &bound.bindings)) {
-            BoundsAnswer::Undecided | BoundsAnswer::Lacking(_, _) => { return this.wait(id, "bound"); }
-            BoundsAnswer::Ungiven(unmet)                          => { this.refuse_ungiven(function_, &unmet, span); }
-            _                                                     => { }
+            BoundsAnswer::Ungiven(unmet) => { this.refuse_ungiven(function_, &unmet, span); }
+            _                            => { }
         }
         const signature: TypeRef = this.instance_signature(function_, &bound.bindings);
         this.results.functions.insert(id.index, function_.called);

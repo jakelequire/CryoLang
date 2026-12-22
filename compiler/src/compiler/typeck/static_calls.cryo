@@ -37,7 +37,8 @@ import compiler::typeck::{
 import compiler::types::{ TypeKind };
 import compiler::types::arena::{ TypeArena };
 import compiler::types::compound::{ FunctionType };
-import compiler::types::generic_registry::{ TemplateEntry, TemplateKind };
+import compiler::types::generic_registry::{ HeadBound, HeadTerms, TemplateEntry, TemplateKind, TraitImplHead };
+import compiler::types::head_unifier::{ HeadUnifier };
 import compiler::types::hir_resolver;
 import compiler::types::inference::{ InferCtx };
 import compiler::types::type_ref::{ TypeRef };
@@ -225,6 +226,7 @@ implement struct BodyChecker {
         if (named.own.is_empty() && named.given.is_empty()) {
             const everywhere: [MethodCandidate] = this.methods_for_every_type(owner.value, call.name, call.required, &call.asked, true);
             if (!everywhere.is_empty() && !named.is_partial) { return this.call_for_every_type(owner, call, &everywhere); }
+            if (!named.is_partial && !this.bounded_methods(owner.value, call.name, call.required, true).given.is_empty()) { return this.call_on_parameter(owner, call); }
             return if (call.required.is_valid()) { this.no_implementation(owner, call, named.is_partial) } else { this.no_member(owner, call, named.is_partial) };
         }
         const own: [MethodCandidate] = NamedMethods::taking(&rules, &named.own, call.arguments.length());
@@ -236,7 +238,6 @@ implement struct BodyChecker {
             else { this.call_for_every_type(owner, call, &everywhere) };
         }
         if (named.is_partial || NamedMethods::any_waits(&own) || NamedMethods::any_waits(&given_by_traits)) { return this.wait(call.id, "call"); }
-        if (call.receiver.is_some() && NamedMethods::any_generic(&given_by_traits)) { return this.wait(call.id, "call"); }
         const is_only: boolean = named.own.length() + named.given.length() == 1;
         if (!is_only && !this.is_of_generic(owner)) { return this.call_among(owner, call, &named); }
         // The count alone says which method of a generic type is meant, its
@@ -309,6 +310,7 @@ implement struct BodyChecker {
             }
         }
         this.give_arguments(&call.arguments, &passed, wanted);
+        if (this.signature_rules().function(candidate.signature).is_variadic) { this.refuse_unreadable(&call.arguments, &passed, wanted.length()); }
         return this.called_on(owner, call, candidate);
     }
 
@@ -322,14 +324,20 @@ implement struct BodyChecker {
     /// Check the arguments of `call`, passed for parameters of the types
     /// `wanted`, but for a first one checked before; the types of all.
     path_arguments(mut &this, call: &PathCall, wanted: &[TypeRef]) -> [TypeRef] {
-        const receiver: TypeRef = match (call.receiver) {
-            Option::Some(checked) => { checked }
-            Option::None          => { return this.arguments_for(&call.arguments, wanted); }
+        return this.arguments_after(call.receiver, &call.arguments, wanted);
+    }
+
+    /// Check `arguments`, passed for parameters of the types `wanted`, but
+    /// for a first one checked before, of type `receiver`; the types of all.
+    arguments_after(mut &this, receiver: Option<TypeRef>, arguments: &[HirExpressionId], wanted: &[TypeRef]) -> [TypeRef] {
+        const checked: TypeRef = match (receiver) {
+            Option::Some(first) => { first }
+            Option::None        => { return this.arguments_for(arguments, wanted); }
         };
-        mut given: [TypeRef] = [receiver];
-        for (mut i: i64 = 1; i < call.arguments.length(); i++) {
+        mut given: [TypeRef] = [checked];
+        for (mut i: i64 = 1; i < arguments.length(); i++) {
             const said: TypeRef = if (i < wanted.length()) { wanted[i] } else { TypeRef::invalid() };
-            given.append(&this.arguments_for(&[call.arguments[i]], &[said]));
+            given.append(&this.arguments_for(&[arguments[i]], &[said]));
         }
         return given;
     }
@@ -416,7 +424,7 @@ implement struct BodyChecker {
         const wanted: [TypeRef] = this.expected_of(&method, &written);
         const given: [TypeRef] = match (checked) {
             Option::Some(types) => { types }
-            Option::None        => { this.own_arguments(&method, &call.arguments, &this.said_to_arguments(owner, &wanted)) }
+            Option::None        => { this.own_arguments(&method, call.receiver, &call.arguments, &this.said_to_arguments(owner, &wanted)) }
         };
         if (this.is_left_to_copies(owner, call, &given, &wanted)) { return this.wait(call.id, "call"); }
         // A method of a type parameter that does not take them is the
@@ -469,7 +477,7 @@ implement struct BodyChecker {
             known.push(if (i < owner.written.length()) { owner.written[i] } else { TypeRef::invalid() });
         }
         known.append(&written);
-        const given: [TypeRef] = this.own_arguments(&method, &call.arguments, &this.expected_of(&method, &known));
+        const given: [TypeRef] = this.own_arguments(&method, call.receiver, &call.arguments, &this.expected_of(&method, &known));
         mut found: TypeRef = TypeRef::invalid();
         match (this.instance_meant(owner, call, &method, &given)) {
             OwnerAnswer::Found(meant)   => { found = meant; }
@@ -531,7 +539,12 @@ implement struct BodyChecker {
             }
             Option::None => { }
         }
-        if (this.decided_elsewhere.contains(&call.id)) { return OwnerAnswer::Waits; }
+        if (this.decided_elsewhere.contains(&call.id)) {
+            return match (this.instance_asked(owner, call.id)) {
+                Option::Some(meant) => { OwnerAnswer::Found(meant) }
+                Option::None        => { OwnerAnswer::Waits }
+            };
+        }
         if (call.is_by_head()) { return OwnerAnswer::None; }
         mut partly: InferCtx = this.seeded(owner);
         this.bind_by_arguments(call, method, given, &partly);
@@ -550,6 +563,38 @@ implement struct BodyChecker {
         const by_numbers: [TypeRef] = this.with_defaults(owner, &by_arguments.bindings);
         const guessed: TypeRef = this.bound_instance(named, &by_numbers);
         return if (guessed.is_valid() && InferCtx::keeps_written(&by_numbers, &owner.written)) { OwnerAnswer::Guessed(guessed) } else { OwnerAnswer::None };
+    }
+
+    /// The instance of `owner` that has the trait a bound asks for, at the
+    /// arguments it asks for, of what `id` is given for; none where none has,
+    /// or several do.
+    private instance_asked(&this, owner: &PathOwner, id: HirExpressionId) -> Option<TypeRef> {
+        mut found: Option<TypeRef> = Option::None;
+        for (mut i: i64 = 0; i < this.bounded_arguments.length(); i++) {
+            const asked: &HeadBound = &this.bounded_arguments[i].asked;
+            if (this.bounded_arguments[i].argument != id) { continue; }
+            const heads: [const TraitImplHead*] = this.ctx.generic_registry.recorded_candidates(asked.definition, owner.value);
+            for (mut k: i64 = 0; k < heads.length(); k++) {
+                const terms: &HeadTerms = match (&heads[k].terms) {
+                    Option::Some(recorded) => { &recorded }
+                    Option::None           => { continue; }
+                };
+                mut unifier: HeadUnifier = HeadUnifier::selecting(this.ctx.type_arena, &terms.parameters);
+                mut gives: boolean = true;
+                for (mut a: i64 = 0; a < asked.trait_arguments.length() && a < terms.trait_arguments.length(); a++) {
+                    gives = gives && asked.trait_arguments[a].is_valid() && unifier.unify(terms.trait_arguments[a], asked.trait_arguments[a]);
+                }
+                mut bound: InferCtx = this.seeded(owner);
+                if (!gives || !bound.unify(owner.value, unifier.resolved(terms.subject))) { continue; }
+                const meant: TypeRef = this.bound_instance(owner.template.base_type, &bound.bindings);
+                if (!meant.is_valid()) { continue; }
+                match (found) {
+                    Option::Some(before) if (before != meant) => { return Option::None; }
+                    _                                         => { found = Option::Some(meant); }
+                }
+            }
+        }
+        return found;
     }
 
     /// What the type expected of `call` of `method` is held to: what the
@@ -686,6 +731,7 @@ implement struct BodyChecker {
         const is_one: boolean = NamedMethods::taking(&rules, &offered, count).length() == 1;
         for (mut i: i64 = 0; i < hints.length(); i++) { if (!hints[i].is_valid() && !is_one) { this.decided_elsewhere.push(call.arguments[i]); } }
         const given: [TypeRef] = this.path_arguments(call, &hints);
+        // A number made only of literals is here what it is by default.
         mut has_number: boolean = false;
         for (mut i: i64 = 0; i < given.length(); i++) {
             if (!is_one && i < hints.length() && !hints[i].is_valid() && this.is_typed_by_use(call.arguments[i], given[i])) {
@@ -717,10 +763,7 @@ implement struct BodyChecker {
         mut own: [MethodCandidate] = [];
         for (mut i: i64 = 0; i < fits.length(); i++) { if (!fits[i].given_by.is_valid()) { own.push(fits[i]); } }
         const meant: &[MethodCandidate] = if (own.is_empty()) { &fits } else { &own };
-        if (meant.length() == 1) {
-            // The type of the number is the method's to say.
-            return if (has_number) { this.wait(call.id, "call") } else { this.call_on_owner(owner, call, &meant[0], Option::Some(given)) };
-        }
+        if (meant.length() == 1) { return this.call_on_owner(owner, call, &meant[0], Option::Some(given)); }
         mut plain: [MethodCandidate] = [];
         for (mut i: i64 = 0; i < own.length(); i++) { if (!own[i].has_parameters) { plain.push(own[i]); } }
         if (own.is_empty() || plain.length() == own.length()) { return this.refuse_path_tie(owner, call, meant); }

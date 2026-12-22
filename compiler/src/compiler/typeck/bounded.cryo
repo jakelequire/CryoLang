@@ -13,8 +13,9 @@
 namespace compiler::typeck::bounded;
 
 import compiler::ast::declaration::{ ReceiverForm };
+import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::source_span::{ SourceSpan };
-import compiler::hir::{ HirExpressionId, HirItemKind, HirMethodCall, HirOwner, HirSignature, HirTraitReference, OwnerId };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirItemKind, HirMethodCall, HirOwner, HirSignature, HirTraitReference, OwnerId };
 import compiler::lex::{ TokenType };
 import compiler::resolver::{ DefId, LangItem, SymbolStr };
 import compiler::typeck::{
@@ -85,11 +86,10 @@ implement struct BodyChecker {
     /// `subject` is not decided here.
     private may_have_more(&this, subject: TypeRef) -> boolean {
         const arena: TypeArena* = this.ctx.type_arena;
-        if (this.is_declared_parameter(subject)) { return false; }
-        if (arena.kind_of(subject) != TypeKind::AssocProjection) { return true; }
+        if (arena.kind_of(subject) != TypeKind::AssocProjection) { return this.is_bounded_subject(subject) && !this.is_declared_parameter(subject); }
         const named: AssocProjectionType* = arena.lookup(subject).as_assoc_projection();
         for (mut i: i64 = 0; i < this.results.bounds.length(); i++) {
-            if (arena.kind_of(this.results.bounds[i].subject) != TypeKind::AssocProjection) { continue; }
+            if (this.results.bounds[i].subject == subject || arena.kind_of(this.results.bounds[i].subject) != TypeKind::AssocProjection) { continue; }
             const other: AssocProjectionType* = arena.lookup(this.results.bounds[i].subject).as_assoc_projection();
             if (other.owning_trait == named.owning_trait && other.slot == named.slot) { return true; }
         }
@@ -210,7 +210,7 @@ implement struct BodyChecker {
         mut held: [TypeRef] = [];
         arena.generic_params_in(subject, &held);
         for (mut i: i64 = 0; i < arguments.length(); i++) { arena.generic_params_in(arguments[i], &held); }
-        mut waits: boolean = signature.is_variadic || arguments.contains(&TypeRef::invalid());
+        mut waits: boolean = (signature.is_variadic && !own.is_empty()) || arguments.contains(&TypeRef::invalid());
         for (mut i: i64 = 0; i < own.length(); i++) { if (held.contains(&own[i])) { waits = true; } }
         const seen: HeadUnifier = this.heads().as_required(declared.declared_in, subject, arguments);
         const written: FunctionType* = this.signature_rules().function(method.function_type);
@@ -255,7 +255,7 @@ implement struct BodyChecker {
             && this.ctx.generic_registry.names_lang_method(name, LangItem::DropDrop);
         // What a trait's default calls on `This` is the trait's, static or not.
         const is_static: boolean = named.has_static && receiver.value == this.scope.this_type;
-        if ((named.is_partial && !is_static) || is_destructor || call.required_trait.is_valid() || this.given_to_every_type(name)) {
+        if ((named.is_partial && !is_static) || call.required_trait.is_valid() || this.given_to_every_type(name)) {
             return this.wait(id, "method call");
         }
         // A call with an argument that was refused is that argument's
@@ -270,6 +270,9 @@ implement struct BodyChecker {
             this.method_refusals().static_through_value(name, receiver.value, span);
         } else if (!this.is_declared_parameter(receiver.value)) {
             this.bound_refusals().no_method_of_associated(name, receiver.value, span);
+        } else if (is_destructor) {
+            this.ctx.emit_diagnostic(this.bound_refusals().with_release(this.no_member_of(name, receiver.value, &this.bound_place(receiver.value), span),
+                this.pointer_to(receiver)));
         } else {
             this.refuse_unbounded_member(name, receiver.value, span);
         }
@@ -279,12 +282,30 @@ implement struct BodyChecker {
     /// Refuse the member `name`, written at `span`, which no bound of
     /// `parameter` gives it.
     refuse_unbounded_member(&this, name: SymbolStr, parameter: TypeRef, span: SourceSpan) -> void {
-        const shown: string = this.ctx.type_resolver.message_display(parameter);
         const place: BoundPlace = this.bound_place(parameter);
+        this.ctx.emit_diagnostic(this.bound_refusals().with_member_fix(
+            this.no_member_of(name, parameter, &place, span), name, &place, this.ctx.type_resolver.message_display(parameter)));
+    }
+
+    /// The refusal of the member `name`, written at `span`, which no bound of
+    /// `parameter`, written at `place`, gives it.
+    private no_member_of(&this, name: SymbolStr, parameter: TypeRef, place: &BoundPlace, span: SourceSpan) -> Diagnostic {
         mut is_bounded: boolean = place.is_refused;
         for (mut i: i64 = 0; i < this.results.bounds.length(); i++) { if (this.results.bounds[i].subject == parameter) { is_bounded = true; } }
-        this.ctx.emit_diagnostic(this.bound_refusals().with_member_fix(
-            this.bound_refusals().no_member(name, shown, is_bounded, span), name, &place, shown));
+        return this.bound_refusals().no_member(name, this.ctx.type_resolver.message_display(parameter), is_bounded, span);
+    }
+
+    /// The pointer to what `receiver` leads to, as the writer would spell it:
+    /// the operand of `(*q).drop()`, the address of `x` in `x.drop()`.  Empty
+    /// where that is no name or field path.
+    private pointer_to(&this, receiver: &CheckedReceiver) -> string {
+        match (&this.owner.expression(receiver.expression).kind) {
+            HirExpressionKind::Dereference(pointer) => { return this.place_text(pointer); }
+            _                                       => { }
+        }
+        const place: string = this.place_text(receiver.expression);
+        const is_pointer: boolean = this.ctx.type_arena.kind_of(receiver.given) == TypeKind::Pointer;
+        return if (is_pointer || place.length() == 0) { place } else { f"&{place}".into_raw() };
     }
 
     /// Where the body's function writes a bound on `parameter`, or could.
@@ -365,10 +386,13 @@ implement struct BodyChecker {
     // ---- Calls of a value ----
 
     /// The type a value of type `held` is called as: its own, the one a
-    /// callable bound gives a type parameter, or a closure's signature.
+    /// callable bound gives a type parameter it is of or refers to, or a
+    /// closure's signature.
     called_as(&this, held: TypeRef) -> TypeRef {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const behind: TypeRef = if (arena.kind_of(held) == TypeKind::Reference) { arena.pointee_of(held) } else { held };
         for (mut i: i64 = 0; i < this.callable.length(); i++) {
-            if (this.callable[i].subject == held) { return this.callable[i].signature; }
+            if (this.callable[i].subject == behind) { return this.callable[i].signature; }
         }
         const signature: TypeRef = this.ctx.type_resolver.call_signature_of(held);
         return if (signature.is_valid()) { signature } else { held };

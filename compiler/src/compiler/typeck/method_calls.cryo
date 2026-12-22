@@ -261,6 +261,8 @@ implement struct BodyChecker {
         if (named.own.is_empty() && named.given.is_empty()) {
             if (!named.are_decided()) { return this.wait(id, "method call"); }
             if (!everywhere.given.is_empty()) { return this.call_of_method(id, call, receiver, &everywhere, expected); }
+            const bounded: NamedMethods = this.bounded_methods(receiver.value, name, call.required_trait, false);
+            if (!bounded.given.is_empty()) { return this.call_of_method(id, call, receiver, &bounded, expected); }
             return this.no_method(id, call, receiver, owner, &named);
         }
         if (named.own.is_empty() && named.given.length() == 1) {
@@ -425,8 +427,10 @@ implement struct BodyChecker {
         };
         const given_by: DefId = declared.entry_trait(entry);
         const is_bounded: boolean = declared.method_subject(entry).unwrap().is_bounded;
-        // One whose implementation asks what the type does not meet is left.
-        mut waits: boolean = signature.is_variadic || (is_bounded && !given_by.is_valid() && !this.meets_written_bounds(entry, value, &unifier));
+        // One whose implementation asks what the type does not meet is left;
+        // of a type over the body's parameters, each copy is asked.
+        mut waits: boolean = (signature.is_variadic && !signature.generics.is_empty())
+            || (is_bounded && !given_by.is_valid() && !arena.contains_generic_param(value) && !this.meets_written_bounds(entry, value, &unifier));
         mut not_given: Option<UnmetBound> = Option::None;
         if (given_by.is_valid()) {
             const at: [TypeRef] = this.ctx.type_resolver.settled(&this.heads().head_arguments(entry), &unifier);
@@ -564,7 +568,8 @@ implement struct BodyChecker {
 
     /// `offered` with the type arguments the call writes, `written`, and its
     /// `arguments`, of the types `given`, bind put in; none where one cannot
-    /// be said to take them.
+    /// be said to take them.  One with a parameter that has not the shape of
+    /// its argument takes none, and is left as it is written.
     at_arguments(&this, offered: &[MethodCandidate], value: TypeRef, written: &[TypeRef], arguments: &[HirExpressionId], given: &[TypeRef],
                  expected: TypeRef) -> Option<[MethodCandidate]> {
         mut bound: [MethodCandidate] = [];
@@ -574,10 +579,11 @@ implement struct BodyChecker {
                 match (this.generic_method(&offered[i], value)) {
                     Option::Some(method) => {
                         const found: CallInference = this.infer(&method, written, arguments, given, expected);
+                        if (found.misfit >= 0 && !this.is_unsettled(given[found.misfit])) { bound.push(candidate); continue; }
                         if (!method.variables.is_empty() && !found.all_bound()) { return Option::None; }
                         match (this.meets_bounds(&method, &found.bindings)) {
-                            BoundsAnswer::Met => { }
-                            _                 => { return Option::None; }
+                            BoundsAnswer::Met | BoundsAnswer::Undecided | BoundsAnswer::Ungiven(_) | BoundsAnswer::Lacking(_, _) => { }
+                            _                                                                                                    => { return Option::None; }
                         }
                         candidate.signature = this.instance_signature(&method, &found.bindings);
                     }
@@ -656,7 +662,7 @@ implement struct BodyChecker {
     /// signature; invalid where the call was refused, and none where it
     /// waits.
     private generic_call(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, method: &GenericFunction,
-                         written: &[TypeRef], given: [TypeRef], expected: TypeRef) -> Option<TypeRef> {
+                         written: &[TypeRef], given: &[TypeRef], expected: TypeRef) -> Option<TypeRef> {
         const span: SourceSpan = this.method_name_span(id, call);
         // A bound on the type's own parameters says whether it has the
         // method at all, whatever the call passes.
@@ -677,7 +683,7 @@ implement struct BodyChecker {
         }
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         mut bound: [TypeRef] = [];
-        match (this.arguments_bound(method, written, &call.method.arguments, &call.arguments, &given, expected, span, this.callee_span(id, call))) {
+        match (this.arguments_bound(method, written, &call.method.arguments, &call.arguments, given, expected, span, this.callee_span(id, call))) {
             TypeArguments::Bound(found) => { bound = found; }
             TypeArguments::Waits        => { return Option::None; }
             TypeArguments::Refused      => { return Option::Some(TypeRef::invalid()); }
@@ -687,24 +693,20 @@ implement struct BodyChecker {
         if (!called.return_type.is_valid() || (!this.is_open && this.ctx.type_arena.contains_generic_param(called.return_type))) {
             return Option::None;
         }
-        mut passed: [TypeRef] = given;
+        mut passed: [TypeRef] = [];
+        passed.append(given);
         this.settle_arguments(&call.arguments, &passed, &called.param_types);
         this.give_arguments(&call.arguments, &passed, &called.param_types);
         if (this.ctx.diagnostics.errors_since(before) > 0) { return Option::Some(TypeRef::invalid()); }
+        // On a receiver over the body's parameters each copy is asked.
+        const is_copied: boolean = method.variables.is_empty() || this.ctx.type_arena.contains_generic_param(receiver.value);
         match (this.meets_bounds(method, &bound)) {
-            BoundsAnswer::Met => { }
-            BoundsAnswer::Unmet(_) | BoundsAnswer::Uncallable(_) => {
-                // On a receiver over the body's parameters each copy is
-                // asked.
-                if (method.variables.is_empty() || this.ctx.type_arena.contains_generic_param(receiver.value)) { return Option::None; }
+            BoundsAnswer::Unmet(_) | BoundsAnswer::Uncallable(_) if (!is_copied) => {
                 this.refuse_unmet(method, &bound, span);
                 return Option::Some(TypeRef::invalid());
             }
-            BoundsAnswer::Ungiven(unmet) => {
-                if (method.variables.is_empty() || this.ctx.type_arena.contains_generic_param(receiver.value)) { return Option::None; }
-                this.refuse_ungiven(method, &unmet, span);
-            }
-            _ => { return Option::None; }
+            BoundsAnswer::Ungiven(unmet) if (!is_copied) => { this.refuse_ungiven(method, &unmet, span); }
+            _ => { }
         }
         if (!bound.is_empty()) { this.results.arguments.insert(id.index, bound); }
         return Option::Some(signature);
@@ -745,7 +747,7 @@ implement struct BodyChecker {
             // take where the copies of the body judge the call, and where an
             // implementation for every type gives the method: the other front
             // end passes over those.
-            if (!is_only) { return this.wait(id, "method call"); }
+            if (offered.length() != 1) { return this.wait(id, "method call"); }
             const is_counted: boolean = is_single && match (offered[0].called) { CalledFunction::ForEveryType(_, _) => { false } _ => { true } };
             const shown: string = f"{this.ctx.type_resolver.message_display(receiver.value)}::{this.ctx.resolve_str(call.method.name)}".into_raw();
             match (&(if (offered[0].is_generic) { this.generic_method(&offered[0], receiver.value) } else { Option::None })) {
@@ -769,7 +771,7 @@ implement struct BodyChecker {
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         const waiting: i64 = this.results.waiting.length();
         const given: [TypeRef] = match (&alone) {
-            Option::Some(method) => { this.own_arguments(&method, &call.arguments, &hints) }
+            Option::Some(method) => { this.own_arguments(&method, Option::None, &call.arguments, &hints) }
             Option::None         => { this.arguments_for(&call.arguments, &hints) }
         };
         const is_unsettled: boolean = this.is_unsettled(receiver.value);
@@ -794,7 +796,7 @@ implement struct BodyChecker {
         if (is_single) {
             match (&alone) {
                 Option::Some(method) => {
-                    match (this.generic_call(id, call, receiver, &method, &written, given, expected)) {
+                    match (this.generic_call(id, call, receiver, &method, &written, &given, expected)) {
                         Option::Some(signature) => {
                             if (!signature.is_valid()) { return TypeRef::invalid(); }
                             offered[0].signature = signature;
@@ -815,12 +817,11 @@ implement struct BodyChecker {
             // Each as the arguments make it, its own type parameters bound.
             mut settled: [MethodCandidate] = [];
             settled.append(&offered);
-            if (NamedMethods::any_generic(&offered) || NamedMethods::any_generic(&given_by_traits)) {
+            if (NamedMethods::any_generic(&offered)) {
                 match (this.at_arguments(&offered, receiver.value, &written, &call.arguments, &given, expected)) {
                     Option::Some(bound) => { settled = bound; }
                     Option::None        => { return this.wait(id, "method call"); }
                 }
-                if (!own.is_empty() && NamedMethods::any_generic(&given_by_traits)) { return this.wait(id, "method call"); }
             }
             match (this.choice(&settled, &call.arguments, &given)) {
                 MethodChoice::Chosen(at, tier) => {
@@ -835,7 +836,16 @@ implement struct BodyChecker {
                             MethodChoice::None  => { }
                         }
                     }
-                    if (!own.is_empty() && !is_unsettled) { this.warn_hidden(id, call, receiver, &settled[at], &given_by_traits, &given); }
+                    if (!own.is_empty() && !is_unsettled) {
+                        mut hidden: [MethodCandidate] = [];
+                        for (mut i: i64 = 0; i < given_by_traits.length(); i++) {
+                            match (this.at_arguments(&[given_by_traits[i]], receiver.value, &[], &call.arguments, &given, expected)) {
+                                Option::Some(bound) => { hidden.append(&bound); }
+                                Option::None        => { }
+                            }
+                        }
+                        this.warn_hidden(id, call, receiver, &settled[at], &hidden, &given);
+                    }
                 }
                 MethodChoice::None  => {
                     // A trait's may take them where the type's own do not.
@@ -868,6 +878,7 @@ implement struct BodyChecker {
         }
         if (this.ctx.diagnostics.errors_since(before) > 0) { return TypeRef::invalid(); }
         const method: &MethodCandidate = &offered[chosen];
+        if (rules.function(method.signature).is_variadic) { this.refuse_unreadable(&call.arguments, &given, rules.function(method.signature).param_types.length()); }
         this.refuse_hidden_method(id, method, call.method.name, this.method_name_span(id, call));
         this.receive(receiver, &method.called, this.method_name_span(id, call));
         this.results.functions.insert(id.index, method.called);

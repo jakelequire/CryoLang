@@ -1,0 +1,200 @@
+// What a call in a generic body, and a call of a generic function or method,
+// is decided by, read from HIR down to the program that runs: a bound the
+// body does not give is asked of the types each copy is at, a value is called
+// through its bound, an argument says which method takes it, and what an
+// implementation gives is made where it is used.
+namespace GenericCallsFromHir::Main;
+
+import std::collections::btree_map::{ BTreeMap };
+import std::core::iter::{ Iterator };
+import std::core::ops::{ Index, IndexView, IndexViewMutable, IndexMutable, Range };
+import std::ffi::libc;
+
+mut FAILED: i32 = 0;
+
+function check(what: string, is_right: boolean) -> void {
+    if (is_right) { return; }
+    libc::printf("wrong: %s\n", what);
+    FAILED = FAILED + 1;
+}
+
+// ---- A bound the body does not give ----
+
+type trait Shout { shout(&this) -> i32; }
+implement trait Shout for i32 { shout(&this) -> i32 { return *this + 1; } }
+
+type struct Wrap<T> {
+    v: T;
+    nine(&this) -> i32 where T: Copy { return 9; }
+    put<U>(&this, u: U) -> i32 where U: Shout { return u.shout(); }
+}
+
+implement<T> struct Wrap<T> {
+    eight(&this) -> i32 where T: Copy { return 8; }
+}
+
+function by_method<A>(w: &Wrap<A>) -> i32 { return w.eight(); }
+function by_path<A>(w: &Wrap<A>) -> i32 { return Wrap::<A>::nine(w); }
+function by_value<A>(w: &Wrap<A>) -> i32 { const nine: (&Wrap<A>) -> i32 = Wrap::<A>::nine; return nine(w); }
+function by_argument<A>(w: &Wrap<A>, a: A) -> i32 { return w.put(a); }
+
+function bounds_of_each_copy() -> void {
+    const w: Wrap<i32> = Wrap { v: 1 };
+    check("a method bounded by the type's parameter", by_method(&w) == 8);
+    check("the same by its path", by_path(&w) == 9);
+    check("the same as a value", by_value(&w) == 9);
+    check("a method bounded by its own parameter", by_argument(&w, 4) == 5);
+}
+
+// ---- A bound on a type that is no parameter ----
+
+type trait Describe { describe(&this) -> i32; static made() -> i32; }
+implement trait Describe for struct Wrap<i32> { describe(&this) -> i32 { return this.v; } static made() -> i32 { return 40; } }
+
+function described<T>(w: &Wrap<T>) -> i32 where Wrap<T>: Describe {
+    return w.describe() + (Describe for Wrap<T>)::describe(w) * 2 + Wrap::<T>::made();
+}
+
+// ---- A value called through its bound ----
+
+function twice(n: i32) -> i32 { return n * 2; }
+function lent<F>(f: &F) -> i32 where F: (i32) -> i32 { return f(5); }
+function pointed<F>(f: F*) -> i32 where F: (i32) -> i32 { return (*f)(3); }
+
+// ---- What a bounded associated type gives ----
+
+type struct Window { values: mut i64*; }
+implement trait Index<i64> for struct Window { type Output = i64; index(&this, at: i64) -> &i64 { return &this.values[at]; } }
+implement trait IndexMutable<i64> for struct Window { index_mutable(mut &this, at: i64) -> mut &i64 { return &this.values[at]; } }
+
+type struct Store { values: [i64; 4]; }
+implement trait IndexView<Range<i64>> for struct Store {
+    type View = i64;
+    view(&this, range: Range<i64>) -> i64 { return this.values[range.start]; }
+}
+implement trait IndexViewMutable<Range<i64>> for struct Store {
+    type ViewMutable = Window;
+    view_mutable(mut &this, range: Range<i64>) -> Window { return Window { values: &this.values[range.start] }; }
+}
+
+function assign_through<C>(container: mut &C, value: i64) -> void
+        where C: IndexViewMutable<Range<i64>>, C::ViewMutable: IndexMutable<i64>, C::ViewMutable: Index<i64, i64> {
+    container[1..3][1] = value;
+}
+
+// ---- The argument says which ----
+
+type struct Conversion {
+    k: i32;
+    static of(x: i32) -> i32 { return 1; }
+    static of(x: f64) -> i32 { return 2; }
+    static wide(x: i32) -> i32 { return 3; }
+    static wide(x: i64) -> i32 { return 4; }
+}
+
+type trait Put<R> { put(&this, value: R) -> i64; }
+type struct Plain { n: i32; }
+implement trait Put<i32> for struct Plain { put(&this, value: i32) -> i64 { return 1; } }
+implement trait Put<i64> for struct Plain { put(&this, value: i64) -> i64 { return 2; } }
+
+type trait Same<R> { same(&this, other: &R) -> i32; }
+type struct Tagged<A> { tag: A; }
+implement trait Same<Plain> for struct Plain { same(&this, other: &Plain) -> i32 { return 1; } }
+implement<A> trait Same<Tagged<A>> for struct Plain { same(&this, other: &Tagged<A>) -> i32 { return 2; } }
+
+type trait Go { go<U>(&this, u: U) -> i64; }
+type struct Own { v: i32; }
+implement trait Go for Own { go<U>(&this, u: U) -> i64 { return 2; } }
+implement struct Own { go<U>(&this, u: U) -> i64 { return 1; } }
+
+function chosen_by_arguments() -> void {
+    check("a number is what it is by default", Conversion::of(1) == 1 && Conversion::of(1.5) == 2);
+    check("one no `i32` holds is an `i64`", Conversion::wide(3) == 3 && Conversion::wide(5000000000) == 4);
+    const plain: Plain = Plain { n: 1 };
+    check("through a trait's path", Put::put(&plain, 5) == 1 && Put::put(&plain, 7 as i64) == 2);
+    check("among implementations", plain.same(&Plain { n: 2 }) == 1 && plain.same(&Tagged { tag: true }) == 2);
+    const own: Own = Own { v: 5 };
+    check("the type's own generic method first", own.go::<i32>(7) == 1 && Own::go(&own, 7) == 1 && Go::go(&own, 7) == 2);
+}
+
+// ---- The bound says what a value built for it is ----
+
+type trait Measures<T> { measure(&this) -> T; }
+type struct Held<T> { value: T; static new(value: T) -> Held<T> { return Held::<T> { value: value }; } }
+implement<T> trait Measures<T> for struct Held<T> where T: Copy { measure(&this) -> T { return this.value; } }
+type struct Scale<K> { factor: K; apply<R>(&this, source: R) -> K where R: Measures<K>, K: Copy { return source.measure(); } }
+
+function built_for_a_bound() -> void {
+    mut map: BTreeMap<i64, i64> = BTreeMap::new();
+    for (mut key: i64 = 0; key < 40; key += 1) { map.insert(key, key * 2); }
+    mut count: i64 = 0;
+    for (_ in map.range(10..20)) { count += 1; }
+    check("a range of the map's keys", count == 10);
+    const scale: Scale<i64> = Scale::<i64> { factor: 3 };
+    check("a generic type's own value", scale.apply(Held::new(5000000000)) == 5000000000);
+}
+
+// ---- What is made where it is used ----
+
+type trait Graded<K> { graded(&this, by: K) -> i64; level(&this) -> i64; }
+type struct Gauge { n: i64; }
+implement<K> trait Graded<K> for struct Gauge where K: Copy {
+    graded(&this, by: K) -> i64 { return this.n + sizeof(K) as i64; }
+    level(&this) -> i64 { return this.n; }
+}
+
+type struct Paired<S> { source: S; value: i32; }
+type trait Source {
+    value(&this) -> i32;
+    paired(this) -> Paired<This> { const value: i32 = this.value(); return Paired::<This> { source: this, value: value }; }
+}
+implement trait Source for Plain { value(&this) -> i32 { return this.n; } }
+
+// ---- A parameter only a bound says ----
+
+type struct Countdown { from: u8; }
+implement trait Iterator<u8> for struct Countdown {
+    next(mut &this) -> Option<u8> { if (this.from == 0) { return Option::None; } this.from -= 1; return Option::Some(this.from + 1); }
+}
+type struct Through<I> { inner: I; }
+implement<I, T> trait Iterator<T> for struct Through<I> where I: Iterator<T> { next(mut &this) -> Option<T> { return this.inner.next(); } }
+
+// ---- A variadic method ----
+
+type struct Log {
+    prefix: string;
+    static emit(fmt: string, args...) -> void { libc::vprintf(fmt, args); }
+    line(&this, fmt: string, args...) -> void { libc::printf("%s", this.prefix); libc::vprintf(fmt, args); }
+}
+
+// ---- Alternatives that bind ----
+
+type enum Either<T> { Front(T, i8); Back(i8, T); }
+function either<T>(value: Either<T>) -> T { return match (value) { Either::Front(x, _) | Either::Back(_, x) => { x } }; }
+
+function main() -> i32 {
+    bounds_of_each_copy();
+    const w: Wrap<i32> = Wrap { v: 3 };
+    check("a bound on the type itself", described(&w) == 49);
+    const f: (i32) -> i32 = twice;
+    check("a value called through its bound", lent(&f) == 10 && pointed(&f) == 6);
+    mut store: Store = Store { values: [1, 2, 3, 4] };
+    assign_through(&store, 7);
+    check("an element of a bounded view", store.values[2] == 7);
+    chosen_by_arguments();
+    built_for_a_bound();
+    const gauge: Gauge = Gauge { n: 4 };
+    check("a method that names no lent parameter", gauge.level() + gauge.graded(1 as i64) == 16);
+    const paired: Paired<Plain> = Plain { n: 6 }.paired();
+    check("a default that gives its type inside another", paired.value + paired.source.n == 12);
+    mut through: Through<Countdown> = Through { inner: Countdown { from: 3 } };
+    check("a default whose element a bound says", through.max().unwrap() == 3);
+    const front: i32 = either(Either::Front(41, 1));
+    const back: i64 = either(Either::Back(2, 4200000000));
+    check("alternatives of a generic enum", front == 41 && back == 4200000000);
+    Log::emit("static %d %s\n", 42, "forwarded");
+    const log: Log = Log { prefix: "[log] " };
+    log.line("instance %d+%d\n", 3, 4);
+    libc::printf("%d wrong\n", FAILED);
+    return FAILED;
+}

@@ -16,6 +16,7 @@ import compiler::hir::ids::{ HirTypeId, OwnerId };
 import compiler::hir::item::{ HirBound, HirItemKind, HirSignature };
 import compiler::hir::program::{ HirOwner, HirProgram };
 import compiler::hir::types::{ HirPath, HirTypeKind };
+import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId, ResBase };
 import compiler::types::{ TypeKind };
 import compiler::types::generic_registry::{ CallableBound, HeadBound, TemplateEntry, TemplateKind };
@@ -26,6 +27,16 @@ import compiler::types::resolver::{ ResolutionContext };
 import compiler::types::substitution::{ TypeSubstitution };
 import compiler::types::trait_checker::{ TraitChecker };
 import compiler::types::type_ref::{ TypeRef };
+
+/// What a where-clause asks that the types its parameters stand for do not
+/// meet.
+type enum UnmetClause {
+    /// A type that does not have a trait, as the bound at a place names it.
+    Trait(TypeRef, DefId, string, SourceSpan);
+    /// A type, given for the parameter shown, that is not called with a
+    /// signature the bound at a place asks for.
+    Callable(string, TypeRef, TypeRef, SourceSpan);
+}
 
 type struct TypeBounds {
     ctx:     mut CompilationContext*;
@@ -166,7 +177,7 @@ type struct TypeBounds {
         const type_shown: string = this.ctx.type_resolver.message_display(template.base_type);
         const shown: string = this.ctx.type_resolver.message_display(instance);
         const bounds: [HeadBound] = this.ctx.type_resolver.written_bounds(this.program, holder, &scope);
-        match (this.first_unmet(&bounds, &known)) {
+        match (this.first_unmet(holder.item.definition, &bounds, &known)) {
             Option::Some(i) => {
                 const subject: TypeRef = this.subject_at(bounds[i].subject, &known);
                 return Option::Some(this.checker.trait_bound_of_instance(subject, bounds[i].definition,
@@ -186,20 +197,52 @@ type struct TypeBounds {
 
     /// Whether what `bindings` gives the parameters of the declaration
     /// `declared` meets its where-clause.
-    are_met(&this, declared: OwnerId, bindings: &TypeSubstitution) -> boolean {
+    are_met(&this, declared: OwnerId, bindings: &TypeSubstitution) -> boolean { return this.unmet_of(declared, bindings).is_none(); }
+
+    /// The first of the where-clause of the declaration `declared` that what
+    /// `bindings` gives its parameters does not meet.
+    unmet_of(&this, declared: OwnerId, bindings: &TypeSubstitution) -> Option<UnmetClause> {
         const holder: &HirOwner = this.program.owner(declared);
-        if (holder.item.bounds().is_empty()) { return true; }
+        if (holder.item.bounds().is_empty()) { return Option::None; }
         mut known: HeadUnifier = HeadUnifier::selecting(this.ctx.type_arena, &bindings.params);
         for (mut i: i64 = 0; i < bindings.params.length(); i++) { known.bindings.add(bindings.params[i], bindings.replacements[i]); }
         const scope: ResolutionContext = ItemScope::of(this.ctx, this.program, declared);
         const bounds: [HeadBound] = this.ctx.type_resolver.written_bounds(this.program, holder, &scope);
-        return this.first_unmet(&bounds, &known).is_none() && this.first_uncallable(&this.callable_bounds(holder, &scope), &known).is_none();
+        match (this.first_unmet(holder.item.definition, &bounds, &known)) {
+            Option::Some(i) => {
+                const subject: TypeRef = this.subject_at(bounds[i].subject, &known);
+                return Option::Some(UnmetClause::Trait(subject, bounds[i].definition,
+                    this.ctx.type_resolver.bound_shown(this.program, &bounds[i], &known, subject), bounds[i].trait_span));
+            }
+            Option::None    => { }
+        }
+        const callable: [CallableBound] = this.callable_bounds(holder, &scope);
+        return match (this.first_uncallable(&callable, &known)) {
+            Option::Some(i) => {
+                Option::Some(UnmetClause::Callable(this.ctx.type_resolver.message_display(callable[i].subject), this.subject_at(callable[i].subject, &known),
+                    this.subject_at(callable[i].signature, &known), callable[i].span))
+            }
+            Option::None    => { Option::None }
+        };
     }
 
-    /// The position in `bounds` of the first that `known` does not meet.
-    private first_unmet(&this, bounds: &[HeadBound], known: &HeadUnifier) -> Option<i64> {
+    /// Whether `function_`, whose bound asks for `trait_def`, takes a value
+    /// that borrows from the frame it was made in: what a thread that a scope
+    /// spawned borrows outlives it.
+    static admits_borrows(ctx: mut CompilationContext*, function_: DefId, trait_def: DefId) -> boolean {
+        const scope: DefId = ctx.generic_registry.wellknown(LangItem::ThreadScope);
+        return scope.is_valid() && ctx.defs.parent_of(function_) == scope
+            && (trait_def == ctx.generic_registry.wellknown(LangItem::Send) || trait_def == ctx.generic_registry.wellknown(LangItem::Sync));
+    }
+
+    /// The position in `bounds`, those of `declared`, of the first that
+    /// `known` does not meet.
+    private first_unmet(&this, declared: DefId, bounds: &[HeadBound], known: &HeadUnifier) -> Option<i64> {
         for (mut i: i64 = 0; i < bounds.length(); i++) {
-            if (!this.is_met(&bounds[i], known, this.subject_at(bounds[i].subject, known))) { return Option::Some(i); }
+            const subject: TypeRef = this.subject_at(bounds[i].subject, known);
+            const is_met: boolean = if (TypeBounds::admits_borrows(this.ctx, declared, bounds[i].definition)) { this.checker.thread_safe_structurally(subject) }
+                else { this.is_met(&bounds[i], known, subject) };
+            if (!is_met) { return Option::Some(i); }
         }
         return Option::None;
     }

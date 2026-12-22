@@ -7,12 +7,13 @@ namespace compiler::mir::instances;
 
 import compiler::ast::declaration::{ ReceiverForm };
 import compiler::codegen::module_contents::{ ObjectTable };
-import compiler::declarations::{ InstanceTypes };
+import compiler::declarations::{ InstanceTypes, TypeBounds, UnmetClause };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::hir::{ HirItem, HirItemKind, HirSignature, OwnerId };
+import compiler::hir::{ HirItem, HirItemKind, HirProgram, HirSignature, OwnerId };
 import compiler::hir::directive::{ HirDirective };
 import compiler::mir::array_methods::{ ArrayMethod };
+import compiler::mir::instance_refusals::{ InstanceRefusals };
 import compiler::mir::instruction::{ MirCallee, MirFunction };
 import compiler::mir::whole_instances::{ MetInstance };
 import compiler::modules::module_graph::{ ModulePath };
@@ -93,6 +94,8 @@ private:
     /// The entry of each instance, by its function and the types it is at.
     entries:   HashMap<u64, OverloadId>;
     waiting:   [MirInstance];
+    /// The instances whose types do not meet a where-clause.
+    unmet:     HashSet<u64>;
     refused:   boolean;
     /// The types released and the trait objects made so far.
     asked:     HashSet<u64>;
@@ -104,7 +107,7 @@ public:
         const program: ThirProgram* = ctx.thir_program;
         return MirInstances {
             ctx: ctx, program: program, functions: FunctionInstances::new(ctx, &program.program, &program.heads), depth: 0,
-            entries: HashMap::<u64, OverloadId>::new(), waiting: [], refused: false, asked: HashSet::<u64>::new(),
+            entries: HashMap::<u64, OverloadId>::new(), waiting: [], unmet: HashSet::<u64>::new(), refused: false, asked: HashSet::<u64>::new(),
             judged: HashSet::<u64>::new(), unusable: HashSet::<u64>::new(), met: [], completed: 0, placed: [], tables: [], named: [],
         };
     }
@@ -133,8 +136,8 @@ public:
     /// The entry of the function `used`, at types known where it is written.
     entry_at(mut &this, used: &ThirFunctionUse) -> OverloadId {
         match (used.as_declared()) {
-            Option::Some(entry) if (!this.ctx.decl_index.is_of_instance(entry, this.ctx.type_arena)) => { return entry; }
-            _                                                                                         => { }
+            Option::Some(entry) if (!this.is_made_where_used(entry)) => { return entry; }
+            _                                                        => { }
         }
         return match (this.functions.chosen(used.called, used.owner, &used.trait_arguments, &used.arguments, &used.lent)) {
             Option::Some(UsedFunction::Function(found)) => { this.entry_of(&found, &[]) }
@@ -151,13 +154,16 @@ public:
         const closures: [TypeRef] = types.closures_given(this.program, used, arguments);
         if (closures.is_empty()) {
             match (used.as_declared()) {
-                Option::Some(entry) if (!this.ctx.decl_index.is_of_instance(entry, this.ctx.type_arena)) => { return MirCallee::Function(MirFunction::Declared(entry)); }
-                _ => { }
+                Option::Some(entry) if (!this.is_made_where_used(entry)) => { return MirCallee::Function(MirFunction::Declared(entry)); }
+                _                                                        => { }
             }
         }
         const entry: OverloadId = match (this.functions.used_in(types, used)) {
             Option::Some(UsedFunction::OfTable(declaring, slot)) => { return MirCallee::Object(declaring, slot); }
-            Option::Some(UsedFunction::Function(found))          => { this.entry_of(&found, &closures) }
+            Option::Some(UsedFunction::Function(found))          => {
+                this.judge_bounds(&found, &closures, span);
+                this.entry_of(&found, &closures)
+            }
             Option::Some(UsedFunction::OfElements(found, array)) => { this.entry_of_array(&found, array) }
             Option::None                                         => {
                 this.ctx.ice_at("a function nothing gives at the types it is used at", span);
@@ -167,6 +173,25 @@ public:
         return MirCallee::Function(MirFunction::Declared(entry));
     }
 
+    /// Whether the function `entry` is defined by what uses it: a method of
+    /// one instance of a generic type; one of an implementation with type
+    /// parameters, which a method that names none of them is called without;
+    /// and one a type takes from its trait that is not made for every type.
+    private is_made_where_used(&this, entry: OverloadId) -> boolean {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const index: DeclarationIndex* = this.ctx.decl_index;
+        if (index.is_of_instance(entry, arena) || index.is_of_generic(entry, arena)) { return true; }
+        return match (index.method_subject(entry)) {
+            Option::Some(subject) if (index.entry_trait(entry).is_valid()) => {
+                match (this.program.program.owner_of(this.ctx.defs.table_key(index.entry_definition(entry)))) {
+                    Option::Some(written) => { this.functions.trait_declaring(written).is_some() && !this.is_made_unasked(written, subject.written_for) }
+                    Option::None          => { false }
+                }
+            }
+            _ => { false }
+        };
+    }
+
     /// The entry of `found`, its parameters declared functions given
     /// `closures`: made, with its body left to build, the first time.
     entry_of(mut &this, found: &FunctionInstance, closures: &[TypeRef]) -> OverloadId {
@@ -174,7 +199,7 @@ public:
         const is_written: boolean = found.arguments.is_empty() && closures.is_empty();
         const declared: OverloadId = this.ctx.decl_index.entry_of_def(definition);
         const is_whole: boolean = is_written && found.bindings.params.is_empty() && declared.is_valid();
-        if (is_whole && !this.ctx.decl_index.is_of_instance(declared, this.ctx.type_arena)) { return declared; }
+        if (is_whole && !this.is_made_where_used(declared)) { return declared; }
         const key: u64 = this.key_of(found, closures);
         match (this.entries.get(&key)) {
             Option::Some(entry) => { return entry; }
@@ -184,7 +209,7 @@ public:
         // from its traits as they are written.
         mut given: OverloadId = if (is_whole) { declared } else { OverloadId::invalid() };
         if (is_written && !declared.is_valid()) { given = this.copy_on(found, definition); }
-        const is_shared: boolean = !given.is_valid() || this.ctx.type_arena.is_whole_instance(found.owner);
+        const is_shared: boolean = !given.is_valid() || this.is_made_where_used(given) || this.ctx.type_arena.is_whole_instance(found.owner);
         const body: ThirBody* = this.program.body_of(found.function);
         if (body == null) {
             const entry: OverloadId = if (given.is_valid()) { given } else { this.register(found, closures, &this.declared_signature(found)) };
@@ -197,8 +222,9 @@ public:
         const entry: OverloadId = if (given.is_valid()) { given } else { this.register(found, closures, &MirInstances::signature_of(&types, this.ctx.decl_index.is_caller_located(definition))) };
         this.entries.insert(key, entry);
         types.owner = BodyOwner::Function(entry);
-        // A method of a type that is refused has nothing to run on.
-        if (found.owner.is_valid() && !this.judge_type(found.owner)) { return entry; }
+        // A method of a type that is refused has nothing to run on, and the
+        // body of one refused itself relies on what its types do not have.
+        if (this.unmet.contains(&key) || (found.owner.is_valid() && !this.judge_type(found.owner))) { return entry; }
         this.place(found, entry, is_shared);
         this.wait(InstanceSource::Written(types), this.module_of(found), definition);
         return entry;
@@ -294,6 +320,34 @@ private:
             return;
         }
         this.refuse_endless_chain(definition, definition);
+    }
+
+    /// Refuse the use at `span` of `found`, given `closures`, where its types
+    /// do not meet its where-clause or that of the implementation it is
+    /// written in.  Each instance is judged where it is first used.
+    judge_bounds(mut &this, found: &FunctionInstance, closures: &[TypeRef], span: SourceSpan) -> void {
+        if (found.bindings.params.is_empty()) { return; }
+        const key: u64 = this.key_of(found, closures);
+        if (this.entries.contains_key(&key)) { return; }
+        const program: &HirProgram = &this.program.program;
+        const bounds: TypeBounds = TypeBounds::of(this.ctx, program);
+        mut unmet: Option<UnmetClause> = bounds.unmet_of(found.function, &found.bindings);
+        match (program.holder_of(found.function)) {
+            Option::Some(holder) if (unmet.is_none()) => {
+                match (&program.owner(holder).item.kind) {
+                    HirItemKind::Implementation(_) => { unmet = bounds.unmet_of(holder, &found.bindings); }
+                    _                              => { }
+                }
+            }
+            _ => { }
+        }
+        match (unmet) {
+            Option::Some(clause) => {
+                this.unmet.insert(key);
+                InstanceRefusals { ctx: this.ctx }.unmet(&program.owner(found.function).item, &clause, span);
+            }
+            Option::None         => { }
+        }
     }
 
     /// What tells `found` given `closures` from every other instance.

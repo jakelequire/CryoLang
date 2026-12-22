@@ -18,7 +18,7 @@ import compiler::resolver::decl_index::{ MethodSubject, OverloadId };
 import compiler::resolver::res::{ DefId };
 import compiler::types::{ TypeKind };
 import compiler::types::arena::{ TypeArena };
-import compiler::types::generic_registry::{ HeadBound };
+import compiler::types::generic_registry::{ HeadBound, TraitImplHead };
 import compiler::types::head_unifier::{ HeadUnifier };
 import compiler::types::resolver::{ ResolutionContext };
 import compiler::types::trait_checker::{ TraitChecker };
@@ -89,7 +89,7 @@ type struct MethodHeads {
         for (mut i: i64 = 0; i < arguments.length(); i++) { arena.generic_params_in(arguments[i], &variables); }
         // `T` of `implement<I, T> trait Iterator<T> for Adapter<I> where
         // I: Iterator<T>` is what `I` yields.
-        const bounds: [HeadBound] = this.holder_bounds(entry);
+        const bounds: [HeadBound] = this.holder_bounds(entry, subject.written_for, &arguments);
         for (mut i: i64 = 0; i < bounds.length(); i++) {
             for (mut k: i64 = 0; k < bounds[i].associated.length(); k++) { arena.generic_params_in(bounds[i].associated[k], &variables); }
         }
@@ -104,30 +104,46 @@ type struct MethodHeads {
         return Option::Some(unifier);
     }
 
-    /// The where-clause of the implementation that writes the method `entry`;
-    /// empty for one a trait writes.
-    holder_bounds(&this, entry: OverloadId) -> [HeadBound] {
-        return match (this.written_by(entry)) {
+    /// The where-clause of the implementation that has the method `entry`:
+    /// the one that writes it or, for one its trait writes, the one for
+    /// `written_for` with the trait at `arguments`.
+    private holder_bounds(&this, entry: OverloadId, written_for: TypeRef, arguments: &[TypeRef]) -> [HeadBound] {
+        mut bounds: [HeadBound] = [];
+        match (this.written_by(entry)) {
             Option::Some(holder) => {
                 const scope: ResolutionContext = ItemScope::within(this.ctx, this.program, holder);
-                this.ctx.type_resolver.written_bounds(this.program, this.program.owner(holder), &scope)
+                bounds = this.ctx.type_resolver.written_bounds(this.program, this.program.owner(holder), &scope);
             }
-            Option::None         => { [] }
-        };
+            Option::None         => {
+                const heads: [const TraitImplHead*] = this.ctx.generic_registry.recorded_candidates(this.ctx.decl_index.entry_trait(entry), written_for);
+                for (mut i: i64 = 0; i < heads.length(); i++) {
+                    match (&heads[i].terms) {
+                        Option::Some(terms) if (terms.subject == written_for && terms.trait_arguments == *arguments) => {
+                            for (mut k: i64 = 0; k < terms.bounds.length(); k++) { bounds.push(terms.bounds[k].same()); }
+                        }
+                        _ => { }
+                    }
+                }
+            }
+        }
+        return bounds;
     }
 
     /// The parameters the implementation that writes the method `entry`
     /// lends it: those only its trait's arguments name, which `seen`, what
-    /// the others stand for, leaves open.  A default its trait writes is lent
-    /// none.
+    /// the others stand for, leaves open, and of them the ones its signature
+    /// names, as one its body names it must.  A default its trait writes is
+    /// lent none.
     lent_parameters(&this, entry: OverloadId, seen: &HeadUnifier) -> [TypeRef] {
         mut lent: [TypeRef] = [];
         if (this.written_by(entry).is_none()) { return lent; }
         mut named: [TypeRef] = [];
         const arguments: [TypeRef] = this.head_arguments(entry);
         for (mut i: i64 = 0; i < arguments.length(); i++) { this.ctx.type_arena.generic_params_in(arguments[i], &named); }
+        mut used: [TypeRef] = [];
+        this.ctx.type_arena.generic_params_in(this.ctx.decl_index.entry_signature(entry), &used);
         for (mut i: i64 = 0; i < named.length(); i++) {
-            if (!lent.contains(&named[i]) && !seen.bindings.get(named[i]).is_valid()) { lent.push(named[i]); }
+            if (used.contains(&named[i]) && !lent.contains(&named[i]) && !seen.bindings.get(named[i]).is_valid()) { lent.push(named[i]); }
         }
         return lent;
     }

@@ -770,8 +770,7 @@ type struct CallResolver {
         const primary_span: SourceSpan = if (member.member_span.has_location()) { member.member_span } else { member_e.span };
         mut diag: Diagnostic = this.binding.bound_refusals().no_member(member.member, this.arena.format_generic_param(param), bounded, primary_span);
         if (this.is_explicit_drop_call(call)) {
-            diag = diag.help(fmt::format("use `std::core::pointer::drop_in_place(%s)`",
-                this.pointer_to_receiver_text(member.object)));
+            diag = this.binding.bound_refusals().with_release(diag, this.pointer_to_receiver_text(member.object));
         } else {
             diag = this.with_member_bound_fix(diag, member.member, param);
         }
@@ -794,17 +793,16 @@ type struct CallResolver {
 
     /// The pointer to a destructor call's receiver, as the writer would spell
     /// it: the operand of `(*q).drop()`, the address of `x` in `x.drop()`.
-    /// A receiver that is not a name or a field path reads `p`.
+    /// Empty for a receiver that is not a name or a field path.
     pointer_to_receiver_text(&this, recv: ExpressionNode*) -> string {
         const u: UnaryExpr* = ExpressionNode::unary_of(recv);
         if (u != null) {
             if (u.op.kind == TokenType::Star) {
-                const inner: string = this.place_text(u.operand);
-                return if (inner.length() > 0) { inner } else { "p" };
+                return this.place_text(u.operand);
             }
         }
         const place: string = this.place_text(recv);
-        return if (place.length() > 0) { fmt::format("&%s", place).into_raw() } else { "p" };
+        return if (place.length() > 0) { fmt::format("&%s", place).into_raw() } else { "" };
     }
 
     /// A name or a field path as written (`q`, `this.slot`); empty for any
@@ -1592,37 +1590,14 @@ type struct CallResolver {
     /// fix writing one from the call: its arguments' types, and the type the
     /// call's context expects back (`void` when none does).
     refuse_call_of_unbounded_parameter(mut &this, call: CallExpr*, param: GenericParamType*, found: TypeRef) -> void {
-        const shown: string = this.ctx.type_resolver.message_display(found);
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0213_NON_CALLABLE,
-            fmt::format("expected function, found `%s`", shown));
-        d = d.at_with_label(call.callee.span, "call expression requires function");
-        d = d.with_note(fmt::format(
-            "a value of a type parameter is called only through a callable bound on it, `%s: (Args) -> Ret`", shown));
-        // The bound's signature is what the call shows: each argument's
-        // type, and the type the call is expected to have.  A part the call
-        // does not settle - an argument typed only by its literal's default,
-        // or a return nothing expects - is a placeholder for the author.
-        mut signature: string = "(";
-        mut settled: boolean = true;
+        // An argument typed only by its literal's default settles nothing.
+        mut arguments: [TypeRef] = [];
         for (mut i: i64 = 0; i < call.arguments.length(); i++) {
-            if (i > 0) { signature = signature + ", "; }
             const arg: ExpressionNode* = call.arguments[i];
-            if (arg != null && arg.resolved_type.is_valid() && !this.binding.method_arg_is_polymorphic_literal(arg)) {
-                signature = signature + this.ctx.type_resolver.message_display(arg.resolved_type);
-            } else {
-                signature = signature + "...";
-                settled = false;
-            }
+            arguments.push(if (arg != null && !this.binding.method_arg_is_polymorphic_literal(arg)) { arg.resolved_type } else { TypeRef::invalid() });
         }
-        signature = signature + ") -> ";
-        if (this.state.expected_type.is_valid()) {
-            signature = signature + this.ctx.type_resolver.message_display(this.state.expected_type);
-        } else {
-            signature = signature + "...";
-            settled = false;
-        }
-        this.ctx.emit_diagnostic(this.binding.with_bound_fix(d, param, shown, signature,
-            if (settled) { Applicability::MachineApplicable } else { Applicability::HasPlaceholders }));
+        this.ctx.emit_diagnostic(this.binding.bound_refusals().not_callable(this.ctx.type_resolver.message_display(found), call.callee.span, &arguments,
+            this.state.expected_type, &this.binding.bound_place(param)));
     }
 
     /// The signature a value of type `ty` is called with: a function type's
