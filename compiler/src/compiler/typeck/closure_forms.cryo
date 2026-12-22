@@ -1,0 +1,226 @@
+/// The functions that are given closures where they declare functions, each
+/// checked once more for them.
+///
+/// A parameter of a function type holds a function pointer, with no room for
+/// what a closure captures, and what a body may do with the two differs: a
+/// closure that owns something is moved and released, and no place of a
+/// function type holds one.  So one given a closure is another form of the
+/// function, written by the same source: a type parameter stands for each
+/// closure and is called by the signature its parameter is declared with.
+/// The form has one body, and each closure given to it is an instance of
+/// that, as for any function with type parameters.
+
+namespace compiler::typeck::closure_forms;
+
+import compiler::declarations::{ ItemScope };
+import compiler::declarations::opaque_results::{ OpaqueResult };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::{ HirExpressionId, HirItemKind, HirOwner, HirProgram, HirSignature, OwnerId };
+import compiler::resolver::{ DefId, LangItem, OverloadId };
+import compiler::typeck::{ BodyChecker, CalledFunction, TypeckResults };
+import compiler::typeck::calls::{ NamedFunction };
+import compiler::types::{ HeadBound, TypeKind, TypeRef };
+import compiler::types::checker::{ TypeChecker };
+import compiler::types::compound::{ FunctionType };
+import compiler::types::generic::{ GenericParamType };
+import compiler::diag::source_span::{ SourceSpan };
+
+/// What a parameter of a function takes in one form of it.
+type enum ParameterTaken with [Eq] {
+    /// A value of the type it is declared with.
+    AsDeclared;
+    /// A closure that is `Copy`.
+    CopiedClosure;
+    OwnedClosure;
+}
+
+/// A function as it is where some of its parameters are given closures.
+type struct ClosureForm {
+    function:   OwnerId;
+    taken:      [ParameterTaken];
+    /// The type parameter each parameter given a closure is of; invalid for
+    /// any other parameter.
+    parameters: [TypeRef];
+    /// The check of its body; none for one that is not checked, its function
+    /// being refused as it is written.
+    results:    Option<TypeckResults>;
+}
+
+type struct ClosureForms {
+private:
+    forms: [ClosureForm];
+
+public:
+    static new() -> ClosureForms { return ClosureForms { forms: [] }; }
+
+    count(&this) -> u32 { return this.forms.length() as u32; }
+
+    at(&this, form: u32) -> &ClosureForm { return &this.forms[form as i64]; }
+
+    /// The form of `function` that takes what `taken` says; none before one
+    /// is asked for.
+    find(&this, function_: OwnerId, taken: &[ParameterTaken]) -> Option<u32> {
+        for (mut i: u32 = 0; i < this.count(); i++) {
+            if (this.at(i).function == function_ && this.at(i).taken == *taken) { return Option::Some(i); }
+        }
+        return Option::None;
+    }
+
+    add(mut &this, form: ClosureForm) -> u32 {
+        this.forms.push(form);
+        return this.count() - 1;
+    }
+
+    /// Keep `results`, the check of the body of `form`.
+    decide(mut &this, form: u32, results: TypeckResults) -> void { this.forms[form as i64].results = Option::Some(results); }
+}
+
+/// What a call calls, by the closures among its arguments.
+type enum FormCalled {
+    /// The function as it is declared: none is given where it declares a
+    /// function, or what is given is refused.
+    AsDeclared;
+    Form(u32);
+    /// The check does not type the call yet.
+    Waits;
+}
+
+implement struct BodyChecker {
+    /// What a call of the function at `position` of `named`, written `name`,
+    /// with `arguments` of the types `given` calls.  A function of this
+    /// module takes a closure in a form of its own; one whose body is not
+    /// here takes a function pointer, and is refused it.  The other front end
+    /// copies none for a closure called by another signature than the
+    /// parameter's.
+    form_called(&this, named: &NamedFunction, position: i64, name: string, arguments: &[HirExpressionId], given: &[TypeRef]) -> FormCalled {
+        const wanted: &[TypeRef] = &this.signature_rules().function(named.signatures[position]).param_types;
+        if (!this.passes_closure_as_function(given, wanted)) { return FormCalled::AsDeclared; }
+        const called: [TypeRef] = this.called_types(given);
+        mut taken: [ParameterTaken] = [];
+        for (mut i: i64 = 0; i < wanted.length(); i++) {
+            mut takes: ParameterTaken = ParameterTaken::AsDeclared;
+            if (this.ctx.type_arena.kind_of(wanted[i]) == TypeKind::Function && this.closures().is_closure(given[i])) {
+                if (called[i] != wanted[i]) { return FormCalled::Waits; }
+                takes = if (this.results.is_copied(this.ctx, given[i])) { ParameterTaken::CopiedClosure } else { ParameterTaken::OwnedClosure };
+            }
+            taken.push(takes);
+        }
+        const definition: DefId = this.ctx.decl_index.entry_definition(named.entries[position]);
+        match (this.heads().owner_defining(definition)) {
+            Option::Some(declared) if (declared.body.is_some() && this.ctx.declaring_module(definition) == this.ctx.unit_module) => {
+                match (&declared.item.kind) {
+                    HirItemKind::Function(signature) => {
+                        // What one of these gives may hold the closure.
+                        if (signature.is_async || OpaqueResult::is_written(declared, &signature)) { return FormCalled::Waits; }
+                        return FormCalled::Form(this.form_of(declared, &signature, wanted, taken));
+                    }
+                    _ => { }
+                }
+            }
+            _ => { }
+        }
+        this.refuse_passed(arguments, given, wanted, f"`{name}` (declared in another module)".into_raw());
+        return FormCalled::AsDeclared;
+    }
+
+    /// The form of the function `declared` that takes what `taken` says, its
+    /// parameters declared with the types `wanted`.
+    private form_of(&this, declared: &HirOwner, signature: &HirSignature, wanted: &[TypeRef], taken: [ParameterTaken]) -> u32 {
+        const forms: mut &ClosureForms = &this.ctx.closure_forms;
+        match (forms.find(declared.id, &taken)) {
+            Option::Some(known) => { return known; }
+            Option::None        => { }
+        }
+        mut parameters: [TypeRef] = [];
+        for (mut i: i64 = 0; i < taken.length(); i++) {
+            if (taken[i] == ParameterTaken::AsDeclared) { parameters.push(TypeRef::invalid()); continue; }
+            const name: string = this.ctx.resolve_str(declared.local(signature.parameters[i].local).name);
+            parameters.push(this.ctx.type_arena.closure_parameter(this.ctx.resolver.alloc_synthetic_binding(), this.ctx.intern(f"closure given as {name}".into_raw()), wanted[i]));
+        }
+        return forms.add(ClosureForm { function: declared.id, taken: taken, parameters: parameters, results: Option::None });
+    }
+
+    /// What each parameter of what `called` calls takes, those of the
+    /// function being declared `wanted`: the closure among `given`, where it
+    /// is given one.
+    parameters_of(&this, called: FormCalled, wanted: &[TypeRef], given: &[TypeRef]) -> [TypeRef] {
+        mut types: [TypeRef] = [];
+        types.append(wanted);
+        match (called) {
+            FormCalled::Form(form) => {
+                const parameters: &[TypeRef] = &this.ctx.closure_forms.at(form).parameters;
+                for (mut i: i64 = 0; i < parameters.length(); i++) { if (parameters[i].is_valid()) { types[i] = given[i]; } }
+            }
+            _ => { }
+        }
+        return types;
+    }
+
+    /// Record that `callee` is what `called` says of the function `entry`,
+    /// given arguments of the types `given`; what the call `id` of it gives.
+    called_form(mut &this, id: HirExpressionId, callee: HirExpressionId, entry: OverloadId, called: FormCalled, given: &[TypeRef]) -> TypeRef {
+        const form: u32 = match (called) {
+            FormCalled::Form(chosen) => { chosen }
+            _                        => { return this.called(id, callee, entry); }
+        };
+        const declared: FunctionType* = this.signature_rules().function(this.ctx.decl_index.entry_signature(entry));
+        const parameters: &[TypeRef] = &this.ctx.closure_forms.at(form).parameters;
+        mut closures: [TypeRef] = [];
+        for (mut i: i64 = 0; i < parameters.length(); i++) { if (parameters[i].is_valid()) { closures.push(given[i]); } }
+        this.results.functions.insert(callee.index, CalledFunction::GivenClosures(entry, form));
+        this.results.arguments.insert(callee.index, closures);
+        this.results.expressions[callee.index as i64] =
+            this.ctx.type_arena.get_function(declared.return_type, this.parameters_of(called, &declared.param_types, given), declared.is_variadic);
+        return declared.return_type;
+    }
+
+    // ---- The body of a form ----
+
+    /// Check the body of each form asked for, and of those these ask for.
+    /// One of a function `checked` refuses would be refused for the same.
+    static forms(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, checked: &[TypeckResults]) -> void {
+        for (mut form: u32 = 0; form < ctx.closure_forms.count(); form++) {
+            const id: OwnerId = ctx.closure_forms.at(form).function;
+            const owner: &HirOwner = program.owner(id);
+            if (BodyChecker::is_refused(checked, id)) { continue; }
+            match (&owner.item.kind) {
+                HirItemKind::Function(signature) => {
+                    ctx.switch_to_module(ctx.module_graph.find_module_index(ctx.declaring_module(owner.item.definition)));
+                    const results: TypeckResults = BodyChecker::of_function(ctx, program, checker, id, &ItemScope::within(ctx, program, id), &signature,
+                        owner.body.unwrap(), Option::Some(form));
+                    ctx.closure_forms.decide(form, results);
+                }
+                _ => { }
+            }
+        }
+    }
+
+    private static is_refused(checked: &[TypeckResults], id: OwnerId) -> boolean {
+        for (mut i: i64 = 0; i < checked.length(); i++) { if (checked[i].owner == id) { return checked[i].is_refused; } }
+        return false;
+    }
+
+    /// Let the types of the body name the type parameters of `form`, and give
+    /// each parameter of `signature` that is given a closure the one it is of.
+    take_closures(mut &this, signature: &HirSignature, form: u32) -> void {
+        const parameters: &[TypeRef] = &this.ctx.closure_forms.at(form).parameters;
+        for (mut i: i64 = 0; i < parameters.length(); i++) {
+            if (!parameters[i].is_valid()) { continue; }
+            const parameter: GenericParamType* = this.ctx.type_arena.generic_param_or_null(parameters[i]);
+            this.scope.add_binding(parameter.param_sym, parameter.param_name, parameters[i]);
+            this.results.locals[signature.parameters[i].local.index as i64] = parameters[i];
+        }
+    }
+
+    /// Say that the closures `form` takes as `Copy` are.
+    bound_copied_closures(mut &this, form: u32) -> void {
+        const taken: &ClosureForm = this.ctx.closure_forms.at(form);
+        for (mut i: i64 = 0; i < taken.parameters.length(); i++) {
+            if (taken.taken[i] != ParameterTaken::CopiedClosure) { continue; }
+            this.results.bounds.push(HeadBound {
+                subject: taken.parameters[i], definition: this.ctx.generic_registry.wellknown(LangItem::Copy), trait_arguments: [], associated: [],
+                span: SourceSpan::none(), trait_span: SourceSpan::none(),
+            });
+        }
+    }
+}

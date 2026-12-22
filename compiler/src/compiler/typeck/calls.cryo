@@ -23,8 +23,8 @@ import compiler::resolver::lang_item::{ LangItem };
 import compiler::resolver::res::{ DefId, ResBase };
 import compiler::thir::expression::{ BorrowOrigin };
 import compiler::typeck::{
-    Adjustment, AdjustmentStep, ArgumentFit, BodyChecker, CallRefusals, CalledFunction, Coercion, ConstantReading, FormatArgument, FormatCheck,
-    GenericFunction, PlaceAccess, ReadOnlyCause, SignatureRules, TypeArguments, WrittenCall,
+    Adjustment, AdjustmentStep, ArgumentFit, BodyChecker, CallRefusals, CalledFunction, Coercion, ConstantReading, FormCalled, FormatArgument,
+    FormatCheck, GenericFunction, PlaceAccess, ReadOnlyCause, SignatureRules, TypeArguments, WrittenCall,
 };
 import compiler::types::{ RefMutability, TypeKind };
 import compiler::types::arena::{ TypeArena };
@@ -417,9 +417,14 @@ implement struct BodyChecker {
         if (named.entries.length() == 1) {
             const only: FunctionType* = rules.function(named.signatures[0]);
             if (!this.calls().count(&call, fmt::format("function `%s`", name).into_raw(), only)) {
-                if (!this.copied_for_closures(named, 0, name, arguments, &given)) { return this.wait(id, "call with a closure"); }
-                this.give_arguments(arguments, &given, &only.param_types);
+                const form: FormCalled = this.form_called(named, 0, name, arguments, &given);
+                match (form) {
+                    FormCalled::Waits => { return this.wait(id, "call with a closure"); }
+                    _                 => { }
+                }
+                this.give_arguments(arguments, &given, &this.parameters_of(form, &only.param_types, &given));
                 if (only.is_variadic) { this.refuse_unreadable(arguments, &given, only.param_types.length()); }
+                return this.called_form(id, callee, named.entries[0], form, &given);
             }
             return this.called(id, callee, named.entries[0]);
         }
@@ -436,39 +441,18 @@ implement struct BodyChecker {
             return TypeRef::invalid();
         }
         const chosen: FunctionType* = rules.function(named.signatures[selected]);
-        if (!this.copied_for_closures(named, selected, name, arguments, &given)) { return this.wait(id, "call with a closure"); }
-        this.convert_arguments(arguments, &given, &chosen.param_types);
-        if (chosen.is_variadic) { this.refuse_unreadable(arguments, &given, chosen.param_types.length()); }
-        return this.called(id, callee, named.entries[selected]);
-    }
-
-    /// Whether a call of the function at `position` of `named`, written
-    /// `name`, with `arguments` of the types `given` is decided here where
-    /// one is a closure.  A function of this module is copied for the
-    /// closure; one whose body is not here takes a function pointer, and is
-    /// refused it.  The other front end copies none for a closure called by
-    /// another signature than the parameter's, or in a generic body.
-    private copied_for_closures(&this, named: &NamedFunction, position: i64, name: string, arguments: &[HirExpressionId],
-                                given: &[TypeRef]) -> boolean {
-        const wanted: &[TypeRef] = &this.signature_rules().function(named.signatures[position]).param_types;
-        if (!this.passes_closure_as_function(given, wanted)) { return true; }
-        const called: [TypeRef] = this.called_types(given);
-        for (mut i: i64 = 0; i < wanted.length(); i++) {
-            const takes_function: boolean = this.ctx.type_arena.kind_of(wanted[i]) == TypeKind::Function;
-            if (takes_function && this.closures().is_closure(given[i]) && called[i] != wanted[i]) { return false; }
+        const form: FormCalled = this.form_called(named, selected, name, arguments, &given);
+        match (form) {
+            FormCalled::Waits => { return this.wait(id, "call with a closure"); }
+            _                 => { }
         }
-        const definition: DefId = this.ctx.decl_index.entry_definition(named.entries[position]);
-        const has_body: boolean = match (this.heads().owner_defining(definition)) {
-            Option::Some(declared) => { declared.body.is_some() }
-            Option::None           => { false }
-        };
-        if (has_body && this.ctx.declaring_module(definition) == this.ctx.unit_module) { return !this.is_open; }
-        this.refuse_passed(arguments, given, wanted, f"`{name}` (declared in another module)".into_raw());
-        return true;
+        this.convert_arguments(arguments, &given, &this.parameters_of(form, &chosen.param_types, &given));
+        if (chosen.is_variadic) { this.refuse_unreadable(arguments, &given, chosen.param_types.length()); }
+        return this.called_form(id, callee, named.entries[selected], form, &given);
     }
 
     /// The types `given`, each closure's the function it is called as.
-    private called_types(&this, given: &[TypeRef]) -> [TypeRef] {
+    called_types(&this, given: &[TypeRef]) -> [TypeRef] {
         mut called: [TypeRef] = [];
         for (mut i: i64 = 0; i < given.length(); i++) {
             called.push(if (this.closures().is_closure(given[i])) { this.ctx.type_resolver.call_signature_of(given[i]) } else { given[i] });
@@ -478,7 +462,7 @@ implement struct BodyChecker {
 
     /// Record that `callee` is the function `entry`; what the call `id` of
     /// it gives.
-    private called(mut &this, id: HirExpressionId, callee: HirExpressionId, entry: OverloadId) -> TypeRef {
+    called(mut &this, id: HirExpressionId, callee: HirExpressionId, entry: OverloadId) -> TypeRef {
         const signature: TypeRef = this.ctx.decl_index.entry_signature(entry);
         this.results.functions.insert(callee.index, CalledFunction::Declared(entry));
         this.results.expressions[callee.index as i64] = signature;

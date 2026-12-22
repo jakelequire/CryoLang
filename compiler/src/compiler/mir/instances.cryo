@@ -36,12 +36,11 @@ import std::collections::hashset::{ HashSet };
 import std::core::intrinsics;
 
 /// The function `entry`: the body `source`, where its type parameters stand
-/// for what `bindings` says and its function parameters are given `closures`.
+/// for what `bindings` says.
 type struct InstanceOfWritten {
     entry:    OverloadId;
     source:   ThirBody*;
     bindings: TypeSubstitution;
-    closures: [TypeRef];
 }
 
 /// What the body of an instance is.
@@ -150,7 +149,7 @@ public:
             _                                                        => { }
         }
         return match (this.functions.chosen(used.called, used.owner, &used.trait_arguments, &used.arguments, &used.lent)) {
-            Option::Some(UsedFunction::Function(found)) => { this.entry_of(&found, &[]) }
+            Option::Some(UsedFunction::Function(found)) => { this.entry_of(&found) }
             _                                           => { panic("a function nothing gives at the types it is used at", intrinsics::location()) }
         };
     }
@@ -158,23 +157,19 @@ public:
     /// Whether `asked` is asked about for the first time.
     is_first(mut &this, asked: TypeRef) -> boolean { return this.asked.insert(this.ctx.type_arena.concrete(asked).key()); }
 
-    /// What `used`, named at `span` in `instance`, is there; where it is
-    /// called, `arguments` are the types of what it is given.
-    found_in(mut &this, instance: &MirInstance, used: &ThirFunctionUse, arguments: &[TypeRef], span: SourceSpan) -> UsedCallee {
-        const closures: [TypeRef] = BodyInstance::closures_among(this.ctx, this.program, used, arguments);
-        if (closures.is_empty()) {
-            match (used.as_declared()) {
-                Option::Some(entry) if (!this.is_made_where_used(entry)) => { return UsedCallee::Entry(entry); }
-                _                                                        => { }
-            }
+    /// What `used`, named at `span` in `instance`, is there.
+    found_in(mut &this, instance: &MirInstance, used: &ThirFunctionUse, span: SourceSpan) -> UsedCallee {
+        match (used.as_declared()) {
+            Option::Some(entry) if (!this.is_made_where_used(entry)) => { return UsedCallee::Entry(entry); }
+            _                                                        => { }
         }
         const chosen: Option<UsedFunction> = this.functions.chosen(used.called, instance.settled(used.owner), &instance.all_settled(&used.trait_arguments),
             &instance.all_settled(&used.arguments), &instance.all_settled(&used.lent));
         return UsedCallee::Entry(match (chosen) {
             Option::Some(UsedFunction::OfTable(declaring, slot)) => { return UsedCallee::OfTable(declaring, slot); }
             Option::Some(UsedFunction::Function(found))          => {
-                this.judge_bounds(&found, &closures, span);
-                this.entry_of(&found, &closures)
+                this.judge_bounds(&found, span);
+                this.entry_of(&found)
             }
             Option::Some(UsedFunction::OfElements(found, array)) => { this.entry_of_array(&found, array) }
             Option::None                                         => {
@@ -203,15 +198,15 @@ public:
         };
     }
 
-    /// The entry of `found`, its parameters declared functions given
-    /// `closures`: made, with its body left to build, the first time.
-    entry_of(mut &this, found: &FunctionInstance, closures: &[TypeRef]) -> OverloadId {
+    /// The entry of `found`: made, with its body left to build, the first
+    /// time.
+    entry_of(mut &this, found: &FunctionInstance) -> OverloadId {
         const definition: DefId = this.program.program.owner(found.function).item.definition;
-        const is_written: boolean = found.arguments.is_empty() && closures.is_empty();
+        const is_written: boolean = found.arguments.is_empty();
         const declared: OverloadId = this.ctx.decl_index.entry_of_def(definition);
         const is_whole: boolean = is_written && found.bindings.params.is_empty() && declared.is_valid();
         if (is_whole && !this.is_made_where_used(declared)) { return declared; }
-        const key: u64 = this.key_of(found, closures);
+        const key: u64 = this.key_of(found);
         match (this.entries.get(&key)) {
             Option::Some(entry) => { return entry; }
             Option::None        => { }
@@ -221,25 +216,23 @@ public:
         mut given: OverloadId = if (is_whole) { declared } else { OverloadId::invalid() };
         if (is_written && !declared.is_valid()) { given = this.copy_on(found, definition); }
         const is_shared: boolean = !given.is_valid() || this.is_made_where_used(given) || this.ctx.type_arena.is_whole_instance(found.owner);
-        const body: ThirBody* = this.program.body_of(found.function);
+        const body: ThirBody* = this.program.instance_body(found);
         if (body == null) {
-            const entry: OverloadId = if (given.is_valid()) { given } else { this.register(found, closures, &this.declared_signature(found)) };
+            const entry: OverloadId = if (given.is_valid()) { given } else { this.register(found, &this.declared_signature(found)) };
             this.entries.insert(key, entry);
             // One whose body the check left waiting is defined all the same.
             if (this.program.program.owner(found.function).body.is_some()) { this.place(found, entry, is_shared); }
             return entry;
         }
-        mut types: BodyInstance = BodyInstance::at(this.ctx, body, &found.bindings, closures);
-        const entry: OverloadId = if (given.is_valid()) { given } else { this.register(found, closures, &MirInstances::signature_of(&types, this.ctx.decl_index.is_caller_located(definition))) };
+        mut types: BodyInstance = BodyInstance::at(this.ctx, body, &found.bindings);
+        const entry: OverloadId = if (given.is_valid()) { given } else { this.register(found, &MirInstances::signature_of(&types, this.ctx.decl_index.is_caller_located(definition))) };
         this.entries.insert(key, entry);
         // A method of a type that is refused has nothing to run on, and the
         // body of one refused itself relies on what its types do not have.
         if (this.unmet.contains(&key) || (found.owner.is_valid() && !this.judge_type(found.owner))) { return entry; }
         this.place(found, entry, is_shared);
-        mut given_closures: [TypeRef] = [];
-        given_closures.append(closures);
         const waiting: InstanceOfWritten = InstanceOfWritten {
-            entry: entry, source: body, bindings: TypeSubstitution::from_params(&found.bindings.params, &found.bindings.replacements), closures: given_closures,
+            entry: entry, source: body, bindings: TypeSubstitution::from_params(&found.bindings.params, &found.bindings.replacements),
         };
         this.wait(InstanceSource::Written(waiting), this.module_of(found), definition);
         return entry;
@@ -286,7 +279,7 @@ public:
         // It is built at the depth of the body that makes the closure, which
         // it is a part of.
         this.waiting.push(WaitingInstance {
-            source: InstanceSource::Written(InstanceOfWritten { entry: entry, source: types.body, bindings: types.bindings, closures: [] }),
+            source: InstanceSource::Written(InstanceOfWritten { entry: entry, source: types.body, bindings: types.bindings }),
             emitted_in: emitted_in, depth: this.depth,
         });
         return entry;
@@ -308,14 +301,14 @@ public:
     /// The entry of the method `found` of the slice over the elements of
     /// `array` as the array has it, beside the slice's own.
     entry_of_array(mut &this, found: &FunctionInstance, array: TypeRef) -> OverloadId {
-        const key: u64 = this.key_of(found, &[array]);
+        const key: u64 = this.key_at(found, [array]);
         match (this.entries.get(&key)) {
             Option::Some(entry) => { return entry; }
             Option::None        => { }
         }
         const arena: mut TypeArena* = this.ctx.type_arena;
-        const of_slice: OverloadId = this.entry_of(found, &[]);
-        mut types: BodyInstance = BodyInstance::at(this.ctx, this.program.body_of(found.function), &found.bindings, &[]);
+        const of_slice: OverloadId = this.entry_of(found);
+        mut types: BodyInstance = BodyInstance::at(this.ctx, this.program.body_of(found.function), &found.bindings);
         const slices: InstanceSignature = MirInstances::signature_of(&types, false);
         mut taken: [TypeRef] = [];
         for (mut i: i64 = 0; i < slices.parameters.length(); i++) {
@@ -330,13 +323,13 @@ public:
         for (mut i: i64 = 0; i < found.trait_arguments.length(); i++) { on_array.trait_arguments.push(if (found.trait_arguments[i] == found.owner) { array } else { found.trait_arguments[i] }); }
         mut written: [TypeRef] = [];
         written.append(&slices.written);
-        const entry: OverloadId = this.register(&on_array, &[], &InstanceSignature { written: written, parameters: taken, result: slices.result });
+        const entry: OverloadId = this.register(&on_array, &InstanceSignature { written: written, parameters: taken, result: slices.result });
         this.entries.insert(key, entry);
         const lending: FunctionInstance = match (this.functions.chosen(CalledFunction::Declared(ThirBuilder::slice_constructor(this.ctx, false)), found.owner, &[], &[], &[])) {
             Option::Some(UsedFunction::Function(constructor)) => { constructor }
             _                                                 => { panic("the slice item has no constructor for its elements", intrinsics::location()) }
         };
-        const source: ArrayMethod = ArrayMethod { entry: entry, of_slice: of_slice, lending: this.entry_of(&lending, &[]), array: array };
+        const source: ArrayMethod = ArrayMethod { entry: entry, of_slice: of_slice, lending: this.entry_of(&lending), array: array };
         this.place(found, entry, true);
         this.wait(InstanceSource::OfArray(source), this.module_of(found), this.program.program.owner(found.function).item.definition);
         return entry;
@@ -397,12 +390,12 @@ private:
         this.refuse_endless_chain(definition, definition);
     }
 
-    /// Refuse the use at `span` of `found`, given `closures`, where its types
-    /// do not meet its where-clause or that of the implementation it is
-    /// written in.  Each instance is judged where it is first used.
-    judge_bounds(mut &this, found: &FunctionInstance, closures: &[TypeRef], span: SourceSpan) -> void {
+    /// Refuse the use at `span` of `found` where its types do not meet its
+    /// where-clause or that of the implementation it is written in.  Each
+    /// instance is judged where it is first used.
+    judge_bounds(mut &this, found: &FunctionInstance, span: SourceSpan) -> void {
         if (found.bindings.params.is_empty()) { return; }
-        const key: u64 = this.key_of(found, closures);
+        const key: u64 = this.key_of(found);
         if (this.entries.contains_key(&key)) { return; }
         const program: &HirProgram = &this.program.program;
         const bounds: TypeBounds = TypeBounds::of(this.ctx, program);
@@ -425,12 +418,26 @@ private:
         }
     }
 
-    /// What tells `found` given `closures` from every other instance.
-    key_of(&this, found: &FunctionInstance, closures: &[TypeRef]) -> u64 {
+    /// What tells `found` from every other instance: of a form that takes
+    /// closures, which parameters are given them as well.
+    key_of(&this, found: &FunctionInstance) -> u64 {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        mut given: [TypeRef] = [];
+        match (found.form) {
+            Option::Some(form) => {
+                for (parameter in this.ctx.closure_forms.at(form).parameters.iter()) { given.push(if (parameter.is_valid()) { arena.get_unit() } else { arena.get_void() }); }
+            }
+            Option::None       => { }
+        }
+        return this.key_at(found, given);
+    }
+
+    /// What tells `found` with `given` from every other instance.
+    key_at(&this, found: &FunctionInstance, given: [TypeRef]) -> u64 {
         const arena: mut TypeArena* = this.ctx.type_arena;
         mut told_by: [TypeRef] = [];
         for (mut i: i64 = 0; i < found.bindings.replacements.length(); i++) { told_by.push(arena.concrete(found.bindings.replacements[i])); }
-        for (mut i: i64 = 0; i < closures.length(); i++) { told_by.push(if (closures[i].is_valid()) { closures[i] } else { arena.get_void() }); }
+        told_by.append(&given);
         return (found.function.index as u64) << 32 | arena.get_tuple(told_by).key();
     }
 
@@ -461,7 +468,7 @@ private:
 
     // ---- Entries ----
 
-    register(mut &this, found: &FunctionInstance, closures: &[TypeRef], types: &InstanceSignature) -> OverloadId {
+    register(mut &this, found: &FunctionInstance, types: &InstanceSignature) -> OverloadId {
         const ctx: mut CompilationContext* = this.ctx;
         const item: &HirItem = &this.program.program.owner(found.function).item;
         const written: &HirSignature = match (&item.kind) {
@@ -471,21 +478,20 @@ private:
         const declared: OverloadId = ctx.decl_index.entry_of_def(item.definition);
         const function_type: TypeRef = ctx.type_arena.get_function(types.result, types.parameters, written.is_variadic);
         // One with no receiver, of a type with no type parameters, is copied
-        // as a function that is no method is, and so is one given a closure.
-        // What a trait declares with a body is of every type.
-        const is_method: boolean = found.owner.is_valid() && closures.is_empty()
+        // as a function that is no method is.  What a trait declares with a
+        // body is of every type.
+        const is_method: boolean = found.owner.is_valid()
             && (!written.is_static || !declared.is_valid() || ctx.decl_index.is_of_generic(declared, ctx.type_arena));
-        mut named_by: [TypeRef] = [];
-        named_by.append(&found.arguments);
-        for (mut i: i64 = 0; i < closures.length(); i++) { if (closures[i].is_valid()) { named_by.push(closures[i]); } }
         if (!is_method) {
             const name: SymbolStr = MangledName::specialized_identifier(
-                ctx.intern_table, ctx.type_arena, QualifiedName::from_symbol(item.name), &named_by);
+                ctx.intern_table, ctx.type_arena, QualifiedName::from_symbol(item.name), &found.arguments);
             const entry: OverloadId = ctx.decl_index.register_copy_signature(ctx.copy_family(item.definition), name, types.result, function_type,
                 ctx.intern_table, ctx.type_arena, item.span, null);
+            // One given closures is told from another by its signature.
             mut own: [TypeRef] = [];
-            own.append(&found.arguments);
-            ctx.decl_index.record_copy(entry, item.definition, EntryCopy { arguments: own, is_function: true, leaves_out: found.arguments.is_empty() });
+            if (found.form.is_none()) { own.append(&found.arguments); }
+            const leaves_out: boolean = own.is_empty();
+            ctx.decl_index.record_copy(entry, item.definition, EntryCopy { arguments: own, is_function: true, leaves_out: leaves_out });
             ctx.decl_index.mark_intrinsic(entry, ctx.decl_index.entry_intrinsic_kind(declared));
             return entry;
         }
