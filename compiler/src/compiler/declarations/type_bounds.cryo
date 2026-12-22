@@ -4,7 +4,7 @@
 /// before any body is checked, and then of what is written in each body.
 ///
 /// An argument that names a type parameter is each copy's to judge, and so
-/// is an instance the program uses and does not write.
+/// is an instance the program uses and does not write (`of_instance`).
 
 namespace compiler::declarations::type_bounds;
 
@@ -18,7 +18,7 @@ import compiler::hir::program::{ HirOwner, HirProgram };
 import compiler::hir::types::{ HirPath, HirTypeKind };
 import compiler::resolver::res::{ DefId, ResBase };
 import compiler::types::{ TypeKind };
-import compiler::types::generic_registry::{ HeadBound, TemplateEntry, TemplateKind };
+import compiler::types::generic_registry::{ CallableBound, HeadBound, TemplateEntry, TemplateKind };
 import compiler::types::head_unifier::{ HeadUnifier };
 import compiler::types::hir_resolver;
 import compiler::types::recorded_heads;
@@ -128,7 +128,7 @@ type struct TypeBounds {
         return match (this.program.owner_of(this.ctx.defs.table_key(template.def))) {
             Option::Some(declared) => {
                 match (template.kind) {
-                    TemplateKind::TypeAlias => { this.through_alias(declared, template, &arguments) }
+                    TemplateKind::TypeAlias => { this.through_declaration(declared, template, &arguments) }
                     TemplateKind::Struct | TemplateKind::Union | TemplateKind::Enum => {
                         this.unmet_clause(declared, template, &arguments, owner.type_at(id).span)
                     }
@@ -139,17 +139,73 @@ type struct TypeBounds {
         };
     }
 
-    /// The refusal of what the alias `declared` writes, its parameters
+    /// The refusal of `instance`, which names no type parameter, for the
+    /// first bound of its declaration it does not meet, or of a type that
+    /// its declaration writes; none where there is no such one.
+    of_instance(&this, instance: TypeRef) -> Option<Diagnostic> {
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(this.ctx.type_arena.inst_generic_base(instance));
+        if (template == null || (template.kind != TemplateKind::Struct && template.kind != TemplateKind::Union && template.kind != TemplateKind::Enum)) {
+            return Option::None;
+        }
+        const declared: OwnerId = match (this.program.owner_of(this.ctx.defs.table_key(template.def))) {
+            Option::Some(id) => { id }
+            Option::None     => { return Option::None; }
+        };
+        mut arguments: [TypeRef] = [];
+        for (mut i: i64 = 0; i < template.param_count; i++) { arguments.push(this.ctx.type_arena.inst_type_arg_at(instance, i)); }
+        const unmet: Option<Diagnostic> = this.unmet_by(instance, declared, template, &arguments);
+        return if (unmet.is_some()) { unmet } else { this.through_declaration(declared, template, &arguments) };
+    }
+
+    private unmet_by(&this, instance: TypeRef, declared: OwnerId, template: const TemplateEntry*, arguments: &[TypeRef]) -> Option<Diagnostic> {
+        const holder: &HirOwner = this.program.owner(declared);
+        if (holder.item.bounds().is_empty()) { return Option::None; }
+        const scope: ResolutionContext = ItemScope::of(this.ctx, this.program, declared);
+        const known: HeadUnifier = this.given(template, arguments);
+        const type_shown: string = this.ctx.type_resolver.message_display(template.base_type);
+        const shown: string = this.ctx.type_resolver.message_display(instance);
+        const bounds: [HeadBound] = this.ctx.type_resolver.written_bounds(this.program, holder, &scope);
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            const subject: TypeRef = this.ctx.type_resolver.reduce_projections(known.resolved(bounds[i].subject), false);
+            if (this.is_met(&bounds[i], &known, subject)) { continue; }
+            return Option::Some(this.checker.trait_bound_of_instance(subject, bounds[i].definition,
+                this.ctx.type_resolver.bound_shown(this.program, &bounds[i], &known, subject), bounds[i].trait_span, type_shown, shown));
+        }
+        const callable: [CallableBound] = this.ctx.type_resolver.written_callable_bounds(this.program, holder, &scope, &HeadUnifier::selecting(this.ctx.type_arena, &[]));
+        for (mut i: i64 = 0; i < callable.length(); i++) {
+            const subject: TypeRef = this.ctx.type_resolver.reduce_projections(known.resolved(callable[i].subject), false);
+            const required: TypeRef = this.ctx.type_resolver.reduce_projections(known.resolved(callable[i].signature), false);
+            if (this.ctx.type_resolver.call_signature_of(subject) == required) { continue; }
+            return Option::Some(this.checker.callable_bound_of_instance(this.ctx.type_resolver.message_display(callable[i].subject),
+                subject, required, callable[i].span, type_shown, shown));
+        }
+        return Option::None;
+    }
+
+    /// The parameters of `template` standing for `arguments`.
+    private given(&this, template: const TemplateEntry*, arguments: &[TypeRef]) -> HeadUnifier {
+        mut known: HeadUnifier = HeadUnifier::selecting(this.ctx.type_arena, &template.param_types);
+        for (mut i: i64 = 0; i < template.param_count; i++) { known.bindings.add(template.param_types[i], arguments[i]); }
+        return known;
+    }
+
+    private is_met(&this, bound: &HeadBound, known: &HeadUnifier, subject: TypeRef) -> boolean {
+        return if (this.ctx.type_arena.kind_of(subject) == TypeKind::Object) {
+            this.checker.type_implements_trait(subject, bound.definition, 0)
+        } else { this.checker.recorded_bound_holds(bound, known, subject, 0) };
+    }
+
+    /// The refusal of what the declaration `declared` writes, its parameters
     /// standing for `arguments`.
-    private through_alias(&this, declared: OwnerId, template: const TemplateEntry*, arguments: &[TypeRef]) -> Option<Diagnostic> {
+    private through_declaration(&this, declared: OwnerId, template: const TemplateEntry*, arguments: &[TypeRef]) -> Option<Diagnostic> {
         mut scope: ResolutionContext = ResolutionContext::new("");
         scope.symbolic_no_demand = true;
         for (mut i: i64 = 0; i < template.param_count; i++) {
             scope.add_binding(template.param_syms[i], template.param_names[i], arguments[i]);
         }
-        const alias_: &HirOwner = this.program.owner(declared);
-        for (mut i: i64 = 0; i < alias_.types.length(); i++) {
-            const found: Option<Diagnostic> = this.refusal(alias_, HirTypeId { index: i as u32 }, &scope);
+        const writer: &HirOwner = this.program.owner(declared);
+        for (mut i: i64 = 0; i < writer.types.length(); i++) {
+            const found: Option<Diagnostic> = this.refusal(writer, HirTypeId { index: i as u32 }, &scope);
             if (found.is_some()) { return found; }
         }
         return Option::None;
@@ -163,15 +219,11 @@ type struct TypeBounds {
         const holder: &HirOwner = this.program.owner(declared);
         if (holder.item.bounds().is_empty()) { return Option::None; }
         const bounds: [HeadBound] = this.ctx.type_resolver.written_bounds(this.program, holder, &ItemScope::of(this.ctx, this.program, declared));
-        mut known: HeadUnifier = HeadUnifier::selecting(this.ctx.type_arena, &template.param_types);
-        for (mut i: i64 = 0; i < template.param_count; i++) { known.bindings.add(template.param_types[i], arguments[i]); }
+        const known: HeadUnifier = this.given(template, arguments);
         for (mut i: i64 = 0; i < bounds.length(); i++) {
             const subject: TypeRef = known.resolved(bounds[i].subject);
             if (!template.param_types.contains(&bounds[i].subject) || this.ctx.type_arena.contains_generic_param(subject)) { continue; }
-            const is_met: boolean = if (this.ctx.type_arena.kind_of(subject) == TypeKind::Object) {
-                this.checker.type_implements_trait(subject, bounds[i].definition, 0)
-            } else { this.checker.recorded_bound_holds(&bounds[i], &known, subject, 0) };
-            if (is_met) { continue; }
+            if (this.is_met(&bounds[i], &known, subject)) { continue; }
             return Option::Some(this.checker.unmet_type_bound(subject, bounds[i].definition,
                 this.ctx.intern_table.shown(this.ctx.defs.leaf_of(bounds[i].definition)), bounds[i].trait_span,
                 this.ctx.type_resolver.message_display(template.base_type), holder.item.name_span, span));

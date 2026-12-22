@@ -10,13 +10,16 @@ import compiler::declarations::{ InstanceTypes };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::{ HirItem, HirItemKind, HirSignature };
+import compiler::hir::directive::{ HirDirective };
 import compiler::mir::array_methods::{ ArrayMethod };
 import compiler::mir::instruction::{ MirCallee, MirFunction };
 import compiler::modules::module_graph::{ ModulePath };
 import compiler::mono::state::{ INSTANTIATION_DEPTH_LIMIT, MonoState };
+import compiler::passes::link_names::{ LinkNames, NamedDefinition };
 import compiler::passes::specialization::{ InstanceOwner };
 import compiler::resolver::{ DeclarationIndex, DefId, MangledName, OverloadId, QualifiedName, SymbolStr };
 import compiler::resolver::decl_index::{ EntryCopy, MethodRegistration };
+import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::mangled_name::{ ReceiverKind };
 import compiler::thir::{ BodyInstance, FunctionInstance, FunctionInstances, ThirBuilder, ThirProgram, UsedFunction };
 import compiler::thir::body::{ BodyOwner, ExpressionId, ThirBody };
@@ -55,6 +58,9 @@ type struct MirInstances {
     functions: FunctionInstances;
     /// The depth of the instance being built; 0 for a body that is none.
     depth:     i64;
+    /// The types judged so far, and those of them refused.
+    judged:    HashSet<u64>;
+    unusable:  HashSet<u64>;
 private:
     /// The entry of each instance, by its function and the types it is at.
     entries:   HashMap<u64, OverloadId>;
@@ -62,6 +68,8 @@ private:
     refused:   boolean;
     /// The types released and the trait objects made so far.
     asked:     HashSet<u64>;
+    /// The copies linked under a name written for them.
+    named:     [NamedDefinition];
 
 public:
     static new(ctx: mut CompilationContext*) -> MirInstances {
@@ -69,11 +77,18 @@ public:
         return MirInstances {
             ctx: ctx, program: program, functions: FunctionInstances::new(ctx, &program.program, &program.heads), depth: 0,
             entries: HashMap::<u64, OverloadId>::new(), waiting: [], refused: false, asked: HashSet::<u64>::new(),
+            judged: HashSet::<u64>::new(), unusable: HashSet::<u64>::new(), named: [],
         };
     }
 
     /// An instance not built yet; none once every one asked for is.
     next(mut &this) -> Option<MirInstance> { return this.waiting.pop(); }
+
+    /// Refuse each name written for a function that more than one is linked
+    /// under, the copies made among them.
+    settle_names(&this) -> void {
+        if (!this.named.is_empty()) { LinkNames::settle_copies(this.ctx, &this.program.program, &this.named); }
+    }
 
     /// The entry of the function `used`, in the body `types` at `span`, as a
     /// value.
@@ -149,6 +164,8 @@ public:
         const entry: OverloadId = if (given.is_valid()) { given } else { this.register(found, closures, &MirInstances::signature_of(&types, this.ctx.decl_index.is_caller_located(definition))) };
         this.entries.insert(key, entry);
         types.owner = BodyOwner::Function(entry);
+        // A method of a type that is refused has nothing to run on.
+        if (found.owner.is_valid() && !this.judge_type(found.owner)) { return entry; }
         this.wait(InstanceSource::Written(types), this.module_of(found), definition);
         return entry;
     }
@@ -208,6 +225,16 @@ public:
         return OverloadId::invalid();
     }
 
+    /// Refuse (E0323) the copy of `asked` that one of `asking` asks for, one
+    /// past the limit.  The first is reported; those after it follow from it.
+    refuse_endless_chain(mut &this, asking: DefId, asked: DefId) -> void {
+        if (this.refused) { return; }
+        this.refused = true;
+        const names: InternTable* = this.ctx.intern_table;
+        this.ctx.diagnostics.emit(MonoState::past_depth_limit(
+            names.shown(this.ctx.defs.path_of(asking)), names.shown(this.ctx.defs.path_of(asked)), this.ctx.defs.span_of(asking)));
+    }
+
 private:
     /// Leave `source` to be built, unless it ends a chain of instances each
     /// asking for the next that is taken to have no end.
@@ -216,10 +243,7 @@ private:
             this.waiting.push(MirInstance { source: source, emitted_in: emitted_in, depth: this.depth + 1 });
             return;
         }
-        if (this.refused) { return; }
-        this.refused = true;
-        const named: string = this.ctx.intern_table.shown(this.ctx.defs.path_of(definition));
-        this.ctx.diagnostics.emit(MonoState::past_depth_limit(named, named, this.ctx.defs.span_of(definition)));
+        this.refuse_endless_chain(definition, definition);
     }
 
     /// What tells `found` given `closures` from every other instance.
@@ -308,6 +332,7 @@ private:
         }
         const owner: TypeRef = ctx.type_arena.concrete(found.owner);
         const has_own: boolean = !found.arguments.is_empty();
+        const linked_as: string = HirDirective::link_symbol(&item.directives, ctx.resolve_str(item.name));
         // A method of a type with type parameters says what its trait is taken
         // at by its signature alone.
         mut given: [TypeRef] = [];
@@ -323,12 +348,22 @@ private:
             parameters:   symbol_parameters,
             is_variadic:  written.is_variadic,
             origin_trait: found.implemented,
-            link_symbol:  "",
+            link_symbol:  linked_as,
             spec_args:    arguments,
             span:         item.span,
             declaration:  null,
         }, &given, ctx.intern_table, ctx.type_arena);
         ctx.decl_index.record_copy(entry, item.definition, EntryCopy { arguments: named_with, is_function: false, leaves_out: has_own && !in_symbol });
+        if (linked_as.length() > 0) {
+            this.named.push(NamedDefinition {
+                link_name: linked_as, name: ctx.resolve_str(item.name), entry: entry, span: if (item.name_span.has_location()) { item.name_span } else { item.span },
+                module_index: ctx.module_graph.find_module_index(this.module_of(found)) as u32, instance: true,
+                weak: match (ctx.decl_index.function_effects(item.definition)) {
+                    Option::Some(asked) => { asked.weak }
+                    Option::None        => { false }
+                },
+            });
+        }
         ctx.decl_index.mark_intrinsic(entry, ctx.decl_index.entry_intrinsic_kind(declared));
         return entry;
     }

@@ -1,0 +1,50 @@
+/// What is refused of a generic body only where its types are known: a
+/// `static match` with no arm for the type, or with several, and a cast no
+/// conversion makes.
+
+namespace compiler::mir::instance_refusals;
+
+import compiler::mir::builder::{ MirBuilder };
+import compiler::mir::instruction::{ MirTerminatorKind };
+import compiler::thir::body::{ ExpressionId };
+import compiler::thir::conversion::{ Conversion };
+import compiler::thir::expression::{ ThirExpressionKind, ThirStaticMatch };
+import compiler::typeck::{ CastOperand, CastRefusals };
+import compiler::types::{ TypeChecker, TypeRef };
+import compiler::types::trait_checker::{ TraitChecker };
+
+implement struct MirBuilder {
+    /// Whether exactly one arm of `choice` takes its subject's type, which
+    /// is refused otherwise (E0645): nothing after it is reached then.
+    has_one_arm(mut &this, choice: &ThirStaticMatch) -> boolean {
+        const is_ambiguous: boolean = this.types.is_ambiguous(choice);
+        if (!is_ambiguous && this.types.arm_taken(choice).is_some()) { return true; }
+        const checker: TraitChecker = TraitChecker::new(this.ctx.type_arena, this.ctx.generic_registry, this.ctx.intern_table, this.ctx.diagnostics, this.ctx.type_resolver);
+        const subject: TypeRef = this.types.settled(choice.subject);
+        if (is_ambiguous) {
+            this.ctx.emit_diagnostic(checker.several_arms_for(subject, this.origin.span));
+        } else {
+            mut listed: [TypeRef] = [];
+            for (mut i: i64 = 0; i < choice.arms.length(); i++) { listed.append(&this.types.all_settled(&choice.arms[i].types)); }
+            this.ctx.emit_diagnostic(checker.no_arm_for(subject, &listed, this.origin.span));
+        }
+        this.terminate(MirTerminatorKind::Unreachable);
+        this.fill(this.new_block(false));
+        return false;
+    }
+
+    /// Refuse (E0208) `id`, the conversion of `value` that a cast to or from
+    /// a type parameter writes, where these types have none.
+    check_cast(mut &this, value: ExpressionId, conversion: Conversion, id: ExpressionId) -> void {
+        if (conversion != Conversion::OfParameter || this.types.is_open()) { return; }
+        const read: ExpressionId = match (&this.source.expression(value).kind) {
+            ThirExpressionKind::Copy(place) | ThirExpressionKind::Move(place) => { place }
+            _                                                                 => { value }
+        };
+        const checker: TypeChecker = TypeChecker::new(this.ctx.type_arena, this.ctx.decl_index, this.ctx.type_resolver);
+        CastRefusals { ctx: this.ctx, checker: &checker }.check(&CastOperand {
+            value_type: this.type_of(value), span: this.source.expression(value).span, is_address: false,
+            is_place: this.source.expression(read).kind.is_place(), is_settled: true,
+        }, this.type_of(id), this.source.expression(id).span);
+    }
+}
