@@ -4848,7 +4848,7 @@ Two rules follow and are not optional:
 
 A re-exported name is one declaration reachable by many paths: through the facade it is the same item, with the same identity, as at its home. A name that two of the facade's children both declare and both reach it through is refused where it is used through the facade (`E0155`), in a call as in a type annotation; neither child is picked.
 
-Because an `export` changes what is *reachable* and never what is *compiled first*, two modules may re-export from each other without either becoming unsatisfiable.
+Because an `export` changes what is *reachable* and never what is *compiled first*, two modules may re-export from each other without either becoming unsatisfiable. For the same reason the order modules are compiled in never decides what an `export` offers: a module in an import cycle with the exporter imports a re-exported name as any other importer does.
 
 ### 13.6 Modules and Types Share One Namespace
 

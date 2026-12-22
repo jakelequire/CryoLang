@@ -4236,14 +4236,17 @@ implement trait Walk for struct NameResolver {
     }
 
     walk_import(mut &this, d: DeclarationNode*, node: mut ImportDecl*) -> void {
-        // Every module has declared and exported its own names by now, so the
-        // exports this import reads from exist whichever order the modules are
-        // walked in - including inside an import cycle, where no order can put
-        // the declarer first.
+        // Every module has declared and exported its own names by now, and
+        // bound its `export` lines (`NameResolutionPass::bind_exports`), so
+        // the exports this import reads from exist whichever order the
+        // modules are walked in - including inside an import cycle, where no
+        // order can put the declarer first.  An `export` was bound then and
+        // is not bound again.
         //
         // Running after this module's own declarations rather than before them
         // does not change which of the two wins: the scope tiers them, so a
         // declaration owns the slot and shadows the import either way.
+        if (node.is_export) { return; }
         this.process_import(d, node);
     }
 
@@ -4918,6 +4921,84 @@ type struct NameDeclarationPass {
 /// brittle at codegen time (compilation-ordering dependent); static methods
 /// resolve reliably.
 type struct NameResolutionPass {
+    /// Binds the `export` lines of the module being resolved: what each
+    /// passes on is offered to the module's importers from here on.  Run for
+    /// every module, in `export_order`, before any module's names are walked:
+    /// an import answered through another module's `export` then finds the
+    /// name whichever order the walk takes, where inside an import cycle no
+    /// walk order puts the exporter first.
+    static bind_exports(ctx: mut CompilationContext*) -> PassResult {
+        const snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        ctx.install_prelude_modules();
+        const root: ProgramNode* = ctx.artifacts.ast.root;
+        if (root == null) { return PassResult::ok(); }
+        if (ctx.active_module_index >= 0
+            && ctx.active_module_index < ctx.module_graph.modules.length() as i64) {
+            const mod_info: ModuleInfo* = &ctx.module_graph.modules[ctx.active_module_index];
+            if (mod_info.declares_namespace()) { ctx.resolver.set_module(mod_info.path()); }
+        }
+        mut resolver: NameResolver = NameResolver::new(ctx.resolver, ctx);
+        for (mut i: i64 = 0; i < root.statements.length(); i++) {
+            const exported: Option<(DeclarationNode*, mut ImportDecl*)> = NameResolutionPass::export_line(root.statements[i]);
+            match (exported) {
+                Option::Some((decl, node)) => { resolver.process_import(decl, node); }
+                Option::None               => { }
+            }
+        }
+        return PassResult::from_snapshot(ctx.diagnostics, snap);
+    }
+
+    /// The order every module's `export` lines are bound in: each module
+    /// after the modules its `export` lines name, so one that passes on a
+    /// name another module passes on finds it offered.  Two modules may
+    /// export from each other; the second one reached is placed first.
+    static export_order(ctx: CompilationContext*) -> [u32] {
+        const count: u32 = ctx.module_graph.module_count();
+        mut placed: [boolean] = [];
+        for (mut i: u32 = 0; i < count; i++) { placed.push(false); }
+        mut order: [u32] = [];
+        const topological: &[u32] = &ctx.module_graph.topo_order;
+        for (mut i: i64 = 0; i < topological.length(); i++) {
+            NameResolutionPass::place_exporter(ctx, topological[i], &placed, &order);
+        }
+        return order;
+    }
+
+    private static place_exporter(ctx: CompilationContext*, index: u32, placed: mut [boolean]*, order: mut [u32]*) -> void {
+        if ((*placed)[index]) { return; }
+        (*placed)[index] = true;
+        const root: ProgramNode* = ctx.module_graph.get_module_ast(index);
+        if (root != null) {
+            for (mut i: i64 = 0; i < root.statements.length(); i++) {
+                match (NameResolutionPass::export_line(root.statements[i])) {
+                    Option::Some((decl, node)) => {
+                        const named: i64 = ctx.module_graph.find_module_index(ctx.module_graph.module_of_written_path(
+                            node.module_path, Str::new(decl.span.file), &ctx.module_graph.package_roots, ctx.intern_table));
+                        if (named >= 0) { NameResolutionPass::place_exporter(ctx, named as u32, placed, order); }
+                    }
+                    Option::None => { }
+                }
+            }
+        }
+        order.push(index);
+    }
+
+    /// The `export` line a module's top-level item is, if it is one.
+    private static export_line(item: Node) -> Option<(DeclarationNode*, mut ImportDecl*)> {
+        match (item) {
+            Node::Decl(d) => {
+                if (d != null) {
+                    match (d.kind) {
+                        DeclKind::Import(node) => { if (node.is_export) { return Option::Some((d, node)); } }
+                        _ => { }
+                    }
+                }
+            }
+            _ => { }
+        }
+        return Option::None;
+    }
+
     /// Answer every path whose scope segment names a type alias
     /// (`ResSlot::Alias`) as the same path through the alias's target:
     /// `PI::plain` with `type PI = Pl<i32>;` becomes `Pl::<i32>::plain`,
