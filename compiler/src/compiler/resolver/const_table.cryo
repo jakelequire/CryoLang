@@ -974,6 +974,33 @@ type enum StaticForm {
     Other;
 }
 
+/// What a global starts from, as the program image carries it.
+type enum StaticData {
+    Integer(FoldedInteger);
+    Real(f64);
+    Null;
+    /// The address of a string literal's bytes: its text as written, and how
+    /// many bytes it is once its escapes are read.
+    Text(string, i64);
+    /// The address of a function.
+    Function(CalleePin);
+    /// An array's elements in order, or the one that each of them is.
+    Array([StaticData]);
+    /// A struct's fields, in the order the type declares them.
+    Record([StaticData]);
+}
+
+implement enum StaticData {
+    /// The address a literal is; none for one that is a number.
+    static address_of_literal(kind: LiteralKind, text: string, byte_length: i64) -> Option<StaticData> {
+        return match (kind) {
+            LiteralKind::Null   => { Option::Some(StaticData::Null) }
+            LiteralKind::String => { Option::Some(StaticData::Text(text, byte_length)) }
+            _                   => { Option::None }
+        };
+    }
+}
+
 /// Everything a compile-time integer fold is allowed to consult.
 ///
 /// A null capability is a NARROWER ENVIRONMENT, not a different rule.  Sema
@@ -1174,69 +1201,54 @@ type struct ConstEval {
         return ConstEval::promoted(this.fold_value(expr));
     }
 
-    /// Whether `expr` initializes a global of type `ty` as static data, a
-    /// value the program image carries, rather than one computed when the
-    /// program starts.  Code generation builds the global's initializer
-    /// from exactly what this accepts, and analysis refuses a thread-local
-    /// or a freestanding program's global it does not accept, so the two
-    /// cannot disagree about a global.
+    /// What a global of type `ty` starts from, where `expr` initializes it
+    /// with a value the program image carries; none where the value is one
+    /// computed when the program starts.  Analysis refuses a thread-local or
+    /// a freestanding program's global by the answer, and code generation
+    /// writes the global from it.
     ///
-    /// A cast around a literal is looked through (`"..." as u8*`); then an
-    /// integer, boolean or floating literal of a matching type is static
-    /// data, and anything else is what an element of an aggregate may be
-    /// (`holds_static_element`).  Needs the arena: the answer depends on
-    /// the type's representation, and `sizeof` on its layout.
-    holds_static_value(&this, expr: ExpressionNode*, ty: TypeRef) -> boolean {
-        if (expr == null || this.arena == null) { return false; }
+    /// A cast around a literal is looked through (`"..." as u8*`).  Needs the
+    /// arena: the answer depends on the type's representation, and `sizeof`
+    /// on its layout.
+    static_value(&this, expr: ExpressionNode*, ty: TypeRef) -> Option<StaticData> {
+        if (expr == null || this.arena == null) { return Option::None; }
         mut value: ExpressionNode* = expr;
         const cast: CastExpr* = ExpressionNode::cast_of(value);
         if (cast != null && ExpressionNode::literal_of(cast.expression) != null) {
             value = cast.expression;
         }
-        const form: StaticForm = this.static_form_of(ty);
-        const literal: LiteralExpr* = ExpressionNode::literal_of(value);
-        if (literal != null) {
-            const integer_literal: boolean =
-                literal.literal_kind == LiteralKind::Integer || literal.literal_kind == LiteralKind::Boolean;
-            if (form == StaticForm::Integer && integer_literal) { return true; }
-            if (form == StaticForm::Floating && literal.literal_kind == LiteralKind::Float) { return true; }
+        if (this.static_form_of(ty) == StaticForm::Record) {
+            return this.static_record(ExpressionNode::struct_of(value), this.arena.lookup(ty));
         }
-        if (form == StaticForm::Record) {
-            return this.holds_static_record(ExpressionNode::struct_of(value), this.arena.lookup(ty));
-        }
-        return this.holds_static_element(value, ty);
+        return this.static_element(value, ty);
     }
 
-    /// Whether `expr` is static data for an element of type `ty` inside an
-    /// aggregate initializer: an integer or a real the folders answer, a
-    /// `null` or string literal for a pointer (one cast around it looked
-    /// through), or an array or struct literal whose every element is.
-    holds_static_element(&this, expr: ExpressionNode*, ty: TypeRef) -> boolean {
-        if (expr == null) { return false; }
+    /// `expr` as an element of type `ty` of static data: an integer or a real
+    /// the folders answer, an address the link fixes, or an array or struct
+    /// literal whose every element is static data.
+    static_element(&this, expr: ExpressionNode*, ty: TypeRef) -> Option<StaticData> {
+        if (expr == null) { return Option::None; }
         return match (this.static_form_of(ty)) {
-            StaticForm::Integer  => { this.fold(expr).is_some() }
-            StaticForm::Floating => { this.fold_real(expr).is_some() }
-            StaticForm::Pointer  => { ConstEval::is_pointer_constant(expr) }
-            StaticForm::Array    => { this.holds_static_array(ExpressionNode::array_of(expr), ty) }
-            StaticForm::Record   => {
-                const literal: StructExpr* = ExpressionNode::struct_of(expr);
-                literal != null && this.holds_static_record(literal, this.arena.lookup(expr.resolved_type))
-            }
-            StaticForm::Other    => { false }
+            StaticForm::Integer  => { Option::Some(StaticData::Integer(this.fold(expr)?)) }
+            StaticForm::Floating => { Option::Some(StaticData::Real(this.fold_real(expr)?)) }
+            StaticForm::Pointer  => { ConstEval::static_address(expr) }
+            StaticForm::Array    => { this.static_array(ExpressionNode::array_of(expr), ty) }
+            StaticForm::Record   => { this.static_record(ExpressionNode::struct_of(expr), this.arena.lookup(expr.resolved_type)) }
+            StaticForm::Other    => { Option::None }
         };
     }
 
-    /// Whether `expr` is a `null` or string literal, or names a function,
-    /// one cast around it looked through: each is an address the link
-    /// fixes.
-    static is_pointer_constant(expr: ExpressionNode*) -> boolean {
+    /// The address `expr` is, where the link fixes it: a `null` or string
+    /// literal, or a function's name, one cast around it looked through.
+    static static_address(expr: ExpressionNode*) -> Option<StaticData> {
         mut value: ExpressionNode* = expr;
         const cast: CastExpr* = ExpressionNode::cast_of(value);
         if (cast != null) { value = cast.expression; }
-        if (ConstEval::named_function(value).is_some()) { return true; }
+        const named: CalleePin = ConstEval::named_function(value);
+        if (named.is_some()) { return Option::Some(StaticData::Function(named)); }
         const literal: LiteralExpr* = ExpressionNode::literal_of(value);
-        return literal != null
-            && (literal.literal_kind == LiteralKind::Null || literal.literal_kind == LiteralKind::String);
+        if (literal == null) { return Option::None; }
+        return StaticData::address_of_literal(literal.literal_kind, literal.value, literal.byte_length);
     }
 
     /// The function `expr` names as a value - a bare or a qualified name
@@ -1249,44 +1261,45 @@ type struct ConstEval {
         return CalleePin::None;
     }
 
-    /// Whether the struct literal `literal` is static data for `layout`: a
-    /// struct (not a union, whose storage is one block no field literal
-    /// fills), every field written once at the field sema pinned, each
-    /// field static data for the field's type.
-    holds_static_record(&this, literal: StructExpr*, layout: Type*) -> boolean {
-        if (literal == null || layout == null || layout.kind != TypeKind::Struct) { return false; }
+    /// The struct literal `literal` as static data for `layout`: a struct
+    /// (not a union, whose storage is one block no field literal fills), every
+    /// field written once.  Each value is the field's sema pinned it to, since
+    /// a literal may write its fields in any order.
+    static_record(&this, literal: StructExpr*, layout: Type*) -> Option<StaticData> {
+        if (literal == null || layout == null || layout.kind != TypeKind::Struct) { return Option::None; }
         const record: StructType* = layout.as_struct();
         const field_count: i64 = record.fields.length();
-        if (literal.field_inits.length() != field_count) { return false; }
-        if (record.is_union && field_count > 0) { return false; }
-        for (mut i: i64 = 0; i < literal.field_inits.length(); i++) {
-            const field: i64 = match (literal.field_inits[i].pin) {
-                MemberPin::Field(index) => { index }
-                _                       => { -1 }
-            };
-            if (field < 0 || field >= field_count) { return false; }
-            if (!this.holds_static_element(literal.field_inits[i].value, record.fields[field].field_type)) { return false; }
+        if (literal.field_inits.length() != field_count) { return Option::None; }
+        if (record.is_union && field_count > 0) { return Option::None; }
+        mut fields: [StaticData] = [];
+        for (mut field: i64 = 0; field < field_count; field++) {
+            mut written: i64 = -1;
+            for (mut i: i64 = 0; i < field_count; i++) {
+                match (literal.field_inits[i].pin) {
+                    MemberPin::Field(index) if (index == field) => { written = i; }
+                    _                                           => { }
+                }
+            }
+            if (written < 0) { return Option::None; }
+            fields.push(this.static_element(literal.field_inits[written].value, record.fields[field].field_type)?);
         }
-        return true;
+        return Option::Some(StaticData::Record(fields));
     }
 
-    /// Whether the array literal `literal` is static data for the array type
-    /// `ty`: one element repeated, or as many as the type's length, each
-    /// static data for the element type.  An array of no elements declines.
-    holds_static_array(&this, literal: ArrayExpr*, ty: TypeRef) -> boolean {
+    /// The array literal `literal` as static data for the array type `ty`:
+    /// one element repeated, or as many as the type's length.  An array of no
+    /// elements declines.
+    static_array(&this, literal: ArrayExpr*, ty: TypeRef) -> Option<StaticData> {
         const t: Type* = this.representation(ty);
-        if (literal == null || t == null || t.kind != TypeKind::Array) { return false; }
+        if (literal == null || t == null || t.kind != TypeKind::Array) { return Option::None; }
         const array: ArrayType* = t.as_array();
-        if (array.size <= 0) { return false; }
+        if (array.size <= 0) { return Option::None; }
         const repeated: boolean = literal.repeat_count_expr != null || literal.repeat_count > 0;
-        if (repeated) {
-            return literal.elements.length() == 1 && this.holds_static_element(literal.elements[0], array.element);
-        }
-        if (literal.elements.length() != array.size) { return false; }
-        for (mut i: i64 = 0; i < literal.elements.length(); i++) {
-            if (!this.holds_static_element(literal.elements[i], array.element)) { return false; }
-        }
-        return true;
+        const written: i64 = if (repeated) { 1 } else { array.size as i64 };
+        if (literal.elements.length() != written) { return Option::None; }
+        mut elements: [StaticData] = [];
+        for (mut i: i64 = 0; i < written; i++) { elements.push(this.static_element(literal.elements[i], array.element)?); }
+        return Option::Some(StaticData::Array(elements));
     }
 
     /// How a value of type `ty` is represented, as far as static data is

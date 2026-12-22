@@ -1,0 +1,146 @@
+/// Every method of each instance of a generic type a program uses, whether or
+/// not anything here calls it: what a build defines whose output is linked by
+/// programs it does not see.
+
+namespace compiler::mir::whole_instances;
+
+import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, TraitDecl };
+import compiler::declarations::{ TypeBounds };
+import compiler::hir::{ HirOwner, OwnerId };
+import compiler::mir::instances::{ MirInstances };
+import compiler::resolver::{ OverloadId };
+import compiler::resolver::decl_index::{ MethodSubject };
+import compiler::thir::{ UsedFunction };
+import compiler::typeck::{ CalledFunction };
+import compiler::types::{ HeadTerms, TraitImplHead, TypeRef };
+import compiler::types::head_unifier::{ HeadUnifier };
+import std::collections::hashmap::{ HashMap };
+
+/// An instance of a generic type that is in use.
+type struct MetInstance {
+    held:  TypeRef;
+    /// The depth of what first used it.
+    depth: i64;
+}
+
+/// What is written for the instances of the generic types, each by the type.
+type struct WrittenForTemplates {
+    /// The methods of no trait.
+    methods: HashMap<u64, [OverloadId]>;
+    /// The heads of the implementations of traits, by position.
+    heads:   HashMap<u64, [i64]>;
+
+    static empty() -> WrittenForTemplates {
+        return WrittenForTemplates { methods: HashMap::<u64, [OverloadId]>::new(), heads: HashMap::<u64, [i64]>::new() };
+    }
+}
+
+implement struct MirInstances {
+    /// Ask for every method of each instance met since this was last asked;
+    /// whether there was one.
+    ask_for_whole_instances(mut &this, written: &WrittenForTemplates) -> boolean {
+        const from: i64 = this.completed;
+        while (this.completed < this.met.length()) {
+            const instance: TypeRef = this.met[this.completed].held;
+            this.depth = this.met[this.completed].depth;
+            this.completed++;
+            const template: u64 = this.ctx.type_arena.inst_generic_base(instance).key();
+            match (written.methods.get_reference(&template)) {
+                Option::Some(methods) => { for (mut i: i64 = 0; i < methods.length(); i++) { this.ask_for_method(methods[i], instance); } }
+                Option::None          => { }
+            }
+            match (written.heads.get_reference(&template)) {
+                Option::Some(heads) => { for (mut i: i64 = 0; i < heads.length(); i++) { this.ask_for_implementation(heads[i], instance); } }
+                Option::None        => { }
+            }
+        }
+        return this.completed > from;
+    }
+
+    /// Everything written for the instances of the program's generic types.
+    written_for_templates(&this) -> WrittenForTemplates {
+        mut written: WrittenForTemplates = WrittenForTemplates::empty();
+        const entries: [OverloadId] = this.ctx.decl_index.every_entry();
+        for (mut i: i64 = 0; i < entries.length(); i++) {
+            const subject: &MethodSubject = match (this.ctx.decl_index.method_subject(entries[i])) {
+                Option::Some(recorded) => { recorded }
+                Option::None           => { continue; }
+            };
+            const template: TypeRef = this.ctx.type_arena.inst_generic_base(subject.written_for);
+            if (!template.is_valid() || this.ctx.decl_index.entry_trait(entries[i]).is_valid()) { continue; }
+            match (written.methods.get_mutable(&template.key())) {
+                Option::Some(methods) => { methods.push(entries[i]); }
+                Option::None          => { written.methods.insert(template.key(), [entries[i]]); }
+            }
+        }
+        const heads: &[TraitImplHead] = &this.ctx.generic_registry.trait_heads;
+        for (mut i: i64 = 0; i < heads.length(); i++) {
+            const template: TypeRef = match (&heads[i].terms) {
+                Option::Some(terms) => { this.ctx.type_arena.inst_generic_base(terms.subject) }
+                Option::None        => { continue; }
+            };
+            if (!template.is_valid()) { continue; }
+            match (written.heads.get_mutable(&template.key())) {
+                Option::Some(positions) => { positions.push(i); }
+                Option::None            => { written.heads.insert(template.key(), [i]); }
+            }
+        }
+        return written;
+    }
+
+    /// Ask for the method `entry`, of no trait, of `instance`, unless it is
+    /// written for others or has type parameters of its own.
+    private ask_for_method(mut &this, entry: OverloadId, instance: TypeRef) -> void {
+        const function_: OwnerId = match (this.program.program.owner_of(this.ctx.defs.table_key(this.ctx.decl_index.entry_definition(entry)))) {
+            Option::Some(id) => { id }
+            Option::None     => { return; }
+        };
+        const owner: &HirOwner = this.program.program.owner(function_);
+        if (!owner.item.generics().is_empty() || !this.is_made_unasked(function_, instance)) { return; }
+        const seen: HeadUnifier = match (this.functions.methods.head_of(entry, instance, &[])) {
+            Option::Some(bound) => { bound }
+            Option::None        => { return; }
+        };
+        const bounds: TypeBounds = TypeBounds::of(this.ctx, &this.program.program);
+        match (this.functions.methods.written_by(entry)) {
+            Option::Some(holder) if (!bounds.are_met(holder, &seen.bindings)) => { return; }
+            _                                                                 => { }
+        }
+        if (!bounds.are_met(function_, &seen.bindings)) { return; }
+        match (this.functions.chosen(CalledFunction::Declared(entry), instance, &[], &[], &[])) {
+            Option::Some(UsedFunction::Function(found)) => { this.entry_of(&found, &[]); }
+            _                                           => { }
+        }
+    }
+
+    /// Ask for every method the implementation at `position` gives
+    /// `instance`, where it is for that.
+    private ask_for_implementation(mut &this, position: i64, instance: TypeRef) -> void {
+        const head: &TraitImplHead = &this.ctx.generic_registry.trait_heads[position];
+        const terms: &HeadTerms = match (&head.terms) {
+            Option::Some(recorded) => { &recorded }
+            Option::None           => { return; }
+        };
+        match (this.ctx.type_resolver.head_bound_to(terms, instance, &[])) {
+            Option::Some(seen) => {
+                const arguments: [TypeRef] = this.ctx.type_resolver.settled(&terms.trait_arguments, &seen);
+                for (mut i: i64 = 0; i < arguments.length(); i++) {
+                    if (!arguments[i].is_valid() || this.ctx.type_arena.contains_generic_param(arguments[i])) { return; }
+                }
+                const bounds: TypeBounds = TypeBounds::of(this.ctx, &this.program.program);
+                const declared: TraitDecl* = this.ctx.generic_registry.get_trait_decl(head.trait_id);
+                for (mut m: i64 = 0; m < declared.methods.length(); m++) {
+                    const method: FunctionDecl* = DeclarationNode::fn_of(declared.methods[m]);
+                    if (!method.generic_params.is_empty()) { continue; }
+                    match (this.functions.implementing(method.def, instance, &arguments, &[])) {
+                        Option::Some(found) if (this.is_made_unasked(found.function, instance) && bounds.are_met(found.function, &found.bindings)) => {
+                            this.entry_of(&found, &[]);
+                        }
+                        _ => { }
+                    }
+                }
+            }
+            Option::None => { }
+        }
+    }
+}

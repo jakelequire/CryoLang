@@ -20,6 +20,9 @@ import compiler::mono::state::{ SettledObjectConversion };
 import compiler::resolver::{ decl_index, const_table, symbol_str, intern_table, qualified_name, resolver };
 import compiler::resolver::res::{ DeclVisibility, DefId, DefTable, DefKind, FamilyOwner, ResBase, ResSlot };
 import compiler::ast::bodies::{ ProgramBodies };
+import compiler::codegen::module_contents::{ ModuleContents };
+import compiler::declarations::{ InstanceTypes };
+import compiler::types::compound::{ ObjectType };
 import compiler::mir::bodies::{ MirBodies };
 import compiler::mir::body::{ MirPhase };
 import compiler::ast::node::{ ProgramNode };
@@ -478,6 +481,10 @@ public:
     /// The MIR of those bodies, when the pipeline runs or compiles it.
     mir_bodies: MirBodies;
 
+    /// What each module holds, by its index, filled when code generation
+    /// starts.
+    contents: [ModuleContents];
+
     /// Folded module-level integer constants, shared across modules: a fixed
     /// array size may name a constant declared in an imported module.
     const_table: mut ConstantTable*;
@@ -610,6 +617,7 @@ public:
             bodies:        ProgramBodies::none(),
             ownership:     new OwnershipAnswers::new(arena, registry, intern),
             mir_bodies:    MirBodies::new(defs, decls),
+            contents:      [],
             const_table:   consts,
             injected_origins:     [],
             lang_claims:          [],
@@ -912,6 +920,36 @@ public:
         const implementation: DeclarationNode* = checker.object_implementation(this.type_arena.lookup(object).as_object(), value);
         return if (implementation == null) { null } else { DeclarationNode::impl_of(implementation).object_table(value) };
     }
+
+    /// The symbol of the table of a trait object of type `object` borrowing a
+    /// value of type `value`.
+    object_table_symbol(mut &this, object: TypeRef, value: TypeRef) -> SymbolStr {
+        if (!this.generic_registry.heads_from_hir) { return this.object_table_of(object, value).object_table_symbol; }
+        // What follows the trait's arguments are the object's associated
+        // types.
+        const held: ObjectType* = this.type_arena.lookup(object).as_object();
+        mut arguments: [TypeRef] = [];
+        for (mut i: i64 = 0; i < this.generic_registry.get_trait_decl(held.trait_def).generic_params.length(); i++) { arguments.push(held.args[i]); }
+        const owner: DefId = InstanceTypes { ctx: &this }.definition_of(this.type_arena.concrete(value), held.trait_def);
+        return this.intern_table.intern(MangledName::for_object_table(this.intern_table, this.type_arena,
+            QualifiedName::from_symbol(this.defs.path_of(held.trait_def).spelling()), &arguments,
+            QualifiedName::from_symbol(this.defs.path_of(owner).spelling())).as_string());
+    }
+
+    /// Whether the function `entry` names is written in Cryo.
+    has_body(&this, entry: OverloadId) -> boolean {
+        if (this.generic_registry.heads_from_hir) {
+            return match (this.thir_program.program.owner_of(this.defs.table_key(this.decl_index.entry_definition(entry)))) {
+                Option::Some(owner) => { this.thir_program.program.owner(owner).body.is_some() }
+                Option::None        => { false }
+            };
+        }
+        const function_: FunctionDecl* = this.decl_index.entry_function(entry);
+        return function_ != null && function_.has_body();
+    }
+
+    /// Whether `definition` is the function the program starts in.
+    is_entry_function(&this, definition: DefId) -> boolean { return definition.is_valid() && definition == this.entry_fn; }
 
     // Ownership
 
@@ -1439,9 +1477,10 @@ public:
 
     /// The function a `Location` made in `function_` names: the one its code
     /// is written in.
-    located_in(&this, function_: FunctionDecl*) -> string {
-        return this.intern_table.shown(this.defs.path_of(FunctionDecl::written_in_of(function_)));
-    }
+    located_in(&this, function_: FunctionDecl*) -> string { return this.shown_path(FunctionDecl::written_in_of(function_)); }
+
+    /// The path of `definition` as text.
+    shown_path(&this, definition: DefId) -> string { return this.intern_table.shown(this.defs.path_of(definition)); }
 
     /// Where one module's text in an intermediate form is written: under its
     /// origin's `ir/` directory, the module namespace mirrored as

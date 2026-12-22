@@ -6,13 +6,15 @@
 namespace compiler::mir::instances;
 
 import compiler::ast::declaration::{ ReceiverForm };
+import compiler::codegen::module_contents::{ ObjectTable };
 import compiler::declarations::{ InstanceTypes };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::hir::{ HirItem, HirItemKind, HirSignature };
+import compiler::hir::{ HirItem, HirItemKind, HirSignature, OwnerId };
 import compiler::hir::directive::{ HirDirective };
 import compiler::mir::array_methods::{ ArrayMethod };
 import compiler::mir::instruction::{ MirCallee, MirFunction };
+import compiler::mir::whole_instances::{ MetInstance };
 import compiler::modules::module_graph::{ ModulePath };
 import compiler::mono::state::{ INSTANTIATION_DEPTH_LIMIT, MonoState };
 import compiler::passes::link_names::{ LinkNames, NamedDefinition };
@@ -21,7 +23,7 @@ import compiler::resolver::{ DeclarationIndex, DefId, MangledName, OverloadId, Q
 import compiler::resolver::decl_index::{ EntryCopy, MethodRegistration };
 import compiler::resolver::intern_table::{ InternTable };
 import compiler::resolver::mangled_name::{ ReceiverKind };
-import compiler::thir::{ BodyInstance, FunctionInstance, FunctionInstances, ThirBuilder, ThirProgram, UsedFunction };
+import compiler::thir::{ BodyInstance, FunctionInstance, FunctionInstances, GivenImplementation, ThirBuilder, ThirProgram, UsedFunction };
 import compiler::thir::body::{ BodyOwner, ExpressionId, ThirBody };
 import compiler::thir::expression::{ ThirFunctionUse };
 import compiler::typeck::{ CalledFunction };
@@ -44,6 +46,25 @@ type struct MirInstance {
     depth:      i64;
 }
 
+/// A function made for the types it is used at, and the module that defines
+/// it.
+type struct PlacedFunction {
+    entry:        OverloadId;
+    /// The function it is written as, and the implementation giving it.
+    function:     OwnerId;
+    given_by:     OwnerId;
+    module_index: i64;
+    /// Whether another program may define it too: any but one copied for a
+    /// type with no type parameters from a trait it implements.
+    is_shared:    boolean;
+}
+
+/// A table of trait objects, and the module that defines it.
+type struct PlacedTable {
+    module_index: i64;
+    table:        ObjectTable;
+}
+
 /// What a function takes and gives at an instance's types.
 type struct InstanceSignature {
     /// Its parameters' types as they are written.
@@ -61,6 +82,13 @@ type struct MirInstances {
     /// The types judged so far, and those of them refused.
     judged:    HashSet<u64>;
     unusable:  HashSet<u64>;
+    /// The instances of generic types among those that are not, and how many
+    /// of them have had every method asked for.
+    met:       [MetInstance];
+    completed: i64;
+    /// Every function and every table asked for, in the order they were.
+    placed:    [PlacedFunction];
+    tables:    [PlacedTable];
 private:
     /// The entry of each instance, by its function and the types it is at.
     entries:   HashMap<u64, OverloadId>;
@@ -77,7 +105,7 @@ public:
         return MirInstances {
             ctx: ctx, program: program, functions: FunctionInstances::new(ctx, &program.program, &program.heads), depth: 0,
             entries: HashMap::<u64, OverloadId>::new(), waiting: [], refused: false, asked: HashSet::<u64>::new(),
-            judged: HashSet::<u64>::new(), unusable: HashSet::<u64>::new(), named: [],
+            judged: HashSet::<u64>::new(), unusable: HashSet::<u64>::new(), met: [], completed: 0, placed: [], tables: [], named: [],
         };
     }
 
@@ -105,8 +133,8 @@ public:
     /// The entry of the function `used`, at types known where it is written.
     entry_at(mut &this, used: &ThirFunctionUse) -> OverloadId {
         match (used.as_declared()) {
-            Option::Some(entry) => { return entry; }
-            Option::None        => { }
+            Option::Some(entry) if (!this.ctx.decl_index.is_of_instance(entry, this.ctx.type_arena)) => { return entry; }
+            _                                                                                         => { }
         }
         return match (this.functions.chosen(used.called, used.owner, &used.trait_arguments, &used.arguments, &used.lent)) {
             Option::Some(UsedFunction::Function(found)) => { this.entry_of(&found, &[]) }
@@ -123,8 +151,8 @@ public:
         const closures: [TypeRef] = types.closures_given(this.program, used, arguments);
         if (closures.is_empty()) {
             match (used.as_declared()) {
-                Option::Some(entry) => { return MirCallee::Function(MirFunction::Declared(entry)); }
-                Option::None        => { }
+                Option::Some(entry) if (!this.ctx.decl_index.is_of_instance(entry, this.ctx.type_arena)) => { return MirCallee::Function(MirFunction::Declared(entry)); }
+                _ => { }
             }
         }
         const entry: OverloadId = match (this.functions.used_in(types, used)) {
@@ -145,7 +173,8 @@ public:
         const definition: DefId = this.program.program.owner(found.function).item.definition;
         const is_written: boolean = found.arguments.is_empty() && closures.is_empty();
         const declared: OverloadId = this.ctx.decl_index.entry_of_def(definition);
-        if (is_written && found.bindings.params.is_empty()) { return declared; }
+        const is_whole: boolean = is_written && found.bindings.params.is_empty() && declared.is_valid();
+        if (is_whole && !this.ctx.decl_index.is_of_instance(declared, this.ctx.type_arena)) { return declared; }
         const key: u64 = this.key_of(found, closures);
         match (this.entries.get(&key)) {
             Option::Some(entry) => { return entry; }
@@ -153,11 +182,15 @@ public:
         }
         // A type with no type parameters has an entry for each method it takes
         // from its traits as they are written.
-        const given: OverloadId = if (is_written && !declared.is_valid()) { this.copy_on(found, definition) } else { OverloadId::invalid() };
+        mut given: OverloadId = if (is_whole) { declared } else { OverloadId::invalid() };
+        if (is_written && !declared.is_valid()) { given = this.copy_on(found, definition); }
+        const is_shared: boolean = !given.is_valid() || this.ctx.type_arena.is_whole_instance(found.owner);
         const body: ThirBody* = this.program.body_of(found.function);
         if (body == null) {
             const entry: OverloadId = if (given.is_valid()) { given } else { this.register(found, closures, &this.declared_signature(found)) };
             this.entries.insert(key, entry);
+            // One whose body the check left waiting is defined all the same.
+            if (this.program.program.owner(found.function).body.is_some()) { this.place(found, entry, is_shared); }
             return entry;
         }
         mut types: BodyInstance = BodyInstance::at(this.ctx, body, &found.bindings, closures);
@@ -166,6 +199,7 @@ public:
         types.owner = BodyOwner::Function(entry);
         // A method of a type that is refused has nothing to run on.
         if (found.owner.is_valid() && !this.judge_type(found.owner)) { return entry; }
+        this.place(found, entry, is_shared);
         this.wait(InstanceSource::Written(types), this.module_of(found), definition);
         return entry;
     }
@@ -202,6 +236,7 @@ public:
             _                                                 => { panic("the slice item has no constructor for its elements", intrinsics::location()) }
         };
         const source: ArrayMethod = ArrayMethod { entry: entry, of_slice: of_slice, lending: this.entry_of(&lending, &[]), array: array };
+        this.place(found, entry, true);
         this.wait(InstanceSource::OfArray(source), this.module_of(found), this.program.program.owner(found.function).item.definition);
         return entry;
     }
@@ -235,7 +270,22 @@ public:
             names.shown(this.ctx.defs.path_of(asking)), names.shown(this.ctx.defs.path_of(asked)), this.ctx.defs.span_of(asking)));
     }
 
+    /// Keep `table`, of the values of type `table.owner` whose implementation
+    /// of the trait is `by`.
+    place_table(mut &this, table: ObjectTable, by: &GivenImplementation) -> void {
+        mut among: InstanceOwner = InstanceOwner::new();
+        const placed_in: ModulePath = this.module_of_implementation(among, table.owner, by.for_every_type, by.written_as, table.trait_);
+        this.tables.push(PlacedTable { module_index: this.ctx.module_graph.find_module_index(placed_in), table: table });
+    }
+
 private:
+    place(mut &this, found: &FunctionInstance, entry: OverloadId, is_shared: boolean) -> void {
+        this.placed.push(PlacedFunction {
+            entry: entry, function: found.function, given_by: found.given_by,
+            module_index: this.ctx.module_graph.find_module_index(this.module_of(found)), is_shared: is_shared,
+        });
+    }
+
     /// Leave `source` to be built, unless it ends a chain of instances each
     /// asking for the next that is taken to have no end.
     wait(mut &this, source: InstanceSource, emitted_in: ModulePath, definition: DefId) -> void {
@@ -395,20 +445,26 @@ private:
             among.consider(ctx.module_graph, written_in);
             return among.chosen(ctx.module_graph);
         }
-        const arena: TypeArena* = ctx.type_arena;
         if (!found.arguments.is_empty() || !found.lent.is_empty()) {
             among.consider_type(ctx, found.owner, 0);
             among.consider(ctx.module_graph, written_in);
             return among.chosen(ctx.module_graph);
         }
-        const owner: TypeRef = arena.concrete(found.owner);
-        if (!found.for_every_type) {
+        return this.module_of_implementation(among, found.owner, found.for_every_type, found.given_by, found.implemented);
+    }
+
+    /// The module what the implementation `written_as`, of the trait
+    /// `implemented` or of none, gives the type `implementing` is emitted in.
+    module_of_implementation(&this, mut among: InstanceOwner, implementing: TypeRef, for_every_type: boolean, written_as: OwnerId, implemented: DefId) -> ModulePath {
+        const ctx: mut CompilationContext* = this.ctx;
+        const arena: TypeArena* = ctx.type_arena;
+        const owner: TypeRef = arena.concrete(implementing);
+        if (!for_every_type) {
             for (mut i: i64 = 0; i < arena.inst_type_arg_count(owner); i++) { among.consider_type(ctx, arena.inst_type_arg_at(owner, i), 0); }
+            among.consider(ctx.module_graph, ctx.module_of_file(this.program.program.owner(written_as).item.span.file));
         }
-        const implemented_in: ModulePath = ctx.module_of_file(this.program.program.owner(found.given_by).item.span.file);
-        if (!found.for_every_type) { among.consider(ctx.module_graph, implemented_in); }
         const is_declared: boolean = arena.kind_of(owner) == TypeKind::Struct || arena.kind_of(owner) == TypeKind::Enum;
-        among.consider(ctx.module_graph, if (is_declared) { arena.declared_in(arena.lookup(owner)) } else { ctx.declaring_module(found.implemented) });
+        among.consider(ctx.module_graph, if (is_declared) { arena.declared_in(arena.lookup(owner)) } else { ctx.declaring_module(implemented) });
         return among.chosen(ctx.module_graph);
     }
 }

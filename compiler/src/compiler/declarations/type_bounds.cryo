@@ -23,6 +23,7 @@ import compiler::types::head_unifier::{ HeadUnifier };
 import compiler::types::hir_resolver;
 import compiler::types::recorded_heads;
 import compiler::types::resolver::{ ResolutionContext };
+import compiler::types::substitution::{ TypeSubstitution };
 import compiler::types::trait_checker::{ TraitChecker };
 import compiler::types::type_ref::{ TypeRef };
 
@@ -165,21 +166,62 @@ type struct TypeBounds {
         const type_shown: string = this.ctx.type_resolver.message_display(template.base_type);
         const shown: string = this.ctx.type_resolver.message_display(instance);
         const bounds: [HeadBound] = this.ctx.type_resolver.written_bounds(this.program, holder, &scope);
-        for (mut i: i64 = 0; i < bounds.length(); i++) {
-            const subject: TypeRef = this.ctx.type_resolver.reduce_projections(known.resolved(bounds[i].subject), false);
-            if (this.is_met(&bounds[i], &known, subject)) { continue; }
-            return Option::Some(this.checker.trait_bound_of_instance(subject, bounds[i].definition,
-                this.ctx.type_resolver.bound_shown(this.program, &bounds[i], &known, subject), bounds[i].trait_span, type_shown, shown));
+        match (this.first_unmet(&bounds, &known)) {
+            Option::Some(i) => {
+                const subject: TypeRef = this.subject_at(bounds[i].subject, &known);
+                return Option::Some(this.checker.trait_bound_of_instance(subject, bounds[i].definition,
+                    this.ctx.type_resolver.bound_shown(this.program, &bounds[i], &known, subject), bounds[i].trait_span, type_shown, shown));
+            }
+            Option::None    => { }
         }
-        const callable: [CallableBound] = this.ctx.type_resolver.written_callable_bounds(this.program, holder, &scope, &HeadUnifier::selecting(this.ctx.type_arena, &[]));
-        for (mut i: i64 = 0; i < callable.length(); i++) {
-            const subject: TypeRef = this.ctx.type_resolver.reduce_projections(known.resolved(callable[i].subject), false);
-            const required: TypeRef = this.ctx.type_resolver.reduce_projections(known.resolved(callable[i].signature), false);
-            if (this.ctx.type_resolver.call_signature_of(subject) == required) { continue; }
-            return Option::Some(this.checker.callable_bound_of_instance(this.ctx.type_resolver.message_display(callable[i].subject),
-                subject, required, callable[i].span, type_shown, shown));
+        const callable: [CallableBound] = this.callable_bounds(holder, &scope);
+        return match (this.first_uncallable(&callable, &known)) {
+            Option::Some(i) => {
+                Option::Some(this.checker.callable_bound_of_instance(this.ctx.type_resolver.message_display(callable[i].subject),
+                    this.subject_at(callable[i].subject, &known), this.subject_at(callable[i].signature, &known), callable[i].span, type_shown, shown))
+            }
+            Option::None    => { Option::None }
+        };
+    }
+
+    /// Whether what `bindings` gives the parameters of the declaration
+    /// `declared` meets its where-clause.
+    are_met(&this, declared: OwnerId, bindings: &TypeSubstitution) -> boolean {
+        const holder: &HirOwner = this.program.owner(declared);
+        if (holder.item.bounds().is_empty()) { return true; }
+        mut known: HeadUnifier = HeadUnifier::selecting(this.ctx.type_arena, &bindings.params);
+        for (mut i: i64 = 0; i < bindings.params.length(); i++) { known.bindings.add(bindings.params[i], bindings.replacements[i]); }
+        const scope: ResolutionContext = ItemScope::of(this.ctx, this.program, declared);
+        const bounds: [HeadBound] = this.ctx.type_resolver.written_bounds(this.program, holder, &scope);
+        return this.first_unmet(&bounds, &known).is_none() && this.first_uncallable(&this.callable_bounds(holder, &scope), &known).is_none();
+    }
+
+    /// The position in `bounds` of the first that `known` does not meet.
+    private first_unmet(&this, bounds: &[HeadBound], known: &HeadUnifier) -> Option<i64> {
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            if (!this.is_met(&bounds[i], known, this.subject_at(bounds[i].subject, known))) { return Option::Some(i); }
         }
         return Option::None;
+    }
+
+    /// The position in `bounds` of the first whose type `known` does not make
+    /// one that is called as it asks.
+    private first_uncallable(&this, bounds: &[CallableBound], known: &HeadUnifier) -> Option<i64> {
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            if (this.ctx.type_resolver.call_signature_of(this.subject_at(bounds[i].subject, known)) != this.subject_at(bounds[i].signature, known)) {
+                return Option::Some(i);
+            }
+        }
+        return Option::None;
+    }
+
+    private callable_bounds(&this, holder: &HirOwner, scope: &ResolutionContext) -> [CallableBound] {
+        return this.ctx.type_resolver.written_callable_bounds(this.program, holder, scope, &HeadUnifier::selecting(this.ctx.type_arena, &[]));
+    }
+
+    /// The type `written` of a bound with what `known` binds put in.
+    private subject_at(&this, written: TypeRef, known: &HeadUnifier) -> TypeRef {
+        return this.ctx.type_resolver.reduce_projections(known.resolved(written), false);
     }
 
     /// The parameters of `template` standing for `arguments`.

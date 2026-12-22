@@ -19,6 +19,7 @@ import compiler::mir::body::{ MirBody };
 import compiler::mir::builder::{ MirBuilder };
 import compiler::mir::elaboration::{ DropElaboration };
 import compiler::mir::initialization::{ InitializationWalk, MoveEffects };
+import compiler::mir::whole_instances::{ WrittenForTemplates };
 import compiler::mir::instances::{ InstanceSource, MirInstance, MirInstances };
 import compiler::mir::move_paths::{ MovePaths };
 import compiler::mir::ownership_check::{ OwnershipCheck };
@@ -43,8 +44,9 @@ type struct MirBuilding {
     /// The module of the body being built, by its position in the program.
     position:  i64;
 
-    /// Build the MIR of every body of the program whose THIR `ctx` keeps.
-    static run(ctx: mut CompilationContext*) -> void {
+    /// Build the MIR of every body of the program whose THIR `ctx` keeps;
+    /// the instances they ask for, each of them built.
+    static run(ctx: mut CompilationContext*, has_every_caller: boolean) -> MirInstances {
         mut building: MirBuilding = MirBuilding { ctx: ctx, instances: MirInstances::new(ctx), texts: [], position: 0 };
         const program: ThirProgram* = ctx.thir_program;
         const modules: &[HirModule] = program.program.modules();
@@ -63,10 +65,12 @@ type struct MirBuilding {
         }
         building.instances.depth = 0;
         building.instances.ask_for_defaults();
+        const written: WrittenForTemplates = if (has_every_caller) { WrittenForTemplates::empty() } else { building.instances.written_for_templates() };
         loop {
             match (building.instances.next()) {
-                Option::Some(instance) => { building.instance(instance, modules); }
-                Option::None           => { break; }
+                Option::Some(instance)                                                                    => { building.instance(instance, modules); }
+                Option::None if (!has_every_caller && building.instances.ask_for_whole_instances(&written)) => { }
+                Option::None                                                                              => { break; }
             }
         }
         building.instances.settle_names();
@@ -77,6 +81,7 @@ type struct MirBuilding {
             }
         }
         cryo_alloc_arena_set_active(true);
+        return building.instances;
     }
 
     private body(mut &this, item: &ItemBody) -> void {
@@ -88,12 +93,19 @@ type struct MirBuilding {
         arena.set_symbolic_no_demand(item.body.is_open);
         this.lay_out(&item.body);
         this.instances.depth = 0;
-        const lowered: Option<MirBody> = MirBuilding::lower(this.ctx, &types, &this.instances);
+        // Nor is what the body of a method of an instance uses, before the
+        // method is.
+        const is_asked_for: boolean = match (item.body.owner) {
+            BodyOwner::Function(entry) => { this.ctx.decl_index.is_of_instance(entry, arena) }
+            _                          => { false }
+        };
+        const lowered: Option<MirBody> = MirBuilding::lower(this.ctx, &types, if (is_asked_for) { null } else { &this.instances });
         arena.set_symbolic_no_demand(was_open);
         match (lowered) {
             Option::Some(built) => {
-                if (!item.body.is_open && this.instances.judge_types(&built)) { this.instances.ask_for_uses(&built); }
-                this.keep(&built);
+                const is_run: boolean = !item.body.is_open && !is_asked_for;
+                if (is_run && this.instances.judge_types(&built)) { this.instances.ask_for_uses(&built); }
+                this.keep(built, is_run);
             }
             Option::None        => { }
         }
@@ -108,7 +120,7 @@ type struct MirBuilding {
             InstanceSource::OfArray(method)  => {
                 const made: MirBody = method.body(this.ctx);
                 MirVerifier::check(this.ctx, &made);
-                this.keep(&made);
+                this.keep(made, true);
                 return;
             }
         };
@@ -122,7 +134,7 @@ type struct MirBuilding {
         // written with, once for all its instances.
         MirBuilding::settle_releases(this.ctx, &body);
         this.instances.ask_for_uses(&body);
-        this.keep(&body);
+        this.keep(body, true);
     }
 
     private static settle_releases(ctx: mut CompilationContext*, body: mut MirBody*) -> void {
@@ -137,18 +149,21 @@ type struct MirBuilding {
         MirVerifier::check(ctx, body);
     }
 
-    private keep(mut &this, built: &MirBody) -> void {
+    /// Write `built` where the build was asked for the text, and keep one
+    /// that `is_run` for the code to be generated from.
+    private keep(mut &this, built: MirBody, is_run: boolean) -> void {
         match (this.ctx.options.emitted_form) {
-            EmittedForm::Mir => { this.texts[this.position].append(MirPrinter::print(this.ctx, built)); }
+            EmittedForm::Mir => { this.texts[this.position].append(MirPrinter::print(this.ctx, &built)); }
             _                => { }
         }
         match (built.owner) {
-            BodyOwner::Function(entry) if (!built.is_open) => {
+            BodyOwner::Function(entry) if (is_run) => {
                 const placed_in: DefId = this.ctx.thir_program.program.modules()[this.position].definition;
                 Log::trace(LogArea::Mono, f"function {this.ctx.intern_table.resolve(this.ctx.decl_index.entry_symbol(entry).spelling())} placed in {this.ctx.intern_table.shown(this.ctx.defs.path_of(placed_in))}");
             }
             _ => { }
         }
+        if (is_run && this.ctx.options.mode.codegen_enabled()) { this.ctx.mir_bodies.add(built); }
     }
 
     private leave(mut &this, types: &BodyInstance, reason: string) -> void {

@@ -1,0 +1,111 @@
+/// What a module holds that code is generated for, whichever front end says
+/// it: the types it declares, its functions and globals with what is asked of
+/// each, the tables of trait objects it defines and the assembly standing in
+/// no function.
+
+namespace compiler::codegen::module_contents;
+
+import compiler::declarations::effects::{ FunctionEffects, Inlining };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::resolver::{ DeclarationIndex, DefId, OverloadId, SymbolStr };
+import compiler::resolver::const_table::{ StaticData };
+import compiler::resolver::decl_index::{ InlineBody };
+import compiler::thir::expression::{ AssemblyPiece };
+import compiler::types::{ TypeRef };
+
+type enum FunctionForm {
+    /// Defined by this module alone.
+    Written;
+    /// An instance, defined by every module that is given it.
+    Instance;
+    /// Defined outside the program, or by another module.
+    Declared;
+    /// `Declared`, under the name it is written with.
+    Intrinsic;
+}
+
+type struct ModuleFunction {
+    entry:      OverloadId;
+    /// The definition it is; invalid for an instance.
+    definition: DefId;
+    /// The definition its code is written in, which the places in it name.
+    written_in: DefId;
+    name:       SymbolStr;
+    form:       FunctionForm;
+    effects:    FunctionEffects;
+    span:       SourceSpan;
+    /// Where its body is; none for one that has none.
+    body_span:  SourceSpan;
+
+    /// Whether this module gives it a body.
+    is_defined(&this) -> boolean {
+        return match (this.form) {
+            FunctionForm::Written | FunctionForm::Instance   => { true }
+            FunctionForm::Declared | FunctionForm::Intrinsic => { false }
+        };
+    }
+}
+
+/// What a global holds when the program starts.
+type enum StartingValue {
+    /// Another object owns it.
+    Imported;
+    Zero;
+    Data(StaticData);
+    /// The value of the body written here, computed before `main`.
+    Computed(SourceSpan);
+}
+
+type struct ModuleGlobal {
+    definition: DefId;
+    is_mutable: boolean;
+    start:      StartingValue;
+}
+
+type enum ModuleDeclaration {
+    Function(ModuleFunction);
+    Global(ModuleGlobal);
+}
+
+/// The table of the trait objects that borrow a value of one type as one
+/// trait.
+type struct ObjectTable {
+    symbol:      SymbolStr;
+    trait_:      DefId;
+    /// The type of the value.
+    owner:       TypeRef;
+    /// The function each method of the trait and of its supertraits is, in
+    /// the table's order; invalid for one no object can be asked for.
+    methods:     [OverloadId];
+    /// Whether every module given the implementation defines it.
+    is_instance: boolean;
+}
+
+type struct ModuleContents {
+    types:        [TypeRef];
+    /// The functions and globals, in the order they are written; the
+    /// instances after them.
+    declarations: [ModuleDeclaration];
+    tables:       [ObjectTable];
+    assembly:     [[AssemblyPiece]];
+
+    static empty() -> ModuleContents { return ModuleContents { types: [], declarations: [], tables: [], assembly: [] }; }
+
+    /// Add `function_` to those of the module `module_index`, and keep where
+    /// it stands when the modules calling it may each have a copy.  One no
+    /// module is to define is left out, and so is the program's `main` from
+    /// a test build, which has a `main` of its own.
+    add_function(mut &this, ctx: mut CompilationContext*, module_index: i64, function_: ModuleFunction) -> void {
+        const index: mut DeclarationIndex* = ctx.decl_index;
+        if (!index.emits_definition(function_.entry)) { return; }
+        if (ctx.options.mode.skip_user_main() && ctx.is_entry_function(function_.definition)) { return; }
+        match (function_.effects.inlining) {
+            Inlining::Always if (function_.is_defined()) => {
+                index.record_inline_body(function_.entry, InlineBody { module_index: module_index, position: this.declarations.length() });
+            }
+            _ => { }
+        }
+        this.declarations.push(ModuleDeclaration::Function(function_));
+    }
+}

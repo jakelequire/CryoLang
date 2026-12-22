@@ -2,22 +2,19 @@
 
 namespace compiler::codegen::body::module_emitter;
 
-import compiler::ast::bodies::{ Body };
-import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, ImplBlock, MethodDecl, VarDecl };
-import compiler::ast::node::{ ProgramNode };
-import compiler::ast::statement::{ Stmt, StmtKind };
 import compiler::codegen::{ llvm, llvm_types };
 import compiler::codegen::abi::{ SignaturePlan };
 import compiler::codegen::body::body_emitter::{ BodyEmitter };
 import compiler::codegen::body::pending_functions::{ PendingFunction, PendingFunctions, PendingOrigin };
 import compiler::codegen::context::{ CodegenContext };
+import compiler::codegen::module_contents::{ ModuleContents, ModuleDeclaration, ModuleFunction, ObjectTable };
 import compiler::codegen::ops::assembly_emitter::{ AssemblyEmitter };
+import compiler::codegen::ops::declaration_emitter::{ StartedGlobal };
 import compiler::codegen::llvm_types::{ LLinkage, LType, LValue };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
-import compiler::thir::expression::{ AssemblyPiece };
 import compiler::mir::body::{ MirBody };
-import compiler::resolver::decl_index::{ OverloadId };
+import compiler::resolver::decl_index::{ InlineBody, OverloadId };
 import compiler::resolver::mangled_name::{ MangledName };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::types::type_ref::{ TypeRef };
@@ -27,8 +24,8 @@ import std::collections::str::{ Str };
 
 /// A function of the module, and the name it is linked under.
 type struct NamedFunction {
-    symbol:      Str;
-    declaration: DeclarationNode*;
+    symbol:    Str;
+    function_: ModuleFunction*;
 }
 
 type struct ModuleEmitter {
@@ -38,16 +35,17 @@ type struct ModuleEmitter {
     /// How many of the inline copies the module calls for are written.
     private copied:  i64;
 
-    /// Write every function and global of the active module, whose
-    /// declarations are `program`'s.
-    static emit(cg: mut CodegenContext*, program: ProgramNode*) -> void {
+    /// Write every function and global of the active module, which holds
+    /// `contents`.
+    static emit(cg: mut CodegenContext*, contents: &ModuleContents) -> void {
         mut emitter: ModuleEmitter = ModuleEmitter { cg: cg, ctx: cg.ctx, pending: PendingFunctions::new(cg), copied: 0 };
-        cg.decl.declare_types(program);
-        cg.decl.declare_functions(program);
-        emitter.module_assembly(program);
-        emitter.object_tables(program);
-        const functions: [NamedFunction] = emitter.functions();
-        for (mut i: i64 = 0; i < functions.length(); i++) { emitter.function_(functions[i].declaration); }
+        cg.decl.declare(contents);
+        for (mut i: i64 = 0; i < contents.assembly.length(); i++) {
+            cg.llvm_module.append_inline_asm(AssemblyEmitter::template(&contents.assembly[i], &[]).into_raw());
+        }
+        for (mut i: i64 = 0; i < contents.tables.length(); i++) { emitter.object_table(&contents.tables[i]); }
+        const functions: [NamedFunction] = emitter.functions(contents);
+        for (mut i: i64 = 0; i < functions.length(); i++) { emitter.function_(functions[i].function_); }
         emitter.started_globals();
         emitter.rest();
         emitter.finish(&functions);
@@ -57,61 +55,60 @@ type struct ModuleEmitter {
     /// may have a copy of is kept for them.
     private finish(mut &this, functions: &[NamedFunction]) -> void {
         for (mut i: i64 = 0; i < functions.length(); i++) {
-            const entry: OverloadId = DeclarationNode::fn_of(functions[i].declaration).overload_entry;
+            const entry: OverloadId = functions[i].function_.entry;
             if (this.ctx.decl_index.inline_body(entry).is_none()) { this.ctx.mir_bodies.finish(entry); }
         }
     }
 
     /// The functions the module defines, by name, so that the order they
     /// were instantiated in does not show.
-    private functions(&this) -> [NamedFunction] {
+    private functions(&this, contents: &ModuleContents) -> [NamedFunction] {
         mut functions: [NamedFunction] = [];
-        const bodies: &Slice<Body> = this.ctx.bodies.of_module(this.ctx.active_module_index);
-        for (mut i: i64 = 0; i < bodies.length(); i++) {
-            const function_: FunctionDecl* = bodies[i].declaration();
-            if (!bodies[i].has_code(this.ctx.generic_registry) || !this.ctx.decl_index.emits_definition(function_.overload_entry)) { continue; }
-            // A test build has a `main` of its own.
-            if (this.ctx.options.mode.skip_user_main() && function_.def.is_valid() && function_.def == this.ctx.entry_fn) { continue; }
-            functions.push(NamedFunction {
-                symbol: Str::new(this.cg.resolve(this.ctx.decl_index.entry_symbol(function_.overload_entry).spelling())),
-                declaration: bodies[i].function,
-            });
+        for (mut i: i64 = 0; i < contents.declarations.length(); i++) {
+            match (&contents.declarations[i]) {
+                ModuleDeclaration::Function(function_) if (function_.is_defined()) => {
+                    functions.push(NamedFunction {
+                        symbol: Str::new(this.cg.resolve(this.ctx.decl_index.entry_symbol(function_.entry).spelling())),
+                        function_: &function_,
+                    });
+                }
+                _ => { }
+            }
         }
         functions.sort_by((a: &NamedFunction, b: &NamedFunction) -> Ordering { return a.symbol.compare(&b.symbol); });
         mut kept: [NamedFunction] = [];
         for (mut i: i64 = 0; i < functions.length(); i++) {
             // One instance asked for twice stands in the module twice.
             if (i == 0 || functions[i].symbol != functions[i - 1].symbol) {
-                kept.push(NamedFunction { symbol: functions[i].symbol, declaration: functions[i].declaration });
+                kept.push(NamedFunction { symbol: functions[i].symbol, function_: functions[i].function_ });
             }
         }
         return kept;
     }
 
-    /// Write the function `declaration` declares; the LLVM function it is.
-    private function_(mut &this, declaration: DeclarationNode*) -> LValue {
-        const written: FunctionDecl* = DeclarationNode::fn_of(declaration);
-        const symbol: SymbolStr = this.ctx.decl_index.entry_symbol(written.overload_entry).spelling();
+    /// Write `written`; the LLVM function it is.
+    private function_(mut &this, written: ModuleFunction*) -> LValue {
+        const symbol: SymbolStr = this.ctx.decl_index.entry_symbol(written.entry).spelling();
         const function_: LValue = this.cg.functions.get(symbol);
-        const body: MirBody* = this.ctx.mir_bodies.function_body(written.overload_entry);
+        const body: MirBody* = this.ctx.mir_bodies.function_body(written.entry);
         if (!function_.is_valid() || body == null) {
-            this.ctx.ice_at(f"`{this.cg.resolve(symbol)}` is {if (body == null) { "given no MIR" } else { "not declared" }}", declaration.span);
+            this.ctx.ice_at(f"`{this.cg.resolve(symbol)}` is {if (body == null) { "given no MIR" } else { "not declared" }}", written.span);
             return function_;
         }
-        this.cg.intrinsics.open_function(this.ctx.located_in(written));
+        this.cg.intrinsics.open_function(this.ctx.shown_path(written.written_in));
         mut emitter: BodyEmitter = BodyEmitter::new(this.cg, &this.pending, body, function_, BodyEmitter::plan_of(this.cg, body), LValue::null());
-        if (written.is_naked) {
+        if (written.effects.naked) {
             emitter.write_naked();
         } else {
-            this.cg.decl.emit_debug_subprogram(function_, declaration);
-            if (written.def.is_valid() && written.def == this.ctx.entry_fn && !this.ctx.options.freestanding()) {
+            this.cg.decl.emit_debug_subprogram(function_, written);
+            if (this.ctx.is_entry_function(written.definition) && !this.ctx.options.freestanding()) {
                 this.cg.decl.emit_set_args_call(function_);
                 this.cg.decl.emit_set_env_call(function_);
             }
             this.cg.release_tracer.enter(written);
             emitter.write();
         }
-        this.close(function_, declaration.span);
+        this.close(function_, written.span);
         return function_;
     }
 
@@ -124,38 +121,13 @@ type struct ModuleEmitter {
         }
     }
 
-    /// Write the `asm` blocks that stand in no function.
-    private module_assembly(&this, program: ProgramNode*) -> void {
-        for (mut i: i64 = 0; i < program.statements.length(); i++) {
-            const statement: Stmt* = program.statements[i].as_stmt();
-            if (statement == null) { continue; }
-            match (statement.kind) {
-                StmtKind::Asm(assembly) if (assembly.is_for(this.ctx.options.target_triple)) => {
-                    const pieces: [AssemblyPiece] = AssemblyPiece::all_of(&assembly.pieces);
-                    this.cg.llvm_module.append_inline_asm(AssemblyEmitter::template(&pieces, &[]).into_raw());
-                }
-                _ => { }
-            }
-        }
-    }
-
-    // ---- Trait objects ----
-
-    /// Write the tables of the implementations the module holds.
-    private object_tables(mut &this, program: ProgramNode*) -> void {
-        for (mut i: i64 = 0; i < program.statements.length(); i++) {
-            const declaration: DeclarationNode* = program.statements[i].as_decl();
-            if (declaration == null) { continue; }
-            const block: ImplBlock* = DeclarationNode::impl_of(declaration);
-            if (block == null || !block.object_table_symbol.is_valid()) { continue; }
-            const owner: TypeRef = this.ctx.decl_index.impl_owner(block, this.ctx.type_arena, "codegen/trait-object release");
-            const release: LValue = if (this.ctx.needs_release(owner)) {
-                this.pending.release(this.ctx.type_arena.concrete(owner), false)
-            } else {
-                LType::const_null(LType::pointer_to(LType::i8()))
-            };
-            this.cg.decl.emit_object_table(block, release, block.target_type_span);
-        }
+    private object_table(mut &this, table: &ObjectTable) -> void {
+        const release: LValue = if (this.ctx.needs_release(table.owner)) {
+            this.pending.release(this.ctx.type_arena.concrete(table.owner), false)
+        } else {
+            LType::const_null(LType::pointer_to(LType::i8()))
+        };
+        this.cg.decl.define_object_table(table, release);
     }
 
     // ---- Globals ----
@@ -165,10 +137,10 @@ type struct ModuleEmitter {
     private started_globals(mut &this) -> void {
         mut computed: [LValue] = [];
         const nothing: LType = LType::function_type(LType::void_type(), null, 0, false);
-        for (mut i: i64 = 0; i < this.cg.decl.started.nodes.length(); i++) {
-            const global: VarDecl* = DeclarationNode::var_of(this.cg.decl.started.nodes[i]);
-            const body: MirBody* = this.ctx.mir_bodies.global_body(global.def);
-            const span: SourceSpan = global.initializer.span;
+        for (mut i: i64 = 0; i < this.cg.decl.started.length(); i++) {
+            const global: &StartedGlobal = &this.cg.decl.started[i];
+            const body: MirBody* = this.ctx.mir_bodies.global_body(global.definition);
+            const span: SourceSpan = global.span;
             if (body == null) {
                 this.ctx.ice_at("a global's value has no body to generate code from", span);
                 continue;
@@ -178,7 +150,7 @@ type struct ModuleEmitter {
             this.cg.release_tracer.cover(span);
             mut none: [TypeRef] = [];
             mut emitter: BodyEmitter = BodyEmitter::new(this.cg, &this.pending, body, function_,
-                this.cg.abi.classify_signature(&none, this.ctx.type_arena.get_void(), false), this.cg.decl.started.slots[i]);
+                this.cg.abi.classify_signature(&none, this.ctx.type_arena.get_void(), false), global.storage);
             emitter.write();
             this.close(function_, span);
             computed.push(function_);
@@ -198,7 +170,10 @@ type struct ModuleEmitter {
             while (this.copied < this.cg.resolver.inline_copies.length()) {
                 const entry: OverloadId = this.cg.resolver.inline_copies[this.copied];
                 this.copied++;
-                if (this.ctx.decl_index.inline_body(entry).is_some()) { this.inline_copy(entry); }
+                match (this.ctx.decl_index.inline_body(entry)) {
+                    Option::Some(held) => { this.inline_copy(&held); }
+                    Option::None       => { }
+                }
             }
             match (this.pending.take()) {
                 Option::Some(waiting) => { this.pending_function(&waiting); }
@@ -210,10 +185,11 @@ type struct ModuleEmitter {
     /// This module's copy of an `![inline]` function another defines: the
     /// optimizer inlines it and discards it, and the other module's
     /// definition answers any call left.
-    private inline_copy(mut &this, entry: OverloadId) -> void {
-        const declaration: DeclarationNode* = this.ctx.decl_index.entry_decl(entry);
-        const method: MethodDecl* = DeclarationNode::method_of(declaration);
-        const function_: LValue = this.function_(if (method == null) { declaration } else { method.func });
+    private inline_copy(mut &this, held: &InlineBody) -> void {
+        const function_: LValue = match (&this.ctx.contents[held.module_index].declarations[held.position]) {
+            ModuleDeclaration::Function(written) => { this.function_(&written) }
+            ModuleDeclaration::Global(_)         => { return; }
+        };
         if (!function_.is_valid()) { return; }
         function_.set_linkage(LLinkage::AvailableExternally);
         this.cg.abi.apply_inline_attribute(function_);

@@ -7,15 +7,18 @@
 namespace compiler::mir::uses;
 
 import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, TraitDecl };
+import compiler::hir::{ OwnerId };
 import compiler::mir::body::{ MirBody };
 import compiler::mir::drop_glue::{ DropGlue };
 import compiler::mir::instances::{ MirInstances };
 import compiler::mir::instruction::{ MirRvalue, MirStatementKind, MirTerminatorKind };
 import compiler::mir::verifier::{ MirVerifier };
-import compiler::resolver::{ DefId };
+import compiler::codegen::module_contents::{ ObjectTable };
+import compiler::resolver::{ DefId, OverloadId };
 import compiler::thir::body::{ ThirBody };
 import compiler::thir::conversion::{ Conversion };
-import compiler::types::{ HeadTerms, ObjectType, TraitImplHead, TypeRef };
+import compiler::types::{ HeadTerms, ObjectType, TraitImplHead, TypeArena, TypeRef };
+import compiler::types::compound::{ FunctionType };
 
 implement struct MirInstances {
     /// Ask for the methods each type with no type parameters takes from the
@@ -25,8 +28,10 @@ implement struct MirInstances {
         const heads: &[TraitImplHead] = &this.ctx.generic_registry.trait_heads;
         for (mut i: i64 = 0; i < heads.length(); i++) {
             const terms: &HeadTerms = match (&heads[i].terms) {
-                Option::Some(recorded) if (recorded.parameters.is_empty()) => { &recorded }
-                _                                                          => { continue; }
+                // One of an instance of a generic type is made where it is
+                // used.
+                Option::Some(recorded) if (recorded.parameters.is_empty() && !this.ctx.type_arena.is_whole_instance(recorded.subject)) => { &recorded }
+                _ => { continue; }
             };
             const declared: TraitDecl* = this.ctx.generic_registry.get_trait_decl(heads[i].trait_id);
             for (mut m: i64 = 0; m < declared.methods.length(); m++) {
@@ -36,14 +41,28 @@ implement struct MirInstances {
                     // A type has none that its own types do not meet the
                     // bounds of, and one refused where it is written has no
                     // body.
-                    Option::Some(found) if (this.copy_on(&found, method.def).is_valid()) => {
-                        const body: ThirBody* = this.program.body_of(found.function);
-                        if (body != null && !this.ctx.type_arena.mentions_this_outside_projection(body.result)) { this.entry_of(&found, &[]); }
-                    }
-                    _ => { }
+                    Option::Some(found) if (this.copy_on(&found, method.def).is_valid() && this.is_made_unasked(found.function, terms.subject)) => { this.entry_of(&found, &[]); }
+                    _                                                                                                            => { }
                 }
             }
         }
+    }
+
+    /// Whether the method `written` is made for `owner` where nothing calls it.
+    /// One that takes or gives the type inside a larger one, as an adapter over
+    /// it does, asks for its own copy on that one, and so on with no end.
+    is_made_unasked(&this, written: OwnerId, owner: TypeRef) -> boolean {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const body: ThirBody* = this.program.body_of(written);
+        if (body == null || arena.mentions_this_outside_projection(body.result)) { return false; }
+        const template: TypeRef = arena.inst_generic_base(owner);
+        const entry: OverloadId = this.ctx.decl_index.entry_of_def(this.program.program.owner(written).item.definition);
+        if (!template.is_valid() || !entry.is_valid()) { return true; }
+        const signature: FunctionType* = arena.lookup(this.ctx.decl_index.entry_signature(entry)).as_function();
+        for (mut i: i64 = 0; i < signature.param_types.length(); i++) {
+            if (arena.is_self_growing_instantiation(signature.param_types[i], template, false)) { return false; }
+        }
+        return !arena.is_self_growing_instantiation(signature.return_type, template, false);
     }
 
     /// Ask for the instances `body` and the lambdas written in it use that
@@ -72,19 +91,30 @@ implement struct MirInstances {
         if (!this.is_first(this.ctx.type_arena.get_tuple([value, object]))) { return; }
         const held: ObjectType* = this.ctx.type_arena.lookup(object).as_object();
         const traits: [DefId] = this.ctx.generic_registry.object_table_traits(held.trait_def);
+        mut methods: [OverloadId] = [];
         for (mut t: i64 = 0; t < traits.length(); t++) {
             const arguments: [TypeRef] = this.ctx.type_resolver.recorded_arguments_to(held.trait_def, &held.args, value, traits[t]);
             const declared: TraitDecl* = this.ctx.generic_registry.get_trait_decl(traits[t]);
             for (mut m: i64 = 0; m < declared.methods.length(); m++) {
                 const method: FunctionDecl* = DeclarationNode::fn_of(declared.methods[m]);
-                if (this.ctx.type_resolver.recorded_trait(traits[t]).outside_tables.contains(&method.name)) { continue; }
+                if (this.ctx.type_resolver.recorded_trait(traits[t]).outside_tables.contains(&method.name)) { methods.push(OverloadId::invalid()); continue; }
                 match (this.functions.implementing(method.def, value, &arguments, &[])) {
-                    Option::Some(found) => { this.entry_of(&found, &[]); }
+                    Option::Some(found) => { methods.push(this.entry_of(&found, &[])); }
                     Option::None        => { this.ctx.ice_at("a trait object's value has no method its table is to hold", this.ctx.defs.span_of(method.def)); }
                 }
             }
         }
         this.ask_for_release(value);
+        const arguments: [TypeRef] = this.ctx.type_resolver.recorded_arguments_to(held.trait_def, &held.args, value, held.trait_def);
+        match (this.functions.implementation(held.trait_def, value, &arguments)) {
+            Option::Some(by) => {
+                const table: ObjectTable = ObjectTable {
+                    symbol: this.ctx.object_table_symbol(object, value), trait_: held.trait_def, owner: value, methods: methods, is_instance: by.is_copied,
+                };
+                this.place_table(table, &by);
+            }
+            Option::None     => { this.ctx.ice_at("a trait object's value does not implement its trait", this.ctx.defs.span_of(held.trait_def)); }
+        }
     }
 
     /// Ask for what the release of a value of type `released` runs.
@@ -93,5 +123,6 @@ implement struct MirInstances {
         const glue: MirBody = DropGlue::of(this.ctx, released, &this);
         MirVerifier::check(this.ctx, &glue);
         this.ask_for_uses(&glue);
+        this.ctx.mir_bodies.add(glue);
     }
 }

@@ -1,0 +1,193 @@
+/// What each module holds, read from the program's HIR and the instances its
+/// bodies ask for.
+
+namespace compiler::codegen::program_contents;
+
+import compiler::codegen::module_contents::{
+    FunctionForm, ModuleContents, ModuleDeclaration, ModuleFunction, ModuleGlobal, StartingValue
+};
+import compiler::declarations::effects::{ FunctionEffects };
+import compiler::diag::{ ErrorCode };
+import compiler::diag::source_span::{ SourceSpan };
+import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::hir::{ HirAssembly, HirGlobal, HirItemKind, HirModule, HirOwner, HirProgram, HirSignature, OwnerId };
+import compiler::mir::{ GlobalValues };
+import compiler::mir::body::{ MirBody };
+import compiler::mir::instances::{ MirInstances, PlacedFunction, PlacedTable };
+import compiler::resolver::{ DeclarationIndex, DefId, OverloadId, SymbolStr };
+import compiler::resolver::const_table::{ StaticData };
+import compiler::thir::expression::{ AssemblyPiece };
+import compiler::typeck::{ TypeckResults };
+import std::collections::hashmap::{ HashMap };
+import std::collections::str::{ Str };
+
+type struct ProgramContents {
+    private ctx:          mut CompilationContext*;
+    private program:      &HirProgram;
+    /// What each global that starts from static data starts from, by the
+    /// number of its owner.
+    private starts:       HashMap<u32, StaticData>;
+    /// The functions copied for a type whose implementation is written for
+    /// it alone, by the number of the implementation.
+    private copied:       HashMap<u32, [PlacedFunction]>;
+    /// The module being read.
+    private module_index: i64;
+
+    /// Say what every module of the program holds, `checked` being what the
+    /// check of each body decided and `instances` the instances its bodies
+    /// ask for, all of them built.
+    static fill(ctx: mut CompilationContext*, checked: &[TypeckResults], instances: mut MirInstances*) -> void {
+        const program: &HirProgram = &ctx.thir_program.program;
+        mut reading: ProgramContents = ProgramContents {
+            ctx: ctx, program: program, starts: GlobalValues::starting(ctx, program, checked, instances),
+            copied: HashMap::<u32, [PlacedFunction]>::new(), module_index: 0,
+        };
+        mut placed: [[PlacedFunction]] = [];
+        for (mut i: i64 = 0; i < ctx.module_graph.modules.length(); i++) {
+            ctx.contents.push(ModuleContents::empty());
+            placed.push([]);
+        }
+        for (mut i: i64 = 0; i < instances.placed.length(); i++) {
+            const function_: PlacedFunction = instances.placed[i];
+            if (function_.is_shared) { placed[function_.module_index].push(function_); continue; }
+            match (reading.copied.get_mutable(&function_.given_by.index)) {
+                Option::Some(copies) => { copies.push(function_); }
+                Option::None         => { reading.copied.insert(function_.given_by.index, [function_]); }
+            }
+        }
+        const modules: &[HirModule] = program.modules();
+        for (mut i: i64 = 0; i < modules.length(); i++) {
+            const index: i64 = modules[i].index as i64;
+            reading.module_index = index;
+            for (mut k: i64 = 0; k < modules[i].items.length(); k++) { reading.item(modules[i].items[k]); }
+            for (mut k: i64 = 0; k < placed[index].length(); k++) { reading.instance(&placed[index][k]); }
+        }
+        instances.tables.reverse();
+        loop {
+            match (instances.tables.pop()) {
+                Option::Some(taken) => {
+                    const table: PlacedTable = taken;
+                    ctx.contents[table.module_index].tables.push(table.table);
+                }
+                Option::None        => { break; }
+            }
+        }
+    }
+
+    private contents(&this) -> mut ModuleContents* { return &this.ctx.contents[this.module_index]; }
+
+    private item(mut &this, id: OwnerId) -> void {
+        const owner: &HirOwner = this.program.owner(id);
+        match (&owner.item.kind) {
+            HirItemKind::Function(signature)      => { this.function_(owner, &signature); }
+            HirItemKind::Intrinsic(signature)     => { if (signature.generics.is_empty()) { this.intrinsic(owner); } }
+            HirItemKind::Struct(declared) | HirItemKind::Union(declared) => {
+                if (declared.generics.is_empty()) { this.type_(owner.item.definition); }
+                this.members(&declared.members);
+            }
+            HirItemKind::Enum(declared)           => { if (declared.generics.is_empty()) { this.type_(owner.item.definition); } }
+            HirItemKind::Implementation(declared) => {
+                this.members(&declared.methods);
+                match (this.copied.get_reference(&id.index)) {
+                    Option::Some(copies) => { for (mut i: i64 = 0; i < copies.length(); i++) { this.instance(&copies[i]); } }
+                    Option::None         => { }
+                }
+            }
+            HirItemKind::Global(declared)         => { this.global(owner, &declared); }
+            HirItemKind::Assembly(written)        => { this.assembly(&written); }
+            HirItemKind::Trait(_) | HirItemKind::TypeAlias(_) | HirItemKind::Import(_) | HirItemKind::StaticAssertion(_, _) => { }
+        }
+    }
+
+    private type_(mut &this, definition: DefId) -> void { this.contents().types.push(this.ctx.decl_index.type_of_def(definition)); }
+
+    private members(mut &this, members: &[OwnerId]) -> void {
+        for (mut i: i64 = 0; i < members.length(); i++) {
+            const owner: &HirOwner = this.program.owner(members[i]);
+            match (&owner.item.kind) {
+                HirItemKind::Function(signature) => { this.function_(owner, &signature); }
+                HirItemKind::Global(declared)    => { this.global(owner, &declared); }
+                _                                => { }
+            }
+        }
+    }
+
+    /// Add the function `owner`, where it stands as it is written: one with
+    /// type parameters stands only as its instances, and a method of an
+    /// instance where it is used.
+    private function_(mut &this, owner: &HirOwner, signature: &HirSignature) -> void {
+        const index: DeclarationIndex* = this.ctx.decl_index;
+        const entry: OverloadId = index.entry_of_def(owner.item.definition);
+        if (!signature.generics.is_empty() || !entry.is_valid() || index.is_of_generic(entry, this.ctx.type_arena) || index.is_of_instance(entry, this.ctx.type_arena)) { return; }
+        const form: FunctionForm = if (owner.body.is_none()) { FunctionForm::Declared } else { FunctionForm::Written };
+        this.add(owner, entry, owner.item.definition, form);
+    }
+
+    private intrinsic(mut &this, owner: &HirOwner) -> void {
+        this.add(owner, this.ctx.decl_index.entry_of_def(owner.item.definition), owner.item.definition, FunctionForm::Intrinsic);
+    }
+
+    private instance(mut &this, placed: &PlacedFunction) -> void {
+        this.add(this.program.owner(placed.function), placed.entry, DefId::invalid(), if (placed.is_shared) { FunctionForm::Instance } else { FunctionForm::Written });
+    }
+
+    /// Whether code is generated from `body`.
+    private static has_code(body: MirBody*) -> boolean { return body != null && !body.has_closures(); }
+
+    /// Add the function `entry`, written as `owner`.  One no code is
+    /// generated for is left to the library archive that defines it.
+    private add(mut &this, owner: &HirOwner, entry: OverloadId, definition: DefId, form: FunctionForm) -> void {
+        const effects: FunctionEffects = match (this.ctx.decl_index.function_effects(owner.item.definition)) {
+            Option::Some(asked) => { *asked }
+            Option::None        => { FunctionEffects::none() }
+        };
+        const function_: ModuleFunction = ModuleFunction {
+            entry: entry, definition: definition, written_in: owner.item.definition, name: owner.item.name, form: form, effects: effects, span: owner.item.span,
+            body_span: match (owner.body) {
+                Option::Some(body) => { owner.expression(body).span }
+                Option::None       => { SourceSpan::none() }
+            },
+        };
+        if (function_.is_defined() && !ProgramContents::has_code(this.ctx.mir_bodies.function_body(entry))) {
+            this.leave(this.ctx.decl_index.entry_symbol(entry).spelling(), owner.item.span);
+            return;
+        }
+        this.contents().add_function(this.ctx, this.module_index, function_);
+    }
+
+    private leave(&this, linked_as: SymbolStr, span: SourceSpan) -> void {
+        const symbol: string = this.ctx.resolve_str(linked_as);
+        if (this.ctx.prebuilt_stdlib != null && this.ctx.prebuilt_stdlib.defines(Str::new(symbol))) { return; }
+        this.ctx.emit_error_at(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
+            f"the HIR front end generates code for some functions so far, and not for `{symbol}`", span);
+    }
+
+    private global(mut &this, owner: &HirOwner, declared: &HirGlobal) -> void {
+        const start: StartingValue = match (declared.initializer) {
+            Option::Some(written) => {
+                match (this.starts.remove(&owner.id.index)) {
+                    Option::Some(data) => { StartingValue::Data(data) }
+                    Option::None       => { StartingValue::Computed(owner.expression(written).span) }
+                }
+            }
+            Option::None if (declared.is_extern) => { StartingValue::Imported }
+            Option::None                         => { StartingValue::Zero }
+        };
+        match (&start) {
+            StartingValue::Computed(_) if (!ProgramContents::has_code(this.ctx.mir_bodies.global_body(owner.item.definition))) => {
+                this.leave(this.ctx.defs.path_of(owner.item.definition).spelling(), owner.item.span);
+                return;
+            }
+            _ => { }
+        }
+        this.contents().declarations.push(ModuleDeclaration::Global(ModuleGlobal {
+            definition: owner.item.definition, is_mutable: declared.mutable, start: start,
+        }));
+    }
+
+    private assembly(mut &this, written: &HirAssembly) -> void {
+        if (Str::new(this.ctx.options.target_triple).contains(Str::new(written.architecture))) {
+            this.contents().assembly.push(AssemblyPiece::all_of(&written.pieces));
+        }
+    }
+}
