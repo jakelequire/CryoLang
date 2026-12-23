@@ -10,6 +10,7 @@ namespace compiler::interpret::float;
 
 import compiler::thir::{ IntegerKind, TrueValue };
 import compiler::types::{ FloatKind };
+import std::core::intrinsics;
 import std::core::mem;
 
 /// The float rules the interpreter computes by.
@@ -38,25 +39,38 @@ type struct FloatValue {
         };
     }
 
-    /// The integer `bits` of `from` at `kind`, rounded once; none for an
-    /// integer wider than 64 bits.
-    static from_integer(from: IntegerKind, bits: u128, kind: FloatKind) -> Option<f64> {
-        if (from.width > 64) { return Option::None; }
+    /// The class of `value` as the bit `fpclass` tests it by: a NaN is
+    /// signalling or quiet, and any other value negative or positive, and
+    /// infinite, normal, subnormal or zero.
+    static class_of(value: f64) -> u128 {
+        const bits: u128 = FloatValue::to_bits(value, FloatKind::F64);
+        const exponent: u128 = (bits >> 52) & 0x7FF;
+        const fraction: u128 = bits & ((1 << 52) - 1);
+        if (exponent == 0x7FF && fraction != 0) { return if ((fraction >> 51) == 0) { 0x001 } else { 0x002 }; }
+        const negative: boolean = (bits >> 63) != 0;
+        if (exponent == 0x7FF) { return if (negative) { 0x004 } else { 0x200 }; }
+        if (exponent != 0) { return if (negative) { 0x008 } else { 0x100 }; }
+        if (fraction != 0) { return if (negative) { 0x010 } else { 0x080 }; }
+        return if (negative) { 0x020 } else { 0x040 };
+    }
+
+    /// The integer `bits` of `from` at `kind`, rounded once.
+    static from_integer(from: IntegerKind, bits: u128, kind: FloatKind) -> f64 {
         const value: TrueValue = TrueValue::of(from, bits);
-        const magnitude: u64 = value.magnitude as u64;
+        const magnitude: u128 = value.magnitude;
         // Rounding to nearest is symmetric, so a negative value rounds as
         // its magnitude does, negated.
         const rounded: f64 = match (kind) {
             FloatKind::F32 => { (magnitude as f32) as f64 }
             FloatKind::F64 => { magnitude as f64 }
         };
-        return Option::Some(if (value.negative) { -rounded } else { rounded });
+        return if (value.negative) { -rounded } else { rounded };
     }
 
     /// `value` truncated toward zero, as the bits of `to`; none where the
     /// truncated value lies outside `to`, or `value` is no number.
     static to_integer(value: f64, to: IntegerKind) -> Option<u128> {
-        if (value != value || to.width > 64) { return Option::None; }
+        if (value != value) { return Option::None; }
         mut limit: f64 = 1.0;
         mut doubling: u32 = 0;
         const magnitude_bits: u32 = if (to.signed) { to.width - 1 } else { to.width };
@@ -67,30 +81,31 @@ type struct FloatValue {
         const lowest: f64 = if (to.signed) { -limit } else { 0.0 };
         // Truncation keeps a value in (lowest - 1, limit) inside the type.
         if (!(value > lowest - 1.0) || !(value < limit)) { return Option::None; }
-        if (value >= 0.0) { return Option::Some(to.reduce(value as u64 as u128)); }
-        const magnitude: u64 = (-value) as u64;
-        return Option::Some(to.reduce((~(magnitude as u128)) + 1));
+        if (value >= 0.0) { return Option::Some(to.reduce(value as u128)); }
+        return Option::Some(to.reduce(((-value) as u128).wrapping_negate()));
     }
 
-    /// `left op right` at `kind` for `+ - * /`; none for another operator.
+    /// `left op right` at `kind`.
     static arithmetic(operator: FloatOperation, left: f64, right: f64, kind: FloatKind) -> f64 {
         return match (kind) {
             FloatKind::F32 => {
                 const a: f32 = left as f32;
                 const b: f32 = right as f32;
                 (match (operator) {
-                    FloatOperation::Add      => { a + b }
-                    FloatOperation::Subtract => { a - b }
-                    FloatOperation::Multiply => { a * b }
-                    FloatOperation::Divide   => { a / b }
+                    FloatOperation::Add       => { a + b }
+                    FloatOperation::Subtract  => { a - b }
+                    FloatOperation::Multiply  => { a * b }
+                    FloatOperation::Divide    => { a / b }
+                    FloatOperation::Remainder => { a % b }
                 }) as f64
             }
             FloatKind::F64 => {
                 match (operator) {
-                    FloatOperation::Add      => { left + right }
-                    FloatOperation::Subtract => { left - right }
-                    FloatOperation::Multiply => { left * right }
-                    FloatOperation::Divide   => { left / right }
+                    FloatOperation::Add       => { left + right }
+                    FloatOperation::Subtract  => { left - right }
+                    FloatOperation::Multiply  => { left * right }
+                    FloatOperation::Divide    => { left / right }
+                    FloatOperation::Remainder => { left % right }
                 }
             }
         };
@@ -104,4 +119,7 @@ type enum FloatOperation {
     Subtract;
     Multiply;
     Divide;
+    /// What is left of the first after the second is taken from it a whole
+    /// number of times, with the first's sign.
+    Remainder;
 }

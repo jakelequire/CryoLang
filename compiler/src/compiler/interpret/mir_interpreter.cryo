@@ -9,7 +9,7 @@ import compiler::mir::{ MirInstance, MirLocalId, MirProgram, ObjectTable, Placed
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::thir::{ BodyOwner };
-import compiler::interpret::{ AccessFault, Address, AllocationKind, Cell, Located, Machine, MachineArgument, MirFrame, Scalar, Stop };
+import compiler::interpret::{ AccessFault, Address, AllocationKind, Bytes, Located, Machine, MachineArgument, Meaning, MirFrame, Scalar, Stop };
 import compiler::types::{ OverloadId, TypeRef };
 import compiler::names::{ DefId, IntrinsicKind, LangItem, SymbolStr };
 import std::collections::hashmap::{ HashMap };
@@ -20,8 +20,8 @@ type enum MirValue {
     /// A value that takes no storage.
     Nothing;
     One(Scalar);
-    /// An aggregate, as its cells.
-    Run([Cell]);
+    /// An aggregate, as its bytes.
+    Run(Bytes);
 }
 
 /// An argument of a call, and its type.
@@ -62,7 +62,7 @@ type struct MirInterpreter {
         for (mut i: i64 = 0; i < started.length(); i++) { this.global(started[i], span)?; }
         const code: i32 = match (this.call_body(main, MirInterpreter::passed(&given, main.body.argument_count), span)?) {
             MirValue::One(Scalar::Integer(bits, _)) => { bits as i32 }
-            MirValue::One(value)                    => { return Result::Err(Machine::no_integer_bits(value, "an exit code that is no integer", span)); }
+            MirValue::One(_)                        => { return Result::Err(Machine::violation("an exit code that is no integer", span)); }
             _                                       => { 0 }
         };
         return this.machine.finish(code, span);
@@ -121,9 +121,13 @@ type struct MirInterpreter {
 
     /// Call the function value `callee`.
     call_value(mut &this, callee: Scalar, arguments: [MirArgument], result: TypeRef, span: SourceSpan) -> Result<MirValue, Stop> {
-        return match (callee) {
-            Scalar::Function(entry) => { this.call_function(entry, arguments, result, span) }
-            Scalar::Lambda(body)    => { this.call_body(body, arguments, span) }
+        const called: Meaning = match (callee) {
+            Scalar::Pointer(address) => { this.machine.memory.meaning(address) }
+            _                        => { Meaning::Storage }
+        };
+        return match (called) {
+            Meaning::Function(entry) => { this.call_function(entry, arguments, result, span) }
+            Meaning::Lambda(body)    => { this.call_body(body, arguments, span) }
             _ => { Result::Err(Machine::violation("a call of a value that is no function", span)) }
         };
     }
@@ -141,7 +145,7 @@ type struct MirInterpreter {
                 MirValue::Run(_)     => {
                     // The machine reads an aggregate where it lies.
                     const place: Address = this.machine.allocate(given, AllocationKind::Stack);
-                    this.store(place, &arguments[i].value, span)?;
+                    this.store(place, &arguments[i].value, given, span)?;
                     kept.push(place.allocation);
                     values.push(MachineArgument { value: Scalar::Pointer(place), argument_type: given });
                 }
@@ -192,15 +196,16 @@ type struct MirInterpreter {
 
     // ---- Memory ----
 
-    /// Put `value` at `address`.
-    store(mut &this, address: Address, value: &MirValue, span: SourceSpan) -> Result<(), Stop> {
+    /// Put `value`, of type `t`, at `address`.
+    store(mut &this, address: Address, value: &MirValue, t: TypeRef, span: SourceSpan) -> Result<(), Stop> {
+        const bytes: i64 = this.machine.layout.bytes(t);
         const fault: AccessFault = match (value) {
-            MirValue::Nothing     => { AccessFault::None }
-            MirValue::One(scalar) => { this.machine.memory.write(address, scalar) }
-            MirValue::Run(cells)  => { this.machine.memory.put(address, &cells) }
+            MirValue::Nothing if (bytes == 0)                      => { AccessFault::None }
+            MirValue::One(scalar) if (scalar.form().bytes() == bytes) => { this.machine.memory.write(address, scalar) }
+            MirValue::Run(whole) if (whole.count == bytes)         => { this.machine.memory.put(address, &whole) }
+            _ => { return Result::Err(Machine::violation("a value of another size than the place it is written to", span)); }
         };
-        if (!fault.is_none()) { return Result::Err(Machine::fault(fault, span)); }
-        return Result::Ok(());
+        return Machine::checked(fault, span);
     }
 
     /// The storage of the global `definition`, given its first value the
@@ -213,10 +218,10 @@ type struct MirInterpreter {
         const held: TypeRef = this.machine.ctx.decl_index.global_entry_of_def(definition).type_ref;
         const place: Address = this.machine.add_global(definition, held);
         const body: MirInstance* = this.program.bodies.global_body(definition);
-        if (body == null) { this.machine.zero(place, held, span)?; }
+        if (body == null) { Machine::checked(this.machine.memory.fill(place, 0, this.machine.layout.bytes(held)), span)?; }
         else {
             const first: MirValue = this.call_body(body, [], span)?;
-            this.store(place, &first, span)?;
+            this.store(place, &first, held, span)?;
         }
         return Result::Ok(place);
     }
@@ -233,7 +238,7 @@ type struct MirInterpreter {
             value: MirValue::One(Scalar::Pointer(place)), argument_type: body.local_type(MirLocalId { index: 1 }),
         };
         this.call_body(body, [value], span)?;
-        this.machine.memory.mark_moved(place, this.machine.layout.cells(t));
+        this.machine.memory.run(place).mark_moved(this.machine.layout.bytes(t));
         return Result::Ok(());
     }
 
@@ -241,12 +246,12 @@ type struct MirInterpreter {
     /// where it is whole, else the parts that are there.  The place holds
     /// nothing afterwards.
     release_held(mut &this, place: Address, t: TypeRef, span: SourceSpan) -> Result<(), Stop> {
-        const cells: i64 = this.machine.layout.cells(t);
-        if (!this.machine.ctx.needs_release(t) || !this.machine.memory.holds_any(place, cells)) { return Result::Ok(()); }
+        const bytes: i64 = this.machine.layout.bytes(t);
+        if (!this.machine.ctx.needs_release(t) || !this.machine.holds_any(place, bytes, span)?) { return Result::Ok(()); }
         if (this.machine.holds_whole(place, t, span)?) { return this.release(place, t, span); }
         const parts: [Located] = this.machine.parts(place, t, span)?;
         for (mut i: i64 = 0; i < parts.length(); i++) { this.release_held(parts[i].address, parts[i].held, span)?; }
-        this.machine.memory.mark_moved(place, cells);
+        this.machine.memory.run(place).mark_moved(bytes);
         return Result::Ok(());
     }
 }

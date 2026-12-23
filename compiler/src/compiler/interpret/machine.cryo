@@ -15,13 +15,15 @@ namespace compiler::interpret::machine;
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::thir::{ IntegerKind, IntegerOperation, ReleaseTrace, TrueValue };
-import compiler::interpret::{ AccessFault, Address, AllocationKind, CellState, Element, FloatValue, Layout, Memory, Scalar, Stop };
-import compiler::types::{ FloatKind, OverloadId, Type, TypeArena, TypeKind, TypeLayouts, TypeRef };
+import compiler::interpret::{ AccessFault, Address, Allocation, AllocationKind, FloatValue, Layout, Meaning, Memory, Scalar, ScalarForm, Stop };
+import compiler::types::{ EnumType, FloatKind, OverloadId, Type, TypeArena, TypeKind, TypeLayouts, TypeRef };
 import compiler::names::{ DefId, DefKey, IntrinsicKind, LangItem, SymbolStr };
+import compiler::mir::{ MirInstance };
 import std::collections::hashmap::{ HashMap };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::hash::{ Hash };
+import std::core::intrinsics;
 
 /// Where a value lies, and its type.
 type struct Located {
@@ -51,6 +53,16 @@ type struct ArgumentList {
     read:   i64;
 }
 
+/// What an atomic operation writes in the place of what it found.
+type enum AtomicUpdate {
+    Add;
+    Subtract;
+    And;
+    Or;
+    Xor;
+    Swap;
+}
+
 type struct Machine {
     ctx:    mut CompilationContext*;
     trace:  ReleaseTrace;
@@ -68,11 +80,17 @@ type struct Machine {
     random_state: u64;
     /// The read-only bytes made for each text of the program, by where the
     /// compiler keeps the text.
-    literals:     HashMap<u64, i64>;
+    literals:     HashMap<u64, Address>;
     /// The `Location` made for each place of the program.
-    locations:    HashMap<LocationKey, i64>;
+    locations:    HashMap<LocationKey, Address>;
     /// The storage of each module-level variable reached so far.
-    globals:      HashMap<DefKey, i64>;
+    globals:      HashMap<DefKey, Address>;
+    /// The addresses of the functions, the closures that capture nothing and
+    /// the method tables reached so far, by the entry, by the body and by
+    /// the type.
+    functions:    HashMap<OverloadId, Address>;
+    lambdas:      HashMap<u64, Address>;
+    tables:       HashMap<u64, Address>;
     lists:        [ArgumentList];
     /// The last panic a call caught, for the runtime's accessors.
     caught:       Option<Stop>;
@@ -86,7 +104,8 @@ type struct Machine {
             ctx: ctx, layout: Layout::new(ctx.type_arena), memory: Memory::new(),
             trace: ReleaseTrace { ctx: ctx }, output: String::new(), errors: String::new(), error_stream: Address::null(),
             steps: 0, step_limit: step_limit, random_state: 0,
-            literals: HashMap::<u64, i64>::new(), locations: HashMap::<LocationKey, i64>::new(), globals: HashMap::<DefKey, i64>::new(),
+            literals: HashMap::<u64, Address>::new(), locations: HashMap::<LocationKey, Address>::new(), globals: HashMap::<DefKey, Address>::new(),
+            functions: HashMap::<OverloadId, Address>::new(), lambdas: HashMap::<u64, Address>::new(), tables: HashMap::<u64, Address>::new(),
             lists: [], caught: Option::None,
         };
     }
@@ -108,6 +127,13 @@ type struct Machine {
     step(mut &this, span: SourceSpan) -> Result<(), Stop> {
         this.steps = this.steps + 1;
         if (this.steps > this.step_limit) { return Result::Err(Stop::step_limit(span)); }
+        return this.has_storage(span);
+    }
+
+    /// Refuse to go on where the host had no memory for the program's own
+    /// storage.
+    has_storage(&this, span: SourceSpan) -> Result<(), Stop> {
+        if (this.memory.exhausted) { return Result::Err(Machine::not_covered("storage the host has no memory for", span)); }
         return Result::Ok(());
     }
 
@@ -140,62 +166,90 @@ type struct Machine {
         return Stop::panic(String::from_str(Str::new(text)), span);
     }
 
-    /// What stops a read of an integer's bits from `value`, which holds
-    /// none: an integer made from an address is not covered, since its bits
-    /// would be its allocation's made-up base (tools/CryoSmith/INTERPRETER.md
-    /// section 4.1); any other value is the violation `what`.
-    static no_integer_bits(value: Scalar, what: string, span: SourceSpan) -> Stop {
-        return match (value) {
-            Scalar::AddressInteger(_, _) => { Machine::not_covered("a read of the bits of an integer made from an address", span) }
-            _ => { Machine::violation(what, span) }
-        };
-    }
-
     // ---- Memory through the reports ----
 
     /// New storage for a value of type `t`, uninitialised.
     allocate(mut &this, t: TypeRef, kind: AllocationKind) -> Address {
-        return Address::at(this.memory.allocate(this.layout.element(t), 1, kind), 0);
+        return this.memory.allocate(this.layout.bytes(t), this.layout.alignment(t), kind);
     }
 
-    /// The scalar at `address`, or the violation reading it is.
-    load(&this, address: Address, span: SourceSpan) -> Result<Scalar, Stop> {
-        return match (this.memory.read(address)) {
+    /// `fault` as what a statement at `span` ends in.
+    static checked(fault: AccessFault, span: SourceSpan) -> Result<(), Stop> {
+        return if (fault.is_none()) { Result::Ok(()) } else { Result::Err(Machine::fault(fault, span)) };
+    }
+
+    /// The scalar of `form` at `address`, or the violation reading it is.
+    load(&this, address: Address, form: ScalarForm, span: SourceSpan) -> Result<Scalar, Stop> {
+        return match (this.memory.read(address, form)) {
             Result::Ok(value)  => { Result::Ok(value) }
             Result::Err(fault) => { Result::Err(Machine::fault(fault, span)) }
         };
     }
 
+    /// The address at `address`, or the violation reading it is.
+    load_address(&this, address: Address, span: SourceSpan) -> Result<Address, Stop> {
+        return match (this.load(address, ScalarForm::Pointer, span)?) {
+            Scalar::Pointer(found) => { Result::Ok(found) }
+            _                      => { Result::Err(Machine::violation("a dereference of a value that is no address", span)) }
+        };
+    }
+
+    /// The bits of the integer of `kind` at `address`, as `kind` stores them.
+    load_integer(&this, address: Address, kind: IntegerKind, span: SourceSpan) -> Result<u128, Stop> {
+        return match (this.load(address, ScalarForm::Integer(kind), span)?) {
+            Scalar::Integer(bits, _) => { Result::Ok(bits) }
+            _                        => { Result::Err(Machine::violation("a number that is no integer", span)) }
+        };
+    }
+
     /// Store `value` at `address`, or report the violation storing it is.
     store(mut &this, address: Address, value: Scalar, span: SourceSpan) -> Result<(), Stop> {
-        const fault: AccessFault = this.memory.write(address, value);
-        if (!fault.is_none()) { return Result::Err(Machine::fault(fault, span)); }
-        return Result::Ok(());
+        return Machine::checked(this.memory.write(address, value), span);
     }
 
-    /// `address`, reached as a value of type `t`: a heap block reached for
-    /// the first time takes `t` as its element type.  Null is refused.
-    reach(mut &this, address: Address, t: TypeRef, span: SourceSpan) -> Result<Address, Stop> {
-        if (address.is_null()) { return Result::Err(Machine::fault(AccessFault::NullAddress, span)); }
-        this.shape(address, t);
-        return Result::Ok(address);
+    /// The number of the variant the value of the enum type `t` at `place`
+    /// holds.
+    variant_of(&this, place: Address, t: TypeRef, span: SourceSpan) -> Result<i64, Stop> {
+        const tag: TypeRef = this.layout.arena.enum_tag_type(this.layout.type_of(t).as_enum());
+        const kind: IntegerKind = this.integer_of(tag, span)?;
+        return this.variant_tagged(Scalar::Integer(this.load_integer(place, kind, span)?, kind), t, span);
     }
 
-    /// Give the heap block at `address`, when nothing typed has reached it,
-    /// elements of `t`; of what a fixed array holds, for one, since a block
-    /// holds any number of them.
-    shape(mut &this, address: Address, t: TypeRef) -> void {
-        mut element: TypeRef = t;
-        while (this.layout.kind_of(element) == TypeKind::Array) { element = this.layout.type_of(element).as_array().element; }
-        this.memory.shape(address.allocation, this.layout.element(element));
+    // ---- What an address stands for ----
+
+    /// The address of the function `entry`.
+    function_address(mut &this, entry: OverloadId) -> Address {
+        match (this.functions.get(&entry)) {
+            Option::Some(made) => { return made; }
+            Option::None       => { }
+        }
+        const made: Address = this.memory.standing_for(Meaning::Function(entry));
+        this.functions.insert(entry, made);
+        return made;
     }
 
-    /// The number of the variant the enum value at `place` holds.
-    variant_of(&this, place: Address, span: SourceSpan) -> Result<i64, Stop> {
-        return match (this.load(place, span)?) {
-            Scalar::Integer(bits, _) => { Result::Ok(bits as i64) }
-            _ => { Result::Err(Machine::violation("an enum value whose variant cell holds no variant number", span)) }
-        };
+    /// The address of the closure with the body `body`, which captures
+    /// nothing.
+    lambda_address(mut &this, body: MirInstance*) -> Address {
+        match (this.lambdas.get(&(body as u64))) {
+            Option::Some(made) => { return made; }
+            Option::None       => { }
+        }
+        const made: Address = this.memory.standing_for(Meaning::Lambda(body));
+        this.lambdas.insert(body as u64, made);
+        return made;
+    }
+
+    /// The address of the table of the methods values of type `t` have.
+    table_address(mut &this, t: TypeRef) -> Address {
+        const key: u64 = this.layout.arena.concrete(t).key();
+        match (this.tables.get(&key)) {
+            Option::Some(made) => { return made; }
+            Option::None       => { }
+        }
+        const made: Address = this.memory.standing_for(Meaning::Table(t));
+        this.tables.insert(key, made);
+        return made;
     }
 
     // ---- Module-level variables ----
@@ -207,13 +261,14 @@ type struct Machine {
         const arena: mut TypeArena* = this.ctx.type_arena;
         const text: TypeRef = arena.get_pointer_to(arena.get_u8());
         const texts: TypeRef = arena.get_pointer_to(text);
-        const names: Address = Address::at(this.memory.allocate(this.layout.element(text), 2, AllocationKind::Stack), 0);
+        const names: Address = this.memory.allocate(16, 8, AllocationKind::Stack);
+        this.has_storage(span)?;
         this.store(names, Scalar::Pointer(this.literal(span.file, Str::new(span.file).length())), span)?;
-        this.store(names + 1, Scalar::Pointer(Address::null()), span)?;
+        this.store(names.advanced(8), Scalar::Pointer(Address::null()), span)?;
         return Result::Ok([
             MachineArgument { value: Scalar::Integer(1, IntegerKind::new(32, true)), argument_type: arena.get_i32() },
             MachineArgument { value: Scalar::Pointer(names), argument_type: texts },
-            MachineArgument { value: Scalar::Pointer(names + 1), argument_type: texts },
+            MachineArgument { value: Scalar::Pointer(names.advanced(8)), argument_type: texts },
         ]);
     }
 
@@ -221,8 +276,8 @@ type struct Machine {
     /// before it is first reached.
     global(&this, definition: DefId) -> Option<Address> {
         return match (this.globals.get(&this.ctx.defs.table_key(definition))) {
-            Option::Some(allocation) => { Option::Some(Address::at(allocation, 0)) }
-            Option::None             => { Option::None }
+            Option::Some(made) => { Option::Some(made) }
+            Option::None       => { Option::None }
         };
     }
 
@@ -230,42 +285,8 @@ type struct Machine {
     /// uninitialised.
     add_global(mut &this, definition: DefId, t: TypeRef) -> Address {
         const place: Address = this.allocate(t, AllocationKind::Global);
-        this.globals.insert(this.ctx.defs.table_key(definition), place.allocation);
+        this.globals.insert(this.ctx.defs.table_key(definition), place);
         return place;
-    }
-
-    /// Fill the value of type `t` at `place` with zeros: integers 0,
-    /// booleans false, pointers null.
-    zero(mut &this, place: Address, t: TypeRef, span: SourceSpan) -> Result<(), Stop> {
-        for (mut cell: i64 = 0; cell < this.layout.cells(t); cell++) {
-            const value: Scalar = match (this.byte_filled(this.layout.cell_type(t, cell), 0)) {
-                Option::Some(filled) => { filled }
-                Option::None => { return Result::Err(Machine::not_covered("a module-level enum or union with no initializer", span)); }
-            };
-            this.store(place + cell, value, span)?;
-        }
-        return Result::Ok(());
-    }
-
-    /// The scalar of type `t` whose every byte is `byte`; none where a cell
-    /// cannot say: one wider than a byte is filled only with zeros, since a
-    /// cell holds a value, not the bytes of one.
-    private byte_filled(&this, t: TypeRef, byte: u8) -> Option<Scalar> {
-        if (!t.is_valid()) { return Option::None; }
-        match (this.layout.integer_kind(t)) {
-            Option::Some(kind) => {
-                if (kind.width != 8 && byte != 0) { return Option::None; }
-                return Option::Some(Scalar::Integer(kind.reduce(byte as u128), kind));
-            }
-            Option::None => { }
-        }
-        if (byte != 0) { return Option::None; }
-        return match (this.layout.kind_of(t)) {
-            TypeKind::Bool  => { Option::Some(Scalar::Boolean(false)) }
-            TypeKind::Float => { Option::Some(Scalar::Float(0.0, this.layout.float_kind(t).unwrap())) }
-            TypeKind::Pointer | TypeKind::Reference | TypeKind::String | TypeKind::Function => { Option::Some(Scalar::Pointer(Address::null())) }
-            _ => { Option::None }
-        };
     }
 
     // ---- Ownership ----
@@ -286,16 +307,22 @@ type struct Machine {
     /// is what the state says, and its own release goes by it.
     holds_whole(&this, place: Address, t: TypeRef, span: SourceSpan) -> Result<boolean, Stop> {
         if (this.ctx.generic_registry.futures.is_future(this.ctx.type_arena, t)) {
-            return this.holds_whole(place + this.layout.field_offset(t, 0), this.layout.field_type(t, 0), span);
+            return this.holds_whole(place.advanced(this.layout.field_offset(t, 0)), this.layout.field_type(t, 0), span);
         }
-        const cells: i64 = this.layout.cells(t);
-        if (cells == 0) { return Result::Ok(true); }
-        if (!this.memory.holds_any(place, cells)) { return Result::Ok(false); }
+        const bytes: i64 = this.layout.bytes(t);
+        if (bytes == 0) { return Result::Ok(true); }
+        if (!this.holds_any(place, bytes, span)?) { return Result::Ok(false); }
         const parts: [Located] = this.parts(place, t, span)?;
         for (mut i: i64 = 0; i < parts.length(); i++) {
             if (!this.holds_whole(parts[i].address, parts[i].held, span)?) { return Result::Ok(false); }
         }
         return Result::Ok(true);
+    }
+
+    /// Whether any of the `bytes` bytes at `place` holds something.
+    holds_any(&this, place: Address, bytes: i64, span: SourceSpan) -> Result<boolean, Stop> {
+        Machine::checked(this.memory.check(place, bytes), span)?;
+        return Result::Ok(this.memory.run(place).holds_any(bytes));
     }
 
     /// The parts of the value of type `t` at `place` that are released
@@ -309,23 +336,21 @@ type struct Machine {
             TypeKind::Struct | TypeKind::Tuple => {
                 if (held.kind == TypeKind::Struct && held.as_struct().is_union) { return Result::Ok(found); }
                 for (mut i: i64 = 0; i < this.layout.field_count(t); i++) {
-                    found.push(Located { address: place + this.layout.field_offset(t, i), held: this.layout.field_type(t, i) });
+                    found.push(Located { address: place.advanced(this.layout.field_offset(t, i)), held: this.layout.field_type(t, i) });
                 }
             }
             TypeKind::Enum => {
-                match (this.memory.state(place)) {
-                    CellState::Holding => { }
-                    _                  => { return Result::Ok(found); }
-                }
-                const variant: i64 = this.variant_of(place, span)?;
+                const tag: i64 = this.layout.bytes(this.layout.arena.enum_tag_type(held.as_enum()));
+                if (!this.holds_any(place, tag, span)?) { return Result::Ok(found); }
+                const variant: i64 = this.variant_of(place, t, span)?;
                 for (mut i: i64 = 0; i < this.layout.payload_count(t, variant); i++) {
-                    found.push(Located { address: place + this.layout.payload_offset(t, variant, i), held: this.layout.payload_type(t, variant, i) });
+                    found.push(Located { address: place.advanced(this.layout.payload_offset(t, variant, i)), held: this.layout.payload_type(t, variant, i) });
                 }
             }
             TypeKind::Array => {
                 const element: TypeRef = held.as_array().element;
-                const each: i64 = this.layout.cells(element);
-                for (mut i: i64 = 0; i < held.as_array().size; i++) { found.push(Located { address: place + i * each, held: element }); }
+                const each: i64 = this.layout.bytes(element);
+                for (mut i: i64 = 0; i < held.as_array().size; i++) { found.push(Located { address: place.advanced(i * each), held: element }); }
             }
             _ => { }
         }
@@ -375,6 +400,60 @@ type struct Machine {
             IntrinsicKind::WrappingMultiply32  => { this.wrapping(IntegerKind::new(32, false),  IntegerOperation::Multiply, values, result, span) }
             IntrinsicKind::WrappingMultiply64  => { this.wrapping(IntegerKind::new(64, false),  IntegerOperation::Multiply, values, result, span) }
             IntrinsicKind::WrappingMultiply128 => { this.wrapping(IntegerKind::new(128, false), IntegerOperation::Multiply, values, result, span) }
+            IntrinsicKind::AtomicLoadU8 | IntrinsicKind::AtomicLoadU16 | IntrinsicKind::AtomicLoadU32 | IntrinsicKind::AtomicLoadU64 => {
+                Result::Ok(Option::Some(this.load(this.address_argument(values, 0, span)?, ScalarForm::Integer(this.integer_of(result, span)?), span)?))
+            }
+            IntrinsicKind::AtomicStoreU8 | IntrinsicKind::AtomicStoreU16 | IntrinsicKind::AtomicStoreU32 | IntrinsicKind::AtomicStoreU64 => {
+                this.store(this.address_argument(values, 0, span)?, values[1].value, span)?;
+                Result::Ok(Option::None)
+            }
+            IntrinsicKind::AtomicAddU8 | IntrinsicKind::AtomicAddU16 | IntrinsicKind::AtomicAddU32 | IntrinsicKind::AtomicAddU64 => {
+                this.atomic_update(AtomicUpdate::Add, values, result, span)
+            }
+            IntrinsicKind::AtomicSubU8 | IntrinsicKind::AtomicSubU16 | IntrinsicKind::AtomicSubU32 | IntrinsicKind::AtomicSubU64 => {
+                this.atomic_update(AtomicUpdate::Subtract, values, result, span)
+            }
+            IntrinsicKind::AtomicAndU8 | IntrinsicKind::AtomicAndU16 | IntrinsicKind::AtomicAndU32 | IntrinsicKind::AtomicAndU64 => {
+                this.atomic_update(AtomicUpdate::And, values, result, span)
+            }
+            IntrinsicKind::AtomicOrU8 | IntrinsicKind::AtomicOrU16 | IntrinsicKind::AtomicOrU32 | IntrinsicKind::AtomicOrU64 => {
+                this.atomic_update(AtomicUpdate::Or, values, result, span)
+            }
+            IntrinsicKind::AtomicXorU8 | IntrinsicKind::AtomicXorU16 | IntrinsicKind::AtomicXorU32 | IntrinsicKind::AtomicXorU64 => {
+                this.atomic_update(AtomicUpdate::Xor, values, result, span)
+            }
+            IntrinsicKind::AtomicSwapU8 | IntrinsicKind::AtomicSwapU16 | IntrinsicKind::AtomicSwapU32 | IntrinsicKind::AtomicSwapU64 => {
+                this.atomic_update(AtomicUpdate::Swap, values, result, span)
+            }
+            IntrinsicKind::AtomicCmpxchgU8 | IntrinsicKind::AtomicCmpxchgU16 | IntrinsicKind::AtomicCmpxchgU32 | IntrinsicKind::AtomicCmpxchgU64 => {
+                this.compare_exchange(values, result, span)
+            }
+            // One thing happens at a time, in the order the program says.
+            IntrinsicKind::AtomicFence => { Result::Ok(Option::None) }
+            IntrinsicKind::PtrDiff     => {
+                this.integer_result(this.address_argument(values, 0, span)?.at.wrapping_subtract(this.address_argument(values, 1, span)?.at), result, span)
+            }
+            IntrinsicKind::FpClass => {
+                const tested: u128 = this.integer_argument(values, 1, span)?;
+                Result::Ok(Option::Some(Scalar::Boolean((FloatValue::class_of(this.float_argument(values, 0, span)?) & tested) != 0)))
+            }
+            IntrinsicKind::Fabs64   => { this.float_result(intrinsics::fabs64(this.float_argument(values, 0, span)?), FloatKind::F64) }
+            IntrinsicKind::Fabs32   => { this.float_result(intrinsics::fabs64(this.float_argument(values, 0, span)?), FloatKind::F32) }
+            IntrinsicKind::Floor64  => { this.float_result(intrinsics::floor64(this.float_argument(values, 0, span)?), FloatKind::F64) }
+            IntrinsicKind::Ceil64   => { this.float_result(intrinsics::ceil64(this.float_argument(values, 0, span)?), FloatKind::F64) }
+            IntrinsicKind::FTrunc64 => { this.float_result(intrinsics::ftrunc64(this.float_argument(values, 0, span)?), FloatKind::F64) }
+            IntrinsicKind::Round64  => { this.float_result(intrinsics::round64(this.float_argument(values, 0, span)?), FloatKind::F64) }
+            IntrinsicKind::Copysign64 => {
+                this.float_result(intrinsics::copysign64(this.float_argument(values, 0, span)?, this.float_argument(values, 1, span)?), FloatKind::F64)
+            }
+            IntrinsicKind::Sqrt64   => { this.float_result(intrinsics::sqrt64(this.float_argument(values, 0, span)?), FloatKind::F64) }
+            // An `f64` holds more than twice an `f32`'s bits, so the root
+            // rounded at `f64` and then at `f32` is the root rounded once.
+            IntrinsicKind::Sqrt32   => { this.float_result(intrinsics::sqrt64(this.float_argument(values, 0, span)?), FloatKind::F32) }
+            IntrinsicKind::Fma64    => {
+                this.float_result(intrinsics::fma64(this.float_argument(values, 0, span)?, this.float_argument(values, 1, span)?,
+                    this.float_argument(values, 2, span)?), FloatKind::F64)
+            }
             _ => { Result::Err(Machine::not_covered("this intrinsic", span)) }
         };
     }
@@ -399,14 +478,48 @@ type struct Machine {
         return this.integer_result(operation.apply(kind, left, right, kind).bits, result, span);
     }
 
+    /// `atomic_addN(place, value, order)` and the others that write what they
+    /// make of what is there: what was there.
+    private atomic_update(mut &this, update: AtomicUpdate, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        const place: Address = this.address_argument(values, 0, span)?;
+        const kind: IntegerKind = this.integer_of(result, span)?;
+        const before: u128 = this.load_integer(place, kind, span)?;
+        const given: u128 = this.integer_argument(values, 1, span)?;
+        const after: u128 = match (update) {
+            AtomicUpdate::Add      => { before.wrapping_add(given) }
+            AtomicUpdate::Subtract => { before.wrapping_subtract(given) }
+            AtomicUpdate::And      => { before & given }
+            AtomicUpdate::Or       => { before | given }
+            AtomicUpdate::Xor      => { before ^ given }
+            AtomicUpdate::Swap     => { given }
+        };
+        this.store(place, Scalar::Integer(kind.reduce(after), kind), span)?;
+        return Result::Ok(Option::Some(Scalar::Integer(before, kind)));
+    }
+
+    /// `atomic_cmpxchgN(place, expected, replacement, succ, fail, out_ok)`:
+    /// what was there, and through `out_ok` whether it was what was expected
+    /// and so replaced.
+    private compare_exchange(mut &this, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        const place: Address = this.address_argument(values, 0, span)?;
+        const kind: IntegerKind = this.integer_of(result, span)?;
+        const before: u128 = this.load_integer(place, kind, span)?;
+        const same: boolean = before == this.integer_argument(values, 1, span)?;
+        if (same) { this.store(place, Scalar::Integer(this.integer_argument(values, 2, span)?, kind), span)?; }
+        this.store(this.address_argument(values, 5, span)?, Scalar::Boolean(same), span)?;
+        return Result::Ok(Option::Some(Scalar::Integer(before, kind)));
+    }
+
     /// A foreign function, by the C symbol it binds.
     private foreign(mut &this, entry: OverloadId, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
         const symbol: string = this.ctx.intern_table.shown(this.ctx.decl_index.entry_symbol(entry));
         return match (symbol) {
-            "malloc" => { Machine::address_result(this.memory.allocate_heap(this.count_argument(values, 0, span)?)) }
-            // C11 `aligned_alloc(alignment, size)`: a heap block, which every
-            // alignment suits, released by `free`.
-            "aligned_alloc" => { Machine::address_result(this.memory.allocate_heap(this.count_argument(values, 1, span)?)) }
+            "malloc" => { Machine::address_result(this.block(this.count_argument(values, 0, span)?, Machine::BLOCK_ALIGNMENT)) }
+            // C11 `aligned_alloc(alignment, size)`: a heap block, released by
+            // `free`.
+            "aligned_alloc" => {
+                Machine::address_result(this.block(this.count_argument(values, 1, span)?, this.count_argument(values, 0, span)?))
+            }
             "free" => {
                 this.free(this.address_argument(values, 0, span)?, span)?;
                 Result::Ok(Option::None)
@@ -416,14 +529,14 @@ type struct Machine {
             }
             "memcpy" | "memmove" => {
                 const target: Address = this.address_argument(values, 0, span)?;
-                this.copy_bytes(target, values[0].argument_type, this.address_argument(values, 1, span)?, values[1].argument_type,
-                    this.count_argument(values, 2, span)?, span)?;
+                const bytes: i64 = this.count_argument(values, 2, span)?;
+                if (bytes != 0) { Machine::checked(this.memory.copy(target, this.address_argument(values, 1, span)?, bytes), span)?; }
                 Machine::address_result(target)
             }
             "memset" => {
                 const target: Address = this.address_argument(values, 0, span)?;
-                this.set_bytes(target, values[0].argument_type, (this.count_argument(values, 1, span)? & 255) as u8,
-                    this.count_argument(values, 2, span)?, span)?;
+                const bytes: i64 = this.count_argument(values, 2, span)?;
+                if (bytes != 0) { Machine::checked(this.memory.fill(target, (this.count_argument(values, 1, span)? & 255) as u8, bytes), span)?; }
                 Machine::address_result(target)
             }
             "memcmp" => {
@@ -453,9 +566,8 @@ type struct Machine {
             "vasprintf" => {
                 const listed: [MachineArgument] = this.listed_arguments(values, 1, span)?;
                 const text: String = this.formatted(&listed, 0, span)?;
-                const block: Address = this.memory.allocate_heap(text.length() + 1);
-                this.memory.shape(block.allocation, this.layout.byte());
-                this.write_text(block, text.as_str());
+                const block: Address = this.block(text.length() + 1, Machine::BLOCK_ALIGNMENT);
+                Machine::checked(this.memory.put_text(block, text.as_str()), span)?;
                 this.store(this.address_argument(values, 0, span)?, Scalar::Pointer(block), span)?;
                 this.integer_result(text.length() as u64, result, span)
             }
@@ -475,9 +587,7 @@ type struct Machine {
                     return Result::Err(Machine::not_covered("`fdopen` of a descriptor other than standard error", span));
                 }
                 if (this.error_stream.is_null()) {
-                    const allocation: i64 = this.memory.allocate(this.layout.byte(), 1, AllocationKind::Stack);
-                    this.memory.seal(allocation);
-                    this.error_stream = Address::at(allocation, 0);
+                    this.error_stream = this.memory.standing_for(Meaning::Storage);
                 }
                 Machine::address_result(this.error_stream)
             }
@@ -529,7 +639,7 @@ type struct Machine {
             Option::Some(kind) => { return Result::Ok(Option::Some(Scalar::Integer(kind.reduce(value), kind))); }
             Option::None => { }
         }
-        if (this.layout.cells(t) == 0) { return Result::Ok(Option::None); }
+        if (this.layout.bytes(t) == 0) { return Result::Ok(Option::None); }
         return Result::Err(Machine::violation("a machine rule whose result is no integer", span));
     }
 
@@ -538,8 +648,22 @@ type struct Machine {
         if (index >= values.length()) { return Result::Err(Machine::violation("a machine call missing an argument", span)); }
         return match (values[index].value) {
             Scalar::Integer(bits, _) => { Result::Ok(bits) }
-            _ => { Result::Err(Machine::no_integer_bits(values[index].value, "a machine call given no integer where one is taken", span)) }
+            _ => { Result::Err(Machine::violation("a machine call given no integer where one is taken", span)) }
         };
+    }
+
+    /// The value of the float argument at `index`.
+    private float_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<f64, Stop> {
+        if (index >= values.length()) { return Result::Err(Machine::violation("a machine call missing an argument", span)); }
+        return match (values[index].value) {
+            Scalar::Float(number, _) => { Result::Ok(number) }
+            _ => { Result::Err(Machine::violation("a machine call given no float where one is taken", span)) }
+        };
+    }
+
+    /// `number`, rounded to `kind`, as what a machine rule gives.
+    private float_result(&this, number: f64, kind: FloatKind) -> Result<Option<Scalar>, Stop> {
+        return Result::Ok(Option::Some(Scalar::Float(FloatValue::at(number, kind), kind)));
     }
 
     address_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<Address, Stop> {
@@ -554,7 +678,7 @@ type struct Machine {
     /// stream `fdopen` answered.
     private standard_error_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<(), Stop> {
         const stream: Address = this.address_argument(values, index, span)?;
-        if (this.error_stream.is_null() || stream.allocation != this.error_stream.allocation) {
+        if (this.error_stream.is_null() || stream.at != this.error_stream.at) {
             return Result::Err(Machine::not_covered("a stream write other than to standard error", span));
         }
         return Result::Ok(());
@@ -564,7 +688,7 @@ type struct Machine {
         if (index >= values.length()) { return Result::Err(Machine::violation("a foreign call missing an argument", span)); }
         return match (values[index].value) {
             Scalar::Integer(bits, kind) => { Result::Ok(TrueValue::of(kind, bits).signed_value()) }
-            _ => { Result::Err(Machine::no_integer_bits(values[index].value, "a foreign call given no integer where one is taken", span)) }
+            _ => { Result::Err(Machine::violation("a foreign call given no integer where one is taken", span)) }
         };
     }
 
@@ -572,16 +696,10 @@ type struct Machine {
     private location_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<SourceSpan, Stop> {
         const place: Address = this.address_argument(values, index, span)?;
         const t: TypeRef = values[index].argument_type;
-        const file: Address = match (this.load(place + this.layout.field_offset(t, 0), span)?) {
-            Scalar::Pointer(text) => { text }
-            _ => { return Result::Err(Machine::violation("a location whose file is no text", span)); }
-        };
+        const file: Address = this.load_address(place.advanced(this.layout.field_offset(t, 0)), span)?;
         mut numbers: [u32] = [];
         for (mut field: i64 = 1; field <= 2; field++) {
-            numbers.push(match (this.load(place + this.layout.field_offset(t, field), span)?) {
-                Scalar::Integer(bits, _) => { bits as u32 }
-                value => { return Result::Err(Machine::no_integer_bits(value, "a location whose line is no integer", span)); }
-            });
+            numbers.push(this.load_integer(place.advanced(this.layout.field_offset(t, field)), IntegerKind::new(32, false), span)? as u32);
         }
         return Result::Ok(SourceSpan::new(this.c_string(file, span)?.into_raw(), numbers[0], numbers[1], numbers[0], numbers[1]));
     }
@@ -599,13 +717,20 @@ type struct Machine {
     /// answer the list that `place` then holds.
     begin_arguments(mut &this, place: Address, values: [MachineArgument], span: SourceSpan) -> Result<(), Stop> {
         this.lists.push(ArgumentList { values: values, read: 0 });
-        return this.store(place, Scalar::Arguments(this.lists.length() - 1), span);
+        return this.store(place, Scalar::Pointer(this.memory.standing_for(Meaning::Arguments(this.lists.length() - 1))), span);
+    }
+
+    /// The list at `place` is read no more.
+    end_arguments(mut &this, place: Address, span: SourceSpan) -> Result<(), Stop> {
+        this.memory.end(this.load_address(place, span)?.allocation);
+        this.memory.run(place).mark_moved(8);
+        return Result::Ok(());
     }
 
     /// The list that lies where the argument at `index` points.
     private list_argument(&this, values: &[MachineArgument], index: i64, span: SourceSpan) -> Result<i64, Stop> {
-        return match (this.load(this.address_argument(values, index, span)?, span)?) {
-            Scalar::Arguments(list) => { Result::Ok(list) }
+        return match (this.memory.meaning(this.load_address(this.address_argument(values, index, span)?, span)?)) {
+            Meaning::Arguments(list) => { Result::Ok(list) }
             _ => { Result::Err(Machine::violation("variadic arguments read from a value that holds none", span)) }
         };
     }
@@ -654,199 +779,80 @@ type struct Machine {
         return Stop::panic(f"out of memory allocating {bytes} bytes", span).aborting();
     }
 
+    /// The alignment every block `malloc` gives has.
+    const BLOCK_ALIGNMENT: i64 = 16;
+
+    /// A heap block of `bytes` bytes, or null for more than a host can give.
+    block(mut &this, bytes: i64, alignment: i64) -> Address { return this.memory.allocate(bytes, alignment, AllocationKind::Heap); }
+
     /// `free`: the start of a live heap block, or null.
     free(mut &this, address: Address, span: SourceSpan) -> Result<(), Stop> {
         if (address.is_null()) { return Result::Ok(()); }
-        const allocation: i64 = address.allocation;
-        if (!this.memory.is_live(allocation)) {
-            return Result::Err(Machine::violation("`free` of a heap block already freed", span));
-        }
-        match (this.memory.allocation(allocation).kind) {
+        const held: &Allocation = match (this.memory.allocation_at(address)) {
+            Option::Some(found) => { found }
+            Option::None        => {
+                return Result::Err(Machine::violation(match (this.memory.check(address, 0)) {
+                    AccessFault::Ended => { "`free` of a heap block already freed" }
+                    _                  => { "`free` of an address the allocator did not give" }
+                }, span));
+            }
+        };
+        match (held.kind) {
             AllocationKind::Heap => { }
             _ => { return Result::Err(Machine::violation("`free` of storage the allocator did not give", span)); }
         }
-        if (address.offset != 0) {
-            return Result::Err(Machine::violation("`free` of an address inside a heap block", span));
-        }
-        this.memory.end(allocation);
+        if (address.at != held.start) { return Result::Err(Machine::violation("`free` of an address inside a heap block", span)); }
+        this.memory.end(held.number);
         return Result::Ok(());
     }
 
-    /// `realloc`: a new block of `bytes` holding the old one's elements as
-    /// far as both reach, the old one freed; null, and the old one kept,
-    /// where the host has no block that large.
+    /// `realloc`: a new block of `bytes` holding what the old one did as far
+    /// as both reach, the old one freed; null, and the old one kept, where
+    /// the host has no block that large.
     private reallocate(mut &this, address: Address, bytes: i64, span: SourceSpan) -> Result<Address, Stop> {
-        const block: Address = this.memory.allocate_heap(bytes);
+        const block: Address = this.block(bytes, Machine::BLOCK_ALIGNMENT);
         if (block.is_null() || address.is_null()) { return Result::Ok(block); }
-        const old: i64 = address.allocation;
-        const element: Element = this.memory.allocation(old).element;
-        if (element.cells > 0) {
-            this.memory.shape(block.allocation, element);
-            mut cells: i64 = this.memory.allocation(old).cells.length();
-            if (this.memory.allocation(block.allocation).cells.length() < cells) { cells = this.memory.allocation(block.allocation).cells.length(); }
-            const fault: AccessFault = this.memory.copy(block, Address::at(old, 0), cells);
-            if (!fault.is_none()) { return Result::Err(Machine::fault(fault, span)); }
-        }
+        const before: i64 = match (this.memory.allocation_at(address)) {
+            Option::Some(old) => { old.bytes }
+            Option::None      => { 0 }
+        };
+        Machine::checked(this.memory.copy(block, address, if (before < bytes) { before } else { bytes }), span)?;
         this.free(address, span)?;
         return Result::Ok(block);
     }
 
     // ---- Runs of bytes ----
 
-    /// The byte of `address`'s allocation its cell starts at; none for a
-    /// cell inside an enum's payload, an optional or a union.
-    byte_offset(&this, address: Address) -> Option<i64> {
-        const element: Element = this.memory.allocation(address.allocation).element;
-        // A block no typed access has reached holds no cells, and an
-        // address into it is its start.
-        const cells: i64 = if (element.cells > 0) { element.cells } else { 1 };
-        return match (this.layout.cell_bytes(element.element_type, address.offset % cells)) {
-            Option::Some(inside) => { Option::Some((address.offset / cells) * element.bytes + inside) }
-            Option::None         => { Option::None }
+    /// The `count` bytes at `address`, where the host has them.
+    private bytes_at(&this, address: Address, count: i64, span: SourceSpan) -> Result<Str, Stop> {
+        return match (this.memory.text(address, count)) {
+            Result::Ok(found)  => { Result::Ok(found) }
+            Result::Err(fault) => { Result::Err(Machine::fault(fault, span)) }
         };
-    }
-
-    /// How many cells from `address` on the next `bytes` bytes are, or why
-    /// they are no whole number of them.
-    private cells_spanning(&this, address: Address, bytes: i64, span: SourceSpan) -> Result<i64, Stop> {
-        const element: Element = this.memory.allocation(address.allocation).element;
-        match (this.byte_offset(address)) {
-            Option::Some(start) if (element.bytes > 0) => {
-                const end: i64 = start + bytes;
-                match (this.layout.cells_before(element.element_type, end % element.bytes)) {
-                    Option::Some(inside) => { return Result::Ok((end / element.bytes) * element.cells + inside - address.offset); }
-                    Option::None         => { }
-                }
-            }
-            _ => { }
-        }
-        return Result::Err(Machine::not_covered("a run of bytes that begins or ends inside a value", span));
-    }
-
-    /// Give the heap block at `address`, when nothing typed has reached it,
-    /// the elements `pointer_type` points at.
-    shape_as_pointed(mut &this, address: Address, pointer_type: TypeRef) -> void {
-        const pointee: TypeRef = this.layout.pointee(pointer_type);
-        if (pointee.is_valid()) { this.shape(address, pointee); }
-    }
-
-    /// `memcpy` and `memmove`: `bytes` bytes, whole cells of both.  A heap
-    /// block nothing typed has reached takes its elements from what the
-    /// addresses point at, or from the block beside it.
-    private copy_bytes(mut &this, target: Address, target_type: TypeRef, source: Address, source_type: TypeRef,
-                       bytes: i64, span: SourceSpan) -> Result<(), Stop> {
-        if (bytes == 0) { return Result::Ok(()); }
-        if (target.is_null() || source.is_null()) { return Result::Err(Machine::fault(AccessFault::NullAddress, span)); }
-        this.shape_as_pointed(source, source_type);
-        this.shape_as_pointed(source, target_type);
-        this.shape_as_pointed(target, target_type);
-        this.shape_as_pointed(target, source_type);
-        this.memory.shape(target.allocation, this.memory.allocation(source.allocation).element);
-        if (this.memory.allocation(source.allocation).element.cells == 0) {
-            return Result::Err(Machine::not_covered("a byte copy from storage nothing typed has reached", span));
-        }
-        const cells: i64 = this.cells_spanning(source, bytes, span)?;
-        if (this.cells_spanning(target, bytes, span)? != cells) {
-            return Result::Err(Machine::not_covered("a byte copy between values laid out differently", span));
-        }
-        const fault: AccessFault = this.memory.copy(target, source, cells);
-        if (!fault.is_none()) { return Result::Err(Machine::fault(fault, span)); }
-        this.reread_numbers(target, cells);
-        return Result::Ok(());
-    }
-
-    /// Read again, as the numbers `target`'s own type holds, the `cells`
-    /// whose bytes came from numbers of another type.
-    private reread_numbers(mut &this, target: Address, cells: i64) -> void {
-        const element: Element = this.memory.allocation(target.allocation).element;
-        for (mut i: i64 = 0; i < cells; i++) {
-            const at: Address = target + i;
-            const held: TypeRef = this.layout.cell_type(element.element_type, at.offset % element.cells);
-            if (!held.is_valid()) { continue; }
-            const copied: Scalar = match (this.memory.read(at)) {
-                Result::Ok(found) => { found }
-                Result::Err(_)    => { continue; }
-            };
-            const reread: Option<Scalar> = match (copied) {
-                Scalar::Float(value, width) => {
-                    match (this.layout.integer_kind(held)) {
-                        Option::Some(kind) => { Option::Some(Scalar::Integer(kind.reduce(FloatValue::to_bits(value, width)), kind)) }
-                        Option::None       => { Option::None }
-                    }
-                }
-                Scalar::Integer(bits, _) => {
-                    match (this.layout.float_kind(held)) {
-                        Option::Some(width) => { Option::Some(Scalar::Float(FloatValue::from_bits(bits, width), width)) }
-                        Option::None        => {
-                            match (this.layout.integer_kind(held)) {
-                                Option::Some(kind) => { Option::Some(Scalar::Integer(kind.reduce(bits), kind)) }
-                                Option::None       => { Option::None }
-                            }
-                        }
-                    }
-                }
-                _ => { Option::None }
-            };
-            match (reread) {
-                Option::Some(number) => { this.memory.write(at, number); }
-                Option::None         => { }
-            }
-        }
-    }
-
-    /// `memset`: `bytes` bytes at `target`, whole cells, each set to `byte`.
-    private set_bytes(mut &this, target: Address, target_type: TypeRef, byte: u8, bytes: i64, span: SourceSpan) -> Result<(), Stop> {
-        if (bytes == 0) { return Result::Ok(()); }
-        if (target.is_null()) { return Result::Err(Machine::fault(AccessFault::NullAddress, span)); }
-        this.shape_as_pointed(target, target_type);
-        const element: Element = this.memory.allocation(target.allocation).element;
-        if (element.cells == 0) { return Result::Err(Machine::not_covered("a `memset` of storage nothing typed has reached", span)); }
-        const cells: i64 = this.cells_spanning(target, bytes, span)?;
-        for (mut i: i64 = 0; i < cells; i++) {
-            const at: Address = target + i;
-            match (this.byte_filled(this.layout.cell_type(element.element_type, at.offset % element.cells), byte)) {
-                Option::Some(value) => { this.store(at, value, span)?; }
-                Option::None => { return Result::Err(Machine::not_covered("a `memset` of a value that cannot be told from its bytes", span)); }
-            }
-        }
-        return Result::Ok(());
     }
 
     /// `memcmp`: the first `count` bytes at `left` and `right`, compared as
     /// unsigned bytes in order; the difference of the first pair that
-    /// differs, or 0.  Each cell read must hold a byte: comparing the bytes
-    /// of wider values is not run.
+    /// differs, or 0.
     private compare_bytes(&this, left: Address, right: Address, count: i64, span: SourceSpan) -> Result<i64, Stop> {
         for (mut i: i64 = 0; i < count; i++) {
-            const first: i64 = this.byte_at(left + i, span)?;
-            const second: i64 = this.byte_at(right + i, span)?;
+            const first: i64 = this.byte_at(left.advanced(i), span)? as i64;
+            const second: i64 = this.byte_at(right.advanced(i), span)? as i64;
             if (first != second) { return Result::Ok(first - second); }
         }
         return Result::Ok(0);
     }
 
     /// `memchr`: the address of the first of the `count` bytes at `start`
-    /// equal to `byte` read as an unsigned byte, or null.  Each cell read
-    /// must hold a byte, as `compare_bytes` requires.
+    /// equal to `byte` read as an unsigned byte, or null.
     private find_byte(&this, start: Address, byte: i64, count: i64, span: SourceSpan) -> Result<Address, Stop> {
-        const sought: i64 = byte & 255;
         for (mut i: i64 = 0; i < count; i++) {
-            if (this.byte_at(start + i, span)? == sought) { return Result::Ok(start + i); }
+            if (this.byte_at(start.advanced(i), span)? == (byte & 255) as u8) { return Result::Ok(start.advanced(i)); }
         }
         return Result::Ok(Address::null());
     }
 
-    /// The unsigned byte the cell at `address` holds.
-    private byte_at(&this, address: Address, span: SourceSpan) -> Result<i64, Stop> {
-        const value: Scalar = this.load(address, span)?;
-        return match (value) {
-            Scalar::Integer(bits, kind) => {
-                if (kind.width != 8) { return Result::Err(Machine::not_covered("a byte comparison of values wider than a byte", span)); }
-                Result::Ok((bits & 255) as i64)
-            }
-            _ => { Result::Err(Machine::no_integer_bits(value, "a byte comparison reading a value that is no byte", span)) }
-        };
-    }
+    private byte_at(&this, address: Address, span: SourceSpan) -> Result<u8, Stop> { return Result::Ok(this.bytes_at(address, 1, span)?.byte_at(0).unwrap_or(0)); }
 
     /// `count` bytes at `address` from the random sources' stream: a fixed
     /// sequence, the same in every run on every host, so a run's output
@@ -854,12 +860,10 @@ type struct Machine {
     /// program CryoSmith writes does (a map's order is never observed).
     private fill_random(mut &this, address: Address, count: i64, span: SourceSpan) -> Result<(), Stop> {
         if (count <= 0) { return Result::Ok(()); }
-        if (address.is_null()) { return Result::Err(Machine::violation("random bytes asked for into the null pointer", span)); }
         const byte: IntegerKind = IntegerKind::new(8, false);
-        this.memory.shape(address.allocation, this.layout.byte());
         for (mut i: i64 = 0; i < count; i++) {
             this.random_state = this.random_state.wrapping_add(Machine::RANDOM_STEP);
-            this.store(address + i, Scalar::Integer(this.random_state >> 56, byte), span)?;
+            this.store(address.advanced(i), Scalar::Integer(this.random_state >> 56, byte), span)?;
         }
         return Result::Ok(());
     }
@@ -877,29 +881,17 @@ type struct Machine {
     c_string(&this, address: Address, span: SourceSpan) -> Result<String, Stop> {
         mut text: String = String::new();
         for (mut i: i64 = 0; i < Machine::LONGEST_C_STRING; i++) {
-            const value: Scalar = this.load(address + i, span)?;
-            match (value) {
-                Scalar::Integer(bits, _) => {
-                    if (bits == 0) { return Result::Ok(text); }
-                    text.push_byte(bits as u8);
-                }
-                _ => { return Result::Err(Machine::no_integer_bits(value, "a C string holding a value that is no byte", span)); }
-            }
+            const byte: u8 = this.byte_at(address.advanced(i), span)?;
+            if (byte == 0) { return Result::Ok(text); }
+            text.push_byte(byte);
         }
         return Result::Err(Machine::violation("a C string with no terminating zero byte", span));
     }
 
     /// `count` bytes from `address`.
     private byte_run(&this, address: Address, count: i64, span: SourceSpan) -> Result<String, Stop> {
-        mut text: String = String::new();
-        for (mut i: i64 = 0; i < count; i++) {
-            const value: Scalar = this.load(address + i, span)?;
-            match (value) {
-                Scalar::Integer(bits, _) => { text.push_byte(bits as u8); }
-                _ => { return Result::Err(Machine::no_integer_bits(value, "a byte run holding a value that is no byte", span)); }
-            }
-        }
-        return Result::Ok(text);
+        if (count <= 0) { return Result::Ok(String::new()); }
+        return Result::Ok(String::from_str(this.bytes_at(address, count, span)?));
     }
 
     /// What `printf` writes: the text of the format, `values`' at `first`,
@@ -944,7 +936,7 @@ type struct Machine {
                 if (next >= values.length()) { return Result::Err(Machine::violation("a `printf` conversion with no argument", span)); }
                 const value: TrueValue = match (values[next].value) {
                     Scalar::Integer(bits, kind) => { TrueValue::of(kind, bits) }
-                    _ => { return Result::Err(Machine::no_integer_bits(values[next].value, "a `printf` integer conversion given no integer", span)); }
+                    _ => { return Result::Err(Machine::violation("a `printf` integer conversion given no integer", span)); }
                 };
                 const text: String = if (value.negative) { f"-{value.magnitude}" } else { f"{value.magnitude}" };
                 next = next + 1;
@@ -963,19 +955,19 @@ type struct Machine {
             file: at.file as u8* as u64, line: at.start_line, column: at.start_col, inside: inside as u8* as u64,
         };
         match (this.locations.get(&key)) {
-            Option::Some(made) => { return Result::Ok(Address::at(made, 0)); }
+            Option::Some(made) => { return Result::Ok(made); }
             Option::None       => { }
         }
         const t: TypeRef = this.ctx.decl_index.type_of_def(this.ctx.declared.wellknown(LangItem::Location));
         const number: IntegerKind = IntegerKind::new(32, false);
         const place: Address = this.allocate(t, AllocationKind::Stack);
         const file: Address = this.text(Str::new(this.ctx.program_file_names.name_of(at.file)));
-        this.store(place + this.layout.field_offset(t, 0), Scalar::Pointer(file), span)?;
-        this.store(place + this.layout.field_offset(t, 1), Scalar::Integer(at.start_line as u64, number), span)?;
-        this.store(place + this.layout.field_offset(t, 2), Scalar::Integer(at.start_col as u64, number), span)?;
-        this.store(place + this.layout.field_offset(t, 3), Scalar::Pointer(this.text(Str::new(inside))), span)?;
+        this.store(place.advanced(this.layout.field_offset(t, 0)), Scalar::Pointer(file), span)?;
+        this.store(place.advanced(this.layout.field_offset(t, 1)), Scalar::Integer(at.start_line as u64, number), span)?;
+        this.store(place.advanced(this.layout.field_offset(t, 2)), Scalar::Integer(at.start_col as u64, number), span)?;
+        this.store(place.advanced(this.layout.field_offset(t, 3)), Scalar::Pointer(this.text(Str::new(inside))), span)?;
         this.memory.seal(place.allocation);
-        this.locations.insert(key, place.allocation);
+        this.locations.insert(key, place);
         return Result::Ok(place);
     }
 
@@ -985,29 +977,21 @@ type struct Machine {
         const bytes: u8* = text as u8*;
         const key: u64 = bytes as u64;
         match (this.literals.get(&key)) {
-            Option::Some(made) => { return Address::at(made, 0); }
+            Option::Some(made) => { return made; }
             Option::None       => { }
         }
         const made: Address = this.text(Str::from_raw(bytes, length));
-        this.literals.insert(key, made.allocation);
+        this.literals.insert(key, made);
         return made;
     }
 
     /// New read-only bytes: `written`, and a zero byte after it.
     text(mut &this, written: Str) -> Address {
-        const made: Address = Address::at(this.memory.allocate(this.layout.byte(), written.length() + 1, AllocationKind::Stack), 0);
-        this.write_text(made, written);
+        const made: Address = this.memory.allocate(written.length() + 1, 1, AllocationKind::Stack);
+        if (made.is_null()) { return made; }
+        this.memory.put_text(made, written);
         this.memory.seal(made.allocation);
         return made;
-    }
-
-    /// Put the bytes of `written` at `at`, and a zero byte after them.
-    private write_text(mut &this, at: Address, written: Str) -> void {
-        const byte: IntegerKind = IntegerKind::new(8, false);
-        for (mut i: i64 = 0; i < written.length(); i++) {
-            this.memory.write(at + i, Scalar::Integer(written.byte_at(i).unwrap_or(0) as u64, byte));
-        }
-        this.memory.write(at + written.length(), Scalar::Integer(0, byte));
     }
 
     /// The longest C string the machine reads before it judges the bytes

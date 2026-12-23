@@ -1,18 +1,11 @@
-/// How the interpreter lays a type out in cells, and how many bytes the
-/// language says it takes.
-///
-/// A value takes one cell per scalar it holds: a struct its fields' cells
-/// in declaration order, a fixed array its element's cells times its
-/// length, a tuple its elements', an enum one cell for its variant then the
-/// largest payload's cells.  Bytes are what `sizeof` answers and what the
-/// allocator is asked for, and are the ones type lowering recorded for code
-/// generation.
+/// Where the parts of a value lie and how its scalars are read, by the
+/// layouts type lowering recorded for code generation.
 
 namespace compiler::interpret::layout;
 
 import compiler::thir::{ IntegerKind };
-import compiler::interpret::{ Element };
-import compiler::types::{ ArrayType, EnumType, FloatKind, StructType, TupleType, Type, TypeArena, TypeKind, TypeRef };
+import compiler::interpret::{ ScalarForm };
+import compiler::types::{ EnumType, FloatKind, Type, TypeArena, TypeKind, TypeRef };
 import std::math;
 
 type struct Layout {
@@ -83,7 +76,7 @@ type struct Layout {
         };
     }
 
-    /// Whether a value of `t` takes cells of its own rather than one scalar.
+    /// Whether a value of `t` is the bytes of its parts rather than one scalar.
     is_aggregate(&this, t: TypeRef) -> boolean {
         return match (this.kind_of(t)) {
             TypeKind::Struct => { true }
@@ -95,78 +88,34 @@ type struct Layout {
         };
     }
 
-    /// How many cells a value of `t` takes.
-    cells(&this, t: TypeRef) -> i64 {
-        const ty: Type* = this.type_of(t);
-        if (ty == null) { return 0; }
-        return match (ty.kind) {
-            TypeKind::Void   => { 0 }
-            TypeKind::Unit   => { 0 }
-            TypeKind::Never  => { 0 }
-            TypeKind::Struct => { this.struct_cells(ty.as_struct()) }
-            TypeKind::Enum   => { this.enum_cells(ty.as_enum()) }
-            TypeKind::Tuple  => { this.tuple_cells(ty.as_tuple()) }
-            TypeKind::Array  => {
-                const a: ArrayType* = ty.as_array();
-                a.size * this.cells(a.element)
-            }
-            TypeKind::Optional => { 1 + this.cells(ty.as_optional().wrapped) }
-            _ => { 1 }
+    /// How a value of `t` is read when it is one scalar; none when it is an
+    /// aggregate, or takes no room.
+    form(&this, t: TypeRef) -> Option<ScalarForm> {
+        match (this.integer_kind(t)) {
+            Option::Some(kind) => { return Option::Some(ScalarForm::Integer(kind)); }
+            Option::None       => { }
+        }
+        return match (this.kind_of(t)) {
+            TypeKind::Bool   => { Option::Some(ScalarForm::Boolean) }
+            TypeKind::Float  => { Option::Some(ScalarForm::Float(this.type_of(t).float_kind())) }
+            TypeKind::Object => { Option::Some(ScalarForm::Object) }
+            TypeKind::Pointer | TypeKind::Reference | TypeKind::String | TypeKind::Function | TypeKind::VaList => { Option::Some(ScalarForm::Pointer) }
+            _                => { Option::None }
         };
     }
 
-    struct_cells(&this, s: StructType*) -> i64 {
-        mut total: i64 = 0;
-        for (mut i: i64 = 0; i < s.fields.length(); i++) {
-            const n: i64 = this.cells(s.fields[i].field_type);
-            if (s.is_union) {
-                if (n > total) { total = n; }
-            } else {
-                total = total + n;
-            }
-        }
-        return total;
-    }
-
-    enum_cells(&this, e: EnumType*) -> i64 {
-        mut largest: i64 = 0;
-        for (mut v: i64 = 0; v < e.variants.length(); v++) {
-            mut n: i64 = 0;
-            for (mut i: i64 = 0; i < e.variants[v].payload_types.length(); i++) {
-                n = n + this.cells(e.variants[v].payload_types[i]);
-            }
-            if (n > largest) { largest = n; }
-        }
-        return 1 + largest;
-    }
-
-    tuple_cells(&this, t: TupleType*) -> i64 {
-        mut total: i64 = 0;
-        for (mut i: i64 = 0; i < t.elements.length(); i++) { total = total + this.cells(t.elements[i]); }
-        return total;
-    }
-
-    /// The cell offset of field `index` within a value of the struct type
-    /// `t`; 0 for every field of a union.
+    /// The byte at which field `index` of a value of the struct or tuple
+    /// type `t` starts.
     field_offset(&this, t: TypeRef, index: i64) -> i64 {
-        const ty: Type* = this.type_of(t);
-        if (ty == null) { return 0; }
-        match (ty.kind) {
-            TypeKind::Struct => {
-                const s: StructType* = ty.as_struct();
-                if (s.is_union) { return 0; }
-                mut offset: i64 = 0;
-                for (mut i: i64 = 0; i < index; i++) { offset = offset + this.cells(s.fields[i].field_type); }
-                return offset;
-            }
-            TypeKind::Tuple => {
-                const tuple_type: TupleType* = ty.as_tuple();
-                mut offset: i64 = 0;
-                for (mut i: i64 = 0; i < index; i++) { offset = offset + this.cells(tuple_type.elements[i]); }
-                return offset;
-            }
-            _ => { return 0; }
+        const owner: Type* = this.type_of(t);
+        if (owner.kind == TypeKind::Struct) { return owner.as_struct().fields[index].offset as i64; }
+        const elements: &[TypeRef] = &owner.as_tuple().elements;
+        mut offset: u64 = 0;
+        for (mut i: i64 = 0; i <= index; i++) {
+            offset = math::align_up(offset, this.alignment(elements[i]) as u64);
+            if (i < index) { offset = offset + this.bytes(elements[i]) as u64; }
         }
+        return offset as i64;
     }
 
     /// The type of field `index` of the struct or tuple type `t`.
@@ -185,14 +134,11 @@ type struct Layout {
         };
     }
 
-    /// The cell offset of payload element `element` of variant `variant`
-    /// within a value of the enum type `t`: after the variant's cell and the
-    /// elements before it.
+    /// The byte at which payload element `element` of variant `variant` of a
+    /// value of the enum type `t` starts.
     payload_offset(&this, t: TypeRef, variant: i64, element: i64) -> i64 {
-        const e: EnumType* = this.type_of(t).as_enum();
-        mut offset: i64 = 1;
-        for (mut i: i64 = 0; i < element; i++) { offset = offset + this.cells(e.variants[variant].payload_types[i]); }
-        return offset;
+        const owner: EnumType* = this.type_of(t).as_enum();
+        return (owner.payload_offset + this.arena.variant_payload_layout(&owner.variants[variant], null, null)[element]) as i64;
     }
 
     /// The type of payload element `element` of variant `variant` of `t`.
@@ -205,116 +151,6 @@ type struct Layout {
         return this.type_of(t).as_enum().variants[variant].payload_types.length();
     }
 
-    /// `t` as an allocation's element: its bytes and its cells.
-    element(&this, t: TypeRef) -> Element {
-        return Element { element_type: t, bytes: this.bytes(t), cells: this.cells(t) };
-    }
-
-    /// One byte.
-    byte(&this) -> Element { return this.element(this.arena.get_u8()); }
-
-    /// The type of the scalar cell `cell` of a value of `t` holds.  Invalid
-    /// for a cell of an enum, an optional or a union, where which member it
-    /// is depends on the value held.
-    cell_type(&this, t: TypeRef, cell: i64) -> TypeRef {
-        const ty: Type* = this.type_of(t);
-        if (ty == null) { return TypeRef::invalid(); }
-        match (ty.kind) {
-            TypeKind::Enum | TypeKind::Optional => { return TypeRef::invalid(); }
-            TypeKind::Array => {
-                const element: TypeRef = ty.as_array().element;
-                const each: i64 = this.cells(element);
-                return if (each == 0) { TypeRef::invalid() } else { this.cell_type(element, cell % each) };
-            }
-            TypeKind::Struct => { if (ty.as_struct().is_union) { return TypeRef::invalid(); } }
-            TypeKind::Tuple => { }
-            _ => { return t; }
-        }
-        mut rest: i64 = cell;
-        for (mut i: i64 = 0; i < this.field_count(t); i++) {
-            const member: TypeRef = this.field_type(t, i);
-            const member_cells: i64 = this.cells(member);
-            if (rest < member_cells) { return this.cell_type(member, rest); }
-            rest = rest - member_cells;
-        }
-        return TypeRef::invalid();
-    }
-
-    /// The byte offset at which cell `cell` of a value of `t` starts, by
-    /// the layout rules `bytes` follows: a struct's or tuple's members each
-    /// at the next multiple of their alignment, an array's elements one
-    /// after another.  The first cell of any value is its first byte.  A
-    /// cell inside an enum's payload, an optional or a union has no offset
-    /// of its own here, since which member it is depends on the value it
-    /// holds.
-    cell_bytes(&this, t: TypeRef, cell: i64) -> Option<i64> {
-        if (cell == 0) { return Option::Some(0); }
-        const ty: Type* = this.type_of(t);
-        if (ty == null || cell < 0) { return Option::None; }
-        match (ty.kind) {
-            TypeKind::Array => {
-                const a: ArrayType* = ty.as_array();
-                const element_cells: i64 = this.cells(a.element);
-                if (element_cells <= 0) { return Option::None; }
-                return match (this.cell_bytes(a.element, cell % element_cells)) {
-                    Option::Some(inside) => { Option::Some((cell / element_cells) * this.bytes(a.element) + inside) }
-                    Option::None => { Option::None }
-                };
-            }
-            TypeKind::Struct => { if (ty.as_struct().is_union) { return Option::None; } }
-            TypeKind::Tuple => { }
-            _ => { return Option::None; }
-        }
-        mut rest: i64 = cell;
-        for (mut i: i64 = 0; i < this.field_count(t); i++) {
-            const member: TypeRef = this.field_type(t, i);
-            const member_cells: i64 = this.cells(member);
-            if (rest < member_cells) {
-                return match (this.cell_bytes(member, rest)) {
-                    Option::Some(inside) => { Option::Some(this.byte_offset(ty, i) + inside) }
-                    Option::None => { Option::None }
-                };
-            }
-            rest = rest - member_cells;
-        }
-        return Option::None;
-    }
-
-    /// How many cells of a value of `t` lie in its first `byte` bytes; none
-    /// when one lies only partly in them, or when which cells do depends on
-    /// the value held.
-    cells_before(&this, t: TypeRef, byte: i64) -> Option<i64> {
-        if (byte <= 0) { return Option::Some(0); }
-        if (byte >= this.bytes(t)) { return Option::Some(this.cells(t)); }
-        const ty: Type* = this.type_of(t);
-        match (ty.kind) {
-            TypeKind::Array => {
-                const element: TypeRef = ty.as_array().element;
-                const each: i64 = this.bytes(element);
-                return match (this.cells_before(element, byte % each)) {
-                    Option::Some(inside) => { Option::Some((byte / each) * this.cells(element) + inside) }
-                    Option::None         => { Option::None }
-                };
-            }
-            TypeKind::Struct => { if (ty.as_struct().is_union) { return Option::None; } }
-            TypeKind::Tuple => { }
-            _ => { return Option::None; }
-        }
-        mut cells: i64 = 0;
-        for (mut i: i64 = 0; i < this.field_count(t); i++) {
-            const member: TypeRef = this.field_type(t, i);
-            const offset: i64 = this.byte_offset(ty, i);
-            if (byte < offset + this.bytes(member)) {
-                return match (this.cells_before(member, byte - offset)) {
-                    Option::Some(inside) => { Option::Some(cells + inside) }
-                    Option::None         => { Option::None }
-                };
-            }
-            cells = cells + this.cells(member);
-        }
-        return Option::Some(cells);
-    }
-
     /// How many bytes a value of `t` takes.
     bytes(&this, t: TypeRef) -> i64 {
         const ty: Type* = this.type_of(t);
@@ -325,18 +161,5 @@ type struct Layout {
     alignment(&this, t: TypeRef) -> i64 {
         const ty: Type* = this.type_of(t);
         return if (ty == null) { 1 } else { ty.alignment() as i64 };
-    }
-
-    /// The byte at which member `index` of the struct or tuple `owner`
-    /// starts.
-    private byte_offset(&this, owner: Type*, index: i64) -> i64 {
-        if (owner.kind == TypeKind::Struct) { return owner.as_struct().fields[index].offset as i64; }
-        const elements: &[TypeRef] = &owner.as_tuple().elements;
-        mut offset: u64 = 0;
-        for (mut i: i64 = 0; i <= index; i++) {
-            offset = math::align_up(offset, this.alignment(elements[i]) as u64);
-            if (i < index) { offset = offset + this.bytes(elements[i]) as u64; }
-        }
-        return offset as i64;
     }
 }

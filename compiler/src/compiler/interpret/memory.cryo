@@ -1,108 +1,15 @@
-/// The interpreter's memory: every value lives in a cell of an allocation,
-/// and every access is checked against the allocation's life, its bounds
-/// and the cell's state.
+/// The interpreter's memory: every value lies in an allocation, laid out as
+/// a compiled program lays it out, and every access is checked against the
+/// allocation's life, its bounds and what its bytes are known to hold.
 
 namespace compiler::interpret::memory;
 
-import compiler::thir::{ IntegerKind };
-import compiler::types::{ FloatKind, OverloadId, TypeRef };
+import compiler::types::{ OverloadId, TypeRef };
+import compiler::interpret::{ AccessFault, Address, ByteRun, Bytes, Region, Scalar, ScalarForm };
 import compiler::mir::{ MirInstance };
-import std::core::ops::{ Add };
-
-/// What one element of an allocation is: its type, and how many bytes and
-/// cells it takes.  A local, a parameter, a temporary or a module-level
-/// variable is one element of its type; a string's bytes are elements of
-/// one byte; a heap block takes its element from its first typed access
-/// and has none, no type and no cells, until then.
-type struct Element {
-    element_type: TypeRef;
-    bytes:        i64;
-    cells:        i64;
-
-    /// No element yet: a heap block no typed access has reached.
-    static none() -> Element {
-        return Element { element_type: TypeRef::invalid(), bytes: 0, cells: 0 };
-    }
-}
-
-/// An integer made from an address: the allocation it came from and its
-/// byte offset there (tools/CryoSmith/INTERPRETER.md section 4.1).  Its
-/// value is the allocation's base plus the offset; no operation the
-/// interpreter runs on it depends on the base.
-type struct Provenance {
-    allocation: i64;
-    offset:     i64;
-}
-
-/// Where an address points: an allocation, and the cell within it, counted
-/// in cells from the allocation's start.
-type struct Address with [Eq] {
-    allocation: i64;
-    offset:     i64;
-
-    static at(allocation: i64, offset: i64) -> Address {
-        return Address { allocation: allocation, offset: offset };
-    }
-
-    /// The null address, which names no allocation.
-    static null() -> Address {
-        return Address { allocation: -1, offset: 0 };
-    }
-
-    is_null(&this) -> boolean { return this.allocation < 0; }
-}
-
-/// The address `cells` cells on from this one, in the same allocation.
-implement trait Add<i64, Address> for struct Address {
-    add(&this, cells: &i64) -> Address {
-        return Address { allocation: this.allocation, offset: this.offset + *cells };
-    }
-}
-
-/// A value small enough to live in one cell.  An aggregate is not a scalar:
-/// it is a run of cells, one per scalar it holds.
-type enum Scalar {
-    /// An integer's bits, stored as its kind reduces them.
-    Integer(u128, IntegerKind);
-    /// A floating-point value at its kind; an `f32`'s is held widened to
-    /// `f64`, which every `f32` value is exactly, and each operation on one
-    /// is done at `f32` and widened again.
-    Float(f64, FloatKind);
-    /// An integer made from an address, at its integer kind: it keeps the
-    /// allocation it came from instead of bits.
-    AddressInteger(Provenance, IntegerKind);
-    Boolean(boolean);
-    /// A pointer or reference, the null pointer among them.
-    Pointer(Address);
-    /// A named function used as a value: the declaration-index entry.
-    Function(OverloadId);
-    /// A closure that captures nothing, used as a function value: its body,
-    /// which a call runs.  A closure that captures is a value of the struct
-    /// the type checker made for it, an aggregate.
-    Lambda(MirInstance*);
-    /// A trait object: the address it borrows and the type of the value
-    /// there, which says whose methods its table holds.
-    Object(Address, TypeRef);
-    /// What a variadic call passed past the parameters: the machine's list.
-    Arguments(i64);
-}
-
-/// What a cell holds.
-type enum CellState {
-    Uninitialised;
-    Holding;
-    /// A value was moved out and nothing written since.
-    Moved;
-}
-
-type struct Cell {
-    state: CellState;
-    value: Scalar;
-
-    static holding(value: Scalar) -> Cell { return Cell { state: CellState::Holding, value: value }; }
-
-    static uninitialised() -> Cell { return Cell { state: CellState::Uninitialised, value: Scalar::Boolean(false) }; }
-}
+import std::collections::str::{ Str };
+import std::core::drop::{ Drop };
+import std::ffi::libc;
 
 /// What kind of storage an allocation is, which decides how it ends.
 type enum AllocationKind {
@@ -117,64 +24,82 @@ type enum AllocationKind {
     Heap;
 }
 
-/// One allocation, its cells its own.
+/// What the address of an allocation stands for.
+type enum Meaning {
+    /// The bytes there.
+    Storage;
+    /// The function a call through the address runs.
+    Function(OverloadId);
+    /// The body of a closure that captures nothing.
+    Lambda(MirInstance*);
+    /// The table of the methods values of a type have.
+    Table(TypeRef);
+    /// What a variadic call passed past the parameters: the machine's list.
+    Arguments(i64);
+}
+
+/// One allocation.  What stands for something else than storage has no
+/// bytes.
 type struct Allocation {
-    /// The number addresses into it hold, which no other allocation of the
-    /// run has.
-    number: i64;
-    cells:  [Cell];
-    live:   boolean;
-    kind:   AllocationKind;
-    /// The allocation's size in bytes: a heap block's as the allocator was
-    /// asked for it, any other's its elements'.
-    bytes:  i64;
-    /// What each of its elements is; a heap block's is fixed by its first
-    /// typed access.
-    element: Element;
+    /// The number addresses made from it hold, which no other allocation of
+    /// the run has.
+    number:  i64;
+    start:   u64;
+    /// How many bytes were asked for.
+    bytes:   i64;
+    live:    boolean;
+    kind:    AllocationKind;
+    meaning: Meaning;
 }
 
-/// Why an access was refused.
-type enum AccessFault {
-    None;
-    NullAddress;
-    Ended;
-    OutOfBounds;
-    Uninitialised;
-    Moved;
-    ReadOnly;
+/// What a page of the region is divided into.
+type struct Page {
+    /// Where the first piece starts, which for a piece of several pages is
+    /// on the first of them.
+    start: u64;
+    /// The bytes of each piece.
+    piece: u64;
+    /// The place of the first piece's allocation.
+    first: i64;
 }
 
-implement enum AccessFault {
-    is_none(&this) -> boolean {
-        return match (this) {
-            AccessFault::None => { true }
-            _                 => { false }
-        };
-    }
+/// A size pieces are made in: how many units, and which size of all.
+type struct PieceSize {
+    units: u64;
+    index: i64;
 
-    /// What the fault is, for a violation report.
-    describe(&this) -> string {
-        return match (this) {
-            AccessFault::None          => { "no fault" }
-            AccessFault::NullAddress   => { "an access through the null pointer" }
-            AccessFault::Ended         => { "an access to storage that has ended (a dangling reference or pointer, or a use after free)" }
-            AccessFault::OutOfBounds   => { "an access outside its allocation" }
-            AccessFault::Uninitialised => { "a read of an uninitialised value" }
-            AccessFault::Moved         => { "a read of a value that was moved out" }
-            AccessFault::ReadOnly      => { "a write to read-only storage" }
-        };
+    /// The least size of at least `units` units: each up to eight, then four
+    /// for each doubling.  A power of two is a size of its own.
+    static of(units: u64) -> PieceSize {
+        if (units <= 8) { return PieceSize { units: units, index: units as i64 - 1 }; }
+        mut half: u64 = 8;
+        mut index: i64 = 8;
+        while (half * 2 < units) {
+            half = half * 2;
+            index += 4;
+        }
+        const quarter: u64 = half / 4;
+        const quarters: u64 = (units - half + quarter - 1) / quarter;
+        return PieceSize { units: half + quarters * quarter, index: index + quarters as i64 - 1 };
     }
 }
 
 /// The allocations of one run.
 type struct Memory {
-    /// What is live, and the places of what has ended, which the next
-    /// allocations take.  An allocation's number holds its place in the low
-    /// half, and above it how many the place held before.
+    private region: Region;
+    /// What is live, and what has ended in the places the next allocations
+    /// take.  A place is a piece of the region for good.  An allocation's
+    /// number holds its place in the low half, and above it how many the
+    /// place held before.
     private places: [Allocation];
-    private free:   [i64];
-    /// What an ended allocation is seen as.
-    private ended:  Allocation;
+    /// The pages of the region that have been divided.
+    private pages:  [Page];
+    /// The free places of each size below a page, then those of whole pages.
+    private small:  [[i64]];
+    private large:  [[i64]];
+    /// Whether the host has refused storage the program did not ask the
+    /// allocator for, and so cannot be told of.
+    exhausted: boolean;
 
     /// The most bytes a 64-bit host can address, so the largest heap block
     /// one can give.
@@ -183,88 +108,129 @@ type struct Memory {
     /// The part of an allocation's number that is its place.
     private const PLACE: i64 = (1 << 32) - 1;
 
-    static new() -> Memory {
-        return Memory {
-            places: [], free: [],
-            ended: Allocation { number: -1, cells: [], live: false, kind: AllocationKind::Heap, bytes: 0, element: Element::none() },
+    /// The bytes sizes below a page are counted in, which is how aligned
+    /// every allocation is.
+    private const UNIT: u64 = 16;
+
+    static new() -> Memory { return Memory { region: Region::reserve(), places: [], pages: [], small: [], large: [], exhausted: false }; }
+
+    // ---- Allocations ----
+
+    /// `bytes` uninitialised bytes at a multiple of `alignment`, or null
+    /// where the host has no memory for them.
+    allocate(mut &this, bytes: i64, alignment: i64, kind: AllocationKind) -> Address {
+        const place: i64 = match (this.free_place(bytes as u64, alignment as u64)) {
+            Option::Some(found) => { found }
+            Option::None        => {
+                match (kind) {
+                    AllocationKind::Heap => { }
+                    _                    => { this.exhausted = true; }
+                }
+                return Address::null();
+            }
         };
+        const made: mut &Allocation = &this.places[place];
+        made.live = true;
+        made.kind = kind;
+        made.bytes = bytes;
+        return Address { allocation: made.number, at: made.start };
     }
 
-    /// The allocation `number` names.
-    allocation(&this, number: i64) -> &Allocation {
-        if (!this.is_live(number)) { return &this.ended; }
-        return &this.places[number & Memory::PLACE];
+    /// A free place of more than `bytes` bytes, which hold nothing, at a
+    /// multiple of `alignment`.  The byte past those asked for is no
+    /// allocation's, so that the address of their end is no other
+    /// allocation's start.
+    private free_place(mut &this, bytes: u64, alignment: u64) -> Option<i64> {
+        if (alignment > Region::PAGE || bytes >= Region::SPAN) { return Option::None; }
+        const units: u64 = bytes / Memory::UNIT + 1;
+        const aligned: u64 = alignment / Memory::UNIT;
+        mut size: PieceSize = PieceSize::of(if (units < aligned) { aligned } else { units });
+        if (aligned > 1 && size.units % aligned != 0) { size = PieceSize::of(Memory::doubled_past(size.units)); }
+        const piece: u64 = size.units * Memory::UNIT;
+        return if (piece < Region::PAGE) { this.small_place(size, piece) } else { this.large_place(bytes) };
     }
 
-    private live(mut &this, number: i64) -> mut &Allocation { return &this.places[number & Memory::PLACE]; }
-
-    private add(mut &this, element: Element, bytes: i64, kind: AllocationKind) -> i64 {
-        match (this.free.pop()) {
-            Option::Some(place) => {
-                const reused: mut &Allocation = &this.places[place];
-                reused.number += Memory::PLACE + 1;
-                reused.live = true;
-                reused.kind = kind;
-                reused.bytes = bytes;
-                reused.element = element;
-                return reused.number;
-            }
-            Option::None => {
-                const number: i64 = this.places.length();
-                this.places.push(Allocation { number: number, cells: [], live: true, kind: kind, bytes: bytes, element: element });
-                return number;
-            }
-        }
+    /// The least power of two that is no less than `count`.
+    private static doubled_past(count: u64) -> u64 {
+        mut power: u64 = 1;
+        while (power < count) { power = power * 2; }
+        return power;
     }
 
-    private static fill(cells: mut &[Cell], count: i64) -> void {
-        for (mut i: i64 = 0; i < count; i++) { cells.push(Cell::uninitialised()); }
-    }
-
-    /// A new allocation of `count` uninitialised elements of `element`.
-    allocate(mut &this, element: Element, count: i64, kind: AllocationKind) -> i64 {
-        const made: i64 = this.add(element, count * element.bytes, kind);
-        Memory::fill(&this.live(made).cells, count * element.cells);
+    /// An address that stands for `meaning` and never ends.
+    standing_for(mut &this, meaning: Meaning) -> Address {
+        const made: Address = this.allocate(0, 1, AllocationKind::Literal);
+        if (!made.is_null()) { this.places[made.allocation & Memory::PLACE].meaning = meaning; }
         return made;
     }
 
-    /// A heap block of `bytes` bytes, or null for more than a host can give.
-    /// It holds no cells until its first typed access gives it an element
-    /// type (`shape`).
-    allocate_heap(mut &this, bytes: i64) -> Address {
-        if (bytes < 0 || bytes > Memory::ADDRESSABLE) { return Address::null(); }
-        return Address::at(this.add(Element::none(), bytes, AllocationKind::Heap), 0);
+    /// A free piece of `piece` bytes, the size `size`, whose bytes hold
+    /// nothing.
+    private small_place(mut &this, size: PieceSize, piece: u64) -> Option<i64> {
+        while (this.small.length() <= size.index) { this.small.push([]); }
+        if (this.small[size.index].is_empty()) {
+            const count: u64 = Region::PAGE / piece;
+            const first: i64 = this.divide(1, piece, count)?;
+            // The first pieces are taken first.
+            for (mut i: i64 = count as i64 - 1; i >= 0; i--) { this.small[size.index].push(first + i); }
+        }
+        const place: i64 = this.small[size.index].pop()?;
+        libc::memset(this.region.run(this.places[place].start).marks, 0, piece);
+        return Option::Some(place);
     }
 
-    /// Give the heap block `allocation`, if it has no element type yet,
-    /// elements of `element`: as many as its size holds, uninitialised.
-    /// Any other allocation, and a block already shaped, is left as it is.
-    shape(mut &this, allocation: i64, element: Element) -> void {
-        if (!this.is_live(allocation) || element.cells <= 0 || element.bytes <= 0) { return; }
-        const block: mut &Allocation = this.live(allocation);
-        match (block.kind) {
-            AllocationKind::Heap => { }
-            _ => { return; }
+    /// Whole pages for `bytes` bytes, which hold nothing.
+    private large_place(mut &this, bytes: u64) -> Option<i64> {
+        const size: PieceSize = PieceSize::of(bytes / Region::PAGE + 1);
+        while (this.large.length() <= size.index) { this.large.push([]); }
+        const piece: u64 = size.units * Region::PAGE;
+        return match (this.large[size.index].pop()) {
+            Option::Some(place) => {
+                if (this.region.commit(this.places[place].start, piece)) { return Option::Some(place); }
+                this.large[size.index].push(place);
+                Option::None
+            }
+            Option::None        => { this.divide(size.units, piece, 1) }
+        };
+    }
+
+    /// Give memory to the next `pages` pages of the region, divided into
+    /// `count` pieces of `piece` bytes: the first one's place, or none where
+    /// the host has no memory or the region no room.
+    private divide(mut &this, pages: u64, piece: u64, count: u64) -> Option<i64> {
+        const before: u64 = this.pages.length() as u64;
+        const start: u64 = this.region.start + before * Region::PAGE;
+        if (before + pages > Region::SPAN / Region::PAGE || !this.region.commit(start, pages * Region::PAGE)) { return Option::None; }
+        const first: i64 = this.places.length();
+        for (mut i: u64 = 0; i < pages; i++) { this.pages.push(Page { start: start, piece: piece, first: first }); }
+        for (mut i: u64 = 0; i < count; i++) {
+            this.places.push(Allocation {
+                number: first + i as i64, start: start + i * piece, bytes: 0, live: false, kind: AllocationKind::Stack, meaning: Meaning::Storage,
+            });
         }
-        if (block.element.cells > 0) { return; }
-        Memory::fill(&block.cells, block.bytes / element.bytes * element.cells);
-        block.element = element;
+        return Option::Some(first);
+    }
+
+    /// End `allocation`: every later access through an address made from it
+    /// is refused.  Its place is a later allocation's, under another number.
+    end(mut &this, allocation: i64) -> void {
+        if (!this.is_live(allocation)) { return; }
+        const place: i64 = allocation & Memory::PLACE;
+        const ended: mut &Allocation = &this.places[place];
+        ended.live = false;
+        ended.number += Memory::PLACE + 1;
+        ended.meaning = Meaning::Storage;
+        const piece: u64 = this.page_of(ended.start).piece;
+        if (piece < Region::PAGE) {
+            this.small[PieceSize::of(piece / Memory::UNIT).index].push(place);
+        } else {
+            this.region.withdraw(ended.start, piece);
+            this.large[PieceSize::of(piece / Region::PAGE).index].push(place);
+        }
     }
 
     /// Make `allocation` read-only, as a string literal's bytes are.
-    seal(mut &this, allocation: i64) -> void {
-        this.live(allocation).kind = AllocationKind::Literal;
-    }
-
-    /// End `allocation`: every later access through an address into it is
-    /// refused.  Its place is the next allocation's, under another number.
-    end(mut &this, allocation: i64) -> void {
-        if (!this.is_live(allocation)) { return; }
-        const ended: mut &Allocation = this.live(allocation);
-        ended.live = false;
-        ended.cells = [];
-        this.free.push(allocation & Memory::PLACE);
-    }
+    seal(mut &this, allocation: i64) -> void { this.places[allocation & Memory::PLACE].kind = AllocationKind::Literal; }
 
     /// Whether `allocation` has not ended.
     is_live(&this, allocation: i64) -> boolean {
@@ -273,110 +239,137 @@ type struct Memory {
         return held.live && held.number == allocation;
     }
 
-    /// Why `address` cannot be accessed for `cells` cells, if it cannot.
-    check(&this, address: Address, cells: i64) -> AccessFault {
-        if (address.is_null()) { return AccessFault::NullAddress; }
-        if (!this.is_live(address.allocation)) { return AccessFault::Ended; }
-        if (address.offset < 0 || address.offset + cells > this.allocation(address.allocation).cells.length()) { return AccessFault::OutOfBounds; }
-        return AccessFault::None;
+    /// The live allocation `address` is in or at the end of.
+    allocation_at(&this, address: Address) -> Option<&Allocation> {
+        const number: i64 = this.settled(address).allocation;
+        if (!this.is_live(number)) { return Option::None; }
+        const held: &Allocation = &this.places[number & Memory::PLACE];
+        return if (address.at.wrapping_subtract(held.start) <= held.bytes as u64) { Option::Some(held) } else { Option::None };
     }
 
-    /// The scalar the cell at `address` holds, or why it cannot be read.
-    read(&this, address: Address) -> Result<Scalar, AccessFault> {
-        const fault: AccessFault = this.check(address, 1);
-        if (!fault.is_none()) { return Result::Err(fault); }
-        const cell: &Cell = &this.allocation(address.allocation).cells[address.offset];
-        return match (cell.state) {
-            CellState::Uninitialised => { Result::Err(AccessFault::Uninitialised) }
-            CellState::Moved         => { Result::Err(AccessFault::Moved) }
-            CellState::Holding       => { Result::Ok(cell.value) }
+    /// `address`, which when it is made from no allocation is of the live
+    /// one it is in or at the end of.
+    settled(&this, address: Address) -> Address {
+        if (address.allocation != Address::NO_ALLOCATION || !this.is_within(address.at)) { return address; }
+        const page: &Page = this.page_of(address.at);
+        const held: &Allocation = &this.places[page.first + ((address.at - page.start) / page.piece) as i64];
+        if (!held.live || address.at - held.start > held.bytes as u64) { return address; }
+        return Address { allocation: held.number, at: address.at };
+    }
+
+    /// What the address stands for: storage, for one that is the start of
+    /// nothing else.
+    meaning(&this, address: Address) -> Meaning {
+        return match (this.allocation_at(address)) {
+            Option::Some(held) if (held.start == address.at) => { held.meaning }
+            _                                                => { Meaning::Storage }
         };
     }
 
-    /// Store `value` in the cell at `address`.
-    write(mut &this, address: Address, value: Scalar) -> AccessFault {
-        const fault: AccessFault = this.check(address, 1);
-        if (!fault.is_none()) { return fault; }
-        const written: mut &Allocation = this.live(address.allocation);
-        match (written.kind) {
-            AllocationKind::Literal => { return AccessFault::ReadOnly; }
-            _ => { }
+    /// Whether `at` is in a page storage has been given.
+    private is_within(&this, at: u64) -> boolean { return at >= this.region.start && (at - this.region.start) / Region::PAGE < this.pages.length() as u64; }
+
+    private page_of(&this, at: u64) -> &Page { return &this.pages[((at - this.region.start) / Region::PAGE) as i64]; }
+
+    // ---- Accesses ----
+
+    /// Why `address` cannot be accessed for `count` bytes, if it cannot.
+    check(&this, address: Address, count: i64) -> AccessFault {
+        if (address.is_null()) { return AccessFault::NullAddress; }
+        const number: i64 = this.settled(address).allocation;
+        if (!this.is_live(number)) {
+            return if (number == Address::NO_ALLOCATION && !this.is_within(address.at)) { AccessFault::Unallocated } else { AccessFault::Ended };
         }
-        written.cells[address.offset] = Cell::holding(value);
+        const held: &Allocation = &this.places[number & Memory::PLACE];
+        const offset: u64 = address.at.wrapping_subtract(held.start);
+        if (offset > held.bytes as u64 || (held.bytes as u64 - offset) < count as u64) { return AccessFault::OutOfBounds; }
         return AccessFault::None;
     }
 
-    /// The state of the cell at `address`, which must be accessible.
-    state(&this, address: Address) -> CellState {
-        return this.allocation(address.allocation).cells[address.offset].state;
+    /// Why `count` bytes cannot be written at `address`, if they cannot.
+    check_writable(&this, address: Address, count: i64) -> AccessFault {
+        const fault: AccessFault = this.check(address, count);
+        if (!fault.is_none()) { return fault; }
+        return match (this.places[this.settled(address).allocation & Memory::PLACE].kind) {
+            AllocationKind::Literal => { AccessFault::ReadOnly }
+            _                       => { AccessFault::None }
+        };
     }
 
-    /// Mark `cells` cells from `address` as moved out.
-    mark_moved(mut &this, address: Address, cells: i64) -> void {
-        const moved: mut &Allocation = this.live(address.allocation);
-        for (mut i: i64 = address.offset; i < address.offset + cells; i++) {
-            if (moved.cells[i].state == CellState::Holding) { moved.cells[i].state = CellState::Moved; }
-        }
-    }
+    /// The bytes from `address`, which must be accessible.
+    run(&this, address: Address) -> ByteRun { return this.region.run(address.at); }
 
-    /// Whether any of the `cells` cells from `address`, which must be
-    /// accessible, holds a value.
-    holds_any(&this, address: Address, cells: i64) -> boolean {
-        for (mut i: i64 = 0; i < cells; i++) {
-            match (this.state(address + i)) {
-                CellState::Holding => { return true; }
-                _ => { }
-            }
-        }
-        return false;
-    }
-
-    /// The `cells` cells from `address`, states and all.
-    run(&this, address: Address, cells: i64) -> Result<[Cell], AccessFault> {
-        const fault: AccessFault = this.check(address, cells);
+    /// The scalar of `form` at `address`, or why it cannot be read.
+    read(&this, address: Address, form: ScalarForm) -> Result<Scalar, AccessFault> {
+        const fault: AccessFault = this.check(address, form.bytes());
         if (!fault.is_none()) { return Result::Err(fault); }
-        const held: &Allocation = this.allocation(address.allocation);
-        mut found: [Cell] = [];
-        for (mut i: i64 = 0; i < cells; i++) { found.push(held.cells[address.offset + i]); }
+        return this.run(address).read(form);
+    }
+
+    /// Store `value` at `address`.
+    write(mut &this, address: Address, value: Scalar) -> AccessFault {
+        const fault: AccessFault = this.check_writable(address, value.form().bytes());
+        if (fault.is_none()) { this.run(address).write(value); }
+        return fault;
+    }
+
+    /// The `count` bytes from `address`, as they stand.
+    taken(&this, address: Address, count: i64) -> Result<Bytes, AccessFault> {
+        const fault: AccessFault = this.check(address, count);
+        if (!fault.is_none()) { return Result::Err(fault); }
+        const found: Bytes = Bytes::new(count);
+        const source: ByteRun = this.run(address);
+        found.run().copy_from(&source, count);
         return Result::Ok(found);
     }
 
-    /// Put `values` in the cells from `address` on, states and all.
-    put(mut &this, address: Address, values: &[Cell]) -> AccessFault {
-        const fault: AccessFault = this.check(address, values.length());
+    /// Put `value` at `address`, as it stands.
+    put(mut &this, address: Address, value: &Bytes) -> AccessFault {
+        const fault: AccessFault = this.check_writable(address, value.count);
         if (!fault.is_none()) { return fault; }
-        const written: mut &Allocation = this.live(address.allocation);
-        match (written.kind) {
-            AllocationKind::Literal => { return AccessFault::ReadOnly; }
-            _ => { }
-        }
-        for (mut i: i64 = 0; i < values.length(); i++) { written.cells[address.offset + i] = values[i]; }
+        const source: ByteRun = value.run();
+        this.run(address).copy_from(&source, value.count);
         return AccessFault::None;
     }
 
-    /// Copy `cells` cells from `source` to `target`, states and all: an
-    /// uninitialised or moved cell is copied as what it is, so a partly
-    /// initialised aggregate moves as it stands and a read of the hole
-    /// is still refused where it happens.
-    copy(mut &this, target: Address, source: Address, cells: i64) -> AccessFault {
-        const from_fault: AccessFault = this.check(source, cells);
-        if (!from_fault.is_none()) { return from_fault; }
-        const to_fault: AccessFault = this.check(target, cells);
-        if (!to_fault.is_none()) { return to_fault; }
-        const read: &Allocation = this.allocation(source.allocation);
-        const written: mut &Allocation = this.live(target.allocation);
-        match (written.kind) {
-            AllocationKind::Literal => { return AccessFault::ReadOnly; }
-            _ => { }
-        }
-        // Overlapping runs copy in the direction that reads each cell
-        // before it is overwritten.
-        if (target.offset > source.offset) {
-            for (mut i: i64 = cells - 1; i >= 0; i--) { written.cells[target.offset + i] = read.cells[source.offset + i]; }
-        } else {
-            for (mut i: i64 = 0; i < cells; i++) { written.cells[target.offset + i] = read.cells[source.offset + i]; }
-        }
+    /// Put the bytes of `text` at `address`, and a zero byte after them.
+    put_text(mut &this, address: Address, text: Str) -> AccessFault {
+        const fault: AccessFault = this.check_writable(address, text.length() + 1);
+        if (!fault.is_none()) { return fault; }
+        const written: ByteRun = this.run(address);
+        libc::memcpy(written.data, text.as_pointer(), text.length() as u64);
+        written.data[text.length()] = 0;
+        written.mark_holding(text.length() + 1);
         return AccessFault::None;
+    }
+
+    /// Make `count` bytes at `address` `byte` each.
+    fill(mut &this, address: Address, byte: u8, count: i64) -> AccessFault {
+        const fault: AccessFault = this.check_writable(address, count);
+        if (fault.is_none()) { this.run(address).fill(byte, count); }
+        return fault;
+    }
+
+    /// Copy `count` bytes from `source` to `target`, as they stand.
+    copy(mut &this, target: Address, source: Address, count: i64) -> AccessFault {
+        const from_fault: AccessFault = this.check(source, count);
+        if (!from_fault.is_none()) { return from_fault; }
+        const to_fault: AccessFault = this.check_writable(target, count);
+        if (!to_fault.is_none()) { return to_fault; }
+        const read: ByteRun = this.run(source);
+        this.run(target).copy_from(&read, count);
+        return AccessFault::None;
+    }
+
+    /// The `count` bytes from `address` where the host has them, or why they
+    /// cannot be read as values.
+    text(&this, address: Address, count: i64) -> Result<Str, AccessFault> {
+        const fault: AccessFault = this.check(address, count);
+        if (!fault.is_none()) { return Result::Err(fault); }
+        const held: ByteRun = this.run(address);
+        const unreadable: AccessFault = held.unreadable(count);
+        if (!unreadable.is_none()) { return Result::Err(unreadable); }
+        return Result::Ok(Str::from_raw(held.data, count));
     }
 
     /// Every heap block still live: what a run leaked.
@@ -390,4 +383,8 @@ type struct Memory {
         }
         return count;
     }
+}
+
+implement trait Drop for struct Memory {
+    drop(mut &this) -> void { this.region.release(); }
 }

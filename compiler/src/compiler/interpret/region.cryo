@@ -1,0 +1,99 @@
+/// The host's memory the program's storage lies in: one range of addresses,
+/// taken once and given memory a page at a time, so that whatever address a
+/// program computes, the interpreter can say what stands there.
+
+namespace compiler::interpret::region;
+
+import compiler::interpret::{ ByteRun };
+import std::ffi::libc;
+import std::sys::syscall;
+
+type struct Region {
+    /// The range's first address; 0 when the host had no such range.
+    start: u64;
+
+    /// How much storage a program can have at once.
+    const SPAN: u64 = 1 << 40;
+
+    /// The bytes of a page: storage is given memory in whole pages.
+    const PAGE: u64 = 1 << 16;
+
+    /// Where the range is asked for: the same addresses in every run, and
+    /// far from where either system puts anything else.  A host that has
+    /// something there gives another place.
+    private const ASKED_FOR: u64 = 1 << 45;
+
+    /// The marks and the origins stand after the bytes they are about.
+    private const TAKEN: u64 = 3 * Region::SPAN;
+
+    static reserve() -> Region { return Region { start: reserve_addresses(Region::ASKED_FOR, Region::TAKEN) }; }
+
+    /// Give memory to `count` bytes from `at`, both of whole pages: whether
+    /// the host had it.  None of the bytes holds anything.
+    commit(&this, at: u64, count: u64) -> boolean {
+        return this.start != 0 && give_memory(at, count) && give_memory(at + Region::SPAN, count) && give_memory(at + 2 * Region::SPAN, count);
+    }
+
+    /// Give the memory of `count` bytes from `at` back to the host.
+    withdraw(&this, at: u64, count: u64) -> void {
+        take_memory(at, count);
+        take_memory(at + Region::SPAN, count);
+        take_memory(at + 2 * Region::SPAN, count);
+    }
+
+    /// The bytes from `at` on.
+    run(&this, at: u64) -> ByteRun {
+        const offset: u64 = at - this.start;
+        return ByteRun {
+            data: at as mut u8*, marks: (at + Region::SPAN) as mut u8*, origins: (this.start + 2 * Region::SPAN + offset / 8 * 8) as mut i64*,
+            skew: (offset % 8) as i64,
+        };
+    }
+
+    /// Give the whole range back.
+    release(mut &this) -> void {
+        if (this.start != 0) { release_addresses(this.start, Region::TAKEN); }
+        this.start = 0;
+    }
+}
+
+![target(windows)]
+private function reserve_addresses(wanted: u64, count: u64) -> u64 {
+    const there: u64 = syscall::VirtualAlloc(wanted as u8*, count, syscall::MEM_RESERVE, syscall::PAGE_READWRITE) as u64;
+    if (there != 0) { return there; }
+    return syscall::VirtualAlloc(null, count, syscall::MEM_RESERVE, syscall::PAGE_READWRITE) as u64;
+}
+
+![target(windows)]
+private function give_memory(at: u64, count: u64) -> boolean {
+    return syscall::VirtualAlloc(at as u8*, count, syscall::MEM_COMMIT, syscall::PAGE_READWRITE) != null;
+}
+
+![target(windows)]
+private function take_memory(at: u64, count: u64) -> void { syscall::VirtualFree(at as mut u8*, count, syscall::MEM_DECOMMIT); }
+
+![target(windows)]
+private function release_addresses(at: u64, count: u64) -> void { syscall::VirtualFree(at as mut u8*, 0, syscall::MEM_RELEASE); }
+
+![target(unix)]
+private function reserve_addresses(wanted: u64, count: u64) -> u64 {
+    const flags: i32 = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+    const there: i64 = libc::mmap(wanted as u8*, count, libc::PROT_NONE, flags, -1, 0) as i64;
+    return if (there == libc::MAP_FAILED_VALUE) { 0 } else { there as u64 };
+}
+
+![target(unix)]
+private function give_memory(at: u64, count: u64) -> boolean {
+    return libc::mprotect(at as u8*, count, libc::PROT_READ | libc::PROT_WRITE) == 0;
+}
+
+/// Mapping the range again drops its pages, and leaves it as it was
+/// reserved.
+![target(unix)]
+private function take_memory(at: u64, count: u64) -> void {
+    const flags: i32 = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED;
+    libc::mmap(at as u8*, count, libc::PROT_NONE, flags, -1, 0);
+}
+
+![target(unix)]
+private function release_addresses(at: u64, count: u64) -> void { libc::munmap(at as mut u8*, count); }

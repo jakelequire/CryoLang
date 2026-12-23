@@ -1,0 +1,324 @@
+/// Values as the bytes they are: how a number or an address is written to
+/// bytes and read back, and what is known of each byte beside its value.
+///
+/// Every byte has a mark: whether it holds anything, whether what it held
+/// was moved out, and whether it is a byte of an address, and which.  An
+/// address written whole keeps the allocation it was made from beside it
+/// (its origin), so that a read of all its bytes gives the same address
+/// back, and a use of it after its allocation ended is still told apart from
+/// a use of whatever stands there now.
+
+namespace compiler::interpret::bytes;
+
+import compiler::thir::{ IntegerKind };
+import compiler::types::{ FloatKind };
+import compiler::interpret::{ FloatValue };
+import std::ffi::libc;
+
+/// Where an address points, and the allocation it was made from: none for
+/// the null address, and for one no allocation of the program is known to
+/// hold.
+type struct Address {
+    allocation: i64;
+    at:         u64;
+
+    /// The allocation of an address made from none.
+    const NO_ALLOCATION: i64 = -1;
+
+    static null() -> Address { return Address::outside(0); }
+
+    /// The address `at`, which no allocation is known to hold.
+    static outside(at: u64) -> Address { return Address { allocation: Address::NO_ALLOCATION, at: at }; }
+
+    is_null(&this) -> boolean { return this.at == 0; }
+
+    /// The address `bytes` bytes on from this one, made from the same
+    /// allocation.
+    advanced(&this, bytes: i64) -> Address { return Address { allocation: this.allocation, at: this.at.wrapping_add(bytes as u64) }; }
+}
+
+/// A value held in no parts: a number, a truth or an address.  An aggregate
+/// is not a scalar but the bytes of its parts.
+type enum Scalar {
+    /// An integer's bits, stored as its kind reduces them.
+    Integer(u128, IntegerKind);
+    /// A floating-point value at its kind; an `f32`'s is held widened to
+    /// `f64`, which every `f32` value is exactly, and each operation on one
+    /// is done at `f32` and widened again.
+    Float(f64, FloatKind);
+    Boolean(boolean);
+    /// A pointer, a reference, a text or a function: an address.
+    Pointer(Address);
+    /// A trait object: the address of the value it borrows, then that of the
+    /// table of the value's methods.
+    Object(Address, Address);
+}
+
+implement enum Scalar {
+    /// The form the value is written in.
+    form(&this) -> ScalarForm {
+        return match (this) {
+            Scalar::Integer(_, kind) => { ScalarForm::Integer(kind) }
+            Scalar::Float(_, kind)   => { ScalarForm::Float(kind) }
+            Scalar::Boolean(_)       => { ScalarForm::Boolean }
+            Scalar::Pointer(_)       => { ScalarForm::Pointer }
+            Scalar::Object(_, _)     => { ScalarForm::Object }
+        };
+    }
+}
+
+/// How the bytes of a scalar are read.
+type enum ScalarForm {
+    Integer(IntegerKind);
+    Float(FloatKind);
+    Boolean;
+    Pointer;
+    Object;
+}
+
+implement enum ScalarForm {
+    /// How many bytes a value of this form takes.
+    bytes(&this) -> i64 {
+        return match (this) {
+            ScalarForm::Integer(kind)          => { (kind.width / 8) as i64 }
+            ScalarForm::Float(FloatKind::F32)  => { 4 }
+            ScalarForm::Float(FloatKind::F64)  => { 8 }
+            ScalarForm::Boolean                => { 1 }
+            ScalarForm::Pointer                => { 8 }
+            ScalarForm::Object                 => { 16 }
+        };
+    }
+}
+
+/// Why an access was refused.
+type enum AccessFault {
+    None;
+    NullAddress;
+    /// An address no allocation of the program holds.
+    Unallocated;
+    Ended;
+    OutOfBounds;
+    Uninitialised;
+    Moved;
+    ReadOnly;
+}
+
+implement enum AccessFault {
+    is_none(&this) -> boolean {
+        return match (this) {
+            AccessFault::None => { true }
+            _                 => { false }
+        };
+    }
+
+    /// What the fault is, for a violation report.
+    describe(&this) -> string {
+        return match (this) {
+            AccessFault::None          => { "no fault" }
+            AccessFault::NullAddress   => { "an access through the null pointer" }
+            AccessFault::Unallocated   => { "an access to an address outside the program's storage" }
+            AccessFault::Ended         => { "an access to storage that has ended (a dangling reference or pointer, or a use after free)" }
+            AccessFault::OutOfBounds   => { "an access outside its allocation" }
+            AccessFault::Uninitialised => { "a read of an uninitialised value" }
+            AccessFault::Moved         => { "a read of a value that was moved out" }
+            AccessFault::ReadOnly      => { "a write to read-only storage" }
+        };
+    }
+}
+
+/// A run of bytes wherever it lies, with its marks and origins.  Whoever
+/// makes one has checked that what is asked of it lies within the run.
+type struct ByteRun {
+    data:    mut u8*;
+    marks:   mut u8*;
+    /// One for each eight bytes, holding the origin of the address that
+    /// starts among them: two addresses never start in the same eight.
+    origins: mut i64*;
+    /// Which of its eight the run's first byte is.
+    skew:    i64;
+
+    /// The mark of a byte that holds something.
+    const HOLDING: u8 = 1;
+    /// The mark of a byte whose value was moved out and not written since.
+    const MOVED: u8 = 2;
+    /// The mark of the first byte of an address.
+    const ADDRESS_START: u8 = 5;
+
+    // The marks of eight bytes at once.
+    private const EACH_STATE: u64        = 0x0303030303030303;
+    private const EACH_HOLDING: u64      = 0x0101010101010101;
+    private const EACH_ADDRESS: u64      = 0x0404040404040404;
+    /// The marks of a whole address: each byte's place in it, in order.
+    private const WHOLE_ADDRESS: u64     = 0x3D352D251D150D05;
+
+    /// The run from byte `offset` of this one on.
+    from(&this, offset: i64) -> ByteRun {
+        const start: i64 = this.skew + offset;
+        return ByteRun { data: this.data + offset, marks: this.marks + offset, origins: this.origins + start / 8, skew: start % 8 };
+    }
+
+    private marks_at(&this, offset: i64) -> u64 {
+        mut word: u64 = 0;
+        libc::memcpy(&word, this.marks + offset, 8);
+        return word;
+    }
+
+    // ---- What is known of the bytes ----
+
+    /// Why the first `count` bytes cannot be read as a value, if they
+    /// cannot.
+    unreadable(&this, count: i64) -> AccessFault {
+        mut i: i64 = 0;
+        while (i < count) {
+            if (count - i >= 8 && (this.marks_at(i) & ByteRun::EACH_STATE) == ByteRun::EACH_HOLDING) {
+                i += 8;
+                continue;
+            }
+            const mark: u8 = this.marks[i] & 3;
+            if (mark == 0) { return AccessFault::Uninitialised; }
+            if (mark == ByteRun::MOVED) { return AccessFault::Moved; }
+            i += 1;
+        }
+        return AccessFault::None;
+    }
+
+    /// Whether any of the first `count` bytes holds something.
+    holds_any(&this, count: i64) -> boolean {
+        mut i: i64 = 0;
+        while (i < count) {
+            if (count - i >= 8) {
+                if ((this.marks_at(i) & ByteRun::EACH_HOLDING) != 0) { return true; }
+                i += 8;
+            } else {
+                if ((this.marks[i] & ByteRun::HOLDING) != 0) { return true; }
+                i += 1;
+            }
+        }
+        return false;
+    }
+
+    /// Say that the first `count` bytes hold what `data` has there, none of
+    /// it an address.
+    mark_holding(&this, count: i64) -> void { libc::memset(this.marks, ByteRun::HOLDING as i32, count as u64); }
+
+    /// Say that what the first `count` bytes held was moved out.
+    mark_moved(&this, count: i64) -> void {
+        for (mut i: i64 = 0; i < count; i++) {
+            if ((this.marks[i] & ByteRun::HOLDING) != 0) { this.marks[i] = ByteRun::MOVED; }
+        }
+    }
+
+    // ---- Scalars ----
+
+    /// The scalar of `form` the first bytes hold, or why they cannot be
+    /// read.
+    read(&this, form: ScalarForm) -> Result<Scalar, AccessFault> {
+        const fault: AccessFault = this.unreadable(form.bytes());
+        if (!fault.is_none()) { return Result::Err(fault); }
+        return Result::Ok(match (form) {
+            ScalarForm::Integer(kind) => { Scalar::Integer(kind.reduce(this.bits(form.bytes())), kind) }
+            ScalarForm::Float(kind)   => { Scalar::Float(FloatValue::from_bits(this.bits(form.bytes()), kind), kind) }
+            ScalarForm::Boolean       => { Scalar::Boolean(this.data[0] != 0) }
+            ScalarForm::Pointer       => { Scalar::Pointer(this.address()) }
+            ScalarForm::Object        => { Scalar::Object(this.address(), this.from(8).address()) }
+        });
+    }
+
+    /// Write `value` to the first bytes.
+    write(&this, value: Scalar) -> void {
+        match (value) {
+            Scalar::Integer(bits, kind) => { this.put_bits(bits, (kind.width / 8) as i64); }
+            Scalar::Float(number, kind) => { this.put_bits(FloatValue::to_bits(number, kind), ScalarForm::Float(kind).bytes()); }
+            Scalar::Boolean(truth)      => { this.put_bits(truth as u128, 1); }
+            Scalar::Pointer(address)    => { this.put_address(address); }
+            Scalar::Object(address, table) => {
+                this.put_address(address);
+                this.from(8).put_address(table);
+            }
+        }
+    }
+
+    private bits(&this, count: i64) -> u128 {
+        mut found: u128 = 0;
+        libc::memcpy(&found, this.data, count as u64);
+        return found;
+    }
+
+    private put_bits(&this, bits: u128, count: i64) -> void {
+        libc::memcpy(this.data, &bits, count as u64);
+        this.mark_holding(count);
+    }
+
+    /// The address the first eight bytes hold: made from no known allocation
+    /// unless they are the bytes of one address, in order.
+    private address(&this) -> Address {
+        mut at: u64 = 0;
+        libc::memcpy(&at, this.data, 8);
+        if (this.marks_at(0) != ByteRun::WHOLE_ADDRESS) { return Address::outside(at); }
+        return Address { allocation: this.origins[0], at: at };
+    }
+
+    private put_address(&this, address: Address) -> void {
+        const at: u64 = address.at;
+        libc::memcpy(this.data, &at, 8);
+        if (address.allocation == Address::NO_ALLOCATION) {
+            this.mark_holding(8);
+            return;
+        }
+        const marks: u64 = ByteRun::WHOLE_ADDRESS;
+        libc::memcpy(this.marks, &marks, 8);
+        this.origins[0] = address.allocation;
+    }
+
+    // ---- Runs ----
+
+    /// Fill the first `count` bytes with `byte`.
+    fill(&this, byte: u8, count: i64) -> void {
+        libc::memset(this.data, byte as i32, count as u64);
+        this.mark_holding(count);
+    }
+
+    /// Make the first `count` bytes those of `source`, marks and origins and
+    /// all: a byte that holds nothing is copied as one that holds nothing,
+    /// so a read of it is refused where it happens.  The two may overlap.
+    copy_from(&this, source: &ByteRun, count: i64) -> void {
+        // The origins go first, by the marks `source` still has, in the
+        // direction that reads each before it is written over.
+        const upward: boolean = (this.data as u64) <= (source.data as u64);
+        mut done: i64 = 0;
+        while (done < count) {
+            const left: i64 = count - done;
+            if (left >= 8 && (source.marks_at(if (upward) { done } else { left - 8 }) & ByteRun::EACH_ADDRESS) == 0) {
+                done += 8;
+                continue;
+            }
+            const i: i64 = if (upward) { done } else { left - 1 };
+            if (source.marks[i] == ByteRun::ADDRESS_START) { this.origins[(this.skew + i) / 8] = source.origins[(source.skew + i) / 8]; }
+            done += 1;
+        }
+        libc::memmove(this.data, source.data, count as u64);
+        libc::memmove(this.marks, source.marks, count as u64);
+    }
+}
+
+/// The bytes of a value that lies nowhere in the program's memory: an
+/// aggregate read from where it was, or being made.
+type struct Bytes {
+    count: i64;
+    /// The bytes, then their marks, then their origins, each in as many
+    /// words as the bytes take.
+    private words: [u64];
+
+    /// `count` bytes that hold nothing.
+    static new(count: i64) -> Bytes {
+        mut words: [u64] = [];
+        words.resize((count + 7) / 8 * 3, 0);
+        return Bytes { count: count, words: words };
+    }
+
+    run(&this) -> ByteRun {
+        const each: i64 = this.words.length() / 3;
+        const start: mut u64* = this.words.as_pointer() as mut u64*;
+        return ByteRun { data: start as mut u8*, marks: (start + each) as mut u8*, origins: (start + 2 * each) as mut i64*, skew: 0 };
+    }
+}

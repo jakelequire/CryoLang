@@ -5,7 +5,7 @@ namespace compiler::interpret::operations;
 
 import compiler::thir::{ ArithmeticResult, ArithmeticValue, BinaryOperation, IntegerKind, TrueValue, UnaryOperation };
 import compiler::diag::{ SourceSpan };
-import compiler::interpret::{ Address, Element, FloatOperation, FloatValue, Machine, Provenance, Scalar, Stop };
+import compiler::interpret::{ Address, FloatOperation, FloatValue, Machine, Scalar, Stop };
 import compiler::types::{ EnumType, FloatKind, TypeKind, TypeRef };
 import std::collections::string::{ String };
 
@@ -38,7 +38,7 @@ implement struct Machine {
     static true_value(number: Scalar, span: SourceSpan) -> Result<TrueValue, Stop> {
         return match (number) {
             Scalar::Integer(bits, kind) => { Result::Ok(TrueValue::of(kind, bits)) }
-            _                           => { Result::Err(Machine::no_integer_bits(number, "a number that is no integer", span)) }
+            _                           => { Result::Err(Machine::violation("a number that is no integer", span)) }
         };
     }
 
@@ -54,39 +54,29 @@ implement struct Machine {
     /// number of type `held`.
     tag(&this, variant: i64, owner: TypeRef, held: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
         const kind: IntegerKind = this.integer_of(held, span)?;
-        const declared: EnumType* = this.layout.type_of(owner).as_enum();
-        const signed: IntegerKind = IntegerKind::new(64, true);
-        return Result::Ok(Scalar::Integer(kind.converted(signed, signed.reduce(declared.variants[variant].tag_value as u128)), kind));
+        return Result::Ok(Scalar::Integer(Machine::tag_bits(this.layout.type_of(owner).as_enum(), variant, kind), kind));
+    }
+
+    /// The bits of the tag of the variant `variant` of `declared`, as `kind`
+    /// stores them.
+    private static tag_bits(declared: EnumType*, variant: i64, kind: IntegerKind) -> u128 {
+        return kind.converted(IntegerKind::new(64, true), declared.variants[variant].tag_value as u128);
     }
 
     /// The variant of the enum type `t` whose tag is `number`.
     variant_tagged(&this, number: Scalar, t: TypeRef, span: SourceSpan) -> Result<i64, Stop> {
         const declared: EnumType* = this.layout.type_of(t).as_enum();
-        const wanted: TrueValue = Machine::true_value(number, span)?;
+        const kind: IntegerKind = this.integer_of(this.layout.arena.enum_tag_type(declared), span)?;
+        const wanted: u128 = match (number) {
+            Scalar::Integer(bits, from) if (TrueValue::of(kind, kind.converted(from, bits)) == TrueValue::of(from, bits)) => { kind.converted(from, bits) }
+            _ => { return Result::Err(Machine::violation("an enum made of a number no variant has for its tag", span)); }
+        };
+        // Most tags are the variant's own number.
+        if (wanted < declared.variants.length() as u128 && Machine::tag_bits(declared, wanted as i64, kind) == wanted) { return Result::Ok(wanted as i64); }
         for (mut i: i64 = 0; i < declared.variants.length(); i++) {
-            const tag: TrueValue = Machine::true_value(this.tag(i, t, this.layout.arena.enum_tag_type(declared), span)?, span)?;
-            if (tag == wanted) { return Result::Ok(i); }
+            if (Machine::tag_bits(declared, i, kind) == wanted) { return Result::Ok(i); }
         }
         return Result::Err(Machine::violation("an enum made of a number no variant has for its tag", span));
-    }
-
-    /// The scalar an enum value of the variant `variant` holds first.
-    static variant_number(variant: i64) -> Scalar { return Scalar::Integer(variant as u128, IntegerKind::new(64, false)); }
-
-    /// Before an address is handed on as one of nothing in particular, the
-    /// block it is in learns what is kept there.  A byte says nothing: it is
-    /// what a block no one has used yet is spelled as.
-    forget_pointee(mut &this, address: Scalar, from: TypeRef, to: TypeRef) -> void {
-        if (this.layout.kind_of(this.layout.pointee(to)) != TypeKind::Void) { return; }
-        const kept: TypeRef = this.layout.pointee(from);
-        match (this.layout.integer_kind(kept)) {
-            Option::Some(kind) if (kind.width == 8) => { return; }
-            _ => { }
-        }
-        match (address) {
-            Scalar::Pointer(target) if (!target.is_null() && this.layout.kind_of(kept) != TypeKind::Void) => { this.shape_as_pointed(target, from); }
-            _ => { }
-        }
     }
 
     // ---- Operators ----
@@ -100,7 +90,6 @@ implement struct Machine {
             return Result::Ok(Computed::truth(same == (operation == BinaryOperation::StringEqual)));
         }
         match (left) {
-            Scalar::AddressInteger(_, _) => { return this.address_integer_binary(operation, left, right, result, span); }
             Scalar::Integer(left_bits, left_kind) => {
                 return match (right) {
                     Scalar::Integer(right_bits, right_kind) => {
@@ -109,7 +98,6 @@ implement struct Machine {
                             Result::Err(why) => { Result::Err(Machine::violation(why, span)) }
                         }
                     }
-                    Scalar::AddressInteger(_, _) => { this.address_integer_binary(operation, left, right, result, span) }
                     _ => { Result::Err(Machine::violation("an integer operator with a right operand that is no integer", span)) }
                 };
             }
@@ -129,24 +117,6 @@ implement struct Machine {
                     Scalar::Float(y, _) => { Machine::float_binary(operation, x, y, kind, span) }
                     _ => { Result::Err(Machine::violation("a float operator with a right operand that is no float", span)) }
                 };
-            }
-            Scalar::Function(first) => {
-                match (right) {
-                    Scalar::Function(second) if (operation == BinaryOperation::Equal)    => { return Result::Ok(Computed::truth(first == second)); }
-                    Scalar::Function(second) if (operation == BinaryOperation::NotEqual) => { return Result::Ok(Computed::truth(first != second)); }
-                    // A function is never a closure's body.
-                    Scalar::Lambda(_) if (operation == BinaryOperation::Equal || operation == BinaryOperation::NotEqual) => { return Result::Ok(Computed::truth(operation == BinaryOperation::NotEqual)); }
-                    _ => { return Result::Err(Machine::not_covered("this operator on functions", span)); }
-                }
-            }
-            Scalar::Lambda(first) => {
-                match (right) {
-                    Scalar::Lambda(second) if (operation == BinaryOperation::Equal)    => { return Result::Ok(Computed::truth(first == second)); }
-                    Scalar::Lambda(second) if (operation == BinaryOperation::NotEqual) => { return Result::Ok(Computed::truth(first != second)); }
-                    // A function is never a closure's body.
-                    Scalar::Function(_) if (operation == BinaryOperation::Equal || operation == BinaryOperation::NotEqual) => { return Result::Ok(Computed::truth(operation == BinaryOperation::NotEqual)); }
-                    _ => { return Result::Err(Machine::not_covered("this operator on functions", span)); }
-                }
             }
             _ => { return Result::Err(Machine::not_covered("an operator on this kind of value", span)); }
         }
@@ -173,6 +143,7 @@ implement struct Machine {
             BinaryOperation::Subtract     => { FloatOperation::Subtract }
             BinaryOperation::Multiply     => { FloatOperation::Multiply }
             BinaryOperation::Divide       => { FloatOperation::Divide }
+            BinaryOperation::Remainder    => { FloatOperation::Remainder }
             _ => { return Result::Err(Machine::not_covered("this operator on floats", span)); }
         };
         return Result::Ok(Computed::of(Scalar::Float(FloatValue::arithmetic(arithmetic, x, y, kind), kind)));
@@ -196,7 +167,6 @@ implement struct Machine {
                 if (operation == UnaryOperation::Negate) { return Result::Ok(Computed::of(Scalar::Float(-number, width))); }
                 return Result::Err(Machine::not_covered("this prefix operator on a float", span));
             }
-            Scalar::AddressInteger(_, _) => { return Result::Err(Machine::not_covered("a prefix operator on an integer made from an address", span)); }
             _ => { return Result::Err(Machine::not_covered("a prefix operator on this kind of value", span)); }
         }
     }
@@ -209,27 +179,24 @@ implement struct Machine {
                            span: SourceSpan) -> Result<Computed, Stop> {
         match (right) {
             Scalar::Pointer(q) => {
-                // Where two allocations lie says nothing a program may rely on.
-                const ordered: boolean = p.allocation == q.allocation;
                 return match (operation) {
-                    BinaryOperation::Less         if (ordered) => { Result::Ok(Computed::truth(p.offset < q.offset)) }
-                    BinaryOperation::LessEqual    if (ordered) => { Result::Ok(Computed::truth(p.offset <= q.offset)) }
-                    BinaryOperation::Greater      if (ordered) => { Result::Ok(Computed::truth(q.offset < p.offset)) }
-                    BinaryOperation::GreaterEqual if (ordered) => { Result::Ok(Computed::truth(q.offset <= p.offset)) }
-                    BinaryOperation::Equal    => { Result::Ok(Computed::truth(p == q)) }
-                    BinaryOperation::NotEqual => { Result::Ok(Computed::truth(p != q)) }
-                    _ => { Result::Err(Machine::not_covered("an ordering comparison of pointers into two allocations", span)) }
+                    BinaryOperation::Less         => { Result::Ok(Computed::truth(p.at < q.at)) }
+                    BinaryOperation::LessEqual    => { Result::Ok(Computed::truth(p.at <= q.at)) }
+                    BinaryOperation::Greater      => { Result::Ok(Computed::truth(p.at > q.at)) }
+                    BinaryOperation::GreaterEqual => { Result::Ok(Computed::truth(p.at >= q.at)) }
+                    BinaryOperation::Equal        => { Result::Ok(Computed::truth(p.at == q.at)) }
+                    BinaryOperation::NotEqual     => { Result::Ok(Computed::truth(p.at != q.at)) }
+                    _ => { Result::Err(Machine::not_covered("this operator on two pointers", span)) }
                 };
             }
             Scalar::Integer(bits, kind) => {
                 const count: i64 = TrueValue::of(kind, bits).signed_value();
                 const element: TypeRef = this.layout.pointee(left_type);
                 if (!element.is_valid()) { return Result::Err(Machine::not_covered("arithmetic on this kind of pointer", span)); }
-                const cells: i64 = this.layout.cells(element);
-                if (!p.is_null()) { this.shape(p, element); }
+                const each: i64 = this.layout.bytes(element);
                 return match (operation) {
-                    BinaryOperation::Advance => { Result::Ok(Computed::of(Scalar::Pointer(p + count * cells))) }
-                    BinaryOperation::Retreat => { Result::Ok(Computed::of(Scalar::Pointer(p + (0 - count * cells)))) }
+                    BinaryOperation::Advance => { Result::Ok(Computed::of(Scalar::Pointer(p.advanced(count * each)))) }
+                    BinaryOperation::Retreat => { Result::Ok(Computed::of(Scalar::Pointer(p.advanced(0 - count * each)))) }
                     _ => { Result::Err(Machine::not_covered("this operator on a pointer and an integer", span)) }
                 };
             }
@@ -237,113 +204,14 @@ implement struct Machine {
         }
     }
 
-    /// An operator with an integer made from an address on either side
-    /// (tools/CryoSmith/INTERPRETER.md section 4.1).  Its answer depends
-    /// only on byte offsets: an integer moved within its allocation keeps
-    /// it; two from one allocation compare by offset and subtract to their
-    /// distance; a modulus by a power of two up to its allocation's
-    /// alignment, or a mask one below such a power, reads the offset's low
-    /// bits; one is never equal to 0, nor to one from another allocation
-    /// unless either is at its allocation's end.  Anything whose answer
-    /// would depend on the made-up base is not covered.
-    private address_integer_binary(&this, operation: BinaryOperation, left: Scalar, right: Scalar, result: TypeRef,
-                                   span: SourceSpan) -> Result<Computed, Stop> {
-        const left_origin: Option<Provenance> = this.live_provenance(left, span)?;
-        const right_origin: Option<Provenance> = this.live_provenance(right, span)?;
-        const by_identity: boolean = operation == BinaryOperation::Equal || operation == BinaryOperation::NotEqual;
-        if (left_origin.is_some() && right_origin.is_some()) {
-            const p: Provenance = left_origin.unwrap();
-            const q: Provenance = right_origin.unwrap();
-            // The end of one compiled allocation may be the start of the
-            // next, so only two from one allocation, or two from different
-            // ones neither at its end, have a known equality.
-            const apart: boolean = p.allocation != q.allocation;
-            const at_an_end: boolean = p.offset == this.memory.allocation(p.allocation).bytes
-                || q.offset == this.memory.allocation(q.allocation).bytes;
-            if (by_identity && !(apart && at_an_end)) {
-                const same: boolean = !apart && p.offset == q.offset;
-                return Result::Ok(Computed::truth(same == (operation == BinaryOperation::Equal)));
-            }
-            if (apart) {
-                return Result::Err(Stop::not_covered(f"`{operation.spelling()}` between integers made from addresses in two allocations", span));
-            }
-            match (operation) {
-                BinaryOperation::Less         => { return Result::Ok(Computed::truth(p.offset < q.offset)); }
-                BinaryOperation::LessEqual    => { return Result::Ok(Computed::truth(p.offset <= q.offset)); }
-                BinaryOperation::Greater      => { return Result::Ok(Computed::truth(p.offset > q.offset)); }
-                BinaryOperation::GreaterEqual => { return Result::Ok(Computed::truth(p.offset >= q.offset)); }
-                BinaryOperation::Subtract     => {
-                    match (this.layout.integer_kind(result)) {
-                        Option::Some(kind) => { return Result::Ok(Computed::of(Scalar::Integer(kind.reduce((p.offset - q.offset) as u128), kind))); }
-                        Option::None => { }
-                    }
-                }
-                _ => { }
-            }
-            return Result::Err(Stop::not_covered(f"`{operation.spelling()}` between integers made from addresses", span));
-        }
-        const from_left: boolean = left_origin.is_some();
-        const origin: Provenance = if (from_left) { left_origin.unwrap() } else { right_origin.unwrap() };
-        const plain: Scalar = if (from_left) { right } else { left };
-        const value: TrueValue = match (plain) {
-            Scalar::Integer(bits, kind) => { TrueValue::of(kind, bits) }
-            _ => { return Result::Err(Machine::violation("an integer operator with an operand that is no integer", span)); }
-        };
-        if (by_identity) {
-            if (value.magnitude != 0) {
-                return Result::Err(Stop::not_covered(f"`{operation.spelling()}` between an integer made from an address and an integer other than 0", span));
-            }
-            return Result::Ok(Computed::truth(operation == BinaryOperation::NotEqual));
-        }
-        const kind: IntegerKind = match (this.layout.integer_kind(result)) {
-            Option::Some(k) => { k }
-            Option::None => { return Result::Err(Machine::violation("integer arithmetic whose type is no integer", span)); }
-        };
-        if (operation == BinaryOperation::Add || (operation == BinaryOperation::Subtract && from_left)) {
-            const moved: i64 = if (operation == BinaryOperation::Add) { origin.offset + value.signed_value() } else { origin.offset - value.signed_value() };
-            if (moved < 0 || moved > this.memory.allocation(origin.allocation).bytes) {
-                return Result::Err(Machine::not_covered("an integer made from an address moved outside its allocation", span));
-            }
-            return Result::Ok(Computed::of(Scalar::AddressInteger(Provenance { allocation: origin.allocation, offset: moved }, kind)));
-        }
-        // A compiled allocation is as aligned as its element's type, and no
-        // more is promised: below that alignment the low bits of the
-        // integer are the offset's, whatever the base.
-        const limit: u128 = this.layout.alignment(this.memory.allocation(origin.allocation).element.element_type) as u128;
-        if (!value.negative && operation == BinaryOperation::Remainder && from_left
-                && value.magnitude > 0 && value.magnitude <= limit && (value.magnitude & (value.magnitude - 1)) == 0) {
-            return Result::Ok(Computed::of(Scalar::Integer(kind.reduce((origin.offset as u128) % value.magnitude), kind)));
-        }
-        if (!value.negative && operation == BinaryOperation::And
-                && value.magnitude < limit && (value.magnitude & (value.magnitude + 1)) == 0) {
-            return Result::Ok(Computed::of(Scalar::Integer(kind.reduce((origin.offset as u128) & value.magnitude), kind)));
-        }
-        return Result::Err(Stop::not_covered(f"`{operation.spelling()}` on an integer made from an address", span));
-    }
-
-    /// The allocation and offset an integer made from an address keeps, or
-    /// none for any other value.  Such an integer whose allocation has
-    /// ended is not covered by any operation: a compiled program may have
-    /// given its address to a new allocation, which the numbering never
-    /// does.
-    private live_provenance(&this, value: Scalar, span: SourceSpan) -> Result<Option<Provenance>, Stop> {
-        return match (value) {
-            Scalar::AddressInteger(origin, _) => {
-                if (!this.memory.is_live(origin.allocation)) {
-                    return Result::Err(Machine::not_covered("an integer made from an address whose allocation has ended", span));
-                }
-                Result::Ok(Option::Some(origin))
-            }
-            _ => { Result::Ok(Option::None) }
-        };
-    }
-
     // ---- Conversions ----
 
-    /// `value as to`, `value` a scalar of type `from`.  Between integers:
+    /// `value as to`.  Between integers:
     /// the value's two's-complement bits at the target's width.  A boolean
-    /// is 1 or 0.  Between pointers, references and `string`s: the address.
-    cast(&this, value: Scalar, from: TypeRef, to: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
+    /// is 1 or 0.  Between pointers, references and `string`s: the address,
+    /// which as an integer is its number, and an integer as an address the
+    /// place of that number, in whatever allocation holds it now.
+    cast(&this, value: Scalar, to: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
         const target: Option<IntegerKind> = this.layout.integer_kind(to);
         match (value) {
             Scalar::Integer(bits, kind) => {
@@ -353,18 +221,10 @@ implement struct Machine {
                 }
                 if (this.layout.kind_of(to) == TypeKind::Bool) { return Result::Ok(Scalar::Boolean(bits != 0)); }
                 match (this.layout.float_kind(to)) {
-                    Option::Some(width) => {
-                        return match (FloatValue::from_integer(kind, bits, width)) {
-                            Option::Some(number) => { Result::Ok(Scalar::Float(number, width)) }
-                            Option::None => { Result::Err(Machine::not_covered("a cast to a float of an integer wider than 64 bits", span)) }
-                        };
-                    }
-                    Option::None => { }
+                    Option::Some(width) => { return Result::Ok(Scalar::Float(FloatValue::from_integer(kind, bits, width), width)); }
+                    Option::None        => { }
                 }
-                if (this.layout.is_address(to)) {
-                    if (bits == 0) { return Result::Ok(Scalar::Pointer(Address::null())); }
-                    return Result::Err(Machine::not_covered("a cast to an address of an integer not made from one", span));
-                }
+                if (this.layout.is_address(to)) { return Result::Ok(Scalar::Pointer(this.memory.settled(Address::outside(bits as u64)))); }
                 return Result::Err(Machine::not_covered("a cast of an integer to this type", span));
             }
             Scalar::Boolean(b) => {
@@ -373,8 +233,12 @@ implement struct Machine {
                     Option::None    => { Result::Ok(value) }
                 };
             }
-            Scalar::Pointer(_)           => { return this.address_integer_cast(value, from, to, span); }
-            Scalar::AddressInteger(_, _) => { return this.address_integer_cast(value, from, to, span); }
+            Scalar::Pointer(address) => {
+                return match (target) {
+                    Option::Some(t) => { Result::Ok(Scalar::Integer(t.reduce(address.at), t)) }
+                    Option::None    => { Result::Ok(value) }
+                };
+            }
             Scalar::Float(number, _) => {
                 match (target) {
                     Option::Some(t) => {
@@ -391,71 +255,6 @@ implement struct Machine {
                 };
             }
             _ => { return Result::Ok(value); }
-        }
-    }
-
-    /// `value`, of type `from`, as the type `to` where an address becomes
-    /// an integer or an integer made from one changes type
-    /// (tools/CryoSmith/INTERPRETER.md section 4.1).  An address becomes
-    /// its byte offset in its allocation, kept with the allocation, at an
-    /// integer type at least as wide as an address; null becomes 0.  Such
-    /// an integer widens keeping its allocation, and becomes the address
-    /// of the cell starting at its offset again, found in the allocation
-    /// it kept.
-    private address_integer_cast(&this, value: Scalar, from: TypeRef, to: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
-        const target: Option<IntegerKind> = this.layout.integer_kind(to);
-        const kept: Option<Provenance> = this.live_provenance(value, span)?;
-        match (value) {
-            Scalar::Pointer(address) => {
-                const kind: IntegerKind = match (target) {
-                    Option::Some(k) => { k }
-                    Option::None => { return Result::Ok(value); }
-                };
-                if (address.is_null()) { return Result::Ok(Scalar::Integer(0, kind)); }
-                if ((kind.width as i64) < this.layout.bytes(from) * 8) {
-                    return Result::Err(Machine::not_covered("a cast of an address to an integer narrower than an address", span));
-                }
-                const offset: i64 = match (this.byte_offset(address)) {
-                    Option::Some(b) => { b }
-                    Option::None => { return Result::Err(Machine::not_covered("a cast to an integer of an address inside an enum's payload, an optional or a union", span)); }
-                };
-                if (offset < 0 || offset > this.memory.allocation(address.allocation).bytes) {
-                    return Result::Err(Machine::not_covered("a cast to an integer of an address outside its allocation", span));
-                }
-                return Result::Ok(Scalar::AddressInteger(Provenance { allocation: address.allocation, offset: offset }, kind));
-            }
-            Scalar::AddressInteger(_, kind) => {
-                const origin: Provenance = kept.unwrap();
-                match (target) {
-                    Option::Some(t) => {
-                        if (t.width < kind.width) {
-                            return Result::Err(Machine::not_covered("a narrowing cast of an integer made from an address", span));
-                        }
-                        return Result::Ok(Scalar::AddressInteger(origin, t));
-                    }
-                    Option::None => { }
-                }
-                if (!this.layout.is_address(to)) {
-                    return Result::Err(Machine::not_covered("a cast of an integer made from an address to this type", span));
-                }
-                if (origin.offset == 0) { return Result::Ok(Scalar::Pointer(Address::at(origin.allocation, 0))); }
-                const element: Element = this.memory.allocation(origin.allocation).element;
-                if (element.cells > 0 && element.bytes > 0) {
-                    const inside: i64 = origin.offset % element.bytes;
-                    for (mut cell: i64 = 0; cell < element.cells; cell++) {
-                        match (this.layout.cell_bytes(element.element_type, cell)) {
-                            Option::Some(b) => {
-                                if (b == inside) {
-                                    return Result::Ok(Scalar::Pointer(Address::at(origin.allocation, (origin.offset / element.bytes) * element.cells + cell)));
-                                }
-                            }
-                            Option::None => { }
-                        }
-                    }
-                }
-                return Result::Err(Machine::not_covered("a cast to an address of an integer at no cell's start in its allocation", span));
-            }
-            _ => { return Result::Err(Machine::violation("an address cast of a value that is no address", span)); }
         }
     }
 }

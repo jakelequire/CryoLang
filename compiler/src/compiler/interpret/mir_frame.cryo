@@ -7,14 +7,14 @@ import compiler::diag::{ SourceSpan };
 import compiler::thir::{ BinaryOperation, BodyOwner, IntegerKind, IntegerOperation, TrueValue };
 import compiler::typeck::{ CompilationContext, Conversion };
 import compiler::interpret::{
-    AccessFault, Address, AllocationKind, Cell, Computed, FloatValue, Layout, Located, Machine, MachineArgument, MirArgument, MirInterpreter, MirValue, Scalar,
-    Stop,
+    AccessFault, Address, AllocationKind, ByteRun, Bytes, Computed, FloatValue, Located, Machine, MachineArgument, Meaning, MirArgument, MirInterpreter, MirValue, Scalar,
+    ScalarForm, Stop,
 };
 import compiler::mir::{
     ConversionStep, MirAggregateKind, MirAssert, MirBlock, MirBlockId, MirBody, MirCall, MirCallee, MirCheck, MirConstant, MirConstantValue, MirDrop,
     MirInstance, MirLocalId, MirOperand, MirPlace, MirProjection, MirRvalue, MirStatementKind, MirSwitch, MirTerminatorKind, MirUnwind, TableMethod, UsedCallee,
 };
-import compiler::types::{ DeclarationIndex, TypeKind, TypeRef };
+import compiler::types::{ DeclarationIndex, Type, TypeKind, TypeRef };
 import compiler::names::{ DefId, IntrinsicKind };
 import std::collections::string::{ String };
 import std::core::mem;
@@ -25,7 +25,7 @@ type struct MirFrame {
     instance:    MirInstance*;
     body:        MirBody*;
     /// The allocation of each local, and none for one without storage.
-    storage:     [Option<i64>];
+    storage:     [Option<Address>];
     /// What a variadic call passed past the parameters.
     rest:        [MachineArgument];
     /// The panic being unwound, while one is.
@@ -62,14 +62,14 @@ type struct MirFrame {
     leave(mut &this) -> void {
         for (mut i: i64 = this.storage.length() - 1; i >= 0; i--) {
             match (this.storage[i]) {
-                Option::Some(allocation) => { this.machine.memory.end(allocation); }
-                Option::None             => { }
+                Option::Some(place) => { this.machine.memory.end(place.allocation); }
+                Option::None        => { }
             }
         }
     }
 
-    private storage_for(mut &this, local: i64) -> i64 {
-        return this.machine.allocate(this.instance.local_type(MirLocalId { index: local as u32 }), AllocationKind::Stack).allocation;
+    private storage_for(mut &this, local: i64) -> Address {
+        return this.machine.allocate(this.instance.local_type(MirLocalId { index: local as u32 }), AllocationKind::Stack);
     }
 
     /// Run the body, its parameters given `arguments`, to its result.
@@ -78,6 +78,7 @@ type struct MirFrame {
             BodyOwner::Release(_) => { this.released_at = Option::Some(span); }
             _                     => { }
         }
+        this.machine.has_storage(span)?;
         const declared: i64 = this.body.argument_count as i64;
         for (mut i: i64 = declared; i < arguments.length(); i++) {
             match (&arguments[i].value) {
@@ -86,7 +87,8 @@ type struct MirFrame {
             }
         }
         for (mut i: i64 = 0; i < declared; i++) {
-            this.interpreter.store(this.local(MirLocalId { index: (i + 1) as u32 }, span)?, &arguments[i].value, span)?;
+            const parameter: MirLocalId = MirLocalId { index: (i + 1) as u32 };
+            this.interpreter.store(this.local(parameter, span)?, &arguments[i].value, this.instance.local_type(parameter), span)?;
         }
         mut current: MirBlockId = MirBlockId { index: 0 };
         while (true) {
@@ -110,7 +112,7 @@ type struct MirFrame {
 
     private local(&this, id: MirLocalId, span: SourceSpan) -> Result<Address, Stop> {
         return match (this.storage[id.index as i64]) {
-            Option::Some(allocation) => { Result::Ok(Address::at(allocation, 0)) }
+            Option::Some(place) => { Result::Ok(place) }
             Option::None => { Result::Err(Machine::violation("a use of a local whose storage has not started, or has ended", span)) }
         };
     }
@@ -125,18 +127,18 @@ type struct MirFrame {
                 MirProjection::Field(field) => {
                     match (variant) {
                         Option::Some(chosen) => {
-                            at += this.machine.layout.payload_offset(held, chosen, field);
+                            at = at.advanced(this.machine.layout.payload_offset(held, chosen, field));
                             held = this.machine.layout.payload_type(held, chosen, field);
                         }
                         Option::None => {
-                            at += this.machine.layout.field_offset(held, field);
+                            at = at.advanced(this.machine.layout.field_offset(held, field));
                             held = this.machine.layout.field_type(held, field);
                         }
                     }
                     variant = Option::None;
                 }
                 MirProjection::Downcast(chosen) => {
-                    if (this.machine.variant_of(at, span)? != chosen) {
+                    if (this.machine.variant_of(at, held, span)? != chosen) {
                         return Result::Err(Machine::violation("an enum read as a variant it does not hold", span));
                     }
                     variant = Option::Some(chosen);
@@ -145,24 +147,20 @@ type struct MirFrame {
                     const target: TypeRef = this.machine.layout.arena.pointee_of(held);
                     // A slice's reference is laid out as the slice itself.
                     if (!this.machine.layout.is_slice_reference(held)) {
-                        at = match (this.machine.load(at, span)?) {
-                            Scalar::Pointer(address) => { this.machine.reach(address, target, span)? }
-                            _ => { return Result::Err(Machine::violation("a dereference of a value that is no address", span)); }
-                        };
+                        at = this.machine.load_address(at, span)?;
+                        if (at.is_null()) { return Result::Err(Machine::fault(AccessFault::NullAddress, span)); }
                     }
                     held = target;
                 }
                 MirProjection::Index(index) => {
-                    const position: i64 = match (this.machine.load(this.local(index, span)?, span)?) {
-                        Scalar::Integer(bits, _) => { bits as i64 }
-                        value => { return Result::Err(Machine::no_integer_bits(value, "an index that is no integer", span)); }
-                    };
+                    const kind: IntegerKind = this.machine.integer_of(this.instance.local_type(index), span)?;
+                    const position: i64 = this.machine.load_integer(this.local(index, span)?, kind, span)? as i64;
                     held = this.machine.layout.type_of(held).as_array().element;
-                    at += position * this.machine.layout.cells(held);
+                    at = at.advanced(position * this.machine.layout.bytes(held));
                 }
                 MirProjection::ConstantIndex(index) => {
                     held = this.machine.layout.type_of(held).as_array().element;
-                    at += index as i64 * this.machine.layout.cells(held);
+                    at = at.advanced(index as i64 * this.machine.layout.bytes(held));
                 }
             }
         }
@@ -172,10 +170,13 @@ type struct MirFrame {
     // ---- Values ----
 
     private read(&this, from: &Located, span: SourceSpan) -> Result<MirValue, Stop> {
-        const cells: i64 = this.machine.layout.cells(from.held);
-        if (cells == 0) { return Result::Ok(MirValue::Nothing); }
-        if (!this.machine.layout.is_aggregate(from.held)) { return Result::Ok(MirValue::One(this.machine.load(from.address, span)?)); }
-        return match (this.machine.memory.run(from.address, cells)) {
+        const bytes: i64 = this.machine.layout.bytes(from.held);
+        if (bytes == 0) { return Result::Ok(MirValue::Nothing); }
+        match (this.machine.layout.form(from.held)) {
+            Option::Some(form) => { return Result::Ok(MirValue::One(this.machine.load(from.address, form, span)?)); }
+            Option::None       => { }
+        }
+        return match (this.machine.memory.taken(from.address, bytes)) {
             Result::Ok(found)  => { Result::Ok(MirValue::Run(found)) }
             Result::Err(fault) => { Result::Err(Machine::fault(fault, span)) }
         };
@@ -190,18 +191,18 @@ type struct MirFrame {
             }
             MirOperand::Move(place) => {
                 const from: Located = this.place(&place, span)?;
-                const cells: i64 = this.machine.layout.cells(from.held);
+                const bytes: i64 = this.machine.layout.bytes(from.held);
                 const value: MirValue = this.read(&from, span)?;
-                if (cells > 0 && !this.machine.memory.holds_any(from.address, cells)) {
-                    return Result::Err(Machine::fault(AccessFault::Moved, span));
+                if (bytes > 0) {
+                    if (!this.machine.holds_any(from.address, bytes, span)?) { return Result::Err(Machine::fault(AccessFault::Moved, span)); }
+                    this.machine.memory.run(from.address).mark_moved(bytes);
                 }
-                this.machine.memory.mark_moved(from.address, cells);
                 return Result::Ok(value);
             }
             MirOperand::Take(place) => {
                 const from: Located = this.place(&place, span)?;
                 const value: MirValue = this.read(&from, span)?;
-                if (!this.machine.ctx.is_copy(from.held)) { this.machine.memory.mark_moved(from.address, this.machine.layout.cells(from.held)); }
+                if (!this.machine.ctx.is_copy(from.held)) { this.machine.memory.run(from.address).mark_moved(this.machine.layout.bytes(from.held)); }
                 return Result::Ok(value);
             }
         }
@@ -245,10 +246,11 @@ type struct MirFrame {
             MirConstantValue::Boolean(truth)       => { Scalar::Boolean(truth) }
             MirConstantValue::Character(code)      => { Scalar::Integer(code as u128, this.machine.integer_of(held, span)?) }
             MirConstantValue::String(text, length) => { Scalar::Pointer(this.machine.literal(text, length)) }
+            MirConstantValue::Null if (this.machine.layout.kind_of(held) == TypeKind::Object) => { Scalar::Object(Address::null(), Address::null()) }
             MirConstantValue::Null                 => { Scalar::Pointer(Address::null()) }
             MirConstantValue::Unit                 => { return Result::Ok(MirValue::Nothing); }
-            MirConstantValue::Function(named)      => { Scalar::Function(this.instance.entry(named)) }
-            MirConstantValue::Lambda(nested)       => { Scalar::Lambda(this.instance.lambda(nested.index as i64)) }
+            MirConstantValue::Function(named)      => { Scalar::Pointer(this.machine.function_address(this.instance.entry(named))) }
+            MirConstantValue::Lambda(nested)       => { Scalar::Pointer(this.machine.lambda_address(this.instance.lambda(nested.index as i64))) }
             MirConstantValue::Global(definition)   => { Scalar::Pointer(this.interpreter.global(definition, span)?) }
             MirConstantValue::Location(at)         => { Scalar::Pointer(this.machine.location(at.span(), at.inside, span)?) }
         };
@@ -273,7 +275,10 @@ type struct MirFrame {
             }
             MirRvalue::CheckedBinary(operation, left, right) => {
                 const computed: Computed = this.binary(operation, &left, &right, this.machine.layout.field_type(held, 0), span)?;
-                return Result::Ok(MirValue::Run([Cell::holding(computed.value), Cell::holding(Scalar::Boolean(computed.overflow.is_some()))]));
+                const made: Bytes = Bytes::new(this.machine.layout.bytes(held));
+                made.run().write(computed.value);
+                made.run().from(this.machine.layout.field_offset(held, 1)).write(Scalar::Boolean(computed.overflow.is_some()));
+                return Result::Ok(MirValue::Run(made));
             }
             MirRvalue::Convert(operand, conversion) => {
                 mut from: TypeRef = this.instance.type_of_operand(&operand);
@@ -287,14 +292,16 @@ type struct MirFrame {
             }
             MirRvalue::Discriminant(place) => {
                 const owner: Located = this.place(&place, span)?;
-                return Result::Ok(MirValue::One(this.machine.tag(this.machine.variant_of(owner.address, span)?, owner.held, held, span)?));
+                return Result::Ok(MirValue::One(this.machine.tag(this.machine.variant_of(owner.address, owner.held, span)?, owner.held, held, span)?));
             }
             MirRvalue::Aggregate(kind, operands) => { return this.aggregate(kind, &operands, held, span); }
             MirRvalue::Repeat(operand) => {
                 const value: MirValue = this.operand(&operand, span)?;
-                mut cells: [Cell] = [];
-                for (mut i: i64 = 0; i < this.machine.layout.type_of(held).as_array().size; i++) { MirFrame::append(&cells, &value); }
-                return Result::Ok(MirValue::Run(cells));
+                const each: i64 = this.machine.layout.bytes(this.instance.type_of_operand(&operand));
+                const made: Bytes = Bytes::new(this.machine.layout.bytes(held));
+                if (made.count == 0) { return Result::Ok(MirValue::Nothing); }
+                for (mut at: i64 = 0; at < made.count; at += each) { MirFrame::put(made.run().from(at), &value); }
+                return Result::Ok(MirValue::Run(made));
             }
             MirRvalue::SizeOf(measured)  => { return this.count(this.machine.layout.bytes(this.instance.settled(measured)), held, span); }
             MirRvalue::AlignOf(measured) => { return this.count(this.machine.layout.alignment(this.instance.settled(measured)), held, span); }
@@ -327,36 +334,31 @@ type struct MirFrame {
                 return match (conversion) {
                     Conversion::Object => {
                         match (scalar) {
-                            Scalar::Pointer(address) => { Result::Ok(MirValue::One(Scalar::Object(address, this.machine.layout.arena.pointee_of(from)))) }
+                            Scalar::Pointer(address) => { Result::Ok(MirValue::One(Scalar::Object(address, this.machine.table_address(this.machine.layout.arena.pointee_of(from))))) }
                             _ => { Result::Err(Machine::violation("a trait object made of a value that is no address", span)) }
                         }
                     }
                     Conversion::ObjectAddress => {
                         match (scalar) {
                             Scalar::Object(address, _) => { Result::Ok(MirValue::One(Scalar::Pointer(address))) }
-                            // A raw object that is null has no table.
-                            Scalar::Pointer(address) if (address.is_null()) => { Result::Ok(value) }
                             _ => { Result::Err(Machine::violation("a trait object's address asked of a value that is none", span)) }
                         }
                     }
-                    Conversion::IntegerToEnum => { Result::Ok(MirValue::Run([MirFrame::variant_cell(this.machine.variant_tagged(scalar, to, span)?)])) }
-                    Conversion::Address       => {
-                        const layout: &Layout = &this.machine.layout;
-                        if (layout.kind_of(layout.pointee(from)) == TypeKind::Object && layout.kind_of(layout.pointee(to)) == TypeKind::Pointer) {
-                            return Result::Err(Machine::not_covered("a trait object read as the two words it is made of", span));
-                        }
-                        this.machine.forget_pointee(scalar, from, to);
-                        Result::Ok(MirValue::One(this.machine.cast(scalar, from, to, span)?))
+                    Conversion::IntegerToEnum => {
+                        const made: Bytes = Bytes::new(this.machine.layout.bytes(to));
+                        made.run().write(this.tag_of(this.machine.variant_tagged(scalar, to, span)?, to, span)?);
+                        Result::Ok(MirValue::Run(made))
                     }
-                    _ => { Result::Ok(MirValue::One(this.machine.cast(scalar, from, to, span)?)) }
+                    _ => { Result::Ok(MirValue::One(this.machine.cast(scalar, to, span)?)) }
                 };
             }
-            MirValue::Run(cells) => {
+            MirValue::Run(whole) => {
                 match (conversion) {
                     Conversion::EnumToInteger => {
-                        return match (cells[0].value) {
-                            Scalar::Integer(variant, _) => { Result::Ok(MirValue::One(this.machine.tag(variant as i64, from, to, span)?)) }
-                            _ => { Result::Err(Machine::violation("an enum value whose variant cell holds no variant number", span)) }
+                        const tag: ScalarForm = ScalarForm::Integer(this.machine.integer_of(this.tag_type(from), span)?);
+                        return match (whole.run().read(tag)) {
+                            Result::Ok(number) => { Result::Ok(MirValue::One(this.machine.tag(this.machine.variant_tagged(number, from, span)?, from, to, span)?)) }
+                            Result::Err(fault) => { Result::Err(Machine::fault(fault, span)) }
                         };
                     }
                     _ => { }
@@ -370,32 +372,51 @@ type struct MirFrame {
         return Result::Ok(value);
     }
 
-    private static variant_cell(variant: i64) -> Cell {
-        return Cell::holding(Machine::variant_number(variant));
+    /// The type of the tag of the enum type `owner`.
+    private tag_type(&this, owner: TypeRef) -> TypeRef {
+        return this.machine.layout.arena.enum_tag_type(this.machine.layout.type_of(owner).as_enum());
     }
 
-    private static append(cells: mut &[Cell], value: &MirValue) -> void {
+    /// The tag that a value of the enum type `owner` holding `variant` has.
+    private tag_of(&this, variant: i64, owner: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
+        return this.machine.tag(variant, owner, this.tag_type(owner), span);
+    }
+
+    /// Put `value` in the bytes `place` starts.
+    private static put(place: ByteRun, value: &MirValue) -> void {
         match (value) {
             MirValue::Nothing     => { }
-            MirValue::One(scalar) => { cells.push(Cell::holding(scalar)); }
-            MirValue::Run(more)   => { for (mut i: i64 = 0; i < more.length(); i++) { cells.push(more[i]); } }
+            MirValue::One(scalar) => { place.write(scalar); }
+            MirValue::Run(whole)  => {
+                const source: ByteRun = whole.run();
+                place.copy_from(&source, whole.count);
+            }
         }
     }
 
-    /// An aggregate of type `held` made of `operands`.
+    /// An aggregate of type `held` made of `operands`.  What they leave of
+    /// the whole holds nothing: the space between them, and what a smaller
+    /// variant or member does not reach.
     private aggregate(mut &this, kind: MirAggregateKind, operands: &[MirOperand], held: TypeRef, span: SourceSpan) -> Result<MirValue, Stop> {
-        mut cells: [Cell] = [];
+        const made: Bytes = Bytes::new(this.machine.layout.bytes(held));
         match (kind) {
-            MirAggregateKind::Variant(variant) => { cells.push(MirFrame::variant_cell(variant)); }
+            MirAggregateKind::Variant(variant) => { made.run().write(this.tag_of(variant, held, span)?); }
             _ => { }
         }
+        const owner: Type* = this.machine.layout.type_of(held);
+        const is_array: boolean = owner.kind == TypeKind::Array;
+        const each: i64 = if (is_array) { this.machine.layout.bytes(owner.as_array().element) } else { 0 };
         for (mut i: i64 = 0; i < operands.length(); i++) {
             const part: MirValue = this.operand(&operands[i], span)?;
-            MirFrame::append(&cells, &part);
+            const offset: i64 = match (kind) {
+                MirAggregateKind::Variant(variant)       => { this.machine.layout.payload_offset(held, variant, i) }
+                MirAggregateKind::UnionField(_)          => { 0 }
+                MirAggregateKind::Whole if (is_array)    => { i * each }
+                MirAggregateKind::Whole                  => { this.machine.layout.field_offset(held, i) }
+            };
+            MirFrame::put(made.run().from(offset), &part);
         }
-        // What a smaller variant or member leaves of the whole holds nothing.
-        while (cells.length() < this.machine.layout.cells(held)) { cells.push(Cell::uninitialised()); }
-        return Result::Ok(if (cells.is_empty()) { MirValue::Nothing } else { MirValue::Run(cells) });
+        return Result::Ok(if (made.count == 0) { MirValue::Nothing } else { MirValue::Run(made) });
     }
 
     // ---- Statements ----
@@ -405,15 +426,14 @@ type struct MirFrame {
             MirStatementKind::Assign(place, rvalue) => {
                 const target: Located = this.place(&place, span)?;
                 const value: MirValue = this.rvalue(&rvalue, target.held, span)?;
-                return this.interpreter.store(target.address, &value, span);
+                return this.interpreter.store(target.address, &value, target.held, span);
             }
             MirStatementKind::Displace(local, place) => {
                 const from: Located = this.place(&place, span)?;
-                const cells: i64 = this.machine.layout.cells(from.held);
-                if (this.machine.memory.holds_any(from.address, cells)) {
-                    const fault: AccessFault = this.machine.memory.copy(this.local(local, span)?, from.address, cells);
-                    if (!fault.is_none()) { return Result::Err(Machine::fault(fault, span)); }
-                    this.machine.memory.mark_moved(from.address, cells);
+                const bytes: i64 = this.machine.layout.bytes(from.held);
+                if (bytes > 0 && this.machine.holds_any(from.address, bytes, span)?) {
+                    Machine::checked(this.machine.memory.copy(this.local(local, span)?, from.address, bytes), span)?;
+                    this.machine.memory.run(from.address).mark_moved(bytes);
                 }
             }
             MirStatementKind::StorageLive(local) => {
@@ -430,7 +450,7 @@ type struct MirFrame {
                 mem::swap(&passed, &this.rest);
                 this.machine.begin_arguments(this.local(list, span)?, passed, span)?;
             }
-            MirStatementKind::EndArguments(list) => { this.machine.memory.mark_moved(this.local(list, span)?, 1); }
+            MirStatementKind::EndArguments(list) => { this.machine.end_arguments(this.local(list, span)?, span)?; }
             MirStatementKind::Assembly(_) => { return Result::Err(Machine::not_covered("inline assembly", span)); }
             MirStatementKind::Nop         => { }
         }
@@ -497,7 +517,7 @@ type struct MirFrame {
         const value: u128 = match (this.scalar(&choice.value, span)?) {
             Scalar::Integer(bits, kind) => { wide.converted(kind, bits) }
             Scalar::Boolean(truth)      => { truth as u128 }
-            other => { return Result::Err(Machine::no_integer_bits(other, "a choice by a value that is no number", span)); }
+            _ => { return Result::Err(Machine::violation("a choice by a value that is no number", span)); }
         };
         for (mut i: i64 = 0; i < choice.targets.length(); i++) {
             if (choice.targets[i].value == value) { return Result::Ok(Option::Some(choice.targets[i].block)); }
@@ -577,14 +597,14 @@ type struct MirFrame {
             MirCallee::Allocate   => { this.allocate(&call.arguments, span)? }
             MirCallee::Deallocate => { this.deallocate(&call.arguments, span)? }
         };
-        return this.interpreter.store(target.address, &value, span);
+        return this.interpreter.store(target.address, &value, result, span);
     }
 
     /// Call the function whose address the first argument points at: what a
     /// type parameter that is called stands for.
     private call_pointed_at(mut &this, call: &MirCall, result: TypeRef, span: SourceSpan) -> Result<MirValue, Stop> {
         const called: Scalar = match (this.scalar(&call.arguments[0], span)?) {
-            Scalar::Pointer(address) => { this.machine.load(address, span)? }
+            Scalar::Pointer(address) => { Scalar::Pointer(this.machine.load_address(address, span)?) }
             _ => { return Result::Err(Machine::violation("a function called through a value that is no address", span)); }
         };
         mut arguments: [MirArgument] = this.arguments(&call.arguments, span)?;
@@ -604,12 +624,16 @@ type struct MirFrame {
         match (object) {
             Scalar::Pointer(address) if (this.machine.layout.kind_of(this.machine.layout.pointee(held)) == TypeKind::Object) => {
                 held = this.machine.layout.pointee(held);
-                object = this.machine.load(address, span)?;
+                object = this.machine.load(address, ScalarForm::Object, span)?;
             }
             _ => { }
         }
         return match (object) {
-            Scalar::Object(address, referent) => {
+            Scalar::Object(address, table) => {
+                const referent: TypeRef = match (this.machine.memory.meaning(table)) {
+                    Meaning::Table(held_type) => { held_type }
+                    _ => { return Result::Err(Machine::violation("a trait method called on a value that is no trait object", span)); }
+                };
                 const method: TableMethod = this.interpreter.object_method(held, referent, declaring, slot, span)?;
                 arguments[0] = MirArgument {
                     value: MirValue::One(Scalar::Pointer(address)), argument_type: this.machine.ctx.type_arena.get_pointer_to(referent),
@@ -642,7 +666,7 @@ type struct MirFrame {
         const own: MirInstance* = this.interpreter.replacing("__cryo_alloc");
         if (own != null) { return this.interpreter.call_body(own, this.arguments(operands, span)?, span); }
         const bytes: i64 = this.number(&operands[0], span)?.signed_value();
-        const block: Address = this.machine.memory.allocate_heap(bytes);
+        const block: Address = this.machine.block(bytes, Machine::BLOCK_ALIGNMENT);
         if (block.is_null()) { return Result::Err(Machine::out_of_memory(bytes, span)); }
         return Result::Ok(MirValue::One(Scalar::Pointer(block)));
     }
