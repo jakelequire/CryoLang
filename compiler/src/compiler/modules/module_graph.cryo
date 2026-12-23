@@ -15,7 +15,8 @@ import std::fmt;
 import std::fs::path::{ Path, PathBuf };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
-import std::core::hash::{ Hash };
+import std::core::cmp::{ Eq };
+import std::core::hash::{ Hash, Hasher };
 import compiler::names::intern_table::{ InternTable };
 import compiler::names::symbol_str::{ SymbolStr };
 import compiler::names::decl_name::{ DeclName };
@@ -39,6 +40,59 @@ type enum ModuleOrigin {
     Stdlib;
     Dep;
     Vendor;
+}
+
+/// The path of a source file, as a key.  Two are equal when they differ only
+/// in the case of ASCII letters, in `\` written for `/`, and in the `.`
+/// segments `ModuleGraph::module_spelling` drops.  It is compared and hashed
+/// as it is written, with no text made of it: every name looked up in a body
+/// asks which module its file is.
+private type struct FilePath {
+    written: Str;
+
+    letters(&this) -> FilePathLetters { return FilePathLetters { path: this.written.as_bytes(), at: 0 }; }
+}
+
+/// The bytes of a `FilePath` that tell it from another.
+private type struct FilePathLetters {
+    path: &Slice<u8>;
+    at:   i64;
+
+    next(mut &this) -> Option<u8> {
+        while (this.at > 0 && Path::is_separator(this.path[this.at - 1]) && this.at < this.path.length() && this.path[this.at] == '.'
+                && (this.at + 1 == this.path.length() || Path::is_separator(this.path[this.at + 1]))) {
+            this.at += 2;
+        }
+        if (this.at >= this.path.length()) { return Option::None; }
+        const letter: u8 = this.path[this.at];
+        this.at += 1;
+        return Option::Some(if (letter == '\\') { '/' as u8 } else { letter.to_ascii_lowercase() });
+    }
+}
+
+implement trait Eq for struct FilePath {
+    equals(&this, other: &FilePath) -> boolean {
+        mut left: FilePathLetters = this.letters();
+        mut right: FilePathLetters = other.letters();
+        loop {
+            const letter: Option<u8> = left.next();
+            if (letter != right.next()) { return false; }
+            if (letter.is_none()) { return true; }
+        }
+    }
+}
+
+implement trait Hash for struct FilePath {
+    hash<H>(&this, hasher: mut &H) -> void
+    where H: Hasher {
+        mut letters: FilePathLetters = this.letters();
+        loop {
+            match (letters.next()) {
+                Option::Some(letter) => { hasher.write_u8(letter); }
+                Option::None         => { return; }
+            }
+        }
+    }
 }
 
 /// A module's canonical namespace path - `std::fs`, `compiler::resolver` -
@@ -732,9 +786,9 @@ type struct ModuleGraph {
 private:
     // Module name -> index lookup (SymbolStr.id -> module index)
     name_index: HashMap<ModuleKey, u32, GlobalAllocator, FnvHasher>;
-    /// Each module's position by its file path as `paths_equal_ignore_case`
-    /// compares paths (`path_key`); the first module registered under it.
-    path_index: HashMap<String, u32, GlobalAllocator, FnvHasher>;
+    /// Each module's position by its file; the first module registered under
+    /// it.  Each key views the module's `file_path`.
+    path_index: HashMap<FilePath, u32, GlobalAllocator, FnvHasher>;
     /// The positions of the modules declaring a namespace, by the
     /// namespace's last segment, in the graph's order.  A written path names
     /// only a namespace that ends with the path's own last segment
@@ -800,7 +854,7 @@ public:
             module_ast_buf:   ast_buf,
             module_ast_cap:   initial_cap,
             name_index:       HashMap::<ModuleKey, u32, GlobalAllocator, FnvHasher>::new(),
-            path_index:       HashMap::<String, u32, GlobalAllocator, FnvHasher>::new(),
+            path_index:       HashMap::<FilePath, u32, GlobalAllocator, FnvHasher>::new(),
             leaf_index:       HashMap::<Str, [u32], GlobalAllocator, FnvHasher>::new(),
             module_defs:      HashMap::<ModuleKey, DefId, GlobalAllocator, FnvHasher>::new(),
             def_list:         [],
@@ -816,8 +870,8 @@ public:
     add_module(mut &this, info: ModuleInfo, intern: InternTable*) -> void {
         const idx: u32 = this.modules.length() as u32;
         this.name_index.insert(ModulePath::of(info.name).table_key(), idx);
-        const path_key: String = ModuleGraph::path_key(info.file_path);
-        if (!this.path_index.contains_key(&path_key)) { this.path_index.insert(path_key, idx); }
+        const file: FilePath = FilePath { written: Str::new(info.file_path) };
+        if (!this.path_index.contains_key(&file)) { this.path_index.insert(file, idx); }
         if (info.namespace_name.is_valid()) {
             const positions: mut [u32]* = this.leaf_index.get_or_insert(
                 QualifiedName::leaf_of(intern.resolve(info.namespace_name)), []);
@@ -1482,25 +1536,10 @@ public:
     /// Find a module's index by its file path (case-insensitive), however
     /// its `.` segments are written.  Returns -1 if not found.
     find_module_by_path(&this, path: Str) -> i64 {
-        const key: String = ModuleGraph::path_key(ModuleGraph::module_spelling(path).as_str());
-        return match (this.path_index.get(&key)) {
+        return match (this.path_index.get(&FilePath { written: path })) {
             Option::Some(at) => { at as i64 }
             Option::None     => { -1 }
         };
-    }
-
-    /// `path` as `paths_equal_ignore_case` compares it: ASCII letters
-    /// lower-cased and `\` written `/`, so two paths are equal under that
-    /// comparison exactly when their keys are the same text.
-    static path_key(path: Str) -> String {
-        const bytes: &Slice<u8> = path.as_bytes();
-        mut out: String = String::with_capacity(path.length());
-        for (mut i: i64 = 0; i < path.length(); i++) {
-            mut c: u8 = bytes[i].to_ascii_lowercase();
-            if (c == 92) { c = 47; }
-            out.push_byte(c);
-        }
-        return out;
     }
 
     /// A module file's path with every `.` segment after the first dropped,
