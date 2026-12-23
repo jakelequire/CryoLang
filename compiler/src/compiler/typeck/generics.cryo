@@ -58,6 +58,9 @@ type struct GenericFunction {
     names:       [string];
     /// How many it declares.
     declared_count: i64;
+    /// What those its implementation lends it stand for where they are none
+    /// of `variables`, as what names it says them.
+    lent:        [TypeRef];
     /// How many of them have no default.
     required:    i64;
     /// The types of its parameters, a method's receiver left out, and of its
@@ -163,32 +166,33 @@ implement struct BodyChecker {
         }
         return GenericFunction {
             called: called, definition: item.item.definition, name: this.ctx.resolve_str(item.item.name), declared: item.item.name_span,
-            variables: variables, names: names, declared_count: declared_count, required: required, parameters: parameters, result: result, bounds: bounds, owned: owned,
+            variables: variables, names: names, declared_count: declared_count, lent: [], required: required, parameters: parameters, result: result, bounds: bounds, owned: owned,
             callable: this.ctx.type_resolver.written_callable_bounds(this.program, item, scope, seen), is_method: signature.receiver.is_receiver(), is_implicit: item.item.has_directive("implicit"),
             waits: signature.is_variadic || !result.is_valid(),
         };
     }
 
-    /// Lend `function_`, a method the implementation `holder` writes in
-    /// `scope`, the parameters `lent` of the implementation, which only its
-    /// trait's arguments name: a call binds them as the method's own, and
-    /// holds them to the implementation's bounds on them.  `seen` says what
+    /// Lend `function_`, a method an implementation with the where-clause
+    /// `written` gives, the parameters `lent` of the implementation, which
+    /// only its trait's arguments name: a call binds them as the method's
+    /// own, and holds them to the bounds that name them.  `seen` says what
     /// its other parameters stand for.
-    lend_parameters(&this, function_: mut &GenericFunction, holder: &HirOwner, lent: &[TypeRef], scope: &ResolutionContext, seen: &HeadUnifier) -> void {
+    lend_parameters(&this, function_: mut &GenericFunction, written: &[HeadBound], lent: &[TypeRef], seen: &HeadUnifier) -> void {
         for (mut i: i64 = 0; i < lent.length(); i++) {
             function_.variables.push(lent[i]);
             function_.names.push(this.ctx.type_resolver.message_display(lent[i]));
             function_.required = function_.variables.length();
         }
-        const written: [HeadBound] = this.ctx.type_resolver.written_bounds(this.program, holder, scope);
         for (mut i: i64 = 0; i < written.length(); i++) {
-            if (!lent.contains(&written[i].subject)) { continue; }
+            mut names_lent: boolean = lent.contains(&written[i].subject);
+            for (mut k: i64 = 0; k < written[i].trait_arguments.length(); k++) { names_lent = names_lent || this.names_any(written[i].trait_arguments[k], lent); }
+            if (!names_lent) { continue; }
             mut arguments: [TypeRef] = [];
             mut associated: [TypeRef] = [];
             for (mut k: i64 = 0; k < written[i].trait_arguments.length(); k++) { arguments.push(seen.resolved(written[i].trait_arguments[k])); }
             for (mut k: i64 = 0; k < written[i].associated.length(); k++) { associated.push(seen.resolved(written[i].associated[k])); }
             function_.bounds.push(HeadBound {
-                subject: written[i].subject, definition: written[i].definition, trait_arguments: arguments, associated: associated,
+                subject: seen.resolved(written[i].subject), definition: written[i].definition, trait_arguments: arguments, associated: associated,
                 span: written[i].span, trait_span: written[i].trait_span,
             });
             function_.owned.push("");
@@ -257,7 +261,7 @@ implement struct BodyChecker {
         if (this.type_arguments().count(shown, &this.type_spans(written), function_.required, function_.variables.length(), span)) {
             return TypeArguments::Refused;
         }
-        if (written.length() != function_.variables.length()) { return TypeArguments::Waits; }
+        if (written.length() != function_.variables.length() && written.length() != function_.declared_count) { return TypeArguments::Waits; }
         for (mut i: i64 = 0; i < written.length(); i++) {
             match (&this.owner.type_at(written[i]).kind) {
                 HirTypeKind::Inferred => { given.push(TypeRef::invalid()); continue; }
@@ -268,6 +272,8 @@ implement struct BodyChecker {
             if (!named.is_valid()) { return TypeArguments::Waits; }
             given.push(named);
         }
+        // Those its implementation lends it may be left to inference.
+        while (given.length() < function_.variables.length()) { given.push(TypeRef::invalid()); }
         return TypeArguments::Bound(given);
     }
 
@@ -339,7 +345,6 @@ implement struct BodyChecker {
             }
             this.bind_by_bounds(function_, &bound);
         }
-        if (this.leaves_open(function_, &bound)) { found.unjudged = true; }
         found.bindings.append(&bound.bindings);
         return found;
     }
@@ -380,11 +385,12 @@ implement struct BodyChecker {
     }
 
     /// Bind what the where-clause of `function_` says of the parameters
-    /// bound already: a type one of them is bound to has associated types,
-    /// and is called with a signature.
+    /// bound already: a type one of them is bound to has a trait at the
+    /// arguments one implementation gives it, with associated types, and is
+    /// called with a signature.
     private bind_by_bounds(&this, function_: &GenericFunction, bound: mut &InferCtx) -> void {
         mut known: HeadUnifier = this.with_arguments(function_, &bound.bindings);
-        this.ctx.type_resolver.bind_associated_types(&function_.bounds, &known);
+        this.ctx.type_resolver.bind_by_bounds(&function_.bounds, &known, &this.results.bounds);
         for (mut i: i64 = 0; i < function_.variables.length(); i++) {
             const given: TypeRef = known.bindings.get(function_.variables[i]);
             if (given.is_valid()) { bound.bind_slot(i, given); }
@@ -406,20 +412,6 @@ implement struct BodyChecker {
             }
             bound.unify(this.ctx.type_resolver.reduce_projections(known.resolved(callable[i].signature), false), called);
         }
-    }
-
-    /// Whether a bound on a parameter bound already names one that is not:
-    /// whether its subject has the trait, and so what that one is, is the
-    /// bound's to judge.
-    private leaves_open(&this, function_: &GenericFunction, bound: &InferCtx) -> boolean {
-        const known: HeadUnifier = this.with_arguments(function_, &bound.bindings);
-        for (mut i: i64 = 0; i < function_.bounds.length(); i++) {
-            const clause: &HeadBound = &function_.bounds[i];
-            if (known.is_open(clause.subject)) { continue; }
-            for (mut k: i64 = 0; k < clause.trait_arguments.length(); k++) { if (known.is_open(clause.trait_arguments[k])) { return true; } }
-            for (mut k: i64 = 0; k < clause.associated.length(); k++) { if (known.is_open(clause.associated[k])) { return true; } }
-        }
-        return false;
     }
 
     // ---- A call ----
@@ -450,6 +442,9 @@ implement struct BodyChecker {
                     const is_refused: boolean = !this.is_open && !function_.is_method && this.lacks_only_arrays(arguments, given);
                     return if (is_refused) { TypeArguments::Refused } else { TypeArguments::Waits };
                 }
+                // What one left open would be may be a bound's to say that
+                // the type it is on does not meet.
+                if (this.refuse_unmet(function_, &found.bindings, span)) { return TypeArguments::Refused; }
                 // A method's parameter left open in a generic body is each
                 // copy's to bind, and an argument that does not fit is that
                 // parameter's to refuse.
@@ -475,7 +470,7 @@ implement struct BodyChecker {
                 } else if (found.unjudged) {
                     // A variant given that says no instance of its enum is
                     // itself refused where nothing else says it.
-                    const is_refused: boolean = this.refuse_unmet(function_, &found.bindings, span) || (!this.is_open && this.gives_undecided(arguments));
+                    const is_refused: boolean = !this.is_open && this.gives_undecided(arguments);
                     return if (is_refused) { TypeArguments::Refused } else { TypeArguments::Waits };
                 } else { this.type_arguments().unbound_by_arguments(&use); }
                 return TypeArguments::Refused;
@@ -889,6 +884,7 @@ implement struct BodyChecker {
         mut passed: [TypeRef] = given;
         this.settle_arguments(arguments, &passed, &called.param_types);
         this.give_arguments(arguments, &passed, &called.param_types);
+        bound.append(&function_.lent);
         this.results.functions.insert(callee.index, function_.called);
         this.results.arguments.insert(callee.index, bound);
         this.results.expressions[callee.index as i64] = signature;

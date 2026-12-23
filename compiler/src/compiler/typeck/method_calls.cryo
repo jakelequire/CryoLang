@@ -68,6 +68,17 @@ type struct MethodCandidate {
     /// What its implementation asks, on a type over the body's parameters,
     /// that no bound of the body gives.
     not_given: Option<UnmetBound>;
+    /// The tuple of what the parameters its implementation lends it stand
+    /// for, where what names it says its trait's arguments; else invalid.
+    lent:      TypeRef;
+
+    /// What the parameters its implementation lends it stand for, where that
+    /// is said.
+    lent_types(&this, arena: TypeArena*) -> [TypeRef] {
+        mut types: [TypeRef] = [];
+        if (this.lent.is_valid()) { types.append(&arena.lookup(this.lent).as_tuple().elements); }
+        return types;
+    }
 
     /// Whether `ty` names a parameter `unifier` has bound to nothing.
     static leaves_open(arena: TypeArena*, unifier: &HeadUnifier, ty: TypeRef) -> boolean {
@@ -252,7 +263,8 @@ implement struct BodyChecker {
             return if (everywhere.given.is_empty()) { this.no_method(id, call, receiver, owner, &everywhere) }
             else { this.call_of_method(id, call, receiver, &everywhere, expected) };
         }
-        if (!this.has_declared_methods(receiver.value) || this.ctx.decl_index.method_signature_waits(owner, name)) { return this.wait(id, "method call"); }
+        if (!this.has_declared_methods(receiver.value)) { return this.wait(id, "method call"); }
+        if (this.refuse_undecided_method(owner, name, this.method_name_span(id, call))) { return TypeRef::invalid(); }
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         const named: NamedMethods = this.methods_named(receiver.value, owner, name, call.required_trait, &[], false);
         // A where-clause that asks for itself without end is refused where it
@@ -261,7 +273,7 @@ implement struct BodyChecker {
         if (named.own.is_empty() && named.given.is_empty()) {
             if (!named.are_decided()) { return this.wait(id, "method call"); }
             if (!everywhere.given.is_empty()) { return this.call_of_method(id, call, receiver, &everywhere, expected); }
-            const bounded: NamedMethods = this.bounded_methods(receiver.value, name, call.required_trait, false);
+            const bounded: NamedMethods = this.bounded_methods(receiver.value, name, call.required_trait, &[], false);
             if (!bounded.given.is_empty()) { return this.call_of_method(id, call, receiver, &bounded, expected); }
             return this.no_method(id, call, receiver, owner, &named);
         }
@@ -471,10 +483,12 @@ implement struct BodyChecker {
         }
         if (MethodCandidate::leaves_open(arena, &unifier, written.return_type)) { waits = true; }
         const result: TypeRef = this.ctx.type_resolver.reduce_projections(unifier.resolved(written.return_type), false);
+        const said: [TypeRef] = if (asked.is_empty()) { [] } else { this.heads().lent_at(entry, value, asked) };
         return Option::Some(MethodCandidate {
             called: CalledFunction::Declared(entry), given_by: given_by, signature: arena.get_function(result, parameters, written.is_variadic),
             is_generic: !own.is_empty() || !signature.bounds.is_empty(), has_parameters: !own.is_empty(),
             is_static: signature.is_static, is_judged: true, waits: waits, not_given: not_given,
+            lent: if (said.is_empty()) { TypeRef::invalid() } else { arena.get_tuple(said) },
         });
     }
 
@@ -515,17 +529,27 @@ implement struct BodyChecker {
         };
         const declared_in: DefId = this.program.owner(holder).item.definition;
         mut arguments: [TypeRef] = [];
+        const said: [TypeRef] = candidate.lent_types(this.ctx.type_arena);
         mut lent: [TypeRef] = [];
-        mut seen: HeadUnifier = HeadUnifier::selecting(this.ctx.type_arena, &[]);
+        mut lent_by: [HeadBound] = [];
+        // What the parameters of the implementation stand for, and those of
+        // what writes the method.
+        mut given: HeadUnifier = HeadUnifier::selecting(this.ctx.type_arena, &[]);
         const heads: MethodHeads = this.heads();
         match (candidate.called) {
             CalledFunction::Declared(entry) => {
                 match (heads.head_of(entry, value, &[])) {
-                    Option::Some(bound) => { seen = bound; }
+                    Option::Some(bound) => { given = bound; }
                     Option::None        => { return Option::None; }
                 }
-                arguments = this.ctx.type_resolver.settled(&heads.head_arguments(entry), &seen);
-                lent = heads.lent_parameters(entry, &seen);
+                lent = heads.lent_parameters(entry, &given);
+                if (!said.is_empty()) {
+                    for (mut i: i64 = 0; i < lent.length(); i++) { given.bindings.add(lent[i], said[i]); }
+                    lent = [];
+                }
+                if (!lent.is_empty()) { lent_by = heads.implementation_bounds(entry); }
+                for (mut i: i64 = 0; i < lent.length(); i++) { given.bindings.add(lent[i], lent[i]); }
+                arguments = this.ctx.type_resolver.settled(&heads.head_arguments(entry), &given);
             }
             CalledFunction::Required(_, position) => { arguments = this.results.trait_arguments_by(this.ctx, position, declared_in); }
             CalledFunction::ForEveryType(_, position) => {
@@ -536,15 +560,17 @@ implement struct BodyChecker {
             }
             _                                     => { return Option::None; }
         }
-        if (is_of_trait) { seen = heads.as_required(declared_in, value, &arguments); }
+        const of_trait: HeadUnifier = heads.as_required(declared_in, value, &arguments);
+        const seen: &HeadUnifier = if (is_of_trait) { &of_trait } else { &given };
         const method: &HirOwner = this.program.owner(id);
         match (&method.item.kind) {
             HirItemKind::Function(signature) => {
                 const called: FunctionType* = this.signature_rules().function(candidate.signature);
                 mut parameters: [TypeRef] = [];
                 parameters.append(&called.param_types);
-                mut generic: GenericFunction = this.generic_as_seen(candidate.called, method, &signature, &scope, &seen, parameters, called.return_type);
-                if (!lent.is_empty()) { this.lend_parameters(&generic, this.program.owner(holder), &lent, &scope, &seen); }
+                mut generic: GenericFunction = this.generic_as_seen(candidate.called, method, &signature, &scope, seen, parameters, called.return_type);
+                if (!lent.is_empty()) { this.lend_parameters(&generic, &lent_by, &lent, &given); }
+                generic.lent.append(&said);
                 return Option::Some(generic);
             }
             _ => { return Option::None; }

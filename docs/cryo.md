@@ -816,7 +816,8 @@ that function is copied for it in turn. The call's other arguments are
 checked against the copy's parameters as any call's are against its
 callee's: a value given for a trait object parameter becomes the object
 there, and an argument of a type its parameter does not take is refused
-(**E0214**). Everything else is refused at compile
+(**E0214**), as is a closure whose parameters or result are not those the
+function type writes. Everything else is refused at compile
 time with **E0458** rather than compiled to a call through a pointer that is
 not one:
 
@@ -1136,7 +1137,9 @@ declaration* it introduces an implement block - the two never overlap.)
   function, generic or not, and in a method, written in its type or in an
   `implement struct` block for it: the type is then the instance the
   literal's field values give it, decided when the function's body is
-  checked, which happens before any other body of its module.  A generic
+  checked, which happens before any other body of its module; a use of the
+  function before that, in its own body included, is refused, and writing
+  the literal's type arguments lets it stand.  A generic
   function's is decided in its own parameters (`Holder<T>` for `return
   Holder { value: value };` with `value: T`), a method's in its own and its
   type's (`Hold<T>` for `return Hold { v: this.tag };` in `Maker<T>`), and
@@ -1800,7 +1803,7 @@ function load(path: string) -> Result<Config, IoError> {
 }
 ```
 
-**Type-of (`typeof`).** `typeof(expr)` resolves to the static type of `expr` and is used **in type position** - anywhere a type annotation is expected: variable bindings, pointer/array/optional wrappers, generic arguments, and `as` cast targets. It is a compile-time construct that names a type, not a value, so it cannot appear where a value is expected. `expr` is only type-checked, never evaluated.
+**Type-of (`typeof`).** `typeof(expr)` resolves to the static type of `expr` and is used **in type position** - anywhere a type annotation is expected: variable bindings, pointer/array/optional wrappers, generic arguments, and `as` cast targets. It is a compile-time construct that names a type, not a value, so it cannot appear where a value is expected. `expr` is only type-checked, never evaluated.  It is read where a body writes it: the type of a parameter, a result, a field or a constant has no body to read it in, and a `typeof` there is refused (`E0203`).
 
 ```cryo
 function read_count() -> i32 { return 3; }

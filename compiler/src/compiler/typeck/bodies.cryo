@@ -21,6 +21,7 @@ import compiler::hir::ids::{ HirExpressionId, HirLocalId, HirPatternId, HirState
 import compiler::hir::item::{ HirItemKind, HirSignature };
 import compiler::hir::origin::{ HirOrigin };
 import compiler::hir::program::{ HirModule, HirOwner, HirProgram };
+import compiler::hir::types::{ HirType, HirTypeKind };
 import compiler::resolver::{ DefId };
 import compiler::resolver::symbol_str::{ SymbolStr };
 import compiler::typeck::{ BodyRefusals, BoundedArgument, DeclaredType, DeclaredValue, GivenTo, LiteralRules, ReceiverUse, TypeckResults, WaitingExpression };
@@ -28,7 +29,7 @@ import compiler::types::{ TypeKind };
 import compiler::types::generic_registry::{ CallableBound };
 import compiler::types::checker::{ TypeChecker };
 import compiler::types::hir_resolver;
-import compiler::types::resolver::{ ResolutionContext };
+import compiler::types::resolver::{ MeasuredType, ResolutionContext };
 import compiler::types::type_base::{ Type };
 import compiler::types::type_ref::{ TypeRef };
 import std::collections::string::{ String };
@@ -95,6 +96,8 @@ type struct BodyChecker {
     first_local: u32;
     /// Whether what is checked is the body of a lambda.
     in_lambda: boolean;
+    /// Whether a type of the owner holds a `typeof`.
+    measures:  boolean;
 
     /// Check every body of `program`; what was decided about each, in the
     /// order of the modules and of their items.
@@ -143,7 +146,9 @@ type struct BodyChecker {
             const scope: ResolutionContext = ItemScope::within(ctx, program, id);
             for (mut k: i64 = 0; k < chosen.length(); k++) {
                 const result: TypeRef = BodyChecker::check(ctx, program, checker, chosen[k], &scope, checked);
-                if (when == CheckedWhen::Results && result.is_valid()) { SignatureDeclarations::decide(ctx, program, id, chosen[k], result); }
+                if (when != CheckedWhen::Results) { continue; }
+                if (result.is_valid()) { SignatureDeclarations::decide(ctx, program, id, chosen[k], result); }
+                else { SignatureDeclarations::refuse(ctx, program, id, chosen[k]); }
             }
         }
     }
@@ -174,6 +179,12 @@ type struct BodyChecker {
             refusals: BodyRefusals { ctx: ctx, checker: checker }, results: TypeckResults::new(id, owner), is_open: false, callable: [],
             receiver: ReceiverForm::NotReceiver, reached: true, left: left, continued: continued, written_through: written_through, undecided: [], decided_elsewhere: [], bounded_arguments: [], receivers_used: [], pieces: [],
             first_local: 0, in_lambda: false,
+            measures: owner.types.iterate_references().any((written: &HirType) -> boolean {
+                return match (&written.kind) {
+                    HirTypeKind::TypeOf(_) => { true }
+                    _                      => { false }
+                };
+            }),
         };
     }
 
@@ -323,6 +334,21 @@ type struct BodyChecker {
         return this.ctx.type_resolver.resolve_written(this.program, this.owner, id, &this.scope);
     }
 
+    /// Check the value of each `typeof` that the types `written`, about to be
+    /// read, hold: its type is the one they name there.  The value is not
+    /// evaluated.
+    measure(mut &this, written: &[HirTypeId]) -> void {
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            match (&this.owner.type_at(written[i]).kind) {
+                HirTypeKind::TypeOf(value) => {
+                    const named: TypeRef = this.expression(value, TypeRef::invalid());
+                    this.scope.measured.push(MeasuredType { owner: this.owner.item.definition, written: written[i], named: named });
+                }
+                _ => { this.measure(&this.owner.parts_of(written[i])); }
+            }
+        }
+    }
+
     is_never(&this, ty: TypeRef) -> boolean { return ty == this.ctx.type_arena.get_never(); }
 
     /// Leave `expression` with no type: it is a `construct`, which the check
@@ -378,6 +404,7 @@ type struct BodyChecker {
                 };
             }
             HirStatementKind::Let(pattern, annotation, initializer) => {
+                if (this.measures && annotation.is_some()) { this.measure(&[annotation.unwrap()]); }
                 return this.let_statement(written.span, written.origin, pattern, annotation, initializer);
             }
         }

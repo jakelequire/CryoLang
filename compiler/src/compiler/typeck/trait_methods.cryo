@@ -16,7 +16,7 @@ import compiler::lex::{ TokenType };
 import compiler::resolver::{ DefId, LangItem, SymbolStr };
 import compiler::thir::expression::{ BorrowOrigin };
 import compiler::typeck::{
-    Adjustment, AdjustmentStep, BodyChecker, CalledFunction, CallInference, CheckedReceiver, Coercion, MethodCandidate, MethodChoice, NamedMethods, OperatorTraitMap,
+    Adjustment, AdjustmentStep, BodyChecker, CallInference, CheckedReceiver, Coercion, MethodCandidate, MethodChoice, NamedMethods, OperatorTraitMap,
     WithheldMethod,
 };
 import compiler::types::{ RefMutability, TypeArena, TypeCheckResult, TypeKind, TypeRef };
@@ -52,7 +52,7 @@ implement struct BodyChecker {
                          arguments: &[HirExpressionId], given: &[TypeRef]) -> TraitAnswer {
         if (!declared_in.is_valid()) { return TraitAnswer::None; }
         if (this.is_bounded_subject(value)) {
-            const bounded: NamedMethods = this.bounded_methods(value, name, declared_in, false);
+            const bounded: NamedMethods = this.bounded_methods(value, name, declared_in, &[], false);
             if (bounded.is_partial) { return TraitAnswer::Waits; }
             if (bounded.given.is_empty()) { return if (this.given_to_every_type(name)) { TraitAnswer::Waits } else { TraitAnswer::None }; }
             return if (bounded.given[0].waits || bounded.given[0].is_generic) { TraitAnswer::Waits } else { TraitAnswer::Method(bounded.given[0]) };
@@ -196,19 +196,18 @@ implement struct BodyChecker {
         }
     }
 
-    /// Record that `id` calls `method` on `receiver`, its trait at the
-    /// arguments `asked`; what it gives.
-    call_by(mut &this, id: HirExpressionId, receiver: &CheckedReceiver, method: &MethodCandidate, asked: &[TypeRef]) -> TypeRef {
+    /// Record that `id` calls `method` on `receiver`; what it gives.
+    call_by(mut &this, id: HirExpressionId, receiver: &CheckedReceiver, method: &MethodCandidate) -> TypeRef {
         this.receive(receiver, &method.called, this.owner.expression(id).span);
         this.results.functions.insert(id.index, method.called);
-        match (method.called) {
-            CalledFunction::Declared(entry) if (!asked.is_empty()) => {
-                const lent: [TypeRef] = this.heads().lent_at(entry, receiver.value, asked);
-                if (!lent.is_empty()) { this.results.arguments.insert(id.index, lent); }
-            }
-            _ => { }
-        }
+        this.lend(id, method);
         return this.signature_rules().function(method.signature).return_type;
+    }
+
+    /// Record at `id`, which names `method`, what the parameters its
+    /// implementation lends it stand for.
+    lend(mut &this, id: HirExpressionId, method: &MethodCandidate) -> void {
+        if (method.lent.is_valid()) { this.results.arguments.insert(id.index, method.lent_types(this.ctx.type_arena)); }
     }
 
     // ---- Operators ----
@@ -273,7 +272,7 @@ implement struct BodyChecker {
     private operator_call(mut &this, id: HirExpressionId, map: &OperatorTraitMap, receiver: &CheckedReceiver, right: HirExpressionId,
                           second: TypeRef, method: &MethodCandidate) -> TypeRef {
         const arena: mut TypeArena* = this.ctx.type_arena;
-        const given: TypeRef = this.call_by(id, receiver, method, &[this.behind_references(second)]);
+        const given: TypeRef = this.call_by(id, receiver, method);
         const wanted: TypeRef = this.signature_rules().function(method.signature).param_types[0];
         // A literal is a number of the type the method takes, where that
         // holds it.
@@ -330,7 +329,7 @@ implement struct BodyChecker {
             const operator_trait: DefId = this.ctx.generic_registry.wellknown(map.lang);
             match (this.trait_method(operator_trait, this.ctx.intern(map.method), value, &[], &[], &[])) {
                 TraitAnswer::Method(method) => {
-                    const made: TypeRef = this.call_by(id, &this.receiver_of(operand, given, value), &method, &[]);
+                    const made: TypeRef = this.call_by(id, &this.receiver_of(operand, given, value), &method);
                     return if (map.deref_wrap) { this.checker.peel_indirection(made) } else { made };
                 }
                 TraitAnswer::Waits | TraitAnswer::Unfit(_) => { return this.wait(id, "operator method"); }
@@ -369,7 +368,7 @@ implement struct BodyChecker {
             };
             match (answer) {
                 TraitAnswer::Method(method) => {
-                    const made: TypeRef = this.call_by(id, &receiver, &method, &[at]);
+                    const made: TypeRef = this.call_by(id, &receiver, &method);
                     this.give_arguments(&[index], &[at], &this.signature_rules().function(method.signature).param_types);
                     return if (is_view) { made } else { this.checker.peel_indirection(made) };
                 }
@@ -435,7 +434,7 @@ implement struct BodyChecker {
         }
         match (this.method_of_item(read, value, &[at], &[index], &[at])) {
             TraitAnswer::Method(method) => {
-                const made: TypeRef = this.call_by(id, &this.receiver_of(array, given, value), &method, &[at]);
+                const made: TypeRef = this.call_by(id, &this.receiver_of(array, given, value), &method);
                 this.give_arguments(&[index], &[at], &this.signature_rules().function(method.signature).param_types);
                 return if (is_view) { made } else { this.checker.peel_indirection(made) };
             }
@@ -526,7 +525,7 @@ implement struct BodyChecker {
         for (mut i: i64 = 0; i < arguments.length(); i++) { types.push(this.results.type_of(arguments[i])); }
         match (this.method_of_item(writer, value, &types, arguments, &types)) {
             TraitAnswer::Method(method) => {
-                const made: TypeRef = this.call_by(id, &receiver, &method, &types);
+                const made: TypeRef = this.call_by(id, &receiver, &method);
                 // A view made writable is a value of another type.
                 if (this.viewed_by(id).is_some()) { this.results.expressions[id.index as i64] = made; }
             }

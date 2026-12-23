@@ -280,23 +280,99 @@ implement struct TypeResolver {
         for (mut i: i64 = 0; i < trait_arguments.length() && i < given.length(); i++) {
             if (trait_arguments[i].is_valid() && given[i].is_valid() && given[i] != trait_arguments[i]) { return Option::None; }
         }
-        for (mut i: i64 = 0; i < terms.bounds.length(); i++) { this.bind_by_bound(&terms.bounds[i], &unifier); }
+        this.bind_by_bounds(&terms.bounds, &unifier, &[]);
         return Option::Some(unifier);
     }
 
-    /// Bind the parameters the bound `bound` names in its trait's arguments
-    /// to what its subject's own implementation gives there: `A` in `where
-    /// I: Iterator<A>` is `I`'s item once `I` is known.
-    private bind_by_bound(&this, bound: &HeadBound, unifier: mut &HeadUnifier) -> void {
-        match (this.selected_by(bound, unifier)) {
-            Option::Some(selected) => {
-                for (mut i: i64 = 0; i < bound.trait_arguments.length() && i < selected.trait_arguments.length(); i++) {
-                    unifier.unify(bound.trait_arguments[i], selected.trait_arguments[i]);
-                }
-                this.bind_associated(bound, &selected, unifier);
+    /// Bind the parameters the where-clause `bounds` names in the arguments
+    /// of its traits, and as their associated types, to what its subjects
+    /// have there: `A` in `where I: Iterator<A>` is `I`'s item once `I` is
+    /// known.  A type parameter has what the bounds `in_scope` say of it.
+    bind_by_bounds(&this, bounds: &[HeadBound], unifier: mut &HeadUnifier, in_scope: &[HeadBound]) -> void {
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            this.bind_arguments(&bounds[i], unifier, in_scope);
+            if (bounds[i].associated.is_empty()) { continue; }
+            match (this.selected_by(&bounds[i], unifier)) {
+                Option::Some(selected) => { this.bind_associated(&bounds[i], &selected, unifier); }
+                Option::None           => { }
             }
-            Option::None => { }
         }
+    }
+
+    /// Bind the parameters still open in the arguments `bound` gives its
+    /// trait, where one implementation alone gives its subject the trait at
+    /// arguments of their shape: `T` in `I: Gives<T*>` is an `i32` where `I`
+    /// has `Gives<i32*>` and `Gives<i64>`, and is nothing's to say where it
+    /// has `Gives<u8*>` as well.
+    private bind_arguments(&this, bound: &HeadBound, unifier: mut &HeadUnifier, in_scope: &[HeadBound]) -> void {
+        if (unifier.is_open(bound.subject)) { return; }
+        const known: [TypeRef] = this.settled(&bound.trait_arguments, unifier);
+        mut wanted: [TypeRef] = [];
+        mut is_open: boolean = false;
+        for (mut i: i64 = 0; i < known.length(); i++) {
+            const is_known: boolean = known[i].is_valid() || !bound.trait_arguments[i].is_valid();
+            is_open = is_open || !is_known;
+            wanted.push(if (is_known) { known[i] } else { unifier.resolved(bound.trait_arguments[i]) });
+        }
+        if (!is_open) { return; }
+        const subject: TypeRef = this.reduce_projections(unifier.resolved(bound.subject), false);
+        const given: [[TypeRef]] = this.arguments_given(subject, bound.definition, &known, in_scope);
+        mut only: i64 = -1;
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            if (!HeadUnifier::selecting(this.arena, &unifier.variables).unify_each(&wanted, &given[i])) { continue; }
+            if (only >= 0) { return; }
+            only = i;
+        }
+        if (only >= 0) { unifier.unify_each(&bound.trait_arguments, &given[only]); }
+    }
+
+    /// The arguments at which `subject` has the trait `trait_def`, a list
+    /// for each implementation of it for `subject` that `asked`, an invalid
+    /// one fixing nothing, does not rule out, and for a type parameter for
+    /// each of the bounds `in_scope` that gives it.  None when the question
+    /// may not be asked (`GenericRegistry::open_question`).
+    private arguments_given(&this, subject: TypeRef, trait_def: DefId, asked: &[TypeRef], in_scope: &[HeadBound]) -> [[TypeRef]] {
+        mut given: [[TypeRef]] = [];
+        match (this.arena.kind_of(subject)) {
+            TypeKind::Object => {
+                match (this.selected_head(subject, trait_def, asked)) {
+                    Option::Some(selected) => {
+                        mut held: [TypeRef] = [];
+                        held.append(&selected.trait_arguments);
+                        given.push(held);
+                    }
+                    Option::None           => { }
+                }
+                return given;
+            }
+            TypeKind::GenericParam | TypeKind::AssocProjection => {
+                for (mut i: i64 = 0; i < in_scope.length(); i++) {
+                    if (in_scope[i].subject != subject) { continue; }
+                    const along: [TypeRef] = this.recorded_arguments_to(in_scope[i].definition, &in_scope[i].trait_arguments, subject, trait_def);
+                    if (!along.is_empty()) { given.push(along); }
+                }
+                return given;
+            }
+            _ => { }
+        }
+        if (!this.generic_registry.open_question(subject, trait_def, asked, BOUND_STEP_BUDGET)) { return given; }
+        const heads: [const TraitImplHead*] = this.generic_registry.recorded_candidates(trait_def, subject);
+        for (mut i: i64 = 0; i < heads.length(); i++) {
+            const terms: &HeadTerms = match (&heads[i].terms) {
+                Option::Some(recorded) => { &recorded }
+                Option::None           => { continue; }
+            };
+            match (this.head_bound_to(terms, subject, asked)) {
+                Option::Some(unifier) => {
+                    mut bound: HeadUnifier = unifier;
+                    if (!in_scope.is_empty()) { this.bind_by_bounds(&terms.bounds, &bound, in_scope); }
+                    given.push(this.settled(&terms.trait_arguments, &bound));
+                }
+                Option::None          => { }
+            }
+        }
+        this.generic_registry.close_question();
+        return given;
     }
 
     /// Bind the parameters a function's where-clause `bounds` names as an

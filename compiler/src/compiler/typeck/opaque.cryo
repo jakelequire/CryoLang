@@ -1,18 +1,21 @@
 /// What is written `implement Trait`: the result of a function and the type
 /// of a local, each standing for the type of the value given.
 ///
-/// Refused here (E0200): a local whose value does not implement the trait,
-/// and a value whose associated type is another than the trait's argument
-/// says, `implement Iterator<i32>` for an iterator of `String`.
+/// Refused here: a local whose value does not implement the trait, and a
+/// value whose associated type is another than the trait's argument says,
+/// `implement Iterator<i32>` for an iterator of `String` (E0200); and a use
+/// of a function before its body says what it returns (E0203).
 
 namespace compiler::typeck::opaque;
 
 import compiler::diag::{ ErrorCode };
 import compiler::diag::diagnostic::{ Diagnostic };
+import compiler::declarations::opaque_results::{ OpaqueResult };
 import compiler::diag::source_span::{ SourceSpan };
 import compiler::driver::compilation_context::{ CompilationContext };
 import compiler::hir::ids::{ HirTypeId };
-import compiler::hir::item::{ HirSignature };
+import compiler::hir::item::{ HirItemKind, HirSignature };
+import compiler::hir::program::{ HirOwner };
 import compiler::hir::types::{ HirPath, HirTypeKind };
 import compiler::resolver::res::{ DefId, ResBase };
 import compiler::resolver::symbol_str::{ SymbolStr };
@@ -37,6 +40,16 @@ type struct OpaqueItem {
 type struct OpaqueRefusals {
     ctx:     mut CompilationContext*;
     checker: &TypeChecker;
+
+    /// The use at `span` of the function `name` is checked before the body
+    /// that says the type of its result.
+    undecided_result(&this, name: string, span: SourceSpan) -> void {
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE,
+            fmt::format("the type `%s` returns is not known here", name))
+            .at_with_label(span, "used before the body that decides the type is checked")
+            .with_note("a result written `implement Trait` is the struct literal the first `return` gives, and one that leaves its type arguments out has them from the check of the whole body")
+            .help(fmt::format("write the type arguments of the struct literal `%s` returns", name)));
+    }
 
     /// Whether the two types of `item` are unrelated: neither is
     /// compatible with the other.
@@ -83,6 +96,34 @@ type struct OpaqueRefusals {
 
 implement struct BodyChecker {
     private opaque(&this) -> OpaqueRefusals { return OpaqueRefusals { ctx: this.ctx, checker: this.checker }; }
+
+    /// Refuse the use at `span` of the function `path` names where only its
+    /// body says the type of its result, and has not yet; whether it was.
+    refuse_undecided_function(&this, path: &HirPath, span: SourceSpan) -> boolean {
+        const definition: DefId = match (path.base) {
+            ResBase::Def(named) if (path.relative.is_empty()) => { named }
+            _                                                 => { return false; }
+        };
+        const declared: &HirOwner = match (this.heads().owner_defining(definition)) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        const is_undecided: boolean = match (&declared.item.kind) {
+            HirItemKind::Function(signature) => { OpaqueResult::is_written(declared, &signature) && OpaqueResult::waits(this.ctx, declared) }
+            _                                => { false }
+        };
+        if (is_undecided && !this.ctx.defs.signature_refused(definition)) { this.opaque().undecided_result(this.path_text(path), span); }
+        return is_undecided;
+    }
+
+    /// Refuse the use at `span` of the method `name` of the type `owner`
+    /// where only its body says the type of its result, and has not yet;
+    /// whether it was.
+    refuse_undecided_method(&this, owner: TypeRef, name: SymbolStr, span: SourceSpan) -> boolean {
+        const is_undecided: boolean = this.ctx.decl_index.method_signature_waits(owner, name);
+        if (is_undecided && !this.ctx.decl_index.method_signature_refused(owner, name)) { this.opaque().undecided_result(this.ctx.resolve_str(name), span); }
+        return is_undecided;
+    }
 
     /// The traits written at `id` as `implement Trait`; none for any other
     /// type.
