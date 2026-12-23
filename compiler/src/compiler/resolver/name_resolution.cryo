@@ -32,7 +32,7 @@ import compiler::ast::{
 import compiler::ast::node_locator::{ annotation_span };
 import compiler::names::lang_item::{ LangItem };
 import compiler::diag::pass_result::{ PassResult };
-import compiler::driver::compilation_context::{ CompilationContext };
+import compiler::resolver::name_context::{ NameContext };
 import compiler::modules::source_context::{ CRecordRef };
 import compiler::modules::module_graph::{ ModuleSpellingMatch };
 import compiler::modules::module_graph::{ ModuleGraph, ModuleInfo };
@@ -84,7 +84,7 @@ type struct ParamProjection {
 
 type struct NameResolver {
     resolver: mut Resolver*;
-    ctx:      mut CompilationContext*;
+    ctx:      mut NameContext*;
     /// The identifier a call being visited names as its callee, while that
     /// callee is visited: an unbound one is refused as a function that does
     /// not exist rather than as a value.
@@ -124,7 +124,7 @@ type struct NameResolver {
     /// first alternative declared.
     in_alternative: boolean;
 
-    static new(resolver: mut Resolver*, ctx: mut CompilationContext*) -> NameResolver {
+    static new(resolver: mut Resolver*, ctx: mut NameContext*) -> NameResolver {
         return NameResolver {
             resolver:          resolver,
             ctx:               ctx,
@@ -225,7 +225,7 @@ type struct NameResolver {
                     d = d.also_at(prior.declaring_span, "first declared here");
                     d = d.with_note(
                         "a generic parameter is in scope for every declaration nested in its owner; give the inner one a distinct name");
-                    this.ctx.emit_diagnostic(d);
+                    this.ctx.diagnostics.emit(d);
                 }
             }
             this.ctx.resolutions.bind(gp_decl.id, this.resolver.declare_generic_param(gp.name, gp_decl.span));
@@ -244,7 +244,7 @@ type struct NameResolver {
         d = d.at_with_label(parameter.span, "no default");
         d = d.also_at(defaulted.span, "the first parameter with a default");
         d = d.with_note("a use leaves out only trailing type arguments, so every parameter after one with a default has a default too");
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
     }
 
 
@@ -327,7 +327,7 @@ type struct NameResolver {
     stamp_function_def(&this, fn_node_decl: DeclarationNode*, sym_id: SymbolID) -> void {
         const def: DefId = this.resolver.get_symbol(sym_id).def;
         this.ctx.resolutions.define(fn_node_decl.id, def);
-        this.ctx.decl_index.keep_declaration(def, fn_node_decl);
+        this.ctx.declared.keep_declaration(def, fn_node_decl);
         this.ctx.claim_language_item(def, fn_node_decl);
     }
 
@@ -345,7 +345,7 @@ type struct NameResolver {
         }
         return match (named) {
             Option::Some(item) => {
-                const claimed: DefId = this.ctx.generic_registry.wellknown(item);
+                const claimed: DefId = this.ctx.declared.wellknown(item);
                 if (claimed.is_valid()) {
                     const answer: Res = if (relative) { Res::TypeRelative(ResBase::Def(claimed), 1) } else { Res::Def(claimed) };
                     this.ctx.resolutions.answer(id, answer);
@@ -398,16 +398,16 @@ type struct NameResolver {
             const constant: VarDecl* = DeclarationNode::var_of(decl);
             const leaf: string = this.resolver.intern_table.resolve(constant.name);
             if (generic) {
-                this.ctx.emit_error_at(ErrorCode::E0247_CONSTANT_ON_GENERIC_TYPE,
+                this.ctx.diagnostics.error_at(ErrorCode::E0247_CONSTANT_ON_GENERIC_TYPE,
                     fmt::format("a generic type cannot declare constants, and `%s` is declared on one", leaf),
                     decl.name_span);
             }
             const def: DefId = this.ctx.defs.register(owner, this.ctx.module_def_of(this.resolver.current_module),
                 constant.name, DefKind::Value, decl.span);
             this.ctx.resolutions.define(decl.id, def);
-            this.ctx.decl_index.keep_declaration(def, decl);
-            if (!this.ctx.const_table.declare_type_constant(owner, constant.name, def)) {
-                this.ctx.emit_error_at(ErrorCode::E0205_REDEFINED_SYMBOL,
+            this.ctx.declared.keep_declaration(def, decl);
+            if (!this.ctx.declared.declare_type_constant(owner, constant.name, def)) {
+                this.ctx.diagnostics.error_at(ErrorCode::E0205_REDEFINED_SYMBOL,
                     fmt::format("the constant `%s` is declared twice on this type", leaf),
                     decl.name_span);
             }
@@ -431,7 +431,7 @@ type struct NameResolver {
                 declared_before = DeclarationNode::fn_of(node.methods[j]).name.id == method.name.id;
             }
             if (declared_before) {
-                this.ctx.emit_error_at(ErrorCode::E0205_REDEFINED_SYMBOL,
+                this.ctx.diagnostics.error_at(ErrorCode::E0205_REDEFINED_SYMBOL,
                     fmt::format("the method `%s` is declared twice in this trait",
                         this.resolver.intern_table.resolve(method.name)),
                     method_decl.name_span);
@@ -504,7 +504,7 @@ type struct NameResolver {
         d = d.with_note_at("first imported here", this.resolver.get_symbol(first).declaring_span);
         d = d.help("remove one of the imports, or import one under another name with `as`");
         if (whole) { d = d.suggest(Suggestion::machine_applicable(at, "", "remove this import")); }
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
     }
 
     /// A written visibility as a symbol carries it, narrowed to the reach of
@@ -655,7 +655,7 @@ type struct NameResolver {
                 // Registered here, before any module's names are resolved, so
                 // a projection written in any of them can ask which
                 // associated types the trait declares.
-                this.ctx.generic_registry.register_trait_decl(def, trait_node);
+                this.ctx.declared.register_trait_decl(def, trait_node);
                 this.ctx.claim_language_item(def, decl);
                 this.define_trait_methods(def, trait_node);
             }
@@ -748,7 +748,7 @@ type struct NameResolver {
         match (node.kind) {
             DeclKind::Variable(_) | DeclKind::Intrinsic(_) | DeclKind::Trait(_) | DeclKind::TypeAlias(_)
             | DeclKind::Enum(_) | DeclKind::Union(_) | DeclKind::Struct(_) => {
-                this.ctx.decl_index.keep_declaration(this.ctx.resolutions.definition(node.id), node);
+                this.ctx.declared.keep_declaration(this.ctx.resolutions.definition(node.id), node);
             }
             DeclKind::Extern(_) | DeclKind::Import(_) | DeclKind::Module(_)
             | DeclKind::Variant(_) | DeclKind::Field(_) | DeclKind::GenericParam(_)
@@ -791,7 +791,7 @@ type struct NameResolver {
             d = d.help(
                 if (alias) { "rename the declaration or the alias" }
                 else { "rename the declaration, or import the item under another name with `as`" });
-            this.ctx.emit_diagnostic(d);
+            this.ctx.diagnostics.emit(d);
         }
     }
 
@@ -806,7 +806,7 @@ type struct NameResolver {
                 fmt::format("the name `%s` is already declared in this scope", this.resolver.intern_table.resolve(again.name)));
             d = d.at(again.declaring_span);
             d = d.with_note_at("first declared here", this.resolver.get_symbol(meets[i].first).declaring_span);
-            this.ctx.emit_diagnostic(d);
+            this.ctx.diagnostics.emit(d);
         }
     }
 
@@ -964,7 +964,7 @@ type struct NameResolver {
                 d = d.with_note(
                     "modules and types share one namespace; rename one of them, or reach the type by its module's path instead of importing it");
             }
-            this.ctx.emit_diagnostic(d);
+            this.ctx.diagnostics.emit(d);
         }
     }
 
@@ -1070,7 +1070,7 @@ type struct NameResolver {
         diag = diag.at_with_label(span, "a trait impl head declares its parameters in a leading list");
         diag = diag.with_note(fmt::format("write the parameters: `implement<%s> trait %s for %s<%s>`",
             head_params, trait_part, target, target_args));
-        this.ctx.emit_diagnostic(diag);
+        this.ctx.diagnostics.emit(diag);
     }
 
 
@@ -1232,7 +1232,7 @@ type struct NameResolver {
         } else {
             d = d.did_you_mean(name, this.visible_local_names(), "local", e.span, true);
         }
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
         this.ctx.resolutions.answer(e.id, Res::Err);
     }
 
@@ -1252,7 +1252,7 @@ type struct NameResolver {
         d = d.with_note(fmt::format(
             "a bare name in an expression names a value; a type is built by a literal or one of its own functions, `%s::new(..)`",
             name));
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
         this.ctx.resolutions.answer(e.id, Res::Err);
     }
 
@@ -1363,7 +1363,7 @@ type struct NameResolver {
             const target: SymbolID = this.resolver.import_target(s, Namespace::Type);
             if (target.is_valid()) { def = this.resolver.get_symbol(target).def; }
         }
-        if (def.is_valid() && this.ctx.generic_registry.get_trait_decl(def) != null) { return "trait"; }
+        if (def.is_valid() && this.ctx.declared.get_trait_decl(def) != null) { return "trait"; }
         return "type";
     }
 
@@ -1486,7 +1486,7 @@ type struct NameResolver {
                 d = d.with_note(fmt::format("it could be `%s` or `%s`",
                     intern.shown(mods.found.decl_name()), intern.shown(mods.other.decl_name())));
                 d = d.with_note("write the path out in full to say which one is meant");
-                this.ctx.emit_diagnostic(d);
+                this.ctx.diagnostics.emit(d);
                 return true;
             }
             if (mods.matched > 0 && mods.visible == 0) {
@@ -1500,13 +1500,13 @@ type struct NameResolver {
                 d = d.at_with_label(span, "not reachable in this scope");
                 d = d.with_note(fmt::format("`%s` is the module it would name", owner));
                 d = this.with_import_alias_note(d, use_module, mods.any);
-                this.ctx.emit_diagnostic(this.with_module_import_fix(d, span, owner));
+                this.ctx.diagnostics.emit(this.with_module_import_fix(d, span, owner));
                 return true;
             }
             mut d: Diagnostic = Diagnostic::error(this.not_found_code(),
                 fmt::format("cannot find %s `%s` in this scope", this.noun(), written));
             d = d.at_with_label(span, "not found in this scope");
-            this.ctx.emit_diagnostic(d);
+            this.ctx.diagnostics.emit(d);
             return true;
         }
 
@@ -1522,7 +1522,7 @@ type struct NameResolver {
                 intern.shown(declarers[0]), intern.shown(declarers[1])));
             d = d.with_note(
                 "write the qualifier, or import the module you mean; a bare name resolves in scope and nothing here binds it");
-            this.ctx.emit_diagnostic(d);
+            this.ctx.diagnostics.emit(d);
             return true;
         }
         if (declarers.length() == 1) {
@@ -1534,7 +1534,7 @@ type struct NameResolver {
             const owner_path: ModulePath = owners[0];
             const owner: string = intern.shown(owner_path.decl_name());
             const reach: boolean = owner_path == use_module
-                || this.ctx.decl_index.is_prelude_ns(owner_path)
+                || this.ctx.declared.is_prelude_ns(owner_path)
                 || this.ctx.module_graph.imports(use_module, owner_path);
             const offered: boolean = this.resolver.exports_named(owner_path, name).length() > 0;
             if (!reach || !offered) {
@@ -1568,7 +1568,7 @@ type struct NameResolver {
                     d = d.with_note(fmt::format("`%s` is %s, so no import makes it reachable", written,
                         if (is_internal) { "`internal` to another package" } else { "`private`" }));
                 }
-                this.ctx.emit_diagnostic(d);
+                this.ctx.diagnostics.emit(d);
                 return true;
             }
         }
@@ -1585,7 +1585,7 @@ type struct NameResolver {
             Option::Some(best) => { d = d.similar_name(candidates[best].first, candidates[best].second, span, false); }
             Option::None       => { }
         }
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
         return true;
     }
 
@@ -1684,7 +1684,7 @@ type struct NameResolver {
                 prefix));
             d = d.with_note(
                 "name the declaring module instead; a re-export offers what its children offer, and two of them offer this");
-            this.ctx.emit_diagnostic(d);
+            this.ctx.diagnostics.emit(d);
             return ResSlot::Answered(Res::Err);
         }
         // Offered by nothing, and declared by the head as `private`, or as
@@ -1714,7 +1714,7 @@ type struct NameResolver {
                 } else {
                     f"`{leaf}` cannot be named outside its module `{owner}`"
                 });
-            this.ctx.emit_diagnostic(d);
+            this.ctx.diagnostics.emit(d);
         } else {
             const visibility: string = if (is_internal) { "internal to its package" } else { "private" };
             mut d: Diagnostic = Diagnostic::error(
@@ -1722,7 +1722,7 @@ type struct NameResolver {
                 f"`{owner}::{leaf}` is {visibility} and cannot be named from `{this.resolver.intern_table.shown(use_module.decl_name())}`");
             d = d.at_with_label(span,
                 if (is_internal) { "internal declaration named by this path" } else { "private declaration named by this path" });
-            this.ctx.emit_diagnostic(d);
+            this.ctx.diagnostics.emit(d);
         }
         return ResSlot::Answered(Res::Err);
     }
@@ -1783,9 +1783,6 @@ type struct NameResolver {
                        scope_sym: SymbolID) -> void {
         const binds_in_scope: boolean = scope_sym.is_valid();
         if (this.ctx == null || this.ctx.module_graph == null) {
-            return;
-        }
-        if (this.ctx.decl_index == null) {
             return;
         }
 
@@ -1933,7 +1930,7 @@ type struct NameResolver {
                 d = d.at_with_label(e.span, "ambiguous through this path");
                 d = d.with_note(
                     "name the declaring module instead; a re-export offers what its children offer, and two of them offer this");
-                this.ctx.emit_diagnostic(d);
+                this.ctx.diagnostics.emit(d);
                 this.ctx.resolutions.answer(e.id, Res::Err);
                 return;
             }
@@ -1968,7 +1965,7 @@ type struct NameResolver {
                 d = d.with_note(fmt::format("it could be `%s` or `%s`", a, b));
                 d = d.with_note(
                     "write the path out in full to say which one is meant");
-                this.ctx.emit_diagnostic(d);
+                this.ctx.diagnostics.emit(d);
                 this.ctx.resolutions.answer(e.id, Res::Err);
             } else {
                 // The segment binds in the type namespace, so it names that
@@ -1994,7 +1991,7 @@ type struct NameResolver {
                 // and only the full path fixes that.
                 d = d.with_note(fmt::format("`%s` is the module it would name", owner));
                 d = this.with_import_alias_note(d, use_module, any);
-                this.ctx.emit_diagnostic(this.with_module_import_fix(d, scope_span, owner));
+                this.ctx.diagnostics.emit(this.with_module_import_fix(d, scope_span, owner));
                 this.ctx.resolutions.answer(e.id, Res::Err);
             } else {
                 // Binds in the type namespace: a declaration wearing a
@@ -2084,7 +2081,7 @@ type struct NameResolver {
             Option::Some(item) => {
                 // A bound compiler-written code places on a language item:
                 // the item, by identity, where it is claimed.
-                const claimed: DefId = this.ctx.generic_registry.wellknown(item);
+                const claimed: DefId = this.ctx.declared.wellknown(item);
                 if (claimed.is_valid()) { this.ctx.resolutions.answer(tref.id, Res::Def(claimed)); }
                 return;
             }
@@ -2160,7 +2157,7 @@ type struct NameResolver {
             "the type placeholder `_` is not allowed here");
         d = d.at_with_label(span, "not inferred in this position");
         d = d.help("`_` stands for a whole type argument of a call or a path, `f::<i32, _>(x)`; write the type here");
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
     }
 
     /// Stamp an annotation written where a value's type goes, and refuse it
@@ -2277,7 +2274,7 @@ type struct NameResolver {
     /// node answered `Err`, where nothing in the build claims it, for the
     /// caller to report as the syntax it is.
     answer_language_item(mut &this, id: NodeId, item: LangItem) -> boolean {
-        const claimed: DefId = this.ctx.generic_registry.wellknown(item);
+        const claimed: DefId = this.ctx.declared.wellknown(item);
         if (claimed.is_valid()) {
             this.ctx.resolutions.answer(id, Res::Def(claimed));
             return true;
@@ -2298,13 +2295,13 @@ type struct NameResolver {
         d = d.at_with_label(at, label);
         d = d.help(fmt::format("%s, or claim the item with `![language(\"%s\")]`",
             instead, item.name()).into_raw());
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
     }
 
     /// The first of `items` no declaration claims, or `None`.
     first_unclaimed(&this, items: &[LangItem]) -> Option<LangItem> {
         for (item in items.iterate_references()) {
-            if (!this.ctx.generic_registry.wellknown(*item).is_valid()) { return Option::Some(*item); }
+            if (!this.ctx.declared.wellknown(*item).is_valid()) { return Option::Some(*item); }
         }
         return Option::None;
     }
@@ -2340,7 +2337,7 @@ type struct NameResolver {
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE, message);
         d = d.at_with_label(at, label);
         d = d.help(instead + ", or declare an enum with `![language(\"option\")]`");
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
     }
 
     /// Answer the node `id` with the language's function `item`, or
@@ -2355,7 +2352,7 @@ type struct NameResolver {
         d = d.at_with_label(at, "this f-string");
         d = d.help(fmt::format("write the text without `f`, or declare the function with `![language(\"%s\")]`",
             item.name()).into_raw());
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
     }
 
     /// What a written TYPE SPELLING refers to, as the file that WROTE it can
@@ -2584,7 +2581,7 @@ type struct NameResolver {
         d = d.with_note(fmt::format(
             "write the path out to say which one is meant, `%s::%s` or `%s::%s`",
             a, leaf, b, leaf));
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
         return ResSlot::Answered(Res::Err);
     }
 
@@ -2619,7 +2616,7 @@ type struct NameResolver {
             shown, shown));
         d = d.help(fmt::format("to accept any type that implements `%s`, use a bounded type parameter: `function f<T>(p: %s) where T: %s`",
             name, param, shown));
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
     }
 
     /// The name a type spelling is written with - `Shape`, or the base of
@@ -2654,7 +2651,7 @@ type struct NameResolver {
             }
             _ => { }
         }
-        if (!def.is_valid() || this.ctx.generic_registry.get_trait_decl(def) == null) { return DefId::invalid(); }
+        if (!def.is_valid() || this.ctx.declared.get_trait_decl(def) == null) { return DefId::invalid(); }
         return def;
     }
 
@@ -2680,7 +2677,7 @@ type struct NameResolver {
             }
             _ => { }
         }
-        const declared: DeclarationNode* = this.ctx.decl_index.declaration_of(def);
+        const declared: DeclarationNode* = this.ctx.declared.declaration_of(def);
         if (declared == null) { return; }
         const none: [DeclarationNode*] = [];
         mut params: &[DeclarationNode*] = &none;
@@ -2707,7 +2704,7 @@ type struct NameResolver {
                 this.resolver.intern_table.resolve(name), parameters, if (parameters == 1) { "" } else { "s" },
                 written, if (written == 1) { "" } else { "s" }, if (written == 1) { "is" } else { "are" }));
         d = d.at_with_label(g.span, if (written > parameters) { "too many type arguments" } else { "too few type arguments" });
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
     }
 
     /// E0316 at an object type whose `virtual` is written on something that
@@ -2731,7 +2728,7 @@ type struct NameResolver {
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0316_VIRTUAL_MISUSE,
             fmt::format("`%s` is not a trait, so `%s` is not a trait object", written, o.form.spell(written)));
         d = d.at_with_label(o.span, "not a trait");
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
     }
 
     /// E0317 at an object type that writes a number of type arguments other
@@ -2740,7 +2737,7 @@ type struct NameResolver {
     /// associated types, each in the order the trait declares it
     /// (`virtual mut &Iterator<i32>` binds `Item`).
     refuse_object_argument_count(&this, o: ObjectAnnotation*, trait_def: DefId) -> void {
-        const decl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(trait_def);
+        const decl: TraitDecl* = this.ctx.declared.get_trait_decl(trait_def);
         const written: i64 = match (*o.trait_annotation) {
             TypeAnnotation::Generic(g) => { g.args.length() }
             _                          => { 0 }
@@ -2758,7 +2755,7 @@ type struct NameResolver {
         if (expected > 0) {
             d = d.with_note(fmt::format("an object type writes the trait's type parameters, then its associated types, in the order they are declared: %s", names));
         }
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
     }
 
     /// E0317 at a bound - a where clause's, a supertrait, an associated
@@ -2769,7 +2766,7 @@ type struct NameResolver {
     /// associated types are not positions of the trait's.  The bound is
     /// refused, so a call it is unmet at does not report it again.
     refuse_bound_argument_count(&this, tref: TraitRef*) -> void {
-        const decl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(this.ctx.resolutions.trait_of(tref));
+        const decl: TraitDecl* = this.ctx.declared.get_trait_decl(this.ctx.resolutions.trait_of(tref));
         if (decl == null) { return; }
         const most: i64 = decl.generic_params.length() + decl.assoc_types.length();
         const written: i64 = tref.type_args.length();
@@ -2789,7 +2786,7 @@ type struct NameResolver {
             d = d.with_note(fmt::format("a bound writes the trait's type parameters, then its own associated types, in the order they are declared: %s",
                 this.trait_positions_shown(decl)));
         }
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
     }
 
     /// E0317 at an implementation head that leaves out a type parameter of
@@ -2802,7 +2799,7 @@ type struct NameResolver {
         if (node.trait_annotation == null) { return; }
         const trait_def: DefId = this.ctx.resolutions.trait_named_by(node.trait_annotation);
         if (!trait_def.is_valid()) { return; }
-        const decl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(trait_def);
+        const decl: TraitDecl* = this.ctx.declared.get_trait_decl(trait_def);
         if (decl == null) { return; }
         mut required: i64 = 0;
         for (mut i: i64 = 0; i < decl.generic_params.length(); i++) {
@@ -2832,7 +2829,7 @@ type struct NameResolver {
         }
         d = d.with_note(fmt::format("an implementation writes the type parameters of `%s` in the order they are declared, up to the last that has no default: %s",
             shown, names));
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
     }
 
     /// The trait's type parameters, then its associated types, as a
@@ -2866,7 +2863,7 @@ type struct NameResolver {
                 found.form.spell(TypeAnnotation::spell(found.trait_annotation, this.resolver.intern_table)),
                 this.resolver.intern_table.resolve(func.name)));
         d = d.at_with_label(found.span, "a trait object in an `extern` signature");
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
     }
 
     /// Answer the struct literal `e` with the type its path names where it is
@@ -2932,7 +2929,7 @@ type struct NameResolver {
     /// associated type `Member` (E0203).
     check_this_projection(&this, pj: ProjectionAnnotation*, owner_trait: DefId) -> void {
         const tdecl: TraitDecl* = if (owner_trait.is_valid()) {
-            this.ctx.generic_registry.get_trait_decl(owner_trait)
+            this.ctx.declared.get_trait_decl(owner_trait)
         } else {
             null
         };
@@ -2941,9 +2938,9 @@ type struct NameResolver {
         mut found: DefId = DefId::invalid();
         mut ambiguous: boolean = false;
         if (tdecl != null) {
-            const traits: [DefId] = this.ctx.generic_registry.trait_and_supertraits(owner_trait);
+            const traits: [DefId] = this.ctx.declared.trait_and_supertraits(owner_trait);
             for (mut t: i64 = 0; t < traits.length(); t++) {
-                const td: TraitDecl* = this.ctx.generic_registry.get_trait_decl(traits[t]);
+                const td: TraitDecl* = this.ctx.declared.get_trait_decl(traits[t]);
                 if (td == null || td.assoc_type_index(pj.member) < 0) { continue; }
                 if (found.is_valid() && found != traits[t]) { ambiguous = true; }
                 found = traits[t];
@@ -2968,7 +2965,7 @@ type struct NameResolver {
                     this.resolver.intern_table.resolve(tdecl.name), member)
             }
         });
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
         this.ctx.resolutions.refuse(pj.id);
     }
 
@@ -2998,9 +2995,9 @@ type struct NameResolver {
             mut found: DefId = DefId::invalid();
             mut ambiguous: boolean = false;
             for (mut b: i64 = 0; b < bounds.length(); b++) {
-                const traits: [DefId] = this.ctx.generic_registry.trait_and_supertraits(bounds[b]);
+                const traits: [DefId] = this.ctx.declared.trait_and_supertraits(bounds[b]);
                 for (mut t: i64 = 0; t < traits.length(); t++) {
-                    const tdecl: TraitDecl* = this.ctx.generic_registry.get_trait_decl(traits[t]);
+                    const tdecl: TraitDecl* = this.ctx.declared.get_trait_decl(traits[t]);
                     if (tdecl == null || tdecl.assoc_type_index(member_sym) < 0) { continue; }
                     if (found.is_valid() && found != traits[t]) { ambiguous = true; }
                     if (this.resolver.bounds_of_param_by(pp.param, bounds[b]).length() > 1) { ambiguous = true; }
@@ -3021,7 +3018,7 @@ type struct NameResolver {
             } else {
                 fmt::format("no bound of `%s` declares `%s`", param, member)
             });
-            this.ctx.emit_diagnostic(d);
+            this.ctx.diagnostics.emit(d);
             if (pp.ann != null) { this.ctx.resolutions.restate(pp.ann.id, Res::Err); }
             if (pp.proj != null) { this.ctx.resolutions.refuse(pp.proj.id); }
         }
@@ -3120,7 +3117,7 @@ type struct NameResolver {
         d = d.with_note(fmt::format(
             "write the path out to say which one is meant, `%s::%s` or `%s::%s`",
             a, leaf, b, leaf));
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
         return true;
     }
 
@@ -3145,18 +3142,18 @@ type struct NameResolver {
             mut miss: Diagnostic = Diagnostic::error(ErrorCode::E0201_UNDEFINED_VARIABLE,
                 fmt::format("cannot find value `%s` in this scope", written));
             miss = miss.at_with_label(p.span, "not found in this scope");
-            this.ctx.emit_diagnostic(miss);
+            this.ctx.diagnostics.emit(miss);
             this.ctx.resolutions.read_as(p.id, Reading::ConstantPath(Res::Err));
             return;
         }
-        const declared: DeclarationNode* = this.ctx.decl_index.declaration_of(member_def);
+        const declared: DeclarationNode* = this.ctx.declared.declaration_of(member_def);
         const variable: VarDecl* = if (declared != null) { DeclarationNode::var_of(declared) } else { null };
         if (variable == null || variable.is_mutable) {
             mut d: Diagnostic = Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN,
                 fmt::format("`%s` is not a constant, so it cannot be matched against", written));
             d = d.at_with_label(p.span, "not a constant");
             d = d.with_note("a path in a pattern names an enum variant or a constant");
-            this.ctx.emit_diagnostic(d);
+            this.ctx.diagnostics.emit(d);
             this.ctx.resolutions.read_as(p.id, Reading::ConstantPath(Res::Err));
             return;
         }
@@ -3357,7 +3354,7 @@ type struct NameResolver {
         } else {
             d = d.with_note(fmt::format("`%s` offers %s", resolved_module, listed));
         }
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
     }
 
     /// E0502: an import path that is no module's registered name.  The
@@ -3379,7 +3376,7 @@ type struct NameResolver {
         if (abbreviated.length() > 0) {
             d = d.help(fmt::format("an import names a module whole; the name this path abbreviates is %s", named));
         }
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
     }
 
     /// E0244: an import entry - `import A::B as C;`, `import A::{ B }`,
@@ -3396,7 +3393,7 @@ type struct NameResolver {
             fmt::format("`%s` is declared in `%s`, and `%s::%s` is a module", leaf, owner, owner, leaf));
         d = d.help(fmt::format(
             "rename the item `%s` or the module `%s::%s`", leaf, owner, leaf));
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
     }
 
     /// The graph's index of the sub-module an import's `i`th entry names,
@@ -3419,7 +3416,7 @@ type struct NameResolver {
                 this.resolver.intern_table.shown(m.decl_name()),
                 this.resolver.intern_table.shown(use_module.decl_name())));
         d = d.at_with_label(decl.span, "internal module named by this import");
-        this.ctx.emit_diagnostic(d);
+        this.ctx.diagnostics.emit(d);
         return true;
     }
 
@@ -3661,7 +3658,7 @@ type struct NameResolver {
                             if (this.ctx.has_namespace()) { this.ctx.namespace_display() } else { this.ctx.source.source_file }));
                     d = d.at_with_label(decl.span,
                         if (is_internal) { "internal declaration named by this import" } else { "private declaration named by this import" });
-                    this.ctx.emit_diagnostic(d);
+                    this.ctx.diagnostics.emit(d);
                     // The name is bound to nothing, HERE: a use of it is then
                     // `Err` with this as its report, not a second diagnostic
                     // saying the name does not exist.
@@ -3807,7 +3804,7 @@ implement trait Walk for struct NameResolver {
             // value parameter sharing a generic param's name is not falsely
             // flagged.
             if (NameResolver::repeats_parameter(node_decl, i)) {
-                this.ctx.emit_error_at(
+                this.ctx.diagnostics.error_at(
                     ErrorCode::E0205_REDEFINED_SYMBOL,
                     fmt::format("the parameter `%s` is already declared in this function",
                         this.resolver.intern_table.resolve(param.name)),
@@ -4139,7 +4136,7 @@ implement trait Walk for struct NameResolver {
             // silently accepted. Shadowing in a nested block is a distinct
             // child scope and remains allowed.
             if (this.resolver.current_scope_has(node.name)) {
-                this.ctx.emit_error_at(
+                this.ctx.diagnostics.error_at(
                     ErrorCode::E0205_REDEFINED_SYMBOL,
                     fmt::format("the name `%s` is already declared in this scope",
                         this.resolver.intern_table.resolve(node.name)),
@@ -4170,7 +4167,7 @@ implement trait Walk for struct NameResolver {
             // Reject two bindings that introduce the same local name (E0205):
             // `const {x, x} = ...` would otherwise drop the duplicate silently.
             if (NameResolver::repeats_binding(node, i)) {
-                this.ctx.emit_error_at(
+                this.ctx.diagnostics.error_at(
                     ErrorCode::E0205_REDEFINED_SYMBOL,
                     fmt::format("the name `%s` is bound more than once in this destructuring",
                         this.resolver.intern_table.resolve(b.local_name)),
@@ -4390,7 +4387,7 @@ implement trait Walk for struct NameResolver {
         // claimed.
         match (node.language_item) {
             Option::Some(item) => {
-                const claimed: DefId = this.ctx.generic_registry.wellknown(item);
+                const claimed: DefId = this.ctx.declared.wellknown(item);
                 if (claimed.is_valid()) { this.ctx.resolutions.answer(e.id, Res::Def(claimed)); }
             }
             Option::None => { }
@@ -4552,7 +4549,7 @@ implement trait Walk for struct NameResolver {
     /// expression of this scope.
     walk_coalesce(mut &this, e: ExpressionNode*, node: CoalesceExpr*) -> void {
         this.walk_expr(node.value);
-        if (!this.ctx.generic_registry.wellknown(LangItem::Option).is_valid()) {
+        if (!this.ctx.declared.wellknown(LangItem::Option).is_valid()) {
             this.answer_language_option(e.id, node.operator,
                 "`??` takes the language's `Option` apart, and nothing in this build declares it",
                 "this operator", "write the match on the value");
@@ -4781,7 +4778,7 @@ implement trait Walk for struct NameResolver {
 /// first, so the earlier module's import declares no symbol at all and the name
 /// is absent from its scope for the rest of the compilation.
 type struct NameDeclarationPass {
-    static run(ctx: mut CompilationContext*) -> PassResult {
+    static run(ctx: mut NameContext*) -> PassResult {
         const snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
 
         ctx.install_prelude_modules();
@@ -4819,7 +4816,7 @@ type struct NameDeclarationPass {
     /// entry file's: its own module-level binding `main`, when that names a
     /// function.  Every later question "is this the entry point" is asked
     /// of this identity.
-    static record_entry_fn(ctx: mut CompilationContext*) -> void {
+    static record_entry_fn(ctx: mut NameContext*) -> void {
         if (!ModuleGraph::paths_equal_ignore_case(ctx.source.source_file, ctx.source.entry_file)) { return; }
         const m: ModulePath = ctx.current_module();
         if (!m.is_valid()) { return; }
@@ -4836,7 +4833,7 @@ type struct NameDeclarationPass {
     /// read off the declaration node the importer pinned.  A reference whose
     /// declaration is not declared yet - a later module's - waits; one the
     /// importer could not pin is never answered.
-    static settle_c_refs(ctx: mut CompilationContext*) -> void {
+    static settle_c_refs(ctx: mut NameContext*) -> void {
         mut kept: i64 = 0;
         for (mut i: i64 = 0; i < ctx.source.c_refs.length(); i++) {
             const r: CRecordRef = ctx.source.c_refs[i];
@@ -4866,7 +4863,7 @@ type struct NameResolutionPass {
     /// an import answered through another module's `export` then finds the
     /// name whichever order the walk takes, where inside an import cycle no
     /// walk order puts the exporter first.
-    static bind_exports(ctx: mut CompilationContext*) -> PassResult {
+    static bind_exports(ctx: mut NameContext*) -> PassResult {
         const snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
         ctx.install_prelude_modules();
         const root: ProgramNode* = ctx.source.tree;
@@ -4891,7 +4888,7 @@ type struct NameResolutionPass {
     /// after the modules its `export` lines name, so one that passes on a
     /// name another module passes on finds it offered.  Two modules may
     /// export from each other; the second one reached is placed first.
-    static export_order(ctx: CompilationContext*) -> [u32] {
+    static export_order(ctx: NameContext*) -> [u32] {
         const count: u32 = ctx.module_graph.module_count();
         mut placed: [boolean] = [];
         for (mut i: u32 = 0; i < count; i++) { placed.push(false); }
@@ -4903,7 +4900,7 @@ type struct NameResolutionPass {
         return order;
     }
 
-    private static place_exporter(ctx: CompilationContext*, index: u32, placed: mut [boolean]*, order: mut [u32]*) -> void {
+    private static place_exporter(ctx: NameContext*, index: u32, placed: mut [boolean]*, order: mut [u32]*) -> void {
         if ((*placed)[index]) { return; }
         (*placed)[index] = true;
         const root: ProgramNode* = ctx.module_graph.get_module_ast(index);
@@ -4948,7 +4945,7 @@ type struct NameResolutionPass {
     /// named type (a pointer, a function type) or an alias with parameters
     /// of its own owns no path of its own, and the segment is answered with
     /// the alias, which owns nothing.
-    static settle_alias_paths(ctx: mut CompilationContext*) -> void {
+    static settle_alias_paths(ctx: mut NameContext*) -> void {
         for (mut i: i64 = 0; i < ctx.alias_paths.length(); i++) {
             const node_e: ExpressionNode* = ctx.alias_paths[i].path;
             const node: ScopeResolutionExpr* = ExpressionNode::scope_resolution_of(node_e);
@@ -5018,7 +5015,7 @@ type struct NameResolutionPass {
     /// alias's arguments, which nothing substitutes yet, so it is refused
     /// where it is written rather than answered with the alias, which owns
     /// no member.
-    static refuse_generic_alias_path(ctx: mut CompilationContext*, e: ExpressionNode*, node: ScopeResolutionExpr*) -> void {
+    static refuse_generic_alias_path(ctx: mut NameContext*, e: ExpressionNode*, node: ScopeResolutionExpr*) -> void {
         const written: string = ctx.resolver.intern_table.resolve(node.scope.spelling(ctx.resolver.intern_table));
         const member: string = ctx.resolver.intern_table.resolve(node.member_name);
         const span: SourceSpan = if (node.scope.span().has_location()) { node.scope.span() } else { e.span };
@@ -5027,28 +5024,28 @@ type struct NameResolutionPass {
                 written, member, written));
         d = d.at_with_label(span, "a generic alias used as a path");
         d = d.help("write the path through the type the alias names, with its type arguments");
-        ctx.emit_diagnostic(d);
+        ctx.diagnostics.emit(d);
     }
 
     /// E0233 at a struct literal through a generic alias, `Keyed::<boolean> {
     /// ... }` with `type Keyed<T> = Pair<T, i64>;`: like a path through one,
     /// the literal would name the target over the alias's arguments, which
     /// nothing substitutes, so it is refused where it is written.
-    static refuse_generic_alias_literal(ctx: mut CompilationContext*, node: StructExpr*, span: SourceSpan) -> void {
+    static refuse_generic_alias_literal(ctx: mut NameContext*, node: StructExpr*, span: SourceSpan) -> void {
         const written: string = node.type_path.text(ctx.resolver.intern_table);
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0233_UNDEFINED_SYMBOL,
             fmt::format("cannot build a `%s` literal: `%s` is a generic type alias, and a struct literal through one is not supported",
                 written, written));
         d = d.at_with_label(span, "a generic alias used as a struct literal's type");
         d = d.help("write the literal through the type the alias names, with its type arguments");
-        ctx.emit_diagnostic(d);
+        ctx.diagnostics.emit(d);
     }
 
     /// E0307 at type arguments written on an alias with no type parameters,
     /// `PI::<u8>::size()` with `type PI = Pl<i32>;`: the alias fixes its
     /// target's arguments, so arguments written on it are too many rather
     /// than a second choice of the target's.
-    static refuse_alias_type_args(ctx: mut CompilationContext*, e: ExpressionNode*, node: ScopeResolutionExpr*) -> void {
+    static refuse_alias_type_args(ctx: mut NameContext*, e: ExpressionNode*, node: ScopeResolutionExpr*) -> void {
         const written: string = ctx.resolver.intern_table.resolve(node.scope.spelling(ctx.resolver.intern_table));
         const n: i64 = node.scope.leaf_argument_count();
         const plural: string = if (n == 1) { "" } else { "s" };
@@ -5058,11 +5055,11 @@ type struct NameResolutionPass {
                 written, n, plural, if (n == 1) { "is" } else { "are" }));
         d = d.at_with_label(span, "too many type arguments");
         d = d.help("the alias fixes its target's type arguments; to choose others, write the path through the target type");
-        ctx.emit_diagnostic(d);
+        ctx.diagnostics.emit(d);
     }
 
     /// The alias declared as `d`, or null when `d` is not one.
-    static alias_decl(ctx: CompilationContext*, d: DefId) -> TypeAliasDecl* {
+    static alias_decl(ctx: NameContext*, d: DefId) -> TypeAliasDecl* {
         if (!d.is_valid()) { return null; }
         for (mut i: i64 = 0; i < ctx.alias_decls.length(); i++) {
             const declared: DeclarationNode* = ctx.alias_decls[i].decl;
@@ -5072,7 +5069,7 @@ type struct NameResolutionPass {
     }
 
     /// Run the name resolution pass on the compilation context.
-    static run(ctx: mut CompilationContext*) -> PassResult {
+    static run(ctx: mut NameContext*) -> PassResult {
         const snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
 
         ctx.install_prelude_modules();

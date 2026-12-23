@@ -1,0 +1,393 @@
+/// What the program declares, by definition: the declaration each definition
+/// was registered for, the traits, the constants of each type, the
+/// declarations the language items name and the modules in scope everywhere.
+/// Filled as the name layer declares each module's names, and read by it and
+/// every stage after it.
+
+namespace compiler::resolver::declared;
+
+import compiler::ast::declaration::{ DeclarationNode, FunctionDecl, TraitDecl };
+import compiler::modules::module_graph::{ ModulePath };
+import compiler::names::intern_table::{ InternTable };
+import compiler::names::lang_item::{ LangItem };
+import compiler::names::res::{ DefId, DefTable, ResBase };
+import compiler::names::symbol_str::{ SymbolStr };
+import compiler::resolver::resolutions::{ Resolutions };
+import std::core::pair::{ Pair };
+
+type struct Declared {
+    defs:  mut DefTable*;
+    /// What the name layer answered: the definition of each method a trait
+    /// declares, and the trait each supertrait names.
+    names: Resolutions*;
+
+    // -- Trait declarations --
+    // Every trait's declaration (generic or not; a non-generic trait is no
+    // template), by the trait's definition: default-method synthesis clones
+    // the defaults an implementation does not override from it, and the
+    // trait-method door finds a method's position in it.  `trait_decl_slots`
+    // is the position in `trait_decl_nodes` by the definition's slot in the
+    // definition table, -1 for a definition that is no registered trait.
+    private trait_decl_slots:   [i64];
+    private trait_decl_nodes:   [TraitDecl*];
+    // The identity each node was registered under, positionally aligned with
+    // `trait_decl_nodes`. A node's own `name` is its written leaf, so a scan
+    // that finds a node by walking cannot hand its caller a key this table
+    // accepts without it.
+    private trait_decl_keys:    [DefId];
+
+    // -- Well-known trait identities --
+    // The language names a fixed set of traits itself: the `Copy`/`Send`/`Sync`
+    // markers, `Drop`, `Future`, and the operator traits behind `+`, `==`,
+    // `[]`, `*` and friends.  A check for one of them asks about a specific
+    // DECLARATION, not about a spelling, so this maps each `LangItem` to the
+    // qualified identity of the declaration that claimed it.
+    //
+    // Only a declaration marked `![language("name")]` claims an entry, so a
+    // user trait sharing a leaf never lands here and therefore cannot answer
+    // a question the language asks of its own trait.
+    //
+    // An absent entry means that declaration is not in this program's module
+    // graph.  It is NOT "no type satisfies this": answering "no" off an absent
+    // entry reclassifies every type at once, so callers distinguish the two.
+    private wellknown_claims: [Pair<LangItem, DefId>];
+
+    // The definition's slot in `defs` -> the declaration it was registered
+    // for: a method's `MethodDecl`, a trait's declared method's
+    // `FunctionDecl`, a type's, function's or global's own node; null
+    // for a slot registered with no node (a module, a primitive, an
+    // instance).
+    private declarations:   [DeclarationNode*];
+
+    // The modules `std::prelude` re-exports (those whose public types - Rc,
+    // Box, Option, Range, ... - are auto-in-scope in every module).  A LOCAL
+    // type whose leaf collides with one of these is a hard conflict
+    // (ambiguous), not a silent shadow.  Populated once.
+    private prelude_modules:     [ModulePath];
+
+    /// The constants each type declares (`Point::ORIGIN`, `i32::MAX`),
+    /// parallel arrays: the owning type's definition (a primitive's
+    /// included), the constant's leaf, and the constant's definition.
+    /// Read only through `type_constant`.
+    private type_constant_owners: [DefId];
+    private type_constant_leaves: [SymbolStr];
+    private type_constant_defs:   [DefId];
+
+
+    static new(defs: mut DefTable*, names: Resolutions*) -> Declared {
+        return Declared {
+            defs: defs, names: names, trait_decl_slots: [], trait_decl_nodes: [], trait_decl_keys: [], wellknown_claims: [],
+            declarations: [], prelude_modules: [], type_constant_owners: [], type_constant_leaves: [], type_constant_defs: [],
+        };
+    }
+
+    /// Register a trait declaration's AST under the trait's definition, so
+    /// default-method synthesis can find it cross-module when an impl block
+    /// names the trait.  Registering one definition again replaces its node.
+    register_trait_decl(mut &this, name: DefId, node: TraitDecl*) -> void {
+        if (node == null || !name.is_valid()) { return; }
+        const existing: i64 = this.trait_decl_position(name);
+        if (existing >= 0) {
+            this.trait_decl_nodes[existing] = node;
+            return;
+        }
+        const slot: i64 = this.defs.slot(name);
+        while (this.trait_decl_slots.length() <= slot) { this.trait_decl_slots.push(-1); }
+        this.trait_decl_slots[slot] = this.trait_decl_nodes.length();
+        this.trait_decl_nodes.push(node);
+        this.trait_decl_keys.push(name);
+    }
+
+    /// The position of the definition `name`'s declaration in
+    /// `trait_decl_nodes`, or -1 when no trait was registered under it.
+    trait_decl_position(&this, name: DefId) -> i64 {
+        if (!name.is_valid()) { return -1; }
+        const slot: i64 = this.defs.slot(name);
+        if (slot < 0 || slot >= this.trait_decl_slots.length()) { return -1; }
+        return this.trait_decl_slots[slot];
+    }
+
+    /// Look up a trait declaration's AST by the trait's definition. Returns
+    /// null when no such trait was registered.  Two traits written under one
+    /// path are two definitions, so they stay distinct.
+    get_trait_decl(&this, name: DefId) -> TraitDecl* {
+        const at: i64 = this.trait_decl_position(name);
+        if (at < 0) { return null; }
+        return this.trait_decl_nodes[at];
+    }
+
+    /// A trait's method is named by its leaf in two
+    /// places, a call a bound of the trait answers and an implementation's
+    /// method written for the trait, and both meet the trait's declaration
+    /// only by that leaf; this is where the leaf becomes the method's
+    /// position among the trait's declared ones, which every later reader
+    /// asks by instead.
+    ///
+    /// Answers the first declared method of the name, or -1 when the trait
+    /// (asked by identity) declares none.
+    trait_item_slot(&this, trait_def: DefId, leaf: SymbolStr) -> i64 {
+        const decl: TraitDecl* = this.get_trait_decl(trait_def);
+        if (decl == null) { return -1; }
+        for (mut i: i64 = 0; i < decl.methods.length(); i++) {
+            const m_decl: DeclarationNode* = decl.methods[i];
+            const m: FunctionDecl* = DeclarationNode::fn_of(m_decl);
+            if (m != null && m.name == leaf) { return i; }
+        }
+        return -1;
+    }
+
+    /// The definition of the trait `trait_def`'s `slot`-th declared method;
+    /// invalid when it declares none there.
+    trait_item_definition(&this, trait_def: DefId, slot: i64) -> DefId {
+        const decl: TraitDecl* = this.get_trait_decl(trait_def);
+        if (decl == null || slot < 0 || slot >= decl.methods.length() || decl.methods[slot] == null) { return DefId::invalid(); }
+        return this.names.definition(decl.methods[slot].id);
+    }
+
+    /// The position of the trait method definition `d` among its trait's
+    /// declared methods, or -1 when `d` is not one of them.  Asked by the
+    /// definition, so a caller holding a trait method's identity never
+    /// names it.
+    trait_item_position(&this, d: DefId) -> i64 {
+        if (!d.is_valid()) { return -1; }
+        const decl: TraitDecl* = this.get_trait_decl(this.defs.parent_of(d));
+        if (decl == null) { return -1; }
+        for (mut i: i64 = 0; i < decl.methods.length(); i++) {
+            if (decl.methods[i] != null && this.names.definition(decl.methods[i].id) == d) { return i; }
+        }
+        return -1;
+    }
+
+    /// `trait_def` followed by every trait it inherits, directly or through
+    /// another supertrait, each once: the traits whose methods a bound
+    /// naming `trait_def` gives its subject.  Walked by what the name layer
+    /// answered for each supertrait where it is written; one it could not
+    /// place adds nothing.  A cycle ends at the first trait seen twice.
+    trait_and_supertraits(&this, trait_def: DefId) -> [DefId] {
+        mut out: [DefId] = [];
+        if (!trait_def.is_valid()) { return out; }
+        out.push(trait_def);
+        mut next: i64 = 0;
+        while (next < out.length()) {
+            const decl: TraitDecl* = this.get_trait_decl(out[next]);
+            next += 1;
+            if (decl == null) { continue; }
+            for (mut i: i64 = 0; i < decl.base_traits.length(); i++) {
+                const sup: DefId = this.names.trait_of(&decl.base_traits[i]);
+                if (!sup.is_valid()) { continue; }
+                mut seen: boolean = false;
+                for (mut j: i64 = 0; j < out.length(); j++) {
+                    if (out[j] == sup) { seen = true; break; }
+                }
+                if (!seen) { out.push(sup); }
+            }
+        }
+        return out;
+    }
+
+    /// The traits whose methods the table of an object of `trait_def` holds,
+    /// in the table's order: each supertrait's own order first, in the order
+    /// the supertraits are written, then `trait_def` itself.  A trait
+    /// reached a second time keeps its first place, so a subtrait's table
+    /// starts with its first supertrait's whole table.  A supertrait the
+    /// name layer could not place, and one that inherits back from a trait
+    /// still being laid out, add nothing.
+    object_table_traits(&this, trait_def: DefId) -> [DefId] {
+        mut out: [DefId] = [];
+        mut open: [DefId] = [];
+        this.lay_out_object_table(trait_def, &out, &open);
+        return out;
+    }
+
+    lay_out_object_table(&this, trait_def: DefId, out: mut &[DefId], open: mut &[DefId]) -> void {
+        if (!trait_def.is_valid()) { return; }
+        for (mut j: i64 = 0; j < out.length(); j++) {
+            if (out[j] == trait_def) { return; }
+        }
+        for (mut j: i64 = 0; j < open.length(); j++) {
+            if (open[j] == trait_def) { return; }
+        }
+        const decl: TraitDecl* = this.get_trait_decl(trait_def);
+        if (decl == null) { return; }
+        open.push(trait_def);
+        for (mut i: i64 = 0; i < decl.base_traits.length(); i++) {
+            this.lay_out_object_table(this.names.trait_of(&decl.base_traits[i]), out, open);
+        }
+        out.push(trait_def);
+    }
+
+    /// The position among the method words of the table of an object of
+    /// `object_trait` that holds `declaring`'s method at `slot`: the
+    /// methods of every trait laid out before `declaring`
+    /// (`object_table_traits`), then `slot`.  The one answer both the table
+    /// and a call through it read; -1 when the table holds no such method.
+    object_table_index(&this, object_trait: DefId, declaring: DefId, slot: i64) -> i64 {
+        const traits: [DefId] = this.object_table_traits(object_trait);
+        mut before: i64 = 0;
+        for (mut k: i64 = 0; k < traits.length(); k++) {
+            const decl: TraitDecl* = this.get_trait_decl(traits[k]);
+            if (traits[k] == declaring) {
+                if (slot < 0 || slot >= decl.methods.length()) { return -1; }
+                return before + slot;
+            }
+            before += decl.methods.length();
+        }
+        return -1;
+    }
+
+    /// How many method words the table of an object of `trait_def` holds.
+    object_table_method_count(&this, trait_def: DefId) -> i64 {
+        const traits: [DefId] = this.object_table_traits(trait_def);
+        mut n: i64 = 0;
+        for (mut k: i64 = 0; k < traits.length(); k++) {
+            n += this.get_trait_decl(traits[k]).methods.length();
+        }
+        return n;
+    }
+
+    /// Record `def` as `item`.  Only `NameContext::claim_language_item`
+    /// calls this, once it has read the declaration's `![language]` and
+    /// found the item unclaimed, so a claim is always a declaration's own
+    /// identity, never one built from a name.
+    ///
+    /// Every consumer asks by the `LangItem` and gets back the identity
+    /// recorded here, so no consumer needs to know a spelling - which is
+    /// what stops a user declaration from answering by being spelled the
+    /// same.
+    record_lang_item(mut &this, item: LangItem, def: DefId) -> void {
+        this.wellknown_claims.push(Pair::<LangItem, DefId>::new(item, def));
+    }
+
+    /// How a diagnostic names `item`: its claiming declaration's own name,
+    /// or the item's `![language]` name when nothing claimed it.  For
+    /// printing only; nothing is compared with it.
+    lang_item_shown(&this, item: LangItem, table: InternTable*) -> string {
+        const leaf: SymbolStr = this.lang_item_leaf(item);
+        if (!leaf.is_valid()) { return item.name(); }
+        return table.resolve(leaf);
+    }
+
+    /// The name the declaration that claimed `item` was written with (the
+    /// `drop` of `Drop::drop`), read from its definition; empty when
+    /// nothing claimed `item`.  What code the compiler builds spells a call
+    /// of the item with, and what a method it defines for the item is named.
+    lang_item_leaf(&this, item: LangItem) -> SymbolStr {
+        const d: DefId = this.wellknown(item);
+        if (!d.is_valid()) { return SymbolStr::empty(); }
+        return this.defs.leaf_of(d).spelling();
+    }
+
+    /// The definition that claimed `item`, or an invalid id when no such
+    /// declaration is in this program's module graph.  Absence is not a
+    /// "no" - see the field comment.
+    wellknown(&this, item: LangItem) -> DefId {
+        for (mut i: i64 = 0; i < this.wellknown_claims.length(); i++) {
+            if (this.wellknown_claims[i].first == item) { return this.wellknown_claims[i].second; }
+        }
+        return DefId::invalid();
+    }
+
+    /// Whether the written method leaf `leaf` names the trait method that
+    /// claimed `method` (`x.drop()` naming `Drop`'s `drop`): the trait-method
+    /// door places the leaf in the claiming trait, and the position must be
+    /// the claimed method's.  False when no declaration claimed `method`.
+    names_lang_method(&this, leaf: SymbolStr, method: LangItem) -> boolean {
+        const d: DefId = this.wellknown(method);
+        if (!d.is_valid()) { return false; }
+        const slot: i64 = this.trait_item_slot(this.defs.parent_of(d), leaf);
+        return slot >= 0 && slot == this.trait_item_position(d);
+    }
+
+    /// Keep `decl` as the declaration the definition `d` was registered
+    /// for, by the registrar holding both.
+    keep_declaration(mut &this, d: DefId, decl: DeclarationNode*) -> void {
+        if (!d.is_valid()) { return; }
+        const slot: i64 = this.defs.slot(d);
+        while (this.declarations.length() <= slot) { this.declarations.push(null); }
+        this.declarations[slot] = decl;
+    }
+
+    /// The declaration the definition `d` was registered for, or null when
+    /// `d` is invalid or was registered with no node.
+    declaration_of(&this, d: DefId) -> DeclarationNode* {
+        if (!d.is_valid()) { return null; }
+        const slot: i64 = this.defs.slot(d);
+        if (slot >= this.declarations.length()) { return null; }
+        return this.declarations[slot];
+    }
+
+    /// Record the namespaces re-exported by `std::prelude` (deduped).  A local
+    /// same-leaf as any type in these namespaces is a hard conflict.
+    ///
+    /// These namespaces' public types (Rc, Box, Option, Result, Range,
+    /// Iterator, Array, Slice, ...) are auto-in-scope in every module via the
+    /// injected `import std::prelude`.
+    ///
+    /// The list is DERIVED from `std::prelude`'s `module` declarations by the
+    /// caller, which reads them off the module graph.
+    register_prelude_namespaces(mut &this, prelude: [ModulePath]) -> void {
+        for (mut i: i64 = 0; i < prelude.length(); i++) {
+            mut seen: boolean = false;
+            for (mut j: i64 = 0; j < this.prelude_modules.length(); j++) {
+                if (this.prelude_modules[j] == prelude[i]) { seen = true; }
+            }
+            if (!seen) { this.prelude_modules.push(prelude[i]); }
+        }
+    }
+
+    /// The namespaces reachable without an import, as recorded.
+    ///
+    /// The visibility relation and the scope walk's outermost tier are the same
+    /// set asked two ways, so both read this one registration; a prelude the
+    /// one accepts and the other does not bind is the gap that sends a name to
+    /// a leaf-index search instead of to its module.
+    prelude_namespaces(&this) -> [ModulePath] {
+        mut out: [ModulePath] = [];
+        for (mut i: i64 = 0; i < this.prelude_modules.length(); i++) {
+            out.push(this.prelude_modules[i]);
+        }
+        return out;
+    }
+
+    is_prelude_ns(&this, ns: ModulePath) -> boolean {
+        for (mut i: i64 = 0; i < this.prelude_modules.length(); i++) {
+            if (this.prelude_modules[i] == ns) { return true; }
+        }
+        return false;
+    }
+
+    /// Record `def` as the constant the type `owner` declares as `leaf`.
+    /// False, recording nothing, when `owner` already declares a constant
+    /// under `leaf`: the caller reports the redeclaration.
+    declare_type_constant(mut &this, owner: DefId, leaf: SymbolStr, def: DefId) -> boolean {
+        if (this.type_constant(owner, leaf).is_valid()) { return false; }
+        this.type_constant_owners.push(owner);
+        this.type_constant_leaves.push(leaf);
+        this.type_constant_defs.push(def);
+        return true;
+    }
+
+    /// The type a path's qualifier names, as the owner its constants are
+    /// recorded under: a declared type's definition, or a primitive's.
+    /// Invalid for a qualifier that names neither.
+    type_constant_owner(&this, base: ResBase) -> DefId {
+        return match (base) {
+            ResBase::Def(d)    => { d }
+            ResBase::PrimTy(p) => { this.defs.primitive(p) }
+            _                  => { DefId::invalid() }
+        };
+    }
+
+    /// The constant the type `owner` declares as `leaf`, or the invalid id.
+    /// The one door for a type's constant: a path `T::NAME` with `T` a
+    /// type is answered here, whichever pass asks.
+    type_constant(&this, owner: DefId, leaf: SymbolStr) -> DefId {
+        if (!owner.is_valid()) { return DefId::invalid(); }
+        for (mut i: i64 = 0; i < this.type_constant_defs.length(); i++) {
+            if (this.type_constant_leaves[i].id == leaf.id && this.type_constant_owners[i] == owner) {
+                return this.type_constant_defs[i];
+            }
+        }
+        return DefId::invalid();
+    }
+}

@@ -5,6 +5,8 @@
 
 namespace compiler::driver::compilation_context;
 
+import compiler::resolver::declared::{ Declared };
+import compiler::resolver::name_context::{ NameContext };
 import compiler::modules::source_context::{ SourceContext };
 import compiler::analysis::checked_program::{ CheckedProgram };
 import compiler::thir::{ FunctionInstances, ThirProgram };
@@ -20,22 +22,17 @@ import compiler::types::{ type_ref, arena, resolver, generic_registry };
 import compiler::types::{ decl_index, const_table };
 import compiler::names::{ symbol_str, intern_table, qualified_name };
 import compiler::resolver::{ resolver };
-import compiler::names::res::{ DeclVisibility, DefId, DefTable, DefKind, ResSlot };
+import compiler::names::res::{ DefId, DefTable, DefKind, ResSlot };
 import compiler::types::decl_index::{ FamilyOwner };
 import compiler::codegen::module_contents::{ ModuleContents };
 import compiler::declarations::{ InstanceTypes };
 import compiler::types::compound::{ ObjectType };
 import compiler::mir::bodies::{ MirBodies };
 import compiler::ast::{ Visibility };
-import compiler::ast::declaration::{ DeclarationNode };
-import compiler::ast::expression::{ ExpressionNode };
-import compiler::ast::pattern::{ DirectiveArgKind, DirectiveNode };
 import compiler::names::symbol_id::{ SymbolID };
 import compiler::types::generic::{ GenericParamType };
 import compiler::types::generic_registry::{ TemplateEntry, TemplateKind };
-import compiler::utils::keyword::{ Keyword };
 import compiler::names::lang_item::{ LangItem };
-import compiler::utils::log::{ Log, LogArea, LogLevel };
 import std::core::mem;
 import std::core::hash::{ FnvHasher };
 import std::collections::hashmap::{ HashMap };
@@ -51,7 +48,7 @@ import compiler::types::decl_index::{ DeclarationIndex, GlobalEntry, OverloadId 
 import compiler::diag::diagnostic::{ Diagnostic };
 import compiler::diag::severity::{ Severity };
 import compiler::diag::sink::{ DiagnosticSink };
-import compiler::modules::module_graph::{ ModuleGraph, ModuleInfo, ModuleKey, ModuleSpellingMatch };
+import compiler::modules::module_graph::{ ModuleGraph, ModuleInfo, ModuleKey };
 import compiler::project::build_manifest::{ Manifest };
 import compiler::project::project_config::{ ProjectConfig };
 import compiler::names::intern_table::{ InternTable };
@@ -71,36 +68,14 @@ import compiler::types::ownership::{ OwnershipAnswers, OwnershipQuery };
 import compiler::types::resolver::{ TypeResolver };
 import compiler::types::type_ref::{ TypeRef };
 
-/// Where a language item's claiming declaration says so.
-type struct LangClaim {
-    item: LangItem;
-    span: SourceSpan;
-}
-
-/// A type alias's declaration, which the list refers to without owning it.
-type struct AliasDeclRef {
-    decl: DeclarationNode*;
-}
-
-/// A path whose scope segment names a type alias, which the list refers to
-/// without owning it.
-type struct AliasPathRef {
-    path: ExpressionNode*;
-}
-
 type struct CompilationContext {
 public:
     /// What the stages that read source share, the module the pipeline stands
     /// in among it.
     source:            mut SourceContext*;
+    /// What the name layer and the lowering to HIR share.
+    names:             mut NameContext*;
     options:           mut BuildOptions*;
-    /// The program's entry point: the entry file's module-level `main`,
-    /// recorded once by the name layer when that module is declared;
-    /// invalid when it declares none.
-    entry_fn:          DefId;
-    /// The program's `main` as it is written: the function it starts in unless
-    /// that is made to drive an `async` one.
-    written_main:      DefId;
     /// How many closures the check on HIR has given a definition, in each
     /// module: a closure is numbered within its module.
     closure_counts:    HashMap<ModuleKey, u32, GlobalAllocator, FnvHasher>;
@@ -115,6 +90,9 @@ public:
 
     /// The one place a `DefId` is made and its path composed.
     defs: mut DefTable*;
+
+    /// The traits, the constants of types and the language items.
+    declared: mut Declared*;
 
     decl_index: mut DeclarationIndex*;
 
@@ -147,16 +125,7 @@ public:
     /// array size may name a constant declared in an imported module.
     const_table: mut ConstantTable*;
 
-    /// The `![language]` directive of each claimed item's declaration, for
-    /// a second claim's refusal to point at the first.
-    lang_claims: [LangClaim];
 
-    /// Every type alias declared, and every path whose scope segment names
-    /// one (`NameResolutionPass::settle_alias_paths` answers the paths once
-    /// every module's names are resolved).  Each node is held in a struct,
-    /// so the lists own none of the nodes.
-    alias_decls: [AliasDeclRef];
-    alias_paths: [AliasPathRef];
 
 
 
@@ -207,21 +176,20 @@ public:
         const graph: mut ModuleGraph* = source.module_graph;
         const artifacts: mut PhaseArtifacts* = new PhaseArtifacts::new();
         const decls: mut DeclarationIndex* = new DeclarationIndex::new(defs);
-        const consts: mut ConstantTable* = new ConstantTable::new(defs);
-        const resolver: mut Resolver* = new Resolver::new(intern, defs, graph);
+        const names: mut NameContext* = new NameContext::new(source);
+        const declared: mut Declared* = names.declared;
+        const consts: mut ConstantTable* = new ConstantTable::new(declared);
         const arena: mut TypeArena* = new TypeArena::new(intern, defs);
-        const resolutions: mut Resolutions* = new Resolutions::new();
-        const registry: mut GenericRegistry* = new GenericRegistry::new(arena, decls, resolutions);
+        const registry: mut GenericRegistry* = new GenericRegistry::new(arena, decls, declared);
         const type_resolver: mut TypeResolver* = new TypeResolver::new(
-            arena, intern, registry, resolver, decls, consts);
+            arena, intern, registry, names.resolver, decls, consts);
         type_resolver.set_diagnostics(source.diagnostics);
         registry.type_resolver = type_resolver;
 
         return CompilationContext {
             source:            source,
+            names:             names,
             options:           &source.options,
-            entry_fn:          DefId::invalid(),
-            written_main:      DefId::invalid(),
             closure_counts:    HashMap::<ModuleKey, u32, GlobalAllocator, FnvHasher>::new(),
 
             artifacts:     artifacts,
@@ -230,7 +198,8 @@ public:
             intern_table:  intern,
             defs:          defs,
             decl_index:    decls,
-            resolutions:   resolutions,
+            declared:      declared,
+            resolutions:   names.resolutions,
             checked_program: null,
             thir_program:    null,
             closure_forms:   ClosureForms::new(),
@@ -238,9 +207,6 @@ public:
             mir_bodies:    MirBodies::new(defs, decls),
             contents:      [],
             const_table:   consts,
-            lang_claims:          [],
-            alias_decls:          [],
-            alias_paths:          [],
             frontend_complete:    false,
             modules_discovered:   false,
             type_arena:    arena,
@@ -250,7 +216,7 @@ public:
             runtime_archive:     String::new(),
             program_file_names:  ProgramFileNames::new(""),
 
-            resolver:             resolver,
+            resolver:             names.resolver,
             type_resolver:        type_resolver,
             generic_registry:     registry,
         };
@@ -318,76 +284,6 @@ public:
     /// spelling of an expression, never a rendering of it.
     source_text(&this, span: SourceSpan) -> string { return this.source.diag_renderer.source_text(span); }
 
-    /// Get a pointer to the intern table.
-    get_intern_table(mut &this) -> mut InternTable* {
-        return this.intern_table;
-    }
-
-    get_resolver(mut &this) -> mut Resolver* {
-        return this.resolver;
-    }
-
-    /// Claim `def` as the language item its declaration `decl` names with
-    /// `![language("name")]`; a declaration without one claims nothing.
-    /// Called where the definition is minted: a type, trait, enum, union,
-    /// function or extern function where the name layer declares its
-    /// module's names, a variant where its enum is declared, a method where
-    /// the name layer defines it.  So every
-    /// type-level item is claimed once every module has declared its names,
-    /// before any is resolved, and a reference compiler-written code makes
-    /// to one is answered before the name layer meets it.  A type's place in
-    /// the type arena is given where the type is created, asked by this
-    /// identity.
-    ///
-    /// An item has one declaration: a second is refused (E0152) at both,
-    /// each naming the other, rather than one of the two silently
-    /// answering - and since modules are claimed in an order neither
-    /// declaration chose, neither is singled out as the one in the wrong.
-    /// The directive's shape is checked with the other directives', which is
-    /// later, so a malformed one claims nothing here; so is a declaration
-    /// outside the standard library, which claims nothing either, so that
-    /// its refusal is the only one and none lands on the declaration it
-    /// would have duplicated.
-    claim_language_item(mut &this, def: DefId, decl: DeclarationNode*) -> void {
-        if (!def.is_valid() || decl == null) { return; }
-        if (this.module_graph == null || !this.module_graph.in_standard_library(this.declaring_module(def))) { return; }
-        const d: DirectiveNode* = decl.find_directive(Keyword::new("language"));
-        if (d == null || d.args.length() != 1 || d.args[0].kind != DirectiveArgKind::StringLit) { return; }
-        const named: Option<LangItem> = LangItem::named(d.args[0].str_value);
-        if (named.is_none()) { return; }
-        const item: LangItem = named.unwrap();
-        const held: DefId = this.generic_registry.wellknown(item);
-        if (!held.is_valid()) {
-            this.generic_registry.record_lang_item(item, def);
-            this.lang_claims.push(LangClaim { item: item, span: d.span });
-            return;
-        }
-        if (held == def) { return; }
-        this.refuse_second_claim(item, d.span, held);
-        for (mut i: i64 = 0; i < this.lang_claims.length(); i++) {
-            if (this.lang_claims[i].item == item) {
-                this.refuse_second_claim(item, this.lang_claims[i].span, def);
-            }
-        }
-    }
-
-    /// The refusal of a claim to `item` at `at`, naming `other`, the
-    /// declaration claiming it as well.
-    refuse_second_claim(mut &this, item: LangItem, at: SourceSpan, other: DefId) -> void {
-        this.emit_error_at(ErrorCode::E0152_DIRECTIVE_BAD_ARG,
-            fmt::format("directive `![language]`: the language item `%s` is also declared by `%s`",
-                item.name(), this.intern_table.shown(this.defs.path_of(other))),
-            at);
-    }
-
-    note_alias_decl(mut &this, decl: DeclarationNode*) -> void {
-        this.alias_decls.push(AliasDeclRef { decl: decl });
-    }
-
-    note_alias_path(mut &this, path: ExpressionNode*) -> void {
-        this.alias_paths.push(AliasPathRef { path: path });
-    }
-
     /// The symbol of the table of a trait object of type `object` borrowing a
     /// value of type `value`.
     object_table_symbol(mut &this, object: TypeRef, value: TypeRef) -> SymbolStr {
@@ -395,7 +291,7 @@ public:
         // types.
         const held: ObjectType* = this.type_arena.lookup(object).as_object();
         mut arguments: [TypeRef] = [];
-        for (mut i: i64 = 0; i < this.generic_registry.get_trait_decl(held.trait_def).generic_params.length(); i++) { arguments.push(held.args[i]); }
+        for (mut i: i64 = 0; i < this.generic_registry.declared.get_trait_decl(held.trait_def).generic_params.length(); i++) { arguments.push(held.args[i]); }
         const owner: DefId = InstanceTypes { ctx: &this }.definition_of(this.type_arena.concrete(value), held.trait_def);
         return this.intern_table.intern(MangledName::for_object_table(this.intern_table, this.type_arena,
             QualifiedName::from_symbol(this.defs.path_of(held.trait_def).spelling()), &arguments,
@@ -424,9 +320,6 @@ public:
             _                                                                                            => { Option::None }
         };
     }
-
-    /// Whether `definition` is the function the program starts in.
-    is_entry_function(&this, definition: DefId) -> boolean { return definition.is_valid() && definition == this.entry_fn; }
 
     // Ownership
 
@@ -463,7 +356,7 @@ public:
     /// none.
     destructor_of(mut &this, t: TypeRef) -> Option<ThirFunctionUse> {
         if (this.is_copy(t)) { return Option::None; }
-        return this.method_given_to(this.generic_registry.wellknown(LangItem::DropDrop), t);
+        return this.method_given_to(this.generic_registry.declared.wellknown(LangItem::DropDrop), t);
     }
 
     /// The method `method`, of a trait with no parameters, as `t` implements
@@ -475,35 +368,6 @@ public:
     }
 
     // Namespace helpers
-
-    /// Whether the unit being compiled declares a module.
-    has_namespace(&this) -> boolean {
-        return this.source.unit_module.is_valid();
-    }
-
-    /// The unit's module path as text, for display.
-    namespace_display(&this) -> string {
-        return this.intern_table.shown(this.source.unit_module.decl_name());
-    }
-
-    /// Which modules a spelling names, as one file can see them: the module
-    /// graph's answer (`ModuleGraph::modules_written_as`), the one relation
-    /// a scope segment, a segment's prefix and the type layer's account of
-    /// a qualified annotation that named nothing all ask.
-    modules_written_as(&this, spelling: Str,
-                       use_module: ModulePath, root: ModulePath) -> ModuleSpellingMatch {
-        if (this.module_graph == null) {
-            return ModuleSpellingMatch {
-                found:   ModulePath::none(),
-                found_def: DefId::invalid(),
-                other:   ModulePath::none(),
-                any:     ModulePath::none(),
-                visible: 0,
-                matched: 0,
-            };
-        }
-        return this.module_graph.modules_written_as(spelling, use_module, root, this.intern_table);
-    }
 
     /// Prepend the AMBIENT namespace to a bare leaf, interned.  Use this when
     /// the result feeds the type system (arena, registries).  Returns the leaf
@@ -552,21 +416,9 @@ public:
         if (QualifiedName::segment_count(this.intern_table.resolve(sym)) > 1) {
             return sym;
         }
-        const home: ModulePath = this.module_of_file(span_file);
+        const home: ModulePath = this.names.module_of_file(span_file);
         if (!home.is_valid()) { return this.qualify_symbol_sym(sym); }
         return home.qualified(sym, this.intern_table);
-    }
-
-    /// Register a declaration the compiler synthesizes - an async future, a
-    /// closure's struct, the body an `async main` is renamed to - under
-    /// module `m` (invalid parent for no module).  The synthesizer creates
-    /// the declaration, so this is its one registration, and every
-    /// reference it builds copies the id.  Its origin is recorded as
-    /// generated, so its path cannot be one the program wrote.
-    register_in_module(mut &this, m: ModulePath, leaf: SymbolStr, kind: DefKind,
-                       span: SourceSpan) -> DefId {
-        const declared_in: DefId = this.module_def_of(m);
-        return this.defs.register_generated(declared_in, declared_in, leaf, kind, span);
     }
 
     /// Register the closure written at `span`, in the module being compiled,
@@ -575,7 +427,7 @@ public:
         const count: mut &u32 = this.closure_counts.get_or_insert(this.source.unit_module.table_key(), 0);
         const leaf: SymbolStr = this.intern(f"__Closure_{*count}".as_str());
         *count += 1;
-        return this.register_in_module(this.source.unit_module, leaf, DefKind::Type, span);
+        return this.names.register_in_module(this.source.unit_module, leaf, DefKind::Type, span);
     }
 
     /// The name of the method a call of a closure runs.
@@ -594,7 +446,7 @@ public:
     /// not an instance.
     declare_made_type(mut &this, definition: DefId, kind: TemplateKind, span: SourceSpan, parameters: &[TypeRef]) -> TypeRef {
         const path: SymbolStr = this.defs.path_of(definition).spelling();
-        const declared_in: ModulePath = this.declaring_module(definition);
+        const declared_in: ModulePath = this.names.declaring_module(definition);
         const made: TypeRef = this.type_arena.create_struct(path, declared_in, span);
         this.type_arena.lookup(made).as_struct().set_union(kind == TemplateKind::Union);
         this.decl_index.register_type(definition, made, Visibility::Public);
@@ -629,101 +481,6 @@ public:
         return this.type_arena.create_instantiation(made, arguments);
     }
 
-    /// Register the method `decl` as a definition whose parent is `owner` -
-    /// the type it is declared on, or the trait declaring it - declared in
-    /// the module `declared_in`, which for a method on a primitive or on
-    /// another module's type is not its owner's, under `leaf`, the name it
-    /// is declared as, and keep `decl` under the id
-    /// (`DeclarationIndex::method_decl_of`).  Called by the registrar
-    /// holding the declaration: the name layer for a written method, a
-    /// lowering for a method it generates.
-    define_method(mut &this, owner: DefId, declared_in: DefId, leaf: SymbolStr, span: SourceSpan,
-                  decl: DeclarationNode*) -> DefId {
-        const d: DefId = this.defs.register(owner, declared_in, leaf, DefKind::Method, span);
-        this.decl_index.keep_declaration(d, decl);
-        this.claim_language_item(d, decl);
-        return d;
-    }
-
-    /// The definition of module `m`; invalid for no module.
-    module_def_of(&this, m: ModulePath) -> DefId {
-        if (!m.is_valid() || this.module_graph == null) { return DefId::invalid(); }
-        return this.module_graph.module_def(m);
-    }
-
-    /// The module the source file `file` declares; none for a file the
-    /// graph did not load.
-    module_of_file(&this, file: string) -> ModulePath {
-        if (this.module_graph == null) { return ModulePath::none(); }
-        return this.module_graph.module_of_file(file);
-    }
-
-    /// The module this unit's source file declares: what a declaration the
-    /// unit registers - or a synthesizer mints while lowering it - is
-    /// declared in.  None for a unit the graph did not load.
-    current_module(&this) -> ModulePath {
-        return this.module_of_file(this.source.source_file);
-    }
-
-    /// The module the definition `d` is declared in; none for a definition
-    /// no module the graph holds encloses.
-    declaring_module(&this, d: DefId) -> ModulePath {
-        if (this.module_graph == null) { return ModulePath::none(); }
-        return this.module_graph.declaring_module(d);
-    }
-
-    /// Whether code in `use_module` may name something declared in `home`
-    /// with visibility `v`: anything public, an internal declaration from
-    /// any module of its package, a private one from its own module.  An
-    /// unknown module on either side is not judged: reading "I do not know
-    /// where this was written" as "somewhere else" refuses what is allowed.
-    reaches(&this, v: Visibility, home: ModulePath, use_module: ModulePath) -> boolean {
-        if (!home.is_valid() || !use_module.is_valid() || home == use_module) { return true; }
-        return match (v) {
-            Visibility::Public   => { true }
-            Visibility::Internal => { this.module_graph != null && this.module_graph.same_package(home, use_module) }
-            Visibility::Private  => { false }
-        };
-    }
-
-    /// Whether the definition `d` may not be named from `use_module`, by the
-    /// visibility its registration recorded (`reaches`).
-    ///
-    /// Every registration records a verdict (a type's with `register_type`,
-    /// a function's beside its signature), so a definition with none never
-    /// registered - recorded as such, which fails the build; the answer given
-    /// meanwhile is the top-level default rather than a refusal that would
-    /// report a public item as private.
-    hidden_from(&this, d: DefId, use_module: ModulePath) -> boolean {
-        if (!d.is_valid()) { return false; }
-        if (this.defs.visibility_of(d) == DeclVisibility::Unrecorded) {
-            compiler::names::res::record_unregistered_def(
-                "visibility of a definition no registration recorded a verdict for");
-            return false;
-        }
-        const v: Visibility = this.declared_visibility(d);
-        if (v == Visibility::Public) { return false; }
-        return !this.reaches(v, this.declaring_module(d), use_module);
-    }
-
-    /// How far `d` reaches: the visibility its registration recorded,
-    /// narrowed to its module's, so what an `internal module` declares
-    /// reaches its package however it is marked.  Public for no definition
-    /// (a primitive) or one with no verdict recorded.
-    declared_visibility(&this, d: DefId) -> Visibility {
-        const own: Visibility = CompilationContext::visibility_of(this.defs.visibility_of(d));
-        return Visibility::narrower(own,
-            CompilationContext::visibility_of(this.defs.visibility_of(this.defs.module_of(d))));
-    }
-
-    static visibility_of(v: DeclVisibility) -> Visibility {
-        return match (v) {
-            DeclVisibility::Internal => { Visibility::Internal }
-            DeclVisibility::Private  => { Visibility::Private }
-            _                        => { Visibility::Public }
-        };
-    }
-
     /// The global the definition `d` is, from its registration slot, or an
     /// entry that is not `valid` when `d` names none or is not a global.
     global_entry_of_def(&this, d: DefId) -> GlobalEntry {
@@ -747,23 +504,13 @@ public:
     /// definition is.
     copy_family(&this, copy_of: DefId) -> FamilyOwner {
         if (copy_of.is_valid() && this.defs.kind_of(copy_of) == DefKind::Method) { return this.fn_family_of(copy_of); }
-        return this.module_family(this.declaring_module(copy_of));
+        return this.module_family(this.names.declaring_module(copy_of));
     }
 
     /// The family owner module `m` is: the module's definition, and the
     /// root for no module.
     module_family(&this, m: ModulePath) -> FamilyOwner {
-        return FamilyOwner::Def(this.module_def_of(m));
-    }
-
-    /// Install the scope walk's outermost tier, the prelude modules.  Called
-    /// by each name-resolving pass on entry, after discovery has derived the
-    /// prelude set.  Re-stated on every call rather than once: the resolver
-    /// outlives a single pass, and a tier that is only correct when
-    /// installation happened to precede the first lookup is a tier nobody
-    /// can reason about.
-    install_prelude_modules(mut &this) -> void {
-        this.resolver.set_prelude_modules(this.decl_index.prelude_namespaces());
+        return FamilyOwner::Def(this.names.module_def_of(m));
     }
 
     // Diagnostic convenience
@@ -799,10 +546,6 @@ public:
     /// compilation stops before anything is built from the tree.
     ice_at<T>(mut &this, message: T, span: SourceSpan) -> void where T: Display { this.diagnostics.ice_at(message, span); }
 
-
-    /// The path of `definition` as text.
-    shown_path(&this, definition: DefId) -> string { return this.intern_table.shown(this.defs.path_of(definition)); }
-
     /// Where one module's text in an intermediate form is written: under its
     /// origin's `ir/` directory, the module namespace mirrored as
     /// subdirectories by the same `Manifest::path_module` mapping as the
@@ -834,23 +577,6 @@ public:
 
 
     // Multi-module: switch active module
-
-    /// Stand in the module at `index`, for a stage that reads the program one
-    /// module at a time.
-    switch_to_module(mut &this, index: i64) -> void {
-        if (index < 0 || index >= this.module_graph.module_count() as i64) {
-            this.ice(fmt::format("switch_to_module: index %lld out of range (have %u modules)",
-                index, this.module_graph.module_count()));
-            return;
-        }
-        this.source.enter(index);
-        const info: ModuleInfo* = &this.module_graph.modules[index];
-        this.resolver.set_module(info.path());
-
-        if (Log::enabled(LogArea::Driver, LogLevel::Debug)) {
-            Log::debug(LogArea::Driver, f"module {index}: {info.file_path}, namespace '{this.intern_table.shown(info.namespace_path().decl_name())}'");
-        }
-    }
 }
 
 /// Releases what a compilation owns, users before what they use.  Each
@@ -867,16 +593,15 @@ implement trait Drop for struct CompilationContext {
         delete this.type_resolver;
         delete this.generic_registry;
         delete this.type_arena;
-        delete this.resolver;
         delete this.const_table;
         delete this.decl_index;
         if (this.checked_program != null) { delete this.checked_program; }
         if (this.thir_program != null) { delete this.thir_program; }
-        delete this.resolutions;
         delete this.artifacts;
         if (this.project_config != null) {
             mem::drop(Box::<ProjectConfig>::from_raw(this.project_config));
         }
+        delete this.names;
         delete this.source;
     }
 }
