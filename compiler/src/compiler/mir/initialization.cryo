@@ -5,8 +5,8 @@ namespace compiler::mir::initialization;
 
 import compiler::mir::body::{ MirBlock, MirBody, MirLocalId };
 import compiler::mir::dataflow::{ Flow, FlowAnalysis, FlowJoin };
-import compiler::mir::instruction::{ MirOperand, MirOperands };
-import compiler::mir::move_paths::{ MoveEffect, MovePathId, MovePaths };
+import compiler::mir::instruction::{ MirOperand, MirOperands, MirTerminatorKind };
+import compiler::mir::move_paths::{ MoveEffect, MoveLookup, MovePathId, MovePaths };
 import compiler::utils::bit_set::{ BitSet };
 
 /// Where an instruction stands: a statement by its position in its block, or
@@ -157,6 +157,24 @@ type struct Initialization {
     effects: MoveEffects*;
     /// How what holds on several ways to a block meets.
     meeting: FlowJoin;
+    /// The blocks that end in a release of nothing; none while what may
+    /// hold a value, which says which those are, is still being followed.
+    idle:    Option<BitSet>;
+
+    /// Whether `block` ends in a release of a place in which nothing is
+    /// among `possibly`, what may hold a value there.  It does nothing, and
+    /// so cannot panic.
+    private is_idle(&this, block: i64, possibly: &BitSet) -> boolean {
+        return match (&this.body.blocks[block].terminator.kind) {
+            MirTerminatorKind::Drop(drop) => {
+                match (this.paths.find(&drop.place)) {
+                    MoveLookup::Path(released) => { !this.paths.holds_any_owner(possibly, released) }
+                    _                          => { false }
+                }
+            }
+            _                             => { false }
+        };
+    }
 
     private follow(&this, held: mut &BitSet, effects: &Slice<MoveEffect>) -> void {
         for (mut i: i64 = 0; i < effects.length(); i++) { this.paths.apply(held, effects[i]); }
@@ -176,6 +194,13 @@ implement trait FlowAnalysis for Initialization {
 
     statement(&this, held: mut &BitSet, block: i64, position: i64) -> void {
         this.follow(held, this.effects.at(block, position));
+    }
+
+    unwinds(&this, held: &BitSet, block: i64) -> boolean {
+        return match (&this.idle) {
+            Option::Some(idle) => { !idle.contains(block) }
+            Option::None       => { !this.is_idle(block, held) }
+        };
     }
 
     terminator(&this, held: mut &BitSet, block: i64) -> void { this.follow(held, this.effects.terminator(block)); }
@@ -202,10 +227,39 @@ type struct InitializationWalk {
     maybe:    Flow;
 
     static over(body: MirBody*, paths: MovePaths*, effects: MoveEffects*) -> InitializationWalk {
-        const surely: Initialization = Initialization { body: body, paths: paths, effects: effects, meeting: FlowJoin::Every };
-        const possibly: Initialization = Initialization { body: body, paths: paths, effects: effects, meeting: FlowJoin::Any };
-        return InitializationWalk {
-            surely: surely, possibly: possibly, known: Flow::solve(body, &surely), maybe: Flow::solve(body, &possibly),
+        const possibly: Initialization = Initialization { body: body, paths: paths, effects: effects, meeting: FlowJoin::Any, idle: Option::None };
+        const maybe: Flow = Flow::solve(body, &possibly);
+        const surely: Initialization = Initialization {
+            body: body, paths: paths, effects: effects, meeting: FlowJoin::Every,
+            idle: Option::Some(InitializationWalk::idle_blocks(&possibly, &maybe)),
+        };
+        const known: Flow = Flow::solve(body, &surely);
+        return InitializationWalk { surely: surely, possibly: possibly, known: known, maybe: maybe };
+    }
+
+    /// The blocks that end in a release of nothing, `maybe` saying what
+    /// holds a value where each starts.
+    private static idle_blocks(possibly: &Initialization, maybe: &Flow) -> BitSet {
+        const body: MirBody* = possibly.body;
+        mut idle: BitSet = BitSet::empty(body.blocks.length());
+        mut held: BitSet = BitSet::empty(possibly.paths.paths.length());
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            match (&body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Drop(_) => { }
+                _                          => { continue; }
+            }
+            if (!maybe.start(b, &held)) { continue; }
+            for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) { possibly.statement(&held, b, s); }
+            if (possibly.is_idle(b, &held)) { idle.insert(b); }
+        }
+        return idle;
+    }
+
+    /// Whether `block` ends in a release of nothing.
+    is_idle(&this, block: i64) -> boolean {
+        return match (&this.surely.idle) {
+            Option::Some(idle) => { idle.contains(block) }
+            Option::None       => { false }
         };
     }
 
@@ -217,11 +271,11 @@ type struct InitializationWalk {
         return Held { surely: BitSet::empty(size), possibly: BitSet::empty(size) };
     }
 
-    /// Have `held` be what is known where `block` starts, which control must
-    /// reach.
-    start(&this, block: i64, held: mut &Held) -> void {
-        this.known.start(block, &held.surely);
-        this.maybe.start(block, &held.possibly);
+    /// Have `held` be what is known where `block` starts.  False, with
+    /// nothing changed, when control does not reach it: only a release of
+    /// nothing would unwind to it.
+    start(&this, block: i64, held: mut &Held) -> boolean {
+        return this.known.start(block, &held.surely) && this.maybe.start(block, &held.possibly);
     }
 
     statement(&this, held: mut &Held, block: i64, position: i64) -> void {
